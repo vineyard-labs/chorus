@@ -5,7 +5,7 @@
 // on by default in the installed app, off in a browser tab.
 import type { Projection } from './client';
 import { loadBlob } from './blobs';
-import { deviceSetting, saveDeviceSetting, type DeviceRecord } from './persist';
+import { deviceSetting, onBehalf, saveDeviceSetting, type DeviceRecord } from './persist';
 
 const SETTING = 'keep_everything';
 /** Same limit as the offline cache (blobs.ts): bigger files are fetched each time. */
@@ -20,7 +20,7 @@ export async function keepEverything(): Promise<boolean> {
 }
 
 export async function setKeepEverything(on: boolean): Promise<void> {
-  await saveDeviceSetting(SETTING, on);
+  await saveDeviceSetting(SETTING, on, onBehalf('setting'));
 }
 
 /** Every file the projection refers to that the offline cache would keep. */

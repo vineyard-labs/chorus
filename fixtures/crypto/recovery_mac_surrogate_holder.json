@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"holders\":[\"acc_\\ud800\",\"acc_\\ufffd\"],\"kind\":\"shares\",\"kmac\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"private\":\"c2VhbGVkLXByaXZhdGUtaGFsZi0zMmJ5dGVzLWxvbmc\",\"public_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45g\",\"rid\":\"rid_2\",\"threshold\":2}"
+  ],
+  "description": "a lone UTF-16 surrogate has no UTF-8, so it is no statement text at all (ENCRYPTION 4.9)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_recovery_mac"
+}

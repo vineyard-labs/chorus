@@ -1,0 +1,13 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"att_1\",\"kind\":\"attachment.create\",\"payload\":{\"alt_text\":\"A note\",\"blob_hash\":\"h1\",\"file_key\":\"Fh3k\",\"filename\":\"a.txt\",\"is_spoiler\":false,\"mime\":\"text/plain\",\"size\":12,\"thumb_blob_hash\":\"h2\"},\"scope\":\"space:spc_lanterns\"}",
+    "",
+    "{\"input\":\"XoPilW8EBUMX1faSsEmbeeZKRJswiqj6NBmLaiq4gCs\",\"slots\":[{\"envelope\":{\"$s\":1,\"c\":\"pg0v2FxTQ-Kd2F6ZjBYBRYLvJ1Ij-6-f86ooihVUmudRVK02UgLwAtyzQg6J58SC\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"AQEBAQEBAQEBAQEB\"},\"path\":\"alt_text\"},{\"envelope\":{\"$s\":1,\"c\":\"UlL4yr33hSzjmL2VIYDuCjLmrGSlHpFZDkof5MmQqllijfjU4x3riEgfD4vW7aUp\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"AgICAgICAgICAgIC\"},\"path\":\"file_key\"},{\"envelope\":{\"$s\":1,\"c\":\"r3F5N7uZhZG7-ny-ciK0ODvJlOVUhzNoHx7ZflB1gNGzBluwvOb2LV_mq5Ds7PtS\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"AwMDAwMDAwMDAwMD\"},\"path\":\"filename\"},{\"envelope\":{\"$s\":1,\"c\":\"894e7P_GJiP8BzqYLsE67_Y1w9Y5fYzAtMv4bLxhf7FF6uDWEoD2wmOEu86_ma0T\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"BAQEBAQEBAQEBAQE\"},\"path\":\"mime\"}]}"
+  ],
+  "description": "An attachment whose file key is 3 bytes (`Fh3k`), its envelopes sealed by the caller with the AD the plan names: §3.6 makes a file key b64(F) for 32 bytes, so the writer's finish refuses the record its reader would refuse, as plan does (laneB E1 r6 review finding 1, fix-r7 item 1).",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_finish"
+}

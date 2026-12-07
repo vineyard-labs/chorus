@@ -1,0 +1,9 @@
+{
+  "args": [
+    "ERERERERERERERERERERERERERERERERERERERERERE",
+    "chorus/v1/account-mac"
+  ],
+  "description": "HKDF of 32 bytes of 0x11 under chorus/v1/account-mac",
+  "expect": "W7nihL70LlpUH6gNnjGQB27RaIdJCh2oEN_Y7hIJb_U",
+  "fn": "seal_hkdf"
+}

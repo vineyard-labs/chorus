@@ -1,0 +1,13 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"attachments\":[],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"text\":{\"$s\":2}},\"scope\":\"space:spc_lanterns\"}",
+    "",
+    "{\"input\":\"P277_UCCOWDPA5rPIuBOl_w4kAgX9zhhPpAAdTJsuX8\",\"slots\":[{\"envelope\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"path\":\"entities\"},{\"envelope\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"path\":\"text\"}]}"
+  ],
+  "description": "The same record finished with the slot list the pre-fix plan gave it, [entities, text]: a writer that read the later-version field as plaintext wrote an envelope over the marker and returned the record; the writer now refuses the finish instead (3.1; laneB E1 fix-r5 finding 3, made discriminating in fix-r6 item 4: the earlier [entities] list was refused by the old code too, for not naming text).",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_finish"
+}

@@ -213,6 +213,46 @@ fn server_scope_is_admin_only() {
 }
 
 #[test]
+fn restore_flag_cannot_bypass_new_write_validation_outside_the_window() {
+    let (c, a, _) = setup();
+    let shared = format!("space:{}", new_id(1, [9; 10]));
+    ingest::grant(&c, &a, &shared).unwrap();
+    let mut old = op(
+        81,
+        "message.send",
+        &shared,
+        json!({"channel_id":"c","text":"hi","entities":[{"type":"bold","offset":0,"length":9}]}),
+        NOW - 1000,
+    );
+    old.account_id = Some(a.clone());
+    old.device_id = Some("old-phone".into());
+    old.occurred_at = Some(NOW - 1000);
+    old.received_at = Some(NOW - 999);
+    assert!(chorus_core::op::validate(&old).is_ok());
+    assert!(chorus_core::op::validate_new(&old).is_err());
+    for expired in [false, true] {
+        if expired {
+            chorus_server::reconcile::start(&c, NOW - chorus_server::reconcile::WINDOW_MS - 1).unwrap();
+        }
+        let (ack, accepted) = ingest::accept(&c, &session(&a, 0), old.clone(), NOW, true).unwrap();
+        let error = ack.error.unwrap();
+        assert_eq!(error.code, "bad_request");
+        assert!(!error.retry);
+        assert!(accepted.is_none());
+        assert!(oplog::by_id(&c, &old.id).unwrap().is_none());
+    }
+    // A real restore opens the window before devices reconcile old, already-confirmed history.
+    chorus_server::reconcile::start(&c, NOW).unwrap();
+    let (ack, accepted) = ingest::accept(&c, &session(&a, 0), old.clone(), NOW, true).unwrap();
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    assert!(accepted.is_some());
+    assert_eq!(ack.device_id.as_deref(), Some("old-phone"));
+    chorus_server::reconcile::close(&c).unwrap();
+    // Known historical ids still return their stored stamp after closure, without a new write.
+    assert_eq!(ingest::accept(&c, &session(&a, 0), old, NOW, true).unwrap().0, ack);
+}
+
+#[test]
 fn restore_window_preserves_stamps_only_while_open() {
     let (c, a, b) = setup();
     ingest::grant(&c, &a, "space:shared").ok();
@@ -420,6 +460,119 @@ fn nobody_speaks_as_another_accounts_member() {
         ),
         None
     );
+}
+
+/// D-167 finding 6, the server's half of the contract: an op that names a message, channel or
+/// member the server has not seen is refused for good (`forbidden`, no retry). The server cannot
+/// tell "not there yet" from "never there" — holding it would leave an op pending forever on a
+/// device whose parent is gone (the chaos suite makes that concrete: a held op never drains when
+/// the client's clock does not move). So the *client* keeps such an op behind the op that creates
+/// what it names: `ClientEngine::pump` does not send an op naming the entity of an in-flight or
+/// held op of the same device (`chorus-core/src/sync.rs`, D-167 finding 6), which is what stops a
+/// reaction to a message held through a suspension from being refused. A dependent op sent early
+/// is still refused, and accepted by the same id once the parent is here. ACCESS.md §2.3 later
+/// made the hold-eligible kinds from a present member a bounded hold instead (`unknown_parent`, the
+/// device's retry cap ends it): an own edit (D3 r7 Group C), a moderation op (delete, restore,
+/// pin; review r2 finding 7) and a reaction (review r2 finding 6).
+#[test]
+fn a_dependent_op_sent_before_its_parent_is_refused_until_the_parent_arrives() {
+    let (c, a, b) = setup();
+    let y = new_id(2, [60; 10]);
+    let sy = format!("space:{y}");
+    let (cy, later_cy) = (new_id(2, [61; 10]), new_id(2, [62; 10]));
+    for who in [&a, &b] {
+        ingest::grant(&c, who, &sy).unwrap();
+    }
+    // b owns the space, a is an ordinary member (its ops go through the permission rules)
+    ingest::server_op(&c, &b, "space.create", &sy, Some(&y), json!({"kind": "shared", "name": "Y"}), NOW).unwrap();
+    ingest::server_op(&c, &b, "space.join", &sy, Some(&y), json!({"account_id": b}), NOW).unwrap();
+    ingest::server_op(&c, &b, "space.join", &sy, Some(&y), json!({"account_id": a}), NOW).unwrap();
+    ingest::server_op(&c, &b, "channel.create", &sy, Some(&cy), json!({"space_id": y, "name": "y"}), NOW).unwrap();
+
+    let s = session(&a, 0);
+    let unknown_message = new_id(2, [63; 10]);
+    // a reaction to and a pin on a message that has not arrived are held for a member (§2.3)
+    {
+        let mut o = op(
+            90,
+            "reaction.add",
+            &sy,
+            json!({"target_type": "message", "target_id": unknown_message, "emoji": "👍", "member_id": a}),
+            NOW,
+        );
+        o.entity_id = Some(unknown_message.clone());
+        let (r, new) = ingest::accept(&c, &s, o, NOW, false).unwrap();
+        let e = r.error.expect("an early reaction is held");
+        assert!(e.retry && e.code == "unknown_parent", "a member's early reaction waits for its message: {e:?}");
+        assert!(new.is_none());
+    }
+    {
+        let mut o = op(92, "message.pin", &sy, json!({}), NOW);
+        o.entity_id = Some(unknown_message.clone());
+        let (r, new) = ingest::accept(&c, &s, o, NOW, false).unwrap();
+        let e = r.error.expect("an early pin is held");
+        assert!(e.retry && e.code == "unknown_parent", "a member's early pin waits for its message: {e:?}");
+        assert!(new.is_none());
+    }
+    // an own edit that arrives before its send is held until the send lands (D3 r7 Group C): the
+    // client keeps it behind its send, and the same id is accepted once the parent is here
+    {
+        let mut o =
+            op(91, "message.edit", &sy, json!({"message_id": unknown_message, "text": "edited", "entities": []}), NOW);
+        o.entity_id = Some(unknown_message.clone());
+        let (r, new) = ingest::accept(&c, &s, o, NOW, false).unwrap();
+        let e = r.error.expect("an early edit is held");
+        assert!(e.retry && e.code == "unknown_parent", "an early edit must wait for its send: {e:?}");
+        assert!(new.is_none());
+    }
+    // and a send into a channel the server has not seen (made offline on the same device): since
+    // D-480 it is the destination-channel hold — the text the device files at its hold cap — not a
+    // refusal, so an honest early send waits for its channel instead of being lost.
+    {
+        let mut o = op(93, "message.send", &sy, json!({"channel_id": later_cy, "text": "first", "authors": []}), NOW);
+        o.entity_id = Some(new_id(2, [64; 10]));
+        let (r, new) = ingest::accept(&c, &s, o, NOW, false).unwrap();
+        let e = r.error.expect("an early send is held");
+        assert!(e.retry && e.code == "unknown_parent", "a send before its channel waits for it: {e:?}");
+        assert_eq!(e.message, "you don't have the send permission in this channel");
+        assert!(new.is_none());
+    }
+
+    // the parents arrive, and the same ops, sent again by id, are accepted — nothing is lost
+    ingest::server_op(
+        &c,
+        &a,
+        "message.send",
+        &sy,
+        Some(&unknown_message),
+        json!({"channel_id": cy, "text": "parent", "authors": []}),
+        NOW + 1,
+    )
+    .unwrap();
+    ingest::server_op(&c, &b, "channel.create", &sy, Some(&later_cy), json!({"space_id": y, "name": "later"}), NOW + 1)
+        .unwrap();
+    for (n, kind, entity, payload) in [
+        (
+            90u8,
+            "reaction.add",
+            Some(unknown_message.clone()),
+            json!({"target_type": "message", "target_id": unknown_message, "emoji": "👍", "member_id": a}),
+        ),
+        (92, "message.pin", Some(unknown_message.clone()), json!({})),
+        (
+            91,
+            "message.edit",
+            Some(unknown_message.clone()),
+            json!({"message_id": unknown_message, "text": "edited", "entities": []}),
+        ),
+        (93, "message.send", None, json!({"channel_id": later_cy, "text": "first", "authors": []})),
+    ] {
+        let mut o = op(n, kind, &sy, payload, NOW);
+        o.entity_id = entity.or(o.entity_id);
+        let (r, new) = ingest::accept(&c, &s, o, NOW + 2, false).unwrap();
+        assert!(r.error.is_none(), "{kind} must be accepted once its parent is here: {:?}", r.error);
+        assert!(new.is_some(), "{kind} is stored on the retry");
+    }
 }
 
 /// Moderators delete and pin other people's messages; nobody edits them, the space's owner
@@ -646,4 +799,31 @@ fn enrolment_writes_the_account_handle_into_the_log_once() {
         })
         .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&payload).unwrap(), json!({"handle": "stars"}));
+}
+
+#[test]
+fn preserved_restore_fills_missing_device_and_received_at() {
+    let (c, a, b) = setup();
+    let shared = format!("space:{}", new_id(1, [9; 10]));
+    for acct in [&a, &b] {
+        ingest::grant(&c, acct, &shared).unwrap();
+    }
+    db::set_meta(&c, "restore_open", "1").unwrap();
+    let mut o = op(
+        9,
+        "message.send",
+        &shared,
+        json!({"channel_id": "c", "authors": [], "text": "legacy", "entities": [{"type": "bold", "offset": 0, "length": 6}]}),
+        NOW - 1000,
+    );
+    o.account_id = Some(b.clone());
+    o.occurred_at = Some(NOW - 999);
+    // device_id and received_at intentionally omitted (None)
+    let (ack, accepted) = ingest::accept(&c, &session(&a, 0), o, NOW, true).unwrap();
+    assert!(ack.error.is_none(), "expected preserved op without device_id to succeed: {ack:?}");
+    let accepted = accepted.expect("op accepted");
+    assert_eq!(accepted.op.account_id.as_deref(), Some(b.as_str()));
+    assert_eq!(accepted.op.occurred_at, Some(NOW - 999));
+    assert_eq!(accepted.op.device_id.as_deref(), Some("dev"));
+    assert_eq!(accepted.op.received_at, Some(NOW));
 }

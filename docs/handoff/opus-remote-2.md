@@ -6,7 +6,7 @@ Batch R1 is merged into `main` (merge `210886c`) and was very good: every change
 the report said exactly what ran and what didn't, and the `REPLAYED_UPTO` fix was a real
 correctness bug found while doing perf work. Two things from the audit:
 
-- **Merge fix in `app.rs`:** `a_socket_over_its_frame_budget_is_closed` failed 2 runs in 3 on
+- **Merge fix in `app/sync.rs`:** `a_socket_over_its_frame_budget_is_closed` failed 2 runs in 3 on
   Windows. Closing a TCP socket with unread incoming data resets it there, and the client lost
   the `rate_limited` frame. `run_socket` now gets the sink back from the writer task, sends
   Close, and drains the stream for up to 2 s before dropping. Keep that if you touch the socket.
@@ -252,7 +252,7 @@ blobs are verified by hash. The importer is separate work and not part of this p
   so nothing to do there. Guests: an account override allowing `view` to someone outside the
   space gives them the space's scope (`perms::refresh_guest`) but only that channel's ops;
   `GET /spaces` lists such spaces with `guest: true`. A permission change sends connected
-  devices the scope's digest (`app.rs` `fan_out`), and a device that lost a channel sweeps it
+  devices the scope's digest (`app/sync.rs` `fan_out`), and a device that lost a channel sweeps it
   (a **core change**: repair used to loop forever when a device held ops it may no longer see;
   SYNC §6.5, `Changes.removed`). **Sol:** Android `Store.save` should delete the ids in
   `changes.removed` (web does in `persist.ts`); without it an evicted op comes back after a

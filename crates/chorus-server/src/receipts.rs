@@ -34,8 +34,11 @@ fn opted_in(conn: &Connection, account: &str) -> Option<String> {
 }
 
 /// The space of `channel` when receipts may flow in it for `account` right now.
-pub(crate) fn eligible_space(conn: &Connection, account: &str, channel: &str) -> Option<String> {
-    if !crate::perms::can(conn, account, channel, "view").unwrap_or(false) {
+/// Uses the shared bounded thread-ancestry visibility check (`visibility::channel_visible`, D-443)
+/// so hidden ancestors (private asides, pre-join history, broken/over-deep chains) never leak live
+/// read receipts.
+pub fn eligible_space(conn: &Connection, account: &str, channel: &str) -> Option<String> {
+    if !crate::visibility::channel_visible(conn, account, channel).unwrap_or(false) {
         return None;
     }
     let (space, kind): (String, Option<String>) = conn
@@ -51,7 +54,7 @@ pub(crate) fn eligible_space(conn: &Connection, account: &str, channel: &str) ->
     if !matches!(kind.as_deref(), Some("shared" | "dm")) {
         return None;
     }
-    crate::ingest::can_access(conn, account, &format!("space:{space}")).unwrap_or(false).then_some(space)
+    Some(space)
 }
 
 /// Where the reader's own account has read up to in the channel, with the clock of the op that
@@ -114,17 +117,13 @@ pub fn reads(conn: &Connection, p: &Principal, channel: &str) -> Result<Option<V
     if !p.allows("read:messages") {
         return Err(DataError::Scope("read:messages"));
     }
-    let viewable = crate::perms::can(conn, &p.account_id, channel, "view")?
-        && conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM channel c JOIN space s ON s.id=c.space_id
-                 JOIN scope_access sa ON sa.account_id=?2 AND sa.scope='space:'||s.id
-                 WHERE c.id=?1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL)",
-                params![channel, p.account_id],
-                |r| r.get::<_, bool>(0),
-            )
-            .unwrap_or(false);
+    let viewable = crate::visibility::channel_visible(conn, &p.account_id, channel).unwrap_or(false);
     if !viewable {
+        return Ok(None);
+    }
+    // D-098: a chat kept to members none of whom front is not there for this reader. A 200 here
+    // (where every message read of the chat is a 404) would say the chat exists and is active.
+    if !crate::search_view::CurrentView::new(conn, p)?.kept_chat_visible(channel)? {
         return Ok(None);
     }
     let mut rows = Vec::new();

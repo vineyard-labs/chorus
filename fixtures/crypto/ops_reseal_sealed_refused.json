@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"quote\":{\"entities\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"length\":7,\"message_id\":\"msg_2\",\"offset\":0,\"text\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"}},\"text\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"}},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "A sealed op handed back for 8.2's stale_key retry: plan would keep its envelopes as they stand (a writer without keys cannot tell under which epoch or binding they were sealed) and resend them, so the reseal refuses it; a reseal starts from plaintext (laneB E1 r5 review finding 4, fix-r6 item 3).",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_reseal"
+}

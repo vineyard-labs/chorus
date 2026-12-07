@@ -1,0 +1,27 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"pst_1\",\"kind\":\"post.create\",\"payload\":{\"authors\":[\"mem_kai\"],\"entities\":[],\"kind\":\"note\",\"poll\":null,\"text\":\"Later.\",\"visibility\":{\"mode\":\"private\"}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "a post with poll null (ENCRYPTION 2.2)",
+  "expect": {
+    "plain": [
+      "authors",
+      "kind",
+      "poll",
+      "visibility"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "item"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

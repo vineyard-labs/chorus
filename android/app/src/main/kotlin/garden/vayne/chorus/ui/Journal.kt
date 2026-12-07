@@ -86,7 +86,7 @@ import kotlinx.coroutines.launch
 /** Own posts and switches remain readable from the local replica while offline. */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-fun Journal(chorus: Chorus, model: Model, externalReplyPost: String? = null,
+fun Journal(chorus: Chorus, model: Model, externalReplyPost: garden.vayne.chorus.data.ReplyLaunch? = null,
     onExternalReplyConsumed: () -> Unit = {}, externalOpenPost: String? = null,
     onExternalOpenConsumed: () -> Unit = {}, sharedDraft: SharedDraft? = null,
     onShareConsumed: () -> Unit = {}, externalNewEntry: Long? = null,
@@ -130,12 +130,14 @@ fun Journal(chorus: Chorus, model: Model, externalReplyPost: String? = null,
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.chorus.data.JournalDraftSession,
-    externalReplyPost: String?, onExternalReplyConsumed: () -> Unit, externalOpenPost: String?,
+    externalReplyPost: garden.vayne.chorus.data.ReplyLaunch?, onExternalReplyConsumed: () -> Unit, externalOpenPost: String?,
     onExternalOpenConsumed: () -> Unit, sharedDraft: SharedDraft?, onShareConsumed: () -> Unit,
     externalNewEntry: Long?, onExternalNewEntryConsumed: () -> Unit, active: Boolean,
     onFocusedRoute: (Boolean) -> Unit, externalOpenProfile: String?, onExternalProfileConsumed: () -> Unit, onSearch: (String) -> Unit,
     onMessage: ((String, String) -> Unit)?, onStageCapture: (Boolean) -> Unit) {
     val draftState by session.state.collectAsState()
+    // the reply's "won't see" line follows the follows as they load (D-440)
+    val knownFollows by garden.vayne.chorus.data.PeopleApi.knownFollows.collectAsState()
     fun <T> field(get: (garden.vayne.chorus.data.JournalDraft) -> T,
         set: garden.vayne.chorus.data.JournalDraft.(T) -> garden.vayne.chorus.data.JournalDraft) =
         JournalField({ get(session.state.value.draft) }) { value -> session.edit { set(value) } }
@@ -226,7 +228,8 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
         }
     }
     // a new post starts with the account's default audience (D-117)
-    val defaultAudience = model.accountPrefs.postAudience.live(model.sharingBuckets.map { it.first }.toSet())
+    val liveBuckets = model.sharingBuckets.map { it.first }.toSet()
+    val defaultAudience = model.accountPrefs.postAudience.live(liveBuckets)
     val followed = draftState.draft.following(defaultAudience)
     if (followed !== draftState.draft) LaunchedEffect(followed) { session.edit { following(defaultAudience) } }
     val mine = model.active.filter { it.createdByAccountId == null || it.createdByAccountId == chorus.device?.accountId }
@@ -256,11 +259,24 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
         if (session.receive(garden.vayne.chorus.data.JournalLaunch("entry:$externalNewEntry", "entry"))) onExternalNewEntryConsumed()
     }
     LaunchedEffect(externalReplyPost, receiptRetry) {
-        if (externalReplyPost == null) return@LaunchedEffect
-        if (session.receive(garden.vayne.chorus.data.JournalLaunch("reply:$externalReplyPost", "reply", post = externalReplyPost, audience = "server"))) onExternalReplyConsumed()
+        val req = externalReplyPost ?: return@LaunchedEffect
+        if (session.receive(garden.vayne.chorus.data.JournalLaunch("reply:${req.postId}", "reply", post = req.postId,
+            audience = req.audience.mode, buckets = req.audience.buckets,
+            targetAccount = req.accountId))) onExternalReplyConsumed()
     }
     fun launchDraft(type: String, post: String? = null, author: String? = null, audience: String? = null) {
         session.enqueue(garden.vayne.chorus.data.JournalLaunch(chorus.newId(), type, post = post, author = author, audience = audience))
+    }
+    fun launchReply(target: garden.vayne.chorus.data.ReplyLaunch, author: String? = null) {
+        session.enqueue(garden.vayne.chorus.data.JournalLaunch(chorus.newId(), "reply", post = target.postId,
+            author = author, audience = target.audience.mode, buckets = target.audience.buckets,
+            targetAccount = target.accountId))
+    }
+    fun launchOwnReply(postId: String, author: String? = null) {
+        val own = model.posts.find { it.id == postId }
+        val target = if (own != null) garden.vayne.chorus.data.ReplyLaunch.forOwn(own, liveBuckets)
+            else garden.vayne.chorus.data.ReplyLaunch(postId, garden.vayne.chorus.data.ProfileAudience.replyAudience(false, null, liveBuckets))
+        launchReply(target, author)
     }
     val pendingLaunch = draftState.draft.launches.firstOrNull()
     LaunchedEffect(pendingLaunch?.id, busy, draftState.draft.occupied) {
@@ -336,7 +352,7 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
         BackHandler(active && shown == route) { profileId = null }
         MemberProfile(chorus, model, id, onClose = { profileId = null },
             onWrite = { launchDraft("write", author = id) },
-            onReply = { postId -> launchDraft("reply", postId, id) }, onOpenProfile = { profileId = it },
+            onReply = { postId -> launchOwnReply(postId, id) }, onOpenProfile = { profileId = it },
             onOpenPost = { post -> threadBack = ""; threadPostId = post; profileReturn = id; profileId = null }, onMessage = onMessage)
         return@ChorusScene
     }
@@ -350,7 +366,7 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
             if (from != null) profileId = from
         }
         BackHandler(active && shown == route) { back() }
-        JournalThread(chorus, model, id, onClose = back, onReply = { launchDraft("reply", id) },
+        JournalThread(chorus, model, id, onClose = back, onReply = { launchReply(it) },
             replyAuthor = author, replyAuthors = mine, onPickAuthor = { if (!draftState.draft.occupied) selectedAuthors = listOf(it) else error = "Open your draft to change its authors." },
             onQuote = { launchDraft("quote", it.id) },
             onOpenPost = { next -> threadBack = (threadStack + id).joinToString("\n"); threadPostId = next },
@@ -506,6 +522,18 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
                     Spacer(Modifier.weight(1f))
                     if (!busy && error == null) Text("Saved", color = p.ink3, fontSize = 13.sp)
                 }
+                val replyWarning = replyTo?.let {
+                    garden.vayne.chorus.data.ProfileAudience.replyVisibilityWarning(
+                        audience = garden.vayne.chorus.data.Audience(audience, bucketIds),
+                        ownAccountId = chorus.device?.accountId,
+                        targetAccountId = draftState.draft.replyAccount,
+                        follows = knownFollows?.takeIf { it.first == chorus.device?.accountId }?.second,
+                        bucketAssignments = model.bucketAssignments,
+                        liveBuckets = liveBuckets,
+                    )
+                }
+                if (replyWarning != null) Text(replyWarning, color = p.ink3, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp))
                 ComposerFormatRow(bodyValue, !busy, headings = true, onStyles = { formatOpen = true }, onLink = { linkOpen = true }) {
                     bodyValue = it; bodyFocus.requestFocus()
                 }
@@ -532,7 +560,7 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
         BackHandler(active && shown == route && selectedListId.isEmpty()) { section = "timeline" }
         JournalLists(chorus, model, selectedListId, onSelect = { selectedListId = it },
             onTimeline = { section = "timeline" },
-            onReply = { launchDraft("reply", it) },
+            onReply = { launchOwnReply(it) },
             onThread = { threadPostId = it })
         return@ChorusScene
     }
@@ -544,13 +572,13 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
     if (shown == "board") {
         BackHandler(active && shown == route) { section = "timeline" }
         SystemBoard(chorus, model, onBack = { section = "timeline" }, onNew = { launchDraft("write", audience = "private") },
-            onReply = { launchDraft("reply", it.id) }, onThread = { threadPostId = it.id }, onQuote = { launchDraft("quote", it.id) },
+            onReply = { launchReply(garden.vayne.chorus.data.ReplyLaunch.forOwn(it, liveBuckets)) }, onThread = { threadPostId = it.id }, onQuote = { launchDraft("quote", it.id) },
             onProfile = { profileId = it })
         return@ChorusScene
     }
     if (shown == "saved") {
         BackHandler(active && shown == route) { section = "timeline" }
-        JournalSaved(chorus, model, onBack = { section = "timeline" }, onReply = { launchDraft("reply", it) },
+        JournalSaved(chorus, model, onBack = { section = "timeline" }, onReply = { launchOwnReply(it) },
             onThread = { threadPostId = it }, onQuote = { launchDraft("quote", it.id) },
             onProfile = { profileId = it })
         return@ChorusScene
@@ -615,8 +643,8 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
         Box(Modifier.weight(1f)) {
         val customFeed = feedRowList.find { it.id == journalTab && !it.builtIn }?.feed
         if (customFeed != null) FeedPosts(chorus, model, customFeed, onThread = { threadPostId = it }, onProfile = openFriend)
-        else if (journalTab == "friends") JournalFriends(chorus, model, onThread = { threadPostId = it }, onProfile = openFriend, onReply = {
-            launchDraft("reply", it, audience = "server")
+        else if (journalTab == "friends") JournalFriends(chorus, model, onThread = { threadPostId = it }, onProfile = openFriend, onReply = { post ->
+            launchReply(garden.vayne.chorus.data.ReplyLaunch.forRemote(post.id, post.visibilityRaw, post.accountId, chorus.device?.accountId, liveBuckets))
         }, onQuote = { launchDraft("quote", it) }) else LazyColumn(Modifier.fillMaxSize(), state = feedListState, contentPadding = PaddingValues(bottom = 80.dp)) {
         if (shownEvents.isEmpty()) item {
             EmptyState(if (journalTab == "entries") R.drawable.ic_book else R.drawable.ic_journal, "Nothing yet")
@@ -626,7 +654,7 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
                 placementSpec = if (motion) ChorusMotion.settle() else null,
                 fadeOutSpec = if (motion) ChorusMotion.tween(true, ChorusMotion.Quick) else null)) {
             if (event.post != null) JournalPostCard(event.post, model, chorus,
-                onReply = { launchDraft("reply", it.id) },
+                onReply = { launchReply(garden.vayne.chorus.data.ReplyLaunch.forOwn(it, liveBuckets)) },
                 onThread = { threadPostId = it.id },
                 onQuote = { launchDraft("quote", it.id) },
                 onOpenPost = { threadPostId = it },
@@ -825,7 +853,8 @@ private fun JournalPostCardBody(post: JournalPost, model: Model, chorus: Chorus,
  * who may write here (one member for a person account, so no picker is shown). */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose: () -> Unit, onReply: () -> Unit,
+internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose: () -> Unit,
+    onReply: (garden.vayne.chorus.data.ReplyLaunch) -> Unit,
     replyAuthor: Member? = null, replyAuthors: List<Member> = emptyList(), onPickAuthor: ((String) -> Unit)? = null,
     onQuote: ((JournalPost) -> Unit)? = null, onOpenPost: ((String) -> Unit)? = null,
     /** Opens another account's member profile (account, member) when it is shared with us. */
@@ -862,11 +891,15 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
     val reactions = PostReactions.merge(model.postReactions[postId].orEmpty(), remote?.reactions.orEmpty())
     val rootPost = model.posts.find { it.id == postId }
     val foreignRoot = remote?.root?.takeIf { rootPost == null }
+    val liveBuckets = model.sharingBuckets.map { it.first }.toSet()
+    // null until the parent has loaded: the reply starts from its audience (D-440)
+    val replyLaunch = garden.vayne.chorus.data.ReplyLaunch.forThread(postId, rootPost, foreignRoot, chorus.device?.accountId, liveBuckets)
+    val startReply: () -> Unit = { replyLaunch?.let(onReply) }
     // a post from another account has no local row: describe it with what the server sent
     val focused = rootPost ?: foreignRoot?.let { PostThreads.foreignPost(it.id, "note", it.title, it.text, it.occurredAt, it.cw) }
     val open: (String) -> Unit = { id -> if (id != postId) onOpenPost?.invoke(id) }
     val sticky = rootPost?.kind == "entry"
-    @Composable fun actionRow(post: JournalPost) = JournalPostActions(post, model, chorus, onReply = onReply, onQuote = onQuote, large = true,
+    @Composable fun actionRow(post: JournalPost) = JournalPostActions(post, model, chorus, onReply = { startReply() }, onQuote = onQuote, large = true,
         reactions = reactions, foreign = rootPost == null, onReacted = { member ->
             remote = remote?.copy(reactions = PostReactions.toggle(remote?.reactions.orEmpty(), member.id, member.shownName))
         })
@@ -902,7 +935,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
                 }
             }
             if (rootPost != null) item(key = "root:$postId") {
-                JournalPostCard(rootPost, model, chorus, onReply = { onReply() }, full = true, showActions = false,
+                JournalPostCard(rootPost, model, chorus, onReply = { startReply() }, full = true, showActions = false,
                     onOpenPost = onOpenPost, lineAbove = ancestors.isNotEmpty(), quoted = remote?.root?.quoted)
             } else if (foreignRoot != null) item(key = "root:$postId") {
                 ThreadReplyCard(foreignRoot, chorus, model, Reply.speaker(model)?.id, full = true, lineAbove = ancestors.isNotEmpty(),
@@ -971,7 +1004,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
         HorizontalDivider(color = p.line)
         // a long read keeps comment, repost, like, save and share under the thumb (F6.12)
         if (sticky && focused != null) Box(Modifier.fillMaxWidth().background(p.surface).navigationBarsPadding()) { actionRow(focused) }
-        else JournalReplyBar(replyAuthor, replyAuthors, onPickAuthor, onReply)
+        else JournalReplyBar(replyAuthor, replyAuthors, onPickAuthor, enabled = replyLaunch != null, onReply = startReply)
     }
 }
 
@@ -1026,7 +1059,7 @@ private fun DetailStat(count: Int, label: String, onClick: (() -> Unit)? = null)
 /** The pinned reply bar: who is replying (tap the chip to change), a rounded "Write your reply"
  * field and send. Both open the existing reply composer, where the audience is checked. */
 @Composable
-private fun JournalReplyBar(author: Member?, authors: List<Member>, onPick: ((String) -> Unit)?, onReply: () -> Unit) {
+private fun JournalReplyBar(author: Member?, authors: List<Member>, onPick: ((String) -> Unit)?, enabled: Boolean = true, onReply: () -> Unit) {
     val p = LocalChorusPalette.current
     var picking by remember { mutableStateOf(false) }
     val canPick = onPick != null && authors.size > 1
@@ -1044,10 +1077,13 @@ private fun JournalReplyBar(author: Member?, authors: List<Member>, onPick: ((St
             }
         }
         Box(Modifier.weight(1f).heightIn(min = 44.dp).clip(CircleShape).background(p.surface2)
-            .clickable(onClickLabel = "Write a reply", onClick = onReply).padding(horizontal = 16.dp), contentAlignment = Alignment.CenterStart) {
-            Text("Write your reply", color = p.ink3, style = MaterialTheme.typography.bodyMedium)
+            .clickable(enabled = enabled, onClickLabel = "Write a reply", onClick = onReply).padding(horizontal = 16.dp), contentAlignment = Alignment.CenterStart) {
+            // the parent post is still loading: its audience decides where the reply starts
+            Text(if (enabled) "Write your reply" else "The post hasn't loaded yet", color = p.ink3, style = MaterialTheme.typography.bodyMedium)
         }
-        IconButton(onClick = onReply, modifier = Modifier.size(48.dp)) { ChatIcon(R.drawable.ic_send, "Write a reply", p.accent) }
+        IconButton(onClick = onReply, enabled = enabled, modifier = Modifier.size(48.dp)) {
+            ChatIcon(R.drawable.ic_send, "Write a reply", if (enabled) p.accent else p.ink3)
+        }
     }
 }
 

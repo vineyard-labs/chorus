@@ -1,0 +1,22 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"op_1\",\"kind\":\"front.add\",\"payload\":{\"based_on\":\"op_1\",\"entry\":{\"is_primary\":false,\"level\":\"cocon\",\"subject_id\":\"mem_kai\",\"subject_type\":\"member\"},\"note\":\"Joining quietly.\",\"notify\":\"default\",\"position\":1},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic front.add op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "based_on",
+      "entry",
+      "notify",
+      "position"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "note",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

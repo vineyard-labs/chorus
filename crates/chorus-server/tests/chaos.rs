@@ -28,10 +28,8 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use chorus_core::hlc::HlcClock;
 use chorus_core::id::new_id;
 use chorus_core::model;
@@ -40,8 +38,8 @@ use chorus_core::projector::Projector;
 use chorus_core::sync::{ClientEngine, ClientStore, ClockReading, Frame, MemStore, outside_window};
 use chorus_core::time::TimeSource;
 use chorus_server::{db, ingest, oplog, project, visibility};
+use common::{Rng, ServerProc, pubkey, toml_path};
 use futures_util::{SinkExt, StreamExt};
-use p256::pkcs8::EncodePublicKey;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -49,146 +47,6 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n.max(1)
-    }
-    fn chance(&mut self, pct: u64) -> bool {
-        self.below(100) < pct
-    }
-    fn pick<T: Clone>(&mut self, v: &[T]) -> Option<T> {
-        if v.is_empty() { None } else { Some(v[self.below(v.len() as u64) as usize].clone()) }
-    }
-    fn bytes10(&mut self) -> [u8; 10] {
-        let a = self.next().to_le_bytes();
-        let b = self.next().to_le_bytes();
-        [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1]]
-    }
-}
-
-fn toml_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-fn pubkey(seed: u8) -> String {
-    let sk = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
-    base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes())
-}
-
-// ─── the server process ──────────────────────────────────────────────────────
-
-struct ServerProc {
-    root: PathBuf,
-    port: u16,
-    /// The data directory of each op log: a restore starts a new one.
-    data: Vec<PathBuf>,
-    child: Option<Child>,
-    starts: usize,
-}
-
-impl ServerProc {
-    fn new(root: PathBuf) -> ServerProc {
-        std::fs::create_dir_all(&root).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let s = ServerProc { data: vec![root.join("data-0")], root, port, child: None, starts: 0 };
-        s.write_config();
-        s
-    }
-
-    /// Which op log the server is on (bumps with a restore).
-    fn generation(&self) -> usize {
-        self.data.len() - 1
-    }
-
-    fn config(&self) -> PathBuf {
-        self.root.join("chorus.toml")
-    }
-
-    fn db(&self, generation: usize) -> PathBuf {
-        self.data[generation].join("chorus.db")
-    }
-
-    fn write_config(&self) {
-        let toml = format!(
-            "[server]\nlisten = \"127.0.0.1:{port}\"\npublic_url = \"http://127.0.0.1:{port}\"\ndata_dir = \"{data}\"\n\
-             [backup]\ndir = \"{backups}\"\n\
-             [security]\nrate_per_second = 0\nsync_sockets_per_address = 0\nsync_frames_per_second = 0\n",
-            port = self.port,
-            data = toml_path(self.data.last().unwrap()),
-            backups = toml_path(&self.root.join("backups")),
-        );
-        std::fs::write(self.config(), toml).unwrap();
-    }
-
-    fn cli(&self, args: &[&str]) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_chorus-server"))
-            .arg("--config")
-            .arg(self.config())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "chorus-server {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap()
-    }
-
-    fn base(&self) -> String {
-        format!("127.0.0.1:{}", self.port)
-    }
-
-    async fn start(&mut self) {
-        assert!(self.child.is_none());
-        let log = std::fs::File::create(self.root.join(format!("server-{}.log", self.starts))).unwrap();
-        self.starts += 1;
-        let child = Command::new(env!("CARGO_BIN_EXE_chorus-server"))
-            .arg("--config")
-            .arg(self.config())
-            .arg("serve")
-            .env("RUST_LOG", "warn")
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap();
-        self.child = Some(child);
-        let http = reqwest::Client::new();
-        let url = format!("http://{}/api/v1/server", self.base());
-        let end = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Ok(r) = http.get(&url).send().await
-                && r.status().is_success()
-            {
-                return;
-            }
-            assert!(Instant::now() < end, "the server didn't come up (see {})", self.root.display());
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    /// `kill -9` (TerminateProcess on Windows): no graceful shutdown, whatever it was writing.
-    fn kill(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-
-    fn up(&self) -> bool {
-        self.child.is_some()
-    }
-}
-
-impl Drop for ServerProc {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
 
 // ─── devices ─────────────────────────────────────────────────────────────────
 
@@ -254,6 +112,7 @@ impl Dev {
     }
 
     async fn flush(&mut self) {
+        self.engine.now = chorus_server::now_ms();
         let out = self.engine.pump(&self.store);
         self.send(out).await;
     }
@@ -264,7 +123,7 @@ impl Dev {
             self.projector.sync(self.store.visible());
         } else {
             let store = &self.store;
-            self.projector.sync_ids(touched, |id| store.ops.get(id).filter(|o| !store.rejected.contains_key(&o.id)));
+            self.projector.sync_ids(touched, |id| store.shown(id));
         }
         self.projector.projection()
     }
@@ -421,6 +280,7 @@ impl World {
             let welcome = matches!(f, Frame::Welcome { .. });
             let reconcile = matches!(f, Frame::Welcome { reconcile: true, .. });
             let dev = &mut self.devs[d];
+            dev.engine.now = chorus_server::now_ms();
             let out = dev.engine.on_frame(&mut dev.store, f);
             dev.send(out).await;
             if reconcile {
@@ -447,7 +307,7 @@ impl World {
             .store
             .ops
             .values()
-            .flat_map(chorus_core::restore::blob_hashes)
+            .flat_map(|r| chorus_core::restore::blob_hashes(r.op()))
             .filter(|h| dev.files.contains_key(h))
             .collect();
         let line = format!("{}: uploads {} file(s) again after the restore", self.devs[d].name, hashes.len());
@@ -1133,6 +993,15 @@ impl World {
                     self.flush_uploads(d).await;
                 }
             }
+            {
+                let path = self.server.db(self.server.generation());
+                let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+                conn.busy_timeout(Duration::from_secs(5)).unwrap();
+                conn.execute_batch("BEGIN").unwrap();
+                chorus_server::digests::verify(&conn)
+                    .expect("every step: cached digests equal full visibility refolds");
+                conn.execute_batch("COMMIT").unwrap();
+            }
         }
         if !self.server.up() {
             self.server.start().await;
@@ -1150,14 +1019,22 @@ impl World {
         self.server.start().await;
     }
 
-    /// Everyone online until nothing moves: no frames for a while and every outbox empty.
+    /// Everyone online until nothing moves: no frames for a while and every outbox empty. The
+    /// deadline allows for ACCESS.md §2.3's hold cap: a dependent op held with
+    /// `unknown_parent` is retried every 30 s and ends after five tries, so a run that hits one
+    /// needs about 150 s, not 90 (2026-11-29). A seed-1 thread create whose parent was hidden was
+    /// the first; since D-480 a send into a hidden or never-seen destination channel holds the same
+    /// way instead of being refused, so a doubly dependent send waits out the cap too.
     async fn quiesce(&mut self) {
-        let end = Instant::now() + Duration::from_secs(90);
+        let end = Instant::now() + Duration::from_secs(240);
         loop {
             for d in 0..self.devs.len() {
                 self.connect(d).await;
                 if !self.devs[d].uploads_due.is_empty() && self.devs[d].conn.is_some() {
                     self.flush_uploads(d).await;
+                }
+                if !self.devs[d].engine.held.is_empty() && self.devs[d].conn.is_some() {
+                    self.devs[d].flush().await;
                 }
             }
             self.settle(50).await;
@@ -1176,17 +1053,32 @@ impl World {
                     .devs
                     .iter()
                     .map(|d| {
+                        let stuck = |restore| {
+                            d.store
+                                .pending(&BTreeSet::new(), usize::MAX, restore)
+                                .into_iter()
+                                .map(|o| {
+                                    format!(
+                                        "{} {} {} {:?}",
+                                        o.kind,
+                                        o.scope,
+                                        o.entity_id.unwrap_or_default(),
+                                        o.payload
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        };
                         format!(
-                            "{}: connected {}, outbox {}, restoring {}, uploads due {:?}",
+                            "{}: connected {}, outbox {:?}, restoring {:?}, uploads due {:?}",
                             d.name,
                             d.conn.is_some(),
-                            d.store.pending(&BTreeSet::new(), usize::MAX, false).len(),
-                            d.store.pending(&BTreeSet::new(), usize::MAX, true).len(),
+                            stuck(false),
+                            stuck(true),
                             d.uploads_due
                         )
                     })
                     .collect();
-                panic!("seed {}: no quiescence after 90 s\n{}\n{}", self.seed, state.join("\n"), self.tail());
+                panic!("seed {}: no quiescence after 240 s\n{}\n{}", self.seed, state.join("\n"), self.tail());
             }
         }
     }
@@ -1236,7 +1128,19 @@ impl World {
                             })
                         })
                         .collect();
-                    if !foreign.is_empty() {
+                    // A kept chat (D-098) is 404 to a reader whose current front is not one of its
+                    // members, while sync still delivers its messages (visible_message_sql does not
+                    // carry that rule): holding others' messages there is expected, not a leak.
+                    let kept_hidden = {
+                        let conn = open_ro(&self.server.db(self.server.generation()));
+                        let p = chorus_server::api_data::Principal::owner(account);
+                        chorus_server::search_view::CurrentView::new(&conn, &p)
+                            .ok()
+                            .and_then(|mut v| v.kept_chat_visible(&channel).ok())
+                            .map(|visible| !visible)
+                            .unwrap_or(false)
+                    };
+                    if !foreign.is_empty() && !kept_hidden {
                         problems.push(format!("{name}: channel {channel} is 404 but it holds others' {foreign:?}"));
                     }
                     continue;
@@ -1419,6 +1323,12 @@ fn leaks(log: &Path, deliveries: &[&Delivery], account_of: &dyn Fn(usize) -> Str
 fn converged(w: &World) -> Vec<String> {
     let conn = open_ro(&w.server.db(w.server.generation()));
     let mut problems = Vec::new();
+    conn.execute_batch("BEGIN").unwrap();
+    match chorus_server::digests::verify(&conn) {
+        Err(e) => problems.push(format!("cached digests differ from full refolds at quiescence: {e}")),
+        Ok(n) => println!("chaos: verified {n} stored digests at quiescence"),
+    }
+    conn.execute_batch("COMMIT").unwrap();
     for dev in &w.devs {
         let account = &w.accounts[dev.account].id;
         let name = &dev.name;
@@ -1519,7 +1429,8 @@ async fn one_seed(seed: u64, steps: usize) -> Stats {
     // a final re-check of every scope: nothing may need repairing any more
     let repairs: Vec<u64> = w.devs.iter().map(|d| d.engine.repairs).collect();
     for d in 0..w.devs.len() {
-        let frames = w.devs[d].engine.recheck(&w.devs[d].store);
+        let dev = &mut w.devs[d];
+        let frames = dev.engine.recheck(&dev.store);
         w.devs[d].send(frames).await;
     }
     w.quiesce().await;

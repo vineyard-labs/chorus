@@ -29,6 +29,7 @@ schemaless things, and a set of `v_*` views (§6) that pre-join the common quest
 | Trash stamps | For `message`, `post`, `member`, `member_group` and `channel` the reference projection also carries `created_by_account_id` (first create) and `deleted_by_account_id` (latest delete, cleared on restore), plus `deleted_by_member_id` (the delete op's acting `member_id`, null when none was named; cleared on restore; projection v6) for Trash's "Deleted by". Only those two accounts may restore (`core::restore::allowed`, D-053). |
 | Space owner and members | The reference projection stamps `space` rows with `created_by_account_id` as well: the creator, which is the server's `space.owner_account_id`. Who is in a space is the `space_member` **set** (`space.join`/`space.leave`, keyed `<space>|{"account_id":…}`); `space_member` rows carry only the role from `space.set_role` and never `exists`. A role counts while the join is present, else it is `member` (perms.rs). Since projection v5. Since v8 (D-133) the projection also has `space_permission` rows keyed `<space>|<target_type>|<target_id>` (`{allow, deny}`, like `channel_permission`'s `<channel>|…`) and `space_sharing` rows keyed `<space>|<account>` (`{member_names?, fronts?, fronts_delay_min?}`, only the keys ever written; absent = default). The server's `space_member.joined_at` has no core counterpart (the server filters history before sending). |
 | LWW clocks | Tables with field-level last-writer-wins carry `clocks` JSON: `{"name": "<hlc>", ...}`. Only the merge code reads it. |
+| Special-field winners | `space.roles`, `space_member.role` and `highlight.sort_key` are written one op at a time by the live projector, so their rows also carry the winning op's clock and id (`roles_hlc`/`roles_op`, `role_hlc`/`role_op`, `sort_hlc`/`sort_op`; migration 0028, provisional). An op wins when its `(HLC, op id)` beats the pair — the greatest HLC, and on an equal HLC the smallest op id, as `model::dedupe` + `lww::Clocks::wins` fold them. Kept so the projector never scans the log; the migration backfilled them once. |
 | HLC | String `"<physical_ms, 12 hex>-<counter, 4 hex>-<device short_id, 8 hex>"`, zero-padded, e.g. `"01a0c27d1e3f-0003-a1b2c3d4"`; plain string comparison = HLC order. See SYNC.md §3. |
 | Rich text | `text` (plain UTF-8) + `entities` JSON array `[{"type":"bold","offset":0,"length":5}, ...]`. Offsets/lengths are in **UTF-16 code units** (Telegram-compatible; what Android and JS use natively). Posts and journal entries may also carry `{"type":"heading","level":1|2,"offset","length"}` over one whole line (markup `# ` / `## `, D-134); `validate_new` refuses it on messages, at other levels, or over part of a line, and chat keeps `# ` literal. Renderers and `to_markup` drop entity types they don't know (`Rich::lenient`) instead of failing the text. |
 | Names | snake_case, singular table names. |
@@ -74,13 +75,48 @@ Rules:
 
 - Ops are never updated except `status`. Never deleted except by an explicit purge from the
   server CLI only (`chorus-server purge`, `purge.rs`; logged to `data/purge.log`): it rewrites
-  the payloads of purged ops to `{"purged":true}` and keeps their ids, so sync digests don't
-  change. Core treats such an op as opaque (`op::is_purged`): stored, never projected, on the
-  server and on every device that receives it. Apps cannot purge (D-053).
+  the payloads of purged ops to `{"purged":true}` plus the structural fields it must keep
+  (`data_locations::TOMBSTONE_KEYS`: `channel_id`, `reply_to`, `visibility`, `thread_id`,
+  `parent_message_id`, `space_id` - where the content was and who could see it, never text, names,
+  notes or attachment ids; `visibility` keeps its mode alone, and a message that omitted it keeps
+  the public default) and keeps their ids, so plain digests retain
+  those ids. Filtered per-account digests can change when projections disappear; their cache is
+  cleared with the purge. Core treats such an op as opaque (`op::is_purged`): stored, never projected, on the
+  server and on every device that receives it, and a device may not send one (`op::validate_new`).
+  Apps cannot purge (D-053). Everything else that
+  can hold the target's content is declared in `data_locations.rs` (D-443, D-457) and erased in
+  the same transaction; the file is then rewritten so its free pages keep nothing.
+- A new table, or a new text/blob column on a table that is not a projection, must be declared in
+  `crates/chorus-server/src/data_locations.rs` (content, or plain with a reason, and its purge
+  rule); `the_schema_holds_no_unregistered_user_content` fails until it is.
 - Unknown `kind` or newer `v` from a newer client: stored and forwarded, projection skips it
   (forward compatibility). Older `v` is upcast in `chorus-core` before projection.
 - `rejected` ops (permission/validation failure) stay in the log for debugging, are sent back to
   the originating device with a reason, and are never forwarded.
+
+### Derived scope digests (migration 0026, D-164/G3; use order in 0027)
+
+`scope_digest(scope, account_id, window_at, used_at, op_count, xor, at_seq)`, primary key
+`(scope, account_id, window_at)` `WITHOUT ROWID`. `xor` is a 16-byte blob, `op_count` the
+nonnegative readable applied-op count, and `at_seq` the scope's last log seq represented
+(including hidden ops). This table is disposable: a missing/stale row causes a full visibility
+refold. A writer fills it lazily; read-only snapshots can use it or refold without writing. Ingest
+advances warmed rows inside its projection savepoint; changes to older visibility invalidate space
+rows (SYNC §6.4). `window_at` is `i64::MIN` for full replicas; a pair can additionally keep up to
+four D-075 cutoffs. `used_at` (migration 0027) is a per-pair use counter: a fill and a windowed hit
+bump it, an ordinary append leaves it alone, and storing a fifth cutoff evicts the pair's row with
+the smallest `used_at`. The full row is never evicted by window rows. Appends update each row
+with the same visibility and window rules as catch-up. Rebuild clears it rather than refilling it; restore verification permits
+that empty cache, and restore and purge explicitly clear it. It contains no new authoritative data.
+The migration also indexes `op`'s `$.target_id` references and thread parent ids, so detecting a
+late send does not walk history on the ordinary append path.
+
+`server_meta.digest_visibility_version` is an opaque transactional counter for snapshot
+catch-up (missing means zero). The same older-visibility invalidation cases advance it even
+when no digest row is warm; clearing the derived table advances it too. A read snapshot's
+unchanged counter lets the writer seed a missing row from its digest plus the complete new
+tail, without a writer-held history refold. The counter rolls back with the accepting savepoint;
+it changes no op, visibility rule, or wire field.
 
 ### 2.1 Op envelope (wire + core type)
 
@@ -106,6 +142,12 @@ Rules:
 The server adds `seq`, `account_id`, `device_id` (from the authenticated session — never trusted
 from the payload), `occurred_at`, `received_at`.
 
+D-488 reserves the optional top-level `server_auth` field for future stored and relayed evidence.
+Phase 1 fixes its [representation and canonical bytes](RESTORE_AUTH.md#2-canonical-message).
+The evidence binds the signing suite and final fields, including the two server times and original
+`seen_seq`. D-489 defines ML-DSA-65 as the first suite.
+The new local `seq` and receipt are outside those bytes. The current Op and SQL schema are unchanged.
+
 ### 2.2 Payload rules
 
 `op::validate_new` (core, run by every client when creating an op and by the server at ingest)
@@ -121,7 +163,9 @@ account's message can't make a renderer slice out of range),
 up to 21 600; D-132: a channel's `special` is `handover`/`notes` on a text channel, a message's
 `handover` only on `message.send` with `deliver` `now`/`next_switch` and an optional 1–30 item
 checklist, `handover.ack`/`checklist.set` a `message_id` equal to their entity, a `member_id`, and
-for a tick an `item_id` and a boolean `done`). A test compares `FIELD_RULES` with the SQL
+for a tick an `item_id` and a boolean `done`; `message.edit`/`delete`/`restore`/`pin`/`unpin` a
+`message_id`, when they carry one, equal to their entity, the message the projector changes, so no
+check can judge a different message than the op changes). A test compares `FIELD_RULES` with the SQL
 schema, so a migration that adds a constraint must add its rule. The rules apply to **new** ops
 only: projection (`model::apply_op`, the server's rebuild) and restore pushes use the structural
 `op::validate`, so an op stored before a rule existed keeps projecting exactly as before.
@@ -198,7 +242,7 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | `front.change` | `{action, ...}`; independent presence, Resume or own-history controls, with optional `effective_at`/`history_only` on presence (FRONTS.md) | TL + write-ordered controls |
 | `space.create` / `space.set` / `space.delete` | | LWW-F |
 | `space.join` / `space.leave` / `space.set_role` | `{account_id, role}` | SET / LWW-F |
-| `channel.create` / `channel.set` / `channel.archive` / `channel.delete` / `channel.restore` | `special?: handover or notes` is create-only (D-132): only in an `internal` space, by its owner, one live channel of each per space (§4.5) | LWW-F |
+| `channel.create` / `channel.set` / `channel.archive` / `channel.delete` / `channel.restore` | `special?: handover or notes` is create-only (D-132): only in an `internal` space, by its owner, one live channel of each per space (§4.5). D-271: outside an internal space an archived or deleted channel, every thread under it, and a thread whose parent message is gone take no `message.send`/`forward`/`edit` or `reaction.*` (acked `chat_read_only`) | LWW-F |
 | `handover.ack` | `{message_id, member_id}` — entity = the handover message (`message_id` repeats it); in its `space:` scope; the system's own live member took it (D-132, §4.5) | LWW per (message, member) on `acked_at` |
 | `checklist.set` | `{message_id, item_id, done: bool, member_id}` — entity = the handover message; `item_id` is one of its checklist's (D-132, §4.5) | LWW per (message, item) |
 | `channel.set_permission` | `{target_type: role or account, target_id, allow:[…], deny:[…]}`; lists of channel permissions (§4.4; not `invite`/`history`) | LWW-F per (channel, target) |
@@ -206,7 +250,7 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | `space.set_sharing` | `{member_names?: bool, fronts?: bool, fronts_delay_min?: 0–1440}`; entity is the space; what the **writing** account shares there, keyed (space, author) so an account only sets its own; shared spaces only, members only (D-133) | LWW-F per (space, account, field) |
 | `space.set_roles` | custom roles for shared spaces `{roles:[{id,name,color,perms}]}` | LWW-F |
 | `message.send` | `{channel_id, authors:[member_id], text, entities, segments?:[{offset,length,authors}], reply_to?, quote?, forward?, cw?, visibility?, attachments?:[attachment_id], sent_offline:bool, poll?:{question?, options:[{id,text}], multiple, closes_at?}, handover?:{deliver: now or next_switch, checklist?:[{id,text}]}}`; segment offsets/lengths are UTF-16. `poll` is fixed at creation (edits may not carry it; POLLS.md). `handover` (D-132, §4.5) only on `message.send`, only in the `handover` channel, fixed at sending; 1–30 checklist items, ids 1–16 and text 1–200 characters, ids unique. `quote` is a single `{message_id,offset,length,text}` or a bundle `{items:[snapshot]}` (D-048). | APP |
-| `message.edit` | `{message_id, text, entities, segments?, cw?}` → new revision; supply updated segments when editing text so attribution and offsets stay aligned (D-045); structural fields (`channel_id`, `visibility`, `reply_to`, `quote`, `forward_*`, `poll`…) and managed columns in the payload are ignored (D-123) | APP (latest HLC shown) |
+| `message.edit` | `{message_id, text, entities, segments?, cw?}` → new revision; supply updated segments when editing text so attribution and offsets stay aligned (D-045); structural fields (`channel_id`, `visibility`, `reply_to`, `quote`, `forward_*`, `poll`…), `authors` and `attachments` (D-227: sealed fields bind them) and managed columns in the payload are ignored (D-123) | APP (latest HLC shown) |
 | `message.delete` / `message.restore` | `{message_id}` — restore clears `deleted_at` with a newer HLC | LWW-F |
 | `message.forward` | `{channel_id, authors, text, entities, forward_of_id, forward_snapshot:[{message_id, channel_name?, authors, text, entities, offset?, length?, occurred_at}]}` → a new message with source snapshots captured by the sending client (D-048) | APP |
 | `*.restore` | `post.restore`, `member.restore`, `group.restore`, `space.restore` — same rule as messages | LWW-F |
@@ -454,12 +498,15 @@ CREATE TABLE space (
   owner_account_id TEXT NOT NULL,
   name TEXT, icon TEXT, color TEXT, description TEXT,
   settings TEXT NOT NULL DEFAULT '{}',
+  roles TEXT NOT NULL DEFAULT '[]',        -- `space.set_roles`
+  roles_hlc TEXT, roles_op TEXT,          -- 0028 (provisional): the op that won `roles`
   created_at INTEGER NOT NULL, deleted_at INTEGER, clocks TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE space_member (
   space_id TEXT NOT NULL, account_id TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('owner','admin','member','read_only')),
+  role_hlc TEXT, role_op TEXT, -- 0028 (provisional): the `space.set_role` op that won `role`
   joined_hlc TEXT, left_hlc TEXT,
   is_present INTEGER GENERATED ALWAYS AS (joined_hlc IS NOT NULL AND (left_hlc IS NULL OR joined_hlc > left_hlc)) STORED,
   joined_at INTEGER,          -- D-133 (0024, server only): received_at of the earliest join after the latest leave
@@ -626,12 +673,63 @@ CREATE TABLE blob (
   is_complete INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE blob_holder (                        -- sent a stored blob's bytes again (D-119)
+CREATE TABLE blob_holder (                        -- sent a stored blob's bytes again (D-119); completed holders only
   hash TEXT NOT NULL, account_id TEXT NOT NULL,
   received INTEGER NOT NULL DEFAULT 0, matches INTEGER NOT NULL DEFAULT 1,
   is_complete INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (hash, account_id)
 );
+
+-- In-progress uploads belong to one account (migration 0035; D1 review finding 3; R5 Group A):
+-- `blob` is shared by hash once a file is complete (D-119), but every in-progress upload — whether
+-- the hash is absent or already stored privately by another account — stages in `blob_upload` with
+-- its own offset, part file (`<hash>.<account>.part`), state (`receiving` / `verified` / `renamed`)
+-- and quota reservation. The first finished upload becomes the `blob` row; a later one becomes a
+-- completed `blob_holder` of it.
+CREATE TABLE blob_upload (
+  hash TEXT NOT NULL, account_id TEXT NOT NULL,
+  size INTEGER NOT NULL, mime TEXT NOT NULL,
+  received INTEGER NOT NULL DEFAULT 0,
+  stored_at INTEGER NOT NULL,                     -- last chunk received; expiry counts from it
+  legacy INTEGER NOT NULL DEFAULT 0,              -- 1: kept from a pre-0030 `blob` row; its part may
+                                                  -- still be `<hash>.part`, adopted on first touch
+  state TEXT NOT NULL DEFAULT 'receiving',        -- 'receiving' | 'verified' | 'renamed'
+  PRIMARY KEY (hash, account_id)
+);
+
+-- A verified upload's rename into the shared path is attributed before it happens (migration 0037,
+-- review round 2 Sol-1): a crash between the rename and the `blob` row leaves this record, and only
+-- its account may finish the promotion. A record whose `blob` row exists is stale. One exception
+-- (D-455): an account whose own part has just been hash-checked takes the record over when no `blob`
+-- row exists, because its bytes are the same file - the answer then matches an absent hash instead
+-- of a 409 that leaks another account's state.
+CREATE TABLE blob_promotion (
+  hash TEXT PRIMARY KEY, account_id TEXT NOT NULL,
+  size INTEGER NOT NULL, mime TEXT NOT NULL, at INTEGER NOT NULL
+);
+
+-- Part files (and orphaned/purged unpromoted destinations, `name = <hash>`) whose row is gone but
+-- whose unlink failed (migration 0038, Sol-7, R5 Group B/C): a purge or orphan-promotion repair
+-- records them in the commit that deletes the rows, a part made redundant is recorded in the
+-- promotion commit, and the expiry sweep retries them. Only a file name beside the hash's stored
+-- path; a destination entry (`name = <hash>`) is only unlinked when no `blob` or `blob_promotion`
+-- row owns the hash.
+CREATE TABLE blob_cleanup (
+  hash TEXT NOT NULL, account_id TEXT NOT NULL,
+  name TEXT NOT NULL,                             -- `<hash>.<account>.part`, `<hash>.part`, or `<hash>`
+  at INTEGER NOT NULL,
+  PRIMARY KEY (hash, account_id, name)
+);
+
+-- One probe answers "what state is this upload in" for HEAD, PUT, settle, expiry, startup and purge
+-- (D1 round 6, D-443): the row, its part (`receiving`), a complete part (`verify`), the destination
+-- under this account's attribution (`finish the rename`), or nothing recoverable (`retire`). A
+-- filesystem error is never "nothing to recover": the row, the attribution and the files stay and
+-- the next sweep retries. A retire or a hash mismatch deletes the attribution in the commit that
+-- records every file in `blob_cleanup`, then unlinks, then deletes the row - so no crash can leave
+-- a stale destination looking like a finished rename. Suspension and a lowered quota never drop a
+-- complete or verified upload: it waits (`state = 'verified' | 'renamed'`) and finishes after the
+-- resume or the raise.
 
 CREATE TABLE attachment (
   id TEXT PRIMARY KEY, account_id TEXT NOT NULL,
@@ -640,6 +738,20 @@ CREATE TABLE attachment (
   waveform TEXT,                                  -- reserved for voice (L1)
   thumb_blob_hash TEXT, alt_text TEXT, is_spoiler INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL, clocks TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE account_operator (                    -- D-167: server state, never an op
+  account_id TEXT PRIMARY KEY,
+  suspended_at INTEGER,                            -- NULL = may write; else when suspended
+  suspend_reason TEXT NOT NULL DEFAULT '',
+  quota_bytes INTEGER,                             -- NULL = [limits] blob_quota_mb; 0 = no limit
+  quota_set_at INTEGER
+);
+
+CREATE TABLE operator_log (                        -- what the operator did, kept with the data
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+  account_id TEXT NOT NULL, action TEXT NOT NULL,  -- suspend | resume | quota
+  detail TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE item_attachment (
@@ -684,7 +796,8 @@ CREATE TABLE post_revision (post_id TEXT NOT NULL, rev INTEGER NOT NULL, title T
 
 CREATE TABLE highlight (
   profile_member_id TEXT NOT NULL, post_id TEXT NOT NULL,
-  added_by_member TEXT NOT NULL, sort_key TEXT,
+  added_by_member TEXT, sort_key TEXT,
+  sort_hlc TEXT, sort_op TEXT,   -- 0028 (provisional): the `highlight.reorder` op that won `sort_key`
   added_hlc TEXT, removed_hlc TEXT,
   is_present INTEGER GENERATED ALWAYS AS (added_hlc IS NOT NULL AND (removed_hlc IS NULL OR added_hlc > removed_hlc)) STORED,
   PRIMARY KEY (profile_member_id, post_id)
@@ -752,6 +865,11 @@ CREATE TABLE notification (                        -- server-side delivery queue
   delivered_at INTEGER, collapsed_into TEXT, cancelled_at INTEGER
 );
 CREATE INDEX notification_due ON notification(due_at) WHERE delivered_at IS NULL AND cancelled_at IS NULL;
+CREATE INDEX notification_recipient_kind_delivered ON notification(recipient_account_id, kind, delivered_at);
+-- 0031 (NOTES, "Notifier cost and history size"): sent_today/1 counts one follower's switch
+-- notifications delivered in the last day once per reveal, and the two inbox reads
+-- (notifier::list_for, switch_items) read one recipient's by time; without this index each is a
+-- full scan of the whole delivery history, so the tick's cost with work due grew with history.
 
 -- Follower-visible front state (NOTIFICATIONS.md §5). What a follower may know, and since when.
 CREATE TABLE follower_front_view (
@@ -814,6 +932,28 @@ CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- schema
 
 Message-only extra modes: `{"mode":"members","member_ids":[…]}` (soft in-system),
 `{"mode":"system_only"}` (aside in a shared space).
+
+### 4.1a Operator powers (migration 0034, D-167)
+
+`account_operator` and `operator_log` are **server state, not ops**: neither may change anything
+an account's followers can see, and neither is derived from the log, so a rebuild leaves them
+alone and a backup/restore keeps them. One row per account that was ever acted on.
+
+- **Suspension** is `suspended_at` (NULL = may write) plus a reason. Reads and exports are
+  untouched. Every write is refused: ops with a held ack (`suspended`, `retry_after_ms`, SYNC §6.3)
+  so a device keeps them and sends them again; REST writes with `403 suspended`; uploads with
+  `403 suspended`; a new sign-in with `403 suspended`. Signing a device out, revoking an API token
+  and exporting stay possible (they only remove access or hand the account its own data).
+- **Quota** is `quota_bytes` (NULL = the `[limits] blob_quota_mb` default, 0 = no limit per
+  account). What it counts, per account: **the files it stores**, which is `blob.size` where
+  `blob.uploaded_by` is the account and `is_complete`, plus `blob.size` for rows in `blob_holder`
+  with `is_complete` that it did not upload. A file it can merely read (a friend's avatar, an
+  attachment in a channel it can see) is not counted; a file it re-sent to prove it holds it
+  (D-119) is, so a second account cannot use the first account's bytes as unlimited storage.
+  Incomplete uploads are not counted (an abandoned partial must not block the account forever);
+  the first chunk is refused when `use + total` would exceed the quota, and the completing chunk
+  is checked again. A lowered quota never deletes or hides anything: it only refuses the next
+  upload. `chorus-server account show` prints the use, the file count and the quota.
 
 ### 4.2 Front entry JSON
 
@@ -903,7 +1043,7 @@ for what they carry; `message.pin`/`unpin` need `pin`;
 other `message.*` need `view` on your own message and `manage` on someone else's, except
 `message.edit`, which only the message's author may send (D-073); `reaction.*`
 needs `react`; `read.*` needs `view`. Outside the internal space, a channel whose `member_ids`
-name some of the author account's members is a private chat (D-098, `perms::kept_to`; a thread
+name some of the author account's members is a private chat (D-098, `perms::kept_answer`; a thread
 uses its parent's channel): that account's `message.send`/`forward`, edit segments and
 `reaction.*` may only speak as those members; `member_ids` may only name members of accounts in
 the space; and a `channel.set` or repeated `channel.create` against an existing channel may change only the author account's own entries in it. Existing channels keep their create-only structural fields (`space_id`, `kind`, `parent_message_id`); ingest checks their stored scope rather than trusting the incoming scope. This

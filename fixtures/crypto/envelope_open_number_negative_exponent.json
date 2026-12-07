@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"JYHf9Bj5dMEzvO6Kqa4WJlbG7xB-B3vNmH_M6BB9agNq-pEGXObom8lAD7x1nnRo\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "serde_json divides 224 by the double nearest 10^25, which is not exact, so this opens one ulp below the nearest double to 2.24e-23",
+  "expect": 2.2399999999999998e-23,
+  "fn": "seal_open"
+}

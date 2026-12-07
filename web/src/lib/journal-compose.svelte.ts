@@ -3,6 +3,11 @@
 import type { Audience } from './profile-audience';
 import type { JournalDraft } from './journal-draft';
 
+/** The parent post's account; the warning names it by the handle in the known follows (D-440). */
+export interface ReplyTarget {
+  accountId: string;
+}
+
 export interface ComposeOptions {
   kind?: JournalDraft['kind'];
   /** a post to quote (Quote on a card) */
@@ -11,8 +16,10 @@ export interface ComposeOptions {
   replyTo?: string;
   /** "Replying to …" as the thread page names it */
   replyNames?: string;
-  /** a reply's starting audience (another account's post starts server-wide) */
-  replyVisibility?: 'private' | 'followers' | 'server';
+  /** a reply's starting audience (D-440: mapped from the parent post's audience) */
+  replyAudience?: Audience;
+  /** parent post's account when replying to another account's post (for the visibility warning) */
+  replyTarget?: ReplyTarget | null;
   author?: string;
   audience?: Audience;
   /** opened from an inline box (its expand button): closing hands the draft back to it without asking */

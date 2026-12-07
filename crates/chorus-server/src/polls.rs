@@ -6,9 +6,10 @@ use std::collections::HashMap;
 
 use chorus_core::op::Op;
 use chorus_core::poll::{self, Poll};
-use chorus_core::sync::AckResult;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+
+use crate::perms::WriteDenial;
 
 /// A poll's parent and where its totals are published.
 struct Parent {
@@ -21,33 +22,60 @@ struct Parent {
     scope: String,
 }
 
-fn parent(conn: &Connection, id: &str) -> anyhow::Result<Option<Parent>> {
-    let message: Option<(String, String, String, String)> = conn
-        .prepare_cached(
-            "SELECT m.poll, m.account_id, m.channel_id, c.space_id FROM message m JOIN channel c ON c.id = m.channel_id
-             WHERE m.id = ?1 AND m.poll IS NOT NULL",
-        )?
-        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .optional()?;
-    let early: Option<i64> = conn
-        .prepare_cached("SELECT closed_at FROM poll_close WHERE poll_id = ?1")?
-        .query_row([id], |r| r.get(0))
-        .optional()?;
-    if let Some((def, author, channel, space)) = message {
-        let Some(poll) = definition(&def) else { return Ok(None) };
-        let closed_at = poll::closed_at(&poll, early);
-        return Ok(Some(Parent { poll, closed_at, author, channel: Some(channel), scope: format!("space:{space}") }));
+/// Which parent table(s) a poll op may resolve against: `post.poll_close` searches ONLY posts,
+/// `message.poll_close` searches ONLY messages, and `poll.vote` / `poll.nudge` / `recount` search
+/// either (Wave 11 Opus p5 M1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PollParentKind {
+    Any,
+    Message,
+    Post,
+}
+
+fn parent(conn: &Connection, id: &str, kind: PollParentKind) -> anyhow::Result<Option<Parent>> {
+    let early = || -> anyhow::Result<Option<i64>> {
+        Ok(conn
+            .prepare_cached("SELECT closed_at FROM poll_close WHERE poll_id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?)
+    };
+    if kind != PollParentKind::Post {
+        // A damaged parent channel (no space, or a row G0 refuses) is no poll at all: the answer is the
+        // unknown-poll hold, never a decode error on the NULL `space_id` (1a review r4 high 6).
+        let message: Option<(String, String, String, String)> = conn
+            .prepare_cached(&format!(
+                "SELECT m.poll, m.account_id, m.channel_id, c.space_id FROM message m JOIN channel c ON c.id = m.channel_id
+                 WHERE m.id = ?1 AND m.poll IS NOT NULL AND c.space_id IS NOT NULL AND c.space_id <> ''
+                   AND {}",
+                crate::visibility::message_row_shape_sql("m")
+            ))?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .optional()?;
+        if let Some((def, author, channel, space)) = message {
+            let Some(poll) = definition(&def) else { return Ok(None) };
+            let closed_at = poll::closed_at(&poll, early()?);
+            return Ok(Some(Parent {
+                poll,
+                closed_at,
+                author,
+                channel: Some(channel),
+                scope: format!("space:{space}"),
+            }));
+        }
     }
-    let post: Option<(String, String)> = conn
-        .prepare_cached("SELECT poll, account_id FROM post WHERE id = ?1 AND poll IS NOT NULL")?
-        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    Ok(post.and_then(|(def, author)| {
-        let poll = definition(&def)?;
-        let scope = format!("account:{author}");
-        let closed_at = poll::closed_at(&poll, early);
-        Some(Parent { poll, closed_at, author, channel: None, scope })
-    }))
+    if kind != PollParentKind::Message {
+        let post: Option<(String, String)> = conn
+            .prepare_cached("SELECT poll, account_id FROM post WHERE id = ?1 AND poll IS NOT NULL")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((def, author)) = post {
+            let Some(poll) = definition(&def) else { return Ok(None) };
+            let scope = format!("account:{author}");
+            let closed_at = poll::closed_at(&poll, early()?);
+            return Ok(Some(Parent { poll, closed_at, author, channel: None, scope }));
+        }
+    }
+    Ok(None)
 }
 
 fn definition(stored: &str) -> Option<Poll> {
@@ -56,25 +84,139 @@ fn definition(stored: &str) -> Option<Poll> {
 
 /// Whether `account` may read the poll's parent now (the same rule as reading it).
 fn can_read(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyhow::Result<bool> {
-    let sql = if parent.channel.is_some() {
-        format!(
-            "SELECT EXISTS(SELECT 1 FROM message m JOIN channel c ON c.id = m.channel_id
-               WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
-                 AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:'||c.space_id)
-                 AND (m.account_id = ?2 OR {}))",
-            crate::visibility::visible_message_sql("?2")
-        )
-    } else {
-        format!(
-            "SELECT EXISTS(SELECT 1 FROM post p WHERE p.id = ?1 AND p.deleted_at IS NULL AND {})",
-            crate::posts::readable_sql("?2")
-        )
-    };
+    readable(conn, account, id, parent.channel.is_some())
+}
+
+/// Whether `account` may read message (`is_message`) or post `id` now, poll or not.
+///
+/// For a message written by `account` itself, the author is exempt from the message's own audience
+/// and the join-history floor, never from root `view` and the thread chain (review r3 high 2;
+/// Wave 11 Hydrogen Finding 4): a member who lost `view` on the channel cannot read it here either.
+fn readable(conn: &Connection, account: &str, id: &str, is_message: bool) -> anyhow::Result<bool> {
+    if is_message {
+        let row: Option<(String, Option<String>)> = conn
+            .prepare_cached(&format!(
+                "SELECT m.channel_id, m.account_id FROM message m JOIN channel c ON c.id = m.channel_id
+                   WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND {}
+                     AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:'||c.space_id)
+                     AND ((m.account_id = ?2 AND {}) OR {})",
+                crate::visibility::message_row_shape_sql("m"),
+                crate::visibility::live_channel_sql("m.channel_id"),
+                crate::visibility::visible_message_sql("?2")
+            ))?
+            .query_row(params![id, account], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        return match row {
+            Some((channel, Some(owner))) if owner == account => {
+                Ok(crate::visibility::channel_visible(conn, account, &channel)?)
+            }
+            Some(_) => Ok(true),
+            None => Ok(false),
+        };
+    }
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM post p WHERE p.id = ?1 AND p.deleted_at IS NULL AND {})",
+        crate::posts::readable_sql("?2")
+    );
     Ok(conn.prepare_cached(&sql)?.query_row(params![id, account], |r| r.get(0))?)
+}
+
+/// Whether `account` may vote or nudge on the poll now: delegates directly to [`can_read`] /
+/// [`readable`], which enforces `visibility::channel_visible` for the author's own messages too.
+fn can_act(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyhow::Result<bool> {
+    can_read(conn, account, id, parent)
+}
+
+/// A poll the caller cannot read answers as an unknown one (`ACCESS.md` §2.3: `poll.*` is
+/// `account:`-scoped, so the never-seen answer is the unknown-poll hold for anyone; review r2
+/// finding 2). Only its author, who lost `view` on a channel-backed message poll, is refused with
+/// the permission text (D-453); an author's own soft-deleted post has no channel and returns the
+/// same retryable hold as the reference (Wave 11 Opus p5 M2).
+fn unreadable(parent: &Parent, author: &str) -> (String, bool) {
+    if parent.author == author && parent.channel.is_some() {
+        ("you don't have the view permission in this channel".into(), false)
+    } else {
+        ("that poll isn't here yet".into(), true)
+    }
 }
 
 fn closed(parent: &Parent, now: i64) -> bool {
     parent.closed_at.is_some_and(|t| now >= t)
+}
+
+/// Why `parent(conn, id, kind)` returned `None`: permanent `"no such poll"` when a message or post
+/// of the expected `kind` that the caller can read has no poll, permanent
+/// `"you don't have the view permission in this channel"` when it is the caller's own message in a
+/// healthy channel they can no longer view (G2 before G8, matching [`unreadable`] and the
+/// reference), permanent `"that poll was erased"` when its creating op of the expected `kind` was
+/// purged and `author` may be told (D-443, round 6 finding 3), or retryable
+/// `"that poll isn't here yet"` otherwise: a target that has not arrived yet, a wrong-kind target
+/// (e.g., `post.poll_close` naming a message id, Wave 11 Opus p5 M1), and, the same answer, any
+/// row another caller cannot read (`ACCESS.md` §2.3; review r2 finding 4). `poll.*` is
+/// `account:`-scoped, so a stranger can send it: a permanent refusal for a row it cannot read
+/// would tell it the id is a message or post somewhere. Who is told a poll was erased is
+/// `visibility::erased_*_told` alone (its author only, as for every other write; review r2
+/// finding 5), so the text is not an existence or author oracle.
+fn missing_parent_reason(
+    conn: &Connection,
+    author: &str,
+    id: &str,
+    kind: PollParentKind,
+) -> anyhow::Result<(&'static str, bool)> {
+    // a damaged message row is no row at all (D-446 G0; review r3 high 6)
+    let row: Option<(bool, Option<String>)> = match kind {
+        PollParentKind::Any => conn
+            .prepare_cached(&format!(
+                "SELECT 1, m.account_id FROM message m WHERE m.id = ?1 AND {}
+                 UNION ALL
+                 SELECT 0, p.account_id FROM post p WHERE p.id = ?1
+                 LIMIT 1",
+                crate::visibility::message_row_shape_sql("m")
+            ))?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?,
+        PollParentKind::Message => conn
+            .prepare_cached(&format!(
+                "SELECT 1, m.account_id FROM message m WHERE m.id = ?1 AND {} LIMIT 1",
+                crate::visibility::message_row_shape_sql("m")
+            ))?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?,
+        PollParentKind::Post => conn
+            .prepare_cached("SELECT 0, p.account_id FROM post p WHERE p.id = ?1 LIMIT 1")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?,
+    };
+    if let Some((is_message, row_author)) = row {
+        if readable(conn, author, id, is_message)? {
+            return Ok(("no such poll", false));
+        }
+        if is_message && row_author.as_deref() == Some(author) {
+            // A damaged parent channel (NULL/missing space_id, review r4 high 6) fails closed as
+            // unknown via the D-443 channel/space choke points; a healthy channel the author can no
+            // longer view answers with G2's `view` refusal before G8's `"no such poll"`.
+            let channel: Option<String> = conn
+                .prepare_cached(&format!("SELECT {}", crate::visibility::message_channel_sql("?1")))?
+                .query_row([id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            if let Some(cid) = channel.filter(|s| !s.is_empty())
+                && crate::ancestry::channel_space(conn, &cid)?.is_some()
+            {
+                return Ok(("you don't have the view permission in this channel", false));
+            }
+        }
+        return Ok(("that poll isn't here yet", true));
+    }
+    let erased = match kind {
+        PollParentKind::Any => crate::visibility::erased_target_told(conn, author, id)?,
+        PollParentKind::Message => crate::visibility::erased_message_told(conn, author, id)?,
+        PollParentKind::Post => crate::visibility::erased_post_told(conn, author, id)?,
+    };
+    if erased == Some(true) {
+        return Ok(("that poll was erased", false));
+    }
+    Ok(("that poll isn't here yet", true))
 }
 
 /// Why a live `poll.vote` from `author` is refused, if it is. `Err` with `retry` for a parent the
@@ -92,11 +234,12 @@ pub fn vote_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow:
         return Ok(Some(("a vote must be cast as one of your own members".into(), false)));
     }
     let id = o.entity().unwrap_or_default();
-    let Some(parent) = parent(conn, id)? else {
-        return Ok(Some(("that poll isn't here yet".into(), true)));
+    let Some(parent) = parent(conn, id, PollParentKind::Any)? else {
+        let (why, early) = missing_parent_reason(conn, author, id, PollParentKind::Any)?;
+        return Ok(Some((why.into(), early)));
     };
-    if !can_read(conn, author, id, &parent)? {
-        return Ok(Some(("you can't vote on a poll you can't read".into(), false)));
+    if !can_act(conn, author, id, &parent)? {
+        return Ok(Some(unreadable(&parent, author)));
     }
     if closed(&parent, now) {
         return Ok(Some(("this poll has closed".into(), false)));
@@ -109,12 +252,21 @@ pub fn vote_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow:
 /// parent's author account closes it, in the parent's scope (D-136). `retry` for a parent the
 /// server hasn't seen yet.
 pub fn close_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<(String, bool)>> {
-    if !matches!(o.kind.as_str(), "message.poll_close" | "post.poll_close") {
-        return Ok(None);
-    }
-    let Some(parent) = parent(conn, o.entity().unwrap_or_default())? else {
-        return Ok(Some(("that poll isn't here yet".into(), true)));
+    let kind = match o.kind.as_str() {
+        "message.poll_close" => PollParentKind::Message,
+        "post.poll_close" => PollParentKind::Post,
+        _ => return Ok(None),
     };
+    let id = o.entity().unwrap_or_default();
+    let Some(parent) = parent(conn, id, kind)? else {
+        let (why, early) = missing_parent_reason(conn, author, id, kind)?;
+        return Ok(Some((why.into(), early)));
+    };
+    // Readability first (round 7; the same rule vote and nudge use): a poll the caller cannot read
+    // answers as an unknown one, so authorship is never an existence oracle (`ACCESS.md` §2.3).
+    if !can_act(conn, author, id, &parent)? {
+        return Ok(Some(unreadable(&parent, author)));
+    }
     if parent.author != author {
         return Ok(Some(("only the poll's author can close it".into(), false)));
     }
@@ -128,22 +280,38 @@ pub fn close_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
 /// Why a live `poll.nudge` is refused (D-136): it names our own live members, on an open poll our
 /// account can read, each not nudged here in the last 4 hours and within the account's hourly cap.
 /// The two limits say when to come back. A member who has voted isn't refused: the nudge just
-/// doesn't ring for them (`activity.rs`).
-pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow::Result<Option<AckResult>> {
+/// doesn't ring for them (`activity.rs`). Its `unknown_parent` hold goes through
+/// [`crate::perms::WriteDenial::hold`] and its permanent refusals through
+/// [`crate::perms::WriteDenial::live_if`] (`ACCESS.md` §2.2, site `PollNudge`), which read the mode:
+/// a restored nudge was judged when first written, so a poll closed since, a member archived since
+/// or a poll its author can no longer read must not refuse it (round 9, review r8 high 1).
+pub fn nudge_denied(
+    conn: &Connection,
+    author: &str,
+    o: &Op,
+    now: i64,
+    preserved: bool,
+) -> anyhow::Result<Option<WriteDenial>> {
     if o.kind != "poll.nudge" {
         return Ok(None);
     }
-    let refuse = |why: &str| Ok(Some(AckResult::err(o.id.clone(), "forbidden", why.into(), false)));
-    let later = |code: &str, why: &str, wait: i64| Ok(Some(AckResult::later(o.id.clone(), code, why.into(), wait)));
+    let refuse = |why: &str| WriteDenial::live_if(preserved, crate::perms::LiveSite::PollNudge, "forbidden", why);
+    let later = |code: &'static str, why: &str, wait: i64| WriteDenial::hold(preserved, code, why, wait);
     let id = o.entity().unwrap_or_default();
-    let Some(parent) = parent(conn, id)? else {
-        return later("unknown_parent", "that poll isn't here yet", 30_000);
+    let Some(parent) = parent(conn, id, PollParentKind::Any)? else {
+        return Ok(match missing_parent_reason(conn, author, id, PollParentKind::Any)? {
+            (why, true) => later(crate::perms::UNKNOWN_PARENT, why, 30_000),
+            (why, false) => refuse(why),
+        });
     };
-    if !can_read(conn, author, id, &parent)? {
-        return refuse("you can't nudge on a poll you can't read");
+    if !can_act(conn, author, id, &parent)? {
+        return Ok(match unreadable(&parent, author) {
+            (why, true) => later(crate::perms::UNKNOWN_PARENT, &why, 30_000),
+            (why, false) => refuse(&why),
+        });
     }
     if closed(&parent, now) {
-        return refuse("this poll has closed");
+        return Ok(refuse("this poll has closed"));
     }
     let members = poll::nudged(o.payload.get("member_ids").unwrap_or(&Value::Null)).unwrap_or_default();
     let by = o.payload.get("by_member_id").and_then(Value::as_str);
@@ -152,7 +320,7 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
     )?;
     for member in members.iter().map(String::as_str).chain(by) {
         if !own.query_row(params![member, author], |r| r.get::<_, bool>(0))? {
-            return refuse("a nudge is from and to your own members");
+            return Ok(refuse("a nudge is from and to your own members"));
         }
     }
     let mut last = conn
@@ -163,7 +331,7 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
         wait = at.map_or(wait, |t| wait.max(t + poll::NUDGE_COOLDOWN_MS - now));
     }
     if wait > 0 {
-        return later("nudge_cooldown", "already nudged a little while ago", wait);
+        return Ok(later("nudge_cooldown", "already nudged a little while ago", wait));
     }
     const HOUR: i64 = 3_600_000;
     let recent: Vec<i64> = conn
@@ -174,7 +342,7 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
     let over = (recent.len() + members.len()).saturating_sub(poll::NUDGES_PER_HOUR);
     if over > 0 {
         // when enough of the hour's nudges have aged out for this one to fit
-        return later("rate_limited", "too many nudges this hour", recent[over - 1] + HOUR - now);
+        return Ok(later("rate_limited", "too many nudges this hour", recent[over - 1] + HOUR - now));
     }
     Ok(None)
 }
@@ -199,7 +367,7 @@ pub fn publish(conn: &Connection, id: &str, now: i64) -> anyhow::Result<Option<O
 }
 
 fn recount(conn: &Connection, id: &str, now: i64, closing: bool) -> anyhow::Result<Option<Op>> {
-    let Some(parent) = parent(conn, id)? else { return Ok(None) };
+    let Some(parent) = parent(conn, id, PollParentKind::Any)? else { return Ok(None) };
     if !closing && closed(&parent, now) {
         return Ok(None);
     }

@@ -16,7 +16,9 @@ pub mod handles;
 pub mod handover;
 pub mod hlc;
 pub mod id;
+pub mod identity;
 pub mod import;
+pub mod keys;
 pub mod lww;
 pub mod member_state;
 pub mod mentions;
@@ -30,7 +32,9 @@ pub mod reading;
 pub mod replica;
 pub mod restore;
 pub mod revisions;
+pub mod seal;
 pub mod search;
+pub mod server_auth;
 pub mod sort;
 pub mod speaker;
 pub mod stage;
@@ -40,5 +44,9 @@ pub mod text;
 pub mod ticks;
 pub mod time;
 
+/// D-445 pure access reference evaluator (slice 1a). Test-only until slice 3 exports it to the
+/// clients (ACCESS.md §3.3): the `access-reference` feature, which no shipped build enables.
+#[cfg(any(test, feature = "access-reference"))]
+pub mod access;
 /// D-091 portable member-position reference; client fallbacks share its fixtures.
 pub mod member_order;

@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"a\":\"AAECAwQFBgcICQ\",\"account\":\"acc_vayne\",\"device_id\":\"dev_new\",\"holder\":\"acc_friend\",\"seal_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg\"}"
+  ],
+  "description": "a request tag with the holder's account id last in its statement (ENCRYPTION 4.9)",
+  "expect": "hug3Xz1lLENiPOT8m3XxXr9dj5dUYtp0mK7uWkAxCiQ",
+  "fn": "seal_request"
+}

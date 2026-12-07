@@ -1,0 +1,30 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"spc_lanterns\",\"kind\":\"space.set\",\"payload\":{\"color\":\"#7A5C3E\",\"description\":\"Our home.\",\"icon\":\"home\",\"name\":\"The Lanterns\",\"settings\":{\"slow_mode_s\":30}},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic space.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "color",
+      "settings"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "description",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "icon",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "name",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

@@ -8,18 +8,37 @@
 //!   have. The convergence simulator runs clients against it; the real server is tested against
 //!   the same scenarios end to end.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
 use crate::op::{self, Op, OpError, Scope};
+use crate::server_auth::Record;
 use crate::time::{self, ClockSample};
 
 /// Max ops per push batch.
 pub const BATCH_OPS: usize = 500;
 /// Batches in flight per connection.
 pub const MAX_IN_FLIGHT: usize = 4;
+/// How many pending ops one batch may look at (see `ClientEngine::fill_batch`): enough to step
+/// past a head of ops blocked by an unaccepted parent and still fill [`BATCH_OPS`], and small
+/// enough for the local send budget (CLIENTS.md §4.3: 50 ms). A step is an id lookup in the store's
+/// pending list plus, for a candidate, a small payload scan; asking again costs one more pass of
+/// that list, and one `pump` sends at most [`MAX_IN_FLIGHT`] batches, so a call is a small constant
+/// number of passes over the outbox — linear in its size, never quadratic. The bound holds while a
+/// batch is in flight (its ack resumes the walk); with nothing in flight a pump walks on past it,
+/// since no event would resume it (SYNC §6.5, "the pump always resumes").
+pub const PUMP_SCAN: usize = BATCH_OPS * 4;
+/// How many repairs in a row one scope may start on one connection without its digests agreeing
+/// (the first check plus two more): a repair that ends with the digests still differing tries
+/// again, so an op a repair could not settle (a live op recorded as delivered that its snapshot did
+/// not have) leaves the sweep waiting and the next one settles it; past this the scope is left to the next connect rather than
+/// pulling in a loop. A check that agrees starts the count again: a later mismatch is a new one (a
+/// restore copy checked when the restore window closed, SYNC §6.5).
+pub const REPAIR_ATTEMPTS: u8 = 3;
 /// Catch-up page size.
 pub const PAGE_OPS: usize = 1000;
 
@@ -36,20 +55,31 @@ pub struct Digest {
 impl Digest {
     /// Toggle one op id in. Call exactly once per op (adding twice removes it).
     pub fn add(&mut self, op_id: &str) {
-        let h = Sha256::digest(op_id.as_bytes());
-        for (x, b) in self.xor.iter_mut().zip(h.iter()) {
-            *x ^= b;
-        }
-        self.count += 1;
+        self.add_hash(&Sha256::digest(op_id.as_bytes()).into());
     }
 
     /// Toggle one op id back out (the inverse of [`Digest::add`]).
     pub fn remove(&mut self, op_id: &str) {
-        let h = Sha256::digest(op_id.as_bytes());
+        self.remove_hash(&Sha256::digest(op_id.as_bytes()).into());
+    }
+
+    /// [`Digest::add`] of a member its caller has hashed already (the projection snapshot's copy
+    /// hash, `projector::copy_hash`).
+    pub(crate) fn add_hash(&mut self, h: &[u8; 32]) {
+        self.toggle(h);
+        self.count += 1;
+    }
+
+    /// The inverse of [`Digest::add_hash`].
+    pub(crate) fn remove_hash(&mut self, h: &[u8; 32]) {
+        self.toggle(h);
+        self.count = self.count.wrapping_sub(1);
+    }
+
+    fn toggle(&mut self, h: &[u8; 32]) {
         for (x, b) in self.xor.iter_mut().zip(h.iter()) {
             *x ^= b;
         }
-        self.count = self.count.wrapping_sub(1);
     }
 
     pub fn of<'a>(ids: impl IntoIterator<Item = &'a str>) -> Digest {
@@ -210,6 +240,11 @@ pub enum Frame {
         /// none of them either, and reads older history over REST. `None`: everything.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window: Option<i64>,
+        /// A web tab's lock generation (D-481, SYNC §6.5 fencing): the server keeps the newest it
+        /// has seen for this device and refuses pushes from, and closes, a socket of an older one
+        /// (`stale_tab`). `None` (Android, one process): not fenced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fence: Option<u64>,
     },
     Welcome {
         server_time: i64,
@@ -222,6 +257,11 @@ pub enum Frame {
         max_seq: BTreeMap<String, i64>,
         reconcile: bool,
         core_min: String,
+        /// The account may not write over this connection: `"suspended"` (D-167) or
+        /// `"upgrade_required"` (a device below what the account needs; track E sends it). Absent
+        /// when it may write; a client that does not know a value treats it as read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_only: Option<String>,
     },
     Push {
         batch: String,
@@ -269,6 +309,112 @@ pub enum Frame {
 }
 crate::tagged!(Frame, "t");
 
+/// Which rows a client pump may put on the wire (D-488 phase 2C).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Egress {
+    /// The legacy contract: only rows that travel as a bare [`Op`] ([`ClientStore::pending`]). A
+    /// receipt-bearing restore copy stays parked, and every push becomes a [`Frame::Push`].
+    Unsigned,
+    /// Whole records ([`ClientStore::pending_record_page`]): a receipt-bearing restore copy goes with
+    /// its receipt, in a [`RecordPush`].
+    Records,
+}
+
+/// A push batch as the record-aware pump chose it: the complete records, frozen when the batch
+/// was filled. The engine keeps the same records in flight, so a later change to a stored row
+/// (a receipt refresh, a canonical replacement) never joins a newer body or receipt to this
+/// batch by id. A retry after a disconnect freezes the stored record again as one unit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordPush {
+    pub batch: String,
+    pub records: Arc<[Record]>,
+    /// Reconcile re-push of already-accepted ops (SYNC.md §7.3).
+    pub restore: bool,
+}
+
+impl Serialize for RecordPush {
+    /// The [`Frame::Push`] wire shape, with each op as its whole record: `{"t":"push","batch",
+    /// "ops":[…],"restore":true}`. An unsigned record is written exactly as its bare op.
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(3 + usize::from(self.restore)))?;
+        map.serialize_entry("t", "push")?;
+        map.serialize_entry("batch", &self.batch)?;
+        map.serialize_entry("ops", &*self.records)?;
+        if self.restore {
+            map.serialize_entry("restore", &true)?;
+        }
+        map.end()
+    }
+}
+
+/// One frame a record-aware client sends, in the order it must go: a control frame, or a push of
+/// frozen records. [`Outgoing::to_wire`] writes it once, in Rust, so no host number or object
+/// conversion touches a record on its way out.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)] // a list of these replaces a list of `Frame`s, already that size
+pub enum Outgoing {
+    Frame(Frame),
+    Push(RecordPush),
+}
+
+impl From<Frame> for Outgoing {
+    fn from(frame: Frame) -> Self {
+        Outgoing::Frame(frame)
+    }
+}
+
+impl Outgoing {
+    /// The complete wire text of this frame.
+    pub fn to_wire(&self) -> String {
+        let text = match self {
+            Outgoing::Frame(frame) => serde_json::to_string(frame),
+            Outgoing::Push(push) => serde_json::to_string(push),
+        };
+        // Ops, receipts and control frames have string keys and finite numbers only.
+        text.expect("an outgoing frame serializes")
+    }
+
+    /// The legacy frame of an [`Egress::Unsigned`] output: its pushes are plain [`Frame::Push`]es.
+    fn into_legacy(self) -> Frame {
+        match self {
+            Outgoing::Frame(frame) => frame,
+            Outgoing::Push(_) => unreachable!("an unsigned pump writes Frame::Push"),
+        }
+    }
+}
+
+/// The legacy frames of an [`Egress::Unsigned`] output.
+pub(crate) fn legacy(out: Vec<Outgoing>) -> Vec<Frame> {
+    out.into_iter().map(Outgoing::into_legacy).collect()
+}
+
+/// One page of a pending queue as the pump's `egress` may send it.
+fn pending_page(
+    store: &dyn ClientStore,
+    skip: &BTreeSet<String>,
+    limit: usize,
+    restore: bool,
+    egress: Egress,
+) -> Vec<Record> {
+    match egress {
+        Egress::Unsigned => store.pending(skip, limit, restore).into_iter().map(Record::Unsigned).collect(),
+        Egress::Records => store.pending_record_page(skip, limit, restore),
+    }
+}
+
+/// The one `welcome.read_only` value: `"upgrade_required"` wins over `"suspended"` when both apply,
+/// and `None` means the account may write. One function, so every welcome builder agrees.
+pub fn read_only_value(upgrade_required: bool, suspended: bool) -> Option<&'static str> {
+    if upgrade_required {
+        Some("upgrade_required")
+    } else if suspended {
+        Some("suspended")
+    } else {
+        None
+    }
+}
+
 /// Whether a windowed replica leaves `o` out (SYNC §6.5): a message, reaction, attachment or
 /// read mark the server received before `window`. Received, not written: a message written
 /// offline long ago that arrived today stays on the device (it's newer than any backup, so the
@@ -292,15 +438,83 @@ pub trait ClientStore {
     fn set_cursor(&mut self, scope: &str, seq: i64);
     fn scopes(&self) -> Vec<String>;
     fn set_scopes(&mut self, scopes: &[String]);
+    /// The account the server says this device syncs as (each `welcome`).
+    fn set_account(&mut self, _account: &str) {}
     /// Insert a server-confirmed op, replacing a local copy with the same id.
     fn put_remote(&mut self, op: Op);
-    /// Mark an op confirmed with the server's stamp.
+    /// Mark an op confirmed with the server's stamp. An ack that names no batch this connection
+    /// has in flight: it never settles a protected restore copy ([`ClientStore::ack_sent`]).
     fn ack(&mut self, id: &str, stamp: &Stamp);
-    /// Move a pending op to "sync issues" (it stays out of projections and digests).
+    /// Move a pending op to "sync issues" (it stays out of projections and digests). Like
+    /// [`ClientStore::ack`], it never answers a protected restore copy.
     fn reject(&mut self, id: &str, error: AckError);
+    /// [`ClientStore::ack`] from the ack of a batch: `sent` is how this connection's in-flight batch
+    /// carried `id` (`None`: the batch is not in flight here, or does not carry `id` — a stale,
+    /// replayed or unsolicited answer). A protected restore copy (D-488) takes only the ack of the
+    /// restore batch that carried exactly the record it holds, and then awaits the canonical
+    /// record ([`MemStore::awaiting_canonical`]); a store without receipts keeps the default.
+    fn ack_sent(&mut self, id: &str, stamp: &Stamp, _sent: Option<Sent<'_>>) {
+        self.ack(id, stamp)
+    }
+    /// [`ClientStore::reject`] from the ack of a batch, under [`ClientStore::ack_sent`]'s match.
+    fn reject_sent(&mut self, id: &str, error: AckError, _sent: Option<Sent<'_>>) {
+        self.reject(id, error)
+    }
+    /// Whether an answer of a batch (`sent` as in [`ClientStore::ack_sent`]) may change anything of
+    /// `id`: its hold, its retry counters or its row (r16). A pending protected restore copy takes
+    /// only the answer of the restore batch that carried exactly it; any other answer is checked
+    /// here first, before the engine touches a deadline, so a stale retry can't hold it (and make it
+    /// cancellable) and a stale success can't clear its hold. A store without receipts keeps the default.
+    fn takes_answer(&self, _id: &str, _sent: Option<Sent<'_>>) -> bool {
+        true
+    }
     /// Pending ops excluding `skip`: new local ops in creation order (`restore == false`) or
     /// ops being restored to the server after a restore (`restore == true`).
     fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op>;
+    /// [`ClientStore::pending`] as complete records, receipt-bearing restore copies included: what a
+    /// record-aware pump ([`Egress::Records`]) freezes into a batch (D-488). A store that holds no
+    /// receipts keeps the default.
+    fn pending_record_page(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Record> {
+        self.pending(skip, limit, restore).into_iter().map(Record::Unsigned).collect()
+    }
+    /// The `(table, entity)` each unsent **new** op of this device brings into being, with its op id,
+    /// in creation order: what the send-ordering rule needs to see without depending on the order of
+    /// the outbox (`ClientEngine::pump`, SYNC §6.5). Read once per pump. The restore copies are not
+    /// here: they are [`ClientStore::restoring_creates`], indexed once per connection.
+    fn pending_creates(&self) -> Vec<(String, Dep)> {
+        self.pending(&BTreeSet::new(), usize::MAX, false)
+            .into_iter()
+            .filter_map(|o| created_dep(&o).map(|dep| (o.id.clone(), dep)))
+            .collect()
+    }
+    /// The `(table, entity)` each unaccepted **restore copy** (SYNC §7.3) creates, with its op id. A
+    /// restoring create is on its way like a new one, so whatever names it waits for it — a new op
+    /// and another restore copy alike. The engine indexes this once per connection, and again only
+    /// when [`ClientStore::restore_version`] says copies were added, never on every pump.
+    fn restoring_creates(&self) -> Vec<(String, Dep)> {
+        self.pending(&BTreeSet::new(), usize::MAX, true)
+            .into_iter()
+            .filter_map(|o| created_dep(&o).map(|dep| (o.id.clone(), dep)))
+            .collect()
+    }
+    /// Changes whenever ops are added to the restoring set (a demotion, a reload of the saved
+    /// outbox, a copy loaded or taken over): the engine rebuilds its index of
+    /// [`ClientStore::restoring_creates`] when it does. Removals need no change — every use of the
+    /// index asks [`ClientStore::unaccepted`] first. A store that never restores keeps the default.
+    fn restore_version(&self) -> u64 {
+        0
+    }
+    /// How many ops of this device are still on their way, in **both** queues: new ops and restore
+    /// copies (r7 O10). The one count of "what is left": the hello's `outbox` (a device is back
+    /// after a restore only when it is zero, SYNC §7.3) and the replica's pending count use it.
+    fn outbox_len(&self) -> usize {
+        let none = BTreeSet::new();
+        self.pending(&none, usize::MAX, false).len() + self.pending(&none, usize::MAX, true).len()
+    }
+    /// Whether `id` is an op of this device still on its way: in the outbox (new or restoring), not
+    /// accepted, not refused, not dropped. What a recorded creator is checked against before it may
+    /// hold anything (an acked, refused, forgotten, pulled or cancelled one never does).
+    fn unaccepted(&self, id: &str) -> bool;
     /// Put every confirmed op of a scope back into the outbox, flagged restore, keeping its
     /// stamps except `seq` (SYNC.md §7.3).
     fn demote_for_restore(&mut self, scope: &str);
@@ -311,6 +525,14 @@ pub trait ClientStore {
     /// Drop the scope's confirmed ops whose ids aren't in `keep` (the sweep that ends a repair).
     /// Pending and restoring ops stay.
     fn evict(&mut self, scope: &str, keep: &BTreeSet<String>);
+    /// The digest the scope would have after [`ClientStore::evict`] with `keep`: its confirmed
+    /// ops among `keep`. A repair sweeps only when this equals the server's digest (SYNC §6.5).
+    fn digest_kept(&self, scope: &str, keep: &BTreeSet<String>) -> Digest;
+    /// Whether a restore copy is still on its way (the restore window is open, D-467): the first
+    /// one the restore walk yields, not a count.
+    fn restore_pending(&self) -> bool {
+        !self.pending(&BTreeSet::new(), 1, true).is_empty()
+    }
     /// A scope the account no longer reads: drop its confirmed ops and the copies being restored
     /// to a restored server (the server would refuse them now, or ack ones it has, which would
     /// confirm them here again). The device's own unsent ops stay, to be refused with a reason.
@@ -320,7 +542,318 @@ pub trait ClientStore {
     fn trim(&mut self, window: i64);
     /// [`ClientStore::trim`] for just these ops (ones confirmed a moment ago).
     fn trim_ids(&mut self, window: i64, ids: &[String]);
+    /// What this device knows about the creating op of `id`'s entity, for an `unknown_parent`
+    /// ack on `id` (no default: every store must answer).
+    fn parent_state(&self, id: &str) -> ParentState;
 }
+
+/// What a device knows about the op that creates an entity another op of its own depends on,
+/// when the server answers that op with `unknown_parent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParentState {
+    /// The device's creating op was refused for good, or dismissed from *Sync issues*: the
+    /// dependent op can never be accepted.
+    Rejected,
+    /// The device's own creating op is still unconfirmed (held by slow mode, waiting for an
+    /// upload, queued offline): the dependent op waits for it, with no time or attempt cap (the
+    /// parent's own hold already bounds the wait).
+    Pending,
+    /// The device has the creating op confirmed, yet the server no longer knows it: the parent
+    /// was erased, so waiting cannot help.
+    Confirmed,
+    /// The device has never had the creating op (another account's, or another device's not yet
+    /// pulled): the dependent op waits, within [`UNKNOWN_PARENT_MAX_RETRIES`] and
+    /// [`UNKNOWN_PARENT_MAX_HOLD_MS`].
+    Unknown,
+}
+
+/// A typed entity dependency of an [`Op`]: the projection table and row id that must exist in
+/// the log for the server to judge the op (ACCESS §3.1, D-443).
+///
+/// For `poll.vote` and `poll.nudge` (whose parent may be either a message or a post), `table` is
+/// `"poll"` and [`Dep::matches_table`] matches `"message" | "post"`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Dep {
+    pub table: &'static str,
+    pub id: String,
+}
+
+impl Dep {
+    /// Whether this dependency can be satisfied by a creating op targeting `table`.
+    pub fn matches_table(&self, table: &str) -> bool {
+        self.table == table || (self.table == "poll" && matches!(table, "message" | "post"))
+    }
+}
+
+/// Projection table of `op.entity()` when that entity id names a row in a table (including
+/// element-set / special kinds whose `op.entity()` identifies their parent row rather than
+/// `spec.table`).
+///
+/// Payload-keyed kinds return `None`: their `entity_id` is not the row they act on
+/// (`op::message_subject` / their payload keys are), so a phantom `(table, entity_id)` dependency
+/// would poison `parent_state` and `pump` (Neon r2 #2).
+fn entity_table(op: &Op) -> Option<&'static str> {
+    let spec = op::spec(&op.kind)?;
+    Some(match op.kind.as_str() {
+        "reaction.add" | "reaction.remove" | "post.react" | "post.unreact" | "read.mark" | "read.set"
+        | "field.set_value" | "highlight.add" | "highlight.remove" | "highlight.reorder" | "pref.set" => return None,
+        "group.add_member" | "group.remove_member" => "member_group",
+        "space.join"
+        | "space.leave"
+        | "space.set_role"
+        | "space.set_roles"
+        | "space.set_permission"
+        | "space.set_sharing" => "space",
+        "channel.set_permission" => "channel",
+        "handover.ack" | "checklist.set" | "message.poll_close" | "message.poll_tally" => "message",
+        "post.poll_close" | "post.poll_tally" => "post",
+        "poll.vote" | "poll.nudge" => "poll",
+        "list.add" | "list.remove" => "member_list",
+        "bucket.assign" | "bucket.unassign" => "bucket",
+        _ => spec.table,
+    })
+}
+
+/// Every typed entity `op` depends on: what must already exist in the log for the server to judge it.
+///
+/// The one answer to "what does this op name" (ACCESS §3.1, D-443): the union of non-creating
+/// `op.entity()`, [`op::message_subject`], payload references (`parent_message_id`, `reply_to`,
+/// `forward_of_id`, `channel_id`, `attachments`, `post.create`'s `repost_of`/`quote.post_id`),
+/// own-account member targets on `poll.vote`/`handover.ack`/`checklist.set`/`poll.nudge`/
+/// `group.add_member` and the reacting `member_id` on post reactions (`reaction.add`/
+/// `reaction.remove` with `target_type == "post"`, `post.react`/`post.unreact`), and a
+/// `relationship.set`'s member target. Creating ops ([`op::creates`]) omit the `(table, entity)`
+/// they make so a creating op's own new id never reads [`ParentState::Unknown`]. Never names `op`
+/// itself.
+pub fn deps(op: &Op) -> BTreeSet<Dep> {
+    let creating = op::creates(op);
+    let own = op.entity().filter(|id| !id.is_empty());
+    let own_table = entity_table(op);
+    // A dependent of a creating op names the *entity*, never the op: skip our own id.
+    let mut out = BTreeSet::new();
+    let add = |out: &mut BTreeSet<Dep>, table: &'static str, id: Option<&str>| {
+        if let Some(id) = id.filter(|id| !id.is_empty() && *id != op.id) {
+            out.insert(Dep { table, id: id.to_string() });
+        }
+    };
+    let add_array = |out: &mut BTreeSet<Dep>, table: &'static str, key: &str| {
+        for item in op.payload.get(key).and_then(serde_json::Value::as_array).into_iter().flatten() {
+            add(out, table, item.as_str());
+        }
+    };
+    if !creating && let Some(table) = own_table {
+        add(&mut out, table, own);
+    }
+    if let Some(subj) = op::message_subject(op) {
+        let subj_table = if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge") { "poll" } else { "message" };
+        if !creating || Some(subj) != own || own_table != Some(subj_table) {
+            add(&mut out, subj_table, Some(subj));
+        }
+    }
+    // Empty strings are not ids: a malformed or legacy payload (`{"target_id": "", "post_id": p}`)
+    // must fall through to the next key (or `own`), never short-circuit on `Some("")`.
+    let p_str = |key: &str| op.payload.get(key).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
+    add(&mut out, "message", p_str("parent_message_id"));
+    // the message-reference fields come from their one list (D-443); a post's `reply_to` names a post
+    for key in op::REFERENCE_KEYS {
+        let table = if key == "reply_to" && op.kind.starts_with("post.") { "post" } else { "message" };
+        add(&mut out, table, p_str(key));
+    }
+    add(&mut out, "channel", p_str("channel_id"));
+    add_array(&mut out, "attachment", "attachments");
+    match op.kind.as_str() {
+        "channel.create" => add(&mut out, "space", p_str("space_id")),
+        "poll.vote" | "handover.ack" | "checklist.set" | "group.add_member" => {
+            add(&mut out, "member", p_str("member_id"));
+        }
+        "poll.nudge" => {
+            add_array(&mut out, "member", "member_ids");
+            add(&mut out, "member", p_str("by_member_id"));
+        }
+        "reaction.add" | "reaction.remove" if p_str("target_type") == Some("post") => {
+            add(&mut out, "post", p_str("target_id").or_else(|| p_str("post_id")).or(own));
+            add(&mut out, "member", p_str("member_id"));
+        }
+        "post.react" | "post.unreact" => {
+            add(&mut out, "post", p_str("target_id").or_else(|| p_str("post_id")).or(own));
+            add(&mut out, "member", p_str("member_id"));
+        }
+        "relationship.set" if p_str("to_kind") == Some("member") => {
+            add(&mut out, "member", p_str("to_id"));
+        }
+        "post.create" => {
+            add(&mut out, "post", p_str("repost_of"));
+            add(
+                &mut out,
+                "post",
+                op.payload.get("quote").and_then(|q| q.get("post_id")).and_then(serde_json::Value::as_str),
+            );
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The `(table, entity)` an op brings into being for send ordering, or `None`: a create or append
+/// ([`op::creates_for_send`]), or a `set` on a table whose only writes are upserts — the first set
+/// makes the row. This is the one answer to "which `(table, entity)` does this op create" (D-443):
+/// `ClientEngine::pump` and `ClientStore::parent_state` (through `MemStore::table_dep_state` and
+/// the load test's `Lite`) both read it, so an upsert-only parent that is refused reads `Rejected`
+/// rather than `Unknown`. Anchored to the D-443 classifiers (`op::creates` / `op::set_upserts`),
+/// never a payload walk of its own.
+pub fn created_dep(op: &Op) -> Option<Dep> {
+    if !op::creates_for_send(op) {
+        return None;
+    }
+    let table = op::spec(&op.kind)?.table;
+    let id = op.entity().filter(|id| !id.is_empty())?;
+    Some(Dep { table, id: id.to_string() })
+}
+
+/// [`created_dep`] restricted to stored creates and appends ([`op::creates`]): what the server's
+/// same-batch hold may propagate (ACCESS §3.1, SYNC §6.5). A `channel.set` held for its avatar
+/// must never hold the ops after it, so the hold does not use the upsert-only part of the send
+/// rule; a thin wrapper of [`created_dep`], never a second projection of its own.
+pub fn stored_dep(op: &Op) -> Option<Dep> {
+    if op::creates(op) { created_dep(op) } else { None }
+}
+
+/// The `(table, entity)` row an op writes as its own: what it creates ([`stored_dep`], never a
+/// second derivation of it), or — for an edit, delete or other op on a row that already exists —
+/// the row `op.entity()` names, in the table that entity lives in ([`entity_table`]). The one
+/// answer to "which row does this op write" (D-443), used by `restore::allowed` to find both the
+/// creator and the deletes of an entity it is asked to restore. Payload-keyed kinds (`reaction.*`,
+/// `read.*`, …) write no row of their own, and say so.
+pub(crate) fn written_dep(op: &Op) -> Option<Dep> {
+    if op::creates(op) {
+        return stored_dep(op);
+    }
+    let id = op.entity().filter(|id| !id.is_empty())?;
+    Some(Dep { table: entity_table(op)?, id: id.to_string() })
+}
+
+/// Who still has to create each `(table, entity)` pair (SYNC §6.5): what the send-ordering rule
+/// checks every candidate against, for both queues of the outbox.
+#[derive(Debug, Default)]
+struct Creators {
+    /// The new outbox's creating ops, by the pair they create: read from
+    /// [`ClientStore::pending_creates`] at the start of every pump, so never stale.
+    new: BTreeMap<Dep, Vec<String>>,
+    /// The restore copies' creating ops, by the pair they create, with the
+    /// [`ClientStore::restore_version`] they were read at: indexed once per connection (and again
+    /// only when copies are added), so a 40 000-op restore is not re-classified on every pump of its
+    /// drain. A copy that has gone since (acked, refused, pulled, forgotten, cancelled) is dropped the
+    /// first time a check meets it: every hit asks [`ClientStore::unaccepted`] first, so an entry
+    /// can never hold anything after its op left.
+    restore: Option<(u64, BTreeMap<Dep, BTreeSet<String>>)>,
+}
+
+impl Creators {
+    /// Read what the outbox's pending ops create: the new outbox every time, the restore copies
+    /// when the store says they changed (or nothing has been indexed on this connection). Returns
+    /// how many new and how many restoring creates it classified.
+    fn refresh(&mut self, store: &dyn ClientStore) -> (usize, usize) {
+        self.new.clear();
+        let creates = store.pending_creates();
+        let seen = creates.len();
+        for (id, dep) in creates {
+            self.new.entry(dep).or_default().push(id);
+        }
+        let version = store.restore_version();
+        let mut restoring = 0;
+        if self.restore.as_ref().is_none_or(|(at, _)| *at != version) {
+            let mut index: BTreeMap<Dep, BTreeSet<String>> = BTreeMap::new();
+            for (id, dep) in store.restoring_creates() {
+                restoring += 1;
+                index.entry(dep).or_default().insert(id);
+            }
+            self.restore = Some((version, index));
+        }
+        (seen, restoring)
+    }
+
+    /// Whether an unaccepted op other than `me` creates `dep` — `"poll"` matching a `"message"` or
+    /// `"post"`, as [`Dep::matches_table`] says — and if so whether that creator is out of this
+    /// queue's hands (`true`: in flight or held, in `taken`, or for a new op a restore copy, which
+    /// never waits for a new op) or only unsent in the same queue (`false`: a chain, or a cycle).
+    ///
+    /// A restore copy (`restore`) waits only for restore copies: it was accepted once, after its
+    /// parents, which are on the server or in the restore set. So the two queues never wait on each
+    /// other in a cycle, and a new op waiting on a restore copy is never cycling.
+    fn waits_on(
+        &mut self,
+        dep: &Dep,
+        me: &str,
+        restore: bool,
+        taken: &BTreeSet<String>,
+        store: &dyn ClientStore,
+    ) -> Option<bool> {
+        let holders = self.holders(dep, me, restore, store);
+        if holders.is_empty() {
+            return None;
+        }
+        // a new op waiting on a restore copy waits on the other queue: never a cycle
+        Some(holders.iter().any(|(id, copy)| (*copy && !restore) || taken.contains(id)))
+    }
+
+    /// The unaccepted ops other than `me` that create `dep` and that an op of this queue waits for,
+    /// each with whether it is a restore copy: the restore copies (checked against the store, and
+    /// dropped from the index once gone) and, for a new op, the new outbox's creators.
+    fn holders(&mut self, dep: &Dep, me: &str, restore: bool, store: &dyn ClientStore) -> Vec<(String, bool)> {
+        let tables: &[&'static str] =
+            if dep.table == "poll" { &["poll", "message", "post"] } else { std::slice::from_ref(&dep.table) };
+        let mut out = Vec::new();
+        for &table in tables {
+            let key = Dep { table, id: dep.id.clone() };
+            if let Some((_, index)) = self.restore.as_mut()
+                && let Some(ids) = index.get_mut(&key)
+            {
+                ids.retain(|id| store.unaccepted(id));
+                out.extend(ids.iter().filter(|c| *c != me).map(|c| (c.clone(), true)));
+                if ids.is_empty() {
+                    index.remove(&key);
+                }
+            }
+            if !restore && let Some(ids) = self.new.get(&key) {
+                out.extend(ids.iter().filter(|c| *c != me).map(|c| (c.clone(), false)));
+            }
+        }
+        out
+    }
+
+    /// The first entity `op` names that an unaccepted op still has to create, if any — one whose
+    /// creator is out of this queue's hands first — and whether it is ([`Creators::waits_on`]). An
+    /// op never waits for the entity it creates itself, not even an upsert `set` whose `deps`
+    /// include its own row.
+    fn blocker(
+        &mut self,
+        op: &Op,
+        restore: bool,
+        taken: &BTreeSet<String>,
+        store: &dyn ClientStore,
+    ) -> Option<(Dep, bool)> {
+        let own = created_dep(op);
+        let mut first: Option<(Dep, bool)> = None;
+        for dep in deps(op) {
+            if Some(&dep) == own.as_ref() {
+                continue;
+            }
+            match self.waits_on(&dep, &op.id, restore, taken, store) {
+                Some(true) => return Some((dep, true)),
+                Some(false) if first.is_none() => first = Some((dep, false)),
+                _ => {}
+            }
+        }
+        first
+    }
+}
+
+/// Maximum `unknown_parent` retry attempts before moving a held op to *Sync issues* (Opus 3 / Hydrogen 4),
+/// for a parent the device has never had ([`ParentState::Unknown`]).
+pub const UNKNOWN_PARENT_MAX_RETRIES: u32 = 5;
+/// Maximum wall time (ms) an op may stay held on `unknown_parent` before moving to *Sync issues*,
+/// for a parent the device has never had ([`ParentState::Unknown`]).
+pub const UNKNOWN_PARENT_MAX_HOLD_MS: i64 = 5 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientState {
@@ -329,29 +862,97 @@ pub enum ClientState {
     Live,
 }
 
+/// One push batch on its way.
+#[derive(Debug)]
+struct Flight {
+    /// (op id, scope) of the ops it carries.
+    ids: Vec<(String, String)>,
+    /// The records as the pump froze them, in the order of `ids`: what an answer of this batch
+    /// answers ([`Sent::frozen`]). A legacy batch keeps them too, though its ops go out bare and
+    /// unsigned: a protected unsigned copy replaced under its id while the batch was in flight is not
+    /// what the server answered (r16).
+    frozen: Arc<[Record]>,
+    /// The batch went out as a [`RecordPush`] ([`ClientEngine::in_flight_records`]).
+    records_on_wire: bool,
+    /// A reconcile re-push of restore copies (SYNC §7.3).
+    restore: bool,
+}
+
+/// How an in-flight batch of this connection carried one op: what an ack of it answers (D-488
+/// phase 2C, [`ClientStore::ack_sent`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Sent<'a> {
+    /// The batch was a restore push.
+    pub restore: bool,
+    /// The record as the pump froze it when it filled the batch (a legacy batch's too); `None` only
+    /// when no copy was kept.
+    pub frozen: Option<&'a Record>,
+}
+
 /// Device-side sync state machine. Feed it events; send the frames it returns.
 #[derive(Debug)]
 pub struct ClientEngine {
     pub device_id: String,
     pub state: ClientState,
-    /// batch → (op id, scope) of the ops it carries
-    in_flight: HashMap<String, Vec<(String, String)>>,
+    /// batch → what it carries
+    in_flight: HashMap<String, Flight>,
     next_batch: u64,
     pub last_offset_ms: i64,
     /// Scopes whose digest check failed and are being re-pulled.
     pub repairs: u64,
     pub account_id: Option<String>,
+    /// The last welcome's `read_only` (D-167): what the UI shows instead of letting the person write
+    /// into a suspension or an outdated device. `None`: writes are allowed.
+    read_only: Option<String>,
     /// Scopes being re-pulled after a digest mismatch, with the ids the re-pull has delivered so
     /// far: at the next `caught` for the scope, confirmed ops not among them are swept (the
     /// account may no longer see them, e.g. it lost `view` on a channel).
     repairing: HashMap<String, BTreeSet<String>>,
+    /// Repairs started per scope on this connection since its digests last agreed, against
+    /// [`REPAIR_ATTEMPTS`].
+    repair_attempts: HashMap<String, u8>,
+    /// How many `caught`s of the engine's own are still due per scope on this connection: the
+    /// welcome's catch-up (or the reconcile's pulls), a repair, a scope added, a check, "Sync
+    /// everything now". A `caught` carries no request id, so any `caught` of the scope answers the
+    /// oldest: one that comes after a request compares the digest the device then has, which is
+    /// what the request asked. Only a sweep needs to know more, and it lands on the digest instead
+    /// ([`ClientEngine::settle_caught`]).
+    pulls_out: BTreeMap<String, u32>,
+    /// Scopes whose `caught` came while a restore copy was pending (D-467): nothing was compared,
+    /// repaired or swept. When the restore window closes each gets one check from its cursor
+    /// ([`ClientEngine::after_restore`]).
+    deferred: BTreeSet<String>,
     /// Keep only message-family ops written since this time (SYNC §6.5), `None`: everything.
     /// Takes effect at the next connect.
     pub window: Option<i64>,
+    /// The lock generation the hello carries (a web tab, D-481); `None`: not fenced.
+    pub fence: Option<u64>,
     /// Ops the server asked to get again later (slow mode, D-076): op id → device time (ms) it
     /// may be sent again. [`ClientEngine::pump`] skips them until then; `now` is the device
     /// time of the latest event, set by the caller (`Replica::on_frame`, `tick`, `create`).
     pub held: BTreeMap<String, i64>,
+    /// Pending ops (of either queue) this engine found waiting on an entity it has not had
+    /// accepted, with the `(table, entity)` dependency that blocks each and whether the op is a
+    /// restore copy. They are skipped without spending the scan budget, so a head of blocked ops
+    /// cannot starve the outbox behind them; an entry goes when its blocker is no longer
+    /// unaccepted. Bounded by the outbox (one entry per waiting op).
+    blocked_pending: BTreeMap<String, (Dep, bool)>,
+    /// Who still has to create what (both queues): see [`Creators`].
+    creators: Creators,
+    /// Candidate ops the last `pump` examined (tests: the walk's cost, see [`PUMP_SCAN`]).
+    #[cfg(test)]
+    pub scanned: std::cell::Cell<usize>,
+    /// New-outbox creates the last `pump` classified (tests).
+    #[cfg(test)]
+    pub creates_seen: std::cell::Cell<usize>,
+    /// Restore copies classified since the engine was made (tests: each once per connection, not
+    /// once per pump, see `a_large_restore_is_classified_once`).
+    #[cfg(test)]
+    pub restore_classified: std::cell::Cell<usize>,
+    /// First device time (`now`) an op received `unknown_parent`, to bound hold duration.
+    unknown_parent_since: BTreeMap<String, i64>,
+    /// Number of `unknown_parent` acks received per op id, to bound retry count.
+    unknown_parent_retries: BTreeMap<String, u32>,
     pub now: i64,
 }
 
@@ -365,9 +966,24 @@ impl ClientEngine {
             last_offset_ms: 0,
             repairs: 0,
             account_id: None,
+            read_only: None,
             repairing: HashMap::new(),
+            repair_attempts: HashMap::new(),
+            pulls_out: BTreeMap::new(),
+            deferred: BTreeSet::new(),
             window: None,
+            fence: None,
             held: BTreeMap::new(),
+            blocked_pending: BTreeMap::new(),
+            creators: Creators::default(),
+            #[cfg(test)]
+            scanned: std::cell::Cell::new(0),
+            #[cfg(test)]
+            creates_seen: std::cell::Cell::new(0),
+            #[cfg(test)]
+            restore_classified: std::cell::Cell::new(0),
+            unknown_parent_since: BTreeMap::new(),
+            unknown_parent_retries: BTreeMap::new(),
             now: 0,
         }
     }
@@ -375,8 +991,13 @@ impl ClientEngine {
     pub fn on_connect(&mut self, store: &mut dyn ClientStore, clock: ClockReading, token: &str) -> Frame {
         self.state = ClientState::AwaitWelcome;
         self.in_flight.clear();
-        // what the window left behind goes before the digests are taken
-        if let Some(w) = self.window {
+        // the restore copies are indexed again on every connection (SYNC §6.5)
+        self.creators.restore = None;
+        // what the window left behind goes before the digests are taken, unless a restore copy is
+        // pending: nothing local is deleted then (D-467), and the trim runs when the window closes
+        if let Some(w) = self.window
+            && !store.restore_pending()
+        {
             store.trim(w);
         }
         let scopes = store.scopes();
@@ -390,51 +1011,367 @@ impl ClientEngine {
             clock,
             core: env!("CARGO_PKG_VERSION").into(),
             app: String::new(),
-            outbox: store.pending(&BTreeSet::new(), usize::MAX, false).len(),
+            outbox: store.outbox_len(),
             window: self.window,
+            fence: self.fence,
         }
     }
 
     pub fn on_disconnect(&mut self) {
         self.state = ClientState::Disconnected;
         self.in_flight.clear(); // unacked ops are simply re-sent next time
+        self.pulls_out.clear();
     }
 
     /// Push pending ops if there's room in the pipeline.
+    ///
+    /// Ops go in creation order, and an op that *names something an earlier op of this device has
+    /// not had accepted yet* waits for it (SYNC §6.5). That is what keeps a dependent write from
+    /// being refused for good when its parent is held: a reaction to a message whose send is held
+    /// through a suspension, a send into a channel made offline, a message as a member made
+    /// offline. The server refuses such a write (`forbidden`, no retry: the parent is not there and
+    /// it cannot know it is on its way), and a refused op is never sent again — so the device must
+    /// not send it early. Nothing is lost: once the parent is accepted the dependent goes out.
+    ///
+    /// The wait is per batch too (see [`ClientEngine::fill_batch`]): a dependent never rides with
+    /// the op that creates what it names.
+    ///
+    /// The legacy contract ([`Egress::Unsigned`]): a receipt-bearing restore copy stays parked.
     pub fn pump(&mut self, store: &dyn ClientStore) -> Vec<Frame> {
+        legacy(self.pump_with(store, Egress::Unsigned))
+    }
+
+    /// [`ClientEngine::pump`] for a record-aware host ([`Egress::Records`]): every batch is a
+    /// [`RecordPush`] of whole records, frozen when it was filled.
+    pub fn pump_records(&mut self, store: &dyn ClientStore) -> Vec<Outgoing> {
+        self.pump_with(store, Egress::Records)
+    }
+
+    /// The records a batch in flight carries, as a record-aware pump froze them; `None` for a
+    /// legacy batch or a batch not in flight.
+    pub fn in_flight_records(&self, batch: &str) -> Option<&[Record]> {
+        let f = self.in_flight.get(batch)?;
+        f.records_on_wire.then_some(&*f.frozen)
+    }
+
+    pub(crate) fn pump_with(&mut self, store: &dyn ClientStore, egress: Egress) -> Vec<Outgoing> {
         let mut out = Vec::new();
-        if self.state != ClientState::Live {
+        if self.state != ClientState::Live || self.in_flight.len() >= MAX_IN_FLIGHT {
             return out;
         }
         // held ops whose time has come go out again with the rest
         let now = self.now;
         self.held.retain(|_, until| *until > now);
+        // What cannot be named yet, wherever it sits in the outbox: the `(table, entity)` pairs the
+        // ops this device has not had accepted yet bring into being — new ones (read every pump)
+        // and the copies a restore puts back (SYNC §7.3, indexed once per connection). The rule
+        // must not depend on the outbox being in creation order, because a merge after a restart or
+        // another tab's list can put a dependent first, and it holds between restore copies as much
+        // as for new ops: a restored reaction in the batch after its held restored message would
+        // be refused for good (Astra r6 #1).
+        let mut creators = std::mem::take(&mut self.creators);
+        let (_new_seen, _restore_seen) = creators.refresh(store);
+        #[cfg(test)]
+        {
+            self.creates_seen.set(_new_seen);
+            self.restore_classified.set(self.restore_classified.get() + _restore_seen);
+        }
+        // An entry stays while the dependency it waits on is still unaccepted. The op it belongs
+        // to need not create anything itself: a reaction or a read mark waiting on a pending
+        // message is exactly the case this map exists for (review round 2, Sol-3). An entry whose
+        // op is no longer pending is harmless: it only costs one skipped id until its blocker
+        // resolves.
+        let none = BTreeSet::new();
+        self.blocked_pending.retain(|id, (dep, restore)| creators.waits_on(dep, id, *restore, &none, store).is_some());
         // Ops being restored after a server restore go first, in their own batches.
         for restore in [true, false] {
             while self.in_flight.len() < MAX_IN_FLIGHT {
-                let skip: BTreeSet<String> = crate::sort::set(
-                    self.in_flight.values().flatten().map(|(id, _)| id.clone()).chain(self.held.keys().cloned()),
+                // in flight or held, including the batches this pump chose: what they create is out
+                // of reach until their ack, so a dependent waits a round trip per level (P-3)
+                let taken: BTreeSet<String> = crate::sort::set(
+                    self.in_flight
+                        .values()
+                        .flat_map(|f| f.ids.iter().map(|(id, _)| id.clone()))
+                        .chain(self.held.keys().cloned()),
                 );
-                let ops = store.pending(&skip, BATCH_OPS, restore);
-                if ops.is_empty() {
+                let (records, cut_short) = self.fill_batch(store, &taken, &mut creators, restore, egress);
+                if records.is_empty() {
+                    // A walk cut short by PUMP_SCAN with nothing in flight has no ack to resume it
+                    // and the host has no timer for it (Astra r6 #3): carry on now. Each call skips
+                    // what the last remembered as blocked, so this reads every op at most once.
+                    if cut_short && self.in_flight.is_empty() {
+                        continue;
+                    }
                     break;
                 }
                 self.next_batch += 1;
                 let batch = format!("b{}", self.next_batch);
-                self.in_flight.insert(batch.clone(), ops.iter().map(|o| (o.id.clone(), o.scope.clone())).collect());
-                out.push(Frame::Push { batch, ops, restore });
+                let ids = records.iter().map(|o| (o.id.clone(), o.scope.clone())).collect();
+                match egress {
+                    Egress::Unsigned => {
+                        let frozen: Arc<[Record]> = records.clone().into();
+                        let ops = records
+                            .into_iter()
+                            .map(|record| match record {
+                                Record::Unsigned(op) => op,
+                                Record::WithEvidence(_) => unreachable!("the legacy queue holds no receipts"),
+                            })
+                            .collect();
+                        let flight = Flight { ids, frozen, records_on_wire: false, restore };
+                        self.in_flight.insert(batch.clone(), flight);
+                        out.push(Frame::Push { batch, ops, restore }.into());
+                    }
+                    Egress::Records => {
+                        let records: Arc<[Record]> = records.into();
+                        let flight = Flight { ids, frozen: records.clone(), records_on_wire: true, restore };
+                        self.in_flight.insert(batch.clone(), flight);
+                        out.push(Outgoing::Push(RecordPush { batch, records, restore }));
+                    }
+                }
             }
         }
+        self.creators = creators;
         out
+    }
+
+    /// Up to [`BATCH_OPS`] ops of one queue (new ops, or restore copies when `restore`) that may go
+    /// now, walking it in order. An op waits if it names an entity that some op of this device it
+    /// has not had accepted yet creates, wherever that op sits: in flight or held (in `taken`), or
+    /// still pending anywhere in the outbox — including behind the candidate, which is why the
+    /// outbox order cannot decide this ([`Creators::blocker`]). The op's own created entity never
+    /// counts (a creating op does not wait for itself). Restore copies obey the same rule against
+    /// the other restore copies (Astra r6 #1).
+    ///
+    /// The wait is what keeps a dependent write from being refused for good: the server refuses an
+    /// op whose parent it has not seen (`forbidden`, no retry) and a refused op is never sent again.
+    /// It costs one round trip per level of dependency among unsent ops and nothing for independent
+    /// ones (SYNC §6.5).
+    ///
+    /// A blocked op does not consume the batch: it is remembered in `blocked_pending` and skipped on
+    /// later calls without being examined again, so a head of blocked ops cannot starve the outbox
+    /// behind them. `pending` still walks the outbox to find the ids after the skip set, so one page
+    /// request is a pass over it: at most `MAX_IN_FLIGHT` pages per pump, linear in the outbox (a
+    /// 10 000-op outbox with 3 000 blocked is four passes of 10 000 id lookups, not quadratic).
+    ///
+    /// Returns the batch and whether the walk was cut short by [`PUMP_SCAN`] before the end of the
+    /// queue: the pump then resumes it at once when nothing is in flight (no ack would come to).
+    ///
+    /// The batch is whole records as the store held them when they were chosen (D-488): the
+    /// dependency rules read only their ops, and a receipt never leaves its body here.
+    fn fill_batch(
+        &mut self,
+        store: &dyn ClientStore,
+        taken: &BTreeSet<String>,
+        creators: &mut Creators,
+        restore: bool,
+        egress: Egress,
+    ) -> (Vec<Record>, bool) {
+        let mut skip = taken.clone();
+        skip.extend(self.blocked_pending.keys().cloned());
+        let mut chosen: Vec<Record> = Vec::new();
+        let mut scanned = 0usize;
+        let mut hard_seen = false;
+        // Whether the walk reached the end of the outbox: a scan cut short by PUMP_SCAN has not met
+        // the creator a dependent may name, so it cannot tell a chain from a cycle below.
+        let mut exhausted_all = false;
+        while chosen.len() < BATCH_OPS && scanned < PUMP_SCAN {
+            let want = BATCH_OPS - chosen.len();
+            let page = pending_page(store, &skip, want, restore, egress);
+            let n = page.len();
+            scanned += n;
+            if n == 0 {
+                exhausted_all = true;
+                break;
+            }
+            let exhausted = n < want;
+            for op in page {
+                if let Some((dep, out_of_hand)) = creators.blocker(&op, restore, taken, store) {
+                    self.blocked_pending.insert(op.id.clone(), (dep, restore));
+                    skip.insert(op.id.clone());
+                    hard_seen |= out_of_hand;
+                    continue;
+                }
+                self.blocked_pending.remove(&op.id);
+                skip.insert(op.id.clone());
+                chosen.push(op);
+                if chosen.len() == BATCH_OPS {
+                    break;
+                }
+            }
+            if exhausted {
+                exhausted_all = true;
+                break;
+            }
+        }
+        // A cycle among pending ops (each names what another creates) cannot resolve by waiting:
+        // send one of it and let the server decide (a well-formed client never makes one). Only
+        // once the walk has seen the whole queue, though: a scan cut short by PUMP_SCAN may have
+        // stopped before the creator of what it saw, and sending a dependent ahead of its parent is
+        // refused for good (D1 review, finding 2).
+        if chosen.is_empty()
+            && !hard_seen
+            && exhausted_all
+            && let Some(op) = self.break_cycle(store, taken, creators, restore, egress)
+        {
+            self.blocked_pending.remove(&op.id);
+            chosen.push(op);
+        }
+        #[cfg(test)]
+        self.scanned.set(self.scanned.get() + scanned);
+        (chosen, !exhausted_all)
+    }
+
+    /// The op to send when every unsent op of the queue waits only on unsent ops of the same queue
+    /// (O1(b), SYNC §6.5): a member of a true cycle, the earliest of it in queue order — never a
+    /// dependent of the cycle (a reaction naming it would be refused for good).
+    ///
+    /// It re-reads the whole queue against the current state — the walk's view is a snapshot that
+    /// grows as this pump chooses batches, and an op remembered as blocked by an earlier pump may
+    /// name one that has gone in flight since (that is waiting, not cycling) — and it must reach the
+    /// end: a check cut short proves nothing, and nothing in flight would bring another pump (Astra
+    /// r6 #3). From the first op it follows "waits for" links (op → an unsent creator of what it
+    /// names) until one repeats: every op has such a link, so the walk enters a cycle. This path
+    /// runs only when the queue is stuck with nothing on its way.
+    fn break_cycle(
+        &mut self,
+        store: &dyn ClientStore,
+        taken: &BTreeSet<String>,
+        creators: &mut Creators,
+        restore: bool,
+        egress: Egress,
+    ) -> Option<Record> {
+        let mut ops: BTreeMap<String, (usize, Record)> = BTreeMap::new();
+        let mut first: Option<String> = None;
+        let mut next: BTreeMap<String, String> = BTreeMap::new();
+        let mut skip = taken.clone();
+        loop {
+            let page = pending_page(store, &skip, BATCH_OPS, restore, egress);
+            let n = page.len();
+            for op in page {
+                skip.insert(op.id.clone());
+                match creators.blocker(&op, restore, taken, store) {
+                    // something it waits on is on its way: waiting, not cycling
+                    Some((_, true)) => return None,
+                    // nothing holds it any more (its blocker went since): it may go
+                    None => return Some(op),
+                    Some((dep, false)) => {
+                        let holder = creators.holders(&dep, &op.id, restore, store).into_iter().next()?.0;
+                        next.insert(op.id.clone(), holder);
+                    }
+                }
+                first.get_or_insert_with(|| op.id.clone());
+                let at = ops.len();
+                ops.insert(op.id.clone(), (at, op));
+            }
+            if n < BATCH_OPS {
+                break;
+            }
+        }
+        // follow the links from the first op until one repeats: that op is on a cycle
+        let mut at = first?;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        while seen.insert(at.clone()) {
+            at = next.get(&at)?.clone();
+            if !ops.contains_key(&at) {
+                return None; // a creator this queue does not list: leave the queue as it is
+            }
+        }
+        // `at` is on the cycle: walk it once and take its earliest member
+        let mut member = at.clone();
+        let mut best = at.clone();
+        loop {
+            member = next.get(&member)?.clone();
+            if member == at {
+                break;
+            }
+            if ops[&member].0 < ops[&best].0 {
+                best = member.clone();
+            }
+        }
+        ops.remove(&best).map(|(_, op)| op)
     }
 
     /// "Sync everything now" (CLIENTS.md §4.3): ask for every scope from where this device is.
     /// Each answer ends with the server's digest, so a scope that diverged is repaired.
-    pub fn recheck(&self, store: &dyn ClientStore) -> Vec<Frame> {
+    /// A scope with a pull of the engine's own still out is left to that pull's answer: a cursor
+    /// check never goes out beside a repair of the same scope (SYNC §6.5).
+    pub fn recheck(&mut self, store: &dyn ClientStore) -> Vec<Frame> {
         if self.state != ClientState::Live {
             return Vec::new();
         }
-        store.scopes().into_iter().map(|scope| Frame::Pull { after: store.cursor(&scope), scope }).collect()
+        let mut out = Vec::new();
+        for scope in store.scopes() {
+            if self.pulls_out.contains_key(&scope) || self.repairing.contains_key(&scope) {
+                continue;
+            }
+            self.asked(&scope);
+            out.push(Frame::Pull { after: store.cursor(&scope), scope });
+        }
+        out
+    }
+
+    /// Nothing this connection still has to do before its socket may close (D-467 rule 3): live, no
+    /// `caught` of the engine's own due, no repair, no check waiting for a restore window, and no
+    /// restore copy pending (held ones included). What a background socket waits for; the new
+    /// outbox is the host's to judge (held new ops do not keep it).
+    pub fn settled(&self, store: &dyn ClientStore) -> bool {
+        self.state == ClientState::Live
+            && self.pulls_out.is_empty()
+            && self.repairing.is_empty()
+            && self.deferred.is_empty()
+            && !store.restore_pending()
+    }
+
+    /// A `caught` of the engine's own is now due for `scope`.
+    fn asked(&mut self, scope: &str) {
+        *self.pulls_out.entry(scope.to_string()).or_insert(0) += 1;
+    }
+
+    /// A `caught` of `scope` came: it answers the oldest request of the engine's own, if any.
+    fn answered(&mut self, scope: &str) {
+        if let Some(n) = self.pulls_out.get_mut(scope) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.pulls_out.remove(scope);
+            }
+        }
+    }
+
+    /// The restore window has closed (D-467 rule 2): the last restore copy was accepted, refused,
+    /// given up or forgotten with its scope. Each scope whose `caught` came while it was open gets
+    /// one check from its cursor, unless a pull of its own is still out (its answer is that check),
+    /// and the window trim held back runs once. Called on every frame and every tick, so a window
+    /// that closes between frames is acted on at the next one.
+    pub fn after_restore(&mut self, store: &mut dyn ClientStore) -> Vec<Frame> {
+        let mut out = Vec::new();
+        if self.deferred.is_empty() || self.state != ClientState::Live || store.restore_pending() {
+            return out;
+        }
+        if let Some(w) = self.window {
+            store.trim(w);
+        }
+        let live: BTreeSet<String> = crate::sort::set(store.scopes());
+        for scope in std::mem::take(&mut self.deferred) {
+            if !live.contains(&scope) || self.pulls_out.contains_key(&scope) || self.repairing.contains_key(&scope) {
+                continue;
+            }
+            self.asked(&scope);
+            out.push(Frame::Pull { after: store.cursor(&scope), scope });
+        }
+        out
+    }
+
+    /// The last welcome's `read_only`: `Some("suspended")` or `Some("upgrade_required")` when the
+    /// account may not write over this connection, `None` when it may. A value this build does not
+    /// know is returned as it came: a client treats any value as read-only.
+    pub fn read_only(&self) -> Option<&str> {
+        self.read_only.as_deref()
+    }
+
+    /// How many ops are waiting on a parent this device has not had accepted (as of the last
+    /// `pump`): what a client can show as "N waiting to sync" instead of appearing stuck.
+    pub fn waiting(&self) -> usize {
+        self.blocked_pending.len()
     }
 
     /// Scopes being re-pulled after a digest mismatch.
@@ -444,18 +1381,119 @@ impl ClientEngine {
         v
     }
 
+    /// Re-pull a scope whose digest differs. Ops are idempotent, so a repair is safe to repeat; it
+    /// is bounded per connection ([`REPAIR_ATTEMPTS`]) so a mismatch a full pull cannot settle
+    /// stops pulling and is left to the next connect, instead of looping on one socket.
+    fn start_repair(&mut self, store: &mut dyn ClientStore, scope: &str, out: &mut Vec<Outgoing>) {
+        let attempts = self.repair_attempts.entry(scope.to_string()).or_insert(0);
+        if *attempts >= REPAIR_ATTEMPTS {
+            return;
+        }
+        *attempts += 1;
+        self.repairs += 1;
+        store.reset_scope(scope);
+        self.repairing.insert(scope.to_string(), BTreeSet::new());
+        self.asked(scope);
+        out.push(Frame::Pull { scope: scope.to_string(), after: 0 }.into());
+    }
+
+    /// A `caught` of a scope with the server's digest: end a repair and compare.
+    ///
+    /// A repair sweeps (drops what its pull did not deliver: the account no longer sees it) only
+    /// when what it was sent equals this digest, so a sweep never removes an op the server says the
+    /// device should hold — whichever `caught` this is: the repair's own answer, a cursor check sent
+    /// earlier, or one the server sent unasked after a permission change (Astra r7 #4). If the
+    /// device already equals the digest the repair ends with nothing to sweep. Otherwise it waits;
+    /// once no pull of the engine's own is out for the scope, its answer has come and held more
+    /// than the snapshot — live ops can land in a repair's set: the server stops fan-out only once
+    /// it has processed the pull, so an op fanned out in between is recorded as delivered when the
+    /// pull's snapshot does not have it (a permission change hid it meanwhile) — so it starts again
+    /// (bounded).
+    fn settle_caught(&mut self, store: &mut dyn ClientStore, scope: &str, digest: Digest, out: &mut Vec<Outgoing>) {
+        if let Some(seen) = self.repairing.get(scope) {
+            if store.digest_kept(scope, seen) == digest {
+                let seen = self.repairing.remove(scope).unwrap_or_default();
+                store.evict(scope, &seen);
+            } else if store.digest(scope) == digest {
+                self.repairing.remove(scope);
+            } else {
+                if !self.pulls_out.contains_key(scope) {
+                    self.repairing.remove(scope);
+                    self.start_repair(store, scope, out);
+                }
+                return;
+            }
+        }
+        if store.digest(scope) != digest {
+            self.start_repair(store, scope, out);
+        } else {
+            // the bound is on repairs that do not settle a mismatch, in a row: once the digests
+            // agree, a later mismatch (a restore copy checked when its window closed) gets its own
+            self.repair_attempts.remove(scope);
+        }
+    }
+
+    /// Apply a typed page from the authoritative server delivery path.
+    pub(crate) fn on_records(
+        &mut self,
+        store: &mut MemStore,
+        scope: &str,
+        records: Vec<Record>,
+        to: i64,
+    ) -> Vec<Frame> {
+        self.apply_ops(store, scope, records, to, MemStore::put_remote_record);
+        self.after_restore(store)
+    }
+
+    fn apply_ops<S: ClientStore + ?Sized, R: Borrow<Op>>(
+        &mut self,
+        store: &mut S,
+        scope: &str,
+        rows: Vec<R>,
+        to: i64,
+        put_remote: impl Fn(&mut S, R),
+    ) {
+        if let Some(seen) = self.repairing.get_mut(scope) {
+            seen.extend(rows.iter().map(|row| Borrow::<Op>::borrow(row).id.clone()));
+        }
+        for row in rows.into_iter().filter(|row| !outside_window(row.borrow(), self.window)) {
+            put_remote(store, row);
+        }
+        if to > store.cursor(scope) {
+            store.set_cursor(scope, to);
+        }
+    }
+
+    /// A frame from the server: the frames to send back, under the legacy contract
+    /// ([`Egress::Unsigned`], see [`ClientEngine::pump`]).
     pub fn on_frame(&mut self, store: &mut dyn ClientStore, frame: Frame) -> Vec<Frame> {
-        let mut out = Vec::new();
+        legacy(self.on_frame_with(store, frame, Egress::Unsigned))
+    }
+
+    /// [`ClientEngine::on_frame`] for a record-aware host: control frames and [`RecordPush`]es in
+    /// the one order they go.
+    pub fn on_frame_records(&mut self, store: &mut dyn ClientStore, frame: Frame) -> Vec<Outgoing> {
+        self.on_frame_with(store, frame, Egress::Records)
+    }
+
+    pub(crate) fn on_frame_with(&mut self, store: &mut dyn ClientStore, frame: Frame, egress: Egress) -> Vec<Outgoing> {
+        let mut out: Vec<Outgoing> = Vec::new();
         match frame {
-            Frame::Welcome { epoch, account_id, offset_ms, scopes, max_seq, reconcile, .. } => {
+            Frame::Welcome { epoch, account_id, offset_ms, scopes, max_seq, reconcile, read_only, .. } => {
                 self.last_offset_ms = offset_ms;
+                store.set_account(&account_id);
                 self.account_id = Some(account_id);
+                self.read_only = read_only;
                 store.set_epoch(&epoch);
                 // scopes the account lost while this device was away
                 for gone in store.scopes().into_iter().filter(|s| !scopes.contains(s)) {
                     store.forget(&gone);
                 }
                 self.repairing.clear();
+                self.repair_attempts.clear();
+                self.deferred.clear();
+                // the catch-up of every scope ends with a `caught` (on a reconcile, the pulls below)
+                self.pulls_out = crate::sort::map(scopes.iter().map(|s| (s.clone(), 1)));
                 store.set_scopes(&scopes);
                 self.state = ClientState::Live;
                 if reconcile {
@@ -468,19 +1506,53 @@ impl ClientEngine {
                         store.demote_for_restore(s);
                         store.reset_scope(s);
                     }
-                    out.extend(self.pump(store));
+                    out.extend(self.pump_with(store, egress));
                     for s in &scopes {
-                        out.push(Frame::Pull { scope: s.clone(), after: 0 });
+                        out.push(Frame::Pull { scope: s.clone(), after: 0 }.into());
                     }
                     return out;
                 }
-                out.extend(self.pump(store));
+                out.extend(self.pump_with(store, egress));
             }
             Frame::Ack { batch, results } => {
-                let flown = self.in_flight.remove(&batch).unwrap_or_default();
+                // The batch this connection sent, if it is still in flight: the only answer any row
+                // takes (r17, SYNC §5.2). An ack of a batch this connection does not have out (an
+                // old socket's, a replay), or an answer for an id its batch did not carry, changes
+                // no row, hold or counter: the row stays pending and its current flight answers it.
+                // A protected restore copy also needs the exact record the batch froze (D-488).
+                let flight = self.in_flight.remove(&batch);
+                let carried: HashMap<&str, usize> = flight
+                    .iter()
+                    .flat_map(|f| f.ids.iter().enumerate().map(|(at, (id, _))| (id.as_str(), at)))
+                    .collect();
+                let sent = |id: &str| {
+                    let f = flight.as_ref()?;
+                    let at = *carried.get(id)?;
+                    Some(Sent { restore: f.restore, frozen: f.frozen.get(at) })
+                };
                 for r in results {
+                    // not an answer of what this connection has out: nothing changes (r17)
+                    if sent(&r.id).is_none() {
+                        continue;
+                    }
+                    // a pending protected copy takes only its own batch's answer, checked before any
+                    // hold, counter or row changes (r16)
+                    if !store.takes_answer(&r.id, sent(&r.id)) {
+                        continue;
+                    }
+                    // a retry of a row no longer on its way (confirmed meanwhile, refused, given up)
+                    // holds and counts nothing; a hold it had goes (r17, M2)
+                    if r.error.as_ref().is_some_and(|e| e.retry) && !store.unaccepted(&r.id) {
+                        self.held.remove(&r.id);
+                        self.unknown_parent_since.remove(&r.id);
+                        self.unknown_parent_retries.remove(&r.id);
+                        continue;
+                    }
                     match (r.seq, r.occurred_at, r.error) {
                         (Some(seq), Some(at), None) => {
+                            self.held.remove(&r.id);
+                            self.unknown_parent_since.remove(&r.id);
+                            self.unknown_parent_retries.remove(&r.id);
                             let stamp = Stamp {
                                 seq,
                                 occurred_at: at,
@@ -488,15 +1560,56 @@ impl ClientEngine {
                                 account_id: r.account_id.or_else(|| self.account_id.clone()).unwrap_or_default(),
                                 device_id: r.device_id.unwrap_or_else(|| self.device_id.clone()),
                             };
-                            store.ack(&r.id, &stamp)
+                            store.ack_sent(&r.id, &stamp, sent(&r.id))
                         }
-                        (_, _, Some(e)) if !e.retry => store.reject(&r.id, e),
+                        (_, _, Some(e)) if !e.retry => {
+                            self.held.remove(&r.id);
+                            self.unknown_parent_since.remove(&r.id);
+                            self.unknown_parent_retries.remove(&r.id);
+                            store.reject_sent(&r.id, e, sent(&r.id));
+                        }
+                        (_, _, Some(mut e)) if e.code == "unknown_parent" => {
+                            let expired = match store.parent_state(&r.id) {
+                                ParentState::Rejected | ParentState::Confirmed => true,
+                                // the device's own parent is still on its way: wait for it, uncapped
+                                ParentState::Pending => {
+                                    self.unknown_parent_since.remove(&r.id);
+                                    self.unknown_parent_retries.remove(&r.id);
+                                    false
+                                }
+                                ParentState::Unknown => {
+                                    let first = *self.unknown_parent_since.entry(r.id.clone()).or_insert(self.now);
+                                    let attempts = self
+                                        .unknown_parent_retries
+                                        .entry(r.id.clone())
+                                        .and_modify(|n| *n += 1)
+                                        .or_insert(1);
+                                    *attempts >= UNKNOWN_PARENT_MAX_RETRIES
+                                        || self.now.saturating_sub(first) >= UNKNOWN_PARENT_MAX_HOLD_MS
+                                }
+                            };
+                            if expired {
+                                self.held.remove(&r.id);
+                                self.unknown_parent_since.remove(&r.id);
+                                self.unknown_parent_retries.remove(&r.id);
+                                e.retry = false;
+                                e.retry_after_ms = None;
+                                store.reject_sent(&r.id, e, sent(&r.id));
+                            } else if let Some(ms) = e.retry_after_ms {
+                                self.held.insert(r.id.clone(), self.now.saturating_add(ms));
+                            }
+                        }
                         (_, _, Some(AckError { retry_after_ms: Some(ms), .. })) => {
+                            // while it waits, ops that name what it creates wait for it too: it
+                            // stays unaccepted, so `pump` still counts it among the creators — a
+                            // new op through the store's walk, a restore copy (SYNC §7.3) through
+                            // the engine's index of them (`Creators`)
                             self.held.insert(r.id.clone(), self.now.saturating_add(ms));
                         }
                         _ => {} // retryable: stays pending
                     }
                 }
+                let flown = flight.map(|f| f.ids).unwrap_or_default();
                 // a scope that went away while the batch was in flight: the server acks ops it
                 // already has by id (a restore push of a copy), but the device no longer reads it
                 let held: BTreeSet<String> = crate::sort::set(store.scopes());
@@ -505,57 +1618,53 @@ impl ClientEngine {
                 for scope in gone {
                     store.forget(scope);
                 }
-                // one written long ago (offline) and only now confirmed: outside the window
-                if let Some(w) = self.window {
+                // one written long ago (offline) and only now confirmed: outside the window (not
+                // while a restore copy is pending: the trim waits for the window to close, D-467)
+                if let Some(w) = self.window
+                    && !store.restore_pending()
+                {
                     let ids: Vec<String> = flown.iter().map(|(id, _)| id.clone()).collect();
                     store.trim_ids(w, &ids);
                 }
-                out.extend(self.pump(store));
+                out.extend(self.pump_with(store, egress));
             }
             Frame::Ops { scope, ops, to } => {
-                let repair = self.repairing.get_mut(&scope);
-                if let Some(seen) = repair {
-                    seen.extend(ops.iter().map(|o| o.id.clone()));
-                }
-                for o in ops.into_iter().filter(|o| !outside_window(o, self.window)) {
-                    store.put_remote(o);
-                }
-                if to > store.cursor(&scope) {
-                    store.set_cursor(&scope, to);
-                }
+                self.apply_ops(store, &scope, ops, to, |store, op| store.put_remote(op));
             }
             Frame::Caught { scope, to, digest } => {
                 if to > store.cursor(&scope) {
                     store.set_cursor(&scope, to);
                 }
-                if let Some(seen) = self.repairing.remove(&scope) {
-                    // a re-pull ended: what it didn't deliver, the account no longer sees. If the
-                    // digests still differ, stop here rather than loop; the next catch-up retries.
-                    store.evict(&scope, &seen);
-                } else if store.digest(&scope) != digest {
-                    // Something diverged: re-pull the whole scope. Ops are idempotent.
-                    self.repairs += 1;
-                    store.reset_scope(&scope);
-                    self.repairing.insert(scope.clone(), BTreeSet::new());
-                    out.push(Frame::Pull { scope, after: 0 });
+                self.answered(&scope);
+                // D-467: while a restore copy is pending nothing is compared, repaired or swept; the
+                // scope gets one check when the window closes (`after_restore`, below)
+                if store.restore_pending() {
+                    self.deferred.insert(scope);
+                } else {
+                    self.settle_caught(store, &scope, digest, &mut out);
                 }
             }
             Frame::Scope { add, remove } => {
                 let mut s: BTreeSet<String> = crate::sort::set(store.scopes());
                 for r in &remove {
                     s.remove(r);
+                    self.pulls_out.remove(r);
+                    self.deferred.remove(r);
                     self.repairing.remove(r);
+                    self.repair_attempts.remove(r);
                     store.forget(r);
                 }
                 for a in &add {
                     s.insert(a.clone());
-                    out.push(Frame::Pull { scope: a.clone(), after: store.cursor(a) });
+                    self.asked(a);
+                    out.push(Frame::Pull { scope: a.clone(), after: store.cursor(a) }.into());
                 }
                 store.set_scopes(&s.into_iter().collect::<Vec<_>>());
             }
             Frame::Pong { .. } | Frame::Error { .. } => {}
             _ => {}
         }
+        out.extend(self.after_restore(store).into_iter().map(Outgoing::from));
         out
     }
 }
@@ -563,18 +1672,19 @@ impl ClientEngine {
 /// In-memory client store: the simulator's store, and the replica the apps keep in memory while
 /// persisting changes write-behind (see [`crate::replica`]).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MemStore {
     pub epoch: Option<String>,
     pub cursors: BTreeMap<String, i64>,
     pub scopes: Vec<String>,
-    /// All ops this device knows, by id. Pending ones have `seq == None`.
+    /// All records this device knows, by id. Pending ones have `seq == None`.
     #[serde(skip)]
-    pub ops: BTreeMap<String, Op>,
+    pub ops: BTreeMap<String, Record>,
     /// Creation order of local ops not yet confirmed (compacted by [`MemStore::compact`]).
     pub local_order: Vec<String>,
     pub rejected: BTreeMap<String, AckError>,
-    /// Ops being restored to a restored server (demoted from confirmed).
-    pub restoring: Vec<String>,
+    /// Ops being restored to a restored server (demoted from confirmed), in the order they go.
+    pub restoring: RestoreQueue,
     /// Op ids changed since the last [`MemStore::take_dirty`].
     #[serde(skip)]
     pub dirty: BTreeSet<String>,
@@ -588,15 +1698,320 @@ pub struct MemStore {
     /// Op ids evicted since the last [`MemStore::take_dirty`] (to delete from storage).
     #[serde(skip)]
     pub removed: BTreeSet<String>,
+    /// Entities whose rejected creating op was dismissed from *Sync issues*, keyed by
+    /// `(table, entity_id)`, so sibling ops (`message.edit`, `poll.vote`, …) still know their
+    /// parent was rejected even after dismissal without colliding across tables.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty", deserialize_with = "de_dismissed_parents")]
+    pub(crate) dismissed_parents: BTreeSet<(String, String)>,
+    /// [`ClientStore::restore_version`]: bumped whenever restore copies are added (a demotion, a
+    /// reload of the saved outbox, a copy loaded or taken over), so the engine re-indexes them.
+    #[serde(skip)]
+    pub(crate) restore_version: u64,
+    /// Tombstones: ops the person gave up (a held op cancelled, D-076; a refused one dismissed from
+    /// *Sync issues*). Saved with the outbox so that no tab can send one again from a copy it still
+    /// holds in memory ([`MemStore::wants`]); one goes when a server copy of its op arrives.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dropped: BTreeSet<String>,
+    /// D-482: the held `message.send` ops the person cancelled (a subset of the tombstones), saved
+    /// with them under the same fence. A tab that lost the lock may have sent one in the same
+    /// instant; when the server's copy of it reaches the syncing tab, the cancel becomes one ordinary
+    /// `message.delete` of that message ([`crate::replica::Replica::on_frame`]), made in the same
+    /// save that clears the entry, so a reload or a takeover in between sends it exactly once.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cancelled: BTreeSet<String>,
+    /// Retry deadlines of held ops (D-076): op id -> device time (ms) it may go again. The engine's
+    /// own map ([`ClientEngine::held`]) is the live one; the replica saves it here with the outbox
+    /// and the one builder of a replica from what is saved reads it back (D-468), so a tab taking
+    /// over or a restart sends nothing before the server said it may (Astra r7 #10).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held: BTreeMap<String, i64>,
+    /// The account this device syncs as (from the last `welcome`): who "another account" is when a
+    /// pending restore copy is kept off the screen ([`MemStore::shown`], D-468).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// D-488 phase 2C: protected restore copies the server acknowledged by id alone. A stamp-only ack
+    /// proves neither that the held body is the server's nor that this account may read it now, so
+    /// the copy keeps its body and receipt, takes only the ack's epoch-local `seq` (it left the
+    /// outbox) and keeps the read rule's pre-ack ceiling ([`MemStore::admits`]) until an
+    /// authoritative delivery replaces the whole record or a validated removal (scope loss, a
+    /// repair's sweep, the window trim) takes row and marker together. Saved with the outbox.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub awaiting_canonical: BTreeSet<String>,
+    /// Ids this replica wrote itself ([`MemStore::add_local`]) since the last take: the positive
+    /// provenance a record-aware host's same-device journal and tab handoff may carry
+    /// ([`MemStore::take_authored`]). Never saved: a restart has nothing newly authored.
+    #[serde(skip)]
+    pub(crate) authored: BTreeSet<String>,
+}
+
+/// Whether `op` carries a stamp of the server's: an op this device made and never had accepted has
+/// none, and a demoted restore copy keeps them all after losing its `seq` (SYNC §7.3).
+pub(crate) fn server_stamped(op: &Op) -> bool {
+    op.account_id.is_some() || op.device_id.is_some() || op.occurred_at.is_some() || op.received_at.is_some()
+}
+
+/// Why a delivered Ops page of `scope` up to `to` can't be applied, or `None` (r16 finding 4). Every
+/// row is server-confirmed history of that scope: its `scope` is the page's (else repair coverage and
+/// the cursor go to one scope while the row is indexed under another) and it has a `seq` in `1..=to`
+/// (else a row the server never confirmed would clear a pending or awaiting marker, be stored as
+/// readable and move the cursor). Checked over the whole page before anything of it is observed or
+/// applied. The saved-row and restore-push readers keep accepting demoted (seq-less) records.
+pub(crate) fn delivery_page_error<'a>(scope: &str, ops: impl IntoIterator<Item = &'a Op>, to: i64) -> Option<String> {
+    for op in ops {
+        if op.scope != scope {
+            return Some(format!("op {} of scope {} in a page of {scope}", op.id, op.scope));
+        }
+        match op.seq {
+            Some(seq) if (1..=to).contains(&seq) => {}
+            Some(seq) => return Some(format!("op {} has seq {seq}, outside the page's 1..={to}", op.id)),
+            None => return Some(format!("op {} came without a seq", op.id)),
+        }
+    }
+    None
+}
+
+/// Whether an entry of the older browser journal (`chorus-unsaved-ops`, an array of every dirty op an
+/// older Chorus held) may go into the store as a write of this device (D-488, r16 finding 1). That
+/// journal held server copies too, another account's message among them, and one whose id is no
+/// longer stored may be one a permission repair forgot: only an op this device made (its clock's
+/// node is `node`) that the server never stamped, without a `seq`, a receipt or a record wrapper,
+/// is one. Anything else is server history the server delivers again: it stays in that journal.
+pub fn own_journal_write(entry: &serde_json::Value, node: u32) -> bool {
+    let Some(fields) = entry.as_object() else { return false };
+    if fields.contains_key(crate::server_auth::EVIDENCE_FIELD) || fields.contains_key("record_format") {
+        return false;
+    }
+    let Ok(op) = Op::deserialize(entry) else { return false };
+    !op.id.is_empty() && op.seq.is_none() && !server_stamped(&op) && op.hlc.node == node
+}
+
+/// Whether a stored record is protected (D-488, RESTORE_AUTH §3): it carries a receipt, or it is a
+/// server copy (stamped) whose body claims server authority, including a legacy row without a
+/// receipt ([`crate::server_auth::claims_server_authority`]). An op this device made itself is
+/// never protected: it goes the ordinary way and the server judges it.
+pub(crate) fn protected_record(record: &Record) -> bool {
+    match record {
+        Record::WithEvidence(_) => true,
+        Record::Unsigned(op) => server_stamped(op) && crate::server_auth::claims_server_authority(op),
+    }
+}
+
+fn de_dismissed_parents<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<(String, String)>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Pair(String, String),
+        Legacy(String),
+    }
+    let entries = Vec::<Entry>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|e| match e {
+            Entry::Pair(table, id) if !table.is_empty() && !id.is_empty() => Some((table, id)),
+            Entry::Pair(..) => None,
+            Entry::Legacy(id) if !id.is_empty() => Some(("*".to_string(), id)),
+            Entry::Legacy(_) => None,
+        })
+        .collect())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Probes of restoring-queue ids on this thread (tests: the cost of "is this op being restored",
+    /// Astra r6 #4 and #10). Counted where the work happens, not estimated: every comparison of two
+    /// [`restore_id::Key`]s and every read of one's text is one probe, so a list walk swapped in for
+    /// the index costs one probe per entry it passes and the cost test fails.
+    pub(crate) static RESTORE_COMPARES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The ids of [`RestoreQueue`], in a module of their own so that nothing — not even the queue —
+/// can look at an id's text without being counted in tests ([`RESTORE_COMPARES`]).
+mod restore_id {
+    use std::borrow::Cow;
+    use std::cmp::Ordering;
+
+    /// A restoring-queue id. Comparing two, or reading one's text, is a probe.
+    #[derive(Clone, Debug)]
+    pub struct Key<'a>(Cow<'a, str>);
+
+    #[inline]
+    fn probe() {
+        #[cfg(test)]
+        super::RESTORE_COMPARES.with(|c| c.set(c.get() + 1));
+    }
+
+    impl Key<'static> {
+        pub fn owned(id: String) -> Self {
+            Key(Cow::Owned(id))
+        }
+    }
+
+    impl<'a> Key<'a> {
+        /// A key to look `id` up with, without copying it.
+        pub fn of(id: &'a str) -> Self {
+            Key(Cow::Borrowed(id))
+        }
+        pub fn id(&self) -> &str {
+            probe();
+            &self.0
+        }
+    }
+
+    impl PartialEq for Key<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            probe();
+            self.0 == other.0
+        }
+    }
+    impl Eq for Key<'_> {}
+    impl PartialOrd for Key<'_> {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Key<'_> {
+        fn cmp(&self, other: &Self) -> Ordering {
+            probe();
+            self.0.cmp(&other.0)
+        }
+    }
+}
+
+use restore_id::Key;
+
+/// The copies a restore put back into the outbox (SYNC §7.3), in the order they go, with an index:
+/// "is this op being restored" — asked for every new op on every pump, and on every ack, sweep and
+/// trim — is a lookup, not a walk of a list that can hold a whole restored history (Astra r6 #4:
+/// 10 000 fresh writes behind a 40 000-op restore was 400 million comparisons a pump). Saved as
+/// the plain list of ids it always was. Removing an id is a lookup too: the list keeps its slot
+/// until dead slots outnumber live ones, and every reader skips them.
+#[derive(Clone, Debug, Default)]
+pub struct RestoreQueue {
+    order: Vec<Key<'static>>,
+    live: BTreeSet<Key<'static>>,
+}
+
+impl RestoreQueue {
+    /// Whether `id` is in the queue.
+    pub fn contains(&self, id: &str) -> bool {
+        // a borrowed key: the set of `'static` keys is read as a set of shorter-lived ones
+        let live: &BTreeSet<Key<'_>> = &self.live;
+        live.contains(&Key::of(id))
+    }
+    /// The ids in the order they go.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        let compact = self.order.len() == self.live.len();
+        self.order.iter().filter(move |k| compact || self.live.contains(*k)).map(|k| k.id())
+    }
+    pub fn len(&self) -> usize {
+        self.live.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
+    /// The ids in order, as a list.
+    pub fn to_vec(&self) -> Vec<String> {
+        self.iter().map(str::to_string).collect()
+    }
+    /// Add `id` at the end (once).
+    pub fn push(&mut self, id: String) {
+        if self.contains(&id) {
+            return;
+        }
+        // a dead slot of the same id would read twice once the id is live again
+        self.compact();
+        self.live.insert(Key::owned(id.clone()));
+        self.order.push(Key::owned(id));
+    }
+    /// Take `id` out; whether it was there.
+    pub fn remove(&mut self, id: &str) -> bool {
+        if !self.contains(id) {
+            return false;
+        }
+        self.live.remove(&Key::owned(id.to_string()));
+        if self.order.len() > 2 * self.live.len() + 64 {
+            self.compact();
+        }
+        true
+    }
+    /// Keep only the ids `keep` accepts.
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.live.retain(|k| keep(k.id()));
+        self.compact();
+    }
+    fn compact(&mut self) {
+        if self.order.len() != self.live.len() {
+            let live = &self.live;
+            self.order.retain(|k| live.contains(k));
+        }
+    }
+}
+
+impl From<Vec<String>> for RestoreQueue {
+    fn from(ids: Vec<String>) -> Self {
+        let mut q = RestoreQueue::default();
+        for id in ids {
+            q.push(id);
+        }
+        q
+    }
+}
+
+impl PartialEq for RestoreQueue {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl Serialize for RestoreQueue {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for RestoreQueue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Vec::<String>::deserialize(d).map(RestoreQueue::from)
+    }
+}
+
+/// What a reader of a stored op wants it for ([`MemStore::readable`], the one device-side read rule).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Read {
+    /// Its content: the projection, revisions, histories, search.
+    Content,
+    /// As a refusal in *Sync issues* (its text can be read and copied there).
+    Issue,
+    /// That it exists and where it stands (the Fixed list's status, a held message's timer).
+    Status,
 }
 
 impl MemStore {
     pub fn add_local(&mut self, op: Op) {
         self.touched.insert(op.id.clone());
+        self.authored.insert(op.id.clone());
         self.local_order.push(op.id.clone());
         self.dirty.insert(op.id.clone());
         self.meta_dirty = true;
-        self.ops.insert(op.id.clone(), op);
+        self.ops.insert(op.id.clone(), Record::Unsigned(op));
+    }
+
+    /// Replace the whole server record under its ID: the authoritative delivery, the one way an
+    /// awaiting copy is settled with content (its marker goes in the same change).
+    fn put_remote_record(&mut self, record: Record) {
+        let id = &record.id;
+        if self.rejected.remove(id).is_some()
+            | self.restoring.remove(id)
+            | self.dropped.remove(id)
+            | self.awaiting_canonical.remove(id)
+        {
+            self.meta_dirty = true;
+        }
+        self.dirty.insert(id.clone());
+        self.touched.insert(id.clone());
+        self.ops.insert(id.clone(), record);
     }
 
     /// Drop confirmed ids from the local order queue.
@@ -614,21 +2029,292 @@ impl MemStore {
         std::mem::take(&mut self.touched)
     }
 
-    /// Changed ops (current versions) and whether the meta changed, clearing the flags.
+    /// Legacy dirty ops and whether the metadata changed, clearing the flags. A replica with
+    /// receipt-bearing changes must use [`MemStore::take_dirty_records`].
     pub fn take_dirty(&mut self) -> (Vec<Op>, bool) {
-        let ids = std::mem::take(&mut self.dirty);
+        self.take_dirty_with(|record| match record {
+            Record::Unsigned(op) => op.clone(),
+            Record::WithEvidence(_) => panic!("receipt-bearing changes require take_dirty_records"),
+        })
+    }
+
+    /// The ids written here since the last take that this take saves as unsent local ops: still
+    /// dirty, proof-free, without a `seq` and without a server stamp. Anything else (a remote row, a
+    /// restore copy, a confirmed or forgotten one) is not this device's fresh write (D-488). Call it
+    /// before the dirty set is taken; it drains the provenance either way.
+    /// The ids to delete from the disk, clearing them. A row held again since its removal (a scope
+    /// lost, granted again and its row delivered again before this take) is put, not deleted: both
+    /// hosts delete after they put (r16). A removal after the upsert already took the row out of
+    /// `ops` and `dirty` ([`MemStore::remove_row`]).
+    pub(crate) fn take_removed(&mut self) -> Vec<String> {
+        let removed = std::mem::take(&mut self.removed);
+        removed.into_iter().filter(|id| !self.ops.contains_key(id)).collect()
+    }
+
+    pub(crate) fn take_authored(&mut self) -> Vec<String> {
+        let authored = std::mem::take(&mut self.authored);
+        authored
+            .into_iter()
+            .filter(|id| {
+                self.dirty.contains(id)
+                    && matches!(self.ops.get(id), Some(Record::Unsigned(o)) if o.seq.is_none() && !server_stamped(o))
+            })
+            .collect()
+    }
+
+    /// Dirty records (their current versions) and whether the metadata changed.
+    pub fn take_dirty_records(&mut self) -> (Vec<Record>, bool) {
+        self.take_dirty_with(Record::clone)
+    }
+
+    fn take_dirty_with<R>(&mut self, copy: impl Fn(&Record) -> R) -> (Vec<R>, bool) {
+        let rows = self.dirty.iter().filter_map(|id| self.ops.get(id)).map(copy).collect();
+        self.dirty.clear();
         let meta = std::mem::replace(&mut self.meta_dirty, false);
-        (ids.iter().filter_map(|id| self.ops.get(id).cloned()).collect(), meta)
+        (rows, meta)
     }
 
     /// Confirmed ops for projection/comparison.
     pub fn confirmed(&self) -> impl Iterator<Item = &Op> {
-        self.ops.values().filter(|o| o.seq.is_some())
+        self.ops.values().map(Record::op).filter(|o| o.seq.is_some())
     }
 
-    /// What the UI would project: confirmed + pending, minus rejected.
+    /// What the UI would project: confirmed + pending, minus rejected, minus another account's
+    /// restore copies the server has not taken yet ([`MemStore::readable`] with [`Read::Content`]).
     pub fn visible(&self) -> impl Iterator<Item = &Op> {
-        self.ops.values().filter(|o| !self.rejected.contains_key(&o.id))
+        self.ops.values().map(Record::op).filter(|o| self.admits(o, Read::Content))
+    }
+
+    /// `id`'s copy if the UI may read its content ([`MemStore::readable`] with [`Read::Content`]).
+    pub fn shown(&self, id: &str) -> Option<&Op> {
+        self.readable(id, Read::Content)
+    }
+
+    /// The refused ops *Sync issues* may show, with why ([`MemStore::readable`] with [`Read::Issue`]).
+    pub fn issues(&self) -> impl Iterator<Item = (&Op, &AckError)> {
+        self.rejected.iter().filter_map(|(id, e)| self.readable(id, Read::Issue).map(|o| (o, e)))
+    }
+
+    /// THE device-side read rule (SYNC §6.5, D-468 C, Kimi r8–r10 findings 3 and 4): whether the
+    /// stored copy of `id` may be shown on this device, and as what. Every reader of stored ops asks
+    /// it — the projection and its incremental refresh, revisions, front histories, search (which
+    /// reads the projection), *Sync issues* and its Fixed list, held messages, and through
+    /// [`MemStore::shown_key`] the cold-start snapshot — on the web and on Android alike. A source
+    /// scan holds the readers to it (`device_read_choke_point.rs`).
+    ///
+    /// Hidden is not deleted (D-468, Astra r7 #6): a pending restore copy written by another account
+    /// (or by an account this device cannot name yet) is not shown as anything — not its content,
+    /// not as a refusal, not by its status. The server may hold or refuse such a copy for good (the
+    /// account is suspended, or may no longer read that history) and no catch-up can tell, so the
+    /// device must not show what only its own old copy says. It stays on the device (D-467 rule 2)
+    /// and is shown again once the server accepts it or sends its own copy. Otherwise a refused op
+    /// is shown as an issue and not as content, and every other copy as content.
+    pub fn readable(&self, id: &str, read: Read) -> Option<&Op> {
+        self.ops.get(id).map(Record::op).filter(|o| self.admits(o, read))
+    }
+
+    fn admits(&self, o: &Op, read: Read) -> bool {
+        // an awaiting copy (D-488) keeps the ceiling it had while it was a pending restore copy
+        let restore_copy = if o.seq.is_none() { self.is_restoring(&o.id) } else { self.is_awaiting(&o.id) };
+        let foreign_restore =
+            restore_copy && o.account_id.as_deref().is_some_and(|author| self.account.as_deref() != Some(author));
+        if foreign_restore {
+            return false;
+        }
+        let refused = self.rejected.contains_key(&o.id);
+        match read {
+            Read::Content => !refused,
+            Read::Issue => refused,
+            Read::Status => true,
+        }
+    }
+
+    /// Everything [`MemStore::readable`] depends on besides the op copies themselves: this account,
+    /// the scope list (what a build admits), the restoring list, the refusals, the tombstones and the
+    /// copies awaiting their canonical record (D-488). A
+    /// view saved under one key is stale under another, before any op is read: the web's cold-start
+    /// snapshot carries the key it was taken under and is not shown when the saved metadata's key
+    /// differs (SYNC §6.5).
+    pub fn shown_key(&self) -> String {
+        use sha2::{Digest as _, Sha256};
+        let mut h = Sha256::new();
+        let mut field = |tag: &str, items: &mut dyn Iterator<Item = &str>| {
+            h.update(tag.as_bytes());
+            for i in items {
+                h.update((i.len() as u64).to_le_bytes());
+                h.update(i.as_bytes());
+            }
+            h.update([0xff]);
+        };
+        field("account", &mut self.account.iter().map(String::as_str));
+        let scopes = crate::sort::set(self.scopes.iter().map(String::as_str));
+        field("scopes", &mut scopes.into_iter());
+        let restoring = crate::sort::set(self.restoring.iter());
+        field("restoring", &mut restoring.into_iter());
+        field("rejected", &mut self.rejected.keys().map(String::as_str));
+        field("dropped", &mut self.dropped.iter().map(String::as_str));
+        // only when it names any, so a store with none keeps the key it had before D-488
+        if !self.awaiting_canonical.is_empty() {
+            field("awaiting", &mut self.awaiting_canonical.iter().map(String::as_str));
+        }
+        h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The one filter of a saved row on its way into a replica built from what is saved (r9 A: the
+    /// builder is [`crate::replica::Replica::begin`], then `add_ops` for every row, then
+    /// `settle_saved`). The saved metadata is read first and is the truth; for each row:
+    /// - a row a saved tombstone names that the server never stamped was given up: it is not loaded
+    ///   and leaves the disk (`removed`) — a journal or a late write may have put it back;
+    /// - a confirmed copy (a `seq`) or a receipt-bearing copy of a tombstoned op is newer than the
+    ///   tombstone: the tombstone goes, the copy stays (a tombstone names one op id and never removes
+    ///   a newer copy). A demoted unsigned protected copy is not: its stamps predate the dismissal,
+    ///   which stays while the copy leaves (r17);
+    /// - a confirmed row or a restore copy of a scope the saved list no longer names is forgotten
+    ///   (the account lost it; [`ClientStore::forget`] semantics), and so is a protected row (a
+    ///   receipt, or a server copy claiming server authority, even after a demotion cleared its
+    ///   `seq`) whose restore marker was lost (D-488, r16); the device's own unsent ops stay, to be
+    ///   refused with a reason. Without a saved scope list nothing is filtered by scope.
+    ///
+    /// The whole record is admitted or not: its receipt is never split from its body here.
+    /// True when `record` belongs in the replica.
+    pub(crate) fn admit_saved(&mut self, record: &Record) -> bool {
+        let o = record.op();
+        // a protected row (a receipt, or a server copy claiming server authority) is server history
+        // even after a demotion cleared its `seq` and its restore marker was lost: in a scope the
+        // saved list no longer names it is forgotten, never queued for restore there (r16)
+        let server_copy = o.seq.is_some() || protected_record(record);
+        if self.dropped.contains(&o.id) {
+            // a dismissal or cancel is retired only by a copy newer than it: a confirmed one (a
+            // `seq`) or one carrying a receipt. A demoted unsigned protected copy's stamps predate
+            // the person's decision: the dismissal stays and the copy leaves (r17, Astra's re-check)
+            let newer = o.seq.is_some() || matches!(record, Record::WithEvidence(_));
+            if !newer {
+                self.removed.insert(o.id.clone());
+                return false;
+            }
+            self.dropped.remove(&o.id);
+            self.meta_dirty = true;
+        }
+        if !self.scopes.is_empty() && !self.scopes.contains(&o.scope) {
+            let restoring = self.restoring.remove(&o.id);
+            if restoring || server_copy {
+                self.meta_dirty |= restoring;
+                self.removed.insert(o.id.clone());
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The saved restore markers checked against the rows they name, once every saved row went
+    /// through [`MemStore::admit_saved`] (the end of the one builder, `Replica::settle_saved`):
+    /// - a marker whose row this device does not hold, or whose row is confirmed, goes: it can never
+    ///   be sent, and would hold the restore window open for ever (D-467 rules 2 and 3 wait on it);
+    /// - an unconfirmed protected row ([`protected_record`]: a receipt, or a legacy server copy that
+    ///   claims server authority) is a restore copy (only a demotion makes one, D-488): when the
+    ///   saved list lost its marker it gets it back, after the listed ones, by clock;
+    /// - a protected row is never a fresh write of this device: it leaves the local order;
+    /// - an awaiting marker ([`MemStore::awaiting_canonical`]) whose row this device does not hold,
+    ///   or whose row has no `seq` (it is a restore copy, or nothing), goes.
+    pub(crate) fn settle_restore_markers(&mut self) {
+        let ops = &self.ops;
+        let stale: Vec<String> = self
+            .restoring
+            .iter()
+            .filter(|id| ops.get(*id).is_none_or(|o| o.seq.is_some()))
+            .map(str::to_string)
+            .collect();
+        let unawaited: Vec<String> =
+            self.awaiting_canonical.iter().filter(|id| ops.get(*id).is_none_or(|o| o.seq.is_none())).cloned().collect();
+        let mut unmarked: Vec<(crate::hlc::Hlc, String)> = ops
+            .values()
+            .filter(|r| protected_record(r) && r.seq.is_none() && !self.is_restoring(&r.id))
+            .map(|r| (r.hlc, r.id.clone()))
+            .collect();
+        crate::sort::ord(&mut unmarked);
+        let listed = self.local_order.len();
+        self.local_order.retain(|id| !ops.get(id).is_some_and(protected_record));
+        if stale.is_empty() && unawaited.is_empty() && unmarked.is_empty() && listed == self.local_order.len() {
+            return;
+        }
+        for id in stale {
+            self.restoring.remove(&id);
+        }
+        for id in unawaited {
+            self.awaiting_canonical.remove(&id);
+            self.touched.insert(id);
+        }
+        if !unmarked.is_empty() {
+            self.restore_version += 1;
+        }
+        for (_, id) in unmarked {
+            // who may read it changed: a restore copy of another account is not shown (`admits`)
+            self.touched.insert(id.clone());
+            self.restoring.push(id);
+        }
+        self.meta_dirty = true;
+    }
+
+    /// Whether `id` is on the restoring list: every "is this op being restored" question of the
+    /// store goes through here, an index lookup ([`RestoreQueue::contains`]).
+    pub(crate) fn is_restoring(&self, id: &str) -> bool {
+        self.restoring.contains(id)
+    }
+
+    /// Whether `id` is a protected copy the server acknowledged by id alone and whose canonical
+    /// record has not arrived ([`MemStore::awaiting_canonical`]).
+    pub fn is_awaiting(&self, id: &str) -> bool {
+        !self.awaiting_canonical.is_empty() && self.awaiting_canonical.contains(id)
+    }
+
+    /// Whether an ack or refusal answers the protected restore copy `record` holds (D-488 phase 2C):
+    /// the copy is still on its way in the restore queue, and this connection's restore batch
+    /// carried exactly this record, as the pump froze it (a legacy batch keeps its frozen copy too,
+    /// though it sent the bare op: r16). Anything else (a stale or replayed ack, a batch that froze an older receipt or
+    /// body, an id the batch did not carry) answers nothing: the copy stays queued and goes again as
+    /// it is now, never losing its body or receipt.
+    fn answers_restore_copy(&self, record: &Record, sent: Option<Sent<'_>>) -> bool {
+        let Some(sent) = sent else { return false };
+        let carried = match sent.frozen {
+            // by representation: a stored body that differs from the sent one only in a signed
+            // zero or a float tag was not what the server answered
+            Some(frozen) => frozen.change_to(record) == crate::server_auth::CopyChange::Same,
+            None => false,
+        };
+        sent.restore && carried && self.is_restoring(&record.id) && self.wants(record)
+    }
+
+    /// Take a stored row out with everything that names it: what a removal (a sweep, a lost scope,
+    /// the window trim) does, so no awaiting marker outlives its row.
+    fn remove_row(&mut self, id: String) {
+        self.ops.remove(&id);
+        self.dirty.remove(&id);
+        if self.awaiting_canonical.remove(&id) {
+            self.meta_dirty = true;
+        }
+        self.touched.insert(id.clone());
+        self.removed.insert(id);
+    }
+
+    /// The one answer to "is this op still wanted on its way to the server" (r7 O0): no server
+    /// `seq`, not refused, not given up ([`MemStore::dropped`]). Every path that can put an op on
+    /// the wire asks it — both queue walks, [`ClientStore::unaccepted`], the outbox count, and the
+    /// replica's `relist_unsent`, `adopt_local` and takeover — so a copy one tab still holds cannot
+    /// bring back what the person cancelled or dismissed in another.
+    pub fn wants(&self, o: &Op) -> bool {
+        o.seq.is_none() && !self.rejected.contains_key(&o.id) && !self.dropped.contains(&o.id)
+    }
+
+    /// The pending queue in send order, including full restore records: what a record-aware pump
+    /// reads ([`ClientStore::pending_record_page`]). The legacy pump reads [`ClientStore::pending`],
+    /// which leaves receipt-bearing rows out.
+    pub fn pending_records(&self, restore: bool) -> impl Iterator<Item = &Record> {
+        let restoring = restore.then(|| self.restoring.iter()).into_iter().flatten();
+        let new = (!restore)
+            .then(|| self.local_order.iter().map(String::as_str).filter(|id| !self.is_restoring(id)))
+            .into_iter()
+            .flatten();
+        restoring.chain(new).filter_map(|id| self.ops.get(id)).filter(|o| self.wants(o))
     }
 }
 
@@ -654,44 +2340,115 @@ impl ClientStore for MemStore {
         self.scopes = scopes.to_vec();
         self.meta_dirty = true;
     }
-    fn put_remote(&mut self, op: Op) {
-        if self.rejected.remove(&op.id).is_some() || self.restoring.contains(&op.id) {
-            self.restoring.retain(|id| *id != op.id);
-            self.meta_dirty = true;
+    fn set_account(&mut self, account: &str) {
+        if self.account.as_deref() == Some(account) {
+            return;
         }
-        self.dirty.insert(op.id.clone());
-        self.touched.insert(op.id.clone());
-        self.ops.insert(op.id.clone(), op);
+        self.account = Some(account.into());
+        self.meta_dirty = true;
+        // who counts as "another account" changed: every restore copy may show differently, and so
+        // may every copy awaiting its canonical record (it left the restore queue at its ack, and
+        // this account's own awaiting copy shows while another's doesn't, r16 finding 5)
+        let ids: Vec<String> =
+            self.restoring.iter().map(str::to_string).chain(self.awaiting_canonical.iter().cloned()).collect();
+        self.touched.extend(ids);
+    }
+    fn put_remote(&mut self, op: Op) {
+        self.put_remote_record(Record::Unsigned(op));
     }
     fn ack(&mut self, id: &str, stamp: &Stamp) {
-        if let Some(o) = self.ops.get_mut(id) {
-            stamp.apply(o);
-            self.dirty.insert(id.into());
-            self.touched.insert(id.into());
-        }
-        if self.restoring.iter().any(|x| x == id) {
-            self.restoring.retain(|x| x != id);
-            self.meta_dirty = true;
-        }
+        self.ack_sent(id, stamp, None)
     }
     fn reject(&mut self, id: &str, error: AckError) {
-        if self.ops.get(id).is_some_and(|o| o.seq.is_none()) {
-            self.rejected.insert(id.into(), error);
-            self.touched.insert(id.into());
-            self.meta_dirty = true;
+        self.reject_sent(id, error, None)
+    }
+    fn takes_answer(&self, id: &str, sent: Option<Sent<'_>>) -> bool {
+        match self.ops.get(id) {
+            Some(record) if record.seq.is_none() && protected_record(record) => self.answers_restore_copy(record, sent),
+            _ => true,
         }
     }
+    /// The ack state machine (D-488 phase 2C, SYNC §7.3):
+    /// - a row this device does not hold is not brought back, and a row that already has a `seq`
+    ///   (confirmed, delivered canonically, or awaiting) takes nothing: the ack is bookkeeping only,
+    ///   so a late or replayed ack never re-marks a canonical row or overwrites its stamps;
+    /// - a protected copy ([`protected_record`]) takes only the ack of the restore batch that carried
+    ///   it ([`MemStore::answers_restore_copy`]): it gets the ack's `seq` and nothing else of the
+    ///   stamp, leaves the restore queue and waits for its canonical record
+    ///   ([`MemStore::awaiting_canonical`]) under the pre-ack read ceiling. Any other ack leaves it
+    ///   queued as it is;
+    /// - every other copy is stamped ([`Stamp::apply`]), as before.
+    fn ack_sent(&mut self, id: &str, stamp: &Stamp, sent: Option<Sent<'_>>) {
+        let Some(record) = self.ops.get(id) else {
+            // a marker of a row this device no longer holds
+            if self.restoring.remove(id) {
+                self.meta_dirty = true;
+            }
+            return;
+        };
+        if record.seq.is_some() {
+            return;
+        }
+        if protected_record(record) {
+            if !self.answers_restore_copy(record, sent) {
+                return;
+            }
+            if let Some(record) = self.ops.get_mut(id) {
+                record.set_local_seq(Some(stamp.seq));
+            }
+            self.restoring.remove(id);
+            self.awaiting_canonical.insert(id.into());
+            self.meta_dirty = true;
+        } else if let Some(Record::Unsigned(op)) = self.ops.get_mut(id) {
+            stamp.apply(op);
+            if self.restoring.remove(id) {
+                self.meta_dirty = true;
+            }
+        }
+        self.dirty.insert(id.into());
+        self.touched.insert(id.into());
+    }
+    /// A refusal of a pending row: a protected copy only under [`MemStore::answers_restore_copy`],
+    /// receipt-bearing ones included (it stays on the device, under the read rule's ceiling).
+    fn reject_sent(&mut self, id: &str, error: AckError, sent: Option<Sent<'_>>) {
+        let Some(record) = self.ops.get(id).filter(|r| r.seq.is_none()) else { return };
+        if protected_record(record) && !self.answers_restore_copy(record, sent) {
+            return;
+        }
+        self.rejected.insert(id.into(), error);
+        self.touched.insert(id.into());
+        self.meta_dirty = true;
+    }
+    fn pending_creates(&self) -> Vec<(String, Dep)> {
+        // no op copies: this runs once per pump
+        self.pending_records(false).filter_map(|o| created_dep(o).map(|dep| (o.id.clone(), dep))).collect()
+    }
+    fn restoring_creates(&self) -> Vec<(String, Dep)> {
+        self.pending_records(true).filter_map(|o| created_dep(o).map(|dep| (o.id.clone(), dep))).collect()
+    }
+    fn restore_version(&self) -> u64 {
+        self.restore_version
+    }
+    fn unaccepted(&self, id: &str) -> bool {
+        self.ops.get(id).is_some_and(|o| self.wants(o))
+    }
+    fn outbox_len(&self) -> usize {
+        self.pending_records(false).count() + self.pending_records(true).count()
+    }
+
     fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op> {
-        let order = if restore { &self.restoring } else { &self.local_order };
-        order
-            .iter()
-            .filter(|id| !skip.contains(*id) && !self.rejected.contains_key(*id))
-            .filter(|id| restore || !self.restoring.contains(id))
-            .filter_map(|id| self.ops.get(id))
-            .filter(|o| o.seq.is_none())
+        self.pending_records(restore)
+            .filter_map(|record| match record {
+                Record::Unsigned(op) => Some(op),
+                Record::WithEvidence(_) => None,
+            })
+            .filter(|op| !skip.contains(&op.id))
             .take(limit)
             .cloned()
             .collect()
+    }
+    fn pending_record_page(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Record> {
+        self.pending_records(restore).filter(|record| !skip.contains(&record.id)).take(limit).cloned().collect()
     }
     fn demote_for_restore(&mut self, scope: &str) {
         let mut ids: Vec<(i64, String)> = self
@@ -703,16 +2460,31 @@ impl ClientStore for MemStore {
         crate::sort::ord(&mut ids);
         for (_, id) in ids {
             if let Some(o) = self.ops.get_mut(&id) {
-                o.seq = None;
+                o.set_local_seq(None);
             }
+            // an awaiting copy of the last epoch is a restore copy of this one: same body, same
+            // receipt, the restore queue's ceiling instead of the awaiting one
+            self.awaiting_canonical.remove(&id);
             self.dirty.insert(id.clone());
             self.touched.insert(id.clone());
             self.restoring.push(id);
         }
+        self.restore_version += 1;
         self.meta_dirty = true;
     }
     fn digest(&self, scope: &str) -> Digest {
         Digest::of(self.ops.values().filter(|o| o.scope == scope && o.seq.is_some()).map(|o| o.id.as_str()))
+    }
+    fn digest_kept(&self, scope: &str, keep: &BTreeSet<String>) -> Digest {
+        Digest::of(
+            self.ops
+                .values()
+                .filter(|o| o.scope == scope && o.seq.is_some() && keep.contains(&o.id))
+                .map(|o| o.id.as_str()),
+        )
+    }
+    fn restore_pending(&self) -> bool {
+        self.pending_records(true).next().is_some()
     }
     fn reset_scope(&mut self, scope: &str) {
         self.cursors.insert(scope.into(), 0);
@@ -722,14 +2494,11 @@ impl ClientStore for MemStore {
         let gone: Vec<String> = self
             .ops
             .values()
-            .filter(|o| o.seq.is_some() && outside_window(o, Some(window)) && !self.restoring.contains(&o.id))
+            .filter(|o| o.seq.is_some() && outside_window(o, Some(window)) && !self.is_restoring(&o.id))
             .map(|o| o.id.clone())
             .collect();
         for id in gone {
-            self.ops.remove(&id);
-            self.dirty.remove(&id);
-            self.touched.insert(id.clone());
-            self.removed.insert(id);
+            self.remove_row(id);
         }
     }
     fn trim_ids(&mut self, window: i64, ids: &[String]) {
@@ -737,44 +2506,123 @@ impl ClientStore for MemStore {
             let out = self
                 .ops
                 .get(id)
-                .is_some_and(|o| o.seq.is_some() && outside_window(o, Some(window)) && !self.restoring.contains(id));
+                .is_some_and(|o| o.seq.is_some() && outside_window(o, Some(window)) && !self.is_restoring(id));
             if out {
-                self.ops.remove(id);
-                self.dirty.remove(id);
-                self.touched.insert(id.clone());
-                self.removed.insert(id.clone());
+                self.remove_row(id.clone());
             }
         }
     }
     fn forget(&mut self, scope: &str) {
         self.evict(scope, &BTreeSet::new());
-        let restoring: Vec<String> =
-            self.restoring.iter().filter(|id| self.ops.get(*id).is_some_and(|o| o.scope == scope)).cloned().collect();
+        let restoring: BTreeSet<String> = self
+            .restoring
+            .iter()
+            .filter(|id| self.ops.get(*id).is_some_and(|o| o.scope == scope))
+            .map(str::to_string)
+            .collect();
         if restoring.is_empty() {
             return;
         }
         self.restoring.retain(|id| !restoring.contains(id));
         self.meta_dirty = true;
         for id in restoring {
-            self.ops.remove(&id);
-            self.dirty.remove(&id);
-            self.touched.insert(id.clone());
-            self.removed.insert(id);
+            self.remove_row(id);
         }
     }
     fn evict(&mut self, scope: &str, keep: &BTreeSet<String>) {
         let gone: Vec<String> = self
             .ops
             .values()
-            .filter(|o| o.scope == scope && o.seq.is_some() && !keep.contains(&o.id) && !self.restoring.contains(&o.id))
+            .filter(|o| o.scope == scope && o.seq.is_some() && !keep.contains(&o.id) && !self.is_restoring(&o.id))
             .map(|o| o.id.clone())
             .collect();
         for id in gone {
-            self.ops.remove(&id);
-            self.dirty.remove(&id);
-            self.touched.insert(id.clone());
-            self.removed.insert(id);
+            self.remove_row(id);
         }
+    }
+    fn parent_state(&self, id: &str) -> ParentState {
+        let Some(op) = self.ops.get(id) else { return ParentState::Unknown };
+        // `Rejected > Pending > Unknown > Confirmed` over every dependency (ACCESS §3.1).
+        let dependencies = deps(op);
+        if dependencies.is_empty() {
+            return ParentState::Unknown;
+        }
+        let mut state = ParentState::Confirmed;
+        for dep in &dependencies {
+            state = strictest(state, self.dep_state(dep, id));
+            if state == ParentState::Rejected {
+                break;
+            }
+        }
+        state
+    }
+}
+
+/// The worse of two [`ParentState`]s: `Rejected > Pending > Unknown > Confirmed`.
+fn strictest(a: ParentState, b: ParentState) -> ParentState {
+    match (a, b) {
+        (ParentState::Rejected, _) | (_, ParentState::Rejected) => ParentState::Rejected,
+        (ParentState::Pending, _) | (_, ParentState::Pending) => ParentState::Pending,
+        (ParentState::Unknown, _) | (_, ParentState::Unknown) => ParentState::Unknown,
+        (ParentState::Confirmed, ParentState::Confirmed) => ParentState::Confirmed,
+    }
+}
+
+impl MemStore {
+    /// What this device knows about `dep_id` within one projection `table`, ignoring `skip_op_id`.
+    /// Within one `(table, id)`, an already-confirmed non-restoring creating op wins over a
+    /// rejected duplicate create (e.g., two-device `channel.create` race).
+    fn table_dep_state(&self, table: &str, dep_id: &str, skip_op_id: &str) -> ParentState {
+        let mut confirmed = false;
+        let mut rejected = self.dismissed_parents.contains(&(table.to_string(), dep_id.to_string()))
+            || self.dismissed_parents.contains(&("*".to_string(), dep_id.to_string()));
+        let mut pending = false;
+        // The one classifier for "which `(table, entity)` does this op create" (D-443): a create or
+        // append, or an upsert-only `set`, so a pending `list.set` reads `Pending` like a
+        // `message.send` reads `Pending` — the same answer the pump holds a dependent behind.
+        for o in self
+            .ops
+            .values()
+            .filter(|o| o.id != skip_op_id && created_dep(o).is_some_and(|dep| dep.table == table && dep.id == dep_id))
+        {
+            if o.seq.is_some() && !self.restoring.contains(&o.id) {
+                confirmed = true;
+                break;
+            }
+            if self.rejected.contains_key(&o.id) {
+                rejected = true;
+            } else {
+                // a copy being restored to a restored server is on its way again, like a new one
+                pending = true;
+            }
+        }
+        if confirmed {
+            ParentState::Confirmed
+        } else if rejected {
+            ParentState::Rejected
+        } else if pending {
+            ParentState::Pending
+        } else {
+            ParentState::Unknown
+        }
+    }
+
+    /// What this device knows about one dependency `dep` of op `id`: the strictest known state
+    /// among matching `(table, id)` creating ops, and [`ParentState::Unknown`] when it holds none.
+    fn dep_state(&self, dep: &Dep, id: &str) -> ParentState {
+        let tables: &[&str] = if dep.table == "poll" { &["message", "post"] } else { &[dep.table] };
+        let mut best: Option<ParentState> = None;
+        for table in tables {
+            let s = self.table_dep_state(table, &dep.id, id);
+            if s == ParentState::Unknown {
+                continue;
+            }
+            best = Some(match best {
+                None => s,
+                Some(prev) => strictest(prev, s),
+            });
+        }
+        best.unwrap_or(ParentState::Unknown)
     }
 }
 
@@ -1001,6 +2849,7 @@ impl MemServer {
                         max_seq,
                         reconcile,
                         core_min: "0.1.0".into(),
+                        read_only: None,
                     },
                 ));
                 if !reconcile {
@@ -1084,8 +2933,1959 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ops_admission_counts_repair_ids_before_filtering_the_window() {
+        let scope = "space:s";
+        for typed in [false, true] {
+            let mut store = MemStore::default();
+            let mut engine = ClientEngine::new("d");
+            let old = confirmed(1, scope);
+            let fresh = confirmed(3, scope);
+            engine.window = Some(2);
+            engine.start_repair(&mut store, scope, &mut Vec::new());
+            let rows = vec![old.clone(), fresh.clone()];
+            if typed {
+                engine.on_records(&mut store, scope, rows.into_iter().map(Record::Unsigned).collect(), 5);
+                engine.on_records(&mut store, scope, Vec::new(), 4);
+            } else {
+                engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: rows, to: 5 });
+                engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: Vec::new(), to: 4 });
+            }
+            assert_eq!(engine.repairing[scope], BTreeSet::from([old.id.clone(), fresh.id.clone()]));
+            assert!(!store.ops.contains_key(&old.id));
+            assert_eq!(store.cursor(scope), 5, "even a later page with a smaller cursor cannot rewind it");
+            assert_eq!(store.take_dirty(), (vec![fresh], true));
+            assert_eq!(store.take_dirty(), (vec![], false));
+        }
+    }
+
+    /// Helpers for the pump tests: a live engine over `store`, the ids of one push's ops, and an
+    /// ack accepting them from sequence `from`.
+    fn live(store: &mut MemStore) -> ClientEngine {
+        let mut engine = ClientEngine::new("d");
+        let scopes = vec!["space:s".to_string(), "account:a".to_string()];
+        store.set_scopes(&scopes);
+        engine.on_frame(
+            store,
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "e1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes,
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+                read_only: None,
+            },
+        );
+        engine
+    }
+
+    fn local(n: i64, scope: &str, kind: &str, entity: &str, payload: serde_json::Value) -> Op {
+        let mut o = confirmed(n, scope);
+        o.seq = None;
+        o.kind = kind.into();
+        o.entity_id = Some(entity.into());
+        o.payload = payload;
+        o
+    }
+
+    fn pushed(frames: &[Frame]) -> Vec<String> {
+        frames
+            .iter()
+            .flat_map(|f| match f {
+                Frame::Push { ops, .. } => ops.iter().map(|o| o.id.clone()).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    fn batches(frames: &[Frame]) -> Vec<(String, Vec<String>)> {
+        frames
+            .iter()
+            .filter_map(|f| match f {
+                Frame::Push { batch, ops, .. } => Some((batch.clone(), ops.iter().map(|o| o.id.clone()).collect())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn accepted(batch: &str, ids: &[String], from: i64) -> Frame {
+        Frame::Ack {
+            batch: batch.into(),
+            results: ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| AckResult {
+                    id: id.clone(),
+                    seq: Some(from + i as i64),
+                    occurred_at: Some(from + i as i64),
+                    received_at: Some(from + i as i64),
+                    account_id: None,
+                    device_id: None,
+                    error: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Put `batch` in flight carrying `ops`, as the pump would have: for a test of the answer logic
+    /// that answers ops the pump holds back (r17: an answer changes only what its batch carried).
+    fn carried(engine: &mut ClientEngine, batch: &str, ops: &[&Op]) {
+        let flight = Flight {
+            ids: ops.iter().map(|o| (o.id.clone(), o.scope.clone())).collect(),
+            frozen: ops.iter().map(|o| Record::Unsigned((*o).clone())).collect::<Vec<_>>().into(),
+            records_on_wire: false,
+            restore: false,
+        };
+        engine.in_flight.insert(batch.into(), flight);
+    }
+
+    fn held(batch: &str, ids: &[String], after_ms: i64) -> Frame {
+        Frame::Ack {
+            batch: batch.into(),
+            results: ids.iter().map(|id| AckResult::later(id.clone(), "slow_mode", "wait".into(), after_ms)).collect(),
+        }
+    }
+
+    /// Finding 6 of the operator review (D-167): a dependent op waits for the op it names, while
+    /// that op is in flight or held. The server refuses a write whose parent it has not seen
+    /// (`forbidden`, no retry) and a refused op is never sent again, so a reaction sent before its
+    /// message — or a send into a channel made offline — would be lost when the parent is held
+    /// through a suspension and answered later. Creation order alone is not enough: the parent can
+    /// be held while the dependent is still queued.
+    #[test]
+    fn a_dependent_op_waits_for_the_one_it_names() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let send = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        store.add_local(send.clone());
+        let first = batches(&engine.pump(&store));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].1, vec![send.id.clone()]);
+
+        // written while the message is still in flight: it must not go out yet
+        let react = local(2, scope, "reaction.add", "m1", serde_json::json!({"target_id": "m1"}));
+        store.add_local(react.clone());
+        assert!(engine.pump(&store).is_empty(), "the reaction waits for its message to be accepted");
+
+        // the message is held (the account was suspended): it still must not overtake it
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&send.id), 30_000));
+        assert!(engine.held.contains_key(&send.id));
+        assert!(engine.pump(&store).is_empty(), "nor while the message is held");
+
+        // the hold ends: the message goes again, alone — a dependent never rides with the op that
+        // creates what it names (the server could hold the message and then judge the reaction)
+        engine.now += 31_000;
+        let second = batches(&engine.pump(&store));
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].1, vec![send.id.clone()], "the message alone");
+        // a pin written meanwhile waits for the same ack
+        let pin = local(3, scope, "message.pin", "m1", serde_json::json!({"message_id": "m1"}));
+        store.add_local(pin.clone());
+        assert!(engine.pump(&store).is_empty(), "the pin waits for the message's ack");
+
+        // accepted: the reaction and the pin follow
+        let after = engine.on_frame(&mut store, accepted(&second[0].0, std::slice::from_ref(&send.id), 1));
+        let next = batches(&after);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].1, vec![react.id.clone(), pin.id.clone()], "in creation order, after their message");
+    }
+
+    /// P-3 of the second review (D-167 finding 6): a dependent never rides in the same batch as the
+    /// op that creates what it names, even when both were written together offline. The server
+    /// answers a batch op by op and can hold the parent (`slow_mode`, `blob_pending`) without
+    /// storing it, then judge the dependent against a log that lacks it — a permanent refusal.
+    #[test]
+    fn a_dependent_never_rides_in_the_same_batch_as_what_it_names() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let send = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        let react = local(2, scope, "reaction.add", "m1", serde_json::json!({"target_id": "m1"}));
+        store.add_local(send.clone());
+        store.add_local(react.clone());
+        let first = batches(&engine.pump(&store));
+        assert_eq!(first.len(), 1, "the send alone");
+        assert_eq!(first[0].1, vec![send.id.clone()]);
+        // independent ops are not delayed by it: a pref set in the account scope goes at once
+        let pref = local(3, "account:a", "pref.set", "a", serde_json::json!({"key": "k", "value": 1}));
+        store.add_local(pref.clone());
+        let more = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&more), vec![pref.id.clone()]);
+        // the reaction goes once the send is accepted
+        let after = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&send.id), 1));
+        assert_eq!(pushed(&after), vec![react.id.clone()]);
+    }
+
+    fn pushed_of(batches: &[(String, Vec<String>)]) -> Vec<String> {
+        batches.iter().flat_map(|(_, ids)| ids.clone()).collect()
+    }
+
+    /// P-1 of the second review: a head of blocked ops does not starve the outbox behind them, and
+    /// the walk is bounded (see [`PUMP_SCAN`]).
+    #[test]
+    fn a_head_of_blocked_ops_does_not_starve_the_rest_of_the_outbox() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        // a channel made offline, held (its name or avatar is on its way)
+        let channel = local(1, scope, "channel.create", "c1", serde_json::json!({"space_id": "s", "name": "c"}));
+        store.add_local(channel.clone());
+        let first = batches(&engine.pump(&store));
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&channel.id), 30_000));
+        // 600 sends into it (all blocked) at the head, then 9 400 independent ops
+        let mut blocked_ids = Vec::new();
+        for n in 0..600u32 {
+            let send = local(
+                10 + n as i64,
+                scope,
+                "message.send",
+                &format!("m{n}"),
+                serde_json::json!({"channel_id": "c1", "text": "x"}),
+            );
+            blocked_ids.push(send.id.clone());
+            store.add_local(send);
+        }
+        for n in 0..9_400u32 {
+            store.add_local(local(
+                1_000 + n as i64,
+                "account:a",
+                "pref.set",
+                &format!("p{n}"),
+                serde_json::json!({"key": "k", "value": 1}),
+            ));
+        }
+        let before = engine.scanned.get();
+        let out = engine.pump(&store);
+        let scanned = engine.scanned.get() - before;
+        let sent = pushed(&out);
+        assert_eq!(sent.len(), BATCH_OPS * MAX_IN_FLIGHT, "every batch filled with independent ops");
+        assert!(!sent.contains(&channel.id), "the held channel is not sent");
+        assert!(!sent.iter().any(|id| blocked_ids.contains(id)), "no blocked op left");
+        assert_eq!(sent.iter().collect::<std::collections::BTreeSet<_>>().len(), sent.len(), "each op once");
+        assert!(scanned <= MAX_IN_FLIGHT * PUMP_SCAN, "{scanned} ops examined for one call");
+        // and the walk did step past the 600 blocked ones to fill the first batch
+        assert!(scanned > 600);
+    }
+
+    /// P-2 of the second review: the rule is transitive — an op that is blocked itself blocks what
+    /// names it, even across the batch boundary of the walk.
+    #[test]
+    fn a_blocked_op_blocks_what_names_it_too() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        // A: a channel made offline, held
+        let a = local(1, scope, "channel.create", "c1", serde_json::json!({"space_id": "s", "name": "c"}));
+        store.add_local(a.clone());
+        let first = batches(&engine.pump(&store));
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&a.id), 30_000));
+        // B names A's channel; 600 independent ops; C names only B's message
+        let b = local(2, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        store.add_local(b.clone());
+        for n in 0..600u32 {
+            store.add_local(local(
+                10 + n as i64,
+                "account:a",
+                "pref.set",
+                &format!("p{n}"),
+                serde_json::json!({"key": "k", "value": 1}),
+            ));
+        }
+        let c = local(20_000, scope, "message.pin", "m1", serde_json::json!({"message_id": "m1"}));
+        store.add_local(c.clone());
+        let out = engine.pump(&store);
+        let sent = pushed(&out);
+        assert!(!sent.iter().any(|id| id == &b.id || id == &c.id), "neither B nor C goes while A is held");
+        assert_eq!(sent.len(), 600, "the independents past B go, filling batches");
+        for (batch, ids) in batches(&out) {
+            engine.on_frame(&mut store, accepted(&batch, &ids, 100));
+        }
+        assert!(engine.pump(&store).is_empty(), "B waits for A, C waits for B");
+        // A's hold ends: A, then B, then C, one batch each
+        engine.now += 31_000;
+        let step = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&step), vec![a.id.clone()]);
+        let acked_batch = step[0].0.clone();
+        let acked_ids = step[0].1.clone();
+        let step = batches(&engine.on_frame(&mut store, accepted(&acked_batch, &acked_ids, 200)));
+        assert_eq!(pushed_of(&step), vec![b.id.clone()], "B after A");
+        let b_batch = step[0].0.clone();
+        let b_ids = step[0].1.clone();
+        let step = batches(&engine.on_frame(&mut store, accepted(&b_batch, &b_ids, 300)));
+        assert_eq!(pushed_of(&step), vec![c.id.clone()], "C after B");
+    }
+
+    /// The second review of the ordering rule: the rule cannot depend on the outbox being in
+    /// creation order. 3 000 dependent ops sit at the head naming one held message; the walk records
+    /// them and, on the next call, skips them without spending the scan budget, so an independent op
+    /// behind them goes on the **second** pump — and once the parent is accepted every dependent goes,
+    /// in order.
+    #[test]
+    fn a_head_of_more_blocked_ops_than_the_scan_bound_still_lets_the_outbox_through() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        // the held parent: a message send, held
+        let parent = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        store.add_local(parent.clone());
+        let first = batches(&engine.pump(&store));
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&parent.id), 30_000));
+        // 3 000 reactions to it at the head, then one independent write
+        let mut awaited = Vec::new();
+        for n in 0..3_000u32 {
+            let reaction = local(10 + n as i64, scope, "reaction.add", "m1", serde_json::json!({"target_id": "m1"}));
+            awaited.push(reaction.id.clone());
+            store.add_local(reaction);
+        }
+        let independent = local(90_000, "account:a", "pref.set", "a", serde_json::json!({"key": "k", "value": 1}));
+        store.add_local(independent.clone());
+
+        // the first walk reads PUMP_SCAN candidates (all blocked) and remembers them; with nothing
+        // in flight no ack would bring another pump, so the same pump goes on past them (Astra r6
+        // #3) and reaches the independent op
+        let before = engine.scanned.get();
+        let out = engine.pump(&store);
+        assert_eq!(pushed(&out), vec![independent.id.clone()], "the outbox behind the head goes");
+        assert_eq!(engine.waiting(), 3_000, "the whole head is remembered");
+        // the next pump skips them without spending the budget
+        assert!(engine.pump(&store).is_empty());
+        assert_eq!(engine.scanned.get() - before, 3_001, "each op was read once, not once per pump");
+
+        // the hold ends: the parent, then all 3 000 dependents, in creation order
+        engine.now += 31_000;
+        let mut order: Vec<String> = Vec::new();
+        let mut queue = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&queue[..1]), vec![parent.id.clone()], "the parent first");
+        let mut seq = 400;
+        while order.len() < 3_000 {
+            let Some((batch, ids)) = queue.first().cloned() else {
+                queue = batches(&engine.pump(&store));
+                continue;
+            };
+            queue.remove(0);
+            order.extend(ids.iter().cloned());
+            seq += 1;
+            // an ack can push the next batch itself; a push that is not acked here would stay in
+            // flight and never appear in `order`
+            let more = engine.on_frame(&mut store, accepted(&batch, &ids, seq));
+            queue.extend(batches(&more));
+        }
+        let dependents: Vec<String> = order.into_iter().filter(|id| id != &parent.id).collect();
+        assert_eq!(dependents, awaited, "and then every dependent, in order");
+        assert_eq!(engine.waiting(), 0);
+    }
+
+    /// A welcome over an outbox whose head is more blocked ops than one scan reads, with nothing in
+    /// flight or held. A welcome to a connected device, as the engine is fed it: no second pump
+    /// from the test, no user action.
+    fn welcome_over(store: &mut MemStore) -> (ClientEngine, Vec<Frame>) {
+        let mut engine = ClientEngine::new("d");
+        let scopes = vec!["space:s".to_string(), "account:a".to_string()];
+        store.set_scopes(&scopes);
+        let out = engine.on_frame(
+            store,
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "e1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes,
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+                read_only: None,
+            },
+        );
+        (engine, out)
+    }
+
+    /// Astra r6 finding 3 (liveness): a scan cut short by [`PUMP_SCAN`] with nothing chosen and
+    /// nothing in flight has no ack coming and no hold timer, so a pump that returned there left the
+    /// creator unsent until some unrelated write or a reconnect. The welcome alone must send it.
+    #[test]
+    fn a_welcome_sends_a_creator_behind_a_long_blocked_head() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        for n in 0..3_000u32 {
+            store.add_local(local(
+                10 + n as i64,
+                scope,
+                "reaction.add",
+                &format!("r{n}"),
+                serde_json::json!({"message_id": "m1", "emoji": "wave"}),
+            ));
+        }
+        let parent = local(90_000, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        store.add_local(parent.clone());
+        let (engine, out) = welcome_over(&mut store);
+        assert_eq!(pushed(&out), vec![parent.id.clone()], "the welcome sends the creator");
+        assert_eq!(engine.waiting(), 3_000, "the reactions wait for its ack");
+    }
+
+    /// The same liveness for a true cycle behind a long head: the cycle check must read the whole
+    /// queue (a check cut short sent nothing and scheduled nothing), and what it sends must be a
+    /// member of the cycle — the earliest op of the queue is a reaction that names the cycle, which
+    /// the server would refuse for good.
+    #[test]
+    fn a_cycle_behind_a_long_head_sends_a_member_of_the_cycle() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        for n in 0..2_500u32 {
+            store.add_local(local(
+                10 + n as i64,
+                scope,
+                "reaction.add",
+                &format!("r{n}"),
+                serde_json::json!({"message_id": "m1", "emoji": "wave"}),
+            ));
+        }
+        // a thread whose parent is a message posted inside that thread: each names the other
+        let thread = local(
+            90_000,
+            scope,
+            "channel.create",
+            "t1",
+            serde_json::json!({"space_id": "s", "kind": "thread", "parent_message_id": "m1"}),
+        );
+        let msg = local(90_001, scope, "message.send", "m1", serde_json::json!({"channel_id": "t1", "text": "hi"}));
+        store.add_local(thread.clone());
+        store.add_local(msg.clone());
+        let (_, out) = welcome_over(&mut store);
+        assert_eq!(pushed(&out), vec![thread.id.clone()], "the earliest member of the cycle goes");
+    }
+
+    /// Sol-3: the remembered blocked ops must survive the next pump for ops that are not themselves
+    /// creators. Three thousand reactions ahead of their pending message are a chain too: the first
+    /// walk remembers what it read and the next one skips them without spending the scan budget and
+    /// sends the message (the same pump, since nothing is in flight: Astra r6 #3). Pruning by "the
+    /// blocked op's id is a creator id" dropped every reaction on the next walk, which then
+    /// re-scanned the same head for ever.
+    #[test]
+    fn noncreating_dependents_cannot_hide_their_pending_creator() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        for n in 0..3_000u32 {
+            store.add_local(local(
+                10 + n as i64,
+                scope,
+                "reaction.add",
+                &format!("r{n}"),
+                serde_json::json!({"message_id": "m1", "emoji": "wave"}),
+            ));
+        }
+        let parent = local(90_000, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        store.add_local(parent.clone());
+
+        let out = engine.pump(&store);
+        assert_eq!(pushed(&out), vec![parent.id.clone()], "the message goes; the reactions still wait on it");
+        assert_eq!(engine.waiting(), 3_000, "every reaction is remembered");
+    }
+
+    /// A scan cut short by [`PUMP_SCAN`] has not seen the whole outbox, so what it skipped cannot be
+    /// called a cycle: 3 000 dependents ahead of the creator they name are a chain, and the walk
+    /// must never push a dependent ahead of its parent (a refusal for good). The next walk skips the
+    /// remembered ones and reaches the creator — in the same pump, since nothing is in flight.
+    #[test]
+    fn a_scan_cut_short_by_the_bound_is_not_a_cycle() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        for n in 0..3_000u32 {
+            store.add_local(local(
+                10 + n as i64,
+                scope,
+                "message.send",
+                "m1",
+                serde_json::json!({"channel_id": "c1", "text": "hi"}),
+            ));
+        }
+        // the creator is last, beyond the first pump's scan
+        let parent = local(90_000, scope, "channel.create", "c1", serde_json::json!({"space_id": "s", "name": "c"}));
+        store.add_local(parent.clone());
+
+        let out = engine.pump(&store);
+        assert_eq!(pushed(&out), vec![parent.id.clone()], "the creator goes; no dependent ahead of it");
+        assert_eq!(engine.waiting(), 3_000);
+    }
+
+    /// A true cycle (two pending ops each naming what the other creates) cannot resolve by waiting:
+    /// the earliest goes, and then the other.
+    #[test]
+    fn a_cycle_of_two_pending_ops_does_not_deadlock() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        // a channel whose parent is the message, and the message in that channel — each names what
+        // the other creates
+        let channel = local(
+            1,
+            scope,
+            "channel.create",
+            "c2",
+            serde_json::json!({"space_id": "s", "name": "c", "parent_message_id": "m2"}),
+        );
+        let message = local(2, scope, "message.send", "m2", serde_json::json!({"channel_id": "c2", "text": "hi"}));
+        store.add_local(channel.clone());
+        store.add_local(message.clone());
+        let out = engine.pump(&store);
+        assert_eq!(pushed(&out), vec![channel.id.clone()], "the earliest of the cycle goes");
+        let step = batches(&out);
+        let after = engine.on_frame(&mut store, accepted(&step[0].0, &step[0].1, 1));
+        assert_eq!(pushed(&after), vec![message.id.clone()], "then the other");
+        assert_eq!(engine.waiting(), 0);
+    }
+
+    /// A live engine over `store` whose welcome (and its pump) went through the record-aware path.
+    fn live_records(store: &mut MemStore) -> (ClientEngine, Vec<Outgoing>) {
+        let mut engine = ClientEngine::new("d");
+        let frame = welcome(store);
+        let out = engine.on_frame_records(store, frame);
+        (engine, out)
+    }
+
+    fn welcome(store: &mut MemStore) -> Frame {
+        let scopes = vec!["space:s".to_string(), "account:a".to_string()];
+        store.set_scopes(&scopes);
+        Frame::Welcome {
+            server_time: 0,
+            epoch: "e1".into(),
+            account_id: "a".into(),
+            offset_ms: 0,
+            scopes,
+            max_seq: BTreeMap::new(),
+            reconcile: false,
+            core_min: String::new(),
+            read_only: None,
+        }
+    }
+
+    /// D-488 phase 2C: a record-aware pump sends a receipt-bearing restore copy as its whole record,
+    /// frozen when the batch was filled; the engine keeps the same records in flight, so a receipt
+    /// refresh of the stored row never joins this batch, and a retry freezes the stored record
+    /// again as one unit. The legacy pump leaves the copy parked. The wire text is the push's
+    /// usual shape with each op written as its record.
+    #[test]
+    fn a_record_pump_freezes_receipt_bearing_restore_copies() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut legacy_engine = live(&mut store);
+        let plain = confirmed(1, scope);
+        let body = confirmed(2, scope);
+        store.put_remote_record(Record::Unsigned(plain.clone()));
+        store.put_remote_record(crate::server_auth::test_record(body.clone(), false));
+        store.demote_for_restore(scope);
+        let mut plain_copy = plain.clone();
+        plain_copy.seq = None;
+        let mut body_copy = body.clone();
+        body_copy.seq = None;
+        let frozen =
+            vec![Record::Unsigned(plain_copy.clone()), crate::server_auth::test_record(body_copy.clone(), false)];
+
+        let out = legacy_engine.pump(&store);
+        assert_eq!(batches(&out), vec![("b1".to_string(), vec![plain.id.clone()])], "the receipt stays parked");
+
+        let (mut engine, out) = live_records(&mut store);
+        let [Outgoing::Push(push)] = out.as_slice() else { panic!("expected one record push: {out:?}") };
+        assert!(push.restore);
+        assert_eq!(&*push.records, frozen.as_slice());
+        assert_eq!(engine.in_flight_records(&push.batch), Some(frozen.as_slice()));
+        let rows: Vec<String> = frozen.iter().map(|r| serde_json::to_string(r).unwrap()).collect();
+        assert!(rows[1].contains("\"server_auth\":{"));
+        let wire = out[0].to_wire();
+        assert_eq!(
+            wire,
+            format!(r#"{{"t":"push","batch":"{}","ops":[{}],"restore":true}}"#, push.batch, rows.join(","))
+        );
+        // the legacy reader still reads the same batch (it has no receipt field to keep)
+        let Frame::Push { batch, ops, restore: true } = serde_json::from_str::<Frame>(&wire).unwrap() else {
+            panic!("expected a push");
+        };
+        assert_eq!((batch, ops), (push.batch.clone(), vec![plain_copy, body_copy.clone()]));
+
+        // a receipt refresh of the stored copy while the batch is on its way
+        let refreshed = crate::server_auth::test_record(body_copy, true);
+        store.ops.insert(body.id.clone(), refreshed.clone());
+        assert_eq!(engine.in_flight_records(&push.batch), Some(frozen.as_slice()), "the batch keeps its pair");
+
+        // a retry freezes what the store holds then, receipt and body together
+        engine.on_disconnect();
+        assert_eq!(engine.in_flight_records(&push.batch), None);
+        let frame = welcome(&mut store);
+        let out = engine.on_frame_records(&mut store, frame);
+        let [Outgoing::Push(retry)] = out.as_slice() else { panic!("expected the retry: {out:?}") };
+        assert_eq!(&*retry.records, [frozen[0].clone(), refreshed].as_slice());
+    }
+
+    /// A restore cycle through a receipt-bearing copy: the record-aware cycle break sends the
+    /// earliest member as its whole record. The legacy queue does not list that creator, so the
+    /// legacy pump leaves the cycle as it is rather than send the dependent first.
+    #[test]
+    fn a_record_pump_breaks_a_restore_cycle_with_the_whole_record() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut legacy_engine = live(&mut store);
+        let mut channel = local(
+            1,
+            scope,
+            "channel.create",
+            "c2",
+            serde_json::json!({"space_id": "s", "name": "c", "parent_message_id": "m2"}),
+        );
+        let mut message = local(2, scope, "message.send", "m2", serde_json::json!({"channel_id": "c2", "text": "hi"}));
+        channel.seq = Some(1);
+        message.seq = Some(2);
+        store.put_remote_record(crate::server_auth::test_record(channel.clone(), false));
+        store.put_remote_record(Record::Unsigned(message));
+        store.demote_for_restore(scope);
+        assert!(legacy_engine.pump(&store).is_empty(), "the dependent never goes ahead of its creator");
+
+        let (engine, out) = live_records(&mut store);
+        channel.seq = None;
+        let expected = [crate::server_auth::test_record(channel, false)];
+        let [Outgoing::Push(push)] = out.as_slice() else { panic!("expected one record push: {out:?}") };
+        assert!(push.restore);
+        assert_eq!(&*push.records, expected.as_slice(), "the earliest member of the cycle, receipt and all");
+        assert_eq!(engine.in_flight_records(&push.batch), Some(expected.as_slice()));
+    }
+
+    /// Without receipts the record-aware output is the legacy output: the same batches and the
+    /// same wire text, frame for frame.
+    #[test]
+    fn a_record_pump_writes_the_legacy_frames_for_unsigned_rows() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        for n in 1..=3 {
+            store.put_remote_record(Record::Unsigned(confirmed(n, scope)));
+        }
+        store.demote_for_restore(scope);
+        store.add_local(local(9, scope, "message.send", "m9", serde_json::json!({"channel_id": "c1", "text": "x"})));
+        let mut twin = store.clone();
+        let (engine, out) = live_records(&mut store);
+        let mut legacy_engine = ClientEngine::new("d");
+        let frame = welcome(&mut twin);
+        let legacy_out = legacy_engine.on_frame(&mut twin, frame);
+        assert_eq!(out.len(), 2, "a restore batch and a batch of new ops");
+        let wire: Vec<String> = out.iter().map(Outgoing::to_wire).collect();
+        let legacy_wire: Vec<String> = legacy_out.iter().map(|f| serde_json::to_string(f).unwrap()).collect();
+        assert_eq!(wire, legacy_wire);
+        assert!(engine.in_flight_records("b1").is_some() && legacy_engine.in_flight_records("b1").is_none());
+    }
+
+    // ── D-488 phase 2C item 3: the protected ack state machine ──────────────────────────────────
+
+    /// A server copy of the server device (a legacy protected row with no receipt).
+    fn server_copy(n: i64, scope: &str) -> Op {
+        let mut o = confirmed(n, scope);
+        o.device_id = Some(crate::access::reference::SERVER_DEVICE.into());
+        o
+    }
+
+    /// A server-only kind from an ordinary device: protected by its kind alone.
+    fn tally_copy(n: i64, scope: &str) -> Op {
+        let mut o = confirmed(n, scope);
+        o.kind = "message.poll_tally".into();
+        o
+    }
+
+    /// `records`, stored confirmed and then demoted by a reconcile: the restore queue in order.
+    fn restoring(records: &[Record]) -> MemStore {
+        let mut store = MemStore::default();
+        for record in records {
+            store.put_remote_record(record.clone());
+        }
+        store.demote_for_restore("space:s");
+        store
+    }
+
+    /// An ack of `ids` from seq `from` whose stamps disagree with every stored copy.
+    fn mismatched(batch: &str, ids: &[String], from: i64) -> Frame {
+        let Frame::Ack { batch, mut results } = accepted(batch, ids, from) else { unreachable!() };
+        for r in &mut results {
+            r.account_id = Some("x".into());
+            r.device_id = Some("y".into());
+            r.occurred_at = Some(900);
+            r.received_at = Some(901);
+        }
+        Frame::Ack { batch, results }
+    }
+
+    fn refused(batch: &str, ids: &[String]) -> Frame {
+        Frame::Ack {
+            batch: batch.into(),
+            results: ids.iter().map(|id| AckResult::err(id.clone(), "forbidden", "no".into(), false)).collect(),
+        }
+    }
+
+    fn with_seq(record: &Record, seq: Option<i64>) -> Record {
+        let mut r = record.clone();
+        r.set_local_seq(seq);
+        r
+    }
+
+    fn record_pushes(out: &[Outgoing]) -> Vec<(String, Vec<Record>)> {
+        out.iter()
+            .filter_map(|o| match o {
+                Outgoing::Push(p) => Some((p.batch.clone(), p.records.to_vec())),
+                Outgoing::Frame(_) => None,
+            })
+            .collect()
+    }
+
+    fn ids_of(records: &[Record]) -> Vec<String> {
+        records.iter().map(|r| r.id.clone()).collect()
+    }
+
+    /// D-488 phase 2C: a stamp-only ack of the restore batch that carried a protected copy — a
+    /// receipt, a legacy row of the server device, a server-only kind — gives the copy the ack's
+    /// `seq` and nothing else: its body, its stamps and its receipt stay. It leaves the outbox (the
+    /// record pump no longer sends it after every ack) and waits for its canonical record, saved
+    /// with the outbox. An ordinary copy in the same batch is stamped as before. The canonical
+    /// delivery replaces each whole record and clears the marker.
+    #[test]
+    fn a_protected_restore_ack_takes_only_the_seq_and_awaits_the_canonical_record() {
+        let scope = "space:s";
+        let plain = Record::Unsigned(confirmed(1, scope));
+        let receipt = crate::server_auth::test_record(confirmed(2, scope), false);
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        let tally = Record::Unsigned(tally_copy(4, scope));
+        let mut store = restoring(&[plain.clone(), receipt.clone(), legacy.clone(), tally.clone()]);
+        let (mut engine, out) = live_records(&mut store);
+        let [(batch, sent)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+        assert_eq!(ids_of(&sent), ids_of(&[plain.clone(), receipt.clone(), legacy.clone(), tally.clone()]));
+        store.take_dirty_records();
+
+        let out = engine.on_frame_records(&mut store, mismatched(&batch, &ids_of(&sent), 40));
+        assert!(record_pushes(&out).is_empty(), "nothing goes again: {out:?}");
+        let Record::Unsigned(stamped) = &store.ops[&plain.id] else { panic!("expected the plain row") };
+        assert_eq!((stamped.seq, stamped.account_id.as_deref(), stamped.occurred_at), (Some(40), Some("x"), Some(900)));
+        assert!(!store.is_awaiting(&plain.id));
+        for (record, seq) in [(&receipt, 41), (&legacy, 42), (&tally, 43)] {
+            assert_eq!(store.ops[&record.id], with_seq(record, Some(seq)), "only the seq changes");
+            assert!(store.is_awaiting(&record.id));
+        }
+        assert!(store.restoring.is_empty());
+        assert_eq!((store.outbox_len(), store.restore_pending()), (0, false));
+        assert!(engine.pump_records(&store).is_empty(), "the record pump does not send them again");
+        let (dirty, meta) = store.take_dirty_records();
+        assert_eq!((dirty.len(), meta), (4, true));
+        let saved: MemStore = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        assert_eq!(saved.awaiting_canonical, store.awaiting_canonical);
+
+        // the authoritative delivery: whole records, a refreshed receipt and an unsigned server row
+        let mut body = confirmed(2, scope);
+        body.seq = Some(41);
+        body.payload = serde_json::json!({"text": "canonical"});
+        let canonical = crate::server_auth::test_record(body, true);
+        let mut row = server_copy(3, scope);
+        row.seq = Some(42);
+        row.payload = serde_json::json!({"text": "canonical too"});
+        let row = Record::Unsigned(row);
+        engine.on_records(&mut store, scope, vec![canonical.clone(), row.clone()], 50);
+        assert_eq!((&store.ops[&receipt.id], &store.ops[&legacy.id]), (&canonical, &row));
+        assert_eq!(store.awaiting_canonical, BTreeSet::from([tally.id.clone()]));
+        let (dirty, meta) = store.take_dirty_records();
+        assert_eq!((dirty, meta), (vec![canonical, row], true), "row and marker in one change");
+    }
+
+    /// The canonical record arrives before the ack: it replaces the pending copy whole, and the late
+    /// ack is bookkeeping only — it neither marks the canonical row awaiting nor puts its own stamps
+    /// on it, whether the replacement carries a receipt or not.
+    #[test]
+    fn a_canonical_record_before_the_ack_leaves_the_ack_bookkeeping_only() {
+        let scope = "space:s";
+        let receipt = crate::server_auth::test_record(confirmed(2, scope), false);
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        let mut store = restoring(&[receipt.clone(), legacy.clone()]);
+        let (mut engine, out) = live_records(&mut store);
+        let [(batch, sent)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+
+        let mut body = confirmed(2, scope);
+        body.seq = Some(7);
+        let canonical = crate::server_auth::test_record(body, true);
+        let mut row = server_copy(3, scope);
+        row.seq = Some(8);
+        row.payload = serde_json::json!({"text": "the server's"});
+        let row = Record::Unsigned(row);
+        engine.on_records(&mut store, scope, vec![canonical.clone(), row.clone()], 8);
+        assert!(store.restoring.is_empty() && store.awaiting_canonical.is_empty());
+        store.take_dirty_records();
+
+        let out = engine.on_frame_records(&mut store, mismatched(&batch, &ids_of(&sent), 40));
+        assert!(record_pushes(&out).is_empty());
+        assert_eq!((&store.ops[&receipt.id], &store.ops[&legacy.id]), (&canonical, &row));
+        assert!(store.awaiting_canonical.is_empty());
+        assert_eq!(store.take_dirty_records(), (vec![], false), "the ack changed nothing");
+    }
+
+    /// Only the ack of the batch that carried exactly the stored record settles a protected copy. A
+    /// batch this connection does not have out (another socket's, a replay), a bare stamp, a batch
+    /// that froze an older receipt, an old socket's batch after a reconnect: the copy stays queued
+    /// as it is and goes again. A replayed ack never changes an awaiting copy's seq, and an ack of
+    /// a copy forgotten meanwhile brings nothing back.
+    #[test]
+    fn stale_and_unmatched_acks_settle_no_protected_copy() {
+        let scope = "space:s";
+        let receipt = crate::server_auth::test_record(confirmed(2, scope), false);
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        let mut store = restoring(&[receipt.clone(), legacy.clone()]);
+        let (mut engine, out) = live_records(&mut store);
+        let [(b1, sent)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+        let both = ids_of(&sent);
+        let parked = |store: &MemStore, id: &str| store.is_restoring(id) && store.ops[id].seq.is_none();
+
+        engine.on_frame_records(&mut store, mismatched("b9", &both, 40));
+        let stamp = Stamp { seq: 5, occurred_at: 5, received_at: 5, account_id: "x".into(), device_id: "y".into() };
+        store.ack(&legacy.id, &stamp);
+        assert!(parked(&store, &receipt.id) && parked(&store, &legacy.id));
+        assert!(store.awaiting_canonical.is_empty());
+
+        // the stored receipt was refreshed after the batch froze the old one
+        let refreshed = crate::server_auth::test_record(with_seq(&receipt, None).op().clone(), true);
+        store.ops.insert(receipt.id.clone(), refreshed.clone());
+        let out = engine.on_frame_records(&mut store, mismatched(&b1, &both, 40));
+        assert!(parked(&store, &receipt.id), "the batch carried another receipt");
+        assert!(store.is_awaiting(&legacy.id));
+        let [(b2, again)]: [_; 1] =
+            record_pushes(&out).try_into().unwrap_or_else(|p| panic!("expected the retry: {p:?}"));
+        assert_eq!(again, vec![refreshed.clone()], "it goes again as it is now");
+
+        // a reconnect: the old socket's batch answers nothing, the new one settles it
+        engine.on_disconnect();
+        let frame = welcome(&mut store);
+        let out = engine.on_frame_records(&mut store, frame);
+        let [(b3, again)]: [_; 1] =
+            record_pushes(&out).try_into().unwrap_or_else(|p| panic!("expected the retry: {p:?}"));
+        assert_eq!(again, vec![refreshed.clone()]);
+        engine.on_frame_records(&mut store, mismatched(&b2, &ids_of(&again), 60));
+        assert!(parked(&store, &receipt.id));
+        engine.on_frame_records(&mut store, mismatched(&b3, &ids_of(&again), 70));
+        assert_eq!(store.ops[&receipt.id], with_seq(&refreshed, Some(70)));
+        assert!(store.is_awaiting(&receipt.id));
+        engine.on_frame_records(&mut store, mismatched(&b3, &ids_of(&again), 99));
+        assert_eq!(store.ops[&receipt.id].seq, Some(70), "a replayed ack changes nothing");
+
+        // a copy forgotten while its batch was out is not brought back by the ack
+        let mut store = restoring(std::slice::from_ref(&receipt));
+        let (mut engine, out) = live_records(&mut store);
+        let [(b1, sent)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+        store.forget(scope);
+        engine.on_frame_records(&mut store, mismatched(&b1, &ids_of(&sent), 40));
+        assert!(store.ops.is_empty() && store.awaiting_canonical.is_empty() && store.restoring.is_empty());
+    }
+
+    /// A refusal settles a protected copy under the same match: the batch that carried it refuses it
+    /// (a receipt-bearing copy too: it stays on the device as a refusal), an answer from anywhere
+    /// else leaves it queued.
+    #[test]
+    fn a_protected_refusal_needs_the_batch_that_carried_it() {
+        let scope = "space:s";
+        let receipt = crate::server_auth::test_record(confirmed(2, scope), false);
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        let mut store = restoring(&[receipt.clone(), legacy.clone()]);
+        let (mut engine, out) = live_records(&mut store);
+        let [(b1, sent)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+        let error = AckError { code: "forbidden".into(), message: "no".into(), retry: false, retry_after_ms: None };
+        store.reject(&receipt.id, error);
+        engine.on_frame_records(&mut store, refused("b9", &ids_of(&sent)));
+        assert!(store.rejected.is_empty());
+        assert_eq!(store.outbox_len(), 2);
+
+        engine.on_frame_records(&mut store, refused(&b1, &ids_of(&sent)));
+        assert_eq!(store.rejected.keys().cloned().collect::<BTreeSet<_>>(), BTreeSet::from_iter(ids_of(&sent)));
+        assert_eq!((store.outbox_len(), store.restore_pending()), (0, false));
+        assert_eq!(store.ops[&receipt.id], with_seq(&receipt, None), "kept whole");
+        assert!(store.readable(&receipt.id, Read::Issue).is_some(), "this account's own refusal is listed");
+        assert!(store.awaiting_canonical.is_empty());
+    }
+
+    /// An awaiting copy leaves only with its row — a repair's sweep, a lost scope, the window trim
+    /// after the restore window closed (D-467) — and a new reconcile makes it a restore copy again.
+    #[test]
+    fn awaiting_copies_leave_only_with_their_row_or_a_new_restore() {
+        let scope = "space:s";
+        let receipt = crate::server_auth::test_record(confirmed(2, scope), false);
+        let awaiting = |extra: &[Record]| {
+            let mut records = vec![receipt.clone()];
+            records.extend_from_slice(extra);
+            let mut store = restoring(&records);
+            let (mut engine, out) = live_records(&mut store);
+            let [(b1, _)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+            engine.on_frame_records(&mut store, mismatched(&b1, std::slice::from_ref(&receipt.id), 40));
+            assert!(store.is_awaiting(&receipt.id));
+            store.take_dirty_records();
+            (store, engine)
+        };
+        let gone = |store: &mut MemStore| {
+            assert!(!store.ops.contains_key(&receipt.id) && !store.is_awaiting(&receipt.id));
+            assert!(store.removed.contains(&receipt.id));
+            assert!(store.take_dirty_records().1, "the marker's removal is saved");
+        };
+
+        let (mut store, _) = awaiting(&[]);
+        store.evict(scope, &BTreeSet::from([receipt.id.clone()]));
+        assert!(store.is_awaiting(&receipt.id), "a sweep keeps what the repair delivered");
+        store.evict(scope, &BTreeSet::new());
+        gone(&mut store);
+
+        let (mut store, _) = awaiting(&[]);
+        store.forget(scope);
+        gone(&mut store);
+
+        let (mut store, _) = awaiting(&[]);
+        store.trim(10);
+        gone(&mut store);
+
+        // another epoch: the same record, back in the restore queue
+        let (mut store, _) = awaiting(&[]);
+        store.demote_for_restore(scope);
+        assert_eq!(store.ops[&receipt.id], with_seq(&receipt, None));
+        assert!(store.is_restoring(&receipt.id) && store.awaiting_canonical.is_empty());
+
+        // D-467: no trim while another restore copy is on its way; once it is answered the window
+        // trim takes the awaiting copy with its marker
+        let later = crate::server_auth::test_record(confirmed(20, scope), false);
+        let mut store = restoring(&[receipt.clone(), later.clone()]);
+        let (mut engine, out) = live_records(&mut store);
+        engine.window = Some(10);
+        let [(b1, _)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+        let mut ack = mismatched(&b1, std::slice::from_ref(&receipt.id), 40);
+        if let Frame::Ack { results, .. } = &mut ack {
+            results.push(AckResult::later(later.id.clone(), "slow_mode", "wait".into(), 1_000));
+        }
+        engine.on_frame_records(&mut store, ack);
+        assert!(store.is_awaiting(&receipt.id) && store.restore_pending());
+        engine.on_disconnect();
+        engine.on_connect(&mut store, ClockReading { wall: 0, mono: None, boot_id: None }, "");
+        assert!(store.is_awaiting(&receipt.id), "nothing is trimmed while a restore copy is pending");
+        let frame = welcome(&mut store);
+        engine.now = 2_000;
+        let out = engine.on_frame_records(&mut store, frame);
+        let [(b2, sent)]: [_; 1] =
+            record_pushes(&out).try_into().unwrap_or_else(|p| panic!("expected the retry: {p:?}"));
+        engine.on_frame_records(&mut store, mismatched(&b2, &ids_of(&sent), 50));
+        assert!(!store.restore_pending() && store.is_awaiting(&later.id));
+        engine.on_disconnect();
+        engine.on_connect(&mut store, ClockReading { wall: 0, mono: None, boot_id: None }, "");
+        gone(&mut store);
+        assert!(store.is_awaiting(&later.id), "inside the window");
+    }
+
+    /// The legacy pump sends a protected copy that has no receipt (a server-device row) as a bare
+    /// op, and its ack puts it on the awaiting list too; the receipt-bearing copy stays parked.
+    #[test]
+    fn a_legacy_batch_ack_puts_a_protected_unsigned_copy_on_the_awaiting_list() {
+        let scope = "space:s";
+        let receipt = crate::server_auth::test_record(confirmed(2, scope), false);
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        let mut store = restoring(&[receipt.clone(), legacy.clone()]);
+        let mut engine = ClientEngine::new("d");
+        let frame = welcome(&mut store);
+        let out = engine.on_frame(&mut store, frame);
+        assert_eq!(batches(&out), vec![("b1".to_string(), vec![legacy.id.clone()])]);
+        engine.on_frame(&mut store, mismatched("b1", std::slice::from_ref(&legacy.id), 40));
+        assert_eq!(store.ops[&legacy.id], with_seq(&legacy, Some(40)));
+        assert!(store.is_awaiting(&legacy.id));
+        assert!(store.is_restoring(&receipt.id) && store.ops[&receipt.id].seq.is_none(), "still parked");
+    }
+
+    /// r16 medium: an answer that does not answer a pending protected copy (a batch this connection
+    /// does not have out: an old socket's, a replay) changes nothing of it: no hold from a retry (a
+    /// held copy could then be cancelled), no hold cleared by a success the store then refuses, no
+    /// counter. The real batch's answer still holds it.
+    #[test]
+    fn a_stale_answer_changes_no_hold_of_a_protected_copy() {
+        let scope = "space:s";
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        let mut store = restoring(std::slice::from_ref(&legacy));
+        let mut engine = ClientEngine::new("d");
+        let frame = welcome(&mut store);
+        let out = engine.on_frame(&mut store, frame);
+        assert_eq!(batches(&out), vec![("b1".to_string(), vec![legacy.id.clone()])]);
+        let wait = |batch: &str| Frame::Ack {
+            batch: batch.into(),
+            results: vec![AckResult::later(legacy.id.clone(), "busy", "wait".into(), 30_000)],
+        };
+        engine.on_frame(&mut store, wait("old"));
+        assert!(!engine.held.contains_key(&legacy.id), "a stale retry holds nothing");
+        let unknown_parent = Frame::Ack {
+            batch: "old".into(),
+            results: vec![AckResult::later(legacy.id.clone(), "unknown_parent", "wait".into(), 1_000)],
+        };
+        engine.on_frame(&mut store, unknown_parent);
+        assert!(!engine.held.contains_key(&legacy.id) && !engine.unknown_parent_retries.contains_key(&legacy.id));
+        engine.on_frame(&mut store, wait("b1"));
+        assert!(engine.held.contains_key(&legacy.id), "the batch's own retry holds it");
+        engine.on_frame(&mut store, mismatched("old", std::slice::from_ref(&legacy.id), 40));
+        assert!(engine.held.contains_key(&legacy.id), "a stale success clears no hold");
+        assert_eq!(store.ops[&legacy.id].seq, None);
+        assert!(store.is_restoring(&legacy.id));
+    }
+
+    /// r17 (orchestrator decision on Astra's scope question): an answer changes an ordinary row only
+    /// when it names a batch this connection has in flight and that batch carried the row. A success
+    /// of a batch not in flight (an old socket's, a replay), or for an id its batch did not carry,
+    /// stamps nothing: before, it gave the pending row a `seq`, and the real flight's success then
+    /// saw one and changed nothing, so the device kept a stamp the current answer could not correct.
+    /// The row stays pending, goes again after a reconnect, and takes that flight's answer.
+    #[test]
+    fn a_late_answer_settles_no_ordinary_row_outside_its_flight() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let a = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c0", "text": "a"}));
+        let b = local(2, scope, "message.send", "m2", serde_json::json!({"channel_id": "c0", "text": "b"}));
+        store.add_local(a.clone());
+        assert_eq!(batches(&engine.pump(&store)), vec![("b1".to_string(), vec![a.id.clone()])]);
+        store.add_local(b.clone());
+        assert_eq!(batches(&engine.pump(&store)), vec![("b2".to_string(), vec![b.id.clone()])]);
+
+        // a batch this connection does not have out: no stamp, no hold, no counter
+        engine.on_frame(&mut store, accepted("old", std::slice::from_ref(&a.id), 40));
+        assert_eq!(store.ops[&a.id].seq, None, "a stale success stamps nothing");
+        let wait = Frame::Ack {
+            batch: "old".into(),
+            results: vec![AckResult::later(a.id.clone(), "busy", "w".into(), 30_000)],
+        };
+        engine.on_frame(&mut store, wait);
+        assert!(!engine.held.contains_key(&a.id), "a stale retry holds nothing");
+        let refused = Frame::Ack {
+            batch: "old".into(),
+            results: vec![AckResult::err(a.id.clone(), "forbidden", "no".into(), false)],
+        };
+        engine.on_frame(&mut store, refused);
+        assert!(!store.rejected.contains_key(&a.id), "a stale refusal refuses nothing");
+
+        // a batch in flight answering an id it did not carry too (b is out in b2): only a settles
+        engine.on_frame(&mut store, accepted("b1", &[a.id.clone(), b.id.clone()], 50));
+        assert_eq!(store.ops[&a.id].seq, Some(50));
+        assert_eq!(store.ops[&b.id].seq, None, "b was not in b1");
+
+        // a reconnect: b2's flight is gone; b goes again, and only that flight's answer settles it
+        let sent = "b2".to_string();
+        engine.on_disconnect();
+        let frame = welcome(&mut store);
+        let out = engine.on_frame(&mut store, frame);
+        let (again, ids) = batches(&out).remove(0);
+        assert_eq!(ids, vec![b.id.clone()]);
+        assert_ne!(sent, again);
+        engine.on_frame(&mut store, accepted(&sent, std::slice::from_ref(&b.id), 60));
+        assert_eq!(store.ops[&b.id].seq, None, "the old socket's flight answers nothing");
+        engine.on_frame(&mut store, accepted(&again, std::slice::from_ref(&b.id), 61));
+        assert_eq!(store.ops[&b.id].seq, Some(61));
+    }
+
+    /// r17 (Astra's re-check, M2): a protected copy already given a `seq` (canonical delivery while
+    /// its restore batch was out) takes no hold from that batch's retry or `unknown_parent` answer:
+    /// it is no longer on its way, and a deadline kept for it would be exposed, saved, and delay
+    /// its real restore after a later demotion.
+    #[test]
+    fn a_retry_holds_no_row_that_already_has_a_seq() {
+        let scope = "space:s";
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        for code in ["busy", "unknown_parent"] {
+            let mut store = restoring(std::slice::from_ref(&legacy));
+            let mut engine = ClientEngine::new("d");
+            let frame = welcome(&mut store);
+            let out = engine.on_frame(&mut store, frame);
+            assert_eq!(batches(&out), vec![("b1".to_string(), vec![legacy.id.clone()])]);
+            // its canonical record arrives while the batch is out
+            engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: vec![legacy.op().clone()], to: 3 });
+            assert_eq!(store.ops[&legacy.id].seq, Some(3), "{code}");
+            let wait = Frame::Ack {
+                batch: "b1".into(),
+                results: vec![AckResult::later(legacy.id.clone(), code, "w".into(), 30_000)],
+            };
+            engine.on_frame(&mut store, wait);
+            assert!(!engine.held.contains_key(&legacy.id), "{code}: a confirmed row is held by nothing");
+            assert!(!engine.unknown_parent_retries.contains_key(&legacy.id), "{code}");
+            assert!(!engine.unknown_parent_since.contains_key(&legacy.id), "{code}");
+        }
+    }
+
+    /// r16 medium: a legacy (unsigned-egress) batch carries a protected unsigned copy; while it is in
+    /// flight the stored copy under that id gets another body and is a restore copy again. The
+    /// batch's ack or refusal answers what it carried, not the replacement: before, a legacy flight
+    /// kept ids only and settled or refused whatever was stored. The wire is unchanged.
+    #[test]
+    fn a_legacy_batch_answer_does_not_settle_a_protected_copy_replaced_in_flight() {
+        let scope = "space:s";
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        for refuse in [false, true] {
+            let mut store = restoring(std::slice::from_ref(&legacy));
+            let mut engine = ClientEngine::new("d");
+            let frame = welcome(&mut store);
+            let out = engine.on_frame(&mut store, frame);
+            assert_eq!(batches(&out), vec![("b1".to_string(), vec![legacy.id.clone()])]);
+            assert_eq!(serde_json::to_string(&out[0]).unwrap().matches(r#""server_auth""#).count(), 0);
+            let mut replaced = legacy.op().clone();
+            replaced.payload = serde_json::json!({"channel_id": "c1", "text": "another body"});
+            replaced.seq = None;
+            store.ops.insert(legacy.id.clone(), Record::Unsigned(replaced.clone()));
+            assert!(store.is_restoring(&legacy.id));
+            let answer = if refuse {
+                Frame::Ack {
+                    batch: "b1".into(),
+                    results: vec![AckResult::err(legacy.id.clone(), "forbidden", "no".into(), false)],
+                }
+            } else {
+                mismatched("b1", std::slice::from_ref(&legacy.id), 40)
+            };
+            engine.on_frame(&mut store, answer);
+            assert_eq!(store.ops[&legacy.id], Record::Unsigned(replaced), "refuse {refuse}");
+            assert!(store.is_restoring(&legacy.id) && !store.is_awaiting(&legacy.id), "refuse {refuse}");
+            assert!(!store.rejected.contains_key(&legacy.id), "refuse {refuse}");
+        }
+    }
+
+    /// A cycle whose members were remembered as blocked by an earlier pump still has to go: the
+    /// convergence simulator found the outbox stalling forever, because the escape looked only at
+    /// what the current call examined and the walk skips the remembered ids.
+    #[test]
+    fn a_cycle_remembered_from_an_earlier_pump_still_lets_one_go() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        // H: a message made offline and held; B replies to it (hard-blocked while H waits)
+        let h = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c0", "text": "h"}));
+        store.add_local(h.clone());
+        // the cycle: A's channel names B's message, B's message names A's channel
+        let a = local(
+            2,
+            scope,
+            "channel.create",
+            "c2",
+            serde_json::json!({"space_id": "s", "name": "c", "parent_message_id": "m2"}),
+        );
+        let b = local(
+            3,
+            scope,
+            "message.send",
+            "m2",
+            serde_json::json!({"channel_id": "c2", "text": "hi", "reply_to": "m1"}),
+        );
+        store.add_local(a.clone());
+        store.add_local(b.clone());
+
+        let out = engine.pump(&store);
+        assert_eq!(pushed(&out), vec![h.id.clone()], "H goes; both halves of the cycle wait");
+        let step = batches(&out);
+        engine.on_frame(&mut store, held(&step[0].0, &step[0].1, 30_000));
+        assert!(engine.pump(&store).is_empty(), "A waits for B's message, B for H's message");
+        assert_eq!(engine.waiting(), 2, "both are remembered");
+
+        // H's hold ends, H is accepted, and now the two remember each other: the earliest goes
+        engine.now += 31_000;
+        let step = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&step), vec![h.id.clone()], "H goes again");
+        let after = engine.on_frame(&mut store, accepted(&step[0].0, &step[0].1, 1));
+        let sent: Vec<String> = pushed(&after).into_iter().chain(pushed(&engine.pump(&store))).collect();
+        assert_eq!(sent, vec![a.id.clone()], "the earliest of the remembered cycle goes");
+        let step = batches(&after);
+        let rest = engine.on_frame(&mut store, accepted(&step[0].0, &step[0].1, 2));
+        assert_eq!(pushed(&rest), vec![b.id.clone()], "then the other");
+        assert_eq!(engine.waiting(), 0);
+    }
+
+    /// D-167's `welcome.read_only`: absent when the account may write, one string when it may not,
+    /// and `"upgrade_required"` wins when both apply. A value this build does not know is kept - a
+    /// client treats any value as read-only.
+    #[test]
+    fn a_welcome_says_when_the_account_may_not_write() {
+        let welcome = |read_only: Option<&str>| Frame::Welcome {
+            server_time: 0,
+            epoch: "e".into(),
+            account_id: "a".into(),
+            offset_ms: 0,
+            scopes: vec!["account:a".into()],
+            max_seq: BTreeMap::new(),
+            reconcile: false,
+            core_min: "0.1.0".into(),
+            read_only: read_only.map(str::to_string),
+        };
+        let json = serde_json::to_value(welcome(None)).unwrap();
+        assert!(json.get("read_only").is_none(), "absent when writes are allowed: {json}");
+        assert_eq!(serde_json::to_value(welcome(Some("suspended"))).unwrap()["read_only"], "suspended");
+
+        assert_eq!(read_only_value(false, false), None);
+        assert_eq!(read_only_value(false, true), Some("suspended"));
+        assert_eq!(read_only_value(true, true), Some("upgrade_required"), "the upgrade wins");
+        assert_eq!(read_only_value(true, false), Some("upgrade_required"));
+
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        assert_eq!(engine.read_only(), None, "a normal welcome allows writes");
+        engine.on_frame(&mut store, welcome(Some("suspended")));
+        assert_eq!(engine.read_only(), Some("suspended"));
+        engine.on_frame(&mut store, welcome(Some("some_future_reason")));
+        assert_eq!(engine.read_only(), Some("some_future_reason"), "an unknown value is kept verbatim");
+    }
+
+    /// P-4 of the second review: only an op that creates the entity it names holds later ops back.
+    /// A `channel.set` held for its pending avatar does not delay a send into that channel; a held
+    /// `channel.create` does.
+    #[test]
+    fn only_a_creating_op_holds_back_ops_on_its_entity() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let send = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        let set = local(2, scope, "channel.set", "c1", serde_json::json!({"name": "renamed"}));
+        store.add_local(set.clone());
+        let first = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&first), vec![set.id.clone()]);
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&set.id), 30_000));
+        store.add_local(send.clone());
+        assert_eq!(
+            pushed(&engine.pump(&store)),
+            vec![send.id.clone()],
+            "an update of the channel does not hold the send"
+        );
+        // while a create of it does
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let create = local(1, scope, "channel.create", "c1", serde_json::json!({"space_id": "s", "name": "c"}));
+        store.add_local(create.clone());
+        let first = batches(&engine.pump(&store));
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&create.id), 30_000));
+        store.add_local(send.clone());
+        assert!(engine.pump(&store).is_empty(), "the channel is not there yet: the send waits");
+    }
+
+    /// A copy being restored to a restored server (SYNC §7.3) is a creating op too: until the
+    /// server accepts it, an op that names its entity waits. D1 kept the created entity of every
+    /// pushed op, restore batches included, and `held_creates` kept it while held; the merge onto
+    /// the typed choke point briefly moved that answer onto `pending_creates`, which walks only the
+    /// new outbox, so a reaction, reply or thread on a held restore copy went out at once and was
+    /// refused for good (`forbidden`, no retry). Now the
+    /// engine indexes every restore copy (`Creators`) and checks a new op against it.
+    #[test]
+    fn a_held_restore_copy_holds_a_new_op_that_names_it() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut m = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        m.seq = Some(1);
+        store.put_remote(m.clone());
+        store.demote_for_restore(scope);
+        let first = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&first), vec![m.id.clone()], "the restore copy goes first");
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&m.id), 30_000));
+        let react = local(2, scope, "reaction.add", "r1", serde_json::json!({"target_id": "m1", "emoji": "x"}));
+        store.add_local(react.clone());
+        assert!(engine.pump(&store).is_empty(), "the reaction waits for its message's restore copy");
+        assert_eq!(
+            store.parent_state(&react.id),
+            ParentState::Pending,
+            "parent_state agrees with the pump: the copy is still on its way"
+        );
+        // the hold ends: the copy goes again, and that batch's acceptance lets the reaction go (an
+        // answer of the batch the hold already answered changes nothing, r17)
+        engine.now = 31_000;
+        let again = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&again), vec![m.id.clone()]);
+        let out = engine.on_frame(&mut store, accepted(&again[0].0, std::slice::from_ref(&m.id), 2));
+        assert_eq!(pushed(&out), vec![react.id.clone()], "then the reaction goes out");
+    }
+
+    /// The same rule while the restore batch is in flight: a new op that names a restoring copy
+    /// waits for the ack, not just for a hold.
+    #[test]
+    fn a_restore_copy_in_flight_holds_a_new_op_that_names_it() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut m = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        m.seq = Some(1);
+        store.put_remote(m.clone());
+        store.demote_for_restore(scope);
+        let first = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&first), vec![m.id.clone()]);
+        let react = local(2, scope, "reaction.add", "r1", serde_json::json!({"target_id": "m1", "emoji": "x"}));
+        store.add_local(react.clone());
+        assert!(engine.pump(&store).is_empty(), "the reaction waits for the restore copy's ack");
+        let out = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&m.id), 2));
+        assert_eq!(pushed(&out), vec![react.id.clone()], "then the reaction goes out");
+    }
+
+    /// Astra r6 finding 1: the ordering rule holds between restore copies too. A restored message
+    /// M closes one 500-op restore batch and its restored reaction R opens the next; outside the
+    /// restore window the server judges both as fresh ops, holds M (slow mode) and — its held list
+    /// starting empty for each push — refuses R for good ("no such message"). R must not leave
+    /// while M is in flight or held, and goes exactly once when M is accepted.
+    #[test]
+    fn a_restoring_reaction_waits_across_a_batch_boundary() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let msg = |n: i64| {
+            let mut m = local(
+                n,
+                scope,
+                "message.send",
+                &format!("m{n}"),
+                serde_json::json!({"channel_id": "c1", "text": "hi"}),
+            );
+            m.seq = Some(n);
+            m
+        };
+        let filler: Vec<Op> = (1..BATCH_OPS as i64).map(msg).collect();
+        let m = msg(BATCH_OPS as i64);
+        let mut r = local(
+            BATCH_OPS as i64 + 1,
+            scope,
+            "reaction.add",
+            "r1",
+            serde_json::json!({"target_id": m.entity_id.clone().unwrap(), "emoji": "x"}),
+        );
+        r.seq = Some(BATCH_OPS as i64 + 1);
+        for o in filler.iter().chain([&m, &r]) {
+            store.put_remote(o.clone());
+        }
+        store.demote_for_restore(scope);
+
+        let mut sent_r = 0usize;
+        let mut count = |frames: &[Frame]| {
+            for f in frames {
+                if let Frame::Push { ops, restore, .. } = f {
+                    for o in ops.iter().filter(|o| o.id == r.id) {
+                        assert!(restore, "a restore copy leaves flagged restore");
+                        let _ = o;
+                        sent_r += 1;
+                    }
+                }
+            }
+        };
+        let out = engine.pump(&store);
+        count(&out);
+        let first = batches(&out);
+        assert_eq!(first[0].1.last(), Some(&m.id), "M closes the first restore batch");
+        assert!(!pushed(&out).contains(&r.id), "R does not go in the next batch while M is in flight");
+
+        // M held (slow mode); the filler accepted
+        let mut results: Vec<AckResult> = filler
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let mut a = AckResult::ok(o);
+                a.seq = Some(1_000 + i as i64);
+                a
+            })
+            .collect();
+        results.push(AckResult::later(m.id.clone(), "slow_mode", "wait".into(), 30_000));
+        let out = engine.on_frame(&mut store, Frame::Ack { batch: first[0].0.clone(), results });
+        count(&out);
+        assert!(!pushed(&out).contains(&r.id), "holding M emits no R");
+
+        // the hold ends: M goes again, R still waits for its answer
+        engine.now += 31_000;
+        let out = engine.pump(&store);
+        count(&out);
+        assert_eq!(pushed(&out), vec![m.id.clone()], "M goes again alone");
+        let again = batches(&out);
+        let out = engine.on_frame(&mut store, accepted(&again[0].0, std::slice::from_ref(&m.id), 5_000));
+        count(&out);
+        assert_eq!(pushed(&out), vec![r.id.clone()], "accepting M releases R");
+        let last = batches(&out);
+        let out = engine.on_frame(&mut store, accepted(&last[0].0, std::slice::from_ref(&r.id), 5_001));
+        count(&out);
+        assert!(engine.pump(&store).is_empty());
+        assert_eq!(sent_r, 1, "R went exactly once");
+    }
+
+    /// A store that keeps the defaults of `ClientStore::pending_creates` and
+    /// `ClientStore::restoring_creates`: everything else is the `MemStore` inside. Delegating
+    /// `pending` is enough for the defaults to see both queues.
+    struct DefaultCreates(MemStore);
+
+    impl ClientStore for DefaultCreates {
+        fn epoch(&self) -> Option<String> {
+            self.0.epoch()
+        }
+        fn set_epoch(&mut self, epoch: &str) {
+            self.0.set_epoch(epoch)
+        }
+        fn cursor(&self, scope: &str) -> i64 {
+            self.0.cursor(scope)
+        }
+        fn set_cursor(&mut self, scope: &str, seq: i64) {
+            self.0.set_cursor(scope, seq)
+        }
+        fn scopes(&self) -> Vec<String> {
+            self.0.scopes()
+        }
+        fn set_scopes(&mut self, scopes: &[String]) {
+            self.0.set_scopes(scopes)
+        }
+        fn put_remote(&mut self, op: Op) {
+            self.0.put_remote(op)
+        }
+        fn ack(&mut self, id: &str, stamp: &Stamp) {
+            self.0.ack(id, stamp)
+        }
+        fn reject(&mut self, id: &str, error: AckError) {
+            self.0.reject(id, error)
+        }
+        fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op> {
+            self.0.pending(skip, limit, restore)
+        }
+        fn demote_for_restore(&mut self, scope: &str) {
+            self.0.demote_for_restore(scope)
+        }
+        fn digest(&self, scope: &str) -> Digest {
+            self.0.digest(scope)
+        }
+        fn reset_scope(&mut self, scope: &str) {
+            self.0.reset_scope(scope)
+        }
+        fn evict(&mut self, scope: &str, keep: &BTreeSet<String>) {
+            self.0.evict(scope, keep)
+        }
+        fn digest_kept(&self, scope: &str, keep: &BTreeSet<String>) -> Digest {
+            self.0.digest_kept(scope, keep)
+        }
+        fn forget(&mut self, scope: &str) {
+            self.0.forget(scope)
+        }
+        fn trim(&mut self, window: i64) {
+            self.0.trim(window)
+        }
+        fn trim_ids(&mut self, window: i64, ids: &[String]) {
+            self.0.trim_ids(window, ids)
+        }
+        fn parent_state(&self, id: &str) -> ParentState {
+            self.0.parent_state(id)
+        }
+        fn restore_version(&self) -> u64 {
+            self.0.restore_version()
+        }
+        fn unaccepted(&self, id: &str) -> bool {
+            self.0.unaccepted(id)
+        }
+    }
+
+    /// D-467 rule 2: while a restore copy is pending — held ones included — a `caught` moves the
+    /// cursor and nothing else. H the server still has (acked by id) is in a channel the account can
+    /// no longer see; U is held. Nothing is compared, repaired or swept until U is answered; then
+    /// the scope gets one check from its cursor, and the repair it starts sweeps H.
+    #[test]
+    fn nothing_is_swept_while_a_restore_is_pending() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        engine.on_frame(&mut store, Frame::Caught { scope: "account:a".into(), to: 0, digest: Digest::default() });
+        let msg = |n: i64, e: &str| {
+            let mut o = local(n, scope, "message.send", e, serde_json::json!({"channel_id": "c1", "text": "hi"}));
+            o.seq = Some(n);
+            o
+        };
+        let (h, u) = (msg(1, "h"), msg(2, "u"));
+        store.put_remote(h.clone());
+        store.put_remote(u.clone());
+        store.demote_for_restore(scope);
+        let first = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&first), vec![h.id.clone(), u.id.clone()]);
+        let (batch, _) = first[0].clone();
+        let ack = Frame::Ack {
+            batch,
+            results: vec![
+                AckResult {
+                    id: h.id.clone(),
+                    seq: Some(7),
+                    occurred_at: Some(7),
+                    received_at: Some(7),
+                    account_id: None,
+                    device_id: None,
+                    error: None,
+                },
+                AckResult::later(u.id.clone(), "suspended", "wait".into(), 30_000),
+            ],
+        };
+        let mut out = engine.on_frame(&mut store, ack);
+        // the server's digest: the account sees nothing stored yet (U is held)
+        out.extend(
+            engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 7, digest: Digest::default() }),
+        );
+        assert!(!out.iter().any(|f| matches!(f, Frame::Pull { .. })), "no check or repair while U is pending: {out:?}");
+        assert!(store.ops.contains_key(&h.id) && store.removed.is_empty(), "nothing is deleted while U is pending");
+        // U is held again, then accepted: the window closes and the scope is checked once
+        engine.now = 31_000;
+        let again = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&again), vec![u.id.clone()]);
+        let out = engine.on_frame(&mut store, accepted(&again[0].0, std::slice::from_ref(&u.id), 8));
+        let checks: Vec<&Frame> = out.iter().filter(|f| matches!(f, Frame::Pull { .. })).collect();
+        assert_eq!(checks.len(), 1, "one check when the window closes: {out:?}");
+        assert!(matches!(checks[0], Frame::Pull { scope: s, after: 7 } if s == scope), "from the cursor: {out:?}");
+        // the check finds H; the repair delivers U only and sweeps H
+        let visible = Digest::of([u.id.as_str()]);
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 8, digest: visible });
+        assert!(out.iter().any(|f| matches!(f, Frame::Pull { after: 0, .. })), "the check repairs: {out:?}");
+        let mut u_copy = u.clone();
+        u_copy.seq = Some(8);
+        engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: vec![u_copy], to: 8 });
+        engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 8, digest: visible });
+        assert!(!store.ops.contains_key(&h.id), "swept once the window closed");
+        assert!(store.ops.contains_key(&u.id));
+    }
+
+    /// Astra r7 finding 4: a `caught` that is not the repair's own answer must not end it. V is
+    /// visible and already behind the cursor; H, a restore copy the account can no longer see, is
+    /// acked by id and the scope gets a check from its cursor. Before that check's answer, an
+    /// unasked `caught` (live fan-out after a permission change) reports a mismatch and starts a
+    /// full repair; then the check's `caught` arrives without V (V is behind the cursor). V must
+    /// never be removed, and H is swept once the repair's own answer is in.
+    #[test]
+    fn an_early_caught_never_sweeps_what_the_repair_has_not_sent() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        engine.on_frame(&mut store, Frame::Caught { scope: "account:a".into(), to: 0, digest: Digest::default() });
+        let msg = |n: i64, e: &str| {
+            let mut o = local(n, scope, "message.send", e, serde_json::json!({"channel_id": "c1", "text": "hi"}));
+            o.seq = Some(n);
+            o
+        };
+        let (h, v) = (msg(1, "h"), msg(5, "v"));
+        store.put_remote(h.clone());
+        store.demote_for_restore(scope);
+        store.put_remote(v.clone());
+        store.set_cursor(scope, 5);
+        let visible = Digest::of([v.id.as_str()]);
+        // the welcome's catch-up answers while H is on its way
+        let mut out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 5, digest: visible });
+        out.extend(engine.pump(&store));
+        let first = batches(&out);
+        assert_eq!(pushed_of(&first), vec![h.id.clone()]);
+        let out = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&h.id), 6));
+        assert!(
+            out.iter().any(|f| matches!(f, Frame::Pull { scope: s, after } if s == scope && *after > 0)),
+            "H's ack leads to a check from the cursor: {out:?}"
+        );
+        store.removed.clear();
+        // an unasked digest first: it differs (H is confirmed here), so a repair starts
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 6, digest: visible });
+        assert!(out.iter().any(|f| matches!(f, Frame::Pull { after: 0, .. })), "a repair starts: {out:?}");
+        // the check's own answer: nothing new, V is behind the cursor
+        let mut out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 6, digest: visible });
+        assert!(!store.removed.contains(&v.id), "the check's caught swept V before the repair sent it");
+        assert!(store.ops.contains_key(&v.id));
+        // the repair's answers (one, or two if the engine asked again) deliver V and end it
+        let mut repairs = 1 + out.iter().filter(|f| matches!(f, Frame::Pull { after: 0, .. })).count();
+        while repairs > 0 {
+            repairs -= 1;
+            engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: vec![v.clone()], to: 6 });
+            out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 6, digest: visible });
+            repairs += out.iter().filter(|f| matches!(f, Frame::Pull { after: 0, .. })).count();
+        }
+        assert!(!store.removed.contains(&v.id) && store.ops.contains_key(&v.id), "V was never removed");
+        assert!(!store.ops.contains_key(&h.id), "H is swept by the repair's own answer");
+        assert_eq!(store.digest(scope), visible);
+    }
+
+    /// Astra r7 finding 5 (D-467 rule 3): a background socket may close only when the engine is
+    /// settled. Every welcome check agrees while the last restore copy H is in flight; H is acked
+    /// by id though the account no longer sees it. The ack closes the restore window, whose check,
+    /// the repair it starts and that repair's sweep must all be answered before `settled` — the
+    /// app used to count a scope caught up at its first `caught` and close on the ack's frame. A
+    /// held restore copy keeps it unsettled too (the app's "only held ops left" must not count it).
+    #[test]
+    fn the_background_socket_waits_for_the_check_the_last_restore_ack_asks_for() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut h = local(1, scope, "message.send", "h", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        h.seq = Some(1);
+        store.put_remote(h.clone());
+        store.demote_for_restore(scope);
+        let first = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&first), vec![h.id.clone()]);
+        // the account sees nothing in either scope; every welcome check answers while H is in flight
+        for s in ["account:a", scope] {
+            engine.on_frame(&mut store, Frame::Caught { scope: s.into(), to: 0, digest: Digest::default() });
+        }
+        assert!(!engine.settled(&store), "H is still on its way");
+        // H held once: still a restore copy, still not settled
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&h.id), 30_000));
+        assert!(!engine.settled(&store), "a held restore copy keeps the socket");
+        engine.now = 31_000;
+        let again = batches(&engine.pump(&store));
+        // H acked by id: the window closes and its check goes out
+        let out = engine.on_frame(&mut store, accepted(&again[0].0, std::slice::from_ref(&h.id), 1));
+        assert_eq!(out.iter().filter(|f| matches!(f, Frame::Pull { .. })).count(), 2, "a check per scope: {out:?}");
+        assert!(!engine.settled(&store), "the checks are still due");
+        engine.on_frame(&mut store, Frame::Caught { scope: "account:a".into(), to: 0, digest: Digest::default() });
+        assert!(!engine.settled(&store), "the space's check is still due");
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 1, digest: Digest::default() });
+        assert!(out.iter().any(|f| matches!(f, Frame::Pull { after: 0, .. })), "the repair: {out:?}");
+        assert!(!engine.settled(&store), "the repair is still due");
+        engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 1, digest: Digest::default() });
+        assert!(!store.ops.contains_key(&h.id), "the repair swept H");
+        assert!(engine.settled(&store), "settled once H is swept");
+    }
+
+    /// Astra r6 finding 2, as D-467 answers it. Two independent messages of one space are restored:
+    /// H the server still has, in a channel the account can no longer see, and U it lost. Under a
+    /// suspension the server acks H by id (before any access check) and holds U on every retry.
+    /// While U is pending nothing local is deleted — H stays, whether the catch-up's `caught` lands
+    /// before H's ack or after it. Once U is answered (here: refused for good) the scope is checked
+    /// and H is swept, and a duplicate ack of H later must not bring it back.
+    #[test]
+    fn a_held_restore_keeps_history_until_it_is_answered() {
+        let scope = "space:s";
+        // the server: H acked by id, anything else held 30 s; every pull ends with the digest of
+        // what the account sees in the scope, which is nothing
+        fn serve(engine: &mut ClientEngine, store: &mut MemStore, mut frames: Vec<Frame>, h: &str) {
+            while !frames.is_empty() {
+                let mut next = Vec::new();
+                for f in frames {
+                    let answer = match f {
+                        Frame::Push { batch, ops, .. } => Frame::Ack {
+                            batch,
+                            results: ops
+                                .iter()
+                                .map(|o| match o.id == h {
+                                    true => AckResult {
+                                        id: o.id.clone(),
+                                        seq: Some(1),
+                                        occurred_at: Some(1),
+                                        received_at: Some(1),
+                                        account_id: None,
+                                        device_id: None,
+                                        error: None,
+                                    },
+                                    false => AckResult::later(o.id.clone(), "suspended", "wait".into(), 30_000),
+                                })
+                                .collect(),
+                        },
+                        Frame::Pull { scope, .. } => Frame::Caught { scope, to: 0, digest: Digest::default() },
+                        _ => continue,
+                    };
+                    next.extend(engine.on_frame(store, answer));
+                }
+                frames = next;
+            }
+        }
+        for caught_first in [false, true] {
+            let mut store = MemStore::default();
+            let mut engine = live(&mut store);
+            let msg = |n: i64, e: &str| {
+                let mut o = local(n, scope, "message.send", e, serde_json::json!({"channel_id": "c1", "text": "hi"}));
+                o.seq = Some(n);
+                o
+            };
+            let (h, u) = (msg(1, "h"), msg(2, "u"));
+            store.put_remote(h.clone());
+            store.put_remote(u.clone());
+            store.demote_for_restore(scope);
+            let first = engine.pump(&store);
+            assert_eq!(pushed(&first), vec![h.id.clone(), u.id.clone()]);
+            let caught = Frame::Caught { scope: scope.into(), to: 0, digest: Digest::default() };
+            let mut out = Vec::new();
+            if caught_first {
+                out.extend(engine.on_frame(&mut store, caught.clone()));
+            }
+            serve(&mut engine, &mut store, first, &h.id);
+            if !caught_first {
+                out.extend(engine.on_frame(&mut store, caught));
+            }
+            serve(&mut engine, &mut store, out, &h.id);
+            let at = format!("caught {}", if caught_first { "before H's ack" } else { "after H's ack" });
+            assert!(engine.held.contains_key(&u.id) && store.unaccepted(&u.id), "{at}: U is still held");
+            assert!(store.ops.contains_key(&h.id) && store.removed.is_empty(), "{at}: nothing deleted while U is held");
+            // U is held again and again; H stays while it is
+            for round in 1..=3 {
+                engine.now = round * 31_000;
+                let again = engine.pump(&store);
+                assert_eq!(pushed(&again), vec![u.id.clone()], "{at}: U goes again");
+                serve(&mut engine, &mut store, again, &h.id);
+                assert!(store.ops.contains_key(&h.id), "{at}: H stays while U is held (round {round})");
+            }
+            // U is refused for good: the window closes, the check finds H and the repair sweeps it
+            engine.now = 4 * 31_000;
+            let last = batches(&engine.pump(&store));
+            assert_eq!(pushed_of(&last), vec![u.id.clone()], "{at}: U goes a last time");
+            let refused = Frame::Ack {
+                batch: last[0].0.clone(),
+                results: vec![AckResult::err(u.id.clone(), "forbidden", "no".into(), false)],
+            };
+            let out = engine.on_frame(&mut store, refused);
+            assert!(out.iter().any(|f| matches!(f, Frame::Pull { .. })), "{at}: the window closed: {out:?}");
+            serve(&mut engine, &mut store, out, &h.id);
+            assert!(!store.ops.contains_key(&h.id), "{at}: H is swept once U is answered");
+            let first_batch = "b1";
+            engine.on_frame(&mut store, accepted(first_batch, std::slice::from_ref(&h.id), 1));
+            assert!(!store.ops.contains_key(&h.id), "{at}: a duplicate ack does not bring H back");
+            assert_eq!(store.digest(scope), Digest::default(), "{at}");
+        }
+    }
+
+    /// Astra r6 finding 4: a mixed outbox — 10 000 fresh writes behind a 40 000-op restore. Every
+    /// pump reads the new outbox (`pending_creates`), and each id there asks "is this a restore
+    /// copy?"; answered by walking the restoring list that is 400 million id comparisons before the
+    /// first batch, and again on every ack of the drain. `RESTORE_COMPARES` counts the probes the
+    /// queue actually makes — every comparison of two of its keys and every read of one's text
+    /// (Astra r6 #10: the round 6 count was an estimate charged before the lookup, so a list walk
+    /// swapped in left it unchanged). A pump must stay within a few dozen per op (an index lookup),
+    /// not one per restoring copy: with `live.iter().any(..)` in place of the index the first pump
+    /// counts 400 045 000 and fails.
+    #[test]
+    fn a_mixed_outbox_costs_no_quadratic_restore_lookups() {
+        let scope = "space:s";
+        let (restoring, fresh) = (40_000i64, 10_000i64);
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        for n in 1..=restoring {
+            let mut m = local(
+                n,
+                scope,
+                "message.send",
+                &format!("m{n}"),
+                serde_json::json!({"channel_id": "c1", "text": "hi"}),
+            );
+            m.seq = Some(n);
+            store.put_remote(m);
+        }
+        store.demote_for_restore(scope);
+        for n in 0..fresh {
+            store.add_local(local(
+                100_000 + n,
+                scope,
+                "message.send",
+                &format!("f{n}"),
+                serde_json::json!({"channel_id": "c1", "text": "new"}),
+            ));
+        }
+        let bound = (restoring + fresh) as u64 * 32;
+        RESTORE_COMPARES.with(|c| c.set(0));
+        let first = batches(&engine.pump(&store));
+        let cost = RESTORE_COMPARES.with(|c| c.replace(0));
+        println!("first pump: {cost} restoring-id comparisons for {fresh} fresh + {restoring} restoring");
+        assert_eq!(first.len(), MAX_IN_FLIGHT, "the restore fills the pipeline");
+        assert!(cost <= bound, "the first pump compared {cost} restoring ids, over {bound}");
+        let (batch, ids) = first[0].clone();
+        engine.on_frame(&mut store, accepted(&batch, &ids, 1));
+        let cost = RESTORE_COMPARES.with(|c| c.replace(0));
+        println!("an ack of {} copies and its pump: {cost} restoring-id comparisons", ids.len());
+        assert!(cost <= bound, "an ack and its pump compared {cost} restoring ids, over {bound}");
+    }
+
+    /// The restoring list is saved as the plain list it always was, keeps its order through
+    /// removals, and an id taken out and put back is listed once, at the end.
+    #[test]
+    fn a_restore_queue_saves_as_a_list_and_keeps_its_order() {
+        let ids: Vec<String> = (0..200).map(|n| format!("o{n:03}")).collect();
+        let mut q = RestoreQueue::from(ids.clone());
+        for id in ids.iter().step_by(2) {
+            assert!(q.remove(id));
+        }
+        assert!(!q.remove("o000"), "already gone");
+        let odd: Vec<String> = ids.iter().skip(1).step_by(2).cloned().collect();
+        assert_eq!(q.to_vec(), odd);
+        q.push("o000".into());
+        q.push("o001".into());
+        let mut expect = odd.clone();
+        expect.push("o000".into());
+        assert_eq!(q.to_vec(), expect, "re-added once, at the end; a present id is not added twice");
+        let json = serde_json::to_string(&q).unwrap();
+        assert_eq!(json, serde_json::to_string(&expect).unwrap(), "saved as a list of ids");
+        assert_eq!(serde_json::from_str::<RestoreQueue>(&json).unwrap(), q);
+        assert!(q.contains("o001") && !q.contains("o002"));
+    }
+
+    /// The defaults split the outbox the way the engine reads it: `pending_creates` is the new
+    /// outbox (read every pump), `restoring_creates` the restore copies (indexed once per
+    /// connection). A store that keeps the defaults reports the pair a restore copy creates in the
+    /// second, so a dependent behind that copy waits for it.
+    #[test]
+    fn the_restoring_creates_default_reports_a_restoring_copy() {
+        let scope = "space:s";
+        let mut store = DefaultCreates(MemStore::default());
+        let mut m = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        m.seq = Some(1);
+        store.put_remote(m.clone());
+        assert!(store.pending_creates().is_empty(), "a confirmed op creates nothing new");
+        assert!(store.restoring_creates().is_empty(), "nor is it being restored");
+        store.demote_for_restore(scope);
+        let made = vec![(m.id.clone(), Dep { table: "message", id: "m1".into() })];
+        assert_eq!(store.restoring_creates(), made, "the default walks the restoring copies");
+        assert!(store.pending_creates().is_empty(), "and leaves them out of the new outbox");
+        assert_eq!(store.0.restoring_creates(), made, "the override agrees");
+    }
+
+    /// A server restored from a backup demotes every confirmed op of every scope (`Welcome`
+    /// `reconcile`), and the copies drain 500 at a time. What each one creates must be worked out
+    /// once — the engine indexes the restore copies once per connection — not once per copy on
+    /// every pump: 40 000 restoring ops over about 80 pumps is otherwise 3.2 million
+    /// classifications (LOW 2). `restore_classified` counts every restore copy the engine has
+    /// classified; over the whole drain it is the size of the restore, once.
+    #[test]
+    fn a_large_restore_is_classified_once_not_once_per_pump() {
+        let scope = "space:s";
+        let restoring: i64 = 40_000;
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        for n in 1..=restoring {
+            let mut m = local(
+                n,
+                scope,
+                "message.send",
+                &format!("m{n}"),
+                serde_json::json!({"channel_id": "c1", "text": "hi"}),
+            );
+            m.seq = Some(n);
+            store.put_remote(m);
+        }
+        store.demote_for_restore(scope);
+        let before = engine.restore_classified.get();
+        let mut queue = batches(&engine.pump(&store));
+        assert_eq!(queue.len(), MAX_IN_FLIGHT, "the first pump fills the pipeline with restore batches");
+        let mut pumps = 1;
+        while let Some((batch, ids)) = queue.pop() {
+            let out = engine.on_frame(&mut store, accepted(&batch, &ids, 1));
+            pumps += 1;
+            assert_eq!(engine.creates_seen.get(), 0, "no new op to classify");
+            queue.extend(batches(&out));
+        }
+        assert!(pumps > 20, "the drain took {pumps} pumps");
+        assert_eq!(
+            engine.restore_classified.get() - before,
+            restoring as usize,
+            "each restore copy classified once over {pumps} pumps, not once per pump"
+        );
+        assert!(
+            store.pending(&BTreeSet::new(), usize::MAX, true).is_empty(),
+            "every restoring copy went back through the outbox"
+        );
+    }
+
+    /// The row an op writes as its own (D-443): its created pair for a creating op, its own entity
+    /// for an edit or a delete, and nothing for a payload-keyed kind whose `entity_id` is a parent.
+    /// This is what `restore::allowed` finds a create and its deletes with, so it must be the same
+    /// answer the pump uses for the created case.
+    #[test]
+    fn written_dep_is_the_created_pair_or_the_row_an_op_edits_or_deletes() {
+        let scope = "space:s";
+        let send = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        assert_eq!(written_dep(&send), stored_dep(&send), "a creating op's row is its created pair");
+        let target = Some(Dep { table: "message", id: "m1".into() });
+        assert_eq!(written_dep(&send), target);
+        let edit = local(2, scope, "message.edit", "m1", serde_json::json!({"text": "edited"}));
+        assert_eq!(written_dep(&edit), target, "an edit writes the same row and creates nothing");
+        assert_eq!(stored_dep(&edit), None);
+        let delete = local(3, scope, "message.delete", "m1", serde_json::json!({}));
+        assert_eq!(written_dep(&delete), target);
+        let react = local(4, scope, "reaction.add", "m1", serde_json::json!({"target_id": "m1", "emoji": "x"}));
+        assert_eq!(written_dep(&react), None, "a reaction writes its own row, not the message's");
+    }
+
+    /// One answer to "which `(table, entity)` does this op create" (D-443) for the send rule and
+    /// `parent_state` alike. A table with no create op (`bucket`, `member_list`, `draft`, …) makes
+    /// its row on the first `set`, so the pump holds a dependent behind it — and a refused one must
+    /// read `Rejected` at once, not `Unknown` with its five-retry / five-minute cap, or an honest
+    /// dependent would wait minutes for a parent that will never arrive.
+    #[test]
+    fn an_upsert_only_parent_holds_and_reads_rejected_like_a_create() {
+        let scope = "account:a";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let bucket = local(1, scope, "bucket.set", "b1", serde_json::json!({"name": "one"}));
+        store.add_local(bucket.clone());
+        let first = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&first), vec![bucket.id.clone()], "the first `set` makes the bucket");
+        let assign = local(2, scope, "bucket.assign", "b1", serde_json::json!({"bucket_id": "b1", "member_id": "m"}));
+        store.add_local(assign.clone());
+        assert!(engine.pump(&store).is_empty(), "the assign waits while the bucket's set is in flight");
+        assert_eq!(
+            store.parent_state(&assign.id),
+            ParentState::Pending,
+            "parent_state reads the upsert as the creating op, like the pump does"
+        );
+        store.reject(
+            &bucket.id,
+            AckError { code: "forbidden".into(), message: "no".into(), retry: false, retry_after_ms: None },
+        );
+        assert_eq!(
+            store.parent_state(&assign.id),
+            ParentState::Rejected,
+            "a refused upsert-only parent is Rejected at once, not Unknown for five minutes"
+        );
+    }
+
     /// Losing sight of ops (a channel's `view` taken away, SYNC.md §4.2): the mismatch starts a
     /// re-pull, and what the re-pull doesn't deliver is swept, once — never a pull loop.
+    /// A repair pull can deliver less than the set its sweep is judged against. The server stops
+    /// live fan-out for a scope only once it has processed the pull, so an op fanned out in between
+    /// is recorded as arrived while the pull's snapshot (taken after a permission change hid it)
+    /// does not contain it: the sweep keeps it, and only the digest says the scope is not repaired.
+    /// The incoming digest therefore decides again - the scope is repaired once more, and with no
+    /// live op landing in that pull the hidden op is swept away.
+    #[test]
+    fn a_repair_leaves_no_op_its_pull_did_not_deliver() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let (a, b, c) = (confirmed(1, scope), confirmed(2, scope), confirmed(3, scope));
+        store.put_remote(a.clone());
+        store.put_remote(b.clone());
+        let visible = Digest::of([a.id.as_str(), b.id.as_str()]);
+        let with_c = Digest::of([a.id.as_str(), b.id.as_str(), c.id.as_str()]);
+        // 1. a mismatch: the server has an op this device does not
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 0, digest: with_c });
+        assert!(matches!(&out[..], [Frame::Pull { after: 0, .. }]), "a re-pull starts");
+        // 2. before the server processes the pull, another device's op is fanned out to this one
+        engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: vec![c.clone()], to: 3 });
+        // 3. a permission change hides it, so the pull's snapshot does not have it
+        // 4. the repair ends: the sweep keeps it (it was recorded as delivered) - the digest knows
+        engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: vec![a.clone(), b.clone()], to: 2 });
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 2, digest: visible });
+        assert!(matches!(&out[..], [Frame::Pull { after: 0, .. }]), "the digest still differs: repair again");
+        // the second pull delivers the visible set and no live op lands in it
+        engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: vec![a.clone(), b.clone()], to: 2 });
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 2, digest: visible });
+        assert!(out.is_empty(), "settled, no third pull");
+        assert!(!store.ops.contains_key(&c.id), "the op no pull delivered is gone");
+        assert_eq!(store.digest(scope), visible, "and the device agrees with the server");
+        assert!(engine.repairing().is_empty());
+    }
+
+    /// A mismatch a full pull cannot settle stops repairing on this connection (the bound), and the
+    /// next connect tries again - never a pull loop on one socket.
+    #[test]
+    fn a_mismatch_that_never_settles_stops_repairing_on_this_connection() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let other = Digest::of(["other"]);
+        let mut pulls = 0;
+        for _ in 0..10 {
+            let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 1, digest: other });
+            pulls += out.iter().filter(|f| matches!(f, Frame::Pull { .. })).count();
+        }
+        assert_eq!(pulls, REPAIR_ATTEMPTS as usize, "bounded on this connection");
+        let scopes = vec![scope.to_string(), "account:a".to_string()];
+        engine.on_frame(
+            &mut store,
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "e1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes,
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+                read_only: None,
+            },
+        );
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 1, digest: other });
+        assert_eq!(out.iter().filter(|f| matches!(f, Frame::Pull { .. })).count(), 1, "the next connect tries again");
+    }
+
+    /// Losing sight of ops (a channel's `view` taken away, SYNC.md §4.2): the mismatch starts a
     #[test]
     fn a_repair_sweeps_what_the_account_no_longer_sees() {
         let scope = "space:s";
@@ -1105,11 +4905,15 @@ mod tests {
         assert_eq!(store.digest(scope), kept, "swept down to what the server sends");
         assert!(!store.ops.contains_key(&ops[1].id));
         assert_eq!(store.removed, BTreeSet::from([ops[1].id.clone()]), "and told to storage");
-        // a digest that still differs after a sweep ends the repair instead of looping
+        // a new mismatch after the digests agreed repairs again — and a mismatch the repairs do not
+        // settle only so often in a row on one connection
         let out = engine.on_frame(&mut store, caught(Digest::of(["other"])));
         assert_eq!(out.len(), 1, "one new repair");
-        assert!(engine.on_frame(&mut store, caught(Digest::of(["other"]))).is_empty(), "and it ends");
-        assert_eq!(engine.repairs, 2);
+        for _ in 1..REPAIR_ATTEMPTS {
+            assert!(matches!(&engine.on_frame(&mut store, caught(Digest::of(["other"])))[..], [Frame::Pull { .. }]));
+        }
+        assert!(engine.on_frame(&mut store, caught(Digest::of(["other"]))).is_empty(), "and then it stops");
+        assert_eq!(engine.repairs, 1 + REPAIR_ATTEMPTS as u64);
     }
 
     #[test]
@@ -1154,6 +4958,7 @@ mod tests {
             max_seq: BTreeMap::new(),
             reconcile,
             core_min: String::new(),
+            read_only: None,
         };
         let out = engine.on_frame(&mut store, welcome(true));
         let pushed: Vec<(String, Vec<Op>)> = out
@@ -1165,7 +4970,7 @@ mod tests {
             .collect();
         assert_eq!(pushed.iter().map(|(_, ops)| ops.len()).sum::<usize>(), 4, "all go back, and the unsent one");
         engine.on_frame(&mut store, Frame::Scope { add: vec![], remove: vec!["space:s".into()] });
-        assert_eq!(store.restoring, vec![confirmed(3, "").id], "space:s's copies are gone");
+        assert_eq!(store.restoring.to_vec(), vec![confirmed(3, "").id], "space:s's copies are gone");
         assert!(store.ops.contains_key(&own.id), "its own unsent op stays, to be refused with a reason");
         // the server had them and acks them all
         for (batch, ops) in pushed {
@@ -1226,8 +5031,13 @@ mod tests {
             max_seq: BTreeMap::new(),
             reconcile: false,
             core_min: String::new(),
+            read_only: None,
         };
         engine.on_frame(&mut store, welcome);
+        assert!(engine.recheck(&store).is_empty(), "not beside the catch-up the welcome promised");
+        for s in &scopes {
+            engine.on_frame(&mut store, Frame::Caught { scope: s.clone(), to: 0, digest: Digest::default() });
+        }
         store.set_cursor("space:s", 7);
         let frames = engine.recheck(&store);
         assert_eq!(
@@ -1238,11 +5048,1639 @@ mod tests {
             ]
         );
         assert!(engine.repairing().is_empty());
+        assert!(engine.recheck(&store).is_empty(), "one pull of its own at a time per scope");
     }
 
     #[test]
     fn frames_are_tagged() {
         let f = Frame::Pull { scope: "space:x".into(), after: 3 };
         assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"t":"pull","scope":"space:x","after":3}"#);
+    }
+
+    #[test]
+    fn unknown_parent_stops_retrying_once_creating_op_was_rejected() {
+        let mut store = MemStore::default();
+        let mut engine = ClientEngine::new("d");
+        engine.on_frame(
+            &mut store,
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes: vec!["space:s".into()],
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+                read_only: None,
+            },
+        );
+        let entity = crate::id::new_id(10, [9; 10]);
+        let mut send = confirmed(1, "space:s");
+        send.seq = None;
+        send.kind = "message.send".into();
+        send.entity_id = Some(entity.clone());
+        let mut edit = confirmed(2, "space:s");
+        edit.seq = None;
+        edit.kind = "message.edit".into();
+        edit.entity_id = Some(entity.clone());
+        let mut orphan_edit = confirmed(3, "space:s");
+        orphan_edit.seq = None;
+        orphan_edit.kind = "message.edit".into();
+        orphan_edit.entity_id = Some(crate::id::new_id(11, [8; 10]));
+
+        store.add_local(send.clone());
+        store.add_local(edit.clone());
+        store.add_local(orphan_edit.clone());
+        let _ = engine.pump(&store);
+        // the server answers all three as one batch: b1 carried them (an answer for an op its batch
+        // did not carry changes nothing, r17)
+        carried(&mut engine, "b1", &[&send, &edit, &orphan_edit]);
+
+        // `send` is permanently rejected, `edit` (same entity) and `orphan_edit` (late parent) get `unknown_parent`.
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch: "b1".into(),
+                results: vec![
+                    AckResult::err(send.id.clone(), "chat_read_only", "This channel was archived".into(), false),
+                    AckResult::later(edit.id.clone(), "unknown_parent", "that message isn't here yet".into(), 30_000),
+                    AckResult::later(
+                        orphan_edit.id.clone(),
+                        "unknown_parent",
+                        "that message isn't here yet".into(),
+                        30_000,
+                    ),
+                ],
+            },
+        );
+        assert!(store.rejected.contains_key(&send.id));
+        assert!(
+            store.rejected.contains_key(&edit.id),
+            "edit whose local message.send was rejected must move to rejected, not retry forever"
+        );
+        assert!(!engine.held.contains_key(&edit.id));
+        assert!(
+            !store.rejected.contains_key(&orphan_edit.id) && engine.held.contains_key(&orphan_edit.id),
+            "edit whose parent may still arrive stays held for retry"
+        );
+    }
+
+    fn live_engine(store: &mut MemStore) -> ClientEngine {
+        let mut engine = ClientEngine::new("d");
+        engine.on_frame(
+            store,
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes: vec!["space:s".into()],
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+                read_only: None,
+            },
+        );
+        engine
+    }
+
+    fn batch_of(frames: &[Frame]) -> Option<(String, Vec<String>)> {
+        frames.iter().find_map(|f| match f {
+            Frame::Push { batch, ops, .. } => Some((batch.clone(), ops.iter().map(|o| o.id.clone()).collect())),
+            _ => None,
+        })
+    }
+
+    fn ack_ok(o: &Op, seq: i64) -> AckResult {
+        AckResult { seq: Some(seq), occurred_at: Some(o.device_at), received_at: Some(o.device_at), ..AckResult::ok(o) }
+    }
+
+    /// D3 r9 item 3: an edit of the device's own message, which slow mode (D-076) holds for ten
+    /// minutes, waits for it without a time or attempt cap, and goes out once the send is accepted.
+    #[test]
+    fn an_edit_behind_a_slow_mode_send_is_not_rejected() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let entity = crate::id::new_id(30, [5; 10]);
+        let mut send = confirmed(30, "space:s");
+        send.seq = None;
+        send.entity_id = Some(entity.clone());
+        let mut edit = confirmed(31, "space:s");
+        edit.seq = None;
+        edit.kind = "message.edit".into();
+        edit.entity_id = Some(entity);
+        store.add_local(send.clone());
+
+        // the send goes first and is held by slow mode
+        engine.now = 0;
+        let (batch, ids) = batch_of(&engine.pump(&store)).expect("the send goes out");
+        assert_eq!(ids, vec![send.id.clone()]);
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch,
+                results: vec![AckResult::later(send.id.clone(), "slow_mode", "Slow mode".into(), 600_000)],
+            },
+        );
+        // the user edits it while it waits; `pump` holds the edit locally while `send` is
+        // held, and even if `unknown_parent` were received while `send` is pending, `ParentState::Pending`
+        // keeps it from being rejected.
+        store.add_local(edit.clone());
+        for minute in 0..10 {
+            engine.now = minute * 60_000 + 1;
+            if let Some((batch, ids)) = batch_of(&engine.pump(&store)) {
+                assert_eq!(ids, vec![edit.id.clone()], "the held send stays out until its time");
+                engine.on_frame(
+                    &mut store,
+                    Frame::Ack {
+                        batch,
+                        results: vec![AckResult::later(
+                            edit.id.clone(),
+                            "unknown_parent",
+                            "that message isn't here yet".into(),
+                            30_000,
+                        )],
+                    },
+                );
+            }
+            assert!(!store.rejected.contains_key(&edit.id), "minute {minute}: a valid edit of a held send was refused");
+        }
+        // slow mode lets the send go; the send goes first (P-3), and once accepted the edit follows
+        engine.now = 600_001;
+        let (batch, ids) = batch_of(&engine.pump(&store)).expect("send goes out");
+        assert_eq!(ids, vec![send.id.clone()], "dependent edit waits for send batch (P-3): {ids:?}");
+        let follow = engine.on_frame(&mut store, Frame::Ack { batch, results: vec![ack_ok(&send, 1)] });
+        let (batch2, ids2) = batch_of(&follow).expect("edit follows once send is accepted");
+        assert_eq!(ids2, vec![edit.id.clone()]);
+        engine.on_frame(&mut store, Frame::Ack { batch: batch2, results: vec![ack_ok(&edit, 2)] });
+        assert!(store.rejected.is_empty(), "{:?}", store.rejected);
+        assert!(store.ops[&edit.id].seq.is_some(), "the edit is confirmed");
+    }
+
+    /// The device once had the parent confirmed, yet the server answers `unknown_parent`: the
+    /// parent was erased, so the op goes to *Sync issues* at once instead of retrying.
+    #[test]
+    fn unknown_parent_for_a_confirmed_parent_is_rejected_at_once() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let entity = crate::id::new_id(40, [6; 10]);
+        let mut send = confirmed(40, "space:s");
+        send.entity_id = Some(entity.clone());
+        store.put_remote(send);
+        let mut edit = confirmed(41, "space:s");
+        edit.seq = None;
+        edit.kind = "message.edit".into();
+        edit.entity_id = Some(entity);
+        store.add_local(edit.clone());
+        let (batch, _) = batch_of(&engine.pump(&store)).expect("the edit goes out");
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch,
+                results: vec![AckResult::later(edit.id.clone(), "unknown_parent", "gone".into(), 30_000)],
+            },
+        );
+        assert!(store.rejected.contains_key(&edit.id), "an erased parent never comes back");
+        assert!(!engine.held.contains_key(&edit.id));
+    }
+
+    #[test]
+    fn unknown_parent_stops_after_hold_cap_and_after_parent_dismissed() {
+        let mut store = MemStore::default();
+        let mut engine = ClientEngine::new("d");
+        engine.on_frame(
+            &mut store,
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes: vec!["space:s".into()],
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+                read_only: None,
+            },
+        );
+        // 1. Orphan edit whose parent never arrives must move to `rejected` (Sync issues) after hold cap.
+        let orphan_entity = crate::id::new_id(20, [7; 10]);
+        let mut orphan_edit = confirmed(10, "space:s");
+        orphan_edit.seq = None;
+        orphan_edit.kind = "message.edit".into();
+        orphan_edit.entity_id = Some(orphan_entity);
+        store.add_local(orphan_edit.clone());
+
+        for step in 0..10 {
+            engine.now = step * 60_000;
+            let frames = engine.pump(&store);
+            if frames.is_empty() {
+                break;
+            }
+            let batch = match &frames[0] {
+                Frame::Push { batch, .. } => batch.clone(),
+                other => panic!("expected Push, got {other:?}"),
+            };
+            engine.on_frame(
+                &mut store,
+                Frame::Ack {
+                    batch,
+                    results: vec![AckResult::later(
+                        orphan_edit.id.clone(),
+                        "unknown_parent",
+                        "that message isn't here yet".into(),
+                        30_000,
+                    )],
+                },
+            );
+        }
+        assert!(
+            store.rejected.contains_key(&orphan_edit.id),
+            "unknown_parent hold must expire to rejected (Sync issues), never retry forever"
+        );
+        assert!(!engine.held.contains_key(&orphan_edit.id));
+
+        // 2. Replica::dismiss_issue on a rejected `message.send` must not leave a sibling edit held forever.
+        let mut replica = crate::replica::Replica::new("d2", 1);
+        replica.on_frame(
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes: vec!["space:s".into()],
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+                read_only: None,
+            },
+            1000,
+        );
+        let msg_entity = crate::id::new_id(21, [6; 10]);
+        let mut send = confirmed(11, "space:s");
+        send.seq = None;
+        send.kind = "message.send".into();
+        send.entity_id = Some(msg_entity.clone());
+        let mut edit = confirmed(12, "space:s");
+        edit.seq = None;
+        edit.kind = "message.edit".into();
+        edit.entity_id = Some(msg_entity);
+        replica.store.add_local(send.clone());
+        replica.store.add_local(edit.clone());
+        let pushed = replica.engine.pump(&replica.store);
+        let batch = match &pushed[0] {
+            Frame::Push { batch, .. } => batch.clone(),
+            other => panic!("expected Push, got {other:?}"),
+        };
+        // First reject `send` (its Ack pumps `edit` into a second batch `b2` in-flight),
+        // then user dismisses `send` from Sync issues BEFORE `b2`'s `unknown_parent` arrives.
+        let out = replica.on_frame(
+            Frame::Ack {
+                batch: batch.clone(),
+                results: vec![AckResult::err(send.id.clone(), "forbidden", "excluded".into(), false)],
+            },
+            1000,
+        );
+        let batch2 = match &out[0] {
+            Frame::Push { batch, .. } => batch.clone(),
+            other => panic!("expected Push for edit, got {other:?}"),
+        };
+        assert!(replica.dismiss_issue(&send.id), "dismiss_issue removes rejected send");
+        // Now `edit` gets `unknown_parent` -> must move to Sync issues immediately, not loop forever!
+        replica.on_frame(
+            Frame::Ack {
+                batch: batch2,
+                results: vec![AckResult::later(
+                    edit.id.clone(),
+                    "unknown_parent",
+                    "that message isn't here yet".into(),
+                    30_000,
+                )],
+            },
+            2000,
+        );
+        assert!(
+            replica.store.rejected.contains_key(&edit.id),
+            "edit whose rejected parent was dismissed from Sync issues must move to rejected"
+        );
+    }
+
+    #[test]
+    fn unknown_parent_waits_uncapped_while_creating_parent_is_pending() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let msg_entity = crate::id::new_id(580, [45; 10]);
+        let mut m1 = confirmed(91, "space:s");
+        m1.seq = None;
+        m1.kind = "message.send".into();
+        m1.entity_id = Some(msg_entity.clone());
+        let mut edit = confirmed(92, "space:s");
+        edit.seq = None;
+        edit.kind = "message.edit".into();
+        edit.entity_id = Some(msg_entity);
+        store.add_local(m1.clone());
+        store.add_local(edit.clone());
+        // Keep `m1` held beyond UNKNOWN_PARENT_MAX_RETRIES and UNKNOWN_PARENT_MAX_HOLD_MS.
+        engine.held.insert(m1.id.clone(), i64::MAX);
+        assert_eq!(store.parent_state(&edit.id), ParentState::Pending);
+
+        for step in 0..=(UNKNOWN_PARENT_MAX_RETRIES as i64 + 2) {
+            engine.now = step * UNKNOWN_PARENT_MAX_HOLD_MS;
+            carried(&mut engine, &format!("b{step}"), &[&edit]);
+            engine.on_frame(
+                &mut store,
+                Frame::Ack {
+                    batch: format!("b{step}"),
+                    results: vec![AckResult::later(edit.id.clone(), "unknown_parent", "waiting".into(), 30_000)],
+                },
+            );
+            assert!(
+                !store.rejected.contains_key(&edit.id),
+                "edit must NOT expire to rejected while parent is still Pending (step {step})"
+            );
+            assert!(engine.held.contains_key(&edit.id));
+        }
+    }
+
+    /// ACCESS §3.1 `reg_id3c_transitive_hold_3op` (core half): the server holds `M1` (slow mode),
+    /// so the thread `T1` on it and the send `M3` into that thread stay home. Once the hold ends
+    /// the chain goes out one level per round trip (a dependent never rides with the op that
+    /// creates what it names), and nothing was pushed ahead of its parent.
+    #[test]
+    fn a_held_parent_holds_its_dependents_transitively() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let channel = crate::id::new_id(500, [30; 10]);
+        let m1 = local_op(
+            51,
+            "message.send",
+            "space:s",
+            Some(&crate::id::new_id(501, [31; 10])),
+            serde_json::json!({"channel_id": channel, "text": "hi"}),
+        );
+        store.add_local(m1.clone());
+        engine.now = 0;
+        let (batch, ids) = batch_of(&engine.pump(&store)).expect("the send goes out");
+        assert_eq!(ids, vec![m1.id.clone()]);
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch,
+                results: vec![AckResult::later(m1.id.clone(), "slow_mode", "Slow mode".into(), 30_000)],
+            },
+        );
+        assert!(engine.held.contains_key(&m1.id), "the server holds it");
+
+        let t1_entity = crate::id::new_id(502, [32; 10]);
+        let t1 = local_op(
+            52,
+            "channel.create",
+            "space:s",
+            Some(&t1_entity),
+            serde_json::json!({"kind": "thread", "parent_message_id": m1.entity().unwrap()}),
+        );
+        let m3 = local_op(
+            53,
+            "message.send",
+            "space:s",
+            Some(&crate::id::new_id(503, [33; 10])),
+            serde_json::json!({"channel_id": t1_entity, "text": "in the thread"}),
+        );
+        store.add_local(t1.clone());
+        store.add_local(m3.clone());
+        assert!(engine.pump(&store).is_empty(), "T1 waits for the held M1, and M3 waits for T1");
+
+        // The hold ends: M1 goes alone; T1 follows its ack, M3 follows T1's.
+        engine.now = 30_001;
+        let (batch, ids) = batch_of(&engine.pump(&store)).expect("the head of the chain goes out");
+        assert_eq!(ids, vec![m1.id.clone()], "the send alone, never with what names it");
+        let after = engine.on_frame(&mut store, Frame::Ack { batch, results: vec![ack_ok(&m1, 1)] });
+        let (batch, ids) = batch_of(&after).expect("T1 follows M1");
+        assert_eq!(ids, vec![t1.id.clone()], "the thread alone");
+        let after = engine.on_frame(&mut store, Frame::Ack { batch, results: vec![ack_ok(&t1, 2)] });
+        let (batch, ids) = batch_of(&after).expect("M3 follows T1");
+        assert_eq!(ids, vec![m3.id.clone()]);
+        engine.on_frame(&mut store, Frame::Ack { batch, results: vec![ack_ok(&m3, 3)] });
+        assert!(store.rejected.is_empty(), "{:?}", store.rejected);
+        for o in [&m1, &t1, &m3] {
+            assert!(store.ops[&o.id].seq.is_some(), "{} should be confirmed", o.kind);
+        }
+    }
+
+    /// Group 2: ALL non-creating ops targeting a held or in-flight creating parent stay home, while
+    /// a held non-creating op NEVER blocks other ops on the same existing entity.
+    #[test]
+    fn non_creating_dependents_wait_for_held_or_in_flight_creating_parents() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let acct = "account:0192f8c2-0000-7000-8000-000000000002";
+        let space_id = crate::id::new_id(600, [50; 10]);
+        let space = format!("space:{space_id}");
+        let mut op_space =
+            local_op(100, "space.create", &space, Some(&space_id), serde_json::json!({"kind": "shared"}));
+        op_space.seq = Some(1);
+        store.put_remote(op_space);
+        let general = crate::id::new_id(601, [51; 10]);
+        let mut op_gen = local_op(
+            101,
+            "channel.create",
+            &space,
+            Some(&general),
+            serde_json::json!({"space_id": space_id, "kind": "text"}),
+        );
+        op_gen.seq = Some(2);
+        store.put_remote(op_gen);
+        let kai = crate::id::new_id(602, [52; 10]);
+        let mut op_kai = local_op(102, "member.create", acct, Some(&kai), serde_json::json!({"name": "Kai"}));
+        op_kai.seq = Some(3);
+        store.put_remote(op_kai);
+
+        // 1. M1 (a poll message) is pushed and held with slow_mode; T1 (thread on M1) and att1 (uploading)
+        //    create pending parents too; poll_existing is already confirmed.
+        let m1_id = crate::id::new_id(603, [53; 10]);
+        let att_id = crate::id::new_id(604, [54; 10]);
+        let poll_existing_id = crate::id::new_id(605, [55; 10]);
+        let mut poll_existing = local_op(
+            103,
+            "message.send",
+            &space,
+            Some(&poll_existing_id),
+            serde_json::json!({"channel_id": general, "text": "existing poll"}),
+        );
+        poll_existing.seq = Some(4);
+        store.put_remote(poll_existing);
+
+        let m1 = local_op(
+            104,
+            "message.send",
+            &space,
+            Some(&m1_id),
+            serde_json::json!({"channel_id": general, "text": "slow poll"}),
+        );
+        let att =
+            local_op(105, "attachment.create", &space, Some(&att_id), serde_json::json!({"blob_hash": "b".repeat(64)}));
+        store.add_local(m1.clone());
+        store.add_local(att.clone());
+        engine.now = 0;
+        let (batch_held, ids_held) = batch_of(&engine.pump(&store)).expect("m1 and att go out");
+        assert_eq!(ids_held, vec![m1.id.clone(), att.id.clone()]);
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch: batch_held,
+                results: vec![
+                    AckResult::later(m1.id.clone(), "slow_mode", "Slow mode".into(), 30_000),
+                    AckResult::later(att.id.clone(), "missing_blob", "Upload first".into(), 30_000),
+                ],
+            },
+        );
+        assert!(engine.held.contains_key(&m1.id));
+        assert!(engine.held.contains_key(&att.id));
+
+        // Enqueue T1 (creating thread on M1) + every non-creating dependent targeting M1, T1, or att.
+        let t1_id = crate::id::new_id(606, [56; 10]);
+        let t1 = local_op(
+            106,
+            "channel.create",
+            &space,
+            Some(&t1_id),
+            serde_json::json!({"space_id": space_id, "kind": "thread", "parent_message_id": m1_id}),
+        );
+        let ch_set = local_op(107, "channel.set", &space, Some(&t1_id), serde_json::json!({"name": "topic"}));
+        let ch_perm = local_op(
+            108,
+            "channel.set_permission",
+            &space,
+            Some(&t1_id),
+            serde_json::json!({"target_type": "role", "target_id": "everyone", "allow": ["view"], "deny": []}),
+        );
+        let ch_arch = local_op(109, "channel.archive", &space, Some(&t1_id), serde_json::json!({}));
+        let read_m1 = local_op(
+            110,
+            "read.mark",
+            &space,
+            Some(&t1_id),
+            serde_json::json!({"channel_id": general, "message_id": m1_id, "reader_member_id": kai}),
+        );
+        let react_m1 = local_op(
+            111,
+            "reaction.add",
+            &space,
+            Some(&m1_id),
+            serde_json::json!({"target_type": "message", "target_id": m1_id, "member_id": kai, "emoji": "+1"}),
+        );
+        let pin_m1 = local_op(112, "message.pin", &space, Some(&m1_id), serde_json::json!({"pinned": true}));
+        let ack_m1 =
+            local_op(113, "handover.ack", &space, Some(&m1_id), serde_json::json!({"member_id": kai, "acked_at": 100}));
+        let chk_m1 = local_op(
+            114,
+            "checklist.set",
+            &space,
+            Some(&m1_id),
+            serde_json::json!({"item_id": "i1", "done": true, "member_id": kai}),
+        );
+        let edit_m1 = local_op(115, "message.edit", &space, Some(&m1_id), serde_json::json!({"text": "edited"}));
+        let vote_m1 =
+            local_op(116, "poll.vote", acct, Some(&m1_id), serde_json::json!({"member_id": kai, "choices": ["a"]}));
+        let att_set = local_op(117, "attachment.set", &space, Some(&att_id), serde_json::json!({"alt_text": "alt"}));
+
+        for o in [
+            &t1, &ch_set, &ch_perm, &ch_arch, &read_m1, &react_m1, &pin_m1, &ack_m1, &chk_m1, &edit_m1, &vote_m1,
+            &att_set,
+        ] {
+            store.add_local(o.clone());
+        }
+        assert!(
+            engine.pump(&store).is_empty(),
+            "all non-creating dependents (and transitive T1 dependents) must wait while M1/att are held"
+        );
+
+        // 2. Also test an IN-FLIGHT creating parent M2 (not held): its non-creating dependents must wait in batch 2!
+        let m2_id = crate::id::new_id(607, [57; 10]);
+        let m2 = local_op(
+            118,
+            "message.send",
+            &space,
+            Some(&m2_id),
+            serde_json::json!({"channel_id": general, "text": "in-flight parent"}),
+        );
+        let pin_m2 = local_op(119, "message.pin", &space, Some(&m2_id), serde_json::json!({"pinned": true}));
+        store.add_local(m2.clone());
+        let (batch_m2, ids_m2) = batch_of(&engine.pump(&store)).expect("m2 goes out");
+        assert_eq!(ids_m2, vec![m2.id.clone()]);
+        store.add_local(pin_m2.clone());
+        assert!(engine.pump(&store).is_empty(), "pin_m2 must wait while m2 is in flight");
+        let pushed_after_m2 =
+            engine.on_frame(&mut store, Frame::Ack { batch: batch_m2, results: vec![ack_ok(&m2, 5)] });
+        let (batch_pin, ids_pin) = batch_of(&pushed_after_m2).expect("pin_m2 releases after m2 acks");
+        assert_eq!(ids_pin, vec![pin_m2.id.clone()]);
+        engine.on_frame(&mut store, Frame::Ack { batch: batch_pin, results: vec![ack_ok(&pin_m2, 6)] });
+
+        // 3. A HELD NON-CREATING op (e.g. poll.nudge on cooldown) on an existing poll MUST NOT block
+        //    other ops (creating OR non-creating) targeting that same existing poll!
+        let nudge =
+            local_op(120, "poll.nudge", acct, Some(&poll_existing_id), serde_json::json!({"member_ids": [kai]}));
+        store.add_local(nudge.clone());
+        let (batch_nudge, ids_nudge) = batch_of(&engine.pump(&store)).expect("nudge goes out");
+        assert_eq!(ids_nudge, vec![nudge.id.clone()]);
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch: batch_nudge,
+                results: vec![AckResult::later(nudge.id.clone(), "nudge_cooldown", "cooldown".into(), 60_000)],
+            },
+        );
+        assert!(engine.held.contains_key(&nudge.id));
+
+        let vote_existing = local_op(
+            121,
+            "poll.vote",
+            acct,
+            Some(&poll_existing_id),
+            serde_json::json!({"member_id": kai, "choices": ["a"]}),
+        );
+        let edit_existing =
+            local_op(122, "message.edit", &space, Some(&poll_existing_id), serde_json::json!({"text": "clarified"}));
+        let thread_existing = local_op(
+            123,
+            "channel.create",
+            &space,
+            Some(&crate::id::new_id(608, [58; 10])),
+            serde_json::json!({"space_id": space_id, "kind": "thread", "parent_message_id": poll_existing_id}),
+        );
+        store.add_local(vote_existing.clone());
+        store.add_local(edit_existing.clone());
+        store.add_local(thread_existing.clone());
+        let (_, unblocked_ids) =
+            batch_of(&engine.pump(&store)).expect("held non-creating op must NOT hold ops on existing poll");
+        assert_eq!(unblocked_ids, vec![vote_existing.id, edit_existing.id, thread_existing.id]);
+    }
+
+    /// A parent still in flight in another pipelined batch (up to `MAX_IN_FLIGHT`) holds its
+    /// dependents back the same way, and the ack releases the next step of the chain.
+    #[test]
+    fn a_dependent_waits_for_a_parent_in_another_pipelined_batch() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let channel = crate::id::new_id(520, [40; 10]);
+        // The channel and the message `M1` are already on the server.
+        let mut m1 = local_op(
+            54,
+            "message.send",
+            "space:s",
+            Some(&crate::id::new_id(521, [41; 10])),
+            serde_json::json!({"channel_id": channel, "text": "hi"}),
+        );
+        m1.seq = Some(1);
+        store.put_remote(m1.clone());
+
+        let t1_entity = crate::id::new_id(522, [42; 10]);
+        let t1 = local_op(
+            55,
+            "channel.create",
+            "space:s",
+            Some(&t1_entity),
+            serde_json::json!({"kind": "thread", "parent_message_id": m1.entity().unwrap()}),
+        );
+        store.add_local(t1.clone());
+        let (b1, ids) = batch_of(&engine.pump(&store)).expect("the thread goes out");
+        assert_eq!(ids, vec![t1.id.clone()]);
+
+        // The user writes in the new thread while the thread itself is still in flight.
+        let m3 = local_op(
+            56,
+            "message.send",
+            "space:s",
+            Some(&crate::id::new_id(523, [43; 10])),
+            serde_json::json!({"channel_id": t1_entity, "text": "in the thread"}),
+        );
+        store.add_local(m3.clone());
+        assert!(engine.pump(&store).is_empty(), "M3 would name a thread the server has not stored");
+
+        let out = engine.on_frame(&mut store, Frame::Ack { batch: b1, results: vec![ack_ok(&t1, 2)] });
+        let (_, ids) = batch_of(&out).expect("M3 follows its accepted thread");
+        assert_eq!(ids, vec![m3.id.clone()]);
+    }
+
+    /// A rejected parent leaves the in-flight and held sets, so its dependents are sent and fail
+    /// on their own via `parent_state` (Rejected) instead of waiting for a parent that never comes.
+    #[test]
+    fn a_dependent_of_a_rejected_parent_is_sent_and_rejected_at_once() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let channel = crate::id::new_id(530, [50; 10]);
+        let m1 = local_op(
+            57,
+            "message.send",
+            "space:s",
+            Some(&crate::id::new_id(531, [51; 10])),
+            serde_json::json!({"channel_id": channel, "text": "hi"}),
+        );
+        store.add_local(m1.clone());
+        let (b1, _) = batch_of(&engine.pump(&store)).expect("M1 goes out");
+        engine.on_frame(
+            &mut store,
+            Frame::Ack { batch: b1, results: vec![AckResult::err(m1.id.clone(), "forbidden", "no".into(), false)] },
+        );
+        assert!(store.rejected.contains_key(&m1.id));
+
+        let t1 = local_op(
+            58,
+            "channel.create",
+            "space:s",
+            Some(&crate::id::new_id(532, [52; 10])),
+            serde_json::json!({"kind": "thread", "parent_message_id": m1.entity().unwrap()}),
+        );
+        store.add_local(t1.clone());
+        let (b2, ids) = batch_of(&engine.pump(&store)).expect("a rejected parent does not block its dependent");
+        assert_eq!(ids, vec![t1.id.clone()]);
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch: b2,
+                results: vec![AckResult::later(t1.id.clone(), "unknown_parent", "gone".into(), 30_000)],
+            },
+        );
+        assert!(store.rejected.contains_key(&t1.id), "its parent is rejected, so it fails now");
+        assert!(!engine.held.contains_key(&t1.id));
+    }
+
+    /// A synthetic cycle in the outbox (a message inside a thread whose parent is that message)
+    /// must end: each names what the other creates, so the typed walk cannot resolve it by waiting
+    /// and sends one of them (D-443: the blocked set only grows, so the closure cannot loop).
+    #[test]
+    fn a_cycle_of_local_creating_ops_does_not_hang_the_pump() {
+        let a_entity = crate::id::new_id(540, [60; 10]);
+        let b_entity = crate::id::new_id(541, [61; 10]);
+        let a = local_op(
+            59,
+            "channel.create",
+            "space:s",
+            Some(&a_entity),
+            serde_json::json!({"kind": "thread", "parent_message_id": b_entity}),
+        );
+        let b = local_op(
+            60,
+            "message.send",
+            "space:s",
+            Some(&b_entity),
+            serde_json::json!({"channel_id": a_entity, "text": "cycle"}),
+        );
+        // Neither is blocked by anything out of the queue's hands: each is only in the other's way.
+        let mut creators = Creators::default();
+        for o in [&a, &b] {
+            creators.new.entry(created_dep(o).unwrap()).or_default().push(o.id.clone());
+        }
+        let none = BTreeSet::new();
+        let empty = MemStore::default();
+        assert_eq!(creators.blocker(&a, false, &none, &empty).map(|(d, w)| (d.id, w)), Some((b_entity.clone(), false)));
+        assert_eq!(creators.blocker(&b, false, &none, &empty).map(|(d, w)| (d.id, w)), Some((a_entity.clone(), false)));
+        let flying = crate::sort::set([b.id.clone()]);
+        assert_eq!(
+            creators.blocker(&a, false, &flying, &empty).map(|(_, w)| w),
+            Some(true),
+            "a creator in flight puts the wait out of the queue's hands"
+        );
+
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        store.add_local(a.clone());
+        store.add_local(b.clone());
+        // Both held: the walk finds them blocked on each other and sends the earliest instead of
+        // hanging on the cycle.
+        engine.held.insert(a.id.clone(), engine.now + 60_000);
+        engine.held.insert(b.id.clone(), engine.now + 60_000);
+        assert!(engine.pump(&store).is_empty());
+        engine.held.clear();
+        let (_, ids) = batch_of(&engine.pump(&store)).expect("one of the cycle goes");
+        assert_eq!(ids, vec![a.id.clone()], "the earliest in creation order");
+    }
+
+    fn local_op(n: u64, kind: &str, scope: &str, entity: Option<&str>, payload: serde_json::Value) -> Op {
+        Op {
+            id: crate::id::new_id(n, [n as u8; 10]),
+            kind: kind.into(),
+            v: 1,
+            scope: scope.into(),
+            entity_id: entity.map(str::to_string),
+            hlc: crate::hlc::Hlc::new(n, 0, 1),
+            device_at: n as i64,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: time::TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload,
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+        }
+    }
+
+    #[test]
+    fn parent_state_evaluates_lattice_across_multiple_dependencies() {
+        let mut store = MemStore::default();
+        let space_scope = "space:0192f8c2-0000-7000-8000-000000000001";
+        let t_conf = crate::id::new_id(100, [1; 10]);
+        let t_pend = crate::id::new_id(101, [2; 10]);
+        let m_conf = crate::id::new_id(102, [3; 10]);
+        let m_pend = crate::id::new_id(103, [4; 10]);
+        let m_rest = crate::id::new_id(104, [5; 10]);
+        let m_rej = crate::id::new_id(105, [6; 10]);
+        let m_dis = crate::id::new_id(106, [7; 10]);
+        let m_unk = crate::id::new_id(107, [8; 10]);
+
+        let mut op_t_conf =
+            local_op(1, "channel.create", space_scope, Some(&t_conf), serde_json::json!({"kind": "text"}));
+        op_t_conf.seq = Some(1);
+        store.put_remote(op_t_conf);
+
+        let op_t_pend = local_op(2, "channel.create", space_scope, Some(&t_pend), serde_json::json!({"kind": "text"}));
+        store.add_local(op_t_pend);
+
+        let mut op_m_conf =
+            local_op(3, "message.send", space_scope, Some(&m_conf), serde_json::json!({"channel_id": t_conf}));
+        op_m_conf.seq = Some(2);
+        store.put_remote(op_m_conf);
+
+        let op_m_pend =
+            local_op(4, "message.send", space_scope, Some(&m_pend), serde_json::json!({"channel_id": t_conf}));
+        store.add_local(op_m_pend);
+
+        let mut op_m_rest =
+            local_op(5, "message.send", space_scope, Some(&m_rest), serde_json::json!({"channel_id": t_conf}));
+        op_m_rest.seq = Some(3);
+        store.put_remote(op_m_rest);
+        store.demote_for_restore(space_scope);
+        // re-confirm op_t_conf and op_m_conf so only op_m_rest remains restoring
+        for mut o in [
+            local_op(1, "channel.create", space_scope, Some(&t_conf), serde_json::json!({"kind": "text"})),
+            local_op(3, "message.send", space_scope, Some(&m_conf), serde_json::json!({"channel_id": t_conf})),
+        ] {
+            o.seq = Some(10);
+            store.put_remote(o);
+        }
+
+        let op_m_rej =
+            local_op(6, "message.send", space_scope, Some(&m_rej), serde_json::json!({"channel_id": t_conf}));
+        store.add_local(op_m_rej.clone());
+        store.reject(
+            &op_m_rej.id,
+            AckError { code: "forbidden".into(), message: "denied".into(), retry: false, retry_after_ms: None },
+        );
+
+        store.dismissed_parents.insert(("message".into(), m_dis.clone()));
+
+        let send_pending = local_op(
+            10,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(200, [10; 10])),
+            serde_json::json!({"channel_id": t_conf, "reply_to": m_pend}),
+        );
+        let send_restoring = local_op(
+            11,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(201, [11; 10])),
+            serde_json::json!({"channel_id": t_conf, "forward_of_id": m_rest}),
+        );
+        let send_unknown = local_op(
+            12,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(202, [12; 10])),
+            serde_json::json!({"channel_id": t_conf, "reply_to": m_unk}),
+        );
+        let send_pending_plus_unknown = local_op(
+            13,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(203, [13; 10])),
+            serde_json::json!({"channel_id": t_pend, "reply_to": m_unk}),
+        );
+        let send_rejected = local_op(
+            14,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(204, [14; 10])),
+            serde_json::json!({"channel_id": t_conf, "reply_to": m_rej}),
+        );
+        let send_pending_plus_rejected = local_op(
+            15,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(205, [15; 10])),
+            serde_json::json!({"channel_id": t_pend, "reply_to": m_rej}),
+        );
+        let send_dismissed = local_op(
+            16,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(206, [16; 10])),
+            serde_json::json!({"channel_id": t_conf, "reply_to": m_dis}),
+        );
+        let send_all_confirmed = local_op(
+            17,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(207, [17; 10])),
+            serde_json::json!({"channel_id": t_conf, "reply_to": m_conf}),
+        );
+        let poll_close_unknown_chan =
+            local_op(18, "message.poll_close", space_scope, Some(&m_conf), serde_json::json!({"channel_id": m_unk}));
+
+        for o in [
+            &send_pending,
+            &send_restoring,
+            &send_unknown,
+            &send_pending_plus_unknown,
+            &send_rejected,
+            &send_pending_plus_rejected,
+            &send_dismissed,
+            &send_all_confirmed,
+            &poll_close_unknown_chan,
+        ] {
+            store.add_local(o.clone());
+        }
+
+        assert_eq!(store.parent_state(&send_pending.id), ParentState::Pending);
+        assert_eq!(store.parent_state(&send_restoring.id), ParentState::Pending);
+        assert_eq!(store.parent_state(&send_unknown.id), ParentState::Unknown);
+        assert_eq!(store.parent_state(&send_pending_plus_unknown.id), ParentState::Pending);
+        assert_eq!(store.parent_state(&send_rejected.id), ParentState::Rejected);
+        assert_eq!(store.parent_state(&send_pending_plus_rejected.id), ParentState::Rejected);
+        assert_eq!(store.parent_state(&send_dismissed.id), ParentState::Rejected);
+        assert_eq!(store.parent_state(&send_all_confirmed.id), ParentState::Confirmed);
+        assert_eq!(store.parent_state(&poll_close_unknown_chan.id), ParentState::Unknown);
+    }
+
+    #[test]
+    fn non_creating_ops_track_entity_and_creating_ops_exclude_own_entity() {
+        let mut store = MemStore::default();
+        let acct = "account:0192f8c2-0000-7000-8000-000000000002";
+        let space = "space:0192f8c2-0000-7000-8000-000000000001";
+
+        let ch = crate::id::new_id(300, [20; 10]);
+        let post = crate::id::new_id(301, [21; 10]);
+        let member = crate::id::new_id(302, [22; 10]);
+        let group = crate::id::new_id(303, [23; 10]);
+        let att = crate::id::new_id(304, [24; 10]);
+        let msg = crate::id::new_id(307, [27; 10]);
+
+        let op_ch = local_op(20, "channel.create", space, Some(&ch), serde_json::json!({"kind": "text"}));
+        let op_post = local_op(21, "post.create", acct, Some(&post), serde_json::json!({"text": "hi"}));
+        let mut op_member = local_op(22, "member.create", acct, Some(&member), serde_json::json!({"name": "Kai"}));
+        let op_group = local_op(23, "group.create", acct, Some(&group), serde_json::json!({"name": "Sys"}));
+        let op_att =
+            local_op(24, "attachment.create", space, Some(&att), serde_json::json!({"blob_hash": "a".repeat(64)}));
+        let op_msg = local_op(25, "message.send", space, Some(&msg), serde_json::json!({"text": "parent"}));
+        for o in [&op_ch, &op_post, &op_member, &op_group, &op_att, &op_msg] {
+            store.add_local(o.clone());
+        }
+
+        // Creating ops do not include their own entity in deps; with no other deps, they read Unknown (never self-match Pending).
+        assert_eq!(store.parent_state(&op_ch.id), ParentState::Unknown);
+        assert_eq!(store.parent_state(&op_post.id), ParentState::Unknown);
+        assert_eq!(store.parent_state(&op_member.id), ParentState::Unknown);
+        assert_eq!(store.parent_state(&op_group.id), ParentState::Unknown);
+        assert_eq!(store.parent_state(&op_att.id), ParentState::Unknown);
+        assert_eq!(store.parent_state(&op_msg.id), ParentState::Unknown);
+
+        // Non-creating ops track op.entity().
+        let ch_set = local_op(30, "channel.set", space, Some(&ch), serde_json::json!({"name": "renamed"}));
+        let ch_arch = local_op(31, "channel.archive", space, Some(&ch), serde_json::json!({}));
+        let ch_del = local_op(32, "channel.delete", space, Some(&ch), serde_json::json!({}));
+        let ch_perm = local_op(
+            33,
+            "channel.set_permission",
+            space,
+            Some(&ch),
+            serde_json::json!({"target_type": "role", "target_id": "everyone", "allow": ["view"], "deny": []}),
+        );
+        let post_edit = local_op(34, "post.edit", acct, Some(&post), serde_json::json!({"text": "edited"}));
+        let post_del = local_op(35, "post.delete", acct, Some(&post), serde_json::json!({}));
+        let member_set = local_op(36, "member.set", acct, Some(&member), serde_json::json!({"name": "Kai2"}));
+        let group_add = local_op(37, "group.add_member", acct, Some(&group), serde_json::json!({"member_id": member}));
+        let att_set = local_op(38, "attachment.set", space, Some(&att), serde_json::json!({"alt_text": "alt"}));
+        // Creating thread op tracks parent_message_id (excluding its own entity id).
+        let thread = local_op(
+            39,
+            "channel.create",
+            space,
+            Some(&crate::id::new_id(305, [25; 10])),
+            serde_json::json!({"kind": "thread", "parent_message_id": msg}),
+        );
+        // Creating message in channel `ch` omits its own entity and tracks `ch`.
+        let msg_in_ch = local_op(
+            40,
+            "message.send",
+            space,
+            Some(&crate::id::new_id(306, [26; 10])),
+            serde_json::json!({"channel_id": ch, "text": "hello"}),
+        );
+
+        for o in [
+            &ch_set,
+            &ch_arch,
+            &ch_del,
+            &ch_perm,
+            &post_edit,
+            &post_del,
+            &member_set,
+            &group_add,
+            &att_set,
+            &thread,
+            &msg_in_ch,
+        ] {
+            store.add_local(o.clone());
+            assert_eq!(store.parent_state(&o.id), ParentState::Pending, "while creating op pending: {}", o.kind);
+        }
+
+        // Confirm op_group BEFORE op_member: group_add depends on BOTH group AND member_id,
+        // so it must remain Pending until op_member is also confirmed.
+        for (idx, mut o) in [op_ch, op_post, op_group, op_att, op_msg].into_iter().enumerate() {
+            o.seq = Some(idx as i64 + 1);
+            store.put_remote(o);
+        }
+        assert_eq!(
+            store.parent_state(&group_add.id),
+            ParentState::Pending,
+            "group.add_member must stay Pending after group confirms until member confirms"
+        );
+        op_member.seq = Some(10);
+        store.put_remote(op_member);
+
+        for o in [
+            &ch_set,
+            &ch_arch,
+            &ch_del,
+            &ch_perm,
+            &post_edit,
+            &post_del,
+            &member_set,
+            &group_add,
+            &att_set,
+            &thread,
+            &msg_in_ch,
+        ] {
+            assert_eq!(store.parent_state(&o.id), ParentState::Confirmed, "once creating op confirmed: {}", o.kind);
+        }
+    }
+
+    #[test]
+    fn thread_sharing_parent_message_id_does_not_collide_in_parent_state() {
+        let mut store = MemStore::default();
+        let space_id = crate::id::new_id(400, [1; 10]);
+        let space_scope = format!("space:{space_id}");
+        let mut op_space =
+            local_op(1, "space.create", &space_scope, Some(&space_id), serde_json::json!({"kind": "shared"}));
+        op_space.seq = Some(1);
+        store.put_remote(op_space);
+
+        let general = crate::id::new_id(401, [2; 10]);
+        let mut op_general = local_op(
+            2,
+            "channel.create",
+            &space_scope,
+            Some(&general),
+            serde_json::json!({"space_id": space_id, "kind": "text"}),
+        );
+        op_general.seq = Some(2);
+        store.put_remote(op_general);
+
+        // Parent message M1 has entity_id = shared_id and is confirmed.
+        let shared_id = crate::id::new_id(402, [3; 10]);
+        let mut m1 = local_op(
+            3,
+            "message.send",
+            &space_scope,
+            Some(&shared_id),
+            serde_json::json!({"channel_id": general, "text": "parent"}),
+        );
+        m1.seq = Some(3);
+        store.put_remote(m1);
+
+        // 1. Thread T1 (`channel.create`, entity_id = shared_id) has NOT arrived on this device yet.
+        //    A message naming `channel_id = shared_id` must read Unknown (not Confirmed from M1).
+        let m_in_thread = local_op(
+            4,
+            "message.send",
+            &space_scope,
+            Some(&crate::id::new_id(403, [4; 10])),
+            serde_json::json!({"channel_id": shared_id, "text": "inside unarrived thread"}),
+        );
+        store.add_local(m_in_thread.clone());
+        assert_eq!(
+            store.parent_state(&m_in_thread.id),
+            ParentState::Unknown,
+            "confirmed message M1 must not mask unarrived thread T1 sharing the same UUID"
+        );
+
+        // 2. Rejected thread T1 (`entity_id = shared_id`) must NOT poison confirmed message M1 (`entity_id = shared_id`).
+        let t1_rej = local_op(
+            5,
+            "channel.create",
+            &space_scope,
+            Some(&shared_id),
+            serde_json::json!({"space_id": space_id, "kind": "thread", "parent_message_id": shared_id}),
+        );
+        store.add_local(t1_rej.clone());
+        store.reject(
+            &t1_rej.id,
+            AckError { code: "forbidden".into(), message: "no thread perm".into(), retry: false, retry_after_ms: None },
+        );
+        let y_pending = crate::id::new_id(404, [5; 10]);
+        let m_pending = local_op(
+            6,
+            "message.send",
+            &space_scope,
+            Some(&y_pending),
+            serde_json::json!({"channel_id": general, "text": "uploading"}),
+        );
+        store.add_local(m_pending);
+        let m_fwd = local_op(
+            7,
+            "message.forward",
+            &space_scope,
+            Some(&crate::id::new_id(405, [6; 10])),
+            serde_json::json!({"channel_id": general, "reply_to": shared_id, "forward_of_id": y_pending}),
+        );
+        store.add_local(m_fwd.clone());
+        assert_eq!(
+            store.parent_state(&m_fwd.id),
+            ParentState::Pending,
+            "rejected thread T1 must not poison reply_to=M1 sharing the same UUID"
+        );
+
+        // 3. Two-device duplicate `channel.create` race on another shared thread ID `race_id`:
+        //    Device A's T_A is confirmed (seq=10), Device B's duplicate T_B is rejected (create-only).
+        let race_id = crate::id::new_id(406, [7; 10]);
+        let mut t_a = local_op(
+            8,
+            "channel.create",
+            &space_scope,
+            Some(&race_id),
+            serde_json::json!({"space_id": space_id, "kind": "thread", "parent_message_id": shared_id}),
+        );
+        t_a.seq = Some(10);
+        store.put_remote(t_a);
+        let t_b = local_op(
+            9,
+            "channel.create",
+            &space_scope,
+            Some(&race_id),
+            serde_json::json!({"space_id": space_id, "kind": "thread", "parent_message_id": shared_id}),
+        );
+        store.add_local(t_b.clone());
+        store.reject(
+            &t_b.id,
+            AckError { code: "forbidden".into(), message: "already exists".into(), retry: false, retry_after_ms: None },
+        );
+        let in_race = local_op(
+            10,
+            "message.send",
+            &space_scope,
+            Some(&crate::id::new_id(407, [8; 10])),
+            serde_json::json!({"channel_id": race_id, "text": "in raced thread"}),
+        );
+        store.add_local(in_race.clone());
+        assert_eq!(
+            store.parent_state(&in_race.id),
+            ParentState::Confirmed,
+            "confirmed T_A must win over rejected duplicate T_B for the same (channel, id)"
+        );
+    }
+
+    #[test]
+    fn deps_cover_attachments_own_members_channel_space_and_post_reactions() {
+        let mut store = MemStore::default();
+        let acct = crate::id::new_id(420, [1; 10]);
+        let acct_scope = format!("account:{acct}");
+        let space_id = crate::id::new_id(421, [2; 10]);
+        let space_scope = format!("space:{space_id}");
+        let ch_id = crate::id::new_id(422, [3; 10]);
+        let msg_id = crate::id::new_id(423, [4; 10]);
+        let post_id = crate::id::new_id(424, [5; 10]);
+        let att_id = crate::id::new_id(425, [6; 10]);
+        let mem1 = crate::id::new_id(426, [7; 10]);
+        let mem2 = crate::id::new_id(427, [8; 10]);
+
+        let op_space =
+            local_op(1, "space.create", &space_scope, Some(&space_id), serde_json::json!({"kind": "shared"}));
+        let mut op_ch = local_op(
+            2,
+            "channel.create",
+            &space_scope,
+            Some(&ch_id),
+            serde_json::json!({"space_id": space_id, "kind": "text"}),
+        );
+        let mut op_msg = local_op(
+            3,
+            "message.send",
+            &space_scope,
+            Some(&msg_id),
+            serde_json::json!({"channel_id": ch_id, "text": "poll"}),
+        );
+        let op_post = local_op(4, "post.create", &acct_scope, Some(&post_id), serde_json::json!({"text": "journal"}));
+        let op_att = local_op(
+            5,
+            "attachment.create",
+            &space_scope,
+            Some(&att_id),
+            serde_json::json!({"blob_hash": "a".repeat(64)}),
+        );
+        let op_mem1 = local_op(6, "member.create", &acct_scope, Some(&mem1), serde_json::json!({"name": "One"}));
+        let op_mem2 = local_op(7, "member.create", &acct_scope, Some(&mem2), serde_json::json!({"name": "Two"}));
+
+        // Confirmed channel, message; pending space, attachment, post, members.
+        op_ch.seq = Some(2);
+        op_msg.seq = Some(3);
+        store.put_remote(op_ch);
+        store.put_remote(op_msg);
+        for o in [&op_space, &op_post, &op_att, &op_mem1, &op_mem2] {
+            store.add_local(o.clone());
+        }
+
+        // 1. channel.create tracks space_id.
+        let ch_in_pending_space = local_op(
+            8,
+            "channel.create",
+            &space_scope,
+            Some(&crate::id::new_id(428, [9; 10])),
+            serde_json::json!({"space_id": space_id, "kind": "text"}),
+        );
+        store.add_local(ch_in_pending_space.clone());
+        assert_eq!(store.parent_state(&ch_in_pending_space.id), ParentState::Pending);
+
+        // 2. Attachments on message.send, message.forward, message.edit, post.create, post.edit.
+        let send_att = local_op(
+            9,
+            "message.send",
+            &space_scope,
+            Some(&crate::id::new_id(429, [10; 10])),
+            serde_json::json!({"channel_id": ch_id, "attachments": [att_id], "text": "pic"}),
+        );
+        let fwd_att = local_op(
+            10,
+            "message.forward",
+            &space_scope,
+            Some(&crate::id::new_id(430, [11; 10])),
+            serde_json::json!({"channel_id": ch_id, "forward_of_id": msg_id, "attachments": [att_id]}),
+        );
+        let edit_att = local_op(
+            11,
+            "message.edit",
+            &space_scope,
+            Some(&msg_id),
+            serde_json::json!({"attachments": [att_id], "text": "edited"}),
+        );
+        let post_att = local_op(
+            23,
+            "post.create",
+            &acct_scope,
+            Some(&crate::id::new_id(442, [23; 10])),
+            serde_json::json!({"attachments": [att_id], "text": "post pic"}),
+        );
+        let post_edit_att = local_op(
+            24,
+            "post.edit",
+            &acct_scope,
+            Some(&post_id),
+            serde_json::json!({"attachments": [att_id], "text": "post edit"}),
+        );
+        for o in [&send_att, &fwd_att, &edit_att, &post_att, &post_edit_att] {
+            store.add_local(o.clone());
+            assert_eq!(store.parent_state(&o.id), ParentState::Pending, "attachment dep: {}", o.kind);
+        }
+
+        // 3. Own-account member deps on poll.vote, handover.ack, checklist.set, poll.nudge.
+        let vote = local_op(
+            12,
+            "poll.vote",
+            &acct_scope,
+            Some(&msg_id),
+            serde_json::json!({"member_id": mem1, "choices": ["a"]}),
+        );
+        let ack = local_op(
+            13,
+            "handover.ack",
+            &space_scope,
+            Some(&msg_id),
+            serde_json::json!({"message_id": msg_id, "member_id": mem1}),
+        );
+        let check = local_op(
+            14,
+            "checklist.set",
+            &space_scope,
+            Some(&msg_id),
+            serde_json::json!({"message_id": msg_id, "member_id": mem1, "item_id": "k", "done": true}),
+        );
+        let nudge_mem =
+            local_op(15, "poll.nudge", &acct_scope, Some(&msg_id), serde_json::json!({"member_ids": [mem1]}));
+        let nudge_by = local_op(
+            16,
+            "poll.nudge",
+            &acct_scope,
+            Some(&msg_id),
+            serde_json::json!({"member_ids": [mem1], "by_member_id": mem2}),
+        );
+        for o in [&vote, &ack, &check, &nudge_mem, &nudge_by] {
+            store.add_local(o.clone());
+            assert_eq!(store.parent_state(&o.id), ParentState::Pending, "own member dep: {}", o.kind);
+        }
+
+        // 4. Post reactions track target_id / post_id in table "post".
+        let mut react_post_add = local_op(
+            17,
+            "reaction.add",
+            &space_scope,
+            None,
+            serde_json::json!({"target_type": "post", "target_id": post_id, "emoji": "💜", "member_id": mem1}),
+        );
+        react_post_add.entity_id = None;
+        let post_react = local_op(
+            18,
+            "post.react",
+            &acct_scope,
+            Some(&post_id),
+            serde_json::json!({"target_type": "post", "target_id": post_id, "emoji": "💜", "member_id": mem1}),
+        );
+        let mut post_unreact_post_id = local_op(
+            19,
+            "post.unreact",
+            &acct_scope,
+            None,
+            serde_json::json!({"post_id": post_id, "emoji": "💜", "member_id": mem1}),
+        );
+        post_unreact_post_id.entity_id = None;
+        for o in [&react_post_add, &post_react, &post_unreact_post_id] {
+            store.add_local(o.clone());
+            assert_eq!(store.parent_state(&o.id), ParentState::Pending, "post reaction dep: {}", o.kind);
+        }
+        // 5. `relationship.set(to_kind: "member")` tracks the member it names (Neon r2 #1).
+        let rel_member = local_op(
+            25,
+            "relationship.set",
+            &acct_scope,
+            Some(&crate::id::new_id(443, [25; 10])),
+            serde_json::json!({
+                "from_member_id": mem2,
+                "to_kind": "member",
+                "to_id": mem1,
+                "type_id": crate::id::new_id(444, [26; 10]),
+            }),
+        );
+        store.add_local(rel_member.clone());
+        assert_eq!(store.parent_state(&rel_member.id), ParentState::Pending, "relationship target member dep");
+
+        // Confirm space, attachment and post but leave mem1 pending: post reactions name mem1 on the
+        // server (`visibility::related_write_allowed`), so they are still Pending, not Confirmed.
+        for (seq, mut o) in [op_space, op_post, op_att].into_iter().enumerate() {
+            o.seq = Some(seq as i64 + 10);
+            store.put_remote(o);
+        }
+        assert_eq!(store.parent_state(&ch_in_pending_space.id), ParentState::Confirmed);
+        assert_eq!(
+            store.parent_state(&react_post_add.id),
+            ParentState::Pending,
+            "post reaction must wait for its held member, not only its post"
+        );
+        assert_eq!(store.parent_state(&post_react.id), ParentState::Pending, "post.react must wait for its member");
+        assert_eq!(
+            store.parent_state(&post_unreact_post_id.id),
+            ParentState::Pending,
+            "post.unreact must wait for its member"
+        );
+        assert_eq!(store.parent_state(&rel_member.id), ParentState::Pending, "relationship still waits for mem1");
+
+        let mut op_mem1 = op_mem1;
+        op_mem1.seq = Some(13);
+        store.put_remote(op_mem1);
+        for o in [
+            &send_att,
+            &fwd_att,
+            &edit_att,
+            &post_att,
+            &post_edit_att,
+            &vote,
+            &ack,
+            &check,
+            &nudge_mem,
+            &react_post_add,
+            &post_react,
+            &post_unreact_post_id,
+        ] {
+            assert_eq!(store.parent_state(&o.id), ParentState::Confirmed, "confirmed deps: {}", o.kind);
+        }
+        assert_eq!(store.parent_state(&nudge_by.id), ParentState::Pending, "by_member_id still pending");
+
+        // DM channel.create / channel.set member_ids can name another account's members and must NOT be tracked.
+        let other_member = crate::id::new_id(440, [99; 10]);
+        let dm_create = local_op(
+            20,
+            "channel.create",
+            &space_scope,
+            Some(&crate::id::new_id(441, [20; 10])),
+            serde_json::json!({"space_id": space_id, "kind": "member_dm", "member_ids": [other_member]}),
+        );
+        let dm_set =
+            local_op(21, "channel.set", &space_scope, Some(&ch_id), serde_json::json!({"member_ids": [other_member]}));
+        store.add_local(dm_create.clone());
+        store.add_local(dm_set.clone());
+        assert_eq!(store.parent_state(&dm_create.id), ParentState::Confirmed);
+        assert_eq!(store.parent_state(&dm_set.id), ParentState::Confirmed);
+
+        // Poll vote / nudge on a confirmed post poll resolves Confirmed (poll matches "message" | "post").
+        let vote_post = local_op(
+            22,
+            "poll.vote",
+            &acct_scope,
+            Some(&post_id),
+            serde_json::json!({"member_id": mem1, "choices": ["a"]}),
+        );
+        store.add_local(vote_post.clone());
+        assert_eq!(store.parent_state(&vote_post.id), ParentState::Confirmed);
+
+        // 6. `pump` keeps a post reaction and a member relationship home while `member.create(mem1)`
+        //    is held by the server, and sends both once it is confirmed (Neon r2 #1).
+        {
+            let mut pump_store = MemStore::default();
+            let mut engine = live_engine(&mut pump_store);
+            let held_member =
+                local_op(26, "member.create", &acct_scope, Some(&mem1), serde_json::json!({"name": "One"}));
+            pump_store.add_local(held_member.clone());
+            let home_react = local_op(
+                27,
+                "post.react",
+                &acct_scope,
+                Some(&post_id),
+                serde_json::json!({"target_type": "post", "target_id": post_id, "emoji": "💜", "member_id": mem1}),
+            );
+            let home_rel = local_op(
+                28,
+                "relationship.set",
+                &acct_scope,
+                Some(&crate::id::new_id(445, [27; 10])),
+                serde_json::json!({
+                    "from_member_id": mem2,
+                    "to_kind": "member",
+                    "to_id": mem1,
+                    "type_id": crate::id::new_id(446, [28; 10]),
+                }),
+            );
+            pump_store.add_local(home_react.clone());
+            pump_store.add_local(home_rel.clone());
+            engine.held.insert(held_member.id.clone(), i64::MAX);
+            assert!(
+                engine.pump(&pump_store).is_empty(),
+                "post.react and relationship.set must stay home while member.create(mem1) is held"
+            );
+
+            let mut landed = held_member.clone();
+            landed.seq = Some(100);
+            pump_store.put_remote(landed);
+            let (_, ids) = batch_of(&engine.pump(&pump_store)).expect("both go out once mem1 confirms");
+            assert_eq!(ids, vec![home_react.id.clone(), home_rel.id.clone()]);
+            assert!(pump_store.rejected.is_empty());
+        }
+    }
+
+    /// Neon r2 #2: a `reaction.add` / `read.mark` whose `entity_id` is an unrelated fresh id follows
+    /// its payload subject (`op::message_subject`), never that entity id, so `parent_state` agrees
+    /// with the server about which message it touches.
+    #[test]
+    fn reaction_and_read_deps_follow_payload_subject_not_unrelated_entity_id() {
+        let mut store = MemStore::default();
+        let space_scope = "space:0192f8c2-0000-7000-8000-000000000001";
+        let ch = crate::id::new_id(700, [1; 10]);
+        let m1 = crate::id::new_id(701, [2; 10]);
+        let mut op_ch = local_op(700, "channel.create", space_scope, Some(&ch), serde_json::json!({"kind": "text"}));
+        op_ch.seq = Some(1);
+        store.put_remote(op_ch);
+        let mut op_m1 =
+            local_op(701, "message.send", space_scope, Some(&m1), serde_json::json!({"channel_id": ch, "text": "hi"}));
+        op_m1.seq = Some(2);
+        store.put_remote(op_m1);
+
+        let unrelated = crate::id::new_id(702, [3; 10]);
+        let r1 = local_op(
+            702,
+            "reaction.add",
+            space_scope,
+            Some(&unrelated),
+            serde_json::json!({"target_type": "message", "target_id": m1, "emoji": "👍"}),
+        );
+        store.add_local(r1.clone());
+        let rm1 = local_op(
+            703,
+            "read.mark",
+            space_scope,
+            Some(&unrelated),
+            serde_json::json!({"channel_id": ch, "message_id": m1}),
+        );
+        store.add_local(rm1.clone());
+
+        assert_eq!(
+            store.parent_state(&r1.id),
+            ParentState::Confirmed,
+            "reaction.add follows payload.target_id, not an unrelated entity_id"
+        );
+        assert_eq!(
+            store.parent_state(&rm1.id),
+            ParentState::Confirmed,
+            "read.mark follows payload.message_id, not an unrelated entity_id"
+        );
+    }
+
+    /// Neon r2 #3: a repost or quote `post.create` names the post it references, so it stays home
+    /// while that `post.create` is held and only goes out once it confirms.
+    #[test]
+    fn post_create_repost_and_quote_wait_for_their_referenced_post() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let acct_scope = "account:0192f8c2-0000-7000-8000-000000000002";
+        let p1 = local_op(
+            710,
+            "post.create",
+            acct_scope,
+            Some(&crate::id::new_id(710, [4; 10])),
+            serde_json::json!({"text": "original"}),
+        );
+        store.add_local(p1.clone());
+        let repost = local_op(
+            711,
+            "post.create",
+            acct_scope,
+            Some(&crate::id::new_id(711, [5; 10])),
+            serde_json::json!({"text": "", "repost_of": p1.entity().unwrap()}),
+        );
+        store.add_local(repost.clone());
+        let quote = local_op(
+            712,
+            "post.create",
+            acct_scope,
+            Some(&crate::id::new_id(712, [6; 10])),
+            serde_json::json!({"text": "look", "quote": {"post_id": p1.entity().unwrap()}}),
+        );
+        store.add_local(quote.clone());
+
+        assert_eq!(store.parent_state(&repost.id), ParentState::Pending, "repost waits for the post it reposts");
+        assert_eq!(store.parent_state(&quote.id), ParentState::Pending, "quote waits for the post it quotes");
+
+        engine.held.insert(p1.id.clone(), i64::MAX);
+        assert!(engine.pump(&store).is_empty(), "repost and quote stay home while their post.create is held");
+
+        let mut landed = p1.clone();
+        landed.seq = Some(100);
+        store.put_remote(landed);
+        let (_, ids) = batch_of(&engine.pump(&store)).expect("repost and quote go out once p1 confirms");
+        assert_eq!(ids, vec![repost.id.clone(), quote.id.clone()]);
+    }
+
+    /// Neon r3 #2: an empty string is not an id. `post.react` with `{"target_id": "", "post_id": p1}`
+    /// must fall through to `post_id` (and then `own`) instead of short-circuiting on `Some("")`,
+    /// which would silently drop the dependency the server enforces.
+    #[test]
+    fn empty_payload_ids_fall_through_to_the_next_key() {
+        let account = "account:0192f8c2-0000-7000-8000-000000000002";
+        let p1 = crate::id::new_id(720, [7; 10]);
+        let react = local_op(
+            720,
+            "post.react",
+            account,
+            None,
+            serde_json::json!({"target_type": "post", "target_id": "", "post_id": p1, "emoji": "x"}),
+        );
+        assert_eq!(
+            deps(&react),
+            BTreeSet::from([Dep { table: "post", id: p1.clone() }]),
+            "an empty target_id falls through to post_id, never short-circuits"
+        );
+        let mut store = MemStore::default();
+        store.add_local(react.clone());
+        assert_eq!(store.parent_state(&react.id), ParentState::Unknown, "no creating op yet");
+        store.add_local(local_op(721, "post.create", account, Some(&p1), serde_json::json!({"text": "the post"})));
+        assert_eq!(store.parent_state(&react.id), ParentState::Pending, "it waits for the post it names");
+    }
+
+    #[test]
+    fn dismissed_parents_serde_compat_and_table_namespacing() {
+        let legacy: MemStore = serde_json::from_value(serde_json::json!({"dismissed_parents": ["legacy-id"]})).unwrap();
+        assert_eq!(legacy.dismissed_parents, BTreeSet::from([("*".into(), "legacy-id".into())]));
+
+        let mut store = MemStore::default();
+        store.dismissed_parents.insert(("channel".into(), "shared-id".into()));
+        let json = serde_json::to_value(&store).unwrap();
+        let round: MemStore = serde_json::from_value(json).unwrap();
+        assert_eq!(round.dismissed_parents, store.dismissed_parents);
+
+        // Dismissing a thread ("channel", shared_id) in Replica::dismiss_issue must NOT poison
+        // confirmed parent message ("message", shared_id) on the same UUID.
+        let mut replica = crate::replica::Replica::new("d", 1);
+        let space_id = crate::id::new_id(450, [1; 10]);
+        let space_scope = format!("space:{space_id}");
+        let general = crate::id::new_id(451, [2; 10]);
+        let shared_id = crate::id::new_id(452, [3; 10]);
+        let mut op_ch =
+            local_op(1, "channel.create", &space_scope, Some(&general), serde_json::json!({"kind": "text"}));
+        op_ch.seq = Some(1);
+        replica.store.put_remote(op_ch);
+        let mut op_msg = local_op(
+            2,
+            "message.send",
+            &space_scope,
+            Some(&shared_id),
+            serde_json::json!({"channel_id": general, "text": "parent"}),
+        );
+        op_msg.seq = Some(2);
+        replica.store.put_remote(op_msg);
+        let t_rej = local_op(
+            3,
+            "channel.create",
+            &space_scope,
+            Some(&shared_id),
+            serde_json::json!({"space_id": space_id, "kind": "thread", "parent_message_id": shared_id}),
+        );
+        replica.store.add_local(t_rej.clone());
+        replica.store.reject(
+            &t_rej.id,
+            AckError { code: "forbidden".into(), message: "denied".into(), retry: false, retry_after_ms: None },
+        );
+        assert!(replica.dismiss_issue(&t_rej.id));
+        assert!(replica.store.dismissed_parents.contains(&("channel".into(), shared_id.clone())));
+
+        let edit_msg = local_op(4, "message.edit", &space_scope, Some(&shared_id), serde_json::json!({"text": "ok"}));
+        replica.store.add_local(edit_msg.clone());
+        assert_eq!(replica.store.parent_state(&edit_msg.id), ParentState::Confirmed);
+    }
+
+    /// Wave 11 Opus p5 Finding L1: `op::home_table` and `sync::entity_table` answer the same
+    /// "which parent row does this op's entity name" question for every catalogue kind that
+    /// belongs to a home table. Guard against drift across the entire `op::CATALOGUE`.
+    #[test]
+    fn home_table_matches_entity_table_across_entire_catalogue() {
+        assert!(!op::CATALOGUE.is_empty());
+        let entity = crate::id::new_id(730, [9; 10]);
+        for (i, spec) in op::CATALOGUE.iter().enumerate() {
+            let scope = match spec.scope {
+                op::ScopeKind::Account => format!("account:{entity}"),
+                op::ScopeKind::Space => format!("space:{entity}"),
+                op::ScopeKind::Server => "server".into(),
+            };
+            let op = local_op(730 + i as u64, spec.kind, &scope, Some(&entity), serde_json::json!({}));
+            if let Some(home) = op::home_table(spec) {
+                assert_eq!(
+                    entity_table(&op),
+                    Some(home),
+                    "kind `{}`: op::home_table={home:?} disagrees with sync::entity_table={:?}",
+                    spec.kind,
+                    entity_table(&op)
+                );
+            }
+        }
     }
 }

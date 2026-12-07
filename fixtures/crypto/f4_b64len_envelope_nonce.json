@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"n\":\"!!\"}"
+  ],
+  "description": "A fixed-length field's length is judged from its text before its alphabet.",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_envelope_check"
+}

@@ -1,0 +1,69 @@
+{
+  "args": [
+    "member.set"
+  ],
+  "description": "the sealed paths of member.set and the rule naming each key, sorted by path (ENCRYPTION 2.1, 2.2)",
+  "expect": [
+    {
+      "field": "visibility",
+      "path": "avatar_key",
+      "rule": "audience"
+    },
+    {
+      "field": "field_visibility.banner",
+      "path": "banner_key",
+      "rule": "audience"
+    },
+    {
+      "field": "field_visibility.birthday",
+      "path": "birthday",
+      "rule": "audience"
+    },
+    {
+      "field": "field_visibility.description",
+      "path": "description",
+      "rule": "audience"
+    },
+    {
+      "field": "field_visibility.description",
+      "path": "description_entities",
+      "rule": "audience"
+    },
+    {
+      "field": "visibility",
+      "path": "display_name",
+      "rule": "audience"
+    },
+    {
+      "field": "field_visibility.name",
+      "path": "name",
+      "rule": "audience"
+    },
+    {
+      "field": null,
+      "path": "pk_id",
+      "rule": "private"
+    },
+    {
+      "field": "field_visibility.pronouns",
+      "path": "pronouns",
+      "rule": "audience"
+    },
+    {
+      "field": null,
+      "path": "proxy_tags",
+      "rule": "private"
+    },
+    {
+      "field": null,
+      "path": "sigils",
+      "rule": "private"
+    },
+    {
+      "field": null,
+      "path": "sort_key",
+      "rule": "private"
+    }
+  ],
+  "fn": "seal_classes"
+}

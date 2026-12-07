@@ -14,7 +14,14 @@ TimeoutStopSec=20
 Restart=always
 RestartSec=3
 UMask=0027
-LimitNOFILE=65536
+# D-167. Budget for one core at the load target (1 500 connected devices): 3 000 sockets (the
+# 1 500 sync connections plus one more for each reconnecting device while its old socket closes),
+# 51 for the writer and the reader pool at its 16 maximum (each SQLite connection holds the
+# database, -wal and -shm), ~512 for blob downloads and uploads in flight (one file each), ~100
+# for export jobs, backups, temp files, listeners and the journal. About 3 700 in all, so 8 192
+# leaves 2x headroom while still being low enough that a descriptor leak hits the limit. Raise it
+# if the instance outgrows roughly 3 000 devices. Caddy has its own limit for the same sockets.
+LimitNOFILE=8192
 Environment=RUST_LOG=info
 
 # The server writes only its data and backups; everything else is read-only to it.

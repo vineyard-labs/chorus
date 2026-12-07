@@ -1,0 +1,137 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"att_1\",\"kind\":\"attachment.create\",\"payload\":{\"alt_text\":\"A note\",\"blob_hash\":\"h1\",\"file_key\":\"REREREREREREREREREREREREREREREREREREREREREQ\",\"filename\":\"a.txt\",\"is_spoiler\":false,\"mime\":\"text/plain\",\"size\":12,\"thumb_blob_hash\":\"h2\"},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "an attachment: its words and its file key under the key of the item that lists it — what to seal, with each value's associated data and padded plaintext (ENCRYPTION 3.3, 3.4)",
+  "expect": {
+    "input": "1zfbk5w6W689fLfshhblSSvkuHM_4NHHx4YoQiUNtcw",
+    "slots": [
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEnNwYWNlOnNwY19sYW50ZXJucwAKYXR0YWNobWVudAAFYXR0XzEACGFsdF90ZXh0AAQAB2FjY291bnQACyJhY2NfdmF5bmUiAAlibG9iX2hhc2gABCJoMSIAD3RodW1iX2Jsb2JfaGFzaAAEImgyIgAEc2l6ZQACMTI",
+        "bound": [
+          [
+            "account",
+            "acc_vayne"
+          ],
+          [
+            "blob_hash",
+            "h1"
+          ],
+          [
+            "thumb_blob_hash",
+            "h2"
+          ],
+          [
+            "size",
+            12
+          ]
+        ],
+        "canonical": "IkEgbm90ZSI",
+        "coordinates": {
+          "path": "alt_text",
+          "row": "att_1",
+          "scope": "space:spc_lanterns",
+          "table": "attachment"
+        },
+        "field": null,
+        "path": "alt_text",
+        "rule": "attached"
+      },
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEnNwYWNlOnNwY19sYW50ZXJucwAKYXR0YWNobWVudAAFYXR0XzEACGZpbGVfa2V5AAQAB2FjY291bnQACyJhY2NfdmF5bmUiAAlibG9iX2hhc2gABCJoMSIAD3RodW1iX2Jsb2JfaGFzaAAEImgyIgAEc2l6ZQACMTI",
+        "bound": [
+          [
+            "account",
+            "acc_vayne"
+          ],
+          [
+            "blob_hash",
+            "h1"
+          ],
+          [
+            "thumb_blob_hash",
+            "h2"
+          ],
+          [
+            "size",
+            12
+          ]
+        ],
+        "canonical": "IlJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVEi",
+        "coordinates": {
+          "path": "file_key",
+          "row": "att_1",
+          "scope": "space:spc_lanterns",
+          "table": "attachment"
+        },
+        "field": null,
+        "path": "file_key",
+        "rule": "attached"
+      },
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEnNwYWNlOnNwY19sYW50ZXJucwAKYXR0YWNobWVudAAFYXR0XzEACGZpbGVuYW1lAAQAB2FjY291bnQACyJhY2NfdmF5bmUiAAlibG9iX2hhc2gABCJoMSIAD3RodW1iX2Jsb2JfaGFzaAAEImgyIgAEc2l6ZQACMTI",
+        "bound": [
+          [
+            "account",
+            "acc_vayne"
+          ],
+          [
+            "blob_hash",
+            "h1"
+          ],
+          [
+            "thumb_blob_hash",
+            "h2"
+          ],
+          [
+            "size",
+            12
+          ]
+        ],
+        "canonical": "ImEudHh0Ig",
+        "coordinates": {
+          "path": "filename",
+          "row": "att_1",
+          "scope": "space:spc_lanterns",
+          "table": "attachment"
+        },
+        "field": null,
+        "path": "filename",
+        "rule": "attached"
+      },
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEnNwYWNlOnNwY19sYW50ZXJucwAKYXR0YWNobWVudAAFYXR0XzEABG1pbWUABAAHYWNjb3VudAALImFjY192YXluZSIACWJsb2JfaGFzaAAEImgxIgAPdGh1bWJfYmxvYl9oYXNoAAQiaDIiAARzaXplAAIxMg",
+        "bound": [
+          [
+            "account",
+            "acc_vayne"
+          ],
+          [
+            "blob_hash",
+            "h1"
+          ],
+          [
+            "thumb_blob_hash",
+            "h2"
+          ],
+          [
+            "size",
+            12
+          ]
+        ],
+        "canonical": "InRleHQvcGxhaW4i",
+        "coordinates": {
+          "path": "mime",
+          "row": "att_1",
+          "scope": "space:spc_lanterns",
+          "table": "attachment"
+        },
+        "field": null,
+        "path": "mime",
+        "rule": "attached"
+      }
+    ]
+  },
+  "fn": "seal_op_plan"
+}

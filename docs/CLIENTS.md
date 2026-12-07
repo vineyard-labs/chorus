@@ -98,7 +98,10 @@ android/
 ### 2.2.1 Native member and chat controls (UI6)
 
 - Members rows open the shared Journal profile with banner, overlapping avatar, rich bio,
-  typed fields and existing posts/highlights/media/relationships. Edit profile is explicit.
+  typed fields and existing posts/highlights/media/relationships (for an own subsystem member,
+  Posts and Replies also include its direct members' posts one level down, newest first, and the
+  header's post count is what the Posts tab lists; D-441).
+  Edit profile is explicit.
   Location and three website slots persist through existing typed fields, not local preferences.
   Saved opening baselines survive recreation and omit untouched fields from patches. Bio/chat
   edits retain identity per original mention/custom-emoji occurrence using durable UTF-16
@@ -122,7 +125,10 @@ android/
   accepted writes drain before the replacement reads, and old callbacks cannot write afterward.
   Cancel/Back closes the composer while retaining its draft. Incoming shares append only after
   review when a draft exists; new-entry/reply/quote launches ask before changing its context,
-  preserving existing text and author choices. Launches queue during posting. Unreadable metadata
+  preserving existing text and author choices. Replies start with the parent post's mapped audience
+  and show a quiet note under the audience if the parent post's account cannot read it, using
+  already-known follows and local bucket assignments (D-440); a thread's reply bar stays inert until the
+  parent post has loaded, so a reply never starts at a guessed audience. Launches queue during posting. Unreadable metadata
   retains the exact original for recovery; missing file grants retain references and ask for
   reselection/removal, never silently omit a file. A durable chosen post ID is reconciled against
   persisted own-account create ops after cancellation/restart, including deleted posts. These
@@ -196,6 +202,40 @@ android/
   and store threads alike: status, the current socket (numbered), backoff and a renewal in flight
   can't disagree, a frame or close from a socket that is no longer current changes nothing, and
   "caught up" is reported only while the socket that delivered the frame is still the live one.
+- **Storage format (D-488 phase 2C).** Android uses the core's record-aware contract
+  (`CoreReplica.restoreRecords`, `takeRecordChanges`, `onFrameRecords`, `createRecords`, …).
+  - Room `chorus-secure.db` version 2 has version 1's tables. `ops.json` is the record exactly as Rust
+    wrote it (the packet row's `json`) and `kv["meta"]` the core's metadata text; neither goes through
+    `JSONObject` (`RecordPacket` reads only the packet around them and refuses anything but `v` 2 rows of
+    format 1 before writing).
+  - The 1→2 step changes nothing (`MIGRATION_1_2`): rows an older Chorus wrote (its `JSONObject` text) are bare
+    records the core reads as they are until a save rewrites them. There is no destructive fallback, so an older
+    build refuses to open version 2 and leaves the file; a failed upgrade leaves version 1 (the open helper's
+    transaction). The SQLCipher key and the plaintext-copy migration are unchanged.
+  - Version 3 adds the sealing keyring's table `seal_keys` (ENCRYPTION §4.10;
+    `SealKeyMigration.MIGRATION_2_3`, `CREATE TABLE IF NOT EXISTS`, nothing else touched). Lane E numbered it
+    version 2 before the E1 merge; the merge kept 2 for the record-aware contract and moved the keyring to 3.
+  - Every frame is the core's wire string, sent unchanged and in order; the typing frame is encoded once. An
+    incoming frame is routed by its kind as the core reads it (`frameKind`, `FrameRoute`), never by
+    `JSONObject`, which keeps one of two `t` keys: an envelope the core can't read one way (not an object, a
+    top-level key twice, no string `t`) is a refused frame before the host routes or changes anything, and
+    `onFrameRecords` refuses it too (r16 finding 3). The web does the same with `frameKind`.
+  - Opening hands the core each row with the key it is stored under, as the saved-row wrapper
+    (`savedRowsJson`: `{"id": key, "record_format": 1, "json": text}`, the text quoted, never parsed), so a row
+    stored under one id whose record is another's is refused instead of opening as the other (r16 medium).
+  - A frame `onFrameRecords` refuses closes the socket (`SyncLink.Event.Refused`). The next connect comes after
+    the backoff, and its hello, made on the store thread after the earlier pages' saves, resumes from the saved
+    cursor. Until an `ops` page or `caught` is accepted again (`Event.Accepted`), a welcome resets neither the
+    backoff nor the failure count (the web's choice).
+  - `local_ids` is read by nothing: Android has one process and no journal or handoff of unsaved writes (a failed
+    save stops at `StorageError`, and the next start reads the disk).
+  - Tests: `ReplicaMigrationTest` and `RecordRowsTest` run on a real SQLite file laid out from Room's exported
+    schemas (`RoomFiles.kt`, xerial sqlite-jdbc): Room itself needs a device.
+- "Caught up" is core's `Replica::settled()` (nothing of the engine's own due: catch-up, check,
+  repair, a check waiting for a restore window, a restore copy, held ones included) with a new
+  outbox holding only held ops. A background sync work keeps its socket until then, so it never
+  closes before the check the last restore ack asks for, the repair that check starts, or its
+  sweep (D-467; SYNC §6.5).
 - **Signed out (D-148, D-152, D-153).** When the socket answers `unauthenticated`, `Chorus` renews
   the session. The device is signed out for good when the server answers `signed_out` (403 from
   `/auth/session`, with `at` and `wipe_at`), a bare `forbidden` (an older server, or a device it no
@@ -360,21 +400,121 @@ in a toast.
   syncs**: the holder of the `chorus-sync` Web Lock.
   - **The syncing tab** runs the socket and owns the shared metadata (cursors, outbox order,
     clock) in IndexedDB.
-  - **Other tabs** stay fully usable. They save only the ops they make, send them over the
-    `chorus-sync` `BroadcastChannel` (the leader `adoptLocal`s and sends them), take in what the
-    leader saved (`absorb`), and show its status.
-  - **When the syncing tab closes,** the next one gets the lock and takes over. It reads the
-    saved ops and metadata again (`reloadMeta`) first, so an op the old leader made and never
-    sent still goes out.
-  - **No Web Locks** (a plain-http address): every tab syncs, as before.
+  - **Other tabs** stay fully usable. They save only the rows they write themselves (the core's
+    `local_ids`), send them over the `chorus-sync` `BroadcastChannel` (`{t:'local', v:2, store, rows}`;
+    the leader `adoptLocalRecords` and sends them), build their
+    replica again from what is saved whenever the leader tells them it committed a change (a
+    commit count, never the change itself: D-481), and show its status. They never write the shared metadata: a
+    dismissal from *Sync issues* or a held op's cancel goes to the syncing tab and is answered
+    once it has saved it, or is refused with *"Chorus syncs in another tab of this browser: use
+    that one."* when no syncing tab answers (D-468).
+  - **A displayed replica is one commit** (Kimi r12 finding 1). A build reads the head (device,
+    metadata, clock, snapshot, commit count: one transaction) and then the ops in slices, which are
+    other transactions, so the syncing tab can commit in between: ops of the newer commit under the
+    older metadata (another account's restore copy, committed with the `restoring` entry that hides
+    it, would read as an ordinary copy). Every build (`openSaved`) therefore reads the commit count
+    again after its last slice, and a build whose count moved, or that is older than a commit the
+    tab heard of, is **discarded before it is installed** — never shown and then marked stale — and
+    built again from the newer head; until then the tab shows its last build, itself one commit.
+    Nothing is read from a build still being made: while a tab opens, *Sync issues* and edit
+    history wait for it as the projection does. Cost: a build that a commit overtakes is thrown
+    away (one more build per overtaking commit). Test:
+    `a_follower_never_publishes_a_mixed_head_and_op_slice_build` (`followers.test.ts`: a commit
+    with a foreign restore copy lands between a follower's head read and its slices, the follower
+    hearing of it while building or late; no frame ever shows the copy).
+  - **A tab asks for the lock before it reads the saved outbox** (D-467): one that gets it read
+    the disk while no other tab could change it and syncs as a fresh start.
+  - **When the syncing tab closes,** the next one gets the lock and takes over, restore copies on
+    their way included (D-469; D-467 refused that until the takeover's build became the reload's).
+    It waits for its own saves, then builds its replica again from what is saved (`openSaved`, the one builder a cold
+    start uses too, D-468), and only then counts as the syncing tab (connects, saves metadata), so
+    an op the old leader made and never sent still goes out, one the person cancelled or dismissed
+    there (a tombstone in the saved outbox) does not, a space the account lost there is not shown
+    here, and a held op keeps its saved retry deadline (SYNC §6.5).
+  - **A restore is handed over like the rest** (D-469): the tab that takes over carries it on from
+    what was saved, deletes and sweeps nothing until the last copy is answered (D-467 rule 2), and
+    never sends a cancelled copy. Another account's unconfirmed restore copy stays hidden there as
+    in any tab (D-468, owner-confirmed).
+  - **A tab that loses the lock while open** (the browser lets another tab steal it) stops
+    syncing and writing the shared metadata at once and follows; if the lock comes back it takes
+    over from what is saved.
+  - **Fencing** (SYNC §6.5): the syncing tab is whoever holds the current *lock grant* (a
+    growing counter and a fresh random token per grant, kept in IndexedDB), which a tab claims as
+    soon as the lock is granted to it, before it reads anything. Erasing a signed-out copy keeps
+    the record and moves it on, with a new name for the copy of the database, so nothing any tab
+    queued before the erase is written into what a new enrolment saves — the device record, device
+    settings and staged uploads included: each is written for the copy the tab opened and the
+    device or account it began for, and refused once a wipe or a new enrolment moved them
+    (`onBehalf`; only claiming the grant and the wipe itself are unchecked). Every write of the shared state is one transaction that checks it first (`write` in
+    `persist.ts`, the only code that writes IndexedDB), the socket opens only after a check, and
+    frames leave only after the save before them committed under it. A tab whose generation is no
+    longer current — its lock was taken while it opened, or while a slow save ran — therefore
+    writes and sends nothing, steps down, builds again from what is saved and follows. A dismissal
+    or cancel done for another tab is answered only once its fenced save committed; otherwise that
+    tab gets the one-tab refusal. Every socket write goes through one `sendFenced`, which reads the
+    grant again right before it writes; nothing goes after a failed save. The hello says the
+    tab's generation (`fence`), and the server refuses an older one's hello and pushes and closes
+    its socket (`stale_tab`, never shown; D-481), so a write that left a stale tab after its last
+    check still lands nowhere.
+  - **No Web Locks** (a plain-http address): every tab syncs, as before. Startup reads the saved
+    ops and skips the projection snapshot. A tab in this mode cannot attest that its in-memory
+    projection includes every change another writer committed.
   - **The safety net under all of this is in core:** when a replica opens, any unconfirmed op
     that the saved metadata doesn't list goes back in the outbox (`relist_unsent`). Two writers
     of the metadata can't lose an op.
   - **A save that fails** (the browser's storage is full) is kept and tried again with the next
-    one, and the app says so until one succeeds.
-  - **Ops not yet in IndexedDB** when a tab goes away are journalled to localStorage
-    (`chorus-unsaved-ops`) on `pagehide`. Tabs share the key, so each adds its ops to what is
-    there, by op id, instead of replacing it (a quitting browser hides every tab at once).
+    one, and the app says so until one succeeds. Nothing is sent meanwhile, online or not (D-481):
+    the change syncs once a save of it commits.
+  - **Rows not yet in IndexedDB** are journalled to localStorage when they are made (write-ahead,
+    r18), and their entry goes once their save commits; `pagehide` tries again only what didn't fit.
+    A row localStorage can't take (full, or none) is at risk until its save commits: the app says
+    "A change made here isn't saved on this device yet" and closing the page asks first
+    (`beforeunload`). Nothing is removed to make room (not the older journal below: r17 H2). One
+    key per row, written once and never rewritten:
+    `chorus-unsaved-record:` + `[store, device, id, at, batch]` as JSON, holding the record row. Only
+    this device's own unsent writes (`local_ids`), never a server copy, another device's write or a
+    receipt. Web Storage has no read-modify-write across windows, so one shared key lost a row when
+    two tabs (a quitting browser hides every tab at once), or a tab and an import, wrote it at the
+    same time (r16 finding 2). The next start imports its own copy's and device's entries, one row
+    per id, never over a stored copy, and then removes exactly the keys it imported. Entries of one
+    id are copies of one write (an authored row's body never changes); an id journalled with two
+    different bodies is not imported and both stay, since the journal's wall-clock time can tie or
+    go back (r17). That decision is made once per id over every source, in the import transaction
+    after every read and before any put: the stored row, the journal's entries and the older
+    journal's (`recover`); a body in each journal shape counts as two bodies (two imports of one
+    PluralKit member share an id, r18). The stored row is a body too for the journal's entries: a key
+    goes only when the stored row is that very body, so an id stored again with other fields keeps its
+    entry (r19); the older journal's entries are compared only with an older-form stored row. Nothing
+    opens until the journals are read back: when reading them back fails (its file, `recovery.ts`,
+    didn't load, or IndexedDB refused the import), the start shows "Some changes from last time are
+    still being restored." with Retry, and no replica, edit or socket exists meanwhile (r19). Setup
+    shows the same storage notes as the shell (r19). An entry it can't read stays as it is. An older Chorus's `chorus-unsaved-ops`
+    (every dirty op, server copies included) is read and **never written**: an older tab still open
+    through the upgrade may append its only copy of an edit at any moment, and no check before a
+    rewrite closes that window (r17 H2). Only the entries the core reads as this device's own unsent
+    writes (`legacyJournalOwn`: no `seq`, no server stamp, no receipt, the device's clock node) are
+    imported, once: the ids taken go into `kv["legacy-journal-imported"]` in the same transaction
+    (`importJournalled`), so a row imported once and removed later never comes back from it. Server
+    history is never stored (r16 finding 1). The key stays until an older Chorus clears it.
+  - **Storage format (D-488 phase 2C).** The web host uses the core's record-aware contract.
+    - IndexedDB `chorus` is at version 3. `ops` rows are `{id, record_format: 1, json}` with `json`
+      the record exactly as Rust wrote it. `kv["meta"]` is the core's metadata text. Neither is
+      parsed in JavaScript.
+    - Rows and metadata an older Chorus saved (plain objects) are read as they are until a save
+      rewrites them. The 2→3 upgrade changes nothing.
+    - An older row that claims a receipt is kept but never read (`console.warn`). A row in a wrapper this code
+      doesn't know goes to the core as stored, which refuses the open: nothing syncs without it, and it stays
+      on the disk (r16).
+    - Every frame is the core's wire string, sent unchanged. Host frames (ping, typing) are encoded
+      once.
+    - A frame `onFrameRecords` refuses closes the socket. The next connect resumes from the saved
+      cursor after the backoff, and a welcome does not reset the backoff until a page is accepted
+      again.
+    - While a tab of an older Chorus holds the database at version 2, the open waits and says so
+      before the app mounts ("close its other tabs"). Nothing is deleted or opened twice.
+    - When a newer Chorus upgrades the database, this tab closes its handle, lets go of the lock and
+      socket, and asks for a reload.
+    - Record pushes stay off until Phase 2 negotiation.
   - **The connection** (SYNC §6.5, D-148): the syncing tab pings a socket that has been quiet for
     25 s and drops it 10 s later if nothing came back, so a laptop waking from sleep or a dropped
     idle socket doesn't stay "Live".
@@ -438,7 +578,10 @@ feels like Android's. The app bar reads "Posting as Violet" (a sheet of our face
 follows the front) and carries Search, Feeds and More (a singlet's My profile is More's first row).
 A post starts from the quick box (at 641 px and up), the phone's pencil button above the tab bar,
 the sidebar's **New post** (any route, 1024 px and up), or `n` on the Journal; the dialog loads on
-first use. A post arriving while the reader is scrolled down raises a "New posts" pill
+first use. A reply box starts with the parent post's mapped audience (own posts keep live buckets;
+another account's post maps to the closest mode equivalent, `buckets` → `friends`) and shows one
+quiet line under the audience if the parent account won't see the reply, using known follows without
+extra requests (D-440). A post arriving while the reader is scrolled down raises a "New posts" pill
 (`feed-arrivals.ts`, Android's rule); our own post scrolls to the top instead, and new posts fade in.
 
 ### 4.3 Offline window
@@ -500,15 +643,42 @@ search over posts and switches from the replica.
 **Opening a big replica** (R18, D-070: a 100k-op device opens in ≤ 2 s). Projecting 100k ops
 takes seconds in wasm, so the app opens from the last projection it showed:
 
-1. *Snapshot.* The client saves `kv.snapshot = {projection (JSON text), digest, at}` 10 s after
-   the last change and whenever the page is hidden, chained after the op writes. `digest` is the
-   core's `projectionDigest()`: `{version, ops}`. `ops` is a `Digest` over each projected op's id
-   and server stamp, kept incrementally by the projector, so it names exactly the op copies the
-   projection came from. `version` identifies the projection shape and semantics, independently
+1. *Snapshot.* The client saves `kv.snapshot = {projection (JSON text), digest, shown, at, commit}` 10 s
+   after the last change and whenever the page is hidden. It captures the projection and its source
+   save together, skips failed saves, and checks that the source commit still matches the head in
+   the same transaction that writes the snapshot. `digest` is the
+   core's `projectionDigest()`: `{version, ops}`. `ops` is a `Digest` over each projected copy as a
+   whole (id, server stamp, envelope and payload by representation, `projector::copy_hash`; since
+   `PROJECTION_VERSION` 10, D-488 phase 2C), kept incrementally by the projector, so it names exactly
+   the op copies the projection came from, even when the server replaced a body under the same stamp
+   (a purge, a canonical record). `version` identifies the projection shape and semantics, independently
    of the network sync digest. Bump `projector::PROJECTION_VERSION` when adding recognized kinds
    or changing projection behavior/shape; equal operations alone do not make an old UI cache valid.
-2. *Open.* `start()` reads only the head (device, meta, hlc, snapshot). Before parsing or showing
-   the saved projection, core's `projectionSnapshotCompatible` checks its versioned digest.
+   `shown` is the core's `shownKey()`: a key of everything the one device-side read rule depends
+   on besides the op copies (this account, the scope list, the restoring list, the refusals, the
+   tombstones; SYNC §6.5).
+2. *Open.* `start()` reads only the head (device, meta, hlc, snapshot, commit count), in ONE
+   IndexedDB transaction (`loadHead`), so the parts are one state of the disk. It reads the head
+   again, in one transaction, right before it shows anything, and checks the snapshot against the
+   commit and metadata of that same read with no await between the read and the display. This
+   catches op removals even when a history repair leaves the read-rule key unchanged. A change the
+   syncing tab committed while this tab got the lock, renewed its session or replayed its journal
+   is seen (`cold_start_does_not_show_snapshot_when_restore_or_scope_changes_after_head_read`,
+   `web/src/lib/sync/head.test.ts`). The tab listens to the other tabs before it reads anything: a
+   commit it hears while it opens is kept, never dropped. The snapshot on screen is checked against
+   the disk again using its own commit, even if a newer cache is already on disk. A notification
+   carrying a newer commit withdraws the snapshot immediately. Once the ops are read the
+   build is thrown away and done again from the newer head until no newer commit was heard, so
+   nothing built from an older disk is shown (`a snapshot shown while the ops load is taken back
+   when a commit makes it stale`, same file). Before parsing or showing
+   the saved projection, core's `projectionSnapshotCompatible` checks its versioned digest, and
+   `snapshotShows(meta, shown)` checks that the saved metadata gives the same read-rule key
+   (`readSnapshot`, the one reader of a saved snapshot). A snapshot taken before a restore demoted
+   another account's copies, a space went or a refusal came — the page was closed before the
+   snapshot was written again — is not shown at all, not even until the ops are read: the app
+   waits for the ops, as on a first start (`cold_start_does_not_show_stale_snapshot_during_restore_or_scope_revocation`,
+   `web/src/lib/sync/readrule.test.ts`). Caches saved before the key or commit was recorded trigger
+   a rebuild (one slower start after the update).
    Unversioned, malformed or future-version caches rebuild from the retained ops; invalid JSON
    or missing top-level projection sections also rebuild. A compatible snapshot mounts at once.
    The core replica starts empty (`WebReplica.begin`).

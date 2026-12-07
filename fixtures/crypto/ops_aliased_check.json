@@ -1,0 +1,16 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"quote\":{\"entities\":[],\"length\":1,\"message_id\":\"msg_0\",\"offset\":0,\"text\":\"x\"},\"quote.text\":\"secret\",\"text\":\"hi\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "check refuses an op with an aliased sealed path (bad_input), so it cannot pass",
+  "expect": {
+    "failures": [
+      [
+        "",
+        "bad_input"
+      ]
+    ],
+    "ok": false
+  },
+  "fn": "seal_op_check"
+}

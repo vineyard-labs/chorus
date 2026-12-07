@@ -1,0 +1,27 @@
+{
+  "args": [
+    "{\"kind\":\"attachment.set\",\"scope\":\"space:spc_lanterns\",\"account_id\":\"acc_vayne\",\"entity_id\":\"att_1\",\"payload\":{\"is_spoiler\":false,\"alt_text\":\"A brighter lamp\"}}",
+    "alt_text",
+    "{\"account_id\":\"acc_vayne\",\"payload\":{\"alt_text\":\"A lamp\",\"thumb_blob_hash\":\"71ab\",\"size\":20480,\"is_spoiler\":false,\"file_key\":\"Fh3k\",\"filename\":\"photo.jpg\",\"mime\":\"image/jpeg\",\"blob_hash\":\"9f2c\"}}"
+  ],
+  "description": "an attachment edit binds the file it edits, which the caller supplies (ENCRYPTION 3.3)",
+  "expect": [
+    [
+      "account",
+      "acc_vayne"
+    ],
+    [
+      "blob_hash",
+      "9f2c"
+    ],
+    [
+      "thumb_blob_hash",
+      "71ab"
+    ],
+    [
+      "size",
+      20480
+    ]
+  ],
+  "fn": "seal_bound"
+}

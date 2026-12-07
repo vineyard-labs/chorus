@@ -278,12 +278,14 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
  "digests":{"account:…":{"count":1234,"xor":"9f…"}},
  "clock":{"wall":1790000000000,"mono":81234567,"boot_id":"41"},
  "core":"1.2.0","app":"android 1.0.3","outbox":12,
- "window":1782000000000}          // optional: a windowed replica (§6.5)
+ "window":1782000000000,          // optional: a windowed replica (§6.5)
+ "fence":7}                       // optional: a web tab's lock generation (§6.5 fencing, D-481)
 
 // S→C
 {"t":"welcome","server_time":1790000000123,"epoch":"…","account_id":"…","offset_ms":-340,
  "scopes":["account:…","space:…"],"snapshot":["space:new…"],"core_min":"1.0.0",
- "reconcile":false}
+ "reconcile":false,
+ "read_only":"suspended"}   // optional: absent when the account may write; "upgrade_required" wins
 
 // C→S: outbox, in creation order, ≤ 500 ops or 1 MB per batch
 {"t":"push","batch":"b-17","ops":[{…op envelope…}]}          // "restore":true for reconcile pushes
@@ -354,13 +356,81 @@ account display name (or “Someone”).
 1. **hello → welcome.** Server checks epoch (§7.3), computes offset, lists granted scopes.
 2. **Push outbox** in creation order while the server streams catch-up. Batches are pipelined up to
    4 in flight. Each ack assigns `seq`/`occurred_at`; rejected ops move to *Sync issues* and are
-   reverted locally (§6.5).
+   reverted locally (§6.5). **An answer counts only for what its batch carried** (r17, every row,
+   ordinary or protected): an ack names its batch, and it changes a row, its hold or its retry
+   counters only when that batch is in flight on this connection and carried that row's id. An
+   ack of a batch the connection does not have out (an old socket's, a replay), or a result for an
+   id its batch did not carry, changes nothing: the row stays pending, goes again after a
+   reconnect, and takes that flight's answer (the server dedupes by id). Before, an old success
+   stamped an ordinary pending row, and its real flight's success then saw a `seq` and could not
+   correct it. A retry (`retry: true`) of a row no longer on its way (confirmed meanwhile, refused,
+   given up) holds and counts nothing, and drops a hold it had. Protected restore copies also need
+   the exact frozen record (§7.3). Tests: `a_late_answer_settles_no_ordinary_row_outside_its_flight`,
+   `a_retry_holds_no_row_that_already_has_a_seq`.
 3. **Catch-up**: for each scope, server sends ops with `seq > cursor`, oldest first, in pages of
-   1 000. If a scope's gap is larger than `snapshot_threshold` (default 20 000 ops) or the cursor is
-   0, it sends a snapshot instead, then ops after `at_seq`.
+   at most 1 000 ops. `welcome` comes first (the client's epoch and scope handling runs before any
+   op, and the device is **not** a peer yet), then the catch-up is **segmented**: one segment pages
+   at most `[server] sync_catchup_pages` pages (default 64; 256 KiB payload/metadata budget per
+   page; one larger op may still advance a page) and at most 2 MiB spooled, from a fresh read-only
+   WAL snapshot, and then gives the catch-up lane back, so a long history never holds one lane
+   permission or one snapshot across its whole length (a snapshot pins the WAL until it closes;
+   `/metrics` reports the oldest open one and the spool). Per-scope cursors carry across segments.
+   Each segment records the **visibility witness** (`digests::visibility_version`) read from its own
+   snapshot and is published under a short writer hold only if that witness and the account's scope
+   list are unchanged — anything that could change which earlier ops someone can see bumps the
+   witness before it is accepted, so what is queued is exactly what the account may see under the
+   state that writer holds. A changed witness costs **that segment only**: it is staged again from
+   the cursors the device has actually been sent, so a reconnect loses at most one segment. The
+   segment's prefix keeps at most 64 KiB in memory, then spills into an unlinked temporary file; a
+   socket's next segment is not staged until its queue has drained below its byte bound, so a slow
+   device costs its own time and one segment of spool, nothing else.
+   The final segment's handoff, under the writer, folds a bounded tail (2 048 ops and one 256 KiB
+   page per scope) into the prefix, appends each scope's `caught` digest **at that sequence** and a
+   `scope` frame for a scope gained or lost since `welcome`, queues everything and registers the
+   peer. Live fan-out uses that same writer, so it cannot enter between enqueue and registration. A
+   pull pauses live ops for its own scope until its frames are queued; other scopes keep receiving
+   live ops. These are ordinary `ops` and `caught` frames, not a new wire snapshot format.
+   A tail longer than the allowance is **another segment**; there is no writer-held drain. A digest
+   that is not cached is refolded **outside** the writer (in `oplog`-sized pages) and the handoff
+   only adds a bounded delta to it, so the work under the writer at a handoff does not grow with the
+   history. After 8 discarded segments the device is told
+   `{"t":"error","code":"catchup_restarting"}` and closed; it reconnects with its cursors, so no
+   progress is lost and the lane is not held by a device that cannot finish. The server never resets
+   a cursor to zero. A restore (epoch change) during a catch-up closes it the same way, and the
+   reconnect takes the reconcile path above. The lane semaphore is fair and is released between
+   segments, so other devices' catch-ups are admitted between segments.
 4. **Digest check** after catch-up (§6.4); mismatch → re-snapshot that scope (outbox preserved).
+   A page published before an op becomes hidden or visible is what the account could see when it was
+   sent; the digest computed at the handoff then disagrees with what the device holds and it
+   re-pulls that scope, which is the same one-round repair a catch-up always ends with. Only a pull
+   from zero must be exact, because the client sweeps what it did not receive and does not compare
+   again — and its segments are validated the same way, so a page it has been sent is never one the
+   account could not see at the time.
+
 5. **Live**: new ops are pushed as they're accepted (fan-out to every connected device that can
    read them, including other devices of the same account).
+
+### 6.3a A slow device's socket
+
+Each socket's outgoing queue is bounded in accounted bytes and in ops (`[server]
+sync_queue_bytes`, default 128 KiB, and `sync_queue_ops`, default 512; OPS.md §7). Fan-out,
+catch-up and the socket's own replies only count and enqueue: no sender ever waits for a device.
+A device that goes past either bound (or one frame over it while its queue is empty — a single
+large op still makes progress) is told `{"t":"error","code":"slow_consumer"}` and closed. It
+reconnects with its existing cursors and catches up through the paged path above, so nothing is
+lost, per-connection order stays `seq` order, and a client that already saw a frame sees it again
+only if it had not advanced its cursor past it, which the engine tolerates (ops are idempotent
+by id). A stalled device costs its bounded queue, its socket and whatever part of one paged prefix
+is resident (at most 64 KiB); it cannot slow another device, the writer or fan-out. Frames that
+arrive while the socket's work waits for a lane are kept in order, but bounded too (8 frames and
+4 MiB, each charged from the same frame budget): a client that keeps sending is closed with
+`rate_limited` rather than growing memory before its Hello or while a catch-up holds the lane. A
+fan-out frame is split so it never exceeds the byte bound (and never carries more than 512 ops),
+and a push batch is capped at four times the client's own `BATCH_OPS` (2 000 ops), refused with a
+retryable `rate_limited` beyond it. Pausing the live stream instead and resuming from a cursor was
+rejected: it needs the queued ops kept (the memory the bound exists to cap) or re-read from the log
+per device, and it makes "complete" depend on a resumption that a permanently dead device never
+reaches.
 
 ### 6.4 Digests
 
@@ -369,12 +439,364 @@ applied, readable ops. Order-independent and incrementally maintainable on both 
 and XORs match, invariant 3 guarantees identical projections. A **full projection hash** (sha256
 of canonical JSON rows) is available in Developer settings for debugging.
 
+The server keeps a rebuildable `scope_digest` row per (scope, account), filled by the same full
+visibility refold on a miss. Accepted ops update warmed rows inside their own writer transaction
+(and savepoint): count/XOR include the op only when the account can read it; the watermark moves
+even for hidden ops. Duplicate or rolled-back ops do not contribute. Hello, catch-up and rechecks
+read those rows, with no change to `caught` or any other frame.
+
+Projection changes that can alter older visibility invalidate space rows before projecting:
+space/channel and permission/history/membership changes, message changes, late referenced sends
+and attachment links. This is conservative across spaces because files can be reused and offline
+references can precede targets. Ordinary new-message appends retain the rows, including across a
+connect/reconnect storm; account and server rows survive space invalidations. A stale watermark is
+a miss. A windowed space digest (D-075) is cached at its cutoff too, with at most four window rows
+beside that pair's full-replica row. A fifth cutoff evicts the least recently used window;
+ordinary appends update all rows according to their cutoffs. Snapshot hits skip the `used_at`
+write, and the final writer-held lookup records the use, preserving the LRU across read-snapshot
+hellos. Window-specific rows cannot grow without bound. Upgrade,
+rebuild, restore and purge leave rows correct or empty. The reference implementation remains
+independent, and property tests, every chaos step (§9.3) and load final verification compare stored
+rows with it. Aggregate hit/recompute/drop counters are in OPS §7.
+
+The same conservative invalidation cases advance `server_meta.digest_visibility_version` in
+the accepting transaction, even when the cache is empty. Clearing the derived table advances it
+too. The snapshot handoff rejects an unpublished draft when this witness or its granted scopes
+changed, and restarts from zero so newly visible older ops are included. An unchanged witness
+proves that adding the complete visible new tail to the snapshot digest is sufficient; a miss
+can then be seeded without refolding history under the writer. The result is checked through
+`digests::digest_in` before enqueue. No page from a rejected draft reaches the device. Existing
+pre-connect divergence still uses the normal digest repair protocol; pending restore history
+is preserved because staging never removes/re-adds a scope as a reset.
+
 ### 6.5 Client engine
 
 **Held ops (D-076).** An ack error with `retry: true` and `retry_after_ms` holds that op: `pump`
 skips it until then, `tick(now)` sends it once the time has come, `held()` lists them for the UI
 and `cancel_held(id)` drops one before it is sent (it leaves through `Changes.removed`). Other
-retryable errors stay pending and go again with the next pump, as before.
+retryable errors stay pending and go again with the next pump, as before. The deadline is saved with
+the outbox (`MemStore::held`, D-468): a tab taking over and a restart send nothing before the time
+the server gave (`a_retry_deadline_survives_a_takeover_and_a_restart`). Cancelling a held op pumps at
+once on both hosts (the web's `cancelHeld`, Android's `cancelHeld` call `tick`), so a dependent that
+waited on it goes without another event.
+
+**A dependent of a held op (same batch).** The server judges a batch's ops in order. When it
+answers a **creating** op `later` without storing it (`slow_mode`, `blob_pending`, `unknown_parent`),
+a later op in the **same** batch that names that op's entity — a typed `(table, entity)` from
+`chorus_core::sync::deps`, matched in the same table (`"poll"` matching a `"message"` or `"post"`) —
+is answered `later` too, with the same code and wait, and nothing is stored for either. So a message
+and a reaction (or pin, thread, vote as that member) sent together into a slow-mode channel are both
+held, not the parent held and the child refused for good ("no such message" is not retryable, so a
+client would have dropped it). Both go again with their own ids, which ingest accepts idempotently.
+Only creating ops hold anything (`op::creates`, through `sync::stored_dep`): a `poll.nudge`
+`nudge_cooldown` or a `channel.set` `blob_pending` holds no sibling, so an edit or a rename behind
+it is judged normally. New clients will not batch a dependent with its parent; installed ones still
+do. A thread that names a held message is held with it, whatever its own id; the table makes the
+hold exact in the other direction: a held (or refused) same-UUID thread never holds or poisons an
+edit or pin on the message.
+**A parent that has not arrived (D-167 finding 6).** An op is never sent before the op that
+creates what it names: it waits while any op of this device it has not had accepted yet creates
+that entity — one in flight or held, or still pending anywhere in the outbox, ahead of it or
+**behind** it — and that includes the copies a restore puts back into the outbox (SYNC §7.3): a
+restoring create is on its way like a new one, so a reaction or reply on a message whose restored
+copy is held (its file not on the restored server yet) waits for it too. **Restore copies obey the
+same rule among themselves**: a restored reaction never leaves in the batch after its restored
+message while that message is in flight or held — outside the restore window the server judges both
+as fresh ops, and its same-batch hold does not reach into the next batch, so the reaction would be
+refused for good (`a_restoring_reaction_waits_across_a_batch_boundary`). A restore copy waits only
+for other restore copies, never for a new op (it was accepted once, after its parents, which are on
+the server or in the restore set), so the two queues cannot wait on each other in a cycle. The rule
+does not depend on the outbox being in creation order: an outbox saved by an older build, a tab
+adopting another's ops (`adopt_local`) or two
+tabs writing in the same millisecond can leave a dependent first, and the engine holds it
+(`ClientEngine::pump`, `fill_batch`). The entities created by pending new ops come
+from `ClientStore::pending_creates`, recomputed once per `pump`: a pass over the outbox ids (a
+10 000-op outbox costs one pass per pump, and `pending` walks past the remembered blocked ids, so at
+most `MAX_IN_FLIGHT` passes, not one per op). The restore copies' come from
+`ClientStore::restoring_creates`, indexed by created pair once per connection and again only when
+copies are added (`ClientStore::restore_version`), so a 40 000-op restore is classified once, not
+on every pump of its drain (`a_large_restore_is_classified_once_not_once_per_pump`). An entry of
+that index holds nothing once its op has left: every check asks `ClientStore::unaccepted` first, so
+an acked, refused, pulled, forgotten or cancelled copy never needs an event to release what waits on
+it. Whether an op is a restore copy — asked for every new op on every pump, and on every ack,
+sweep and trim — is an index lookup (`MemStore::restoring` is a `RestoreQueue`: the ordered list it
+always was, saved as that list, plus an index), so 10 000 fresh writes behind a 40 000-op restore
+cost 10 000 lookups (160 000 comparisons) a pump, not 400 million comparisons
+(`a_mixed_outbox_costs_no_quadratic_restore_lookups`). The classifier is
+`chorus_core::sync::created_dep`, the one
+answer to "which `(table, entity)` does this op create" (D-443), so the send rule and
+`parent_state` cannot disagree about an upsert-only parent. Both sides of the comparison are
+`(table, entity)` pairs
+(`crate::sync::Dep`), so a thread sharing its parent message's UUID never collides or falsely
+blocks. An op is never blocked by the entity it creates itself,
+and `waiting()` reports how many ops the last pump found waiting, for the UI's "N waiting to
+sync". A true cycle — two pending ops each naming what the other creates — cannot resolve by
+waiting: one of it goes and the server decides (a well-formed client does not make one). That
+check runs only after the walk has read the *whole* queue - a scan cut short by the bound may stop
+before the creator a dependent names, which is a chain, not a cycle - and it re-reads the queue
+against the in-flight set rather than only the ops the call examined (a pump skips what an earlier
+one remembered, and one of those may name an op that has since gone in flight: that is waiting, not
+cycling). It follows "waits for" links from the first op until one repeats and sends the earliest
+member of that cycle — never an op that only names the cycle, such as a reaction ahead of it,
+which would be refused for good (`a_cycle_behind_a_long_head_sends_a_member_of_the_cycle`).
+
+**The pump always resumes.** After every pump while connected, either a batch is in flight (its
+ack pumps again), or every op of both queues has been read in that pump or is remembered as
+waiting on a creator that is still unaccepted — in flight, held (the host's held timer calls
+`tick`), or blocked in turn on one of those, or on a cycle the rule above breaks. So a walk cut
+short by `PUMP_SCAN` with nothing in flight does not stop there: no ack would come and the host
+has no timer for it, so the same pump carries on past what it remembered (each op is read at most
+once). A welcome alone sends a creator behind thousands of blocked dependents
+(`a_welcome_sends_a_creator_behind_a_long_blocked_head`); with a batch in flight the bound holds
+and the next ack resumes the walk.
+
+The server refuses such an op for good (`forbidden`, `retry: false`: it cannot tell "not there
+yet" from "never there"), and a refused op is never sent again, so this is what keeps a dependent
+offline write — a reaction to a message held through a suspension, a send into a channel made
+offline, an op by a member made offline — from being lost when a held parent is answered after it.
+Waiting for the same batch matters because the server answers a batch op by op and can hold the
+parent (`slow_mode`, `blob_pending`) without storing it, then judge the dependent against a log
+that lacks it. The cost is one round trip per level of dependency among unsent ops; independent
+ops are not delayed, and a head of blocked ops does not hold up the batch (`fill_batch` walks past
+them, bounded by `PUMP_SCAN` while a batch is in flight). "Creates what it names" is exact: a create, an append (a message, a
+post, an attachment), or a `set` on a table whose only writes are upserts. An edit, a reaction, a
+read mark or a `set` on an existing row of a table that has create ops never blocks anything. On an
+upsert-only table every `set` counts as creating, because the client cannot tell the first one from
+a later rename: a `bucket.set` that only renames an existing bucket still holds a `bucket.assign`
+behind it for one round trip, and it counts as the row's creator in `parent_state` and in a
+dismissal (a refused or dismissed rename marks its dependents `Rejected`, like a refused send).
+Neither can change an answer: a confirmed `set` in the store wins in `table_dep_state`, and
+`parent_state` is read only on an `unknown_parent` ack.
+
+The clocks are part of the answer (SYNC 3.1): `absorb` observes the HLCs of the ops another tab
+broadcast, and the builder (`add_ops`) advances past every saved op it loads even when no
+`hlc_last` was saved, so
+an op this device makes is always newer than everything it already holds — two tabs in the same
+millisecond included. The outbox's own HLC sort (`relist_unsent`) is display order; nothing about
+safety relies on it.
+
+**Any tab may take over, a restore included (D-467, D-469).** A tab asks for the sync lock *before*
+it reads the saved outbox; a tab that got it read only what was on disk while no other tab could
+change it, and syncs as a fresh start. A tab that did not get it follows. When the lock comes to it
+later (the syncing tab closed), it waits for its own saves, builds its replica again from what is
+saved, exactly as a reload does (the one builder, below), and connects only after that. Restore
+copies on their way are no exception: D-467 refused that takeover, and since the takeover's build is
+the reload's (D-468) the owner lifted the refusal (D-469). The tab that takes over carries the
+restore on from what the last syncing tab saved, so it never meets a demoted copy from its own
+memory, which is what rounds 4 to 7 kept reconciling (`a_takeover_never_meets_a_restore_copy`).
+D-467's other rules still hold through the takeover: nothing local is deleted or swept while the
+window is open, and a cancelled op is never sent again. A tab from which the browser takes the lock
+while it is still open (another tab steals it) stops syncing and writing the shared metadata at
+once, and follows; if the lock comes back it takes over the same way. `web/src/lib/sync/restore-takeover.test.ts`
+takes over during a restore with the real core and compares the result with a cold start from the
+same saved state.
+
+**What is saved is the truth: one builder, one writer (D-468, ACCESS-core-deps r9).** Eight rounds
+patched the paths by which a tab's memory and the disk disagreed one at a time; these invariants
+remove the paths.
+
+- **One builder.** Exactly one function turns what a device saved into a replica's working state:
+  `Replica::begin` (the saved metadata) → `Replica::add_ops` (every saved row, in slices) →
+  `Replica::settle_saved` (through `adopt` or `restore`). A cold start, a reload, the journal of the
+  last page (it is written to the disk first and read like any row), a web tab taking over, and
+  Android all come through it: on the web through `SyncClient.openSaved`, on Android through its one
+  `CoreReplica.restore`. Each saved row is admitted against the saved metadata by
+  `MemStore::admit_saved`, the single cancellation and scope filter: a row a saved tombstone names
+  that the server never stamped is not loaded and leaves the disk
+  (`a_cold_start_never_shows_or_sends_a_row_its_tombstone_names`); a server copy of a tombstoned op
+  ends the tombstone; a confirmed row or restore copy of a scope the saved list no longer names is
+  forgotten, the device's own unsent ops staying to be refused with a reason
+  (`a_takeover_forgets_a_scope_the_last_syncing_tab_lost`). The saved retry deadlines come back with
+  the metadata. Nothing of a previous tab's memory is unioned over it: a tombstone in memory applies
+  only through the tab's own writes, which reach the disk before the build reads it, and never
+  removes a newer saved copy (`an_old_tombstone_never_deletes_a_newer_saved_copy`). Guarded by
+  `crates/chorus-server/tests/saved_state_choke_point.rs`, a scan of core, the web client and the
+  Android data layer with a planted second builder of each kind.
+  Saved rows are whole records (D-488 Phase 2C): `admit_saved` admits or refuses a receipt with its
+  body, and treats a receipt-bearing row as a server copy even after a demotion cleared its `seq`
+  (a tombstone never removes it; a lost scope forgets it). `settle_saved` then checks the restore
+  markers (`MemStore::settle_restore_markers`): a marker whose row is missing or confirmed goes, an
+  unconfirmed receipt-bearing row without one gets it back, and no receipt-bearing row stays in the
+  local order. `relist_unsent` and `adopt_local` never make server history a fresh write of this
+  device: `adopt_local` takes only ops without server stamps, since a demoted copy keeps them. The
+  legacy JSON facade's `restore`, `add_ops`, `absorb` and `adoptLocal` refuse a row that carries a
+  receipt rather than drop it (`raw_ops_legacy_saved_and_handoff_entry_points_refuse_receipts`).
+- **One writer of the shared metadata.** Only the syncing tab saves the metadata (outbox, tombstones,
+  cursors, scopes, refusals, deadlines). A tab that follows saves only the ops it makes and sends
+  them to the syncing tab. A person's action there that changes the shared metadata — dismissing a
+  refused op from *Sync issues*, cancelling a held op — goes to the syncing tab over the tabs'
+  channel and is answered once that tab has saved it; with no syncing tab answering, it is refused
+  with *"Chorus syncs in another tab of this browser: use that one."* and nothing changes. It is never
+  applied only in the follower's memory (`web/src/lib/sync/onewriter.test.ts`).
+- **Hidden is not deleted.** A pending restore copy written by another account is not shown — not in
+  the projection, its revisions or search, not in *Sync issues* if the server refuses it, not by
+  its status — until the server accepts it or sends its own copy (the one read rule, next). The server may hold such a copy
+  for good (the account is suspended, or no longer reads that history) and no catch-up can tell, so
+  the device must not keep showing what only its own old copy says. It stays on the device (D-467
+  rule 2: nothing local is deleted while the window is open) and shows again once confirmed
+  (`a_held_restore_copy_of_another_account_is_not_readable_until_confirmed`). The device's own
+  account's copies stay shown. **Owner-confirmed (D-469, 2026-11-29):** this hiding is the intended
+  behaviour, not a regression to fix; reviewers need not raise it again.
+- **One device-side read rule (ACCESS-core-deps r11).** One function decides whether a stored op may
+  be shown on this device, and as what: `MemStore::readable(id, Read)` (its body is
+  `MemStore::admits`), with `Read::Content` (the projection and its incremental refresh,
+  revisions, front histories, search — which reads the projection — and notifications rendered
+  from the model), `Read::Issue` (*Sync issues*, whose text can be read and copied: web
+  `SyncIssuesPage`, Android `Chorus.refreshIssues`, both from `Replica::sync_issues` through
+  `MemStore::issues`) and `Read::Status` (the Fixed list's `op_status`, a held message's entity).
+  `shown`, `visible` and `issues` are that rule; nothing else in core compares an op's author with
+  this account. Exports are built by the server, never from a device's copy. The cold-start
+  snapshot is shown only under the rule it was taken under: it carries `MemStore::shown_key` (a key
+  of this account, the scope list, the restoring list, the refusals and the tombstones), and
+  `readSnapshot` checks it against the saved metadata before the first display (CLIENTS §4.3), so a
+  snapshot taken before a restore demoted another account's copy, or before a space went, is
+  never shown while the ops are read; the builder then validates the rest (`adopt`). **One
+  consistent head read (r12):** `loadHead` reads the device, the metadata, the clock, the snapshot
+  and the commit count in one IndexedDB transaction; a tab opening reads it again right before the
+  first display and checks the snapshot against the metadata of that same read, with nothing
+  awaited in between. A commit the syncing tab tells of before or while the tab opens is kept (the
+  tab listens before it reads): the snapshot on screen is checked against the disk at once, and a
+  build that started from an older head is done again from the newer one before anything of it is
+  shown (`web/src/lib/sync/head.test.ts`). What remains is the ordinary lag of any follower: a
+  commit that lands after the display's read is shown once the tab has heard of it. Tests:
+  `a_refused_restore_copy_of_another_account_is_not_in_sync_issues` in core (`replica.rs`), on the
+  web (`readrule.test.ts`, real core) and on Android (`RefusedRestoreCopyTest`, the phone's
+  `CoreReplica`); `cold_start_does_not_show_stale_snapshot_during_restore_or_scope_revocation`
+  (`readrule.test.ts`, ops read slowly). Guarded by
+  `crates/chorus-server/tests/device_read_choke_point.rs`: a second author rule in core, a
+  `Replica` function outside the named sync machinery (or the wasm, UniFFI or JSON binding)
+  reading stored ops or refusals past the rule, a web read of stored ops outside `loadOps`, a
+  snapshot parsed outside `readSnapshot` or without the core's check, and an Android query of
+  stored rows beyond the one restore, each with a planted bypass.
+- **Fencing: the syncing tab is whoever holds the current lock generation (ACCESS-core-deps r11).**
+  Rounds 6–10 closed web tab races one at a time (a lock taken while a tab still opened, a save
+  that finished after the lock went); this removes the class. IndexedDB keeps a counter, the lock
+  generation, with the metadata it guards (since r12 the `kv` record `lock_grant`: `gen`, a
+  counter that only grows; `token`, a fresh random 128-bit value per grant, which the fence
+  compares; `store`, a random value naming this copy of the database). A tab the Web Lock is
+  granted to claims a new grant in its own transaction **before it reads anything**
+  (`claimGeneration`). **The fence survives a wipe (r12):** erasing a signed-out copy (`wipe`)
+  clears everything but this record, and moves it on itself — a new generation, a new token, a
+  new `store` — so a write fenced before the wipe and still queued in any tab (the syncing tab's
+  save, or another tab's own ops, whose fence carries the `store` it opened) is refused after it,
+  whatever generation a later enrolment's first tab gets
+  (`wipe_then_reenrol_does_not_admit_old_fenced_save`, `fencing.test.ts`). **Every IndexedDB write
+  is fenced (r13, Kimi r12 finding 2):** a write on behalf of the account — the device record a
+  renewal or a sign-out saves, a device setting, a staged upload and what the uploader writes back
+  — carries the copy of the database the tab opened (`store` of its first head read) and, where it
+  matters, the device or account it was for, taken when the work began (`onBehalf`); its
+  transaction aborts unless the copy is still that one and the stored device still that device of
+  that account. An enrolment carries the copy that is there when it starts (`enrolling`). Only the
+  two writes that move the fence itself, `claim` and `wipe`, are unchecked. So a renewal, a file
+  being hashed or a setting begun before another tab erased the copy (or a new device enrolled)
+  writes nothing after it: `eraseKept` need not wait for them, the fence cancels them
+  (`wipe_then_reenrol_does_not_admit_old_renewal`, `wipe_does_not_admit_a_pre_wipe_blob_stage`,
+  `owned.test.ts`). The offline file cache is not IndexedDB: the uploader reads the fence right
+  before it keeps a file there, which leaves a window of one cache write.
+  Every write the syncing tab makes to the shared state — ops, removals, tombstones, the outbox and
+  the rest of the metadata, the clock, the snapshot — is one transaction that first reads the
+  stored generation and aborts unless it is the tab's own (`write` in `persist.ts`, the one way
+  the web client writes IndexedDB). A change made while the tab synced is written under the
+  generation it held then, whole, or not at all: never downgraded to a follower's ops-only save.
+  The socket opens only after such a check (`open`), and every frame the engine makes leaves only
+  after the save before it committed under the fence (`changed` → `sendFenced`); **nothing is
+  sent after a failed save** (the frames wait for the next save that commits, on the socket they
+  were made for). **Every socket write — the hello, pushes, pings, typing — goes through one
+  `sendFenced` (r12, D-481)**, which writes in order and reads the grant again from IndexedDB
+  immediately before each write, with nothing awaited between that read and the write: a tab whose
+  lock went after its save committed sends nothing and steps down
+  (`lock_steal_after_commit_before_send_does_not_push_cancelled_op` and the storage-failure case,
+  `web/src/lib/sync/sendfence.test.ts`). **The server enforces it too (D-481):** a check in the
+  browser cannot close the gap between the check and the write, so `hello` carries the tab's lock
+  generation (`fence`), the server keeps the newest it has seen per device (in memory; after a
+  restart the first hello sets it, and every tab checks its grant before it opens a socket), and it
+  refuses a hello from an older one, refuses every push from a socket whose hello said an older
+  one, and closes such a socket as soon as a newer hello arrives, each with the error code
+  `stale_tab`. Hello publishes its generation under the same database writer that each fenced
+  push holds while checking the generation and committing the batch. People never see the error:
+  the tab steps down and builds again from what is saved. A hello
+  without `fence` (Android, one process; an older web build) is not fenced
+  (`a_push_from_an_older_tab_generation_is_refused`, `sync_e2e`). **What remains:** a push that
+  reached the server before the new tab's hello is an ordinary push that raced whatever the new tab
+  does next. **If the new tab cancels that op (a held message, D-076), the cancel becomes a delete
+  (owner, D-482):** the server already has the message, so once its copy reaches the syncing tab the
+  cancel is an ordinary `message.delete` of it, sent by that tab. Others may briefly see the message,
+  then see it deleted, as after any delete; this browser shows it deleted. The intent is saved with
+  the cancel's tombstone, under the fence (`cancelled` in the metadata), and the delete op is made in
+  the same change that clears it, with an id derived from the cancelled op's: a reload or a takeover
+  between the cancel and the copy, or between the delete and its ack, sends one delete, and the
+  server keeps one. Only an op the person cancelled is ever deleted (core
+  `a_cancel_that_raced_a_sent_copy_deletes_it_once`; web
+  `a_cancel_that_raced_a_fenced_out_send_deletes_it_once`, `sendfence.test.ts`). `lead()` takes the
+  generation and refuses without it. A fence that fails writes nothing, sends nothing, and the tab
+  steps down (`stepDown`, the one way a tab stops syncing): it closes its socket, builds its replica
+  again from what is saved (what it held only in memory was never written) and follows. IndexedDB
+  runs transactions over the same store in the order they were made, so a tab that raised the
+  generation reads only after every write fenced with the old one has committed, and every such
+  write made after that fails: **a stale tab cannot write or send by construction, whatever its
+  awaits were doing when the lock went.** An action done for a follower (a dismissal, a cancel) is
+  acknowledged only after its fenced transaction committed; if the fence failed the follower gets
+  the one-tab refusal above and nothing is acknowledged. A tab that doesn't sync writes only the
+  ops it made, each only if no copy is stored, so it never replaces another tab's copy. Tests:
+  `web/src/lib/sync/fencing.test.ts` (`startup_lock_steal_before_open_completes_never_leads`, paused
+  in the head read and in an op slice; `lock_steal_during_cancel_save_does_not_ack_or_resend`, a
+  slow earlier save), with the real core and the real `persist.ts` over a fake IndexedDB that keeps
+  the transaction order (`browser.test.kit.ts`); guarded by
+  `crates/chorus-server/tests/fenced_writes_choke_point.rs`, which fails on an IndexedDB write
+  outside `write`, on the shared state written with an open fence, or on a frame put on the socket
+  outside the fenced path, each with a planted violation.
+- **A tab that doesn't sync derives from the disk, never from deltas (ACCESS-core-deps r12, D-481).**
+  Every save of the syncing tab that changes the shared state — ops, removals, or metadata alone (a
+  restore demotion, a refusal, a dismissal, the scope list, the account) — raises a commit count
+  in the same transaction (`kv` key `commit`), and the syncing tab tells the other tabs the new
+  count (`changed`, nothing else). A follower's replica is always what the one builder (`openSaved`,
+  D-468 A) makes of what is saved: when it hears of a count above the one it was built from, it
+  builds again (`rebuild`), one build at a time, going round once more if a newer count came
+  meanwhile. Nothing is applied to it from a message, so it can hold no state the read rule cannot
+  see (a confirmed copy the syncing tab demoted, a refusal it saved) and shows exactly what a cold
+  start from the same disk shows. Until a build is done it shows the last one. **A build is one
+  commit (r13):** the head and the op slices are separate transactions, so every build reads the
+  commit count again after its last slice and is discarded, before it is installed, when the count
+  moved or a newer commit was heard (CLIENTS §4: a displayed replica is one commit;
+  `a_follower_never_publishes_a_mixed_head_and_op_slice_build`). Tests:
+  `web/src/lib/sync/followers.test.ts` (`a_refused_restore_copy_of_another_account_is_not_shown_in_a_second_tab`;
+  `a_follower_equals_a_cold_start_after_every_commit`, random sequences of commits in either tab,
+  reconciles, refusals, dismissals and a lost space, compared with a cold start after each).
+  Guarded by `saved_state_choke_point.rs`, which fails on an `.absorb(` in the web client.
+
+**What the person gave up stays given up, in every tab.** Cancelling a held op (D-076) or
+dismissing a refused one takes it out of both queues and leaves a tombstone in the saved outbox
+(`MemStore::dropped`, kept until a server copy of the op arrives). `MemStore::wants` — no server
+`seq`, not refused, not given up — is the one answer to "is this op still on its way"; both queue
+walks, the creator index, the outbox count, `relist_unsent` and `adopt_local` ask it.
+A tab that missed the removal when the syncing tab closed builds its replica from the disk at
+takeover, where the copy is gone and the tombstone filters any row a journal put back, instead of
+sending it again (`takeover_does_not_replay_what_was_given_up`: a cancelled or dismissed restore
+copy, metadata from an older build that still lists it, and a cancelled new op; the restore cases
+take over since D-469 and still send nothing). Only a copy newer than the decision retires a
+tombstone when a replica opens: a confirmed one (a `seq`) or one carrying a receipt. A demoted
+unsigned protected copy (server stamps, no `seq`, no receipt) is not newer: the tombstone stays and
+the copy leaves the disk (`reopening_keeps_the_dismissal_of_a_stale_unsigned_protected_copy`, r17).
+
+**Suspended accounts (D-167).** While an account is suspended the server refuses every op it pushes
+with `{"code":"suspended","retry":true,"retry_after_ms":30000}`: the held-op path above keeps the op
+on the device (never `reject`, so nothing is lost) and sends it again half a minute later, without a
+push/ack spin. Pulls, catch-up and digests are unaffected, so the device still reads everything it
+may read, and an account resumed later gets its queued writes accepted on the next try. REST writes
+answer `403 suspended`, uploads `403 suspended`, and a new sign-in `403 suspended`; exporting stays
+possible (D-167: read and export, no writes).
+
+**A dependent across batches (`unknown_parent`).** When the parent is not in the same batch, the
+device decides from what it knows of the op that creates the entity (`ClientStore::parent_state`):
+its own creating op still unconfirmed (held by slow mode, waiting for an upload, offline, or being
+restored) — the dependent waits for it with no time or attempt cap, because the parent's own hold
+already bounds the wait; a creating op it rejected or dismissed from *Sync issues* — the dependent
+goes to *Sync issues* at once; a creating op it has confirmed that the server no longer knows (it
+was erased) — the same; a parent it has never had — the dependent waits at most 5 answers or
+5 minutes (`UNKNOWN_PARENT_MAX_RETRIES`, `UNKNOWN_PARENT_MAX_HOLD_MS`), then goes to *Sync issues*.
+This holds only for ops the server answers with `unknown_parent`: today `message.edit` and poll
+vote, close and nudge. A reaction, a pin or a new thread on a message the server has not accepted
+yet is refused for good (`forbidden`) — a known gap, PROGRESS.md I-D3c.
 
 Local tables mirror the server's (`op` with `seq` nullable for pending ops, plus projections).
 
@@ -392,17 +814,42 @@ user action
   inverse per op.
 - **Duplicates**: incoming op whose id is already local → set its `seq`, no re-apply.
 - **Repair** (`caught` digest ≠ local): the engine re-pulls the scope from 0, remembering which
-  ids the re-pull delivers; at the next `caught` for that scope it **sweeps** — confirmed ops of
-  the scope that weren't delivered are dropped (`ClientStore::evict`; pending and restoring ops
-  stay) and reported in `Changes.removed` so storage deletes them too. The repair ends there even
-  if the digests still differ; the next catch-up tries again, so a divergence can never become a
-  pull loop. This is how a device forgets a channel it lost `view` on (§4.2). A scope that goes
-  away (`scope.remove`, or missing from `welcome`) is forgotten (`ClientStore::forget`): its
-  confirmed ops *and* the copies it was restoring to a restored server go; only the device's own
-  unsent ops stay, to be refused with a reason. An ack for a batch whose scope went away while
-  it was in flight forgets that scope again: the server acks an op it already has by id before
-  asking about access, which would otherwise confirm it on a device that no longer reads the
-  scope (found by the simulator, §9.2).
+  ids arrive while it is repairing. It **sweeps** — drops the confirmed ops of the scope that were
+  not delivered (`ClientStore::evict`; pending and restoring ops stay) and reports them in
+  `Changes.removed` so storage deletes them too — only at a `caught` whose digest equals what the
+  repair was sent (`ClientStore::digest_kept`). A `caught` carries no request id, and one can arrive
+  from a cursor check sent earlier or unasked from live fan-out (a permission change) before the
+  repair's own answer; sweeping at that one dropped visible history the repair had not sent yet. By
+  landing on the server's digest the sweep can never remove what the server says the device should
+  hold, whichever `caught` it is. A `caught` whose digest the device already equals ends the repair
+  with nothing to sweep. Any other `caught` leaves it waiting, and when no pull of the engine's own
+  is still out for the scope, the repair starts again: what the sweep is judged against can hold
+  more than the snapshot, because the server stops live fan-out for a scope only once it has
+  processed the pull, so an op fanned out in between is recorded as arrived while the pull's
+  snapshot (taken after a permission change hid it) does not contain it. The engine never has a
+  cursor check of its own out beside a repair of the same scope ("Sync everything now" skips a
+  scope with a pull out). Repairs are bounded per connection (`REPAIR_ATTEMPTS`, three in a row
+  without the digests agreeing; a check that agrees starts the count again), so a divergence a full
+  pull cannot settle stops pulling and is left to the next catch-up: a device agrees with the
+  server, or knows it does not and retries later, but never a pull loop
+  (`an_early_caught_never_sweeps_what_the_repair_has_not_sent`). This is how a device forgets a
+  channel it lost `view` on (§4.2). A scope that goes away (`scope.remove`, or missing from
+  `welcome`) is forgotten (`ClientStore::forget`): its confirmed ops *and* the copies it was
+  restoring to a restored server go; only the device's own unsent ops stay, to be refused with a
+  reason. An ack for a batch whose scope went away while it was in flight forgets that scope
+  again: the server acks an op it already has by id before asking about access, which would
+  otherwise confirm it on a device that no longer reads the scope (found by the simulator, §9.2).
+- **Nothing is swept while a restore is pending (D-467).** While a restore copy (§7.3) is pending
+  — held ones included — a `caught` moves the cursor and nothing else: no comparison, repair,
+  sweep or window trim. The scope is remembered. When the last copy is answered (accepted, refused,
+  given up, or gone with its scope), each remembered scope gets one check, a pull from its cursor,
+  and the window trim runs once; the engine looks on every frame and every tick. The server acks a
+  copy it has by id before asking about access, so a copy confirmed during the window may be one the
+  account no longer sees: that check finds it and its repair sweeps it. Until then it stays on the
+  device: a copy held through a suspension keeps the window, and what the account lost meanwhile,
+  until it is answered (the cost D-467 accepts), off the screen when another account wrote it (D-468). A scope the server says the account left is still
+  forgotten at once: that is the server's statement, not a check's inference
+  (`nothing_is_swept_while_a_restore_is_pending`).
 - **Backoff**: reconnect immediately on network change (Android `ConnectivityManager` callback,
   web `online` event) and on a push tickle; otherwise exponential 1 s → 5 min with ±30 % jitter.
 - **Liveness and sign-out (web, D-148)**: the connection is one state machine,
@@ -435,7 +882,12 @@ user action
   (`web/src/lib/sync/relink.test.ts`). Any other enrolment erases the copy first, once the
   person has confirmed it. Nothing else erases it.
 - **Android background**: WorkManager unique work `sync` with `NetworkType.CONNECTED`, expedited
-  when the outbox is non-empty; the widget's switch op enqueues it.
+  when the outbox is non-empty; the widget's switch op enqueues it. Its socket lease ends only when
+  `Replica::settled()` — live, no catch-up, check or repair of the engine's own due, no check
+  waiting for a restore window, no restore copy pending (held ones included) — and the new outbox
+  holds only held ops (D-467). The app does not count scopes itself: a check an ack or a closing
+  window asks for keeps the lease until its `caught`, and so does the repair and sweep it starts
+  (`the_background_socket_waits_for_the_check_the_last_restore_ack_asks_for`).
 - **Windowed web replica** (R23, D-075): a browser tab not set to "keep everything" (CLIENTS
   §4.3) keeps only the message-family ops (`message.*`, `reaction.*`, `attachment.*`, `read.*`)
   the server received in the last 90 days; channels, spaces, permissions and the account scope
@@ -486,10 +938,16 @@ user action
    `reconcile-status` shows every device back, or 7 days after the restore at the latest, D-067),
    the server keeps a restore-pushed op's original
    author, device and times and only assigns a new `seq`; known ids are no-ops that return the
-   stored stamp. Outside the window, restore pushes are treated as fresh ops from the pusher. The claimed
+   stored stamp. Outside the window, unseen restore pushes are treated as fresh ops from the pusher,
+   including `validate_new` and its current value rules. An old shape that no longer passes those
+   rules gets a non-retryable `bad_request`; an already-known id still returns its stored stamp.
+   The claimed
    author still passes the ownership checks (scope, payload references, speaker, private asides;
    D-123); only the checks that depend on current state are skipped.
 4. Device pulls each scope from zero; ops it already holds are replaced by the server's copies.
+   Until its last restore copy is answered it compares, repairs and sweeps nothing (§6.5,
+   D-467); then each scope gets one check from its cursor. A web tab that takes over meanwhile
+   carries the restore on from what was saved (§6.5, D-469).
 5. Files: the restored server's blobs are as old as its backup, so a file uploaded since (for an
    op the device restores, or one still in its outbox) is gone. After a `welcome` with
    `reconcile: true` the device asks core which blobs those ops name (`restoring_blobs()`:
@@ -497,10 +955,81 @@ user action
    one it has a copy of (the web app: a blob still queued or kept in its cache; `HEAD` first, so
    one the server has is skipped). Found by the chaos test (§9.3).
 
+**Server-authored records (D-488, enforcement pending).** The
+[v1 evidence format and rollout](RESTORE_AUTH.md) define how future restore replay will authenticate
+server records returned by a device. An operator-trusted older backup preserves the rows it contains.
+An unseen protected device copy needs valid same-lineage evidence and the existing standing checks
+once enforcement is active. Upgraded clients will retain evidence through demotion and re-push,
+including integers beyond JavaScript's safe range. Phase 1 supplies the codec and byte fixtures.
+Restore pushes of receipt-bearing copies (Phase 2C, core only): a record-aware pump
+(`ClientEngine::pump_records`, `Replica::on_frame_records`/`on_records`/`tick_records`/
+`create_records`) freezes each batch's whole records when it fills it, in `fill_batch` and in the
+cycle break alike, and keeps the same records in flight. `Outgoing::to_wire` writes the push once
+in Rust, in the usual `push` shape with each op as its record, so a later receipt refresh or
+canonical replacement never joins a different body or receipt to that batch; a retry after a
+disconnect freezes the stored record again. Without receipts the text is the legacy push's, byte
+for byte. The legacy pump and facade never select a receipt-bearing copy: it stays parked.
+`restoring_blobs()` lists the files of every unsent record, receipt-bearing ones included.
+A restore copy is *protected* when it carries a receipt, or when it is a server copy (it has the
+server's stamps) whose body claims server authority: the `server` device, a server-only kind
+(`follow.request`, `follow.set_prefs`, `message.poll_tally`, `post.poll_tally`) or an erasure
+tombstone (`server_auth::claims_server_authority`, RESTORE_AUTH §3). A protected copy takes only
+the ack of the restore batch this connection has in flight that carried exactly the record it holds
+(the frozen record, or the bare op of a legacy batch). That ack gives it the ack's `seq` and nothing
+else of the stamp. It leaves the restore queue and goes on `MemStore::awaiting_canonical`, saved with
+the outbox. It keeps its body, stamps and receipt, and the read rule's pre-ack ceiling: another
+account's copy stays hidden, and this account's own copy reads "pending". Any other answer leaves the
+copy queued as it is, to go again: a stale, replayed or unmatched ack, a batch that froze an older
+record, or a bare stamp. A refusal follows the same match. An ack of a row that already has a `seq`
+(confirmed, delivered or awaiting) is bookkeeping only, and an ack never brings back a row this device
+no longer holds. Only an authoritative delivery (the whole record, receipt or not) or a removal that
+takes the row (a repair's sweep, a lost scope, the window trim once no restore copy is pending) clears
+an awaiting marker. A new reconcile makes the copy a restore copy again. When saved state is read back,
+a marker whose row is missing or has no `seq` goes. A protected copy that lost its restore marker is a
+restore copy again, never a fresh write. The server's receipt-aware push decoding and negotiation come
+later; until then no host may use the record-aware output.
+A copy that replaces another under the same id is classified by body and by receipt separately
+(`Record::change_to` → `CopyChange::{Same, Evidence, Body}`). The body is compared by representation
+(`op::same_copy`): every envelope field and stamp, an integer never equal to a float, floats by their
+binary64 bits (so `-0.0` is not `0.0`), object members in any order, unknown keys included. The
+derived `==` is not used for this, because it calls the two signed zeros equal. The server can replace a
+body under the same id, `seq` and stamps: an awaiting copy's canonical record, or a purge's tombstone
+re-delivered by a repair or a pull from zero. So the projector's two sync paths skip only an identical
+copy, and a changed body recomputes the keys of the old and the new copy. The delta then carries them,
+and web and Android search index from that delta. The projection snapshot digest names each copy by a
+hash of its whole body (`projector::copy_hash`). A snapshot of the old body is therefore not adopted on
+a cold open. Its `PROJECTION_VERSION` is 10, so every v9 snapshot is rebuilt once. A v9 digest names
+only ids and stamps, so it cannot show that a body changed since. `take_copy` (another tab's copy) and
+the ack's frozen-batch match use the same comparison. A receipt-only change is still saved with the
+row. The projector then compares bodies, finds them equal and does no work, unless the read rule's
+answer changed with it. Scope sync digests stay id-only.
+The JSON facade has a second, record-aware contract beside the legacy one (`JsonReplica::*_records`, the
+same names in wasm and UniFFI); a host keeps to one. Its change packet is
+`{"v":2,"ops":[{"id","record_format":1,"json"}],"removed","meta_json"?,"hlc_last","local_ids"}`: `json` is
+the whole record and `meta_json` the metadata, both Rust-written text a host stores and hands back
+unchanged. `local_ids` names the rows this device wrote itself and has not sent (create, import, another
+tab's handoff, a cancel's delete op); only those may go into a same-device journal or handoff. The saved-row
+reader takes a `{"id","record_format":1,"json"}` row (its id must be the record's) or a bare record, so old
+saved arrays open as before, and the legacy readers refuse the new rows. Frame lists are JSON arrays of
+complete wire strings. A delivered Ops page is checked whole before anything of it is observed or applied, on
+both decoding paths of both contracts: every row's `scope` is the page's and its `seq` is in `1..=to` (r16
+finding 4; the saved-row and restore-push readers still take demoted, seq-less records). The first frame
+`on_frame_records` refuses stops that socket's stream: the replica
+disconnects, and every later frame of the socket, `caught` included, is refused unapplied until the next
+`connect`, whose hello resumes from the last accepted cursor; the host closes the socket and reconnects.
+Record pushes stay off: the facade pumps with `Egress::Unsigned`, so a receipt-bearing restore copy stays
+parked as on the legacy contract, and only Phase 2 negotiation may turn record pushes on once the server
+decodes them. The web host is on this contract, behind IndexedDB version 3 (CLIENTS §4.1 "Storage
+format"); so is Android, behind Room version 2 (CLIENTS §2.3 "Storage format").
+
 This is how "phone as full replica" (D-043) restores data written after the last backup. A CLI
 `chorus-server reconcile-status` (and, for admins, `GET /admin/health` → `restore_window` and the
 web app's *Your data* page) shows which devices have reconciled since the restore: a device
-is back when it says `hello` with the new epoch and an empty outbox (`reconcile.rs`). An admin
+is back when it says `hello` with the new epoch and an empty outbox (`reconcile.rs`). The hello's
+`outbox` counts both queues, new ops and the restore copies not yet accepted
+(`ClientStore::outbox_len`, also the replica's pending count): a device that saved the new epoch
+and reconnects with copies still unanswered is not back
+(`a_device_with_restore_copies_pending_is_not_back`). An admin
 closes the window with `reconcile-close` or `POST /admin/reconcile/close`.
 
 ## 8. Attachments and blobs
@@ -572,7 +1101,8 @@ optimization.
 directory and six headless devices on the real `ClientEngine` over real WebSockets: three
 accounts (two systems and a person), two devices each. Setup: B and C follow A, A makes a shared
 space with both and a DM with C, and shares one channel of its internal space with C (a guest).
-Then a seeded run of steps; each picks a device and an action:
+Then a seeded run of steps; every step checks stored scope/account digests against full
+visibility refolds in one SQLite snapshot, and picks a device and an action:
 
 - ops of every chat kind, chosen from what the device's own projection offers (like its UI):
   sends (replies, `system_only` asides, attachments with a real blob upload), edits, deletes and

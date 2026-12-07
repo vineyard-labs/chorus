@@ -1,0 +1,16 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"card_1\",\"kind\":\"card.set\",\"payload\":{\"of_type\":\"member\",\"of_id\":\"mem_kai\",\"card\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"n\":\"AAAAAAAAAAAAAAAA\",\"w\":[[\"HKK2DcUd8pUQXF1eHiIZEQ\",\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"]]}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "cards are never `w` envelopes (§3.5): a well-formed multi-audience card is bad_envelope",
+  "expect": {
+    "ok": false,
+    "failures": [
+      [
+        "card",
+        "bad_envelope"
+      ]
+    ]
+  },
+  "fn": "seal_op_check"
+}

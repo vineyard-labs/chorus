@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_june\",\"entity_id\":\"msg_1\",\"kind\":\"message.edit\",\"payload\":{\"entities\":[],\"message_id\":\"msg_1\",\"text\":\"Morning, all!\"},\"scope\":\"space:spc_lanterns\"}",
+    "{\"payload\":{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"text\":\"Morning\"}}"
+  ],
+  "description": "a creating op without an account_id is refused (bad_input): 3.3 binds the creating account, and a missing one would bind null instead of the item's creator",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_plan"
+}

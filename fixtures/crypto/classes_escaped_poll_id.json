@@ -1,0 +1,37 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"poll\":{\"options\":[{\"id\":\"a.b\",\"text\":\"Soup\"},{\"id\":\"c\",\"text\":\"Rice\"}]},\"text\":\"hi\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "a legal element id holding a dot (poll.rs accepts it) is sealed in place with the dot escaped in the wire path (a%2Eb), so the id is never renamed; an id without a reserved character keeps its exact path (ENCRYPTION 2.1)",
+  "expect": {
+    "plain": [
+      "authors",
+      "channel_id",
+      "poll.options.a%2Eb.id",
+      "poll.options.c.id"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "poll.options.a%2Eb.text",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "poll.options.c.text",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

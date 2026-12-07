@@ -180,15 +180,60 @@ pub fn after_op(conn: &Connection, op: &Op) -> anyhow::Result<()> {
 pub fn current(conn: &Connection, account: &str) -> anyhow::Result<Option<Current>> {
     let row = cached(conn, account)?;
     if let Some(row) = &row
-        && row.1 == front_seq(conn, account, None)?
-        && let Some(index) = decode(account, row)
+        && let Some(current) = current_cache_hit(conn, account, row)?
     {
-        return Ok(Some(index.current));
+        return Ok(Some(current));
     }
     if row.is_none() && !has_named_ops(conn, account)? {
         return Ok(None);
     }
     rebuild_account(conn, account)
+}
+
+/// The same answer as [`current`] with **zero writes**: the decoded cache row when it is current,
+/// `None` when the account has no named-front event, and otherwise the account's ops folded in
+/// memory.
+///
+/// A caller on a read handle must use this one: `Db::read()` sets `PRAGMA query_only = ON` (ACCESS.md
+/// §4.3, D-448), so [`current`]'s repair (`clear_account` deletes, then inserts) fails with
+/// `attempt to write a readonly database`. That is not only a cold-cache problem: purging an
+/// account's only `front.define` leaves `has_named_ops` true forever while `any_named` is false, so
+/// no cache row can ever be built for it and every repair would fail, permanently (Neon, ACCESS-0
+/// r2 finding 1).
+pub fn current_readonly(conn: &Connection, account: &str) -> anyhow::Result<Option<Current>> {
+    if let Some(row) = cached(conn, account)?
+        && let Some(current) = current_cache_hit(conn, account, &row)?
+    {
+        return Ok(Some(current));
+    }
+    let ops = account_ops(conn, account)?;
+    if !any_named(account, &ops) {
+        return Ok(None);
+    }
+    Ok(Some(Index::from_ops(account, &ops).current))
+}
+
+/// The cache row's `Current` when it is at the log's front seq and its projection decodes: the hit
+/// both [`current`] and [`current_readonly`] answer from.
+fn current_cache_hit(conn: &Connection, account: &str, row: &Cached) -> anyhow::Result<Option<Current>> {
+    if row.1 != front_seq(conn, account, None)? {
+        return Ok(None);
+    }
+    Ok(decode(account, row).map(|index| index.current))
+}
+
+/// Whether this account configured named fronts at all — the question [`current`] answers with
+/// `None`, without its repair. Rebuilding a stale cache writes, which an export's read-only
+/// snapshot can't do and must not try, so exports ask this instead (G3b).
+pub fn configured(conn: &Connection, account: &str) -> anyhow::Result<bool> {
+    Ok(any_named(account, &account_ops(conn, account)?))
+}
+
+/// A configured account has at least one named-front event its own log parses.
+pub(crate) fn any_named(account: &str, ops: &[Op]) -> bool {
+    ops.iter().any(|o| {
+        chorus_core::front_history::is_named_kind(&o.kind) && Event::from_op(account, o).ok().flatten().is_some()
+    })
 }
 
 /// The channel's selected front for an account (`authorship_front:<channel>`), Body when unset.
@@ -253,10 +298,7 @@ pub fn rebuild_account(conn: &Connection, account: &str) -> anyhow::Result<Optio
 
 fn rebuild_account_in(conn: &Connection, account: &str) -> anyhow::Result<Option<Current>> {
     let ops = account_ops(conn, account)?;
-    let configured = ops.iter().any(|o| {
-        chorus_core::front_history::is_named_kind(&o.kind) && Event::from_op(account, o).ok().flatten().is_some()
-    });
-    if !configured {
+    if !any_named(account, &ops) {
         clear_account(conn, account)?;
         return Ok(None);
     }

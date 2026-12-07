@@ -1,0 +1,11 @@
+{
+  "args": [
+    "　abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+  ],
+  "description": "a leading U+3000 is part of the first token, not whitespace to trim (ENCRYPTION 4.9)",
+  "expect": {
+    "error": true,
+    "message": "typo"
+  },
+  "fn": "seal_recovery_code_decode"
+}

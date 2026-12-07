@@ -1,0 +1,153 @@
+// The uploader must not retry what the server refused for good (a quota, a suspension): that file
+// is set aside with its reason, keeps its bytes, and the files behind it still go.
+
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const store = { uploads: [] as Upload[] };
+
+interface Upload {
+  hash: string;
+  blob: Blob;
+  mime: string;
+  account_id: string;
+  blocked?: { code: string; message: string; at: number };
+}
+
+const uploaded: string[] = [];
+
+vi.mock('./persist', () => ({
+  pendingBlobs: async () => store.uploads,
+  queueBlob: async () => {},
+  uploadedBlob: async (hash: string) => {
+    uploaded.push(hash);
+    store.uploads = store.uploads.filter((u) => u.hash !== hash);
+  },
+  blockBlob: async (hash: string, code: string, message: string, at: number) => {
+    const u = store.uploads.find((x) => x.hash === hash);
+    if (u) u.blocked = { code, message, at };
+  },
+  retryBlob: async (hash: string) => {
+    const u = store.uploads.find((x) => x.hash === hash);
+    if (u) delete u.blocked;
+  },
+  blockedBlobs: async () => store.uploads.filter((u) => u.blocked),
+  onBehalf: () => ({ owner: 'upload', store: '' }),
+  fenceHolds: async () => true,
+}));
+vi.mock('./blobs', () => ({ keepBlob: async () => {} }));
+vi.mock('./device', () => ({ apiBase: () => 'http://server/api/v1' }));
+
+const answers: Response[] = [];
+vi.mock('../http', () => ({
+  apiFetch: async () => {
+    const next = answers.shift();
+    if (!next) throw new Error('no answer left');
+    return next;
+  },
+  RateLimitedError: class RateLimitedError extends Error {},
+}));
+
+const { flushUploads } = await import('./uploads');
+const persist = await import('./persist');
+
+const file = (hash: string): Upload => ({ hash, blob: new Blob([new Uint8Array(4)]), mime: 'image/png', account_id: 'a' });
+const device = { account_id: 'a', session: 'token' } as never;
+const refusal = (status: number, code: string, message: string) =>
+  new Response(JSON.stringify({ error: { code, message, retry: false } }), { status });
+
+beforeEach(() => {
+  store.uploads = [];
+  answers.length = 0;
+  uploaded.length = 0;
+});
+
+describe('uploads the server refuses for good', () => {
+  it('are set aside with the reason and do not hold up the files behind them', async () => {
+    const big = file('a'.repeat(64));
+    const small = file('b'.repeat(64));
+    store.uploads = [big, small];
+    // the big one: HEAD says start a new upload, the PUT is refused by quota
+    answers.push(new Response(null, { status: 404 }), refusal(507, 'quota', 'over quota'));
+    // the small one, behind it: HEAD then a completed PUT
+    answers.push(new Response(null, { status: 404 }), new Response(null, { status: 201 }));
+
+    await flushUploads(device);
+
+    expect(big.blocked?.code).toBe('quota');
+    expect(big.blocked?.message).toBe('over quota');
+    expect(small.blocked).toBeUndefined();
+    expect(uploaded).toEqual([small.hash]); // the file behind it really went
+    expect(answers).toHaveLength(0); // and every answer it needed was used
+  });
+
+  it('are not sent again until the person retries them', async () => {
+    const one = file('c'.repeat(64));
+    one.blocked = { code: 'quota', message: 'over quota', at: 1 };
+    store.uploads = [one];
+
+    await flushUploads(device);
+    expect(answers).toHaveLength(0); // nothing was asked of the server
+
+    await persist.retryBlob(one.hash, persist.onBehalf('upload'));
+    answers.push(new Response(null, { status: 404 }), new Response(null, { status: 201 }));
+    await flushUploads(device);
+    expect(one.blocked).toBeUndefined();
+  });
+
+  it('a 409 is a race with another tab, not a refusal: it is retried, not set aside', async () => {
+    const one = file('d'.repeat(64));
+    store.uploads = [one];
+    answers.push(new Response(null, { status: 404 }), new Response(JSON.stringify({ error: { code: 'conflict', retry: false } }), { status: 409 }));
+
+    await flushUploads(device);
+    expect(one.blocked).toBeUndefined();
+    expect(uploaded).toEqual([]); // the 409 was not a completion
+
+    // and the queue really retries it: the next flush sends the bytes and finishes
+    answers.push(new Response(null, { status: 404 }), new Response(null, { status: 201 }));
+    await flushUploads(device);
+    expect(uploaded).toEqual([one.hash]);
+    expect(answers).toHaveLength(0);
+  });
+
+  it('a quota HEAD without a body is set aside and the queue moves on', async () => {
+    const refused = file('a'.repeat(64));
+    const next = file('b'.repeat(64));
+    store.uploads = [refused, next];
+    // a HEAD carries no body: the status alone says the quota refused it, and it is already dropped
+    answers.push(new Response(null, { status: 507 }), new Response(null, { status: 404 }), new Response(null, { status: 201 }));
+
+    await flushUploads(device);
+
+    expect(refused.blocked?.code).toBe('quota');
+    expect(next.blocked).toBeUndefined();
+    expect(uploaded).toEqual([next.hash]); // the file behind it went in the same pass
+    expect(answers).toHaveLength(0);
+  });
+
+  it('a refused HEAD is set aside with its reason, not counted as uploaded', async () => {
+    const one = file('f'.repeat(64));
+    store.uploads = [one];
+    answers.push(refusal(403, 'suspended', 'suspended'));
+
+    await flushUploads(device);
+
+    expect(one.blocked?.code).toBe('suspended');
+    expect(uploaded).toEqual([]); // nothing was finalized
+    expect(answers).toHaveLength(0);
+  });
+
+  it('is not finished while the server reports an offset at the end it never stored', async () => {
+    // the crash a HEAD can meet: the row reached the size, the part was never promoted, so 206 with
+    // the end as the offset means "start again", not "done"
+    const one = { hash: 'e'.repeat(64), blob: new Blob([new Uint8Array(8)]), mime: 'image/png', account_id: 'a' };
+    store.uploads = [one];
+    answers.push(new Response(null, { status: 206, headers: { 'upload-offset': '8' } }), new Response(null, { status: 201 }));
+
+    await flushUploads(device);
+
+    expect(uploaded).toEqual([one.hash]); // only after the whole file was sent
+    expect(answers).toHaveLength(0); // the PUT happened
+    expect(store.uploads).toHaveLength(0);
+  });
+});

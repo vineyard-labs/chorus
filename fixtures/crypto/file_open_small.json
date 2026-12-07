@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"blob\":\"Q0hGMQcHBwcHBwcYkhI20R-JHGJY2uVqlLizT3BKpbtjwPEjusv_cRuXLE3rdDB3dK_muDesCqrXJ6o\",\"file_key\":\"ERERERERERERERERERERERERERERERERERERERERERE\",\"thumb\":false}"
+  ],
+  "description": "opening the 10-byte file",
+  "expect": "aGVsbG8gZmlsZQ",
+  "fn": "seal_file_open"
+}

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"n\":\"AAAAAAAAAAAAAAé\"}"
+  ],
+  "description": "Fifteen characters of nonce text are sixteen UTF-8 bytes, the length of 12: the length passes and the alphabet refuses the two-byte character (bad_base64), as core judges it (laneB F5, Astra 5)",
+  "expect": {
+    "error": true,
+    "message": "bad_base64"
+  },
+  "fn": "seal_envelope_check"
+}

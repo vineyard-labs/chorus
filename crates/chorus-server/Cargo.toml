@@ -11,6 +11,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+bytes = { version = "=1.12.1" }
 aes-gcm = "0.10"
 aws-lc-rs = "1.18.1"
 anyhow = "1.0.104"
@@ -42,16 +43,21 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 include_dir = { version = "0.7", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.5", features = ["fs"] }
+rustix = { version = "1.1.5", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
+winapi-util = "=0.1.11"
 windows-service = "0.8"
+windows-permissions = "=0.2.4"
+winsafe = { version = "=0.0.29", features = ["advapi"] }
 
 [features]
 # Chorus Home's Windows download (D-071): the web app (web/dist) travels inside the program
 home-bundle = ["dep:include_dir"]
 
 [dev-dependencies]
+# the access reference evaluator, for the differential and damaged suites only (ACCESS.md §6)
+chorus-core = { path = "../chorus-core", features = ["access-reference"] }
 proptest = "1"
 reqwest = { version = "0.13.5", features = ["json"] }
 tokio-tungstenite = "0.30.0"

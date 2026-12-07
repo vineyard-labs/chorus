@@ -1,0 +1,46 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"pst_1\",\"kind\":\"post.edit\",\"payload\":{\"cw\":null,\"entities\":[],\"keys\":{\"kid_item\":[[\"kid_audience\",\"wrap2\"]]},\"mentions\":[],\"mood\":null,\"post_id\":\"pst_1\",\"tags\":[],\"text\":\"Sun through the blinds, again.\",\"title\":\"A morning\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic post.edit op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "keys",
+      "mentions",
+      "post_id"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "cw",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "mood",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "tags",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "title",
+        "rule": "item"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

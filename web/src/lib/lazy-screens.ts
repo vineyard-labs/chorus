@@ -12,6 +12,7 @@ export const screens = {
   newChat: () => import('./ui/NewChat.svelte'),
   channelEditor: () => import('./ui/ChannelEditor.svelte'),
   chatFolders: () => import('./ui/ChatFolders.svelte'),
+  trash: () => import('./ui/Trash.svelte'),
 };
 
 /**

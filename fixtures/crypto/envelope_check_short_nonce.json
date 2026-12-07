@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"oaGhoaGhoaGhoaE\"}"
+  ],
+  "description": "an 11-byte nonce is malformed",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_envelope_check"
+}

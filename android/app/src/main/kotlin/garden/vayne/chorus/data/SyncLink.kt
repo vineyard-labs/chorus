@@ -26,6 +26,10 @@ object SyncLink {
         val failures: Int = 0,
         /** The app is in front or a sync work holds a lease. */
         val wanted: Boolean = false,
+        /** Core refused a frame of a socket (D-488 phase 2C): until a page or `caught` is accepted again, a
+         * welcome resets neither the backoff nor the failures, so a server that keeps sending what this phone
+         * refuses isn't asked every second (the web's `streamRefused`). */
+        val refused: Boolean = false,
     ) {
         /** Live on [socket]: only then may a frame from it say we are caught up. */
         fun liveOn(socket: Long): Boolean = status == Status.Live && this.socket == socket
@@ -45,6 +49,11 @@ object SyncLink {
         data object RetryDue : Event
         data class Welcome(val socket: Long) : Event
         data class Unauthenticated(val socket: Long) : Event
+        /** Core refused a frame of [socket] (`onFrameRecords`): nothing of it was applied, and it refuses every
+         * later frame of that socket until the next connect. */
+        data class Refused(val socket: Long) : Event
+        /** Core accepted a page or a `caught` of [socket]. */
+        data class Accepted(val socket: Long) : Event
         data class Dropped(val socket: Long) : Event
         data class RenewalDone(val result: Renewal) : Event
         data object StorageFailed : Event
@@ -74,7 +83,7 @@ object SyncLink {
                     e.signedOut -> Status.SignedOut
                     else -> Status.Offline
                 }
-                val next = closed.copy(status = status, renewing = false, backoff = FIRST_BACKOFF, failures = 0)
+                val next = closed.copy(status = status, renewing = false, backoff = FIRST_BACKOFF, failures = 0, refused = false)
                 open(next, effects + Effect.CancelRetry)
             }
         }
@@ -91,7 +100,17 @@ object SyncLink {
         Event.RetryDue -> if (!connectable(s)) Step(s) else open(s, emptyList())
         is Event.Welcome ->
             if (s.socket != e.socket || s.status != Status.Connecting && s.status != Status.Live) Step(s)
+            else if (s.refused) Step(s.copy(status = Status.Live))
             else Step(s.copy(status = Status.Live, failures = 0, backoff = FIRST_BACKOFF))
+        // close it and connect again after the backoff; the hello resumes from the saved cursor
+        is Event.Refused ->
+            if (s.socket != e.socket) Step(s)
+            else {
+                val (closed, effects) = drop(s, "refused frame")
+                retry(closed.copy(status = Status.Offline, failures = s.failures + 1, refused = true), effects)
+            }
+        // the next welcome resets the backoff again
+        is Event.Accepted -> if (s.socket != e.socket) Step(s) else Step(s.copy(refused = false, failures = 0))
         is Event.Unauthenticated ->
             if (s.socket != e.socket || s.renewing) Step(s)
             else {

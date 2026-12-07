@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"blob\":\"!\",\"file_key\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"thumb\":null}"
+  ],
+  "description": "The thumbnail flag is checked before the blob is decoded.",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_file_open"
+}

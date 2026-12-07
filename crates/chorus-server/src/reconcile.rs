@@ -16,6 +16,7 @@ pub const WINDOW_MS: i64 = 7 * 86_400_000;
 
 /// Open the window (called by a restore, on the restored copy).
 pub fn start(conn: &Connection, now: i64) -> anyhow::Result<()> {
+    crate::digests::clear(conn)?;
     conn.execute("DELETE FROM server_meta WHERE key LIKE 'reconciled:%'", [])?;
     db::set_meta(conn, "restore_open", "1")?;
     db::set_meta(conn, "restore_at", &now.to_string())?;

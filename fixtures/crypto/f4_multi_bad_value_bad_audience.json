@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"\",\"audiences\":[{\"key\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"wrap_nonce\":\"!\"}],\"content_key\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"nonce\":\"AAAAAAAAAAAAAAAA\",\"value\":1.5}"
+  ],
+  "description": "The value is checked before an audience nonce is decoded.",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_seal_multi"
+}

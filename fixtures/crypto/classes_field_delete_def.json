@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"fld_role\",\"kind\":\"field.delete_def\",\"payload\":{},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic field.delete_def op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

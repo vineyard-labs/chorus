@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"kmac\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"revoked\":true,\"ring\":\"QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD\",\"root\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"tag\":\"TxgOGIIjTbY3E4XG3aeM4bYr4s7zcrjl3S8zWrMIgjQ\",\"token_id\":\"tok_1\"}"
+  ],
+  "description": "flipping revoked changes the byte in the MAC: false",
+  "expect": false,
+  "fn": "seal_token_mac_check"
+}

@@ -1,0 +1,40 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"acc_vayne\",\"kind\":\"system.set\",\"payload\":{\"color\":\"#7A5C3E\",\"description\":\"A body of three.\",\"description_entities\":[{\"length\":3,\"offset\":0,\"type\":\"bold\"}],\"name\":\"The Lanterns\",\"tag\":\"TL\",\"terminology\":{\"fronting\":\"Fronting\"},\"timezone\":\"Europe/London\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic system.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "color",
+      "timezone"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "description",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "description_entities",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "name",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "tag",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "terminology",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

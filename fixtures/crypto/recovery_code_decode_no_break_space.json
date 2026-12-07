@@ -1,0 +1,11 @@
+{
+  "args": [
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+  ],
+  "description": "a no-break space is part of a token, so that token is not a word",
+  "expect": {
+    "error": true,
+    "message": "typo"
+  },
+  "fn": "seal_recovery_code_decode"
+}

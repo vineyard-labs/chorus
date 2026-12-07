@@ -1,0 +1,114 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_destination\",\"entity_id\":\"copy_destination\",\"kind\":\"message.forward\",\"payload\":{\"attachments\":[\"original-id\"],\"authors\":[\"writer\",\"other\"],\"channel_id\":\"ch1\",\"forward_of_id\":\"old\",\"forward_snapshot\":[{\"attachments\":[{\"account_id\":\"acc_e\",\"blob_hash\":\"he\",\"filename\":{\"$s\":1,\"c\":\"24NFOaoYwzu-CqU_CFufBuv7lAZVitI8n8x8ETMPtRMrOvZHq6k2Dc8We5ajZrbP\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"IiIiIiIiIiIiIiIi\"},\"id\":\"forwarded-a\",\"size\":11},{\"account_id\":\"acc_f\",\"blob_hash\":\"hf\",\"file_key\":{\"$s\":1,\"c\":\"FtzD4MIv-Qqz0MGyPh9ZFGmqsLT9eIOtZT0ddy2_D0wckK-QZvUHfbruwGBoYjMh83b7J2Esz6Ozd4UejREzBA\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"JCQkJCQkJCQkJCQk\"},\"filename\":{\"$s\":1,\"c\":\"LudkzcSVifhdq2K5fFFXovb1F_udWSJQX1OgBzTffidpP8K1fG538RTzmWc4DtvG\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"IyMjIyMjIyMjIyMj\"},\"id\":\"0\",\"size\":12,\"thumb_blob_hash\":\"tf\"}],\"authors\":[\"source\"],\"message_id\":\"old\",\"occurred_at\":13},{\"authors\":[],\"message_id\":\"unused-f\",\"occurred_at\":15}],\"quote\":{\"attachments\":[{\"account_id\":\"acc_a\",\"blob_hash\":\"ha\",\"filename\":{\"$s\":1,\"c\":\"5HDtOSWOB718-m9Ba8C96EMMjcF5HeAd0j69Y06dD5si3eCXBSUcu1dzFfAsGSci\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"Hh4eHh4eHh4eHh4e\"},\"id\":\"quoted\",\"size\":7},{\"account_id\":\"acc_b\",\"blob_hash\":\"hb\",\"filename\":{\"$s\":1,\"c\":\"lXT__Phj8IJzip-Vk09KhcRWV_I-_MDfscYSY7EFCrau8peR4MzKmSNuNXEvvlkJ\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"Hx8fHx8fHx8fHx8f\"},\"id\":\"0\",\"size\":8,\"thumb_blob_hash\":\"tb\"}],\"items\":[{\"authors\":[\"unused\"],\"message_id\":\"unused-q\",\"occurred_at\":3},{\"attachments\":[{\"account_id\":\"acc_c\",\"blob_hash\":\"hc\",\"filename\":{\"$s\":1,\"c\":\"tmp8mcXeYAAYJw3LaOAJH2acI_2RzTnvsw4xHiC1bIVdR5l1I7iBHVG6n8DOnX-0\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"ICAgICAgICAgICAg\"},\"id\":\"0\",\"size\":9,\"thumb_blob_hash\":\"tc\"},{\"account_id\":\"acc_d\",\"blob_hash\":\"hd\",\"filename\":{\"$s\":1,\"c\":\"LVEqALH-J_0NEbQVWMdjCjIXRUkCEok1wZiSFx3OuPqco7kZJA5oXHYaUjuikYB9\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"ISEhISEhISEhISEh\"},\"id\":\"quoted-item\",\"size\":10}],\"authors\":[\"quote-author\"],\"message_id\":\"q-item\",\"occurred_at\":11}],\"message_id\":\"q-root\"}},\"scope\":\"space:s1\"}",
+    "",
+    "{\"space\":[\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\"]}"
+  ],
+  "description": "Independently sealed copy vectors for top-level quotes, quote items and forwards, with distinct attachment rows at each location.",
+  "expect": {
+    "ok": true,
+    "op": {
+      "kind": "message.forward",
+      "scope": "space:s1",
+      "entity_id": "copy_destination",
+      "account_id": "acc_destination",
+      "payload": {
+        "channel_id": "ch1",
+        "authors": [
+          "writer",
+          "other"
+        ],
+        "attachments": [
+          "original-id"
+        ],
+        "quote": {
+          "message_id": "q-root",
+          "attachments": [
+            {
+              "id": "quoted",
+              "account_id": "acc_a",
+              "blob_hash": "ha",
+              "size": 7,
+              "filename": "one.jpeg"
+            },
+            {
+              "id": "0",
+              "account_id": "acc_b",
+              "blob_hash": "hb",
+              "thumb_blob_hash": "tb",
+              "size": 8,
+              "filename": "two.png"
+            }
+          ],
+          "items": [
+            {
+              "message_id": "unused-q",
+              "authors": [
+                "unused"
+              ],
+              "occurred_at": 3
+            },
+            {
+              "message_id": "q-item",
+              "authors": [
+                "quote-author"
+              ],
+              "occurred_at": 11,
+              "attachments": [
+                {
+                  "id": "0",
+                  "account_id": "acc_c",
+                  "blob_hash": "hc",
+                  "thumb_blob_hash": "tc",
+                  "size": 9,
+                  "filename": "three.webp"
+                },
+                {
+                  "id": "quoted-item",
+                  "account_id": "acc_d",
+                  "blob_hash": "hd",
+                  "size": 10,
+                  "filename": "four.png"
+                }
+              ]
+            }
+          ]
+        },
+        "forward_of_id": "old",
+        "forward_snapshot": [
+          {
+            "message_id": "old",
+            "authors": [
+              "source"
+            ],
+            "occurred_at": 13,
+            "attachments": [
+              {
+                "id": "forwarded-a",
+                "account_id": "acc_e",
+                "blob_hash": "he",
+                "size": 11,
+                "filename": "five.png"
+              },
+              {
+                "id": "0",
+                "account_id": "acc_f",
+                "blob_hash": "hf",
+                "thumb_blob_hash": "tf",
+                "size": 12,
+                "filename": "six.jpeg",
+                "file_key": "c3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3M"
+              }
+            ]
+          },
+          {
+            "message_id": "unused-f",
+            "authors": [],
+            "occurred_at": 15
+          }
+        ]
+      }
+    }
+  },
+  "fn": "seal_op_open"
+}

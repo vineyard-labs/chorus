@@ -20,6 +20,22 @@ use crate::{ingest, oplog};
 
 /// Re-project everything `o` touches. Runs inside the ingest transaction.
 pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    let rebuilding = REBUILDING.with(|r| r.get());
+    if !rebuilding {
+        crate::digests::before_project(conn, o)?;
+    }
+    project_insert(conn, o)?;
+    if !rebuilding {
+        // ACCESS-0 (D-448): bump the identity cache's invalidation counters for this op, in its own
+        // transaction, right after its rows land. A rebuild replays the counters from the log
+        // instead (they are derived, and the generation token changes at its end).
+        crate::identity_load::after_project(conn, o)?;
+        crate::digests::after_project(conn, o)?;
+    }
+    Ok(())
+}
+
+fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let Ok(Known::Yes(spec)) = op::validate(o) else {
         if o.kind.starts_with("front.") && !REBUILDING.with(|r| r.get()) {
             crate::fronts::after_op(conn, o)?;
@@ -43,6 +59,12 @@ pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     }?;
     if o.kind.starts_with("front.") && !REBUILDING.with(|r| r.get()) {
         crate::fronts::after_op(conn, o)?;
+    }
+    // A channel can arrive after an account override named it (an offline device's order): the
+    // override granted nothing while the channel was unknown (`refresh_guest` needs the row), so
+    // ask each account it names again now.
+    if o.kind == "channel.create" {
+        refresh_channel_guests(conn, o.entity().unwrap_or(""))?;
     }
     Ok(())
 }
@@ -263,7 +285,7 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
     let fresh = ops.len() == 1;
     // the op that made the row: its create (a set written with an earlier clock must not move
     // `created_at` or the owner), or the earliest op for tables that have no create
-    let creates = |o: &&Op| op::spec(&o.kind).is_some_and(|s| matches!(s.action, Action::Create | Action::Append));
+    let creates = |o: &&Op| op::creates(o);
     let first = ops
         .iter()
         .filter(creates)
@@ -282,6 +304,13 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
         }
         if table == "space" {
             vals.insert("owner_account_id".into(), Value::from(f.account_id.clone()));
+            // `space.roles` can only be written by `space.set_roles`; carry its winner's clock and
+            // op id beside the value the fold chose, so the live projector can compare without
+            // reading the log (see `special`, and migration 0028 for the columns).
+            if let Some(w) = winner_of(&ops, "space.set_roles") {
+                vals.insert("roles_hlc".into(), Value::String(w.hlc.to_string()));
+                vals.insert("roles_op".into(), Value::String(w.id.clone()));
+            }
         }
         if matches!(table, "message" | "post") {
             vals.insert("device_id".into(), Value::from(f.device_id.clone()));
@@ -332,6 +361,15 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
 fn write(conn: &Connection, p: &Prepared) -> anyhow::Result<()> {
     let Prepared { table, id, fields, names, values, fresh, first_scope, revisions, message_rows } = p;
     let (table, id, fresh) = (table.as_str(), id.as_str(), *fresh);
+    let renamed;
+    let values = if table == "custom_emoji"
+        && let Some(v) = emoji_name_in_force(conn, id, names, values)?
+    {
+        renamed = v;
+        &renamed
+    } else {
+        values
+    };
     let old_thread_parent = if table == "channel" { thread_parent(conn, id)? } else { None };
     match table {
         // one row per account, keyed by it
@@ -383,6 +421,60 @@ fn write(conn: &Connection, p: &Prepared) -> anyhow::Result<()> {
     Ok(())
 }
 
+thread_local! {
+    /// D-485: emoji renamed by [`emoji_name_in_force`] since the last [`take_emoji_renames`]
+    /// (never during a rebuild), as (id, name).
+    static EMOJI_RENAMES: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// D-485 (answers Q60): two live emoji never share a name (`custom_emoji_name`), but the name rule
+/// is G8 and live-only (`ACCESS.md` §2.2), so a restore replay may bring back an emoji whose name a
+/// live one took meanwhile. The projection stores it under the first free `name_2`, `name_3`, …
+/// ([`chorus_core::emoji::suffixed`]): the row the server received first keeps the name, because
+/// rows are written in the log's order. Outside a rebuild the rename is reported
+/// ([`take_emoji_renames`]) and ingest records it as a server `emoji.set` in the same transaction,
+/// so every replica that folds the log (web, Android, an export, a rebuild) has the same name.
+/// `None`: the row keeps the name it folded to.
+fn emoji_name_in_force(
+    conn: &Connection,
+    id: &str,
+    names: &[String],
+    values: &[Sql],
+) -> anyhow::Result<Option<Vec<Sql>>> {
+    let Some(at) = names.iter().position(|n| n == "name") else { return Ok(None) };
+    let Sql::Text(name) = &values[at] else { return Ok(None) };
+    let deleted = match names.iter().position(|n| n == "deleted_at") {
+        Some(i) => !matches!(values[i], Sql::Null),
+        None => conn
+            .prepare_cached("SELECT deleted_at IS NOT NULL FROM custom_emoji WHERE id = ?1")?
+            .query_row([id], |r| r.get::<_, bool>(0))
+            .optional()?
+            .unwrap_or(false),
+    };
+    if deleted {
+        return Ok(None); // a retired name is not held (the unique index is over live rows)
+    }
+    let held: std::collections::HashSet<String> = conn
+        .prepare_cached("SELECT name FROM custom_emoji WHERE deleted_at IS NULL AND name IS NOT NULL AND id <> ?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    if !held.contains(name) {
+        return Ok(None);
+    }
+    let free = chorus_core::emoji::suffixed(name, |n| held.contains(n));
+    if !REBUILDING.with(std::cell::Cell::get) {
+        EMOJI_RENAMES.with(|r| r.borrow_mut().push((id.to_string(), free.clone())));
+    }
+    let mut out = values.to_vec();
+    out[at] = Sql::Text(free);
+    Ok(Some(out))
+}
+
+/// D-485: the emoji the projection renamed since the last call ([`emoji_name_in_force`]).
+pub(crate) fn take_emoji_renames() -> Vec<(String, String)> {
+    EMOJI_RENAMES.with(|r| std::mem::take(&mut *r.borrow_mut()))
+}
+
 /// `message_revision` / `post_revision`: every version of an edited item (DATA_MODEL §3,
 /// `GET /messages/{id}/revisions`). Unedited items have none; their row is their one version.
 fn write_revisions(
@@ -430,15 +522,9 @@ fn write_revisions(
     Ok(())
 }
 
+/// One hop through the single ancestry module (D-443): the parent message id of a thread channel.
 fn thread_parent(conn: &Connection, channel_id: &str) -> anyhow::Result<Option<String>> {
-    Ok(query_cached(
-        conn,
-        "SELECT parent_message_id FROM channel WHERE id = ?1 AND kind = 'thread'",
-        [channel_id],
-        |r| r.get(0),
-    )
-    .optional()?
-    .flatten())
+    Ok(crate::ancestry::thread_parent_id(conn, channel_id)?)
 }
 
 /// A thread is a channel, and its parent message keeps a reverse pointer for read APIs. Refresh
@@ -846,6 +932,24 @@ fn element_set(conn: &Connection, table: &str, o: &Op) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// After a channel is created, every account-target override on it is asked whether it now makes
+/// that account a guest: `perms::refresh_guest` joins `channel_permission` to `channel`, so an
+/// override that arrived while the channel was unknown could grant nothing, and nothing else asked
+/// again.
+fn refresh_channel_guests(conn: &Connection, channel: &str) -> anyhow::Result<()> {
+    let space: Option<Option<String>> =
+        query_cached(conn, "SELECT space_id FROM channel WHERE id = ?1", [channel], |r| r.get(0)).optional()?;
+    let Some(Some(space)) = space else { return Ok(()) };
+    let accounts: Vec<String> = conn
+        .prepare_cached("SELECT target_id FROM channel_permission WHERE channel_id = ?1 AND target_type = 'account'")?
+        .query_map([channel], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for account in accounts {
+        crate::perms::refresh_guest(conn, &account, &space)?;
+    }
+    Ok(())
+}
+
 /// Space membership grants scope access — but only when the op's author may manage the space
 /// (its owner, or the account joining a DM/space it created itself). Access ends when the owner
 /// removes someone, or when someone leaves a shared space or DM themselves (M6.2); nobody loses
@@ -1227,6 +1331,34 @@ pub(crate) fn repair_review_resolutions(conn: &Connection) -> anyhow::Result<()>
 
 // ─── special kinds ───────────────────────────────────────────────────────────
 
+/// Whether `o` is the write a fold keeps for one special field, judged against the winner already
+/// stored on the projected row (`sql` selects that row's `(<field>_hlc, <field>_op)`). The core's
+/// rule: `model::dedupe` applies the ops ascending by (hlc, id) and `lww::Clocks::wins` is a strict
+/// `>`, so the greatest HLC wins and an equal HLC goes to the smallest op id. The stored clock is
+/// parsed and compared as a clock, not as text, so the decision is in the core's terms; a row with
+/// no recorded winner (a default value, or one written before 0028's backfill) loses to any write.
+fn lww_beats(conn: &Connection, sql: &str, key: impl rusqlite::Params, o: &Op) -> anyhow::Result<bool> {
+    let stored: Option<(Option<String>, Option<String>)> =
+        conn.prepare_cached(sql)?.query_row(key, |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((Some(hlc), Some(id))) = stored else { return Ok(true) };
+    let cur: chorus_core::hlc::Hlc =
+        hlc.parse().map_err(|e| anyhow::anyhow!("stored winner clock {hlc:?} is not an HLC: {e}"))?;
+    Ok(o.hlc > cur || (o.hlc == cur && o.id.as_str() < id.as_str()))
+}
+
+/// The op a fold keeps for one kind's field: the greatest HLC, and the smallest id on an equal
+/// HLC. Used where a row is re-projected from the log ([`prepare`]) so the pair it stores is the
+/// one the live projector would have reached.
+fn winner_of<'a>(ops: &'a [Op], kind: &str) -> Option<&'a Op> {
+    let mut best: Option<&Op> = None;
+    for o in ops.iter().filter(|o| o.kind == kind) {
+        if best.is_none_or(|b| o.hlc > b.hlc || (o.hlc == b.hlc && o.id < b.id)) {
+            best = Some(o);
+        }
+    }
+    best
+}
+
 fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let p = |k: &str| o.payload.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match o.kind.as_str() {
@@ -1430,20 +1562,54 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             )?;
             Ok(())
         }
+        // A role assignment, a role definition and a highlight's sort key are per-field LWW in the
+        // core model, decided by (HLC, op id) and not by arrival: `model::dedupe` applies the ops
+        // ascending by (hlc, id) and `lww::Clocks::wins` is a strict `>`, so the greatest HLC wins
+        // and an equal HLC goes to the SMALLEST op id (Astra's finding: an equal-clock role denial
+        // with the smaller id lost to a grant that happened to arrive first, so a rename's refold
+        // widened access). The winner's clock and id are on the projected row (migration 0028),
+        // so this reads one row and never scans the log.
         "space.set_role" => {
-            exec(
+            if lww_beats(
                 conn,
-                "UPDATE space_member SET role = ?3 WHERE space_id = ?1 AND account_id = ?2",
-                params![o.entity(), p("account_id"), p("role")],
-            )?;
+                "SELECT role_hlc, role_op FROM space_member WHERE space_id = ?1 AND account_id = ?2",
+                params![o.entity().unwrap_or(""), p("account_id")],
+                o,
+            )? {
+                // `INSERT .. ON CONFLICT`, not an UPDATE: the assignment can arrive before the
+                // `space.join` it belongs to (an offline device), and an UPDATE with no row lost it
+                // until a later op rewrote the role. The placeholder is not a member (`joined_hlc`
+                // stays NULL, so `is_present` is 0) and grants no `scope_access`; the join fills the
+                // same row in, and `element_set` only writes the clock columns, so the role stays.
+                exec(
+                    conn,
+                    "INSERT INTO space_member (space_id, account_id, role, role_hlc, role_op)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(space_id, account_id) DO UPDATE SET
+                       role = excluded.role, role_hlc = excluded.role_hlc, role_op = excluded.role_op",
+                    params![o.entity().unwrap_or(""), p("account_id"), p("role"), o.hlc.to_string(), o.id],
+                )?;
+            }
             Ok(())
         }
         "space.set_roles" => {
-            exec(
+            if lww_beats(
                 conn,
-                "UPDATE space SET roles = ?2 WHERE id = ?1",
-                params![o.entity(), o.payload.get("roles").cloned().unwrap_or_default().to_string()],
-            )?;
+                "SELECT roles_hlc, roles_op FROM space WHERE id = ?1",
+                params![o.entity().unwrap_or("")],
+                o,
+            )? {
+                exec(
+                    conn,
+                    "UPDATE space SET roles = ?2, roles_hlc = ?3, roles_op = ?4 WHERE id = ?1",
+                    params![
+                        o.entity(),
+                        o.payload.get("roles").cloned().unwrap_or_default().to_string(),
+                        o.hlc.to_string(),
+                        o.id
+                    ],
+                )?;
+            }
             Ok(())
         }
         "front.review_resolve" => {
@@ -1453,12 +1619,26 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             Ok(())
         }
         "read.mark" | "read.set" => read_state(conn, o),
+        // LWW per (profile, post) in the core model; only a reorder, never a visibility input, but
+        // the same rule and the same stored winner as the two above.
         "highlight.reorder" => {
-            exec(
+            if lww_beats(
                 conn,
-                "UPDATE highlight SET sort_key = ?3 WHERE profile_member_id = ?1 AND post_id = ?2",
-                params![p("profile_member_id"), p("post_id"), p("sort_key")],
-            )?;
+                "SELECT sort_hlc, sort_op FROM highlight WHERE profile_member_id = ?1 AND post_id = ?2",
+                params![p("profile_member_id"), p("post_id")],
+                o,
+            )? {
+                // Same placeholder rule as a role: a reorder can arrive before its
+                // `highlight.add`, and an UPDATE with no row lost the sort key.
+                exec(
+                    conn,
+                    "INSERT INTO highlight (profile_member_id, post_id, sort_key, sort_hlc, sort_op)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(profile_member_id, post_id) DO UPDATE SET
+                       sort_key = excluded.sort_key, sort_hlc = excluded.sort_hlc, sort_op = excluded.sort_op",
+                    params![p("profile_member_id"), p("post_id"), p("sort_key"), o.hlc.to_string(), o.id],
+                )?;
+            }
             Ok(())
         }
         _ => Ok(()),
@@ -1602,9 +1782,12 @@ fn read_state_scan(
 /// Derived tables that may also hold rows no op can rebuild (legacy post history whose source
 /// ops are gone, D-107): a rebuild keeps them, and `post_history::write` drops them only once a
 /// complete reconstruction from the log replaces them.
-const RETAINED: &[&str] = &["post_revision"];
+pub(crate) const RETAINED: &[&str] = &["post_revision"];
 
 pub(crate) const DERIVED: &[&str] = &[
+    "scope_digest",
+    // ACCESS-0 (D-448): the projector's invalidation counters, rebuilt empty (a cache may be cold).
+    "identity_cache",
     "system",
     "member",
     "member_group",
@@ -1695,7 +1878,7 @@ fn prepare_single(
     o: &Op,
 ) -> anyhow::Result<Option<Option<Prepared>>> {
     let Ok(Known::Yes(spec)) = op::validate(o) else { return Ok(None) };
-    if !matches!(spec.action, Action::Create | Action::Append) {
+    if !op::creates(o) {
         return Ok(None);
     }
     let Some(cols) = columns.get(spec.table) else { return Ok(None) };
@@ -1815,9 +1998,11 @@ pub fn rebuild_swap_timed(
         }
         // everything no projection derives, copied as it is (in one pass, through the source's
         // connection, which holds the lock)
+        /// `(table, source row count)` per copied table, and `server_meta`'s keys for the swap check.
+        type CopiedRows = (Vec<(String, i64)>, Vec<String>);
         src.execute("ATTACH DATABASE ?1 AS fresh", [fresh.to_string_lossy().as_ref()])?;
         src.execute_batch("PRAGMA fresh.journal_mode = OFF; PRAGMA fresh.synchronous = OFF")?;
-        let copied = (|| -> anyhow::Result<Vec<(String, i64)>> {
+        let copied = (|| -> anyhow::Result<CopiedRows> {
             let tables: Vec<(String, String)> = src
                 .prepare("SELECT name, coalesce(sql, '') FROM fresh.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1828,6 +2013,7 @@ pub fn rebuild_swap_timed(
                 .map(|(n, _)| n.as_str())
                 .collect();
             let mut counts = Vec::new();
+            let mut meta_keys: Vec<String> = Vec::new();
             // the rows held their CHECKs in the source; checking each op's JSON again is most of
             // a copy's work
             src.execute_batch("PRAGMA ignore_check_constraints = ON; BEGIN")?;
@@ -1850,16 +2036,25 @@ pub fn rebuild_swap_timed(
                 )?;
                 let n: i64 = src.query_row(&format!("SELECT count(*) FROM main.\"{name}\""), [], |r| r.get(0))?;
                 counts.push((name.clone(), n));
+                if name == "server_meta" {
+                    // the check below runs on the fresh file alone: record the source's keys here,
+                    // while it is still attached (a lost key must fail the swap, a gained one — the
+                    // rotated generation token — must not)
+                    meta_keys = src
+                        .prepare("SELECT key FROM main.server_meta")?
+                        .query_map([], |r| r.get(0))?
+                        .collect::<Result<_, _>>()?;
+                }
             }
             src.execute_batch("COMMIT")?;
-            Ok(counts)
+            Ok((counts, meta_keys))
         })();
         if copied.is_err() && !src.is_autocommit() {
             let _ = src.execute_batch("ROLLBACK");
         }
         src.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
         src.execute_batch("DETACH DATABASE fresh")?;
-        let copied = copied?;
+        let (copied, meta_keys) = copied?;
         time("(copy the log and server tables)", t.elapsed());
         let n = {
             let mut out = Connection::open(&fresh)?;
@@ -1878,14 +2073,7 @@ pub fn rebuild_swap_timed(
             let t = std::time::Instant::now();
             let check: String = out.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
             ensure!(check == "ok", "the rebuilt database fails its check: {check}");
-            for (name, want) in &copied {
-                // a complete reconstruction legitimately replaces retained rows
-                if RETAINED.contains(&name.as_str()) {
-                    continue;
-                }
-                let got: i64 = out.query_row(&format!("SELECT count(*) FROM \"{name}\""), [], |r| r.get(0))?;
-                ensure!(got == *want, "{name} lost rows in the rebuild ({got} of {want})");
-            }
+            ensure_copied_rows_kept(&out, &copied, &meta_keys)?;
             time("(check)", t.elapsed());
             // the server runs it in WAL mode; switching is instant on a file nobody else has open
             out.execute_batch("PRAGMA locking_mode = NORMAL")?;
@@ -1932,6 +2120,34 @@ pub fn rebuild_swap_timed(
     Ok(n)
 }
 
+/// The copy check a swapped rebuild runs before it swaps: every table it copied keeps all its rows.
+///
+/// `server_meta` is copied as it is, but the fresh file's migrate and the rebuild add rows of their
+/// own (the D-448 identity-cache generation token, at least, whose value is rotated, not kept), so it
+/// may gain rows — and must never lose one: `epoch`, `purge_generation`, `instance_id` and the rest
+/// are server state a rebuild has no right to drop. Counts cannot see a row-for-row swap, so that one
+/// table is checked by **keys**: every key the source had is still there, whatever its value
+/// (Neon, ACCESS-0 r2 finding 5; Opus, r3 finding L2 and r4 finding N-a).
+fn ensure_copied_rows_kept(out: &Connection, copied: &[(String, i64)], meta_keys: &[String]) -> anyhow::Result<()> {
+    for (name, want) in copied {
+        // a complete reconstruction legitimately replaces retained rows
+        if RETAINED.contains(&name.as_str()) {
+            continue;
+        }
+        if name == "server_meta" {
+            let mut present = out.prepare("SELECT EXISTS(SELECT 1 FROM server_meta WHERE key = ?1)")?;
+            for key in meta_keys {
+                let there: bool = present.query_row([key], |r| r.get(0))?;
+                anyhow::ensure!(there, "{name} lost the row {key:?} in the rebuild");
+            }
+            continue;
+        }
+        let got: i64 = out.query_row(&format!("SELECT count(*) FROM \"{name}\""), [], |r| r.get(0))?;
+        anyhow::ensure!(got == *want, "{name} lost rows in the rebuild ({got} of {want})");
+    }
+    Ok(())
+}
+
 /// [`rebuild`], reporting how long each op's projection took (by kind; `tests/perf.rs`).
 pub fn rebuild_timed(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Duration)) -> anyhow::Result<u64> {
     // one transaction rewrites every projection: with the default 2 MB page cache it spills
@@ -1945,9 +2161,42 @@ pub fn rebuild_timed(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time
 
 fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Duration)) -> anyhow::Result<u64> {
     let tx = conn.transaction()?;
+    let n = rebuild_on(&tx, time, None)?;
+    let t = std::time::Instant::now();
+    tx.commit()?;
+    time("(commit)", t.elapsed());
+    Ok(n)
+}
+
+/// [`rebuild`] inside the caller's transaction, for a purge (D-457): its rewrite of `purged`
+/// and every projection rebuilt from it commit together, so no reader ever sees the log purged
+/// and the projections not (or the other way round), and a failure changes nothing. The log is
+/// still decoded on a second connection, which sees only committed rows: it reads the ops in
+/// `purged` as `purged_payload`, which is what the transaction wrote.
+pub fn rebuild_within(
+    tx: &rusqlite::Transaction<'_>,
+    purged: &std::collections::HashSet<String>,
+    purged_payload: &str,
+) -> anyhow::Result<u64> {
+    let cache: i64 = tx.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+    tx.execute_batch("PRAGMA cache_size = -262144")?;
+    let overrides = Some((std::sync::Arc::new(purged.clone()), purged_payload.to_string()));
+    let result = rebuild_on(tx, &mut |_, _| {}, overrides);
+    tx.execute_batch(&format!("PRAGMA cache_size = {cache}"))?;
+    result
+}
+
+/// The ops a rebuild's log reader must read as rewritten, and what to read them as.
+type Overrides = Option<(std::sync::Arc<std::collections::HashSet<String>>, String)>;
+
+fn rebuild_on(
+    tx: &rusqlite::Transaction<'_>,
+    time: &mut dyn FnMut(&str, std::time::Duration),
+    overrides: Overrides,
+) -> anyhow::Result<u64> {
     // before anything is cleared: a post whose ops are all gone would vanish, stranding the
     // legacy history only this database still holds; refuse and change nothing
-    let stranded = crate::post_history::stranded(&tx)?;
+    let stranded = crate::post_history::stranded(tx)?;
     anyhow::ensure!(
         stranded.is_empty(),
         "{} post(s) keep edit history but have no post.create left in the op log ({}); a rebuild would drop them.          Nothing was changed: restore their ops from a backup first",
@@ -2024,7 +2273,7 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
                     return Ok(());
                 }
                 let t = std::time::Instant::now();
-                write_new_messages(&tx, run)?;
+                write_new_messages(tx, run)?;
                 time("(new messages, together)", t.elapsed());
                 run.clear();
                 anyhow::Ok(())
@@ -2042,9 +2291,9 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
                 let t = std::time::Instant::now();
                 REPLAYED_UPTO.with(|u| u.set(o.seq.unwrap_or(i64::MAX)));
                 match ready {
-                    Some(Some(p)) => write(&tx, p)?,
+                    Some(Some(p)) => write(tx, p)?,
                     Some(None) => {}
-                    None => after_insert(&tx, o)?,
+                    None => after_insert(tx, o)?,
                 }
                 time(&o.kind, t.elapsed());
             }
@@ -2085,7 +2334,14 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
                             let mut preparing: Option<std::thread::ScopedJoinHandle<anyhow::Result<Batch>>> = None;
                             loop {
                                 spent_back.try_iter().for_each(drop);
-                                let batch = oplog::applied_after_raw(&conn, seq, 1000)?;
+                                let mut batch = oplog::applied_after_raw(&conn, seq, 1000)?;
+                                if let Some((ids, payload)) = &overrides {
+                                    for (o, raw) in batch.iter_mut() {
+                                        if ids.contains(&o.id) {
+                                            raw.clone_from(payload);
+                                        }
+                                    }
+                                }
                                 if let Some(last) = batch.last() {
                                     seq = last.0.seq.unwrap_or(seq);
                                 }
@@ -2129,7 +2385,7 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
                 applied
             }),
             None => loop {
-                let batch = oplog::applied_after(&tx, seq, 1000)?;
+                let batch = oplog::applied_after(tx, seq, 1000)?;
                 let Some(last) = batch.last() else { return Ok(()) };
                 seq = last.seq.unwrap_or(seq);
                 apply(&batch.into_iter().map(|o| (o, None)).collect())?;
@@ -2155,10 +2411,10 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
     )?;
     time("(thread links)", t.elapsed());
     let t = std::time::Instant::now();
-    rebuild_daily(&tx)?;
+    rebuild_daily(tx)?;
     time("(daily totals)", t.elapsed());
     let t = std::time::Instant::now();
-    crate::fronts::backfill(&tx)?;
+    crate::fronts::backfill(tx)?;
     time("(named front current state)", t.elapsed());
     let t = std::time::Instant::now();
     tx.execute(
@@ -2168,8 +2424,56 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
     tx.execute(POST_FTS_FILL, [])?;
     time("(search index)", t.elapsed());
     let t = std::time::Instant::now();
-    tx.commit()?;
-    time("(commit)", t.elapsed());
+    // ACCESS-0 (D-448): a rebuild starts every identity cache over. The generation token makes every
+    // in-process entry from before the rebuild unreachable (a random token, never a counter, so two
+    // databases cannot share one); the chats revision resets with the spaces it belongs to, even if a
+    // fast path repopulated `space` without `after_insert` (the replay skips the projector's bumps).
+    crate::db::rotate_generation(tx)?;
+    tx.execute("UPDATE space SET chats_seq = 0, chats_op_id = ''", [])?;
+    time("(identity cache)", t.elapsed());
     let _ = columns; // kept for diagnostics
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ACCESS-0 (Opus r3 finding L2, r4 finding N-a): `rebuild_swap` skips `server_meta` because the
+    /// fresh file's migrate legitimately *adds* the D-448 generation token, and the rebuild rotates
+    /// its value. Skipping it also hid a real loss of `epoch`, `purge_generation`, `instance_id` and
+    /// the rest, so the check asks for every **key**: a lost row still fails the swap, while a gained
+    /// one — with the old value replaced — does not. Counting rows cannot tell those apart.
+    #[test]
+    fn a_lost_server_meta_row_fails_the_swap() {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        let keys: Vec<String> = c
+            .prepare("SELECT key FROM server_meta")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(keys.len() > 1, "the migrated database has server_meta rows");
+        let counts = vec![("server_meta".to_string(), keys.len() as i64)];
+        ensure_copied_rows_kept(&c, &counts, &keys).expect("every source key is there, whatever its value");
+
+        // the r4 case: one row lost and one gained (the rotated token, say) leaves the count alone
+        let lost = keys[0].clone();
+        c.execute("DELETE FROM server_meta WHERE key = ?1", [&lost]).unwrap();
+        c.execute("INSERT INTO server_meta(key, value) VALUES ('a_substitute', 'x')", []).unwrap();
+        ensure_copied_rows_kept(&c, &counts, &keys).expect_err("a row-for-row swap must fail the swap");
+
+        // with the row back and another key added, the same counts and keys pass
+        c.execute("DELETE FROM server_meta WHERE key = 'a_substitute'", []).unwrap();
+        c.execute("INSERT INTO server_meta(key, value) VALUES (?1, 'restored')", [&lost]).unwrap();
+        c.execute("INSERT INTO server_meta(key, value) VALUES ('a_new_key', 'added')", []).unwrap();
+        ensure_copied_rows_kept(&c, &counts, &keys).expect("a gained row is not a loss");
+
+        // a lost row on its own fails, and the error names the key
+        c.execute("DELETE FROM server_meta WHERE key = ?1", [&lost]).unwrap();
+        let error = ensure_copied_rows_kept(&c, &counts, &keys).expect_err("a lost server_meta row must fail the swap");
+        assert!(error.to_string().contains(&format!("server_meta lost the row {lost:?}")), "{error}");
+    }
 }

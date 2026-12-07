@@ -67,20 +67,25 @@ impl From<rusqlite::Error> for DataError {
 /// Resolve a bearer credential: an API token (`chorus_…`) or a device session.
 pub fn principal(conn: &Connection, bearer: &str, now: i64, session_ttl: i64) -> Result<Principal, DataError> {
     if bearer.starts_with("chorus_") {
-        let row: Option<(String, String, String)> = conn
-            .query_row(
-                "SELECT account_id, scopes, id FROM api_token WHERE token_hash = ?1 AND revoked_at IS NULL",
-                [auth::hash(bearer)],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let (account_id, scopes, id) = row.ok_or(DataError::Unauthenticated)?;
+        let p = check_token(conn, bearer)?;
         conn.execute("UPDATE api_token SET last_used_at = ?2 WHERE token_hash = ?1", params![auth::hash(bearer), now])?;
-        let scopes: Vec<String> = serde_json::from_str(&scopes).unwrap_or_default();
-        return Ok(Principal { account_id, scopes: Some(scopes), token_id: Some(id) });
+        return Ok(p);
     }
     let who = auth::authenticate(conn, bearer, now, session_ttl).map_err(|_| DataError::Unauthenticated)?;
     Ok(Principal { account_id: who.account_id, scopes: None, token_id: None })
+}
+
+/// Validate without bookkeeping so a fabricated token never acquires the writer.
+pub(crate) fn check_token(conn: &Connection, bearer: &str) -> Result<Principal, DataError> {
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT account_id, scopes, id FROM api_token WHERE token_hash = ?1 AND revoked_at IS NULL",
+            [auth::hash(bearer)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (account_id, scopes, id) = row.ok_or(DataError::Unauthenticated)?;
+    Ok(Principal { account_id, scopes: Some(serde_json::from_str(&scopes).unwrap_or_default()), token_id: Some(id) })
 }
 
 fn random_token() -> String {

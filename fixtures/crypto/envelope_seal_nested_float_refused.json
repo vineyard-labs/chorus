@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"\",\"key\":\"ERERERERERERERERERERERERERERERERERERERERERE\",\"nonce\":\"oaGhoaGhoaGhoaGh\",\"value\":[1.5]}"
+  ],
+  "description": "a fractional number nested in a list cannot be sealed: every leaf is checked",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_seal"
+}

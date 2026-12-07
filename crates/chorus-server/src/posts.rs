@@ -219,6 +219,65 @@ pub fn attach_context(conn: &Connection, viewer: &str, item: &mut Value) -> anyh
 /// first: their replies, quotes and reposts this viewer may read, and their members' reactions.
 /// Each item names its `target` (our post, briefly). Also every own post's count of such readable
 /// replies and its other-account reactions, so the Journal's own cards can show them.
+/// `(post, emoji, member, member's account, added hlc)`.
+pub type ActivityReaction = (String, String, String, String, Option<String>);
+
+/// Reactions on `viewer`'s own posts by members of other accounts: `(post, emoji, member,
+/// member's account, added hlc)`, newest first. The old shape (D9) read every reaction on every
+/// post in the database and filtered by the post's author; the new one drives from the viewer's
+/// posts through `post_account_time` and seeks each post's reactions by primary key. Same rows,
+/// same order.
+fn activity_reaction_rows(conn: &Connection, viewer: &str, reference: bool) -> rusqlite::Result<Vec<ActivityReaction>> {
+    const OLD: &str = "SELECT r.target_id, r.emoji, r.member_id, m.account_id, r.added_hlc
+         FROM reaction r JOIN post t ON t.id = r.target_id JOIN member m ON m.id = r.member_id
+         WHERE r.target_type = 'post' AND r.is_present AND t.account_id = ?1 AND t.deleted_at IS NULL
+           AND m.account_id <> ?1
+         ORDER BY r.added_hlc DESC, r.target_id, r.emoji, r.member_id";
+    // CROSS JOIN pins the order SQLite would otherwise reverse: the reader's posts first (they are
+    // few), then each post's reactions by primary key. With plain JOIN the ORDER BY on added_hlc
+    // makes it drive from `reaction` again, which is the old shape.
+    const NEW: &str = "SELECT target_id, emoji, member_id, account_id, added_hlc FROM (
+           SELECT r.target_id AS target_id, r.emoji AS emoji, r.member_id AS member_id,
+                  m.account_id AS account_id, r.added_hlc AS added_hlc
+           FROM post t
+           CROSS JOIN reaction r ON r.target_type = 'post' AND r.target_id = t.id AND r.is_present
+           CROSS JOIN member m ON m.id = r.member_id AND m.account_id <> ?1
+           WHERE t.account_id = ?1 AND t.deleted_at IS NULL)
+         ORDER BY added_hlc DESC, target_id COLLATE BINARY, emoji COLLATE BINARY, member_id COLLATE BINARY";
+    let mut st = conn.prepare_cached(if reference { OLD } else { NEW })?;
+    let mut rows: Vec<ActivityReaction> = st
+        .query_map([viewer], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if !reference {
+        // The order is re-asserted in Rust as a guard: it is the documented total order (all four
+        // terms BINARY), and holding it here keeps the two shapes' rows ordered identically
+        // whichever plan SQLite picks for each statement.
+        rows.sort_by(|a, b| {
+            b.4.cmp(&a.4).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
+        });
+    }
+    Ok(rows)
+}
+
+/// [`activity_reaction_rows`] in the pre-D9 shape, kept for `tests/activity_scale.rs`. No route
+/// calls it.
+pub fn activity_reaction_rows_reference(conn: &Connection, viewer: &str) -> rusqlite::Result<Vec<ActivityReaction>> {
+    activity_reaction_rows(conn, viewer, true)
+}
+
+/// The route's rows (the rewritten shape).
+pub fn activity_reaction_rows_of(conn: &Connection, viewer: &str) -> rusqlite::Result<Vec<ActivityReaction>> {
+    activity_reaction_rows(conn, viewer, false)
+}
+
 pub fn activity(conn: &Connection, viewer: &str, before: Option<i64>, limit: usize) -> anyhow::Result<Value> {
     let limit = limit.clamp(1, 100);
     let readable = readable_sql("?1");
@@ -257,24 +316,7 @@ pub fn activity(conn: &Connection, viewer: &str, before: Option<i64>, limit: usi
     }
     // reactions carry no time of their own: their clock's physical part is when they were added
     let mut reactions = serde_json::Map::new();
-    let mut st = conn.prepare_cached(
-        "SELECT r.target_id, r.emoji, r.member_id, m.account_id, r.added_hlc
-         FROM reaction r JOIN post t ON t.id = r.target_id JOIN member m ON m.id = r.member_id
-         WHERE r.target_type = 'post' AND r.is_present AND t.account_id = ?1 AND t.deleted_at IS NULL
-           AND m.account_id <> ?1
-         ORDER BY r.added_hlc DESC",
-    )?;
-    let rows = st
-        .query_map([viewer], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let rows = activity_reaction_rows(conn, viewer, false)?;
     for (target, emoji, member, account, hlc) in rows {
         // named only where the reader may see the member (D-154); counted either way
         let name = crate::profiles::reaction_name_for(conn, viewer, &member)?;

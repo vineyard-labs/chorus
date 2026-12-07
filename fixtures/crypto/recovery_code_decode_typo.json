@@ -1,0 +1,11 @@
+{
+  "args": [
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon able"
+  ],
+  "description": "a word whose low bit differs changes only the four checksum bits, which no longer match",
+  "expect": {
+    "error": true,
+    "message": "typo"
+  },
+  "fn": "seal_recovery_code_decode"
+}

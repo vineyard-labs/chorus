@@ -1,0 +1,90 @@
+{
+  "description": "The account's Contains type is an ordinary type it can delete (§5.1); a deleted type grants nothing through the member_subsystem: pref either, so no link is synthesized. Only an absent type row falls back to the shipped template (§3.6: the migration writes the type \"if absent\").",
+  "cases": [
+    {
+      "name": "a deleted Contains type gives the pref no defaults back",
+      "why": "§5.1/§3.6: deleting the type deletes containment for rows and for the pref alike; the narrow answer is no link",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "types": {
+          "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8": {
+            "id": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+            "deleted": true,
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "prefs": { "member_subsystem": { "garden": ["gA", "000000000001-0000-00000001"] } }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": { "c": { "id": "c", "kind": "member_dm", "space": "internal", "listed": ["moss"] } },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+          "shown": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+          "present": {
+            "acct": {
+              "access": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "authorship": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "chat_alerts": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
+            }
+          },
+          "authorship_layers_unset": ["acct"]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": false,
+              "kept": ["moss"],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [{ "listed": { "chat": "c", "member": "moss" } }, { "default": { "rule": "hide_private" } }]
+            }
+          },
+          { "call": "may_speak", "channel": "c", "member": "garden", "expect": true },
+          { "call": "profile_posts", "member": "garden", "expect": ["garden"] },
+          { "call": "side", "speakers": ["garden"], "expect": ["garden"] }
+        ]
+      }
+    }
+  ]
+}

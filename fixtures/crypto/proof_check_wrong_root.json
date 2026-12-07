@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"a\":\"AAECAwQFBgcICQ\",\"account\":\"acc_vayne\",\"device_id\":\"dev_new\",\"root_kid\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"sign_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45g\",\"tag\":\"np_hgomhe5QRVYWG7nirRg5Ql2ayFWKjEQ9Z3nLXViA\"}"
+  ],
+  "description": "a proof for another root does not check: false",
+  "expect": false,
+  "fn": "seal_proof_check"
+}

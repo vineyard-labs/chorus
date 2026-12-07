@@ -32,6 +32,21 @@ export function connection(status: string, failures: number, network: boolean): 
   return failures >= ASLEEP_AFTER ? 'asleep' : 'away';
 }
 
+/** A tab that doesn't sync was asked for something only the syncing tab may do, and no syncing tab
+ * answered (SYNC §6.5: one writer of the shared metadata). */
+export const ONE_TAB_TEXT = 'Chorus syncs in another tab of this browser: use that one.';
+
+/** An older Chorus is still open in another tab of this browser, so this one cannot update the
+ * storage they share yet (D-488: the storage version is the fence). Nothing is lost meanwhile. */
+export const STORAGE_BLOCKED_TEXT = 'Chorus was updated. Close its other tabs in this browser to finish; this one opens by itself once they are closed.';
+
+/** A start found changes only the page-close journal holds and could not read them back yet (the
+ * file that does it didn't load, or the storage refused it): the app opens once they are (r19). */
+export const RESTORING_TEXT = 'Some changes from last time are still being restored.';
+
+/** A newer Chorus updated this browser's storage in another tab: this tab stopped syncing. */
+export const STORAGE_NEWER_TEXT = 'Chorus was updated in another tab of this browser. Reload this tab to keep using it here.';
+
 /** A Chorus Home install is "home"; the public server never is (D-095). */
 export function connectionText(kind: Connection, home: boolean): string | null {
   switch (kind) {

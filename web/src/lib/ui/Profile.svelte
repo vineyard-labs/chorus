@@ -3,6 +3,7 @@
   import { ageOf } from '../field-age';
   import { channels, fieldDefs, fieldValues, members, messages, reactions, type MemberRow } from '../data';
   import { canWriteAs, highlightedPostIds, memberPosts, postReaction, posts, type PostRow } from '../posts';
+  import { profilePostAuthors } from '../subsystems';
   import { frontDaily, namedFrontDays, windowStart } from '../insights';
   import { sync, type Projection } from '../sync/client';
   import PostCard from './PostCard.svelte';
@@ -40,7 +41,9 @@
   const reacts = $derived(reactions(projection));
   let tab = $state<'posts' | 'replies' | 'highlights' | 'relationships'>('posts');
   const highlighted = $derived(highlightedPostIds(projection, id));
-  const shown = $derived(tab === 'highlights' ? all.filter((post) => highlighted.has(post.id) && !post.deleted) : memberPosts(all, id, tab === 'replies').filter((post) => !post.repost_of));
+  // D-441: a subsystem's own profile Posts and Replies tabs also list its direct members' posts (one level down)
+  const postAuthors = $derived(profilePostAuthors(projection, sync.accountId, id));
+  const shown = $derived(tab === 'highlights' ? all.filter((post) => highlighted.has(post.id) && !post.deleted) : memberPosts(all, postAuthors, tab === 'replies').filter((post) => !post.repost_of));
   const pinned = $derived(all.find((post) => post.id === member?.pinned_post_id && !post.deleted));
   const custom = $derived(fieldDefs(projection).map((def) => ({
     name: def.name, value: def.type === 'date' && def.options.show_age ? (ageOf(fieldValues(projection).get(id)?.get(def.id), new Date()) ?? undefined) : fieldValues(projection).get(id)?.get(def.id),

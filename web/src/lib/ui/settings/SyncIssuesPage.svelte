@@ -1,6 +1,8 @@
 <script lang="ts">
   // Sync issues (Figma F10.4): what the server refused, why, and the text so nothing is lost.
-  // Retry needs a core export the web build does not have yet; Copy text and Discard are here.
+  // Retry needs a core export the web build does not have yet for message ops; Copy text and
+  // Discard are here. A refused *upload* (a quota, a suspension) keeps its bytes and can be retried
+  // here instead of the uploader retrying it every ten seconds.
   import Button from '../kit/Button.svelte';
   import Icon from '../Icon.svelte';
   import ConfirmSheet from '../kit/ConfirmSheet.svelte';
@@ -8,15 +10,44 @@
   import PageHeader from '../kit/PageHeader.svelte';
   import { issueText, issueTitle } from '../../sync-issues';
   import { sync, type Projection, type SyncIssue } from '../../sync/client';
+  import { blockedBlobs } from '../../sync/persist';
+  import { retryUpload } from '../../sync/uploads';
 
   let { projection }: { projection: Projection } = $props();
   const issues = $derived(projection ? sync.syncIssues() : []);
   let discarding = $state<SyncIssue | null>(null);
+  let uploads = $state<{ hash: string; code: string; message: string }[]>([]);
+  const load = async () => {
+    uploads = (await blockedBlobs()).map((u) => ({
+      hash: u.hash,
+      code: u.blocked!.code,
+      message: u.blocked!.message,
+    }));
+  };
+  $effect(() => {
+    void load();
+  });
+  const retry = async (hash: string) => {
+    await retryUpload(hash, sync.device);
+    await load();
+  };
   const copy = (issue: SyncIssue) => void navigator.clipboard?.writeText(issueText(issue));
 </script>
 
 <section class="page">
-  <PageHeader title="Sync issues" sub={issues.length ? `${issues.length} ${issues.length === 1 ? 'issue' : 'issues'}` : null} />
+  <PageHeader title="Sync issues" sub={issues.length + uploads.length ? `${issues.length + uploads.length} ${issues.length + uploads.length === 1 ? 'issue' : 'issues'}` : null} />
+  {#each uploads as upload (upload.hash)}
+    <div class="card">
+      <div class="head">
+        <span class="tile"><Icon name="target" size={20} /></span>
+        <div class="titles"><strong>A file could not be sent</strong><span>{upload.message}</span></div>
+      </div>
+      <div class="actions">
+        <span class="grow"></span>
+        <Button size="sm" class="pill" onclick={() => void retry(upload.hash)}><Icon name="swap" size={16} />Retry</Button>
+      </div>
+    </div>
+  {/each}
   {#each issues as issue (issue.id)}
     <div class="card">
       <div class="head">
@@ -31,13 +62,13 @@
       </div>
     </div>
   {:else}
-    <EmptyState icon="check" label="Everything is saved" />
+    {#if uploads.length === 0}<EmptyState icon="check" label="Everything is saved" />{/if}
   {/each}
 </section>
 
 {#if discarding}
   <ConfirmSheet title="Discard this?" message="It is deleted from this device too." confirm="Discard" danger
-    onconfirm={() => { sync.dismissIssue(discarding!.id); discarding = null; }} onclose={() => (discarding = null)} />
+    onconfirm={() => { void sync.dismissIssue(discarding!.id).catch(() => {}); discarding = null; }} onclose={() => (discarding = null)} />
 {/if}
 
 <style>

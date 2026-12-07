@@ -1,0 +1,30 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"fld_role\",\"kind\":\"field.define\",\"payload\":{\"default_visibility\":{\"mode\":\"friends\"},\"name\":\"Role\",\"options\":{\"choices\":[\"host\",\"caretaker\"]},\"sort_key\":\"d0001\",\"type\":\"multi_select\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic field.define op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "default_visibility",
+      "type"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "name",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "options",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "sort_key",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

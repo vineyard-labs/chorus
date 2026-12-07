@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"mem_kai\",\"kind\":\"member.set\",\"payload\":{\"description\":\"Quiet mornings.\",\"description_entities\":[-0],\"display_name\":\"Kai\",\"field_visibility\":{\"name\":{\"mode\":\"private\"}},\"name\":\"Kai\",\"visibility\":{\"mode\":\"friends\"}},\"scope\":\"account:acc_vayne\"}",
+    ""
+  ],
+  "description": "A sealed value holding -0 is refused (bad_input): its JSON text has no canonical form, and a web reader must not plan 0 in its place (laneB F5, Astra 3)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_plan"
+}

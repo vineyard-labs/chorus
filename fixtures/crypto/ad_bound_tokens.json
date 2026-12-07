@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"boundJson\":[[\"account\",\"\\\"a1\\\"\"],[\"blob_hash\",\"\\\"hh\\\"\"],[\"thumb_blob_hash\",\"null\"],[\"size\",\"1234\"]],\"path\":\"file_key\",\"row\":\"h1\",\"scope\":\"account:a1\",\"table\":\"attachment\"}"
+  ],
+  "description": "the same file_key table as ad_attachment_file_key, with its bound values given as the wire's own JSON text: the tokens are judged as written and give the same AD bytes (laneB E1 fix-r4 F2)",
+  "expect": "Y2hvcnVzLXNlYWwvMQAACmFjY291bnQ6YTEACmF0dGFjaG1lbnQAAmgxAAhmaWxlX2tleQAEAAdhY2NvdW50AAQiYTEiAAlibG9iX2hhc2gABCJoaCIAD3RodW1iX2Jsb2JfaGFzaAAEbnVsbAAEc2l6ZQAEMTIzNA",
+  "fn": "seal_ad"
+}

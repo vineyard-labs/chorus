@@ -154,6 +154,13 @@ custom order.
   channels and DMs are rows of their own. Channel names are kept as written.
 - Channel settings: name, topic, icon, colour, autoproxy mode, sticky speaker, notification level,
   slow-mode (Advanced), archive, **permissions** (below).
+- **A closed chat is read-only** (D-271, D-273): in a DM or shared space, nobody (the owner included) can
+  send, forward, edit or react in an archived or deleted channel, a thread under one, a deleted
+  space, or a thread whose parent message was erased (a soft-deleted, restorable parent message leaves
+  its thread open). A message sent offline before the change is
+  refused when it arrives and stays in *Sync issues* with the reason ("This channel was archived",
+  "This channel was deleted", "This space was deleted", "The message this thread belongs to was
+  deleted"), so its text can be copied. Restoring or unarchiving the channel opens it again.
 - **Channel permissions** (Discord-style, D-047): each space has roles (`owner`, `admin`,
   `member`, `read_only`, plus custom roles in shared spaces); a channel can override permissions
   per role or per account. Permissions: `view`, `send`, `react`, `thread`, `pin`, `manage`.
@@ -266,6 +273,10 @@ custom order.
   aliases. Typing `:ka` autocompletes.
 - Deleting an emoji is a tombstone like everything else: old messages keep rendering it (greyed in
   the picker under "Retired"); restorable from Trash.
+- A `:name:` in a message, post or bio is resolved to the emoji's id when it is written, so it keeps
+  drawing that emoji after a rename. A server restore can bring back an emoji whose name a live one
+  took meanwhile: it is kept and renamed to the first free `name_2`, `name_3`, … (the one the server
+  received first keeps the name); an admin can rename either (D-485).
 - Offline: the emoji set syncs to every device (it's small), so rendering and the picker work
   offline; new uploads queue like attachments.
 
@@ -277,8 +288,9 @@ Banner, avatar with colour ring, display name, pronouns, sigils, bio, custom fie
 relationships, **pinned post**, **stats** (front time this week/month, last fronted, message count
 — each individually hideable), tabs:
 
-- **Posts** — notes and entries by this member.
-- **Replies** — their replies.
+- **Posts** — notes and entries by this member (for a subsystem's own profile, also those of its
+  direct members, one level down only, newest first; reposts excluded, D-441).
+- **Replies** — their replies (and direct members' replies on a subsystem's own profile, D-441).
 - **Journal** — long-form entries only (calendar strip, mood colouring).
 - **Highlights** — posts curated onto this profile: their own or others' (by any member, or by
   permitted friends).
@@ -291,7 +303,9 @@ relationships, **pinned post**, **stats** (front time this week/month, last fron
 - **Entry**: long-form, title, rich text, mood, tags, optional "written during" front snapshot
   auto-attached.
 - Replies, quotes (full/partial), reposts, reactions — all as members. Multi-author posts allowed.
-- Visibility per post; default per member.
+- Visibility per post; default per member (new posts follow the account default, D-117; replies start
+  with the parent post's audience — exact on own posts with live buckets, closest mode equivalent on
+  another account's post — and show a quiet note if the parent's account won't see the reply, D-440).
 - Drafts sync across devices.
 - Notes, entries and replies can be edited; history opens from the post. The server stores
   compact derived history diffs while retaining complete append-only ops (D-107).
@@ -399,6 +413,7 @@ never an erase, and a device evicting old data locally to save space deletes not
 | Web initial JS | ≤ 300 KB gz (D-116), measured on the script that opens the app and what it imports statically; rarely opened screens are lazy-loaded (D-156); wasm core loaded async, ≤ 500 KB gz (D-108) |
 | Server op ingestion | ≥ 2 000 ops/s sustained on the owner's PC |
 | Reconnect after 7 days offline with 5 000 queued local ops | fully synced ≤ 10 s |
+| E5 space checkpoint/register update, one inserted or deleted evidence row in a device checkpoint and its pinned space register totaling 16,384 rows | ≤ 96 new nodes and ≤ 384 KiB of node payload per pointer. A cold space proof reads ≤ 32 MiB and ≤ 32,768 distinct objects before completion or the §4.4 Ask. The checkpoint writer measures its immutable pair, including referenced records and version evidence. A newer mandatory register can put another device's import over budget. Hold and offer Ask before exceeding the bound. Measure both clients with disjoint multi-device proofs, racing publication, a rebalancing deletion and a refused over-cap cut. |
 | Rebuild all projections from a 1M-op log | ≤ 60 s |
 
 ## 10. Customization

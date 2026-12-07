@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"kind\":\"pref.set\",\"scope\":\"account:acc_vayne\",\"account_id\":\"acc_vayne\",\"entity_id\":null,\"payload\":{\"value\":true,\"device\":\"\",\"key\":\"bookmark:pst_1\"}}",
+    "value"
+  ],
+  "description": "a pref row is <account>|<device>|<key> (ENCRYPTION 3.3)",
+  "expect": {
+    "path": "value",
+    "row": "acc_vayne||bookmark:pst_1",
+    "scope": "account:acc_vayne",
+    "table": "pref"
+  },
+  "fn": "seal_coordinates"
+}

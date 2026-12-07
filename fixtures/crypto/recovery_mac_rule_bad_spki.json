@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"kind\":\"code\",\"kmac\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"private\":\"c2VhbGVkLXByaXZhdGUtaGFsZi0zMmJ5dGVzLWxvbmc\",\"public_spki\":\"not!b64\",\"rid\":\"rid_1\",\"threshold\":2}"
+  ],
+  "description": "the kind rule is refused before the public key text is decoded (ENCRYPTION 4.8)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_recovery_mac"
+}

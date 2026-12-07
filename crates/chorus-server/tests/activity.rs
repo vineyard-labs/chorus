@@ -1198,3 +1198,138 @@ fn only_a_dm_has_private_chats() {
         assert_eq!(found.is_none(), dm, "{kind}: search");
     }
 }
+
+/// Review r4 (Astra) high 5, ACCESS.md 2.12: a queued notification's sender and title are decided
+/// at **delivery** from the sharing rule as it is then, never copied at enqueue. A share withdrawn
+/// between the two delivers the account's system name and no member avatar; a share restored
+/// between the two delivers the member's. (The push body is this same payload:
+/// `push::prepare_except(conn, &recipient, &p, ..)` runs right after the row is written.)
+#[test]
+fn withdrawn_member_names_are_redacted_at_delivery_not_at_enqueue() {
+    let mut w = W::new();
+    let (a, b, space) = (w.a.clone(), w.b.clone(), w.space.clone());
+    let space_id = space.strip_prefix("space:").unwrap().to_string();
+    let kai = new_id(NOW as u64, [80; 10]);
+    let june = new_id(NOW as u64, [81; 10]);
+    let avatar = "c".repeat(64);
+    w.push(&a, "member.create", &format!("account:{a}"), &kai, json!({"name": "Kai", "avatar_blob": avatar}));
+    w.push(&b, "member.create", &format!("account:{b}"), &june, json!({"name": "June"}));
+    let mention = json!([{"type": "mention", "offset": 0, "length": 5, "target_type": "member", "target_id": june}]);
+    fn queued(w: &W, recipient: &str, source: &str) -> Value {
+        let text: String =
+            w.c.query_row(
+                "SELECT payload FROM notification WHERE json_extract(payload, '$.message_id') = ?1
+                   AND recipient_account_id = ?2",
+                rusqlite::params![source, recipient],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("no row for message {source} / {recipient}: {e}"));
+        serde_json::from_str(&text).unwrap()
+    }
+    let delivered = |w: &W, mid: &str| -> Value {
+        notifier::list(&w.c, &b, 50).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["message_id"] == mid)
+            .unwrap_or_else(|| panic!("no ping for {mid}"))
+            .clone()
+    };
+
+    // 1. queued while the member names are shared, delivered after the author withdrew them
+    let m1 = new_id(NOW as u64, [82; 10]);
+    w.push(&a, "message.send", &space, &m1, msg("@June one", &[&kai], mention.clone()));
+    let q1 = queued(&w, &b, &m1);
+    assert_eq!(q1["sender"]["name"], "Kai");
+    assert_eq!(q1["sender"]["avatar_blob"], avatar);
+    w.push(
+        &a,
+        "space.set_sharing",
+        &space,
+        &space_id,
+        json!({"member_names": false, "fronts": false, "fronts_delay_min": 0}),
+    );
+    notifier::process_due(&w.c, NOW + 500_000).unwrap();
+    let d1 = delivered(&w, &m1);
+    assert_eq!(d1["sender"]["name"], "@stars", "the member name was withdrawn before delivery");
+    assert!(d1["sender"].get("avatar_blob").is_none(), "nor the member avatar");
+    assert_eq!(d1["title"], "@stars \u{00b7} Club");
+
+    // 2. queued while they are withdrawn, delivered after the author shared them again
+    let m2 = new_id(NOW as u64, [83; 10]);
+    w.push(&a, "message.send", &space, &m2, msg("@June two", &[&kai], mention.clone()));
+    let q2 = queued(&w, &b, &m2);
+    assert_eq!(q2["sender"]["name"], "@stars");
+    assert!(q2["sender"].get("avatar_blob").is_none());
+    w.push(
+        &a,
+        "space.set_sharing",
+        &space,
+        &space_id,
+        json!({"member_names": true, "fronts": false, "fronts_delay_min": 0}),
+    );
+    notifier::process_due(&w.c, NOW + 1_000_000).unwrap();
+    let d2 = delivered(&w, &m2);
+    assert_eq!(d2["sender"]["name"], "Kai", "the name is decided at delivery, not at enqueue");
+    assert_eq!(d2["sender"]["avatar_blob"], avatar);
+    assert_eq!(d2["title"], "Kai \u{00b7} Club");
+    assert!(d2.get("_base_title").is_none(), "the kept-chat base title never ships");
+}
+
+/// 1a review r4 (Opus) low 1, SPEC §9's ingest budget: `queue` runs inside `ingest`, so the sender
+/// card is built once per message (once per variant: the members' names, or the withheld system
+/// name) and the per-recipient rule only picks one, whatever the recipient count. Delivery asks the
+/// rule again (`withdrawn_member_names_are_redacted_at_delivery_not_at_enqueue`).
+#[test]
+fn a_message_builds_its_sender_once_whatever_its_recipient_count() {
+    let mut w = W::new();
+    let (a, space) = (w.a.clone(), w.space.clone());
+    let space_id = space.strip_prefix("space:").unwrap().to_string();
+    let kai = new_id(NOW as u64, [90; 10]);
+    w.push(&a, "member.create", &format!("account:{a}"), &kai, json!({"name": "Kai"}));
+    let mut mentions = Vec::new();
+    let mut readers = vec![w.b.clone()];
+    for k in 0..3u8 {
+        let acct = new_id(1, [100 + k; 10]);
+        w.c.execute(
+            "INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', ?2, 0)",
+            [&acct, &format!("reader{k}")],
+        )
+        .unwrap();
+        ingest::grant(&w.c, &acct, &format!("account:{acct}")).unwrap();
+        ingest::grant(&w.c, &acct, &space).unwrap();
+        w.push(&a, "space.join", &space, &space_id, json!({"account_id": acct}));
+        readers.push(acct);
+    }
+    for (k, reader) in readers.iter().enumerate() {
+        let m = new_id(NOW as u64, [110 + k as u8; 10]);
+        w.push(reader, "member.create", &format!("account:{reader}"), &m, json!({"name": format!("R{k}")}));
+        mentions
+            .push(json!({"type": "mention", "offset": 3 * k, "length": 2, "target_type": "member", "target_id": m}));
+    }
+    let pings = |w: &W, mid: &str| -> i64 {
+        w.c.query_row(
+            "SELECT count(*) FROM notification WHERE json_extract(payload, '$.message_id') = ?1",
+            [mid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    for (round, names_shared) in [(0u8, true), (1, false)] {
+        if !names_shared {
+            w.push(
+                &a,
+                "space.set_sharing",
+                &space,
+                &space_id,
+                json!({"member_names": false, "fronts": false, "fronts_delay_min": 0}),
+            );
+        }
+        let mid = new_id(NOW as u64, [120 + round; 10]);
+        let before = chorus_server::activity::sender_builds_on_this_thread();
+        w.push(&a, "message.send", &space, &mid, msg("@0 @1 @2 @3", &[&kai], json!(mentions)));
+        let built = chorus_server::activity::sender_builds_on_this_thread() - before;
+        assert_eq!(pings(&w, &mid), readers.len() as i64, "every reader is pinged (names shared: {names_shared})");
+        assert_eq!(built, 1, "one sender per message, not one per recipient (names shared: {names_shared})");
+    }
+}

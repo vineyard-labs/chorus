@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"key\":\"REREREREREREREREREREREREREREREREREREREREREQ\",\"nonce\":\"o6Ojo6Ojo6Ojo6Oj\",\"secret\":\"VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU\",\"to\":\"key:g3dIt6203nV1V1hizJeEkg\",\"what\":\"NkE5KmYAsfTKg7K2AD6ehw\"}"
+  ],
+  "description": "a card key wrapped under a family key",
+  "expect": "o6Ojo6Ojo6Ojo6OjM-bTnxGlYupS51TWseFmy6rpL04V2wRRj1pg9mSdsfFTEkoefL11PX5BxO4hEa9z",
+  "fn": "seal_wrap"
+}

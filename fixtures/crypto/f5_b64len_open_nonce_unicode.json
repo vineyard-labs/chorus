@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"\",\"envelope\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"n\":\"é\"},\"keys\":[\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\"]}"
+  ],
+  "description": "The opener counts a nonce's length in UTF-8 bytes before its alphabet: a two-byte character is bad_length (laneB F5, Astra 5)",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_open"
+}

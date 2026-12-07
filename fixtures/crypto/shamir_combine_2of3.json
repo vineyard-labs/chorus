@@ -1,0 +1,8 @@
+{
+  "args": [
+    "[\"AWRkZGRsbGxsZGRkZHx8fHxkZGRkbGxsbGRkZGScnJyc\",\"A6yuqKq8vri6vL64upyemJqMjoiKnJ6YmpyemJqHhYOB\"]"
+  ],
+  "description": "shares 1 and 3 of the 2-of-3 split recover the secret",
+  "expect": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "fn": "seal_shamir_combine"
+}

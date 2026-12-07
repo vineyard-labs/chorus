@@ -37,13 +37,13 @@
   import LayersDisplay from './lib/ui/LayersDisplay.svelte';
   import { frontingUi } from './lib/fronting-ui.svelte';
   import { displayPrefs, front as fdFront } from './lib/fronting-display';
-  import Trash from './lib/ui/Trash.svelte';
   import UndoToast from './lib/ui/UndoToast.svelte';
   import ActingAs from './lib/ui/journal/ActingAs.svelte';
   import { journalCompose, openComposer } from './lib/journal-compose.svelte';
   import { journalUi } from './lib/journal-ui.svelte';
   import ConnectionBanner from './lib/ui/kit/ConnectionBanner.svelte';
   import SlowDownToast from './lib/ui/kit/SlowDownToast.svelte';
+  import StorageNotes from './lib/ui/kit/StorageNotes.svelte';
   import { selfMember, members, groups } from './lib/data';
   import { core } from './lib/core';
   import { appearance } from './lib/appearance.svelte';
@@ -107,13 +107,13 @@
   const setupName = $derived.by(() => { void setupDone; return sync.device ? setupOwed.pending(sync.accountId) : null; });
 
   let status: Status = $state(sync.status);
-  let storageFull = $state(sync.storageFull);
+  let notice = $state(sync.notice);
   // raw: the client hands us a new object per change (deltas, copy-on-write); no deep proxies
   let projection: Projection | null = $state.raw(sync.projection());
   $effect(() =>
     sync.subscribe(() => {
       status = sync.status;
-      storageFull = sync.storageFull;
+      notice = sync.notice;
       projection = sync.projection();
     }),
   );
@@ -234,13 +234,8 @@
         {/if}
         {#if !person && !['home', 'fronting'].includes(router.route.name)}<button class="icon-button mobile-switch" onclick={() => (switching = true)} aria-label="Open switcher"><Icon name="swap" /></button>{/if}
       </header>
-    <ConnectionBanner {status} />
-    {#if storageFull}
-      <p class="storage-full" role="alert">
-        This browser's storage is full, so changes made here aren't saved on this device yet. They
-        still sync while you're online: free some space, or keep this tab open until they have.
-      </p>
-    {/if}
+    <ConnectionBanner {status} {notice} />
+    <StorageNotes />
     <main id="main-content" tabindex="-1">
       {#if person && ['fronting', 'members', 'history', 'fronts', 'layers', 'review'].includes(router.route.name)}
         <HomeDashboard {projection} {dark} onswitch={() => {}} />
@@ -296,7 +291,7 @@
       {:else if router.route.name === 'people'}
         <People {projection} {dark} />
       {:else if router.route.name === 'trash'}
-        <Trash {projection} channelId={router.route.id} />
+        <Lazy load={screens.trash} {projection} channelId={router.route.id} />
       {:else if router.route.name === 'fronting'}
         <Fronting {projection} {dark} onswitch={(front?: string, addTo?: string) => { switchFront = front; switchAddTo = addTo; switching = true; }} />
       {:else}
@@ -361,7 +356,6 @@
   @media (max-width: 640px) { .journal-page main { padding-inline: 0; } }
   /* a page fades in when you go to it (owner, 2026-11-07) */
   main > :global(*) { animation: chorus-fade-in var(--t-fast) var(--ease); }
-  .storage-full { margin: 0; padding: var(--s-3) var(--s-6); font-size: var(--fs-sm); background: var(--accent-soft); }
   /* wide screens: the sidebar and the page sit together in the middle; the sidebar keeps its width
      and takes the left margin as padding (it used to shrink to ~100 px past 1800 px) */
   @media (min-width: 1600px) {

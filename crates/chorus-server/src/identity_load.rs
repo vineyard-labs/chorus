@@ -1,0 +1,2053 @@
+//! Read-only assembly of the identity resolver's inputs from today's tables.
+//!
+//! `docs/IDENTITY.md` §1.2 says a device builds `Config` from its replica projection and the server
+//! builds it from SQL rows. This is the server half for the first slice (`chorus_core::identity`,
+//! I1). The loader itself writes nothing — call it with a read guard (`db.read(class)`): the cache
+//! entries it fills live in this process (`Caches`), and the persisted side of the cache is the
+//! `identity_cache` table (migration 0039) plus `server_meta.generation`, which the projector and
+//! `db::migrate` write, never a reader.
+//!
+//! # Which table and column each input comes from
+//!
+//! | Input | Source |
+//! | --- | --- |
+//! | `Config.account_id` | the caller's account |
+//! | `Config.limit` | `pref` key `identity.limit`, device `''`; clamped 1..=32, else 8 |
+//! | `Config.members[].archived` / `.deleted` | `member.archived_at` / `member.deleted_at` (not null) |
+//! | `Config.members[].is_self` | `member.is_self` |
+//! | `Config.members[].visibility` | `member.visibility` (the v1 `Audience`, as stored) |
+//! | `Config.members[].notify_policy` | `member.notify_policy` |
+//! | `Config.members[].composition` | none today (blend compositions are I5); empty |
+//! | `Config.groups[]` | `member_group`: `kind`, `effective_parent_id`, `deleted_at`, `visibility` |
+//! | `Config.groups[].members` | `group_membership` rows with `is_present`, by member id |
+//! | `Config.states[]` | `custom_state`: `id`, `deleted_at` (I1 never reads states) |
+//! | `Config.types`, `.relations` | none: today's relation rows are v1 with no effects, and no Contains row exists, so containment comes from the `member_subsystem:` pref alone (§3.6) |
+//! | `Config.prefs.member_subsystem` | `pref` keys `member_subsystem:<member>`, device `''`: the value and `pref.hlc` (the winning clock) |
+//! | `Config.prefs.hide_private` | `pref` key `chat.hide_private`: `false` turns it off, anything else leaves it on (§9.6) |
+//! | `Config.prefs.fronting_layers` | `pref` key `identity.fronting_layers`, device `''`: the layer ids (D-260); absent means Fronting and Co-conscious |
+//! | `Config.prefs.chat_exclude` | `pref` keys `chat_exclude:<channel>` (§5.7; I1 never applies them) |
+//! | `Config.lineage`, `.layer_follow`, `.locks`, `.held` | none today: empty (I2/I3/I6) |
+//! | `Moment.presence` | a configured account: `front_system_cache` through `fronts::current_readonly`, refolded up to `at` from the account's front ops when any came later; a legacy account: `front_interval` rows live at `at`, as `System::legacy` |
+//! | `Chats` | `channel` of the spaces in the account's `scope_access`: `kind`, `space.kind`, `member_ids` exactly as stored, `parent_message_id` resolved to the parent message's channel, `archived_at`, `deleted_at` |
+//!
+//! # The pref's op id
+//!
+//! `pref` keeps the winning value, its `hlc`, and no op id (the projection's `lww_keyed` writes the
+//! clock only). §3.6's equal-clock tie-break therefore has nothing to compare on today's data: the
+//! loader supplies the empty id, which loses to any id, and nothing competes with a pref today
+//! because there are no relation rows. When I1's rows land, an explicit link and its pref write are
+//! one batch, so the row's own id is what §3.6 compares.
+//!
+//! # Cost
+//!
+//! Every statement is a lookup or a bounded read, never a scan of a table that grows with history:
+//! members, groups, states and chats are per-account configuration rows; `message` is read by its
+//! primary key for a thread's parent; `op` is read once, scoped to the account and served by
+//! `op_scope_seq`, and only when a past time is asked for. [`STATEMENTS`] carries every statement so
+//! the tests can print each plan.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use chorus_core::front::SubjectType;
+use chorus_core::front_projection::{Current, Index};
+use chorus_core::front_system::{Presence, System};
+use chorus_core::hlc::Hlc;
+use chorus_core::identity::access::{self, ChannelKind, Chat, Malformed, SpaceKind};
+use chorus_core::identity::{Config, DEFAULT_LIMIT, Group, GroupKind, Member, Prefs, State};
+use chorus_core::op::Op;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+/// The resolver's inputs for one account at one time: `Config`, the presence stage 2 reads, and the
+/// chats stage 4 judges.
+pub struct Loaded {
+    pub config: Config,
+    pub presence: Current,
+    pub chats: access::Chats,
+}
+
+/// Resolve one account's chat policy at `at`: THE answer to "what is this account's chat policy
+/// here" (D-443) for the write path, notification fan-out and the delivery worker alike.
+/// Server consumers receive the stage 4 decision without having to interpret missing chats or
+/// empty member lists.
+///
+/// Most chats are answered without a resolve ([`chat_policy_after`]): a shared space for an
+/// account without a `chat_exclude:` row on this chain, or a DM that lists none of its members.
+/// The rest (a DM with a D-098 list naming one of ours, or an account with an exclusion row on the
+/// chain, even a cleared one) pay one cold load and resolve, which the cache of §4.3/D-448 then
+/// answers from: 3.7–3.8 ms on §13's world for that first answer (`tests/identity_cost.rs`,
+/// release), against SPEC §9's 0.5 ms for a whole ingested op. A fan-out pays it once per such
+/// recipient of a message (outside a DM only for recipients it notifies; the worst case is that
+/// cost × those recipients); the delivery worker once per chat notification it delivers; a write
+/// once when it needs the speaker rule.
+pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
+    chat_policy_after(conn, account, at, channel, &crate::ancestry::walk(conn, channel)?)
+}
+
+/// [`chat_policy`] with `channel`'s ancestry already walked: a fan-out walks it once per op and
+/// judges every recipient's policy against the same outcome (D3 r9).
+///
+/// A chain that does not reach its root is closed. In a shared (or any non-DM, non-internal)
+/// space, an account without a `chat_exclude:` row on one of the walk's hops is answered from the
+/// walk, one primary-key read of the space and one range read of its `chat_exclude:` rows,
+/// without loading or resolving anything (D3 r10; it was the
+/// write path's own shortcut, now the one copy; since the D3 merge exclusions off the chain no
+/// longer turn it off). That answer is exactly the full resolve's
+/// (`fanout_agreement::the_chat_policy_shortcut_equals_the_full_resolve` checks it on generated
+/// worlds), because there stage 4 reads nothing the resolve computes:
+///
+/// - D-098's speaker limit and kept set exist only in a DM space (`limits` needs a DM or internal
+///   space, `speaker_limited` a DM), so `Kept::Members` and `Speakers::Members` cannot arise.
+/// - With no `chat_exclude:` row on the chain, the exclusion map has no key stage 4 reads here
+///   (it reads only the channel's and its thread parents' keys, the walk's hops), so no exclusion
+///   hides the chat or narrows its speakers (`Speakers::Except`, the malformed nested thread rule).
+/// - A malformed `member_ids` is ignored in a shared space on the server (`Membership::Server`),
+///   and a walked chain stays in one space, so no hop is indeterminate for it.
+/// - What is left is whether the chat could be read at all: a hop archived or deleted, the space
+///   deleted or missing, or not in the account's `scope_access` (the loader would not load the
+///   chat): closed. Anything else: open.
+///
+/// **4c (slice 0, ACCESS.md §4.3).** A DM (`space.kind = 'dm'` strictly; `NULL` is
+/// `SpaceKind::Internal`, never a DM) whose every hop is well formed and lists none of the account's
+/// members has no D-098 speaker limit to apply — the same line answers it exactly. A list naming any
+/// `member` row, archived or deleted included, keeps the limit (`Kept::Members`/`Speakers::Members`),
+/// a malformed one is indeterminate (closed), and an exclusion on the chain narrows the speakers
+/// (`Speakers::Except`), so none of them shortcuts.
+pub fn chat_policy_after(
+    conn: &Connection,
+    account: &str,
+    at: i64,
+    channel: &str,
+    walk: &crate::ancestry::WalkOutcome,
+) -> anyhow::Result<access::ChatPolicy> {
+    policy(conn, account, at, channel, walk, true)
+}
+
+/// [`chat_policy`] without its shortcut: always a cold load and resolve once the chain reaches its
+/// root. Public only so the tests can compare the shortcut with it; nothing else calls it.
+#[doc(hidden)]
+pub fn resolved(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
+    policy(conn, account, at, channel, &crate::ancestry::walk(conn, channel)?, false)
+}
+
+fn policy(
+    conn: &Connection,
+    account: &str,
+    at: i64,
+    channel: &str,
+    walk: &crate::ancestry::WalkOutcome,
+    shortcut: bool,
+) -> anyhow::Result<access::ChatPolicy> {
+    let crate::ancestry::WalkOutcome::Root { space_id, hops } = walk else {
+        return Ok(CLOSED);
+    };
+    if !shortcut {
+        return resolve_policy(conn, account, at, channel);
+    }
+    let space: Option<(Option<String>, bool, i64, String)> = conn
+        .prepare_cached(SPACE_FOR_POLICY)?
+        .query_row(params![account, space_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?;
+    // a space that is not projected has no chats to load: the full resolve finds none either
+    let Some((kind, readable, chats_seq, chats_op_id)) = space else { return Ok(CLOSED) };
+    // a space the loader would not load is closed, exactly as the full resolve answers it
+    if !readable {
+        return Ok(CLOSED);
+    }
+    let readable_space = ReadableSpace;
+    let shared = !matches!(kind.as_deref(), None | Some("internal" | "dm"));
+    if shared && !exclusion_on_chain(conn, account, hops, &mut None)? {
+        return Ok(shortcut_answer(readable, hops));
+    }
+    // 4c (ACCESS.md §4.3, slice 0): a DM whose every hop lists none of our members has no D-098
+    // speaker limit to apply, and no exclusion on this chain, so the shared line above answers it
+    // exactly. `kind` must be `"dm"` strictly: NULL is `SpaceKind::Internal`, never a DM.
+    if kind.as_deref() == Some("dm")
+        && !exclusion_on_chain(conn, account, hops, &mut None)?
+        && dm_lists_none_of_ours(conn, account, hops)?
+    {
+        return Ok(shortcut_answer(readable, hops));
+    }
+    answer(conn, account, at, channel, space_id, chats_seq, &chats_op_id, readable_space)
+}
+
+/// The answer 4b and 4c agree on: open when the space is readable and no hop is archived or
+/// deleted, closed otherwise.
+fn shortcut_answer(readable: bool, hops: &[crate::ancestry::ChainStep]) -> access::ChatPolicy {
+    let open = readable && !hops.iter().any(|h| h.channel.archived || h.channel.deleted);
+    if open { OPEN } else { CLOSED }
+}
+
+/// Whether every hop of a `Root` walk's `member_ids` is well formed and names none of `account`'s
+/// members. SQL `NULL` is the empty list (unlisted); JSON `"null"`, a non-array, or an array with a
+/// non-string in it is malformed and never shortcuts (UI11b: malformed membership is never an
+/// unrestricted list); a list naming any `member` row — archived or deleted included, matching
+/// `Config.members.contains_key` — keeps the D-098 speaker limit, so it never shortcuts.
+fn dm_lists_none_of_ours(
+    conn: &Connection,
+    account: &str,
+    hops: &[crate::ancestry::ChainStep],
+) -> anyhow::Result<bool> {
+    for hop in hops {
+        let Some(raw) = hop.channel.member_ids.as_deref() else { continue };
+        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else { return Ok(false) };
+        if items.iter().any(|item| item.as_str().is_none()) {
+            return Ok(false);
+        }
+        if items.is_empty() {
+            continue;
+        }
+        let named: bool = conn.prepare_cached(MEMBER_NAMED)?.query_row(params![account, raw], |r| r.get(0))?;
+        if named {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Stage 4's read answer for one account (`identity::access::chat`'s `visible`, what the
+/// reference's G7 asks for `find`; D-188 enforces it in current-front search), resolved at most
+/// once per reader and asked per chat. Search keeps its own D-098 rule and asks this on top, so it
+/// only ever narrows (1a review r3: search returned results stage 4 hides, a leak).
+pub struct ChatReader {
+    account: String,
+    at: i64,
+    /// The account's `chat_exclude:` channels, read once (one range read of `pref`).
+    excluded: Option<std::collections::HashSet<String>>,
+    resolved: Option<(Loaded, chorus_core::identity::Resolution)>,
+}
+
+impl ChatReader {
+    pub fn new(account: &str, at: i64) -> Self {
+        Self { account: account.to_string(), at, excluded: None, resolved: None }
+    }
+
+    /// Stage 4 for `channel`, whose `Root` walk the caller already has (`hops`). `None` when no
+    /// `chat_exclude:` row of the account lies on the chain: then stage 4 reads nothing an
+    /// exclusion changes, and the caller's own rules (liveness, and D-098's kept chats from the
+    /// recorded front in `search_view`) stand. Otherwise `Some(visible)`, after at most one load
+    /// and resolve per reader, so search pays the resolve only for an excluded chat (SPEC §9).
+    pub fn visible(
+        &mut self,
+        conn: &Connection,
+        channel: &str,
+        hops: &[crate::ancestry::ChainStep],
+    ) -> anyhow::Result<Option<bool>> {
+        if !exclusion_on_chain(conn, &self.account, hops, &mut self.excluded)? {
+            return Ok(None);
+        }
+        self.resolved_visible(conn, channel).map(Some)
+    }
+
+    fn resolved_visible(&mut self, conn: &Connection, channel: &str) -> anyhow::Result<bool> {
+        if self.resolved.is_none() {
+            let loaded = load(conn, &self.account, self.at)?;
+            let moment = chorus_core::identity::Moment { at: self.at, presence: &loaded.presence, reader: None };
+            let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
+            self.resolved = Some((loaded, resolution));
+        }
+        let (loaded, resolution) = self.resolved.as_ref().expect("resolved above");
+        Ok(access::chat(&loaded.config, resolution.counted.value(), &loaded.chats, channel, None).visible)
+    }
+}
+
+/// Stage 4 through a cold load and resolve.
+fn resolve_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
+    let loaded = load(conn, account, at)?;
+    let moment = chorus_core::identity::Moment { at, presence: &loaded.presence, reader: None };
+    let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
+    Ok(access::server_chat_policy(&loaded.config, resolution.counted.value(), &loaded.chats, channel))
+}
+
+const CLOSED: access::ChatPolicy =
+    access::ChatPolicy { kept: access::Kept::Closed, speakers: access::Speakers::Closed };
+
+/// The shortcut's open answer: nothing limits this chat's kept set or speakers.
+const OPEN: access::ChatPolicy = access::ChatPolicy { kept: access::Kept::Open, speakers: access::Speakers::Open };
+
+// ─── the cache (ACCESS.md §4.3, D-448) ───────────────────────────────────────────────────────────
+
+/// How many resolved accounts one thread keeps. §13's account is a few hundred KB of `Config` plus
+/// its resolved `Counted`, so this is a bounded few MB per thread and covers `fanout_50_accounts`
+/// (Neon, ACCESS-0 r2 finding 7: 32 did not).
+const IDENTITY_LRU: usize = 64;
+/// How many spaces' `Chats` one thread keeps: a space's chats are its channels, never its history.
+const CHATS_LRU: usize = 32;
+/// How many accounts' front boundaries one thread keeps (one per presence revision seen).
+const FRONTS_LRU: usize = 64;
+/// How many stage-4 answers one thread keeps: `(identity entry, chats revision, channel)`.
+const ANSWERS_LRU: usize = 128;
+/// How many revisions of **one** account the identity and front caches keep: the current one and the
+/// one before it (a `SAVEPOINT` may have filled during an op that then rolled back). Without this cap
+/// one busy switcher fills the whole LRU with its own obsolete revisions and evicts every other
+/// account on the thread.
+const IDENTITY_REVISIONS: usize = 2;
+const FRONT_REVISIONS: usize = 2;
+
+/// One account's resolved stages 1–3 at one counter state, good for `[valid_from, valid_until)`.
+///
+/// The key is `(generation, account, config_seq, config_op_id, presence_seq, presence_op_id)`: the
+/// generation is a random token per database and per rebuild/purge/restore, and each `*_op_id` is a
+/// **chained** revision id ([`chained_rev`]) naming that counter's whole history, so an entry filled
+/// inside a `SAVEPOINT` or a batch that later rolls back can never answer a later op (ACCESS.md
+/// §4.3 "Rollback-safe cache key").
+struct IdentityEntry {
+    generation: String,
+    account: String,
+    config_seq: i64,
+    config_op_id: String,
+    presence_seq: i64,
+    presence_op_id: String,
+    valid_from: i64,
+    valid_until: i64,
+    config: Rc<Config>,
+    resolution: Rc<chorus_core::identity::Resolution>,
+}
+
+impl IdentityEntry {
+    fn matches(&self, generation: &str, account: &str, key: (i64, &str, i64, &str)) -> bool {
+        self.generation == generation
+            && self.account == account
+            && self.config_seq == key.0
+            && self.config_op_id == key.1
+            && self.presence_seq == key.2
+            && self.presence_op_id == key.3
+    }
+
+    fn same_config(&self, generation: &str, account: &str, config_seq: i64, config_op_id: &str) -> bool {
+        self.generation == generation
+            && self.account == account
+            && self.config_seq == config_seq
+            && self.config_op_id == config_op_id
+    }
+}
+
+/// One space's `Chats` at one revision of its channel rows (`space.(chats_seq, chats_op_id)`).
+///
+/// **Precondition (Opus, ACCESS-0 r3 finding N1):** the key carries no account, because the rows are
+/// account-independent only once `SPACE_FOR_POLICY` has said this account may read the space and the
+/// loader's `account_chats_in_space` has filtered `scope_access` for it. So a `Chats` row may only be
+/// read or filled through a [`ReadableSpace`] proof: the readability gate in [`policy`] is the one
+/// place that can make one, and it runs before any answer for this space.
+struct ChatsEntry {
+    generation: String,
+    space_id: String,
+    seq: i64,
+    op_id: String,
+    chats: Rc<access::Chats>,
+}
+
+/// Proof that the readability gate ([`SPACE_FOR_POLICY`]) said "readable" for this account and this
+/// space in this snapshot, before anything read or filled the space's [`Chats`](access::Chats)
+/// (ACCESS.md §4.3, D-443). [`policy`] is the only constructor, so a caller that skips the gate does
+/// not compile rather than caching an empty chat list under a key every account shares (Opus, r3 N1).
+#[derive(Clone, Copy)]
+struct ReadableSpace;
+
+/// An account's front boundaries (every applied front op's time and every `front_interval` edge) at
+/// one presence revision, ascending. Read once per revision: a fan-out asks "is a front op after
+/// `at`" per recipient per op, and either way that answer is a binary search in this list.
+struct FrontEntry {
+    generation: String,
+    account: String,
+    presence_seq: i64,
+    presence_op_id: String,
+    boundaries: Rc<Vec<i64>>,
+}
+
+/// Stage 4's answer for one channel, keyed on everything it reads: the identity entry's counters,
+/// the space's chats revision and the channel itself, and good for the same
+/// `[valid_from, valid_until)` as the identity entry it was computed from: a timed config row that
+/// starts or ends inside that window changes the answer even when no op arrived (Neon, ACCESS-0 r2
+/// finding 2).
+struct AnswerEntry {
+    generation: String,
+    account: String,
+    config_seq: i64,
+    config_op_id: String,
+    presence_seq: i64,
+    presence_op_id: String,
+    space_id: String,
+    chats_seq: i64,
+    chats_op_id: String,
+    channel: String,
+    valid_from: i64,
+    valid_until: i64,
+    policy: access::ChatPolicy,
+}
+
+#[derive(Default)]
+struct Caches {
+    /// Most recently used first.
+    identity: Vec<IdentityEntry>,
+    chats: Vec<ChatsEntry>,
+    fronts: Vec<FrontEntry>,
+    answers: Vec<AnswerEntry>,
+}
+
+thread_local! {
+    static CACHES: std::cell::RefCell<Caches> = std::cell::RefCell::new(Caches::default());
+    /// Set only by [`NoCacheFillGuard`]: a synthetic dry run's `SAVEPOINT` adds nothing.
+    static NO_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static WARM_FRONT_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static BYPASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What the identity cache did on this thread since [`reset_cache_stats`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    /// An exact `(generation, account, config, presence)` hit inside its interval.
+    pub hits: u64,
+    /// A full load and resolve.
+    pub misses: u64,
+    /// A front change answered by re-resolving the cached `Config` with fresh presence only.
+    pub warm_front_hits: u64,
+    /// A question answered cold without reading or filling the LRU: a historical one (a front op
+    /// after `at`), or any question on a database with no generation token.
+    pub bypasses: u64,
+}
+
+/// [`CacheStats`] for this thread. The fan-out and equivalence tests read it; nothing else does.
+#[doc(hidden)]
+pub fn cache_stats() -> CacheStats {
+    CacheStats {
+        hits: HITS.with(std::cell::Cell::get),
+        misses: MISSES.with(std::cell::Cell::get),
+        warm_front_hits: WARM_FRONT_HITS.with(std::cell::Cell::get),
+        bypasses: BYPASSES.with(std::cell::Cell::get),
+    }
+}
+
+#[doc(hidden)]
+pub fn reset_cache_stats() {
+    HITS.with(|c| c.set(0));
+    MISSES.with(|c| c.set(0));
+    WARM_FRONT_HITS.with(|c| c.set(0));
+    BYPASSES.with(|c| c.set(0));
+}
+
+/// Disables cache fills on this thread for its lifetime (ACCESS.md §6.1 A.3): a synthetic dry run
+/// that rolls its `SAVEPOINT` back adds no entry. Production fills inside `SAVEPOINT accept_op` and
+/// `Db::read()` are deliberately allowed: every key carries a chained revision id ([`chained_rev`]),
+/// which makes them rollback-safe by construction.
+#[doc(hidden)]
+pub struct NoCacheFillGuard {
+    previous: bool,
+}
+
+impl NoCacheFillGuard {
+    pub fn new() -> Self {
+        NoCacheFillGuard { previous: NO_FILL.with(|n| n.replace(true)) }
+    }
+}
+
+impl Default for NoCacheFillGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for NoCacheFillGuard {
+    fn drop(&mut self) {
+        NO_FILL.with(|n| n.set(self.previous));
+    }
+}
+
+fn filling() -> bool {
+    !NO_FILL.with(std::cell::Cell::get)
+}
+
+/// The identity entry for this exact revision at `at`, promoted to the front of the LRU.
+fn cached_identity(
+    generation: &str,
+    account: &str,
+    key: (i64, &str, i64, &str),
+    at: i64,
+) -> Option<(i64, i64, Rc<Config>, Rc<chorus_core::identity::Resolution>)> {
+    CACHES.with(|c| {
+        let mut c = c.borrow_mut();
+        let i = c
+            .identity
+            .iter()
+            .position(|e| e.matches(generation, account, key) && e.valid_from <= at && at < e.valid_until)?;
+        let hit = {
+            let entry = &c.identity[i];
+            (entry.valid_from, entry.valid_until, entry.config.clone(), entry.resolution.clone())
+        };
+        promote(&mut c.identity, i);
+        Some(hit)
+    })
+}
+
+/// Move the entry at `i` to the front: a hit is the most recently used entry, so these caches are
+/// LRUs, not FIFOs (the busiest account must not be the first one evicted).
+fn promote<T>(entries: &mut [T], i: usize) {
+    entries[..=i].rotate_right(1);
+}
+
+/// Keep at most `keep` entries per `(generation, account)` (the list is most recently used first), so
+/// one account's revision churn cannot evict every other account from the LRU.
+fn cap_revisions<T>(entries: &mut Vec<T>, keep: usize, key: impl Fn(&T) -> (&str, &str)) {
+    let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut over = Vec::with_capacity(entries.len());
+    for entry in entries.iter() {
+        let (generation, account) = key(entry);
+        let n = counts.entry((generation.to_string(), account.to_string())).or_default();
+        *n += 1;
+        over.push(*n > keep);
+    }
+    let mut over = over.into_iter();
+    entries.retain(|_| !over.next().unwrap_or(false));
+}
+
+/// A filled identity entry: the front of the LRU, the same revision replaced, one account's
+/// revisions capped, the LRU bounded.
+fn put_identity(entry: IdentityEntry) {
+    CACHES.with(|c| {
+        let mut c = c.borrow_mut();
+        c.identity.retain(|e| {
+            !e.matches(
+                &entry.generation,
+                &entry.account,
+                (entry.config_seq, entry.config_op_id.as_str(), entry.presence_seq, entry.presence_op_id.as_str()),
+            )
+        });
+        c.identity.insert(0, entry);
+        cap_revisions(&mut c.identity, IDENTITY_REVISIONS, |e| (&e.generation, &e.account));
+        c.identity.truncate(IDENTITY_LRU);
+    });
+}
+
+/// A filled front-boundaries entry, placed and capped like [`put_identity`].
+fn put_front(entry: FrontEntry) {
+    CACHES.with(|c| {
+        let mut c = c.borrow_mut();
+        c.fronts.retain(|e| {
+            !(e.generation == entry.generation
+                && e.account == entry.account
+                && e.presence_seq == entry.presence_seq
+                && e.presence_op_id == entry.presence_op_id)
+        });
+        c.fronts.insert(0, entry);
+        cap_revisions(&mut c.fronts, FRONT_REVISIONS, |e| (&e.generation, &e.account));
+        c.fronts.truncate(FRONTS_LRU);
+    });
+}
+
+/// The cache path of [`policy`]: an exact hit, a warm presence-only re-resolve, or a cold load.
+///
+/// A historical question (a front boundary after `at`) bypasses the LRU entirely: stages 2–3 are
+/// folded per query there (IDENTITY §1.7). The front boundaries and stage 4's answer are memoized on
+/// the same invalidation keys, so a fan-out's per-recipient cost is a few key reads: a 32-deep
+/// restricted chat on §13's world cost ~0.37 ms per answer before (two scans and a 32-level walk
+/// each), a few microseconds after.
+#[allow(clippy::too_many_arguments)]
+fn answer(
+    conn: &Connection,
+    account: &str,
+    at: i64,
+    channel: &str,
+    space_id: &str,
+    chats_seq: i64,
+    chats_op_id: &str,
+    readable: ReadableSpace,
+) -> anyhow::Result<access::ChatPolicy> {
+    let (generation, config_seq, config_op_id, presence_seq, presence_op_id) = identity_row(conn, account)?;
+    // A database without a generation token (migrated before D-448 wrote it in the migration's own
+    // transaction, or with the write lost) has no usable cache key: `IDENTITY_ROW` returns no row and
+    // the collapsed ("", 0, "", 0, "") key would keep answering from an entry no op can invalidate.
+    // Fail closed: bypass every LRU and answer from the cold resolve (Neon, ACCESS-0 r2 finding 5).
+    if generation.is_empty() {
+        BYPASSES.with(|c| c.set(c.get() + 1));
+        return resolve_policy(conn, account, at, channel);
+    }
+    let key = (config_seq, config_op_id.as_str(), presence_seq, presence_op_id.as_str());
+    if let Some((valid_from, valid_until, config, resolution)) = cached_identity(&generation, account, key, at) {
+        HITS.with(|c| c.set(c.get() + 1));
+        return answer_stage4(
+            conn,
+            &generation,
+            account,
+            key,
+            space_id,
+            chats_seq,
+            chats_op_id,
+            channel,
+            at,
+            valid_from,
+            valid_until,
+            &config,
+            &resolution,
+            readable,
+        );
+    }
+    let boundaries = front_boundaries(conn, &generation, account, presence_seq, &presence_op_id)?;
+    let (front_le, front_gt) = bounds_in(&boundaries, at);
+    if front_gt != i64::MAX {
+        BYPASSES.with(|c| c.set(c.get() + 1));
+        return resolve_policy(conn, account, at, channel);
+    }
+    let current = crate::fronts::current_readonly(conn, account)?;
+    // stage 2's input once: the warm arm re-resolves from the cached config with it, the cold arm
+    // loads the config and reuses the same presence (Neon, ACCESS-0 r2 finding 8)
+    let presence = presence_at(conn, account, at, current, front_gt)?;
+    // a front change keeps `Config` and the edges: reuse a cached config of this exact revision
+    let warm = CACHES.with(|c| {
+        c.borrow()
+            .identity
+            .iter()
+            .find(|e| e.same_config(&generation, account, config_seq, &config_op_id))
+            .map(|e| e.config.clone())
+    });
+    let (config, resolution) = match warm {
+        Some(config) => {
+            WARM_FRONT_HITS.with(|c| c.set(c.get() + 1));
+            let moment = chorus_core::identity::Moment { at, presence: &presence, reader: None };
+            let resolution = chorus_core::identity::resolve(&config, &moment);
+            (config, Rc::new(resolution))
+        }
+        None => {
+            MISSES.with(|c| c.set(c.get() + 1));
+            // only `Config` is needed here: stage 4 loads the answered chain's own space's chats, so
+            // the whole-world chat read `load` would do is skipped (Neon, ACCESS-0 r2 finding 8)
+            let config = Rc::new(load_config(conn, account)?);
+            let moment = chorus_core::identity::Moment { at, presence: &presence, reader: None };
+            let resolution = chorus_core::identity::resolve(&config, &moment);
+            (config, Rc::new(resolution))
+        }
+    };
+    // IDENTITY §1.7: the presence fold and the timed rows bound how long this answer holds
+    let (timed_le, timed_gt) = timed_bounds(&config, at);
+    let (valid_from, valid_until) = (front_le.max(timed_le), front_gt.min(timed_gt));
+    let entry = IdentityEntry {
+        generation: generation.clone(),
+        account: account.to_string(),
+        config_seq,
+        config_op_id: config_op_id.clone(),
+        presence_seq,
+        presence_op_id: presence_op_id.clone(),
+        valid_from,
+        valid_until,
+        config: config.clone(),
+        resolution: resolution.clone(),
+    };
+    if filling() {
+        put_identity(entry);
+    }
+    answer_stage4(
+        conn,
+        &generation,
+        account,
+        key,
+        space_id,
+        chats_seq,
+        chats_op_id,
+        channel,
+        at,
+        valid_from,
+        valid_until,
+        &config,
+        &resolution,
+        readable,
+    )
+}
+
+/// Stage 4 for one channel, from the answer memo when this exact `(identity entry, chats revision,
+/// channel)` was answered for a time inside the answer's `[valid_from, valid_until)`, else by the
+/// one choke point and into the memo.
+#[allow(clippy::too_many_arguments)]
+fn answer_stage4(
+    conn: &Connection,
+    generation: &str,
+    account: &str,
+    key: (i64, &str, i64, &str),
+    space_id: &str,
+    chats_seq: i64,
+    chats_op_id: &str,
+    channel: &str,
+    at: i64,
+    valid_from: i64,
+    valid_until: i64,
+    config: &Rc<Config>,
+    resolution: &Rc<chorus_core::identity::Resolution>,
+    readable: ReadableSpace,
+) -> anyhow::Result<access::ChatPolicy> {
+    let cached = CACHES.with(|c| {
+        let mut c = c.borrow_mut();
+        let i = c.answers.iter().position(|e| {
+            e.holds(generation, account, key, space_id, chats_seq, chats_op_id, channel) && e.covers(at)
+        })?;
+        let policy = c.answers[i].policy.clone();
+        promote(&mut c.answers, i);
+        Some(policy)
+    });
+    if let Some(policy) = cached {
+        return Ok(policy);
+    }
+    let chats = chats_for(conn, readable, generation, account, space_id, chats_seq, chats_op_id)?;
+    let policy = access::server_chat_policy(config, resolution.counted.value(), &chats, channel);
+    if filling() {
+        CACHES.with(|c| {
+            let mut c = c.borrow_mut();
+            // the same key answers for one interval at a time: a new interval replaces the old
+            c.answers.retain(|e| !e.holds(generation, account, key, space_id, chats_seq, chats_op_id, channel));
+            c.answers.insert(
+                0,
+                AnswerEntry {
+                    generation: generation.to_string(),
+                    account: account.to_string(),
+                    config_seq: key.0,
+                    config_op_id: key.1.to_string(),
+                    presence_seq: key.2,
+                    presence_op_id: key.3.to_string(),
+                    space_id: space_id.to_string(),
+                    chats_seq,
+                    chats_op_id: chats_op_id.to_string(),
+                    channel: channel.to_string(),
+                    valid_from,
+                    valid_until,
+                    policy: policy.clone(),
+                },
+            );
+            c.answers.truncate(ANSWERS_LRU);
+        });
+    }
+    Ok(policy)
+}
+
+impl AnswerEntry {
+    /// Whether this memo is about the same question (every key, but not the interval it holds for).
+    #[allow(clippy::too_many_arguments)]
+    fn holds(
+        &self,
+        generation: &str,
+        account: &str,
+        key: (i64, &str, i64, &str),
+        space_id: &str,
+        chats_seq: i64,
+        chats_op_id: &str,
+        channel: &str,
+    ) -> bool {
+        self.generation == generation
+            && self.account == account
+            && self.config_seq == key.0
+            && self.config_op_id == key.1
+            && self.presence_seq == key.2
+            && self.presence_op_id == key.3
+            && self.space_id == space_id
+            && self.chats_seq == chats_seq
+            && self.chats_op_id == chats_op_id
+            && self.channel == channel
+    }
+
+    /// Whether the memo was computed for `at`, not for another time in the same revision.
+    fn covers(&self, at: i64) -> bool {
+        self.valid_from <= at && at < self.valid_until
+    }
+}
+
+/// The account's front boundaries at one presence revision: every applied front op's time and every
+/// `front_interval` edge. Ascending and deduplicated; a binary search then answers both "latest
+/// boundary at or before `at`" and "earliest boundary after it" without touching the database.
+fn front_boundaries(
+    conn: &Connection,
+    generation: &str,
+    account: &str,
+    presence_seq: i64,
+    presence_op_id: &str,
+) -> anyhow::Result<Rc<Vec<i64>>> {
+    let cached = CACHES.with(|c| {
+        let mut c = c.borrow_mut();
+        let i = c.fronts.iter().position(|e| {
+            e.generation == generation
+                && e.account == account
+                && e.presence_seq == presence_seq
+                && e.presence_op_id == presence_op_id
+        })?;
+        let boundaries = c.fronts[i].boundaries.clone();
+        promote(&mut c.fronts, i);
+        Some(boundaries)
+    });
+    if let Some(boundaries) = cached {
+        return Ok(boundaries);
+    }
+    let mut times: Vec<i64> = {
+        let mut st = conn.prepare_cached(FRONT_TIMES)?;
+        let rows = st.query_map(params![format!("account:{account}")], |r| r.get::<_, i64>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    {
+        let mut st = conn.prepare_cached(LEGACY_EDGES)?;
+        let rows = st.query_map(params![account], |r| r.get::<_, i64>(0))?;
+        times.extend(rows.collect::<Result<Vec<i64>, _>>()?);
+    }
+    times.sort_unstable();
+    times.dedup();
+    let boundaries = Rc::new(times);
+    if filling() {
+        put_front(FrontEntry {
+            generation: generation.to_string(),
+            account: account.to_string(),
+            presence_seq,
+            presence_op_id: presence_op_id.to_string(),
+            boundaries: boundaries.clone(),
+        });
+    }
+    Ok(boundaries)
+}
+
+/// `(latest boundary at or before `at`, earliest boundary after it)` in an ascending list;
+/// `[i64::MIN, i64::MAX)` when it has none.
+fn bounds_in(boundaries: &[i64], at: i64) -> (i64, i64) {
+    let above = boundaries.partition_point(|&t| t <= at);
+    let le = if above == 0 { i64::MIN } else { boundaries[above - 1] };
+    let gt = boundaries.get(above).copied().unwrap_or(i64::MAX);
+    (le, gt)
+}
+
+/// One space's chats, from the LRU when its revision matches, else from the database.
+///
+/// Takes the [`ReadableSpace`] proof rather than a bare `space_id`: the entry's key has no account
+/// (see [`ChatsEntry`]), so the readability gate must have run for this caller first.
+fn chats_for(
+    conn: &Connection,
+    _readable: ReadableSpace,
+    generation: &str,
+    account: &str,
+    space_id: &str,
+    seq: i64,
+    op_id: &str,
+) -> anyhow::Result<Rc<access::Chats>> {
+    let cached = CACHES.with(|c| {
+        let mut c = c.borrow_mut();
+        let i = c
+            .chats
+            .iter()
+            .position(|e| e.generation == generation && e.space_id == space_id && e.seq == seq && e.op_id == op_id)?;
+        let chats = c.chats[i].chats.clone();
+        promote(&mut c.chats, i);
+        Some(chats)
+    });
+    if let Some(chats) = cached {
+        return Ok(chats);
+    }
+    let chats = Rc::new(read_chats(conn, CHATS_IN_SPACE.as_str(), params![account, space_id])?);
+    if filling() {
+        CACHES.with(|c| {
+            let mut c = c.borrow_mut();
+            c.chats.retain(|e| {
+                !(e.generation == generation && e.space_id == space_id && e.seq == seq && e.op_id == op_id)
+            });
+            c.chats.insert(
+                0,
+                ChatsEntry {
+                    generation: generation.to_string(),
+                    space_id: space_id.to_string(),
+                    seq,
+                    op_id: op_id.to_string(),
+                    chats: chats.clone(),
+                },
+            );
+            c.chats.truncate(CHATS_LRU);
+        });
+    }
+    Ok(chats)
+}
+
+/// The account's cache row and the database's generation token, in one statement: together they are
+/// the key every read below matches. A missing row is `(0, "", 0, "")` (ACCESS.md §4.3).
+fn identity_row(conn: &Connection, account: &str) -> anyhow::Result<(String, i64, String, i64, String)> {
+    Ok(conn
+        .prepare_cached(IDENTITY_ROW)?
+        .query_row(params![account, crate::db::GENERATION_KEY], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()?
+        .unwrap_or_else(|| (String::new(), 0, String::new(), 0, String::new())))
+}
+
+/// `(latest front boundary <= at, earliest front boundary > at)` for a configured account, in ONE
+/// pass over its front ops (`op_scope_seq` covers `(scope, seq)`). `[i64::MIN, i64::MAX)` when it
+/// has none. Includes every front kind, `front.unretract` among them.
+fn op_front_bounds(conn: &Connection, account: &str, at: i64) -> anyhow::Result<(i64, i64)> {
+    let (le, gt): (Option<i64>, Option<i64>) = conn
+        .prepare_cached(FRONT_BOUNDS)?
+        .query_row(params![format!("account:{account}"), at], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok((le.unwrap_or(i64::MIN), gt.unwrap_or(i64::MAX)))
+}
+
+/// The same pair for a legacy account, from its `front_interval` rows (IDENTITY §1.7).
+fn legacy_front_bounds(conn: &Connection, account: &str, at: i64) -> anyhow::Result<(i64, i64)> {
+    let (start_le, end_le, start_gt, end_gt): (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = conn
+        .prepare_cached(LEGACY_FRONT_BOUNDS)?
+        .query_row(params![account, at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let le = [start_le, end_le].into_iter().flatten().max().unwrap_or(i64::MIN);
+    let gt = [start_gt, end_gt].into_iter().flatten().min().unwrap_or(i64::MAX);
+    Ok((le, gt))
+}
+
+/// `(latest timed boundary <= at, earliest timed boundary > at)` over the timed rows stages 1–3
+/// read (IDENTITY §1.7): the time-rule transitions and their coverage, lineage remaps' windows,
+/// relations' `since_at`/`until_at` (`expand` enforces those), and blend compositions' `since_at`.
+/// `TimeRules`' coverage only bounds when the account actually has time rules: the default
+/// `covered_until == 0` would otherwise clamp every interval to `[0, …)` for no reason.
+fn timed_bounds(config: &Config, at: i64) -> (i64, i64) {
+    let mut le = i64::MIN;
+    let mut gt = i64::MAX;
+    let mut consider = |b: i64| {
+        if b <= at {
+            le = le.max(b);
+        } else {
+            gt = gt.min(b);
+        }
+    };
+    for (t, _) in &config.time_rules.transitions {
+        consider(*t);
+    }
+    if config.time_rules.version != 0 || !config.time_rules.transitions.is_empty() {
+        consider(config.time_rules.covered_until);
+    }
+    for rule in &config.relations {
+        if let Some(since) = rule.since_at {
+            consider(since);
+        }
+        if let Some(until) = rule.until_at {
+            consider(until);
+        }
+    }
+    for remap in &config.lineage.remaps {
+        consider(remap.effective_at);
+        if let Some(until) = remap.until_at {
+            consider(until);
+        }
+    }
+    for part in config.members.values().flat_map(|m| m.composition.iter()) {
+        if let Some(since) = part.since_at {
+            consider(since);
+        }
+    }
+    for part in config.states.values().flat_map(|s| s.composition.iter()) {
+        if let Some(since) = part.since_at {
+            consider(since);
+        }
+    }
+    (le, gt)
+}
+
+// ─── invalidation: what an accepted op changes (ACCESS-0, D-448) ─────────────────────────────
+
+/// Which part of the identity answer one op invalidates (`docs/ACCESS.md` §4.3 "Lazy
+/// invalidation"). [`classify`] is the one classification, and [`after_project`] applies it inside
+/// the op's transaction; the cache itself keys on the counters it writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Touch {
+    /// Nothing the resolver reads: an ordinary message, a read mark, a reaction, a post, a draft.
+    Nothing,
+    /// A front op: stage 2's presence refolds, stages 1 and 3 stay (`presence_seq`).
+    Presence,
+    /// A member, group, state, relation or identity-pref op: a cold resolve (`config_seq`).
+    Config,
+    /// A `channel.*` op: stage 4's own lists in that channel's space (`space.chats_seq`).
+    Chats,
+    /// A `space.create`/`space.set`: the space's own row, which stage 4 reads (its kind decides the
+    /// D-098/D-264 branch and rides into every `Chat`) — the same revision as [`Touch::Chats`].
+    SpaceChats,
+    /// A message that may complete a waiting thread: [`Touch::Chats`] only when it is the parent of
+    /// a thread channel (the projector resolves it against `channel(parent_message_id)`).
+    ChatsIfParent,
+}
+
+/// The one place that decides which part of the identity answer an op kind changes. Every
+/// `op::CATALOGUE` kind is listed, so the test at the bottom fails when a new one appears.
+///
+/// `pref.set` is [`Touch::Config`] here and narrowed on its key by [`classify`]: only the prefs the
+/// loader reads as `Config` count (`chat_exclude:*`, `chat.hide_private`,
+/// `identity.fronting_layers`, `identity.limit`, `member_subsystem:*`); `chat_hidden:`,
+/// `notify_member:` and the rest reach nothing stages 1–3 read.
+fn classified(kind: &str) -> Option<Touch> {
+    use Touch::{Chats, ChatsIfParent, Config, Nothing, Presence, SpaceChats};
+    Some(match kind {
+        // a front op refolds presence only; `Config` carries none of it today
+        "front.switch"
+        | "front.add"
+        | "front.remove"
+        | "front.update"
+        | "front.retract"
+        | "front.unretract"
+        | "front.amend"
+        | "front.review_resolve"
+        | "front.define"
+        | "front.layer"
+        | "front.change" => Presence,
+
+        // the resolver's configuration rows and the identity prefs
+        "member.create"
+        | "member.set"
+        | "member.archive"
+        | "member.unarchive"
+        | "member.delete"
+        | "member.restore"
+        | "group.create"
+        | "group.set"
+        | "group.delete"
+        | "group.restore"
+        | "group.add_member"
+        | "group.remove_member"
+        | "state.create"
+        | "state.set"
+        | "state.delete"
+        | "state.restore"
+        | "reltype.set"
+        | "reltype.delete"
+        | "relationship.set"
+        | "relationship.delete"
+        | "pref.set"
+        | "system.set" => Config,
+
+        // stage 4 reads a channel row's own list and its thread parent channel
+        "channel.create"
+        | "channel.set"
+        | "channel.archive"
+        | "channel.unarchive"
+        | "channel.delete"
+        | "channel.restore"
+        | "channel.set_permission" => Chats,
+        // a space's own row: its kind decides the D-098/D-264 branch of every chat in it
+        "space.create" | "space.set" => SpaceChats,
+        // a late parent message fills a waiting thread's parent channel
+        "message.send" | "message.forward" => ChatsIfParent,
+
+        // everything else, kind by kind
+        "account.set"
+        | "field.define"
+        | "field.set_def"
+        | "field.delete_def"
+        | "field.set_value"
+        | "space.delete"
+        | "space.restore"
+        | "space.join"
+        | "space.leave"
+        | "space.set_role"
+        | "space.set_roles"
+        | "space.set_permission"
+        | "space.set_sharing"
+        | "message.edit"
+        | "message.delete"
+        | "message.restore"
+        | "message.pin"
+        | "message.unpin"
+        | "handover.ack"
+        | "checklist.set"
+        | "reaction.add"
+        | "reaction.remove"
+        | "read.mark"
+        | "read.set"
+        | "attachment.create"
+        | "attachment.set"
+        | "post.create"
+        | "post.edit"
+        | "post.delete"
+        | "post.restore"
+        | "post.set_visibility"
+        | "post.react"
+        | "post.unreact"
+        | "post.attachment"
+        | "draft.set"
+        | "draft.delete"
+        | "highlight.add"
+        | "highlight.remove"
+        | "highlight.reorder"
+        | "poll.vote"
+        | "message.poll_tally"
+        | "post.poll_tally"
+        | "message.poll_close"
+        | "post.poll_close"
+        | "poll.nudge"
+        | "list.set"
+        | "list.delete"
+        | "list.add"
+        | "list.remove"
+        | "feed.set"
+        | "feed.delete"
+        | "bucket.set"
+        | "bucket.delete"
+        | "bucket.assign"
+        | "bucket.unassign"
+        | "follow.request"
+        | "follow.accept"
+        | "follow.set_ceiling"
+        | "follow.set_prefs"
+        | "follow.end"
+        | "stage.save"
+        | "stage.delete"
+        | "emoji.create"
+        | "emoji.set"
+        | "emoji.delete"
+        | "emoji.restore" => Nothing,
+
+        _ => return None,
+    })
+}
+
+/// The prefs whose value the loader reads as `Config` (IDENTITY §1.2).
+fn identity_pref(key: Option<&str>) -> bool {
+    let Some(key) = key else { return false };
+    key.starts_with("chat_exclude:")
+        || key.starts_with("member_subsystem:")
+        || matches!(key, "chat.hide_private" | "identity.fronting_layers" | "identity.limit")
+}
+
+/// [`classified`], with a `pref.set` narrowed on its key.
+pub fn classify(o: &Op) -> Touch {
+    match classified(&o.kind) {
+        Some(Touch::Config) if o.kind == "pref.set" => {
+            if identity_pref(o.payload.get("key").and_then(Value::as_str)) {
+                Touch::Config
+            } else {
+                Touch::Nothing
+            }
+        }
+        Some(touch) => touch,
+        // a kind this build does not know (`op::validate` refuses it anyway): nothing to bump
+        None => Touch::Nothing,
+    }
+}
+
+/// Apply [`classify`] for one accepted op, inside its transaction (`project::after_insert`).
+///
+/// `o.seq` is the op's row in the log, set before projection; every counter below stores a
+/// **chained** revision id rather than the op id ([`chained_rev`]), so a key names the whole
+/// history of that counter — the op *as stored*, time stamp and payload included — and no
+/// rolled-back fill can answer a later op (ACCESS.md §4.3). Nothing here writes
+/// `identity_cache.config`: a read handle (`Db::query_only`) may run this only through an op's own
+/// write transaction.
+pub fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    let seq = o.seq.unwrap_or(0);
+    match classify(o) {
+        Touch::Nothing => Ok(()),
+        Touch::Presence => match o.scope.strip_prefix("account:") {
+            Some(account) => bump_presence(conn, account, seq, o),
+            None => Ok(()),
+        },
+        Touch::Config => match o.scope.strip_prefix("account:") {
+            Some(account) => bump_config(conn, account, seq, o),
+            None => Ok(()),
+        },
+        Touch::Chats => match o.entity() {
+            Some(channel) => bump_chats(conn, CHATS_SPACES_BY_CHANNEL, channel, seq, o),
+            None => Ok(()),
+        },
+        Touch::SpaceChats => match o.entity() {
+            Some(space) => bump_chats(conn, CHATS_SPACES_BY_SPACE, space, seq, o),
+            None => Ok(()),
+        },
+        Touch::ChatsIfParent => match o.entity() {
+            Some(message) => {
+                // the probe and the bump are one indexed lookup: no waiting thread, no row changed
+                bump_chats(conn, CHATS_SPACES_BY_PARENT, message, seq, o)
+            }
+            None => Ok(()),
+        },
+    }
+}
+
+/// The fields of one op **as stored**, canonically encoded, 32 hex characters.
+///
+/// The chain below names a sequence of stored rows, and an op id does not determine one: a rolled-back
+/// batch is resent with the same client-assigned id, while the server re-stamps `occurred_at` on every
+/// attempt (`ingest::accept` → `time::correct`, from the receive time and the session's clock sample),
+/// and a client's outbox may resent a queued id with a coalesced payload. `seq` is deliberately absent
+/// (a rolled-back rowid is handed out again); everything the presence/config/chats readers fold goes
+/// in, so two stored rows with the same id but a different time, HLC or payload are two revisions
+/// (Opus, ACCESS-0 r4 finding M1′).
+fn stored_op_digest(o: &Op) -> String {
+    fn field(b: &mut Vec<u8>, bytes: &[u8]) {
+        b.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        b.extend_from_slice(bytes);
+    }
+    fn opt_field(b: &mut Vec<u8>, v: Option<&str>) {
+        b.push(u8::from(v.is_some()));
+        field(b, v.unwrap_or_default().as_bytes());
+    }
+    let mut b = Vec::with_capacity(128);
+    field(&mut b, o.id.as_bytes());
+    field(&mut b, o.kind.as_bytes());
+    field(&mut b, &o.v.to_le_bytes());
+    field(&mut b, o.scope.as_bytes());
+    opt_field(&mut b, o.entity_id.as_deref());
+    opt_field(&mut b, o.member_id.as_deref());
+    field(&mut b, o.hlc.to_string().as_bytes());
+    field(&mut b, &o.occurred_at.unwrap_or_default().to_le_bytes());
+    b.push(u8::from(o.occurred_at.is_some()));
+    field(&mut b, &o.device_at.to_le_bytes());
+    // the payload exactly as the projector reads it: `serde_json` prints one `Value` the same way
+    // every time, and these payloads are small (a message's text is not on a bumping op)
+    field(&mut b, &serde_json::to_vec(&o.payload).unwrap_or_default());
+    crate::hex(&Sha256::digest(&b)[..16])
+}
+
+/// One counter's revision id: `H(previous revision ‖ digest(op as stored))`, 32 hex characters.
+///
+/// The cache keys are `(generation, account, config_rev, presence_rev, …)` and
+/// `(generation, space, chats_rev)`, and they must name one *history*, not one op: `op.seq` is a
+/// SQLite rowid without AUTOINCREMENT, so a rolled-back seq is handed out again and the same
+/// `(seq, op_id)` can arrive after a different committed prefix — and the same id can even be stored
+/// with a different `occurred_at` or payload ([`stored_op_digest`]). Chaining the previous revision
+/// makes reuse impossible by construction: a different history yields a different id (SHA-256), the
+/// same history yields the same id, and the same history yields the same answer — whether the fill
+/// happened in a committed op, a `SAVEPOINT accept_op` that rolled back, or a whole batch that did
+/// (Opus, ACCESS-0 r3 finding M1, r4 finding M1′).
+fn chained_rev(prev: &str, o: &Op) -> String {
+    let mut h = Sha256::new();
+    h.update(prev.as_bytes());
+    h.update([0u8]);
+    h.update(stored_op_digest(o).as_bytes());
+    crate::hex(&h.finalize()[..16])
+}
+
+/// The stored revision a bump chains onto (`''` when the row does not exist yet).
+fn stored_rev(conn: &Connection, sql: &str, key: &str) -> anyhow::Result<String> {
+    let rev: Option<String> = conn.prepare_cached(sql)?.query_row(params![key], |r| r.get(0)).optional()?;
+    Ok(rev.unwrap_or_default())
+}
+
+fn bump_presence(conn: &Connection, account: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
+    let rev = chained_rev(&stored_rev(conn, PRESENCE_REV, account)?, o);
+    conn.prepare_cached(BUMP_PRESENCE)?.execute(params![account, seq, rev])?;
+    Ok(())
+}
+
+fn bump_config(conn: &Connection, account: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
+    let rev = chained_rev(&stored_rev(conn, CONFIG_REV, account)?, o);
+    conn.prepare_cached(BUMP_CONFIG)?.execute(params![account, seq, rev])?;
+    Ok(())
+}
+
+/// The same bump for a space's chats: every reached space chains its own stored revision, so the
+/// per-space key names that space's channel history (a message can be a waiting parent in more than
+/// one space).
+fn bump_chats(conn: &Connection, finder: &str, key: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
+    let spaces: Vec<(String, String)> = conn
+        .prepare_cached(finder)?
+        .query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (space, prev) in spaces {
+        conn.prepare_cached(BUMP_CHATS)?.execute(params![seq, chained_rev(&prev, o), space])?;
+    }
+    Ok(())
+}
+
+thread_local! {
+    static LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a `Config` load ran on this thread ([`load`], or the cache's cold miss, which
+/// loads the config alone). The write-path and fan-out tests pin which paths pay a cold resolve
+/// (D3 r3 finding 2, D3 r10); nothing else reads it.
+#[doc(hidden)]
+pub fn loads_on_this_thread() -> u64 {
+    LOADS.with(std::cell::Cell::get)
+}
+
+/// Whether `account` has a `chat_exclude:` row (cleared ones included: a row with a null value
+/// still counts, which only makes a caller resolve when it need not) on one of a `Root` walk's
+/// hops. Stage 4 reads `chat_exclude:<ch>` only for the channel and its thread parent channels,
+/// which for a `Root` walk are exactly its hops, so a row anywhere else changes no answer here
+/// (D3 merge, review finding 4b; before, any row of the account turned the shortcut off). One range
+/// read of `pref`'s primary key, over the exact keys the loader turns into
+/// `Config.prefs.chat_exclude` (an account has few), matched against the hops in memory.
+///
+/// **The one answer** to that question for both callers (1a review r4 medium): the fan-out shortcut
+/// (`policy`) and search's `ChatReader` ask this, so which ancestors count cannot drift between
+/// them. `cache` keeps search's per-request read (the same set is asked per chat); the fan-out
+/// passes a fresh `None`, as it asks once per op.
+fn exclusion_on_chain(
+    conn: &Connection,
+    account: &str,
+    hops: &[crate::ancestry::ChainStep],
+    cache: &mut Option<std::collections::HashSet<String>>,
+) -> anyhow::Result<bool> {
+    if cache.is_none() {
+        let mut st = conn.prepare_cached(EXCLUDED_CHANNELS)?;
+        *cache = Some(st.query_map(params![account], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?);
+    }
+    Ok(cache.as_ref().is_some_and(|set| hops.iter().any(|h| set.contains(&h.channel.id))))
+}
+
+/// The resolver's `Config` for `account` from today's tables. Read-only; counts as a load (the
+/// write-path and fan-out tests pin which paths pay a cold resolve).
+fn load_config(conn: &Connection, account: &str) -> anyhow::Result<Config> {
+    LOADS.with(|n| n.set(n.get() + 1));
+    // ── prefs ────────────────────────────────────────────────────────────────
+    let mut prefs = Prefs::default();
+    let mut member_subsystem = BTreeMap::new();
+    let mut chat_exclude = BTreeMap::new();
+    let mut limit = DEFAULT_LIMIT;
+    {
+        let mut st = conn.prepare_cached(PREFS)?;
+        let mut rows = st.query(params![account])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            if key == "chat.hide_private" {
+                prefs.hide_private = value.as_bool() != Some(false);
+            } else if key == "identity.fronting_layers" {
+                // Parse exactly as core does: null or absent is unset, and a value with a non-string
+                // element is not a list of layer ids (core rejects the whole pref; the loader's
+                // fallback to the default is the same conservative reading).
+                prefs.fronting_layers = serde_json::from_value(value).unwrap_or_default();
+            } else if key == "identity.limit" {
+                limit = value.as_u64().map(|n| n.clamp(1, 32) as u8).unwrap_or(DEFAULT_LIMIT);
+            } else if let Some(member) = key.strip_prefix("member_subsystem:") {
+                let group = value.as_str().map(str::to_string);
+                let clock: Hlc = row.get::<_, String>(2)?.parse().unwrap_or_default();
+                member_subsystem.insert(member.to_string(), (group, clock, String::new()));
+            } else if let Some(channel) = key.strip_prefix("chat_exclude:") {
+                let ids =
+                    value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+                chat_exclude.insert(channel.to_string(), ids);
+            }
+        }
+    }
+    prefs.member_subsystem = member_subsystem;
+    prefs.chat_exclude = chat_exclude;
+
+    // ── members ──────────────────────────────────────────────────────────────
+    let mut members = BTreeMap::new();
+    {
+        let mut st = conn.prepare_cached(MEMBERS)?;
+        let mut rows = st.query(params![account])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let visibility: Option<String> = row.get(3)?;
+            let notify_policy: Option<String> = row.get(4)?;
+            members.insert(
+                id.clone(),
+                Member {
+                    id,
+                    archived: row.get(1)?,
+                    deleted: row.get(2)?,
+                    is_self: row.get(5)?,
+                    composition: Vec::new(),
+                    visibility: visibility.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or(Value::Null),
+                    notify_policy: notify_policy.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default(),
+                },
+            );
+        }
+    }
+
+    // ── groups and states ────────────────────────────────────────────────────
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    {
+        let mut st = conn.prepare_cached(GROUPS)?;
+        let mut rows = st.query(params![account])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let kind: Option<String> = row.get(1)?;
+            let visibility: Option<String> = row.get(4)?;
+            groups.insert(
+                id.clone(),
+                Group {
+                    id,
+                    kind: if kind.as_deref() == Some("subsystem") { GroupKind::Subsystem } else { GroupKind::Group },
+                    parent: row.get(2)?,
+                    deleted: row.get(3)?,
+                    visibility: visibility.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or(Value::Null),
+                    members: Vec::new(),
+                },
+            );
+        }
+        let mut st = conn.prepare_cached(GROUP_MEMBERS)?;
+        let mut rows = st.query(params![account])?;
+        while let Some(row) = rows.next()? {
+            let group: String = row.get(0)?;
+            let member: String = row.get(1)?;
+            if let Some(group) = groups.get_mut(&group) {
+                group.members.push(member);
+            }
+        }
+    }
+    let mut states = BTreeMap::new();
+    {
+        let mut st = conn.prepare_cached(STATES)?;
+        let mut rows = st.query(params![account])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            states.insert(id.clone(), State { id, deleted: row.get(1)?, composition: Vec::new() });
+        }
+    }
+
+    let config = Config { account_id: account.to_string(), limit, members, groups, states, prefs, ..Config::default() };
+    Ok(config)
+}
+
+/// Build the resolver's inputs for `account` at `at` from today's tables. Read-only.
+pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded> {
+    let config = load_config(conn, account)?;
+    // ── chats ────────────────────────────────────────────────────────────────
+    let chats = read_chats(conn, CHANNELS.as_str(), params![account])?;
+    let presence = presence(conn, account, at)?;
+    Ok(Loaded { config, presence, chats })
+}
+
+/// The [`CHANNELS`]-shaped rows a statement returns, as stage 4's `Chats`.
+fn read_chats(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> anyhow::Result<access::Chats> {
+    let mut chats = BTreeMap::new();
+    let mut st = conn.prepare_cached(sql)?;
+    let mut rows = st.query(args)?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let kind: Option<String> = row.get(1)?;
+        let space: Option<String> = row.get(2)?;
+        let listed = match row.get::<_, Option<String>>(3)? {
+            None => Ok(Vec::new()),
+            Some(raw) => listed(&raw),
+        };
+        let chat = chat(id.clone(), kind, space, listed, row.get(4)?, row.get(5)?, row.get(6)?);
+        chats.insert(id, chat);
+    }
+    Ok(chats)
+}
+
+/// `member_ids` exactly as §1.2 wants it: a list of ids, or `Malformed` for any other stored shape
+/// (a number, an object, a string, an array with a non-string in it) — never an empty list, which
+/// would be unrestricted (UI11b).
+fn listed(raw: &str) -> Result<Vec<String>, Malformed> {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else { return Err(Malformed) };
+    let mut ids = Vec::with_capacity(items.len());
+    for item in &items {
+        match item.as_str() {
+            Some(id) => ids.push(id.to_string()),
+            None => return Err(Malformed),
+        }
+    }
+    Ok(ids)
+}
+
+/// One chat row of [`crate::ancestry::ACCOUNT_CHATS`] as the core resolver reads it; the thread
+/// parent channel (one hop) is resolved by that statement, inside the ancestry module (D-443).
+fn chat(
+    id: String,
+    kind: Option<String>,
+    space: Option<String>,
+    listed: Result<Vec<String>, Malformed>,
+    parent: Option<String>,
+    archived: bool,
+    deleted: bool,
+) -> Chat {
+    Chat {
+        id,
+        kind: match kind.as_deref() {
+            Some("thread") => ChannelKind::Thread,
+            Some("member_dm") => ChannelKind::MemberDm,
+            Some("text") | None => ChannelKind::Text,
+            Some(_) => ChannelKind::Other,
+        },
+        space: match space.as_deref() {
+            Some("dm") => SpaceKind::Dm,
+            Some("shared") => SpaceKind::Shared,
+            Some("internal") | None => SpaceKind::Internal,
+            Some(_) => SpaceKind::Other,
+        },
+        listed,
+        thread_parent_channel: parent,
+        archived,
+        deleted,
+    }
+}
+
+/// Stage 2's input: a configured account's current front system (refolded for a past time, as
+/// `fronts::purpose_members` does), or a legacy account's `front_interval` rows as `System::legacy`.
+fn presence(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Current> {
+    let current = crate::fronts::current_readonly(conn, account)?;
+    // `next_front != i64::MAX` is exactly "a front op is later than `at`": the system is refolded
+    presence_with_current(conn, account, at, current)
+}
+
+fn presence_with_current(
+    conn: &Connection,
+    account: &str,
+    at: i64,
+    current: Option<Current>,
+) -> anyhow::Result<Current> {
+    let next_front = if current.is_some() {
+        op_front_bounds(conn, account, at)?.1
+    } else {
+        legacy_front_bounds(conn, account, at)?.1
+    };
+    presence_at(conn, account, at, current, next_front)
+}
+
+/// [`presence`] with the front boundaries already read: the cache path reads them first, because a
+/// configured account with a front op after `at` bypasses the LRU entirely.
+fn presence_at(
+    conn: &Connection,
+    account: &str,
+    at: i64,
+    current: Option<Current>,
+    next_front: i64,
+) -> anyhow::Result<Current> {
+    if let Some(mut current) = current {
+        if next_front != i64::MAX {
+            let ops: Vec<chorus_core::op::Op> =
+                crate::fronts::account_ops(conn, account)?.into_iter().filter(|o| o.time() <= at).collect();
+            current = Index::from_ops(account, &ops).current;
+        }
+        return Ok(current);
+    }
+    let mut entries = Vec::new();
+    {
+        let mut st = conn.prepare_cached(LEGACY_FRONT)?;
+        let mut rows = st.query(params![account, at])?;
+        while let Some(row) = rows.next()? {
+            let subject_type: String = row.get(0)?;
+            entries.push(Presence {
+                subject_type: match subject_type.as_str() {
+                    "group" => SubjectType::Group,
+                    "state" => SubjectType::State,
+                    _ => SubjectType::Member,
+                },
+                subject_id: row.get(1)?,
+                layer_id: row.get::<_, Option<String>>(2)?.unwrap_or_else(|| "front".into()),
+                is_primary: row.get(3)?,
+            });
+        }
+    }
+    let system = System::legacy(account, entries);
+    Ok(Current { resolved: system.resolve(), system })
+}
+
+// ─── statements (each with its plan printed by the tests) ─────────────────────
+
+/// `member_account` covers `account_id`.
+const MEMBERS: &str = "SELECT id, archived_at IS NOT NULL, deleted_at IS NOT NULL, visibility, notify_policy,
+        is_self FROM member WHERE account_id = ?1 ORDER BY id";
+
+/// Configuration rows, bounded by the account's groups (not by history).
+const GROUPS: &str = "SELECT id, kind, effective_parent_id, deleted_at IS NOT NULL, visibility
+        FROM member_group WHERE account_id = ?1 ORDER BY id";
+
+/// `group_membership` is keyed `(group_id, member_id)`; the join filters by account.
+const GROUP_MEMBERS: &str = "SELECT gm.group_id, gm.member_id FROM group_membership gm
+        JOIN member_group g ON g.id = gm.group_id WHERE g.account_id = ?1 AND gm.is_present
+        ORDER BY gm.group_id, gm.member_id";
+
+const STATES: &str = "SELECT id, deleted_at IS NOT NULL FROM custom_state WHERE account_id = ?1 ORDER BY id";
+
+/// Keyed `(account_id, device_id, key)`: one account's own preferences.
+const PREFS: &str = "SELECT key, value, hlc FROM pref WHERE account_id = ?1 AND device_id = '' ORDER BY key";
+
+/// The channels of `PREFS`'s `chat_exclude:` keys (the key after its 13-character prefix): `':'` is
+/// followed by `';'` in byte order, so the range is exactly the prefix, served by the primary key
+/// `(account_id, device_id, key)`.
+const EXCLUDED_CHANNELS: &str = "SELECT substr(key, 14) FROM pref WHERE account_id = ?1 AND device_id = ''
+        AND key >= 'chat_exclude:' AND key < 'chat_exclude;'";
+
+/// A walked chain's space for [`chat_policy_after`]: its kind, whether the loader would load its
+/// chats for `?1` (live, and in the account's `scope_access`, as [`CHANNELS`] reads them), and the
+/// `Chats` revision the projector bumps. Primary-key lookups on `space` and `scope_access`, at no
+/// extra query: the revision rides along with the kind.
+const SPACE_FOR_POLICY: &str = "SELECT s.kind, s.deleted_at IS NULL
+        AND EXISTS (SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = 'space:' || s.id),
+        s.chats_seq, s.chats_op_id
+        FROM space s WHERE s.id = ?2";
+
+/// The account's own spaces come from `scope_access` (primary key `(account_id, scope)`); each
+/// thread's parent channel is one primary-key hop, resolved in the ancestry module (D-443). The
+/// statement is built once (it names the message-channel choke point) and cached.
+static CHANNELS: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::ancestry::account_chats);
+
+/// [`CHANNELS`] for one space (`?2`): stage 4's `Chats` for the space the answered chain is in.
+static CHATS_IN_SPACE: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::ancestry::account_chats_in_space);
+
+/// The account's invalidation counters and the database's generation token, one statement (the
+/// generation is a single `server_meta` row; the counters a primary-key lookup). `?2` is
+/// [`crate::db::GENERATION_KEY`], so the key is named once for the whole server.
+const IDENTITY_ROW: &str = "SELECT m.value, coalesce(c.config_seq, 0), coalesce(c.config_op_id, ''),
+        coalesce(c.presence_seq, 0), coalesce(c.presence_op_id, '')
+        FROM server_meta m LEFT JOIN identity_cache c ON c.account_id = ?1
+        WHERE m.key = ?2";
+
+/// Whether a DM hop's stored list (`?2`, the JSON text when it is an array of strings) names any of
+/// `?1`'s members. Every `member` row counts, archived and deleted included, exactly as
+/// `Config.members` holds them (ACCESS.md §4.3 4c). `member_account` covers `account_id`; the list
+/// is a handful of ids.
+const MEMBER_NAMED: &str = "SELECT EXISTS(SELECT 1 FROM member m JOIN json_each(?2) j ON m.id = j.value
+        WHERE m.account_id = ?1)";
+
+/// `fi_account_end` / `fi_account_time` cover these rows.
+const LEGACY_FRONT: &str = "SELECT subject_type, subject_id, level, is_primary FROM front_interval
+        WHERE account_id = ?1 AND start_at <= ?2 AND (end_at IS NULL OR end_at > ?2) ORDER BY position";
+
+/// A legacy account's front boundaries (§1.7): the latest interval edge at or before `at` and the
+/// earliest one after it. `fi_account_end` / `fi_account_time` cover these rows.
+const LEGACY_FRONT_BOUNDS: &str = "SELECT max(CASE WHEN start_at <= ?2 THEN start_at END),
+        max(CASE WHEN end_at IS NOT NULL AND end_at <= ?2 THEN end_at END),
+        min(CASE WHEN start_at > ?2 THEN start_at END),
+        min(CASE WHEN end_at IS NOT NULL AND end_at > ?2 THEN end_at END)
+        FROM front_interval WHERE account_id = ?1";
+
+/// Which front ops bound presence: every applied front op of the account. One definition (D-443):
+/// the cold one-pass bounds [`FRONT_BOUNDS`] and the memoized time list [`FRONT_TIMES`] both build
+/// their `WHERE` from it, so the cache's bypass and interval cannot drift from the cold resolve when
+/// a kind is added to one list (Opus, ACCESS-0 r3 finding L1).
+///
+/// The partial `op_front_scope_seq` index (migration 0010) covers `(scope, seq)` for front ops only,
+/// and SQLite matches it only when the statement itself says `kind GLOB 'front.*'`; the `IN` list
+/// alone falls back to `op_scope_seq` and reads every op of the account (Neon, ACCESS-0 r2 finding
+/// 6). Every front kind is here — `'front.unretract'` was missing from the old "is anything later"
+/// probe, so an unretract after `at` left the system unrefolded.
+macro_rules! front_ops_where {
+    () => {
+        "status = 'applied'
+          AND kind GLOB 'front.*'
+          AND kind IN ('front.define','front.layer','front.change','front.switch','front.add',
+                       'front.remove','front.update','front.retract','front.unretract','front.amend')"
+    };
+}
+
+/// A configured account's front boundaries (§1.7), in ONE pass over its front ops: the latest front
+/// op at or before `?2`, and the earliest one after it.
+const FRONT_BOUNDS: &str = concat!(
+    "SELECT max(CASE WHEN coalesce(occurred_at, device_at) <= ?2
+                     THEN coalesce(occurred_at, device_at) END),
+        min(CASE WHEN coalesce(occurred_at, device_at) > ?2 THEN coalesce(occurred_at, device_at) END)
+        FROM op WHERE scope = ?1 AND ",
+    front_ops_where!()
+);
+
+/// Every applied front op's time for one account (`?1` is its scope): the boundaries
+/// [`front_boundaries`] memoizes, one list per presence revision.
+const FRONT_TIMES: &str =
+    concat!("SELECT coalesce(occurred_at, device_at) FROM op WHERE scope = ?1 AND ", front_ops_where!());
+
+/// A legacy account's `front_interval` edges: the other half of [`front_boundaries`]'s list (§1.7).
+const LEGACY_EDGES: &str = "SELECT start_at FROM front_interval WHERE account_id = ?1
+        UNION ALL SELECT end_at FROM front_interval WHERE account_id = ?1 AND end_at IS NOT NULL";
+
+/// The accounts in the identity cache's own rows are bumped by their own ops only, in the op's
+/// transaction (`after_project`): `config_seq` is the last op that changed a `Config` input, and
+/// `presence_seq` the last front op. Each stores a **chained** revision id ([`chained_rev`]), not
+/// the op id, so the key names the counter's whole history and a rolled-back `(seq, op_id)` cannot
+/// answer after another prefix — nor can the same id re-stamped or re-payloaded by a retry
+/// (ACCESS.md §4.3, Opus r3 M1, r4 M1′).
+const CONFIG_REV: &str = "SELECT coalesce(config_op_id, '') FROM identity_cache WHERE account_id = ?1";
+
+const PRESENCE_REV: &str = "SELECT coalesce(presence_op_id, '') FROM identity_cache WHERE account_id = ?1";
+
+const BUMP_CONFIG: &str = "INSERT INTO identity_cache(account_id, config_seq, config_op_id) VALUES (?1, ?2, ?3)
+        ON CONFLICT(account_id) DO UPDATE SET config_seq = excluded.config_seq, config_op_id = excluded.config_op_id";
+
+const BUMP_PRESENCE: &str = "INSERT INTO identity_cache(account_id, presence_seq, presence_op_id) VALUES (?1, ?2, ?3)
+        ON CONFLICT(account_id) DO UPDATE SET presence_seq = excluded.presence_seq, presence_op_id = excluded.presence_op_id";
+
+/// A `channel.*` op's space: through the channel row it just projected (primary key). Stage 4 is the
+/// only reader of the revision.
+const CHATS_SPACES_BY_CHANNEL: &str =
+    "SELECT s.id, s.chats_op_id FROM space s WHERE s.id IN (SELECT space_id FROM channel WHERE id = ?1)";
+
+/// A `space.create`/`space.set` op's own row (the entity): the same revision, because the space's
+/// kind is part of what stage 4 reads, and a later create is an LWW upsert that leaves this pair
+/// alone (Neon, ACCESS-0 r2 finding 3).
+const CHATS_SPACES_BY_SPACE: &str = "SELECT id, chats_op_id FROM space WHERE id = ?1";
+
+/// A message that is a waiting thread's parent: the same bump, found through `channel`'s
+/// `parent_message_id` index (`0026_scope_digest.sql`), so an ordinary message changes no row.
+const CHATS_SPACES_BY_PARENT: &str = "SELECT s.id, s.chats_op_id FROM space s
+        WHERE s.id IN (SELECT space_id FROM channel WHERE parent_message_id = ?1 AND kind = 'thread')";
+
+/// One space's chats revision: `(seq, chained revision id)`. `rebuild` resets it to `(0, '')`.
+const BUMP_CHATS: &str = "UPDATE space SET chats_seq = ?1, chats_op_id = ?2 WHERE id = ?3";
+
+/// Every statement the loader runs, for the plan test.
+pub fn statements() -> Vec<(&'static str, String)> {
+    vec![
+        ("members", MEMBERS.to_string()),
+        ("groups", GROUPS.to_string()),
+        ("group members", GROUP_MEMBERS.to_string()),
+        ("states", STATES.to_string()),
+        ("prefs", PREFS.to_string()),
+        ("excluded channels", EXCLUDED_CHANNELS.to_string()),
+        ("space for policy", SPACE_FOR_POLICY.to_string()),
+        ("identity row", IDENTITY_ROW.to_string()),
+        ("named members", MEMBER_NAMED.to_string()),
+        ("channels", CHANNELS.clone()),
+        ("chats in space", CHATS_IN_SPACE.clone()),
+        ("legacy front", LEGACY_FRONT.to_string()),
+        ("legacy front bounds", LEGACY_FRONT_BOUNDS.to_string()),
+        ("front bounds", FRONT_BOUNDS.to_string()),
+        ("front times", FRONT_TIMES.to_string()),
+        ("legacy edges", LEGACY_EDGES.to_string()),
+        ("config revision", CONFIG_REV.to_string()),
+        ("presence revision", PRESENCE_REV.to_string()),
+        ("chats spaces by channel", CHATS_SPACES_BY_CHANNEL.to_string()),
+        ("chats spaces by space", CHATS_SPACES_BY_SPACE.to_string()),
+        ("chats spaces by parent", CHATS_SPACES_BY_PARENT.to_string()),
+        ("bump config", BUMP_CONFIG.to_string()),
+        ("bump presence", BUMP_PRESENCE.to_string()),
+        ("bump chats", BUMP_CHATS.to_string()),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chorus_core::hlc::Hlc;
+    use serde_json::json;
+
+    fn op(kind: &str, scope: &str, entity: &str, payload: Value, seq: i64) -> Op {
+        Op {
+            id: format!("op-{seq}"),
+            kind: kind.into(),
+            v: 1,
+            scope: scope.into(),
+            entity_id: Some(entity.into()),
+            hlc: Hlc::new(1, 0, 1),
+            device_at: 1,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: chorus_core::time::TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload,
+            seq: Some(seq),
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+        }
+    }
+
+    /// ACCESS-0 (D-448, ACCESS.md §5.1): every kind `chorus_core::op::CATALOGUE` allows must be
+    /// classified here, so a new op kind cannot invalidate nothing by accident.
+    #[test]
+    fn every_catalogue_kind_is_classified() {
+        let unknown: Vec<&str> =
+            chorus_core::op::CATALOGUE.iter().map(|k| k.kind).filter(|k| classified(k).is_none()).collect();
+        assert!(unknown.is_empty(), "no `classified` arm for: {unknown:?}");
+        // a kind outside the catalogue is never classified either (the table lists only real kinds)
+        assert_eq!(classified("no.such_kind"), None);
+    }
+
+    /// Only the prefs `identity_load::load` reads as `Config` bump it; `chat_hidden:`,
+    /// `notify_member:` and the rest reach no stage.
+    #[test]
+    fn only_the_identity_prefs_change_the_config_revision() {
+        let touch = |key: Value| classify(&op("pref.set", "account:a", "p", json!({"key": key}), 1));
+        for key in [
+            "chat_exclude:c1",
+            "chat.hide_private",
+            "identity.fronting_layers",
+            "identity.limit",
+            "member_subsystem:m1",
+        ] {
+            assert_eq!(touch(json!(key)), Touch::Config, "{key} is a `Config` input");
+        }
+        for key in ["chat_hidden:c1", "notify_member:m1.dms", "notify_channel:c1", "follow_ceiling"] {
+            assert_eq!(touch(json!(key)), Touch::Nothing, "{key} reaches no stage");
+        }
+        // a payload with no key, or a non-string one, is not an identity pref
+        assert_eq!(classify(&op("pref.set", "account:a", "p", json!({}), 1)), Touch::Nothing);
+        assert_eq!(classify(&op("pref.set", "account:a", "p", json!({"key": 3}), 1)), Touch::Nothing);
+    }
+
+    /// ACCESS-0 (Neon r2 finding 2): a timed row bounds how long a cached answer holds, and stage 4's
+    /// memo must respect that interval too. `timed_bounds` ignored `config.relations` entirely and
+    /// always considered `TimeRules::default().covered_until == 0`, clamping the interval to `[0, …)`
+    /// and letting a stale `Kept::Closed` answer survive a timed boundary.
+    #[test]
+    fn answer_memo_and_timed_bounds_respect_timed_config_edges() {
+        let config = Config {
+            account_id: "a".into(),
+            relations: vec![chorus_core::identity::Relation {
+                id: "r".into(),
+                type_id: "see".into(),
+                since_at: Some(200),
+                until_at: Some(400),
+                ..chorus_core::identity::Relation::default()
+            }],
+            ..Config::default()
+        };
+        assert_eq!(timed_bounds(&config, 100), (i64::MIN, 200), "before the relation: only its start bounds");
+        assert_eq!(timed_bounds(&config, 300), (200, 400), "inside it: both edges bound");
+
+        // stage 4: an answer memoized for [100, 200) must not answer at 250, even though no op moved
+        // a counter — the re-resolved [200, MAX) interval changes the policy (Closed -> Open)
+        CACHES.with(|c| *c.borrow_mut() = Caches::default());
+        let conn = crate::db::open_memory().unwrap();
+        let chats: Rc<access::Chats> = Rc::new(std::collections::BTreeMap::from([(
+            "ch".to_string(),
+            access::Chat {
+                id: "ch".into(),
+                kind: access::ChannelKind::Text,
+                space: access::SpaceKind::Shared,
+                listed: Ok(Vec::new()),
+                thread_parent_channel: None,
+                archived: false,
+                deleted: false,
+            },
+        )]));
+        CACHES.with(|c| {
+            let mut c = c.borrow_mut();
+            c.chats.insert(
+                0,
+                ChatsEntry { generation: "gen".into(), space_id: "s".into(), seq: 7, op_id: "op-s".into(), chats },
+            );
+            c.answers.insert(
+                0,
+                AnswerEntry {
+                    generation: "gen".into(),
+                    account: "a".into(),
+                    config_seq: 3,
+                    config_op_id: "op-c".into(),
+                    presence_seq: 4,
+                    presence_op_id: "op-p".into(),
+                    space_id: "s".into(),
+                    chats_seq: 7,
+                    chats_op_id: "op-s".into(),
+                    channel: "ch".into(),
+                    valid_from: 100,
+                    valid_until: 200,
+                    policy: CLOSED,
+                },
+            );
+        });
+        // at 250: an empty legacy system, so stage 4 reads only the chats row and the counters
+        let system = System::legacy("a", Vec::new());
+        let presence = Current { resolved: system.resolve(), system };
+        let moment = chorus_core::identity::Moment { at: 250, presence: &presence, reader: None };
+        let resolution = Rc::new(chorus_core::identity::resolve(&config, &moment));
+        let policy = answer_stage4(
+            &conn,
+            "gen",
+            "a",
+            (3, "op-c", 4, "op-p"),
+            "s",
+            7,
+            "op-s",
+            "ch",
+            250,
+            200,
+            i64::MAX,
+            &Rc::new(config.clone()),
+            &resolution,
+            ReadableSpace,
+        )
+        .unwrap();
+        assert_eq!(policy, OPEN, "a timed boundary must invalidate stage 4's memo");
+        let memoized = CACHES.with(|c| {
+            c.borrow()
+                .answers
+                .iter()
+                .find(|e| e.channel == "ch")
+                .map(|e| (e.valid_from, e.valid_until, e.policy.clone()))
+        });
+        assert_eq!(memoized, Some((200, i64::MAX, OPEN)), "and the new interval is what is memoized");
+    }
+
+    fn identity_entry(generation: &str, account: &str, config_seq: i64, presence_seq: i64) -> IdentityEntry {
+        let config = Rc::new(Config::default());
+        let system = System::legacy(account, Vec::new());
+        let presence = Current { resolved: system.resolve(), system };
+        let moment = chorus_core::identity::Moment { at: 0, presence: &presence, reader: None };
+        IdentityEntry {
+            generation: generation.into(),
+            account: account.into(),
+            config_seq,
+            config_op_id: format!("c{config_seq}"),
+            presence_seq,
+            presence_op_id: format!("p{presence_seq}"),
+            valid_from: i64::MIN,
+            valid_until: i64::MAX,
+            resolution: Rc::new(chorus_core::identity::resolve(&config, &moment)),
+            config,
+        }
+    }
+
+    /// ACCESS-0 (Neon r2 finding 7): a hit promotes (these are LRUs, not FIFOs), 50 follow-up
+    /// recipients fit, and one account's revision churn keeps only its two newest revisions.
+    #[test]
+    fn the_identity_lrus_promote_hits_and_cap_one_accounts_revisions() {
+        CACHES.with(|c| *c.borrow_mut() = Caches::default());
+        const { assert!(IDENTITY_LRU >= 50, "the identity LRU must cover fanout_50_accounts") };
+        const { assert!(FRONTS_LRU >= 50, "one boundary list per recipient of a 50-way fan-out") };
+        const { assert!(ANSWERS_LRU >= 128, "the stage-4 memo holds a fan-out's channels at once") };
+
+        for i in 0..50 {
+            put_identity(identity_entry("g", &format!("a{i:02}"), 1, 1));
+        }
+        assert_eq!(CACHES.with(|c| c.borrow().identity.len()), 50, "a 50-recipient fan-out fits");
+        assert!(cached_identity("g", "a00", (1, "c1", 1, "p1"), 0).is_some(), "the first entry is usable");
+        assert_eq!(CACHES.with(|c| c.borrow().identity[0].account.clone()), "a00", "a hit is promoted to the front");
+
+        for i in 50..65 {
+            put_identity(identity_entry("g", &format!("a{i:02}"), 1, 1));
+        }
+        let accounts: Vec<String> = CACHES.with(|c| c.borrow().identity.iter().map(|e| e.account.clone()).collect());
+        assert_eq!(accounts.len(), IDENTITY_LRU);
+        assert!(accounts.iter().any(|a| a == "a00"), "the promoted entry survived the eviction");
+        assert!(!accounts.iter().any(|a| a == "a01"), "the oldest unpromoted entry went instead: {accounts:?}");
+
+        // one account switching fronts 32 times keeps only its two newest revisions ...
+        for seq in 2..34 {
+            put_identity(identity_entry("g", "busy", 1, seq));
+        }
+        let busy: Vec<i64> = CACHES
+            .with(|c| c.borrow().identity.iter().filter(|e| e.account == "busy").map(|e| e.presence_seq).collect());
+        assert_eq!(busy, vec![33, 32], "the two newest revisions, most recent first");
+        // ... and the other accounts stay in the cache
+        let others = CACHES.with(|c| c.borrow().identity.iter().filter(|e| e.account != "busy").count());
+        assert!(others >= 47, "the busy account evicted everyone else: {others}");
+
+        for seq in 2..34 {
+            put_front(FrontEntry {
+                generation: "g".into(),
+                account: "busy".into(),
+                presence_seq: seq,
+                presence_op_id: format!("p{seq}"),
+                boundaries: Rc::new(Vec::new()),
+            });
+        }
+        let fronts: Vec<i64> =
+            CACHES.with(|c| c.borrow().fronts.iter().filter(|e| e.account == "busy").map(|e| e.presence_seq).collect());
+        assert_eq!(fronts, vec![33, 32], "the front cache caps the same way: {fronts:?}");
+        CACHES.with(|c| *c.borrow_mut() = Caches::default());
+    }
+
+    fn chats(conn: &Connection) -> (i64, String) {
+        conn.query_row("SELECT chats_seq, chats_op_id FROM space WHERE id = 's'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    }
+
+    fn cache(conn: &Connection) -> (i64, String, i64, String) {
+        conn.query_row(
+            "SELECT config_seq, config_op_id, presence_seq, presence_op_id FROM identity_cache WHERE account_id = 'a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    /// `after_project` writes one counter pair per op and leaves every other column alone; `config`
+    /// stays NULL (the resolved `Config` lives in the process LRU: a read handle may run this under
+    /// `PRAGMA query_only`, which must never write it). The revision ids are chained
+    /// ([`chained_rev`]), so the assertion walks the same chain the projector builds (Opus r3 M1).
+    #[test]
+    fn the_projector_bumps_only_the_counters_an_op_changes() {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        c.execute("INSERT INTO space(id, kind, owner_account_id, created_at) VALUES ('s','internal','a',0)", [])
+            .unwrap();
+        c.execute("INSERT INTO channel(id, space_id, kind, name, created_at) VALUES ('c','s','text','c',0)", [])
+            .unwrap();
+
+        // an ordinary message is nobody's parent: nothing at all, no row even
+        after_project(&c, &op("message.send", "space:s", "m1", json!({}), 1)).unwrap();
+        let rows: i64 = c.query_row("SELECT count(*) FROM identity_cache", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "a message created an identity_cache row");
+        assert_eq!(chats(&c), (0, String::new()));
+
+        // a front op bumps presence only
+        let f1 = op("front.switch", "account:a", "f1", json!({}), 2);
+        let p2 = chained_rev("", &f1);
+        after_project(&c, &f1).unwrap();
+        assert_eq!(cache(&c), (0, String::new(), 2, p2.clone()));
+        // a member op bumps config only, keeping presence
+        let m1 = op("member.set", "account:a", "m1", json!({}), 3);
+        let c3 = chained_rev("", &m1);
+        after_project(&c, &m1).unwrap();
+        assert_eq!(cache(&c), (3, c3.clone(), 2, p2.clone()));
+        // a non-identity pref changes nothing
+        after_project(&c, &op("pref.set", "account:a", "p1", json!({"key": "chat_hidden:c"}), 4)).unwrap();
+        assert_eq!(cache(&c), (3, c3.clone(), 2, p2.clone()));
+        // an identity pref does, and chains the config revision it found
+        let c5 = chained_rev(&c3, &op("pref.set", "account:a", "p2", json!({"key": "chat_exclude:c"}), 5));
+        after_project(&c, &op("pref.set", "account:a", "p2", json!({"key": "chat_exclude:c"}), 5)).unwrap();
+        assert_eq!(cache(&c), (5, c5.clone(), 2, p2.clone()));
+        // a channel op bumps its space's chats
+        let ch6 = op("channel.set", "space:s", "c", json!({}), 6);
+        let s6 = chained_rev("", &ch6);
+        after_project(&c, &ch6).unwrap();
+        assert_eq!(chats(&c), (6, s6.clone()));
+        // a message nobody waits under changes nothing ...
+        after_project(&c, &op("message.send", "space:s", "m2", json!({}), 7)).unwrap();
+        assert_eq!(chats(&c), (6, s6.clone()));
+        // ... but the one a thread is waiting for fills it
+        c.execute(
+            "INSERT INTO channel(id, space_id, kind, name, parent_message_id, created_at)
+             VALUES ('t','s','thread','t','m3',0)",
+            [],
+        )
+        .unwrap();
+        let m8 = op("message.send", "space:s", "m3", json!({}), 8);
+        let s8 = chained_rev(&s6, &m8);
+        after_project(&c, &m8).unwrap();
+        assert_eq!(chats(&c), (8, s8.clone()));
+        // a config op outside an account scope (it never validates) still writes nothing
+        after_project(&c, &op("member.set", "space:s", "m1", json!({}), 9)).unwrap();
+        assert_eq!(cache(&c), (5, c5, 2, p2));
+        // a space's own row is stage 4's too: a second create is an LWW upsert that can change the
+        // space's kind (and with it every chat's D-098/D-264 branch) without touching a channel
+        let sp10 = op("space.create", "space:s", "s", json!({"kind": "dm"}), 10);
+        let s10 = chained_rev(&s8, &sp10);
+        after_project(&c, &sp10).unwrap();
+        assert_eq!(chats(&c), (10, s10.clone()));
+        let sp11 = op("space.set", "space:s", "s", json!({"name": "Renamed"}), 11);
+        let s11 = chained_rev(&s10, &sp11);
+        after_project(&c, &sp11).unwrap();
+        assert_eq!(chats(&c), (11, s11));
+
+        let config: Option<String> =
+            c.query_row("SELECT config FROM identity_cache WHERE account_id = 'a'", [], |r| r.get(0)).unwrap();
+        assert!(config.is_none(), "the row's `config` is the writer's alone (NULL in slice 0)");
+        let version: i64 =
+            c.query_row("SELECT version FROM identity_cache WHERE account_id = 'a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 0);
+    }
+
+    /// ACCESS-0 (Opus r4 M1′): the chain names the op **as stored**. An op id does not determine a
+    /// stored row — the server re-stamps `occurred_at` on every attempt, and a client's outbox may
+    /// resend an id with a coalesced payload — so every field the readers fold is in the digest.
+    #[test]
+    fn the_revision_is_the_stored_row_not_the_op_id() {
+        let base = op("front.switch", "account:a", "f1", json!({"entries": []}), 1);
+        let same = base.clone();
+        assert_eq!(stored_op_digest(&base), stored_op_digest(&same), "one stored row, one digest");
+        assert_eq!(chained_rev("", &base), chained_rev("", &same));
+
+        let mut restamped = base.clone();
+        restamped.occurred_at = Some(9_000);
+        let mut repayloaded = base.clone();
+        repayloaded.payload = json!({"entries": [{"subject_id": "am"}]});
+        let mut rehlc = base.clone();
+        rehlc.hlc = Hlc::new(2, 0, 9);
+        let mut rekinded = base.clone();
+        rekinded.kind = "front.define".into();
+        for (why, other) in [
+            ("a re-stamped time", &restamped),
+            ("a changed payload", &repayloaded),
+            ("another HLC", &rehlc),
+            ("another kind", &rekinded),
+        ] {
+            assert_ne!(stored_op_digest(&base), stored_op_digest(other), "{why} must be another digest");
+            assert_ne!(chained_rev("", &base), chained_rev("", other), "{why} must be another revision");
+        }
+        // `seq` is the log's rowid, handed out again after a rollback: not part of the row's identity
+        let mut resequenced = base.clone();
+        resequenced.seq = Some(4242);
+        assert_eq!(stored_op_digest(&base), stored_op_digest(&resequenced), "the seq is not the row");
+        // and the chain still names the whole sequence, not just the last row
+        assert_ne!(
+            chained_rev(&chained_rev("", &restamped), &base),
+            chained_rev(&chained_rev("", &repayloaded), &base),
+            "the same last op over another prefix is another history"
+        );
+    }
+}

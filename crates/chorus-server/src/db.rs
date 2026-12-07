@@ -5,7 +5,15 @@ use std::path::Path;
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
 
+mod pool;
+pub use pool::{Db, Guard};
+
 /// Forward-only migrations, applied in order. Never edit one that has shipped; add a new one.
+///
+/// The list is COUNT-tracked: `schema_version` is how many entries this database has run, so an
+/// entry may only ever be APPENDED (round 6, Opus 6). D1's provisional five are named from `0034`
+/// on, after the integration branch's `0031_notifier_scale` and `0033_scale_indexes`: at merge they
+/// are appended after those two and renumbered from its highest number, never interleaved by number.
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_init", include_str!("../migrations/0001_init.sql")),
     ("0002_push_keys", include_str!("../migrations/0002_push_keys.sql")),
@@ -32,13 +40,26 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0023_device_wipe_on_signout", include_str!("../migrations/0023_device_wipe_on_signout.sql")),
     ("0024_space_permissions", include_str!("../migrations/0024_space_permissions.sql")),
     ("0025_handover_notes", include_str!("../migrations/0025_handover_notes.sql")),
+    ("0026_scope_digest", include_str!("../migrations/0026_scope_digest.sql")),
+    ("0027_digest_use_order", include_str!("../migrations/0027_digest_use_order.sql")),
+    ("0028_lww_winner_keys", include_str!("../migrations/0028_lww_winner_keys.sql")),
+    ("0031_notifier_scale", include_str!("../migrations/0031_notifier_scale.sql")),
+    ("0033_scale_indexes", include_str!("../migrations/0033_scale_indexes.sql")),
+    ("0034_operator_powers", include_str!("../migrations/0034_operator_powers.sql")),
+    ("0035_upload_per_account", include_str!("../migrations/0035_upload_per_account.sql")),
+    ("0036_blob_upload_sweep_index", include_str!("../migrations/0036_blob_upload_sweep_index.sql")),
+    ("0037_blob_promotion", include_str!("../migrations/0037_blob_promotion.sql")),
+    ("0038_blob_cleanup", include_str!("../migrations/0038_blob_cleanup.sql")),
+    ("0039_identity_cache", include_str!("../migrations/0039_identity_cache.sql")),
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).context("the database's directory could not be created")?;
     }
-    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    // A fixed category, with SQLite's own text dropped: it can name the configured pathname, which
+    // is not for stderr or a log (Astra R6-16).
+    let conn = Connection::open(path).map_err(|_| anyhow::anyhow!("the database could not be opened"))?;
     pragmas(&conn)?;
     Ok(conn)
 }
@@ -84,6 +105,31 @@ pub fn pending_migrations(conn: &Connection) -> anyhow::Result<usize> {
 /// database already holds data (OPS.md §5).
 pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
     let from = schema_version(conn)?;
+    // The version is a count, so a database written by a NEWER build would silently skip whatever
+    // this binary does not know (and keeps its data in a state this code cannot read). Refuse it
+    // instead of running the wrong entries against it (round 6, Opus 6).
+    anyhow::ensure!(
+        from <= MIGRATIONS.len(),
+        "this database was written by a newer build (schema version {from}, this binary knows {}): refusing to touch it",
+        MIGRATIONS.len()
+    );
+    // The version is a count, so a database built by ANOTHER line (D1's provisional migrations, a
+    // lane's renumbered ones) has the right number and the wrong entries: this binary would silently
+    // skip exactly the migrations the other line has not got (D1 round 7 finding 7). The last name
+    // it applied says which line it came from; a different one (this build may know it at another
+    // index) is refused loudly.
+    if from > 0
+        && let Some(recorded) = meta(conn, "last_migration")?
+        && !recorded.is_empty()
+        && MIGRATIONS[from - 1].0 != recorded
+    {
+        // The stored name is database-supplied text: never printed (Astra R6-16). The category
+        // keeps the actionable explanation.
+        anyhow::bail!(
+            "this database was migrated by a different build: refusing to touch it - start it on the \
+             build that wrote it, or restore a backup taken by this one"
+        );
+    }
     for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(from) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql).with_context(|| format!("migration {name}"))?;
@@ -98,10 +144,46 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![(i + 1).to_string()],
         )?;
+        tx.execute(
+            "INSERT INTO server_meta(key, value) VALUES ('last_migration', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![name],
+        )?;
+        // D-448 (ACCESS-0): the generation token is written in the same transaction as the schema it
+        // belongs to, so a crash can never leave a migrated database without one (Neon, r2 finding 5:
+        // a missing token collapsed every cache key to ("", 0, "", 0, "") and served stale answers).
+        if i + 1 == MIGRATIONS.len() {
+            rotate_generation(&tx)?;
+        }
         tx.commit()?;
         tracing::info!(migration = name, "applied");
     }
+    // A database already at this build's schema still starts a new identity cache generation: an
+    // in-process entry from any earlier run of this binary must never answer (D-448). A database the
+    // loop just migrated was rotated above, inside its own transaction.
+    if from == MIGRATIONS.len() {
+        rotate_generation(conn)?;
+    }
     Ok(MIGRATIONS.len() - from)
+}
+
+/// Apply migrations up to and including `name`, recording the schema version as `migrate` does
+/// (tests that must start from a pre-upgrade schema).
+#[cfg(test)]
+pub(crate) fn migrate_to(conn: &mut Connection, name: &str) -> anyhow::Result<()> {
+    let upto =
+        MIGRATIONS.iter().position(|(n, _)| *n == name).ok_or_else(|| anyhow::anyhow!("no migration named {name}"))?;
+    for (i, (_, sql)) in MIGRATIONS.iter().enumerate().take(upto + 1) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute(
+            "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![(i + 1).to_string()],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 pub fn meta(conn: &Connection, key: &str) -> anyhow::Result<Option<String>> {
@@ -116,27 +198,138 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Consistent online copy (used for backups and pre-migration safety).
+/// The DB-wide identity-cache generation (`docs/ACCESS.md` §4.3, D-448).
+pub const GENERATION_KEY: &str = "generation";
+
+/// A fresh random 128-bit token, written to `server_meta.generation`.
+///
+/// The in-process `identity_cache` LRU keys on `(generation, account_id, config_seq, config_op_id,
+/// presence_seq, presence_op_id)` (ACCESS.md §4.3). A random token, never a counter: two in-memory
+/// test databases migrated in one process must not share cache entries, and a rebuild, a purge or a
+/// restore starts from a token no earlier entry carries. Rotated on [`migrate`], `project::rebuild`,
+/// `purge::run` and `backup::restore`.
+pub fn rotate_generation(conn: &Connection) -> anyhow::Result<String> {
+    let token = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
+    set_meta(conn, GENERATION_KEY, &token)?;
+    Ok(token)
+}
+
+/// The current generation token (`""` before any migration).
+pub fn generation(conn: &Connection) -> anyhow::Result<String> {
+    Ok(meta(conn, GENERATION_KEY)?.unwrap_or_default())
+}
+
+/// Consistent online copy (backups, pre-migration safety, the restore verifier): the one way a
+/// copy of the database is made. `VACUUM INTO` writes the rows of one read snapshot into a fresh,
+/// compact file, so no free page, freed cell or WAL frame of the source reaches it (D-457): a
+/// row deleted or purged before the copy is not in it, whatever its pages still hold.
 pub fn backup_to(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
-    if let Some(dir) = dest.parent() {
+    // Named for SQLite first: a destination that has no SQLite name must fail before anything is
+    // created, or the copy would leave an empty file behind.
+    //
+    // A bare relative name (`out.db`) has an empty parent, which is no directory to create.
+    let target = crate::backup::sqlite_uri(dest, "mode=rw").context("the backup destination has no SQLite name")?;
+    if let Some(dir) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    anyhow::ensure!(!dest.exists(), "backup destination already exists: {}", dest.display());
-    let mut target = Connection::open(dest)?;
-    let backup = rusqlite::backup::Backup::new(conn, &mut target)?;
-    let result = backup.run_to_completion(100, std::time::Duration::from_millis(25), None);
-    drop(backup);
-    drop(target);
+    // SQLite accepts an existing empty file, so create it here rather than letting the copy make it
+    // with the process's default mode: a copy of the whole database must not be readable by another
+    // OS user (D-424; the pre-migration copy is one too).
+    let file = crate::private_fs::create_private_file(dest)
+        .context("the backup destination already exists or could not be created")?;
+    drop(file);
+    // The URI was built from the native path, never a lossy string: under a non-UTF-8 parent
+    // `to_string_lossy` names a different file, and the copy would then fail its digest (R8-10).
+    // The destination exists and is empty, so `mode=rw` (not `rwc`) is right.
+    let result = vacuum_into(conn, &target);
     if let Err(error) = result {
+        // The file is this call's own (created exclusively above), so it may remove it.
         let _ = std::fs::remove_file(dest);
-        return Err(error.into());
+        return Err(error);
     }
+    Ok(())
+}
+
+fn vacuum_into(conn: &Connection, target: &str) -> anyhow::Result<()> {
+    conn.execute("VACUUM main INTO ?1", [target])?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Astra R6-16: migration and open diagnostics never echo database-supplied text or the
+    /// configured database pathname. A value stored by another build and a path that cannot be
+    /// opened both come back as fixed categories, with the actionable explanation kept.
+    #[test]
+    fn database_diagnostics_never_echo_supplied_text_or_the_configured_path() {
+        let target =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = target.join(format!("db-redact-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = "synthetic-database-marker";
+
+        // a name another build stored as its last migration
+        let db = root.join("marked.db");
+        let conn = open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO server_meta (key, value) VALUES ('schema_version', '1');",
+        )
+        .unwrap();
+        set_meta(&conn, "last_migration", &format!("{marker}_migration")).unwrap();
+        drop(conn);
+        let mut conn = open(&db).unwrap();
+        let error = format!("{:#}", migrate(&mut conn).unwrap_err());
+        assert!(error.contains("different build") && error.contains("restore a backup"), "{error}");
+        assert!(!error.contains(marker), "the stored migration text was echoed: {error}");
+
+        // a configured path that cannot be opened
+        let marked_path = root.join(marker);
+        std::fs::create_dir(&marked_path).unwrap();
+        let error = format!("{:#}", open(&marked_path).unwrap_err());
+        assert!(error.contains("could not be opened"), "{error}");
+        assert!(!error.contains(marker), "the configured path was echoed: {error}");
+    }
+
+    /// A bare relative destination has an empty parent, which is not a directory to create: the copy
+    /// must land beside the process, the same way `backup::create` and the restore treat the empty
+    /// parent. (`create_dir_all("")` happens to be a no-op in this std, so this pins the intent.)
+    #[test]
+    fn a_bare_relative_destination_copies_beside_the_process() {
+        let conn = open_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (x)").unwrap();
+        let name = format!("chorus-backup-to-bare-{:016x}.db", rand::random::<u64>());
+        let dest = Path::new(&name);
+        assert_eq!(dest.parent(), Some(Path::new("")), "the case under test");
+        let result = backup_to(&conn, dest);
+        let copied = dest.exists();
+        let _ = std::fs::remove_file(dest);
+        result.unwrap();
+        assert!(copied, "the copy was written beside the process");
+    }
+
+    /// The destination's SQLite name is resolved before anything is created: a name SQLite cannot
+    /// take must not leave an empty file behind.
+    #[cfg(windows)]
+    #[test]
+    fn a_destination_without_a_sqlite_name_leaves_no_file_behind() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::path::PathBuf;
+
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = target.join(format!("db-uri-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = open_memory().unwrap();
+        // a lone surrogate is a path Windows accepts but `Path::to_str` (and so the URI) refuses
+        let dest = root.join(OsString::from_wide(&[0xD800]));
+        let error = backup_to(&conn, &dest).unwrap_err().to_string();
+        assert!(error.contains("no SQLite name"), "{error}");
+        assert!(!dest.exists(), "a failed name left an empty file behind");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn migrates_fresh_and_is_idempotent() {
@@ -152,6 +345,122 @@ mod tests {
     }
 
     #[test]
+    fn a_database_from_a_newer_build_is_refused() {
+        let mut c = open_memory().unwrap();
+        migrate(&mut c).unwrap();
+        set_meta(&c, "schema_version", &(MIGRATIONS.len() + 1).to_string()).unwrap();
+        let error = migrate(&mut c).unwrap_err().to_string();
+        assert!(error.contains("newer build"), "{error}");
+        assert_eq!(schema_version(&c).unwrap(), MIGRATIONS.len() + 1, "and nothing was run against it");
+    }
+
+    /// Round 6 (Opus 6): a database built by round 5's binary has run the same 33 entries (its D1
+    /// migrations were 0029/0030/0031/0032/0034). Renumbering them to follow the integration branch
+    /// must leave such a database untouched - every object present, every upload still recoverable -
+    /// and must apply nothing to it, because the runner counts entries rather than reading names.
+    #[test]
+    fn a_round_five_database_migrates_and_keeps_its_uploads() {
+        let mut c = open_memory().unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(schema_version(&c).unwrap(), MIGRATIONS.len());
+        c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        c.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+             VALUES ('x', 'a', 10, 'image/png', 10, 5, 'verified')",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES ('x','a',10,'image/png',5)", [])
+            .unwrap();
+
+        assert_eq!(migrate(&mut c).unwrap(), 0, "a round-5 database has nothing pending");
+        let state: String = c
+            .query_row("SELECT state FROM blob_upload WHERE hash = 'x' AND account_id = 'a'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "verified", "its durable upload state is still there");
+        let objects: Vec<String> = c
+            .prepare("SELECT name FROM sqlite_master WHERE type IN ('table','index') AND name IN ('blob_upload','blob_promotion','blob_cleanup','blob_upload_sweep')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(objects.len(), 4, "every D1 object is present: {objects:?}");
+    }
+
+    /// The runner counts entries, so a number may only be appended: an interleaved or duplicated
+    /// provisional number would make an older database skip a migration it never ran.
+    #[test]
+    fn migration_numbers_strictly_increase() {
+        let mut last = None;
+        for (name, _) in MIGRATIONS {
+            let number: u32 = name[..4].parse().unwrap_or_else(|_| panic!("migration {name} has no number"));
+            if let Some(previous) = last {
+                assert!(number > previous, "migration {name} does not follow {previous:04}");
+            }
+            last = Some(number);
+        }
+    }
+
+    /// D1 round 7 (finding 7): the version is a count, so a database built by another migration
+    /// line has the same number and different entries. A last-migration name this binary does not
+    /// know is refused; a database whose recorded name is one of ours (a backup one migration
+    /// behind, or a rewound test database) still migrates.
+    #[test]
+    fn a_database_from_another_migration_line_is_refused() {
+        let mut c = open_memory().unwrap();
+        migrate(&mut c).unwrap();
+        let len = MIGRATIONS.len();
+        // D1's own name for the migration its line ended with
+        set_meta(&c, "last_migration", "0034_blob_upload_sweep_index").unwrap();
+        set_meta(&c, "schema_version", &(len - 1).to_string()).unwrap();
+        let error = migrate(&mut c).unwrap_err().to_string();
+        assert!(error.contains("different build"), "{error}");
+        assert_eq!(schema_version(&c).unwrap(), len - 1, "and nothing was run against it");
+
+        // a database of ours, one migration behind, migrates as before
+        set_meta(&c, "last_migration", MIGRATIONS[len - 2].0).unwrap();
+        assert_eq!(migrate(&mut c).unwrap(), 1);
+        assert_eq!(schema_version(&c).unwrap(), len);
+        assert_eq!(meta(&c, "last_migration").unwrap().as_deref(), Some(MIGRATIONS[len - 1].0));
+    }
+
+    /// D1 round 8 (finding 8): the recorded name must be the entry at `schema_version - 1`, not
+    /// merely one this binary knows. A round-6 database reported 33 entries with the 0038 name, and
+    /// the old `any(...)` check accepted it while silently skipping two migrations.
+    #[test]
+    fn a_database_whose_recorded_name_is_not_its_version_is_refused() {
+        let mut c = open_memory().unwrap();
+        migrate(&mut c).unwrap();
+        let len = MIGRATIONS.len();
+        assert!(len >= 2, "the test needs at least two migrations");
+        // a name this binary knows, one entry later than the version it reports
+        set_meta(&c, "last_migration", MIGRATIONS[len - 1].0).unwrap();
+        set_meta(&c, "schema_version", &(len - 2).to_string()).unwrap();
+        let error = migrate(&mut c).unwrap_err().to_string();
+        assert!(error.contains("different build"), "{error}");
+        assert_eq!(schema_version(&c).unwrap(), len - 2, "nothing was run against it");
+    }
+
+    /// D-448 (ACCESS-0): the generation token is a fresh random 128-bit value per database and
+    /// rotates on every migration run. That is what keeps two in-memory worlds' identity caches
+    /// apart, and what makes a rebuild, a purge or a restore start from nothing.
+    #[test]
+    fn the_generation_token_is_random_and_rotates() {
+        let mut a = open_memory().unwrap();
+        let mut b = open_memory().unwrap();
+        migrate(&mut a).unwrap();
+        migrate(&mut b).unwrap();
+        let first = generation(&a).unwrap();
+        assert_eq!(first.len(), 32, "a 128-bit token as hex: {first:?}");
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()), "{first:?}");
+        assert_ne!(first, generation(&b).unwrap(), "two databases share a generation token");
+        assert_eq!(generation(&a).unwrap(), first, "reading it changes nothing");
+        assert_eq!(migrate(&mut a).unwrap(), 0, "an up-to-date database runs nothing");
+        assert_ne!(first, generation(&a).unwrap(), "a migration run rotates the token");
+    }
+
+    #[test]
     fn backup_copies_data() {
         let dir = std::env::temp_dir().join(format!("chorus-db-test-{}", std::process::id()));
         let mut c = open(&dir.join("a.db")).unwrap();
@@ -161,6 +470,24 @@ mod tests {
         let b = open(&dir.join("b.db")).unwrap();
         assert_eq!(meta(&b, "instance_id").unwrap().as_deref(), Some("x"));
         drop((c, b));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A deleted row's bytes stay in the source's free space; the copy is made of rows, so it
+    /// has none of them (D-457).
+    #[test]
+    fn a_copy_carries_no_free_pages() {
+        let dir = std::env::temp_dir().join(format!("chorus-db-free-{:016x}", rand::random::<u64>()));
+        let mut c = open(&dir.join("a.db")).unwrap();
+        migrate(&mut c).unwrap();
+        set_meta(&c, "junk", &"zqxfree ".repeat(600)).unwrap();
+        c.execute("DELETE FROM server_meta WHERE key = 'junk'", []).unwrap();
+        c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        let has = |p: &Path| std::fs::read(p).unwrap().windows(7).any(|w| w == b"zqxfree");
+        assert!(has(&dir.join("a.db")), "the source keeps the deleted bytes");
+        backup_to(&c, &dir.join("b.db")).unwrap();
+        assert!(!has(&dir.join("b.db")), "the copy has them too");
+        drop(c);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

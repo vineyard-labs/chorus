@@ -231,8 +231,10 @@ fn post_polls_follow_the_post_audience_and_stay_out_of_exports() {
         json!({"kind": "note", "authors": [kai], "text": "Dinner?", "entities": [],
         "visibility": {"mode": "followers"}, "poll": poll}),
     );
-    // not a follower yet: it can't read the post, so it can't vote
-    assert_eq!(w.vote(&b, &post, &june, json!(["a"])).unwrap().code, "forbidden");
+    // not a follower yet: it can't read the post, so it can't vote; the post is as never seen to
+    // it (ACCESS.md §2.3: the unknown-poll hold, review r2 finding 2), so the vote waits
+    let refused = w.vote(&b, &post, &june, json!(["a"])).unwrap();
+    assert_eq!((refused.code.as_str(), refused.retry), ("unknown_parent", true), "{refused:?}");
     w.c.execute(
         "INSERT INTO follow(id,follower_account_id,target_account_id,status,created_at) VALUES ('f',?1,?2,'active',0)",
         params![b, a],
@@ -527,7 +529,8 @@ fn nudges_follow_the_members_rules_and_stop_when_the_poll_closes() {
     assert_eq!(w.nudge(&a, &msg, json!([kai]), None), None);
     assert!(w.nudges(&a).is_empty());
 
-    // a poll the server hasn't seen waits for it; one the account can't read is refused
+    // a poll the server hasn't seen waits for it, and so does one the account can't read: the
+    // same never-seen answer (ACCESS.md §2.3; review r2 finding 2)
     let early = w.nudge(&a, &new_id(NOW as u64, [63; 10]), json!([kai]), None).unwrap();
     assert!(early.retry, "{early:?}");
     let private = new_id(NOW as u64, [64; 10]);
@@ -540,11 +543,95 @@ fn nudges_follow_the_members_rules_and_stop_when_the_poll_closes() {
         json!({"authors": [june], "text": "?", "entities": [],
         "kind": "note", "visibility": {"mode": "private"}, "poll": poll}),
     );
-    assert_eq!(w.nudge(&a, &private, json!([kai]), None).unwrap().code, "forbidden");
+    let unreadable = w.nudge(&a, &private, json!([kai]), None).unwrap();
+    assert_eq!((unreadable.code.as_str(), unreadable.retry), ("unknown_parent", true), "{unreadable:?}");
 
     // closed: no more nudges
     w.c.execute("UPDATE poll_nudge SET nudged_at = 0", []).unwrap();
     let space = w.space.clone();
     w.ok(&a, "message.poll_close", &space, &msg, json!({"channel_id": GENERAL}));
     assert_eq!(w.nudge(&a, &msg, json!([kai]), None).unwrap().code, "forbidden");
+}
+
+#[test]
+fn non_poll_message_returns_no_such_poll_permanently_not_erased_or_held() {
+    let mut w = W::new();
+    let a = w.a.clone();
+    let space = w.space.clone();
+    let kai = w.member(&a, 70, "Kai");
+    let plain = new_id(NOW as u64, [71; 10]);
+    w.ok(
+        &a,
+        "message.send",
+        &space,
+        &plain,
+        json!({"channel_id": GENERAL, "authors": [kai], "text": "plain", "entities": []}),
+    );
+
+    for err in [
+        w.push(&a, "message.poll_close", &space, &plain, json!({"channel_id": GENERAL})).unwrap(),
+        w.vote(&a, &plain, &kai, json!(["a"])).unwrap(),
+        w.nudge(&a, &plain, json!([kai]), None).unwrap(),
+    ] {
+        assert_eq!(err.code, "forbidden", "expected permanent forbidden on non-poll message: {err:?}");
+        assert_eq!(err.message, "no such poll", "{err:?}");
+        assert!(!err.retry, "non-poll message must not retry: {err:?}");
+    }
+}
+
+/// Wave 11 Opus p5 Finding L3 (POLLS.md): a poll author's own vote counts only while the author
+/// still has `view` on the parent message's channel. Once the author loses channel `view`, the
+/// next recount excludes the author's vote; restoring `view` includes it again on the next recount.
+#[test]
+fn author_vote_excluded_on_recount_after_losing_channel_view() {
+    let mut w = W::new();
+    let (a, b, space) = (w.a.clone(), w.b.clone(), w.space.clone());
+    let kai = w.member(&a, 72, "Kai");
+    let rin = w.member(&a, 73, "Rin");
+    let june = w.member(&b, 74, "June");
+    let msg = new_id(NOW as u64, [75; 10]);
+
+    // Non-owner member `b` posts a message poll and votes on it.
+    w.ok(
+        &b,
+        "message.send",
+        &space,
+        &msg,
+        json!({"channel_id": GENERAL, "authors": [june], "text": "Dinner?",
+               "poll": serde_json::from_str::<Value>(POLL).unwrap()}),
+    );
+    w.voted(&b, &msg, &june, json!(["a"]));
+    assert_eq!(w.tally(&msg), json!({"counts": {"a": 1, "b": 0}, "voters": 1}));
+
+    // Space owner `a` revokes `b`'s `view` permission on the channel.
+    w.ok(
+        &a,
+        "channel.set_permission",
+        &space,
+        GENERAL,
+        json!({"target_type": "account", "target_id": b, "allow": [], "deny": ["view"]}),
+    );
+
+    // Another vote triggers a recount: the author's own vote must no longer count (POLLS.md).
+    w.voted(&a, &msg, &kai, json!(["b"]));
+    assert_eq!(
+        w.tally(&msg),
+        json!({"counts": {"a": 0, "b": 1}, "voters": 1}),
+        "poll author's vote must drop out of the tally once they lose channel view"
+    );
+
+    // Restoring `view` makes the author's vote count again on the next recount.
+    w.ok(
+        &a,
+        "channel.set_permission",
+        &space,
+        GENERAL,
+        json!({"target_type": "account", "target_id": b, "allow": ["view"], "deny": []}),
+    );
+    w.voted(&a, &msg, &rin, json!(["b"]));
+    assert_eq!(
+        w.tally(&msg),
+        json!({"counts": {"a": 1, "b": 2}, "voters": 3}),
+        "poll author's vote must count again after channel view is restored"
+    );
 }

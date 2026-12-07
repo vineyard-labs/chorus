@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"a\":\"AAECAwQFBgcICQ\",\"account\":\"acc_vayne\",\"device_id\":\"dev_new\",\"seal_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg\"}"
+  ],
+  "description": "the approve tag under Ka = HKDF(a, chorus/v1/approve) (ENCRYPTION 4.9)",
+  "expect": "VK_2C5SG2uU4e3XwX03ttI6WzgkUOEBRtv0wK7EklcU",
+  "fn": "seal_approve"
+}

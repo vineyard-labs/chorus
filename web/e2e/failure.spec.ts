@@ -277,7 +277,7 @@ test('two tabs of one browser profile: both send, one closes, nothing is lost or
   page = second;
 });
 
-test('IndexedDB refusing writes (a full disk): sends still arrive, and the page says so', async () => {
+test('IndexedDB refusing writes (a full disk): sends wait for a save that works, the page says so, then all arrive once', async () => {
   const word = `qz${run}`;
   // every write fails from now on, as it does when the browser's quota is used up
   await page.evaluate(() => {
@@ -291,8 +291,10 @@ test('IndexedDB refusing writes (a full disk): sends still arrive, and the page 
     };
   });
   await send(page, `${word} during a full disk`);
-  await converged(page, word, [`${word} during a full disk`]);
   await expect(page.getByRole('alert')).toContainText("This browser's storage is full");
+  // nothing is sent after a failed save (D-481, SYNC §6.5): online, it still waits for one that works
+  await page.waitForTimeout(3_000);
+  expect(await onServer(page, word)).toEqual([]);
   // offline, still full: this one exists only in the page for now
   await kill();
   await offline(page);

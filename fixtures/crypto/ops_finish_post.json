@@ -1,0 +1,49 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"pst_1\",\"kind\":\"post.create\",\"payload\":{\"attachments\":[],\"authors\":[\"mem_kai\"],\"entities\":[],\"kind\":\"note\",\"tags\":[\"journal\"],\"text\":\"Sun through the blinds.\",\"title\":\"Sun\",\"visibility\":{\"mode\":\"private\"}},\"scope\":\"account:acc_vayne\"}",
+    "",
+    "{\"input\":\"l6bckTLbMiVzJ8fbXm9762PLxFbA2aOh1Ffw3E_AKd4\",\"slots\":[{\"envelope\":{\"$s\":1,\"c\":\"wRF1UQJMvGYJcfIZ4mMq1jmA1XYi27TGt19ZHqAeiuqwY8x0Ic6hm1yl8zFPXAst\",\"k\":\"g3dIt6203nV1V1hizJeEkg\",\"n\":\"AQEBAQEBAQEBAQEB\"},\"path\":\"entities\"},{\"envelope\":{\"$s\":1,\"c\":\"usdVJsFnqpwplxSQYZqItbMi0HpOlKDX-UgYTw6TzMQaOkabj6GTarHMryewvv_t\",\"k\":\"g3dIt6203nV1V1hizJeEkg\",\"n\":\"AgICAgICAgICAgIC\"},\"path\":\"tags\"},{\"envelope\":{\"$s\":1,\"c\":\"M6xvxAs5-j7ulT41bdQyVfTXXTf4ZBdT3uZ_WjT_eGqHoA6j7hNtrMz-mtQCs1Kr\",\"k\":\"g3dIt6203nV1V1hizJeEkg\",\"n\":\"AwMDAwMDAwMDAwMD\"},\"path\":\"text\"},{\"envelope\":{\"$s\":1,\"c\":\"fWrNJS_masZRszZu9GkvwzRVHPnSqSWZvexYjTnKREr_2R4QP_kQOWuyTcBQkeIl\",\"k\":\"g3dIt6203nV1V1hizJeEkg\",\"n\":\"BAQEBAQEBAQEBAQE\"},\"path\":\"title\"}]}"
+  ],
+  "description": "a post with a title, text and tags — the envelopes put back, which must cover exactly the planned paths",
+  "expect": {
+    "account_id": "acc_vayne",
+    "entity_id": "pst_1",
+    "kind": "post.create",
+    "payload": {
+      "attachments": [],
+      "authors": [
+        "mem_kai"
+      ],
+      "entities": {
+        "$s": 1,
+        "c": "wRF1UQJMvGYJcfIZ4mMq1jmA1XYi27TGt19ZHqAeiuqwY8x0Ic6hm1yl8zFPXAst",
+        "k": "g3dIt6203nV1V1hizJeEkg",
+        "n": "AQEBAQEBAQEBAQEB"
+      },
+      "kind": "note",
+      "tags": {
+        "$s": 1,
+        "c": "usdVJsFnqpwplxSQYZqItbMi0HpOlKDX-UgYTw6TzMQaOkabj6GTarHMryewvv_t",
+        "k": "g3dIt6203nV1V1hizJeEkg",
+        "n": "AgICAgICAgICAgIC"
+      },
+      "text": {
+        "$s": 1,
+        "c": "M6xvxAs5-j7ulT41bdQyVfTXXTf4ZBdT3uZ_WjT_eGqHoA6j7hNtrMz-mtQCs1Kr",
+        "k": "g3dIt6203nV1V1hizJeEkg",
+        "n": "AwMDAwMDAwMDAwMD"
+      },
+      "title": {
+        "$s": 1,
+        "c": "fWrNJS_masZRszZu9GkvwzRVHPnSqSWZvexYjTnKREr_2R4QP_kQOWuyTcBQkeIl",
+        "k": "g3dIt6203nV1V1hizJeEkg",
+        "n": "BAQEBAQEBAQEBAQE"
+      },
+      "visibility": {
+        "mode": "private"
+      }
+    },
+    "scope": "account:acc_vayne"
+  },
+  "fn": "seal_op_finish"
+}

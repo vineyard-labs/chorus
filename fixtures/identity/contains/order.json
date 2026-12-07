@@ -1,0 +1,309 @@
+{
+  "description": "§5.3 step 2's exclusivity visit order: accepted rows by (first accepted creation seq, row id), pending rows by (creation HLC, row id) last, and a pref-only link by the pref's clock.",
+  "cases": [
+    {
+      "name": "accepted rows with one seq are visited by row id, not by clock",
+      "why": "§5.3 step 2: (creation seq, row id) for accepted rows; the smaller id wins the endpoint",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "wren": { "id": "wren" } },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] },
+          "gB": { "id": "gB", "kind": "subsystem", "members": ["wren"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-a",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "created_hlc": "000000000002-0000-00000001",
+            "link_clock": "000000000002-0000-00000001"
+          },
+          {
+            "id": "r-b",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gB" }
+            ],
+            "created_seq": 1,
+            "created_hlc": "000000000001-0000-00000001",
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [{ "from": "moss", "to": "garden", "relation": "r-a", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "r-a", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "r-a", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "r-a", "reltype": "contains", "kind": "direct", "transitive": true }]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } },
+          "exclusive_set_aside": ["r-b"]
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }]
+      }
+    },
+    {
+      "name": "pending rows are visited by creation clock, then id",
+      "why": "§5.3 step 2: pending rows come last and go by (creation HLC, row id)",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "wren": { "id": "wren" } },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] },
+          "gB": { "id": "gB", "kind": "subsystem", "members": ["wren"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-b",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_hlc": "000000000001-0000-00000001",
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r-a",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gB" }
+            ],
+            "created_hlc": "000000000002-0000-00000001",
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [{ "from": "moss", "to": "garden", "relation": "r-b", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "r-b", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "r-b", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "r-b", "reltype": "contains", "kind": "direct", "transitive": true }]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } },
+          "exclusive_set_aside": ["r-a"]
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }]
+      }
+    },
+    {
+      "name": "two pref-only links are visited by the pref's clock",
+      "why": "§5.6/§3.6: a pref-sourced row carries the pref's clock as its link clock",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "pip": { "id": "pip" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["pip"] } },
+        "prefs": {
+          "member_subsystem": {
+            "garden": ["gA", "000000000002-0000-00000001"],
+            "moss": ["gA", "000000000001-0000-00000001"]
+          }
+        }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [
+              {
+                "from": "pip",
+                "to": "moss",
+                "relation": "e1f15bf9-1ae8-8b50-b993-03d872b84641",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "posts": [
+              {
+                "from": "moss",
+                "to": "pip",
+                "relation": "e1f15bf9-1ae8-8b50-b993-03d872b84641",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "see": [
+              {
+                "from": "pip",
+                "to": "moss",
+                "relation": "e1f15bf9-1ae8-8b50-b993-03d872b84641",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "side": [
+              {
+                "from": "pip",
+                "to": "moss",
+                "relation": "e1f15bf9-1ae8-8b50-b993-03d872b84641",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "kind": "direct",
+                "transitive": true
+              }
+            ]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } },
+          "exclusive_set_aside": ["26f0f512-9280-8ecd-9524-2b91f64204d0"]
+        },
+        "queries": [
+          { "call": "profile_posts", "member": "moss", "expect": ["moss", "pip"] },
+          { "call": "profile_posts", "member": "garden", "expect": ["garden"] }
+        ]
+      }
+    },
+    {
+      "name": "equal clocks: the smaller op id decides, the row's here",
+      "why": "§3.6: the greatest clock, the smaller op id breaking a tie, so the row's group stands",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "fern": { "id": "fern" } },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] },
+          "gB": { "id": "gB", "kind": "subsystem", "members": ["fern"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gB" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001",
+            "link_op": "op-a"
+          }
+        ],
+        "prefs": { "member_subsystem": { "garden": ["gA", "000000000001-0000-00000001", "op-b"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "fern", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "fern"] }]
+      }
+    },
+    {
+      "name": "equal clocks: the smaller op id decides, the pref's here",
+      "why": "§3.6: with the smaller op id on the pref write, the pref's group replaces the row's group",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "fern": { "id": "fern" } },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] },
+          "gB": { "id": "gB", "kind": "subsystem", "members": ["fern"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gB" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001",
+            "link_op": "op-b"
+          }
+        ],
+        "prefs": { "member_subsystem": { "garden": ["gA", "000000000001-0000-00000001", "op-a"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [{ "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }]
+      }
+    }
+  ]
+}

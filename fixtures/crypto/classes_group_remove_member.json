@@ -1,0 +1,13 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"grp_fronters\",\"kind\":\"group.remove_member\",\"payload\":{\"member_id\":\"mem_kai\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic group.remove_member op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "member_id"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

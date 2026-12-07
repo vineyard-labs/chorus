@@ -15,7 +15,7 @@
 //!
 //! Nothing here says anything about fronting, history or when things changed (NOTIFICATIONS §5).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -459,7 +459,99 @@ pub fn relationships(conn: &Connection, viewer: &str, owner: &str, member: &str)
 }
 
 /// On-demand target directory: never sync these cards into the own-member replica.
+///
+/// One query for every owner's members (ordered exactly as [`members`] orders one owner's), one
+/// each for the viewer's follows, buckets and settings, instead of one set of queries per account:
+/// the directory's cost follows the members it returns, not the number of accounts (D9).
 pub fn targets(conn: &Connection, viewer: &str) -> anyhow::Result<Value> {
+    let owners: Vec<String> = conn
+        .prepare_cached(
+            "SELECT DISTINCT account_id FROM member WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY account_id",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    let mut follows = HashSet::new();
+    let mut followed = HashSet::new();
+    let mut st = conn.prepare_cached(
+        "SELECT follower_account_id, target_account_id FROM follow WHERE status = 'active'
+           AND (follower_account_id = ?1 OR target_account_id = ?1)",
+    )?;
+    for row in st.query_map([viewer], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (f, t) = row?;
+        if f == viewer {
+            follows.insert(t.clone());
+        }
+        if t == viewer {
+            followed.insert(f);
+        }
+    }
+    let mut buckets: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut st = conn.prepare_cached(
+        "SELECT b.account_id, b.id FROM bucket_assignment ba JOIN bucket b ON b.id = ba.bucket_id
+         WHERE ba.follower_account_id = ?1 AND ba.is_present AND b.deleted_at IS NULL",
+    )?;
+    for row in st.query_map([viewer], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (owner, id) = row?;
+        buckets.entry(owner).or_default().insert(id);
+    }
+    let roles = roles_for_all(conn, &owners)?;
+    let mut book = crate::handles::Book::default();
+    let mut value = conn.prepare_cached("SELECT value FROM field_value WHERE member_id = ?1 AND field_id = ?2")?;
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut v = Viewer { own: false, follows: false, followed: false, buckets: HashSet::new() };
+    let mut role: Option<(String, Value)> = None;
+    let mut pills = String::from("all");
+    let mut rows = conn.prepare(&format!(
+        "SELECT {COLUMNS}, account_id FROM member WHERE deleted_at IS NULL AND archived_at IS NULL
+         ORDER BY account_id, sort_key IS NULL, sort_key, name COLLATE NOCASE, id"
+    ))?;
+    let rows = rows.query_map([], |r| Ok((row(r)?, r.get::<_, String>(13)?)))?;
+    for row in rows {
+        let (m, owner) = row?;
+        if owner != current {
+            v = if owner == viewer {
+                Viewer { own: true, follows: true, followed: true, buckets: HashSet::new() }
+            } else {
+                let following = follows.contains(&owner);
+                Viewer {
+                    own: false,
+                    follows: following,
+                    followed: followed.contains(&owner),
+                    buckets: if following { buckets.get(&owner).cloned().unwrap_or_default() } else { HashSet::new() },
+                }
+            };
+            let (r, p) = roles.get(&owner).cloned().unwrap_or((None, "all".to_string()));
+            role = r;
+            pills = p;
+            current = owner;
+        }
+        if !m.open(&v) {
+            continue;
+        }
+        let mut card = m.card(&v);
+        crate::handles::stamp(conn, &mut book, viewer, &current, &mut card)?;
+        card["banner_blob"] = json!(m.shown(&v, "banner", &m.banner_blob));
+        let mut shown = Vec::new();
+        if let Some((field, default)) = &role
+            && v.allows(&m.audience(field).unwrap_or_else(|| default.clone()))
+        {
+            let raw = value.query_row(params![m.id, field], |r| r.get::<_, String>(0)).optional()?;
+            shown = roles_of(&json_of(raw));
+            if pills == "first" {
+                shown.truncate(1);
+            }
+        }
+        card["roles"] = json!(shown);
+        card["account_id"] = json!(current);
+        items.push(card);
+    }
+    Ok(json!({"items":items}))
+}
+
+/// The pre-D9 target directory (one directory build per account), kept for
+/// `tests/targets_scale.rs`. No route calls it.
+pub fn targets_reference(conn: &Connection, viewer: &str) -> anyhow::Result<Value> {
     let mut st = conn.prepare_cached(
         "SELECT DISTINCT account_id FROM member WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY account_id",
     )?;
@@ -474,6 +566,67 @@ pub fn targets(conn: &Connection, viewer: &str) -> anyhow::Result<Value> {
         }
     }
     Ok(json!({"items":items}))
+}
+
+/// `(chosen role field id, its default audience)` and the pill setting.
+type RolePick = (Option<(String, Value)>, String);
+/// `(id, name, type, default audience)` of a custom field definition.
+type FieldDef = (String, String, String, Option<String>);
+
+/// [`role_field`] for many owners at once: the same two lookups, batched. Returns each owner's
+/// chosen role field (with its default audience) and pill setting.
+fn roles_for_all(conn: &Connection, owners: &[String]) -> rusqlite::Result<HashMap<String, RolePick>> {
+    let list = serde_json::to_string(owners).unwrap_or_else(|_| "[]".into());
+    let mut views: HashMap<String, Value> = HashMap::new();
+    let mut st = conn.prepare_cached(
+        "SELECT account_id, value FROM pref WHERE device_id = '' AND key = 'members.view'
+           AND account_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    for row in st.query_map([&list], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (owner, raw) = row?;
+        views.insert(owner, json_of(Some(raw)));
+    }
+    let mut fields: HashMap<String, Vec<FieldDef>> = HashMap::new();
+    let mut st = conn.prepare_cached(
+        "SELECT account_id, id, COALESCE(name, ''), COALESCE(type, 'text'), default_visibility FROM field_def
+         WHERE deleted_at IS NULL AND COALESCE(type, 'text') IN ('multi_select', 'select', 'text')
+           AND account_id IN (SELECT value FROM json_each(?1))
+         ORDER BY account_id, COALESCE(NULLIF(sort_key, ''), name, ''), id",
+    )?;
+    for row in st.query_map([&list], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            (r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?),
+        ))
+    })? {
+        let (owner, field) = row?;
+        fields.entry(owner).or_default().push(field);
+    }
+    let named =
+        |f: &&(String, String, String, Option<String>)| matches!(f.1.trim().to_lowercase().as_str(), "role" | "roles");
+    let mut out = HashMap::new();
+    for owner in owners {
+        let view = views.get(owner).cloned().unwrap_or(Value::Null);
+        let pills = match view["pills"].as_str() {
+            Some(p @ ("off" | "first" | "all")) => p.to_string(),
+            _ => "all".to_string(),
+        };
+        let chosen = if pills == "off" {
+            None
+        } else {
+            let empty = Vec::new();
+            let list = fields.get(owner).unwrap_or(&empty);
+            view["role_field"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .and_then(|id| list.iter().find(|f| f.0 == id))
+                .or_else(|| list.iter().find(named))
+                .or_else(|| list.iter().find(|f| f.2 == "multi_select"))
+                .map(|f| (f.0.clone(), json_of(f.3.clone())))
+        };
+        out.insert(owner.clone(), (chosen, pills));
+    }
+    Ok(out)
 }
 
 pub fn relationship_write_allowed(conn: &Connection, author: &str, o: &chorus_core::op::Op) -> anyhow::Result<bool> {

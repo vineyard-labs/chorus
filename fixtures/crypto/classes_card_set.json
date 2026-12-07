@@ -1,0 +1,23 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"ent_1\",\"kind\":\"card.set\",\"payload\":{\"avatar_blob\":\"h15\",\"card\":\"env10\",\"color\":\"#C0694E\",\"of_id\":\"mem_kai\",\"of_type\":\"member\",\"space_id\":\"spc_lanterns\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic card.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "avatar_blob",
+      "color",
+      "of_id",
+      "of_type",
+      "space_id"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "card",
+        "rule": "card"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

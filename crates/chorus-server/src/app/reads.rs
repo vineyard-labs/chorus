@@ -58,9 +58,11 @@ pub(super) fn relay(conn: &Connection, peers: &HashMap<String, Peer>, sent: &mut
             sent.0.insert(key, message_id.clone());
             for (device, p) in peers {
                 if p.account == viewer && p.scopes.contains(&scope) && crate::auth::device_active(conn, device) {
-                    let _ = p.tx.send(super::Outgoing::Read(
-                        json!({"t":"read", "channel":channel, "account":reader, "message_id":message_id, "at":at}),
-                    ));
+                    let _ = p.queue.value(|| {
+                        super::Outgoing::Read(
+                            json!({"t":"read", "channel":channel, "account":reader, "message_id":message_id, "at":at}),
+                        )
+                    });
                 }
             }
         }
@@ -79,7 +81,7 @@ mod tests {
     struct Fixture {
         conn: Connection,
         peers: HashMap<String, Peer>,
-        rx: HashMap<String, mpsc::UnboundedReceiver<super::super::Outgoing>>,
+        rx: HashMap<String, (super::super::queue::Queue, mpsc::UnboundedReceiver<super::super::queue::Queued>)>,
         sent: Sent,
     }
 
@@ -115,18 +117,20 @@ mod tests {
                     params![device, account],
                 )
                 .unwrap();
-                let (tx, receiver) = mpsc::unbounded_channel();
+                let (queue, receiver) = super::super::queue::Queue::new(0, 0);
+                let handle = queue.clone();
                 peers.insert(
                     device.into(),
                     Peer {
+                        paused: Default::default(),
                         account: account.into(),
                         scopes: ["space:sp".into()].into(),
                         window: None,
                         typing: super::super::typing::DeviceTyping::default(),
-                        tx,
+                        queue,
                     },
                 );
-                rx.insert(device.into(), receiver);
+                rx.insert(device.into(), (handle, receiver));
             }
             let f = Self { conn, peers, rx, sent: Sent::default() };
             f.share("a", true, EARLY);
@@ -162,8 +166,12 @@ mod tests {
         }
         fn take(&mut self, device: &str) -> Vec<serde_json::Value> {
             let mut out = Vec::new();
-            while let Ok(frame) = self.rx.get_mut(device).unwrap().try_recv() {
-                out.push(serde_json::to_value(frame).unwrap());
+            let (queue, rx) = self.rx.get_mut(device).unwrap();
+            let counters = queue.counters();
+            while let Ok(queued) = rx.try_recv() {
+                let (item, written) = queued.take(&counters);
+                written();
+                out.push(serde_json::to_value(&item).unwrap());
             }
             out
         }
@@ -239,5 +247,60 @@ mod tests {
         f.peers.get_mut("a1").unwrap().scopes.insert("space:sp".into());
         f.relay(&op);
         assert_eq!(f.take("a1").len(), 1, "and then it flows");
+    }
+
+    #[test]
+    fn live_read_receipts_respect_ancestor_visibility() {
+        let mut f = Fixture::new();
+        // Set up: `a` owns space `sp`; `b` and `c` are members who both opted into `share_reads`.
+        f.share("c", true, EARLY);
+        // `m0` sent by `a` at t=5; thread `t1` under `m0`; `b` wrote `mb` in `t1` at t=60.
+        f.conn
+            .execute(
+                "INSERT INTO message(id,channel_id,account_id,occurred_at,received_at,text,entities)
+                 VALUES ('m0','ch','a',5,5,'prejoin parent','[]')",
+                [],
+            )
+            .unwrap();
+        f.conn
+            .execute(
+                "INSERT INTO channel(id,space_id,kind,parent_message_id,created_at) VALUES ('t1','sp','thread','m0',6)",
+                [],
+            )
+            .unwrap();
+        f.conn
+            .execute(
+                "INSERT INTO message(id,channel_id,account_id,occurred_at,received_at,text,entities)
+                 VALUES ('mb','t1','b',60,60,'b msg','[]')",
+                [],
+            )
+            .unwrap();
+        // Deny `history` for `b` (joined at 50, AFTER `m0` at 5), while `c` joined at 0 (can see `m0` and `t1`).
+        f.conn
+            .execute(
+                "INSERT INTO space_permission(space_id,target_type,target_id,allow,deny,hlc)
+                 VALUES ('sp','account','b','[]','[\"history\"]','a')",
+                [],
+            )
+            .unwrap();
+        f.conn.execute("UPDATE space_member SET joined_at=50 WHERE space_id='sp' AND account_id='b'", []).unwrap();
+        f.conn.execute("UPDATE space_member SET joined_at=0 WHERE space_id='sp' AND account_id='c'", []).unwrap();
+
+        // `c` marks `mb` read in `t1`; `b` cannot see `t1` because `m0` is pre-join, so `b` must get NO receipt.
+        let mut mark = f.mark("c", "", "mb", 60);
+        mark.payload["channel_id"] = json!("t1");
+        f.conn
+            .execute(
+                "INSERT OR REPLACE INTO read_state(channel_id,account_id,reader_member_id,last_read_message_at,last_read_message_id,mark_at,mark_id,mark_hlc,state_ok)
+                 VALUES ('t1','c','',60,'mb',60,'mb',?1,1)",
+                [LATE],
+            )
+            .unwrap();
+        f.relay(&mark);
+        assert!(f.silent(), "pre-join hidden ancestor must block live read receipts to b");
+        assert!(
+            crate::receipts::upto_for(&f.conn, "b", "c", "t1").is_none(),
+            "upto_for must return None when viewer lacks ancestor visibility"
+        );
     }
 }

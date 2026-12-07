@@ -1,0 +1,8 @@
+{
+  "args": [
+    "_____________________w"
+  ],
+  "description": "all-ff s is eleven \"zoo\" and \"wrong\" (ENCRYPTION 4.9, 11.2)",
+  "expect": "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+  "fn": "seal_recovery_code"
+}

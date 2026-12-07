@@ -97,24 +97,28 @@ async fn status(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    local_only(&peer, &headers)?;
-    let cfg = &s.cfg;
-    let needs_setup = {
-        let conn = s.db();
-        conn.query_row("SELECT count(*) = 0 FROM account", [], |r| r.get::<_, bool>(0)).map_err(anyhow::Error::from)?
-    };
-    let lan = cfg.server.lan_listen.as_deref();
-    Ok(Json(json!({
-        "needs_setup": needs_setup,
-        "version": env!("CARGO_PKG_VERSION"),
-        "port": port_of(&cfg.server.listen),
-        "lan": lan.is_some(),
-        "lan_port": lan.and_then(port_of),
-        "lan_address": lan.and_then(crate::tls::lan_base),
-        "pin": lan.and_then(|_| crate::tls::load_or_create(&cfg.server.data_dir).ok()).map(|id| id.pin),
-        "data_dir": cfg.server.data_dir,
-        "backup": {"dir": cfg.backup_dir(), "keep_daily": cfg.backup.keep_daily},
-    })))
+    s.db_task(crate::metrics::current_class(), crate::app::WorkLane::Read, move |s| {
+        local_only(&peer, &headers)?;
+        let cfg = &s.cfg;
+        let needs_setup = {
+            let conn = s.db.read(crate::metrics::current_class());
+            conn.query_row("SELECT count(*) = 0 FROM account", [], |r| r.get::<_, bool>(0))
+                .map_err(anyhow::Error::from)?
+        };
+        let lan = cfg.server.lan_listen.as_deref();
+        Ok(Json(json!({
+            "needs_setup": needs_setup,
+            "version": env!("CARGO_PKG_VERSION"),
+            "port": port_of(&cfg.server.listen),
+            "lan": lan.is_some(),
+            "lan_port": lan.and_then(port_of),
+            "lan_address": lan.and_then(crate::tls::lan_base),
+            "pin": lan.and_then(|_| crate::tls::load_or_create(&cfg.server.data_dir).ok()).map(|id| id.pin),
+            "data_dir": cfg.server.data_dir,
+            "backup": {"dir": cfg.backup_dir(), "keep_daily": cfg.backup.keep_daily},
+        })))
+    })
+    .await?
 }
 
 /// `POST /home/setup`: the very first account. Only while there is none; it returns a one-use
@@ -124,27 +128,30 @@ async fn setup(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    local_only(&peer, &headers)?;
-    let conn = s.db();
-    let empty: bool =
-        conn.query_row("SELECT count(*) = 0 FROM account", [], |r| r.get(0)).map_err(anyhow::Error::from)?;
-    if !empty {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "already_set_up",
-            "Chorus is already set up on this computer".into(),
-        ));
-    }
-    let code = crate::auth::create_invite(
-        &conn,
-        crate::auth::InviteKind::System,
-        None,
-        "home-setup",
-        3_600_000,
-        1,
-        crate::now_ms(),
-    )?;
-    Ok(Json(json!({"code": code})))
+    s.db_task(crate::metrics::current_class(), crate::app::WorkLane::Write, move |s| {
+        local_only(&peer, &headers)?;
+        let conn = s.db.write(crate::metrics::current_class());
+        let empty: bool =
+            conn.query_row("SELECT count(*) = 0 FROM account", [], |r| r.get(0)).map_err(anyhow::Error::from)?;
+        if !empty {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "already_set_up",
+                "Chorus is already set up on this computer".into(),
+            ));
+        }
+        let code = crate::auth::create_invite(
+            &conn,
+            crate::auth::InviteKind::System,
+            None,
+            "home-setup",
+            3_600_000,
+            1,
+            crate::now_ms(),
+        )?;
+        Ok(Json(json!({"code": code})))
+    })
+    .await?
 }
 
 #[derive(Deserialize)]
@@ -163,64 +170,71 @@ async fn settings(
     headers: HeaderMap,
     Json(b): Json<SettingsIn>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    local_only(&peer, &headers)?;
-    {
-        let conn = s.db();
-        let token = crate::auth::bearer(&headers)
-            .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "unauthorized", "sign in first".into()))?;
-        let who =
-            crate::auth::authenticate(&conn, token, crate::now_ms(), s.cfg.limits.session_days as i64 * 86_400_000)?;
-        let admin: bool = conn
-            .query_row("SELECT is_admin FROM account WHERE id = ?1", [&who.account_id], |r| r.get(0))
-            .map_err(anyhow::Error::from)?;
-        if !admin {
-            return Err(ApiError(StatusCode::FORBIDDEN, "forbidden", "admin account required".into()));
+    s.db_task(crate::metrics::current_class(), crate::app::WorkLane::Write, move |s| {
+        local_only(&peer, &headers)?;
+        {
+            let conn = s.db.write(crate::metrics::current_class());
+            let token = crate::auth::bearer(&headers)
+                .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "unauthorized", "sign in first".into()))?;
+            let who = crate::auth::authenticate(
+                &conn,
+                token,
+                crate::now_ms(),
+                s.cfg.limits.session_days as i64 * 86_400_000,
+            )?;
+            let admin: bool = conn
+                .query_row("SELECT is_admin FROM account WHERE id = ?1", [&who.account_id], |r| r.get(0))
+                .map_err(anyhow::Error::from)?;
+            if !admin {
+                return Err(ApiError(StatusCode::FORBIDDEN, "forbidden", "admin account required".into()));
+            }
         }
-    }
-    let bad = |m: &str| ApiError(StatusCode::BAD_REQUEST, "bad_request", m.into());
-    if b.port.is_some_and(|p| p < 1024 || p == u16::MAX) {
-        return Err(bad("choose a port from 1024 to 65534"));
-    }
-    if b.keep_daily.is_some_and(|k| k == 0 || k > 365) {
-        return Err(bad("keep between 1 and 365 daily backups"));
-    }
-    let Some(path) = s.cfg.source.clone() else {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "no_config_file",
-            "this server wasn't started from a chorus.toml".into(),
-        ));
-    };
-    let port = b.port.or_else(|| port_of(&s.cfg.server.listen)).unwrap_or(5250);
-    let lan = b.lan.unwrap_or(s.cfg.server.lan_listen.is_some());
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut doc: toml::Table = text.parse().map_err(|e| bad(&format!("{}: {e}", path.display())))?;
-    let server = doc.entry("server").or_insert_with(|| toml::Value::Table(Default::default()));
-    let server = server.as_table_mut().ok_or_else(|| bad("[server] isn't a table"))?;
-    server.insert("listen".into(), format!("127.0.0.1:{port}").into());
-    server.insert("public_url".into(), format!("http://localhost:{port}").into());
-    if lan {
-        server.insert("lan_listen".into(), format!("0.0.0.0:{}", port + 1).into());
-    } else {
-        server.remove("lan_listen");
-    }
-    if let Some(k) = b.keep_daily {
-        let backup = doc.entry("backup").or_insert_with(|| toml::Value::Table(Default::default()));
-        if let Some(t) = backup.as_table_mut() {
-            t.insert("keep_daily".into(), i64::from(k).into());
+        let bad = |m: &str| ApiError(StatusCode::BAD_REQUEST, "bad_request", m.into());
+        if b.port.is_some_and(|p| p < 1024 || p == u16::MAX) {
+            return Err(bad("choose a port from 1024 to 65534"));
         }
-    }
-    let out = toml::to_string_pretty(&doc).map_err(anyhow::Error::from)?;
-    // the new file must load, or the restart would leave Chorus down
-    toml::from_str::<crate::config::Config>(&out).map_err(|e| bad(&e.to_string()))?;
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, &out).map_err(anyhow::Error::from)?;
-    std::fs::rename(&tmp, &path).map_err(anyhow::Error::from)?;
-    tracing::info!(port, lan, "settings changed on this computer; starting again");
-    // answer first, then restart
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        request_restart();
-    });
-    Ok((StatusCode::ACCEPTED, Json(json!({"url": format!("http://localhost:{port}/")}))))
+        if b.keep_daily.is_some_and(|k| k == 0 || k > 365) {
+            return Err(bad("keep between 1 and 365 daily backups"));
+        }
+        let Some(path) = s.cfg.source.clone() else {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "no_config_file",
+                "this server wasn't started from a chorus.toml".into(),
+            ));
+        };
+        let port = b.port.or_else(|| port_of(&s.cfg.server.listen)).unwrap_or(5250);
+        let lan = b.lan.unwrap_or(s.cfg.server.lan_listen.is_some());
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut doc: toml::Table = text.parse().map_err(|e| bad(&format!("{}: {e}", path.display())))?;
+        let server = doc.entry("server").or_insert_with(|| toml::Value::Table(Default::default()));
+        let server = server.as_table_mut().ok_or_else(|| bad("[server] isn't a table"))?;
+        server.insert("listen".into(), format!("127.0.0.1:{port}").into());
+        server.insert("public_url".into(), format!("http://localhost:{port}").into());
+        if lan {
+            server.insert("lan_listen".into(), format!("0.0.0.0:{}", port + 1).into());
+        } else {
+            server.remove("lan_listen");
+        }
+        if let Some(k) = b.keep_daily {
+            let backup = doc.entry("backup").or_insert_with(|| toml::Value::Table(Default::default()));
+            if let Some(t) = backup.as_table_mut() {
+                t.insert("keep_daily".into(), i64::from(k).into());
+            }
+        }
+        let out = toml::to_string_pretty(&doc).map_err(anyhow::Error::from)?;
+        // the new file must load, or the restart would leave Chorus down
+        toml::from_str::<crate::config::Config>(&out).map_err(|e| bad(&e.to_string()))?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, &out).map_err(anyhow::Error::from)?;
+        std::fs::rename(&tmp, &path).map_err(anyhow::Error::from)?;
+        tracing::info!(port, lan, "settings changed on this computer; starting again");
+        // answer first, then restart
+        tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            request_restart();
+        });
+        Ok((StatusCode::ACCEPTED, Json(json!({"url": format!("http://localhost:{port}/")}))))
+    })
+    .await?
 }

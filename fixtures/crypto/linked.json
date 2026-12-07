@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"device_id\":\"dev_new\",\"link_secret\":\"AAECAwQFBgcICQoLDA0ODw\",\"seal_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg\"}"
+  ],
+  "description": "the linked tag: HMAC under HKDF(L, chorus/v1/link), 43 characters (ENCRYPTION 4.9)",
+  "expect": "WV_ugGIjWCLVRzzGg_sIiyL9H_rwBRDIBpRQKYqEhO8",
+  "fn": "seal_linked"
+}

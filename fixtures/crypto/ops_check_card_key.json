@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"card_1\",\"kind\":\"card.set\",\"payload\":{\"of_type\":\"member\",\"of_id\":\"mem_kai\",\"card\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"AAAAAAAAAAAAAAAA\"}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "a card sealed under its card key is a well-formed envelope (§4.5, §3.5)",
+  "expect": {
+    "ok": true,
+    "failures": []
+  },
+  "fn": "seal_op_check"
+}

@@ -8,6 +8,46 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 const COLS: &str = "seq, id, scope, kind, entity_id, payload, v, hlc, account_id, device_id, member_id, \
     occurred_at, device_at, tz_offset_min, mono, boot_id, time_source, seen_seq, received_at";
 
+/// `server_meta` key holding the number of applied ops. It is maintained on every insert instead of
+/// being counted per request: `SELECT count(*) FROM op WHERE status='applied'` scans the whole log
+/// (14.7 s cold and 1.07 s warm at 2 M ops) and `/metrics` and `/admin/health` ran it per scrape.
+pub const APPLIED_COUNT: &str = "op_applied_count";
+
+/// Bring the maintained count in step with one inserted op, in the caller's transaction: a batch
+/// that rolls back rolls the count back with it.
+fn bump_applied(conn: &Connection, by: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO server_meta(key,value) VALUES(?1, CAST(?2 AS TEXT))
+         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(server_meta.value AS INTEGER) + ?2 AS TEXT)",
+    )?
+    .execute(params![APPLIED_COUNT, by])?;
+    Ok(())
+}
+
+/// The maintained number of applied ops. If the key is missing (a database written before this
+/// existed, or a test fixture) it is counted once and stored when this connection may write.
+pub fn applied_count(conn: &Connection) -> anyhow::Result<i64> {
+    if let Some(value) = crate::db::meta(conn, APPLIED_COUNT)? {
+        return Ok(value.parse().unwrap_or(0));
+    }
+    let count: i64 = conn.query_row("SELECT count(*) FROM op WHERE status='applied'", [], |r| r.get(0))?;
+    let readonly = conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))?;
+    if !readonly {
+        crate::db::set_meta(conn, APPLIED_COUNT, &count.to_string())?;
+    }
+    Ok(count)
+}
+
+/// Fill the count once, at startup, from the real one, so the first `/metrics` after an upgrade does
+/// not pay for the scan. It is a no-op once the key exists (it is then maintained by [`insert`]).
+pub fn init_applied_count(conn: &Connection) -> anyhow::Result<()> {
+    if crate::db::meta(conn, APPLIED_COUNT)?.is_some() {
+        return Ok(());
+    }
+    applied_count(conn)?;
+    Ok(())
+}
+
 fn from_row(r: &Row) -> rusqlite::Result<Op> {
     let (mut o, payload) = from_row_raw(r)?;
     o.payload = parse_payload(&payload);
@@ -79,7 +119,11 @@ pub fn insert(conn: &Connection, o: &Op, time_suspect: bool, restored: bool) -> 
         o.received_at,
         restored,
     ])?;
-    Ok(conn.last_insert_rowid())
+    let seq = conn.last_insert_rowid();
+    // A `status` of 'applied' is the column's default; the maintained count moves with the row, in
+    // the same transaction.
+    bump_applied(conn, 1)?;
+    Ok(seq)
 }
 
 pub fn by_id(conn: &Connection, id: &str) -> anyhow::Result<Option<Op>> {
@@ -93,6 +137,32 @@ pub fn scope_after(conn: &Connection, scope: &str, after: i64, limit: usize) -> 
     ))?;
     let rows = st.query_map(params![scope, after, limit as i64], from_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Bulk-sync page bounded by rows and payload bytes. Permit one oversized op so pagination
+/// always advances; do not decode the next payload merely to discover that the page is full.
+pub(crate) fn scope_page(
+    conn: &Connection,
+    scope: &str,
+    after: i64,
+    limit: usize,
+    bytes: usize,
+) -> anyhow::Result<Vec<Op>> {
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT {COLS} FROM op WHERE scope=?1 AND seq>?2 AND status='applied' ORDER BY seq LIMIT ?3"
+    ))?;
+    let mut rows = st.query(params![scope, after, limit as i64])?;
+    let mut page = Vec::new();
+    let mut used = 0;
+    while let Some(row) = rows.next()? {
+        let size = row.get_ref(5)?.as_str()?.len().saturating_add(1024);
+        if !page.is_empty() && used + size > bytes {
+            break;
+        }
+        page.push(from_row(row)?);
+        used += size;
+    }
+    Ok(page)
 }
 
 /// Applied ops of every scope after `after`, in seq order (for rebuilds).
@@ -156,6 +226,13 @@ pub fn max_seq(conn: &Connection, scope: &str) -> anyhow::Result<i64> {
 /// Digest of a scope (SYNC.md §6.4). Computed on demand; cache per scope if it shows up in
 /// profiles (it's O(ops in scope)).
 pub fn digest(conn: &Connection, scope: &str) -> anyhow::Result<Digest> {
+    let started = std::time::Instant::now();
+    let digest = digest_of(conn, scope);
+    crate::metrics::get().digest_plain.since(started);
+    digest
+}
+
+fn digest_of(conn: &Connection, scope: &str) -> anyhow::Result<Digest> {
     let mut st = conn.prepare_cached("SELECT id FROM op WHERE scope = ?1 AND status = 'applied'")?;
     let mut d = Digest::default();
     let mut rows = st.query([scope])?;

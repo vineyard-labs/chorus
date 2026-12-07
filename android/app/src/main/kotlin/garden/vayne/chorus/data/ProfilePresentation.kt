@@ -65,10 +65,28 @@ object ProfilePresentation {
         else -> "Chosen people see this profile"
     }
 
-    /** Posts (notes and replies, not reposts), journal entries, and relationships this member keeps. */
-    fun counts(model: Model, memberId: String): Counts {
-        val own = model.posts.filter { memberId in it.authors && it.repostOf == null }
-        return Counts(own.count { it.kind != "entry" }, own.count { it.kind == "entry" },
+    /** What the Posts tab lists (it opens that tab; a subsystem's includes its direct members',
+     * D-441), this member's own journal entries, and the relationships they keep. */
+    fun counts(model: Model, memberId: String): Counts =
+        Counts(profilePosts(model, memberId, replies = false).size,
+            model.posts.count { memberId in it.authors && it.repostOf == null && it.kind == "entry" },
             model.relationships.count { it.fromMemberId == memberId })
+
+    /** Author ids whose posts appear on [memberId]'s Posts and Replies tabs: [memberId] plus
+     * active direct members when [memberId] is a subsystem (one level down only; D-092, D-441). */
+    fun postAuthorIds(model: Model, memberId: String): Set<String> =
+        buildSet { add(memberId); Subsystems.parts(model, memberId).forEach { add(it.id) } }
+
+    /** Non-repost posts shown on [memberId]'s own Posts or Replies tab, newest first (D-441). */
+    fun profilePosts(model: Model, memberId: String, replies: Boolean): List<JournalPost> {
+        val authors = postAuthorIds(model, memberId)
+        return model.posts
+            .filter { post ->
+                post.repostOf == null &&
+                    post.authors.any { it in authors } &&
+                    (post.replyTo != null) == replies &&
+                    (replies || post.kind != "entry")
+            }
+            .sortedWith(compareByDescending<JournalPost> { it.occurredAt }.thenByDescending { it.id })
     }
 }

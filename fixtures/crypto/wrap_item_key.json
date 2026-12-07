@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"context\":\"cG9zdDpwMQ\",\"key\":\"ERERERERERERERERERERERERERERERERERERERERERE\",\"nonce\":\"pKSkpKSkpKSkpKSk\",\"secret\":\"VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU\",\"to\":\"key:0sZvhVnrQKNe6Dgp8XsBgQ\",\"what\":\"NkE5KmYAsfTKg7K2AD6ehw\"}"
+  ],
+  "description": "an item key wrapped under the audience key, bound to its post",
+  "expect": "pKSkpKSkpKSkpKSkmQgjOJiEbD0IfFnSfq4c5hk5EL99uE4T5275NGeLssUYCnbYmpJ1drcxarZgF84A",
+  "fn": "seal_wrap"
+}

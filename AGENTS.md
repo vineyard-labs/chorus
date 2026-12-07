@@ -25,6 +25,9 @@ of usage. Everything the next agent needs must therefore be **in the repo**, not
 | `docs/OPS.md` | Running on the owner's PC over Tailscale, backups |
 | `docs/POLLS.md` | Polls (UI3): poll definition, account-scoped votes, server-derived tallies (D-081, D-086) |
 | `docs/HOME.md` | Chorus Home: one-click install on a home PC, home-wifi transport (D-071) |
+| `docs/ENCRYPTION.md` | Encryption on the devices (track E, R10): threat model, plain and sealed fields, envelope, key tree and epochs, flows, sealing old history in place (D-170 to D-179) |
+| `docs/IDENTITY.md` | The identity model (track I, R01–R06 with R08, R09): the resolver in `chorus_core::identity`, its consumers, remap and lineage, relations with effects, subsystems, blends, layers and locks, held changes, view conditions, the version gate (D-180 to D-195) |
+| `docs/ACCESS.md` | The access model: `can(subject, action, object, now)`, the nine ordered gates, the reference evaluator in core, the one `access/` module, the differential test (D-445 to D-454) |
 | `spec/` | PSDS, the open data format for plural systems (draft); its own decisions live in `spec/DESIGN_NOTES.md` |
 
 If two docs disagree: DECISIONS > DATA_MODEL/SYNC (for data) > SPEC > the rest. Fix the loser in the
@@ -49,7 +52,7 @@ same commit and note it in the log.
 
 - **Atomic commits**, conventional-ish prefixes (`feat(core):`, `fix(server):`, `docs:`, `test:`,
   `chore:`). One logical change per commit. Tests land with the code they test.
-- **`python scripts/verify.py` must pass before every commit.** `--changed` runs only the stages a change can affect (D-118), which is enough to commit; `--quick` while iterating. **Run it in full, with `--android`, before a deploy.**
+- **`python scripts/verify.py` must pass before every commit.** `--changed` runs only the stages a change can affect (D-118), which is enough to commit; `--quick` while iterating. **Run it in full, with `--android`, before a deploy.** The wall-clock budget tests are skipped by default: merges and deploys must also run `python scripts/verify.py --perf` (the gate's `-Perf`), which runs only them, one at a time.
 - **`chorus-core` is pure**: no IO, no clocks, no randomness except through passed-in parameters.
   Everything that must behave identically on server, Android and web lives there.
 - **Conformance fixtures** in `fixtures/` are the cross-language contract (see SYNC.md §9). If a
@@ -62,6 +65,23 @@ same commit and note it in the log.
   you implement something on a budget path.
 - **Privacy invariants** in NOTIFICATIONS.md §5 are requirements. A follower must never be able to
   learn more (or earlier) through the API than through their notifications.
+- **One choke point per rule (D-443).** Each question the server or core answers ("may this
+  account read/see/speak here", "which message is this op about", "what is this thread's
+  ancestry", "what state is this upload in and how is it recovered") has exactly one function or
+  SQL generator that answers it. Every route, reader, job and client calls it; none re-derives it.
+  Guard it with a test that scans the source and fails if the question is answered anywhere else
+  (an allow-list names the one module), plus one table-driven matrix over every caller. A fix
+  that patches one site of a rule instead of routing that site through the choke point is not done.
+- **A registry of where user data lives (D-443).** Every table, column, file and directory that
+  can hold user content (text, names, attachments, derived copies such as notification bodies,
+  search indexes, export bundles, archive files) is declared once in a data-location registry.
+  Purge, backup, restore, export and the backup verifier iterate that registry; a test fails when a
+  schema or storage change adds user content that is not registered. Purges also scrub what the
+  storage engine keeps after deletion (e.g. SQLite free pages) before the next backup.
+- **Reserve numbers before using them.** While several branches run in parallel, take decision
+  (`D-xxx`), open-question (`Qxx`) and migration numbers from the shared ledger named in the
+  orchestrator handoff (REVISIT: `F:\DunBuild\revisit-scratch\NUMBERS.md`) and write your
+  reservation there first; never pick "the next free number" from your own branch.
 - Keep the UI cozy and quiet: fewer controls in Basic, everything else behind Advanced
   (DESIGN.md §6). When unsure whether an option is Basic, it is Advanced.
 

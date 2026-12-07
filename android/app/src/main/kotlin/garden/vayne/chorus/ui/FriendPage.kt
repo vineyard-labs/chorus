@@ -66,7 +66,7 @@ internal fun rememberFriendMembers(chorus: Chorus, account: String, cache: Snaps
 internal fun FriendPage(chorus: Chorus, model: Model, data: FriendsData, accountId: String,
     members: SnapshotStateMap<String, List<JSONObject>>, onBack: () -> Unit, onMessage: () -> Unit,
     onShare: (String) -> Unit, onNotify: (String) -> Unit, onMember: (String) -> Unit, onThread: (String) -> Unit,
-    onReplyPost: (String) -> Unit, onOpenChat: (String) -> Unit, act: (String, suspend () -> Unit) -> Unit) {
+    onReplyPost: (garden.vayne.chorus.data.ReplyLaunch) -> Unit, onOpenChat: (String) -> Unit, act: (String, suspend () -> Unit) -> Unit) {
     val p = LocalChorusPalette.current
     val row = data.row(accountId)
     if (row == null) {
@@ -324,7 +324,7 @@ private fun MemberRow(m: JSONObject, onClick: () -> Unit) {
 /** F7.3: a person's posts, journal and about, as far as they share them with us. */
 @Composable
 private fun PersonTabs(chorus: Chorus, model: Model, accountId: String, name: String, self: JSONObject?,
-    onThread: (String) -> Unit, onReplyPost: (String) -> Unit) {
+    onThread: (String) -> Unit, onReplyPost: (garden.vayne.chorus.data.ReplyLaunch) -> Unit) {
     val p = LocalChorusPalette.current
     var tab by rememberSaveable(accountId) { mutableStateOf(0) }
     val posts by produceState<List<SharedPost>?>(null, accountId, chorus.device?.session) {
@@ -346,7 +346,10 @@ private fun PersonTabs(chorus: Chorus, model: Model, accountId: String, name: St
             list.isEmpty() -> Text(if (tab == 0) "No posts shared with you yet." else "No journal entries shared with you yet.",
                 color = p.ink3, modifier = Modifier.padding(16.dp))
             else -> for (post in list) {
-                SharedPostPreview(post, name, chorus, model, onThread = { onThread(it.id) }, onReply = { onReplyPost(it.id) })
+                SharedPostPreview(post, name, chorus, model, onThread = { onThread(it.id) }, onReply = { p0 ->
+                    onReplyPost(garden.vayne.chorus.data.ReplyLaunch.forRemote(p0.id, p0.visibilityRaw, p0.accountId,
+                        chorus.device?.accountId, model.sharingBuckets.map { it.first }.toSet()))
+                })
                 HorizontalDivider(color = p.line, thickness = .5.dp)
             }
         }

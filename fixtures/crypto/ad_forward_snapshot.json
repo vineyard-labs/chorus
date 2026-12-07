@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"bound\":[[\"account\",\"a1\"],[\"channel_id\",\"c1\"],[\"authors\",[\"a1\",\"a2\"]],[\"attachments\",[]],[\"forward_snapshot.0.message_id\",\"m9\"]],\"path\":\"forward_snapshot.0.text\",\"row\":\"m1\",\"scope\":\"space:s1\",\"table\":\"message\"}"
+  ],
+  "description": "a forwarded snapshot binds the original message, authors and time",
+  "expect": "Y2hvcnVzLXNlYWwvMQAACHNwYWNlOnMxAAdtZXNzYWdlAAJtMQAXZm9yd2FyZF9zbmFwc2hvdC4wLnRleHQABQAHYWNjb3VudAAEImExIgAKY2hhbm5lbF9pZAAEImMxIgAHYXV0aG9ycwALWyJhMSIsImEyIl0AC2F0dGFjaG1lbnRzAAJbXQAdZm9yd2FyZF9zbmFwc2hvdC4wLm1lc3NhZ2VfaWQABCJtOSI",
+  "fn": "seal_ad"
+}

@@ -45,15 +45,17 @@ pub(super) struct DeviceTyping {
 #[derive(Default)]
 pub(super) struct Starts(HashMap<(String, String), i64>);
 
-fn channel(conn: &Connection, account: &str, channel: &str) -> Option<(String, String)> {
-    if !crate::perms::can(conn, account, channel, "view").unwrap_or(false) {
+pub(crate) fn channel(conn: &Connection, account: &str, channel: &str) -> Option<(String, String)> {
+    if !crate::visibility::channel_visible(conn, account, channel).unwrap_or(false) {
         return None;
     }
-    let row: (String, String) = conn.query_row(
+    conn.query_row(
         "SELECT s.id, s.kind FROM channel c JOIN space s ON s.id=c.space_id WHERE c.id=?1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL",
-        [channel], |r| Ok((r.get(0)?, r.get(1)?)),
-    ).optional().ok()??;
-    crate::ingest::can_access(conn, account, &format!("space:{}", row.0)).unwrap_or(false).then_some(row)
+        [channel],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .ok()?
 }
 
 fn shared(conn: &Connection, account: &str) -> bool {
@@ -77,6 +79,12 @@ pub(super) fn receive(
 ) {
     let Some(peer) = peers.get(device) else { return };
     let account = peer.account.clone();
+    // D-167: a suspended account sends no presence of any kind to anyone. It still reads and
+    // exports; typing is the one live signal that is not an op, so it is refused here (before any
+    // relay) and nothing is stored for it either.
+    if crate::accounts::suspended(conn, &account).unwrap_or(true) {
+        return;
+    }
     if channel(conn, &account, &f.channel).is_none() {
         return;
     }
@@ -149,9 +157,11 @@ fn relay(
             .max();
         let until = if start { Some(active.until.max(other.unwrap_or(0))) } else { other };
         let member = if p.account != account && anonymous { None } else { active.member.clone() };
-        let _ = p.tx.send(super::Outgoing::Typing(json!({"t":"typing", "channel":ch, "account":account,
+        let _ = p.queue.value(|| {
+            super::Outgoing::Typing(json!({"t":"typing", "channel":ch, "account":account,
             "member":member, "state":if until.is_some() { "start" } else { "stop" },
-            "until":until.unwrap_or(now)})));
+            "until":until.unwrap_or(now)}))
+        });
     }
 }
 
@@ -171,7 +181,7 @@ mod tests {
     struct Fixture {
         conn: Connection,
         peers: HashMap<String, Peer>,
-        rx: HashMap<String, mpsc::UnboundedReceiver<super::super::Outgoing>>,
+        rx: HashMap<String, (super::super::queue::Queue, mpsc::UnboundedReceiver<super::super::queue::Queued>)>,
         starts: Starts,
     }
     impl Fixture {
@@ -200,18 +210,20 @@ mod tests {
                 [("sender", "own"), ("desk", "own"), ("tablet", "own"), ("friend", "other"), ("blocked", "denied")]
             {
                 conn.execute("INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at) VALUES (?1,?2,?1,?1,'cli','key',0)", params![device,account]).unwrap();
-                let (tx, receiver) = mpsc::unbounded_channel();
+                let (queue, receiver) = super::super::queue::Queue::new(0, 0);
+                let handle = queue.clone();
                 peers.insert(
                     device.into(),
                     Peer {
+                        paused: Default::default(),
                         account: account.into(),
                         scopes: ["space:space".into()].into(),
                         window: None,
                         typing: DeviceTyping::default(),
-                        tx,
+                        queue,
                     },
                 );
-                rx.insert(device.into(), receiver);
+                rx.insert(device.into(), (handle, receiver));
             }
             Self { conn, peers, rx, starts: Starts::default() }
         }
@@ -227,8 +239,12 @@ mod tests {
         }
         fn take(&mut self, device: &str) -> Vec<serde_json::Value> {
             let mut out = Vec::new();
-            while let Ok(frame) = self.rx.get_mut(device).unwrap().try_recv() {
-                out.push(serde_json::to_value(frame).unwrap());
+            let (queue, rx) = self.rx.get_mut(device).unwrap();
+            let counters = queue.counters();
+            while let Ok(queued) = rx.try_recv() {
+                let (item, written) = queued.take(&counters);
+                written();
+                out.push(serde_json::to_value(&item).unwrap());
             }
             out
         }
@@ -301,6 +317,28 @@ mod tests {
         assert!(f.take("desk").is_empty());
     }
 
+    /// D-167 (G2): a suspended account sends no presence of any kind to anyone, not even its own
+    /// other devices or an opted-in shared channel; nothing is stored for it either.
+    #[test]
+    fn a_suspended_account_types_to_nobody() {
+        let mut f = Fixture::new("shared");
+        f.opt_in();
+        assert!(crate::accounts::suspend(&f.conn, "own", "test", 1).unwrap());
+        f.send(Some("kai"), Audience::All, State::Start, 1000);
+        for device in ["desk", "tablet", "friend", "blocked"] {
+            assert!(f.take(device).is_empty(), "{device} learned a suspended account was typing");
+        }
+        disconnect(&f.conn, &mut f.peers, "sender", 2000);
+        for device in ["desk", "friend"] {
+            assert!(f.take(device).is_empty(), "{device} got a stop frame");
+        }
+        assert_eq!(f.conn.query_row("SELECT count(*) FROM op", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert!(crate::accounts::resume(&f.conn, "own", 3000).unwrap());
+        f.send(Some("kai"), Audience::All, State::Start, 4000);
+        assert_eq!(f.take("desk")[0]["state"], "start");
+        assert_eq!(f.take("friend")[0]["state"], "start");
+    }
+
     #[test]
     fn invalid_members_and_senders_are_silent_and_do_not_consume_the_limit() {
         let mut f = Fixture::new("shared");
@@ -348,5 +386,90 @@ mod tests {
         assert!(f.take("desk").is_empty());
         f.send(Some("kai"), Audience::All, State::Start, 5000);
         assert_eq!(f.take("desk")[0]["state"], "start");
+    }
+
+    #[test]
+    fn live_typing_respects_ancestor_visibility() {
+        let mut f = Fixture::new("shared");
+        f.opt_in();
+        // Private aside ancestor M0 -> thread T1 -> M1 -> thread T2
+        f.conn
+            .execute(
+                "INSERT INTO message(id,channel_id,account_id,occurred_at,received_at,text,entities,visibility)
+                 VALUES ('m_aside','ch','own',10,10,'secret','[]','{\"mode\":\"system_only\"}')",
+                [],
+            )
+            .unwrap();
+        f.conn
+            .execute(
+                "INSERT INTO channel(id,space_id,kind,parent_message_id,created_at) VALUES ('t_aside','space','thread','m_aside',11)",
+                [],
+            )
+            .unwrap();
+        // `own` typing in `t_aside` reaches own devices (`desk`) but NEVER `friend` (`other`).
+        receive(
+            &f.conn,
+            &mut f.peers,
+            "sender",
+            Input {
+                channel: "t_aside".into(),
+                member: Some("kai".into()),
+                audience: Audience::All,
+                state: State::Start,
+            },
+            1000,
+            &mut f.starts,
+        );
+        assert_eq!(f.take("desk").len(), 1, "own device receives typing in own aside thread");
+        assert!(f.take("friend").is_empty(), "other account must not receive typing for private aside thread");
+        // `friend` typing into `t_aside` is silently dropped.
+        receive(
+            &f.conn,
+            &mut f.peers,
+            "friend",
+            Input {
+                channel: "t_aside".into(),
+                member: Some("foreign".into()),
+                audience: Audience::All,
+                state: State::Start,
+            },
+            1000,
+            &mut f.starts,
+        );
+        assert!(f.take("sender").is_empty(), "friend typing into hidden aside thread must be dropped");
+
+        // Pre-join ancestor M_pre (received_at=10) when `other` joined at 50 and `history` is denied.
+        f.conn
+            .execute(
+                "INSERT INTO space_permission(space_id,target_type,target_id,allow,deny,hlc)
+                 VALUES ('space','role','everyone','[]','[\"history\"]','a')",
+                [],
+            )
+            .unwrap();
+        f.conn
+            .execute("UPDATE space_member SET joined_at=50 WHERE space_id='space' AND account_id='other'", [])
+            .unwrap();
+        f.conn
+            .execute(
+                "INSERT INTO message(id,channel_id,account_id,occurred_at,received_at,text,entities)
+                 VALUES ('m_pre','ch','own',10,10,'old','[]')",
+                [],
+            )
+            .unwrap();
+        f.conn
+            .execute(
+                "INSERT INTO channel(id,space_id,kind,parent_message_id,created_at) VALUES ('t_pre','space','thread','m_pre',11)",
+                [],
+            )
+            .unwrap();
+        receive(
+            &f.conn,
+            &mut f.peers,
+            "sender",
+            Input { channel: "t_pre".into(), member: Some("kai".into()), audience: Audience::All, state: State::Start },
+            4000,
+            &mut f.starts,
+        );
+        assert!(f.take("friend").is_empty(), "other account must not receive typing for pre-join hidden thread");
     }
 }

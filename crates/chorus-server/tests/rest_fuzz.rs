@@ -1,4 +1,4 @@
-//! REST fuzzing (R28): every route the router serves (read from app.rs the way
+//! REST fuzzing (R28): every route the router serves (read from app/http.rs the way
 //! scripts/api-check.py reads it), called with random and malformed path ids, queries, bodies,
 //! huge values and wrong content types, as an anonymous caller, a device session, an API token of
 //! each scope, an admin and another account. Never a 5xx, never a panic, never a dropped
@@ -8,7 +8,8 @@
 //!   `SECRETB`) reach nobody but B, unless the caller put that id in the request itself;
 //! - A's message and post texts (`SECRETA-msg`, `SECRETA-post`) reach A's API tokens only with
 //!   `read:messages` / `read:posts` (or `export`), and never an anonymous caller;
-//! - and nothing A does changes B's rows.
+//! - and nothing A does changes B's rows (checked around each A-issued request; B's own requests may
+//!   change B's rows - creating a space grants B its scope - which is not a leak).
 //!
 //! `CHORUS_FUZZ_SEED=<n>` reruns a seed, `CHORUS_FUZZ_ROUNDS=<n>` makes it longer (default 3
 //! requests per route and caller).
@@ -71,7 +72,7 @@ fn call_end(src: &[u8], open: usize) -> usize {
 }
 
 fn routes() -> Vec<(String, String)> {
-    let src = include_str!("../src/app.rs");
+    let src = include_str!("../src/app/http.rs");
     let b = src.as_bytes();
     // `let [mut] name = Router::new()` positions and `.nest("prefix", name)`
     let mut lets = Vec::new();
@@ -452,6 +453,12 @@ enum Caller {
 }
 
 impl Caller {
+    /// Whether this caller *is* B. B's own requests may change B's rows; the isolation rule is
+    /// about what A can do to them.
+    fn is_bob(self) -> bool {
+        matches!(self, Caller::Bob)
+    }
+
     fn bearer(self) -> Option<String> {
         match self {
             Caller::Anonymous => None,
@@ -542,7 +549,6 @@ async fn every_route_survives_what_callers_can_throw_at_it() {
     let mut conn = db::open(&cfg.db_path()).unwrap();
     db::migrate(&mut conn).unwrap();
     let w = seed(&conn, chorus_server::now_ms());
-    let before = b_rows(&conn);
     let state = app::Shared::new(conn, cfg.clone()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -569,7 +575,9 @@ async fn every_route_survives_what_callers_can_throw_at_it() {
     let text = own(format!("/api/v1/channels/{a_chan}/messages"), "chorus_read_messages").await;
     assert!(text.contains("SECRETA-msg"), "A's read:messages token sees A's messages: {text}");
     let routes = routes();
-    assert!(routes.len() > 60, "found only {} routes in app.rs", routes.len());
+    assert!(routes.len() > 60, "found only {} routes in app/http.rs", routes.len());
+    // One reader for the isolation sweep: B's rows around each A-issued request.
+    let watch = db::open(&test_dir.join("chorus.db")).unwrap();
     let mut r = Rng(seed_n);
     let mut problems = Vec::new();
     let mut sent = 0usize;
@@ -597,53 +605,68 @@ async fn every_route_survives_what_callers_can_throw_at_it() {
                 }
                 sent += 1;
                 let what = || format!("{} {} as {}", req.method, &req.path[..req.path.len().min(160)], label(caller));
-                let resp = match rb.send().await {
-                    Ok(resp) => resp,
-                    Err(e) if e.is_timeout() => {
-                        problems.push(format!("{}: no answer in 10 s", what()));
-                        continue;
-                    }
-                    Err(e) => {
-                        let mut chain = e.to_string();
-                        let mut src = std::error::Error::source(&e);
-                        while let Some(s) = src {
-                            chain.push_str(&format!(" / {s}"));
-                            src = s.source();
+                // The isolation rule is about A: B's own requests may change B's rows (creating a
+                // space grants B its scope), and that is not a leak. Snapshot B's rows around each
+                // A-issued request, so a change is attributed to the request that made it.
+                let watch_before = (!caller.is_bob()).then(|| b_rows(&watch));
+                'request: {
+                    let resp = match rb.send().await {
+                        Ok(resp) => resp,
+                        Err(e) if e.is_timeout() => {
+                            problems.push(format!("{}: no answer in 10 s", what()));
+                            break 'request;
                         }
-                        problems.push(format!("{}: the connection failed ({chain})", what()));
-                        continue;
-                    }
-                };
-                let status = resp.status();
-                *statuses.entry(status.as_u16()).or_insert(0usize) += 1;
-                if status.is_server_error() {
-                    let text = resp.text().await.unwrap_or_default();
-                    problems.push(format!("{}: {status} {}", what(), &text[..text.len().min(300)]));
-                    continue;
-                }
-                let streaming = resp
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|ct| ct.starts_with("text/event-stream"));
-                if streaming {
-                    continue; // an open stream: the SSE tests read those
-                }
-                let body = match resp.bytes().await {
-                    Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-                    Err(e) => {
-                        let mut chain = e.to_string();
-                        let mut src = std::error::Error::source(&e);
-                        while let Some(s) = src {
-                            chain.push_str(&format!(" / {s}"));
-                            src = s.source();
+                        Err(e) => {
+                            let mut chain = e.to_string();
+                            let mut src = std::error::Error::source(&e);
+                            while let Some(s) = src {
+                                chain.push_str(&format!(" / {s}"));
+                                src = s.source();
+                            }
+                            problems.push(format!("{}: the connection failed ({chain})", what()));
+                            break 'request;
                         }
-                        problems.push(format!("{}: the body broke off ({chain})", what()));
-                        continue;
+                    };
+                    let status = resp.status();
+                    *statuses.entry(status.as_u16()).or_insert(0usize) += 1;
+                    if status.is_server_error() {
+                        let text = resp.text().await.unwrap_or_default();
+                        problems.push(format!("{}: {status} {}", what(), &text[..text.len().min(300)]));
+                        break 'request;
                     }
-                };
-                for leak in leaks(caller, &body, &asked, &w) {
-                    problems.push(format!("{}: {status} shows {leak}", what()));
+                    let streaming = resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|ct| ct.starts_with("text/event-stream"));
+                    if streaming {
+                        break 'request; // an open stream: the SSE tests read those
+                    }
+                    let body = match resp.bytes().await {
+                        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                        Err(e) => {
+                            let mut chain = e.to_string();
+                            let mut src = std::error::Error::source(&e);
+                            while let Some(s) = src {
+                                chain.push_str(&format!(" / {s}"));
+                                src = s.source();
+                            }
+                            problems.push(format!("{}: the body broke off ({chain})", what()));
+                            break 'request;
+                        }
+                    };
+                    for leak in leaks(caller, &body, &asked, &w) {
+                        problems.push(format!("{}: {status} shows {leak}", what()));
+                    }
+                }
+                if let Some(before) = watch_before {
+                    let after = b_rows(&watch);
+                    if after != before {
+                        problems.push(format!(
+                            "{}: A's request changed B's rows:\n  before {before:?}\n  after  {after:?}",
+                            what()
+                        ));
+                    }
                 }
             }
         }
@@ -651,13 +674,6 @@ async fn every_route_survives_what_callers_can_throw_at_it() {
     let panicked = panics.lock().unwrap().clone();
     for p in panicked {
         problems.push(format!("panic: {p}"));
-    }
-    let after = {
-        let c = db::open(&test_dir.join("chorus.db")).unwrap();
-        b_rows(&c)
-    };
-    if before != after {
-        problems.push(format!("B's rows changed:\n  before {before:?}\n  after  {after:?}"));
     }
     // open streams and background jobs may still hold the state: no strict release here
     server.abort();

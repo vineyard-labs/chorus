@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"kind\":\"message.send\",\"scope\":\"space:spc_lanterns\",\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"payload\":{\"text\":\"Morning, all.\",\"channel_id\":\"chg_general\",\"entities\":[],\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"]}}",
+    "text"
+  ],
+  "description": "a message text lives in the message row: scope, table, row, path (ENCRYPTION 3.3)",
+  "expect": {
+    "path": "text",
+    "row": "msg_1",
+    "scope": "space:spc_lanterns",
+    "table": "message"
+  },
+  "fn": "seal_coordinates"
+}

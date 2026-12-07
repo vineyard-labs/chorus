@@ -21,6 +21,13 @@ pub fn core_version() -> String {
     api::version()
 }
 
+/// A frame's kind (`t`), read the way the core reads it: route by this, never by a host decoder. An
+/// error is a refused frame (close the socket, connect again). `api::frame_kind`.
+#[uniffi::export]
+pub fn frame_kind(frame_json: String) -> Result<String, CoreError> {
+    wrap(api::frame_kind(&frame_json))
+}
+
 #[uniffi::export]
 pub fn member_handles(input_json: String) -> Result<String, CoreError> {
     wrap(api::member_handles(&input_json))
@@ -225,6 +232,437 @@ pub fn plan_pluralkit(export_json: String, scope: String) -> Result<String, Core
     wrap(api::JsonReplica::plan_pluralkit(&export_json, &scope))
 }
 
+// ---- sealing (docs/ENCRYPTION.md §3, §4.9) ----
+//
+// Track E's layouts and ciphers, one export per `chorus_core::api` entry point and no logic here.
+// Byte strings cross as base64url without padding; a refusal is its stable code (`bad_base64`,
+// `open_failed`, …) in `CoreError.Invalid`, and malformed arguments are `bad_input`. The vectors in
+// `fixtures/crypto/` pin every one of them (android `SealConformanceTest` runs them from Kotlin).
+
+/// The padded length of a plaintext of `len` bytes (§3.4).
+#[uniffi::export]
+pub fn seal_padded_len(len: u32) -> String {
+    api::seal_padded_len(len)
+}
+
+/// Whether `n` is a length padding can produce (§3.4).
+#[uniffi::export]
+pub fn seal_is_padded_len(n: u32) -> String {
+    api::seal_is_padded_len(n)
+}
+
+/// The padded bytes of a plaintext: the plaintext, `0x80`, then `0x00` (§3.4).
+#[uniffi::export]
+pub fn seal_pad(plain_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_pad(&plain_b64))
+}
+
+/// The plaintext of padded bytes; anything but `0x80` then zeros is `bad_padding` (§3.4).
+#[uniffi::export]
+pub fn seal_unpad(padded_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_unpad(&padded_b64))
+}
+
+/// Associated data (§3.3): `{"scope","table","row","path","bound":[[name, value], …]}`.
+#[uniffi::export]
+pub fn seal_ad(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_ad(&input_json))
+}
+
+/// An envelope's form, key ids and nonce (§3.1): `{"form":"k","kids":[…],"nonce","ct_len"}` or
+/// `{"form":"w","kids":[…]}` in list order.
+#[uniffi::export]
+pub fn seal_envelope_check(envelope_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_envelope_check(&envelope_json))
+}
+
+/// A wrap's associated data: `"chorus-wrap/1" 0x00 lp(what) lp(to) lp(context)` (§4.9).
+#[uniffi::export]
+pub fn seal_wrap_ad(what: String, to: String, context_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_wrap_ad(&what, &to, &context_b64))
+}
+
+/// A MAC statement: `"chorus-mac/1" 0x00 lp(purpose) lp(account) ‖ fields` (§4.9).
+#[uniffi::export]
+pub fn seal_mac_statement(purpose: String, account: String, fields_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_mac_statement(&purpose, &account, &fields_b64))
+}
+
+/// A signature statement: `"chorus-sig/1" 0x00 lp(purpose) lp(account) u32be(e) ‖ fields` (§4.9).
+#[uniffi::export]
+pub fn seal_sig_statement(purpose: String, account: String, e: u32, fields_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_sig_statement(&purpose, &account, e, &fields_b64))
+}
+
+/// `kid(Q) = b64(SHA-256(SPKI(Q))[0..16])`, 22 characters (§4.9).
+#[uniffi::export]
+pub fn seal_kid_public(spki_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_kid_public(&spki_b64))
+}
+
+/// The recovery code for its 16 secret bytes: twelve BIP-39 English words (§4.9, D-342).
+#[uniffi::export]
+pub fn seal_recovery_code(secret_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_recovery_code(&secret_b64))
+}
+
+/// A typed recovery code back to its 16 secret bytes: `typo` when it is not one (§4.9).
+#[uniffi::export]
+pub fn seal_recovery_code_decode(typed: String) -> Result<String, CoreError> {
+    wrap(api::seal_recovery_code_decode(&typed))
+}
+
+/// Shamir's split of a 32-byte secret into `n` shares, any `t` of which recover it (§4.9).
+#[uniffi::export]
+pub fn seal_shamir_split(secret_b64: String, t: u32, n: u32, random_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_shamir_split(&secret_b64, t, n, &random_b64))
+}
+
+/// Shamir's combine over exactly the shares given (a JSON array of base64url shares).
+#[uniffi::export]
+pub fn seal_shamir_combine(shares_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_shamir_combine(&shares_json))
+}
+
+/// The chunk layout of a plain file of `len` bytes with a 7-byte prefix (§3.6).
+#[uniffi::export]
+pub fn seal_file_plan(len: u32, prefix_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_file_plan(len, &prefix_b64))
+}
+
+/// The sealed paths of one kind and the rule that names their key (§2.1): `[{path, rule, field}]`.
+#[uniffi::export]
+pub fn seal_classes(kind: String) -> Result<String, CoreError> {
+    wrap(api::seal_classes(&kind))
+}
+
+/// One op's payload classified (§2.2): `{sealed: [{path, rule, field}], plain: [path]}`.
+#[uniffi::export]
+pub fn seal_classify(op_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_classify(&op_json))
+}
+
+/// Where the sealed value at `path` lives (§3.3): `{scope, table, row, path}`.
+#[uniffi::export]
+pub fn seal_coordinates(op_json: String, path: String) -> Result<String, CoreError> {
+    wrap(api::seal_coordinates(&op_json, &path))
+}
+
+/// The plain values the envelope at `path` binds, in §3.3's order: `[[name, value], …]`.
+#[uniffi::export]
+pub fn seal_bound(op_json: String, path: String, created_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_bound(&op_json, &path, &created_json))
+}
+
+/// What to seal in one op (§3.3): `{input, slots: [{path, rule, field, coordinates, bound, ad, canonical}]}`.
+/// `created_json` is the creating op `{account_id, payload}` for an edit, or empty.
+#[uniffi::export]
+pub fn seal_op_plan(op_json: String, created_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_plan(&op_json, &created_json))
+}
+
+/// What to seal when resealing an op after `stale_key` (§8.2): as `seal_op_plan`, from the op's
+/// plaintext only; an op that still holds an envelope is `bad_input`. An open result is a retry
+/// source only if its `locked` and `newer` lists are empty.
+#[uniffi::export]
+pub fn seal_op_reseal(op_json: String, created_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_reseal(&op_json, &created_json))
+}
+
+/// The op with each envelope put back at its planned path: the op and creating op that were
+/// planned and `{input, slots: [{path, envelope}]}` in, the op out.
+#[uniffi::export]
+pub fn seal_op_finish(op_json: String, created_json: String, slots_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_finish(&op_json, &created_json, &slots_json))
+}
+
+/// The op with each opened value put back at its path (§8.3's refill): the op, the creating op (as
+/// `seal_op_open_plan` took it) and `[{path, value}]` in, the op out. Every sealed path must appear;
+/// a locked or newer field is `null` (a newer one only).
+#[uniffi::export]
+pub fn seal_op_open_finish(op_json: String, created_json: String, slots_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_open_finish(&op_json, &created_json, &slots_json))
+}
+
+/// Every sealed value of an op opened with the caller's keys (§8.3): `{ok: true, op, locked?, newer?}`
+/// or `{ok: false, failures}`; `keys_json` maps a rule (or `audience:<field>`) to base64url keys.
+#[uniffi::export]
+pub fn seal_op_open(op_json: String, created_json: String, keys_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_open(&op_json, &created_json, &keys_json))
+}
+
+/// The server's keyless view of a sealed op (§8.2): `{ok, failures: [[path, code], …]}`.
+#[uniffi::export]
+pub fn seal_op_check(op_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_check(&op_json))
+}
+
+/// A root's one statement: epoch, kid, p, both SPKIs, reason and at (§4.9), base64url.
+#[uniffi::export]
+pub fn seal_root_fields(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_root_fields(&input_json))
+}
+
+/// The statement the link key's HMAC covers (§4.9).
+#[uniffi::export]
+pub fn seal_linked_statement(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_linked_statement(&input_json))
+}
+
+/// The text `seal_sig` signs (§4.1).
+#[uniffi::export]
+pub fn seal_seal_sig_input(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_seal_sig_input(&input_json))
+}
+
+/// The recovery secret of §4.9, base64url.
+#[uniffi::export]
+pub fn seal_recovery_secret(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_recovery_secret(&input_json))
+}
+
+/// A recovery secret back to its four parts.
+#[uniffi::export]
+pub fn seal_recovery_secret_decode(secret_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_recovery_secret_decode(&secret_b64))
+}
+
+/// The comparison code's 10 secret bytes as a person reads them (§4.9).
+#[uniffi::export]
+pub fn seal_approve_code(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_approve_code(&input_json))
+}
+
+/// A typed comparison code back to its 10 bytes.
+#[uniffi::export]
+pub fn seal_approve_code_decode(typed: String) -> Result<String, CoreError> {
+    wrap(api::seal_approve_code_decode(&typed))
+}
+
+/// A pinned signing key's fingerprint, 12 groups of five digits (§4.7).
+#[uniffi::export]
+pub fn seal_fingerprint(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_fingerprint(&input_json))
+}
+
+/// A root's MAC: `mac` over the fields, the roster and `revoked` (§4.9).
+#[uniffi::export]
+pub fn seal_root_mac(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_root_mac(&input_json))
+}
+
+/// Whether a root's MAC is the one this record makes.
+#[uniffi::export]
+pub fn seal_root_mac_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_root_mac_check(&input_json))
+}
+
+/// A root's `self` or `chain`: `{"statement", "sig"}` (§4.9).
+#[uniffi::export]
+pub fn seal_root_sig(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_root_sig(&input_json))
+}
+
+/// Whether a root signature verifies under that key.
+#[uniffi::export]
+pub fn seal_root_sig_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_root_sig_check(&input_json))
+}
+
+/// A `key.device`'s MAC (§4.9).
+#[uniffi::export]
+pub fn seal_device_mac(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_device_mac(&input_json))
+}
+
+/// Whether a `key.device`'s MAC is the one this record makes.
+#[uniffi::export]
+pub fn seal_device_mac_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_device_mac_check(&input_json))
+}
+
+/// The `link` tag of a device that redeemed a Link (§4.9).
+#[uniffi::export]
+pub fn seal_linked(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_linked(&input_json))
+}
+
+/// Whether a `link` tag is this device's under that Link secret.
+#[uniffi::export]
+pub fn seal_linked_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_linked_check(&input_json))
+}
+
+/// `seal_sig`: `{"statement", "sig"}` for the device's seal key (§4.1).
+#[uniffi::export]
+pub fn seal_seal_sig(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_seal_sig(&input_json))
+}
+
+/// Whether `seal_sig` verifies under the device's own key.
+#[uniffi::export]
+pub fn seal_seal_sig_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_seal_sig_check(&input_json))
+}
+
+/// A `key.token`'s MAC (§4.9).
+#[uniffi::export]
+pub fn seal_token_mac(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_token_mac(&input_json))
+}
+
+/// Whether a `key.token`'s MAC is the one this record makes.
+#[uniffi::export]
+pub fn seal_token_mac_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_token_mac_check(&input_json))
+}
+
+/// A `key.recovery`'s MAC (§4.9).
+#[uniffi::export]
+pub fn seal_recovery_mac(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_recovery_mac(&input_json))
+}
+
+/// Whether a `key.recovery`'s MAC is the one this record makes.
+#[uniffi::export]
+pub fn seal_recovery_mac_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_recovery_mac_check(&input_json))
+}
+
+/// The `approve` tag under a comparison code (§4.9).
+#[uniffi::export]
+pub fn seal_approve(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_approve(&input_json))
+}
+
+/// Whether that code made the `approve` tag.
+#[uniffi::export]
+pub fn seal_approve_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_approve_check(&input_json))
+}
+
+/// The `request` tag one friend checks (§4.9).
+#[uniffi::export]
+pub fn seal_request(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_request(&input_json))
+}
+
+/// Whether it is this holder's `request` tag under that code.
+#[uniffi::export]
+pub fn seal_request_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_request_check(&input_json))
+}
+
+/// The `proof` tag written beside an approved root's wrap (§4.9).
+#[uniffi::export]
+pub fn seal_proof(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_proof(&input_json))
+}
+
+/// Whether that code made the `proof` tag for that root.
+#[uniffi::export]
+pub fn seal_proof_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_proof_check(&input_json))
+}
+
+/// `HKDF-SHA256(ikm = input, salt = empty, info = label)`, 32 bytes (§4.9).
+#[uniffi::export]
+pub fn seal_hkdf(input_b64: String, label: String) -> Result<String, CoreError> {
+    wrap(api::seal_hkdf(&input_b64, &label))
+}
+
+/// `kid(S) = b64(HKDF(S, "chorus/v1/kid")[0..16])`, 22 characters (§4.9).
+#[uniffi::export]
+pub fn seal_kid(secret_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_kid(&secret_b64))
+}
+
+/// A P-256 key pair from its 32-byte scalar: PKCS#8, SPKI, the point and both JWK forms (§4.9).
+#[uniffi::export]
+pub fn seal_keypair(scalar_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_keypair(&scalar_b64))
+}
+
+/// Seal a JSON value under a key: `{"key","nonce","ad","value"}` gives the `k` envelope (§3.1).
+#[uniffi::export]
+pub fn seal_seal(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_seal(&input_json))
+}
+
+/// Seal a JSON value for several audiences: `{"content_key","nonce","ad","value","audiences":
+/// [{"key","wrap_nonce"}, …]}` gives the `w` envelope (§3.5).
+#[uniffi::export]
+pub fn seal_seal_multi(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_seal_multi(&input_json))
+}
+
+/// Open an envelope with any of the keys held; `no_key`/`open_failed` when none opens it (§3.5).
+#[uniffi::export]
+pub fn seal_open(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_open(&input_json))
+}
+
+/// A symmetric wrap of a secret: `{"key","nonce","secret","what","to","context"}` (§4.9).
+#[uniffi::export]
+pub fn seal_wrap(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_wrap(&input_json))
+}
+
+/// Open a symmetric wrap; `open_failed` when the `what`, `to` or `context` differs (§4.9).
+#[uniffi::export]
+pub fn seal_unwrap(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_unwrap(&input_json))
+}
+
+/// An ECIES wrap to a public key (§4.9).
+#[uniffi::export]
+pub fn seal_ecies_wrap(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_ecies_wrap(&input_json))
+}
+
+/// Open an ECIES wrap with the recipient's PKCS#8 private key; `bad_point` for a bad `E`.
+#[uniffi::export]
+pub fn seal_ecies_unwrap(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_ecies_unwrap(&input_json))
+}
+
+/// `HMAC-SHA256(key, statement)`, 32 bytes (§4.9).
+#[uniffi::export]
+pub fn seal_mac(key_b64: String, statement_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_mac(&key_b64, &statement_b64))
+}
+
+/// Whether a MAC tag matches, in constant time.
+#[uniffi::export]
+pub fn seal_mac_verify(key_b64: String, statement_b64: String, tag_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_mac_verify(&key_b64, &statement_b64, &tag_b64))
+}
+
+/// ECDSA P-256/SHA-256 over a signature statement, deterministic: `r ‖ s`, 64 bytes (§4.9).
+#[uniffi::export]
+pub fn seal_sign(private_pkcs8_b64: String, statement_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_sign(&private_pkcs8_b64, &statement_b64))
+}
+
+/// Whether a signature verifies: `false` when a well-formed one does not, `bad_point`/
+/// `bad_signature` for a malformed key or signature.
+#[uniffi::export]
+pub fn seal_verify(spki_b64: String, statement_b64: String, sig_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_verify(&spki_b64, &statement_b64, &sig_b64))
+}
+
+/// Seal a whole file: `{"file_key","thumb","prefix","plain"}` gives `{"blob","size","hash"}` (§3.6).
+#[uniffi::export]
+pub fn seal_file_seal(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_file_seal(&input_json))
+}
+
+/// Open a whole file: `{"file_key","thumb","blob"}` gives the plain file (§3.6).
+#[uniffi::export]
+pub fn seal_file_open(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_file_open(&input_json))
+}
+
 /// The device's replica (engine + in-memory store + clock). See `chorus_core::replica`.
 #[derive(uniffi::Object)]
 pub struct CoreReplica(std::sync::Mutex<api::JsonReplica>);
@@ -330,6 +768,12 @@ impl CoreReplica {
         self.lock().pending_count()
     }
 
+    /// Nothing left before a background socket may close: no catch-up, check or repair due and no
+    /// restore copy pending (D-467). The worker also waits for only held ops in the outbox.
+    pub fn settled(&self) -> bool {
+        self.lock().settled()
+    }
+
     pub fn rejected(&self) -> String {
         self.lock().rejected()
     }
@@ -374,5 +818,66 @@ impl CoreReplica {
         device_now_json: String,
     ) -> Result<String, CoreError> {
         wrap(self.lock().import_pluralkit(&export_json, &scope, &device_now_json))
+    }
+}
+
+/// The record-aware contract (D-488 phase 2C, `JsonReplica::*_records`; SYNC §7.3). The app keeps
+/// to one contract. Room stores each record's `json` text as is; every frame list is a JSON array
+/// of complete wire strings, each sent unchanged.
+#[uniffi::export]
+impl CoreReplica {
+    /// Build from what is saved: `rows_json` is the JSON array of the stored record texts (or
+    /// `{id, record_format, json}` rows, or older plain ops), `meta_json` the saved metadata text.
+    #[uniffi::constructor]
+    pub fn restore_records(
+        device_id: String,
+        node: u32,
+        meta_json: String,
+        rows_json: String,
+        hlc_last: String,
+    ) -> Result<std::sync::Arc<Self>, CoreError> {
+        let r = api::JsonReplica::restore_records(&device_id, node, &meta_json, &rows_json, &hlc_last)
+            .map_err(|reason| CoreError::Invalid { reason })?;
+        Ok(std::sync::Arc::new(CoreReplica(std::sync::Mutex::new(r))))
+    }
+
+    /// What to save: `{"v":2,"ops":[{"id","record_format","json"}],"removed","meta_json"?,"hlc_last",
+    /// "local_ids"}`. Store `json` and `meta_json` as the strings they are.
+    pub fn take_record_changes(&self) -> String {
+        self.lock().take_record_changes()
+    }
+
+    /// A frame's raw text in → wire strings to send. An error means the socket's stream stopped:
+    /// close it and connect again (every later frame of it is refused unapplied).
+    pub fn on_frame_records(&self, frame_json: String, now: i64) -> Result<String, CoreError> {
+        wrap(self.lock().on_frame_records(&frame_json, now))
+    }
+
+    pub fn tick_records(&self, now: i64) -> String {
+        self.lock().tick_records(now)
+    }
+
+    pub fn recheck_records(&self) -> String {
+        self.lock().recheck_records()
+    }
+
+    /// `{"op": …, "frames": [wire string, …]}`.
+    pub fn create_records(
+        &self,
+        new_op_json: String,
+        device_now_json: String,
+        random: Vec<u8>,
+    ) -> Result<String, CoreError> {
+        wrap(self.lock().create_records(&new_op_json, &device_now_json, &random))
+    }
+
+    /// `{"added": n, "frames": [wire string, …]}`. Safe to repeat.
+    pub fn import_pluralkit_records(
+        &self,
+        export_json: String,
+        scope: String,
+        device_now_json: String,
+    ) -> Result<String, CoreError> {
+        wrap(self.lock().import_pluralkit_records(&export_json, &scope, &device_now_json))
     }
 }

@@ -38,31 +38,59 @@ permissions) and devices take on content and reading.
 The live server held 2,571 ops on 2026-11-06, so none of this is felt today. Each row below grows
 with users, history or connected devices.
 
-The root is one connection behind one lock: `Shared.db: Mutex<Connection>`
-(`crates/chorus-server/src/app.rs:57`). DECISIONS §Versions already says "revisit with a writer
-thread + read pool if it contends".
+G1 measured the original single connection behind one lock. G2 replaces `Shared.db` with `Db`
+(`db/pool.rs`): one writer and a configurable read-only WAL pool. G3b moves SQLite work to bounded
+blocking lanes and builds catch-up pages from a separate read snapshot; only validation, the
+tail and registration share the fan-out writer. The queue bounds, the scope index and the narrowed
+digest invalidation are done in G3b too; the full-run measurement did not complete (NOTES, "After
+G3"). The historical
+DECISIONS §Versions note is closed by D-164/G2 (its text is owned by the orchestrator).
 
 | Where | What happens | Change |
 | --- | --- | --- |
-| `app.rs:57`, about 109 `s.db()` call sites | Every REST read, blob check, push, catch-up and notifier tick waits on one lock, taken on async worker threads (only 5 `spawn_blocking` uses) | One writer connection plus a pool of read-only WAL connections, behind a `Db` handle with `read(..)` and `write(..)` |
-| `visibility::visible_digest_in` (`visibility.rs:397`), `oplog::digest` (`oplog.rs:158`) | Every connect recomputes each scope's digest by walking that scope's whole op log. Cost is history × reconnects, and phones reconnect constantly | Keep digests incrementally per (scope, account), invalidated by the op kinds that already trigger a recheck |
-| `fan_out` (`app.rs:2447`) | Every push loops over every connected device, with a `scopes_of` query per connected account and an `op_visible_to` query per (device, op) | Index peers by scope; recompute scopes only when a batch changes them; decide visibility once per account |
-| `run_socket` (`app.rs:2211`), `hello` (`app.rs:2356`) | A new device's whole catch-up is built into an unbounded queue while the lock is held, so every other request waits and memory is unbounded | Bounded channel; page the catch-up from a read snapshot; take the lock only for the tail and the peer registration |
-| `get_blob` (`blobs.rs:425`) | A download reads the whole file (up to `max_blob_mb`, 100 MB) into memory with blocking IO | Stream the file |
-| `run_notifier` (`app.rs:1975`) | Pushes are sent one at a time inside the 5 s tick; one slow endpoint delays the rest | Bounded concurrency with a timeout |
+| **Done, G2:** `Shared.db` (`app.rs`, `db/pool.rs`), 107 acquisitions | 47 reader sites and 60 writer sites; fresh-session REST reads use short consistent WAL snapshots; expiry refreshes, token-use bookkeeping, named-front cache repair and blob completion repair retain writer access | Two read-only readers by default, 2 MiB page cache each. The WAL HTTP regression completes `GET /members` while a catch-up writer is held; full-load comparison follows G1 in NOTES |
+| **Done, G3 first half:** `digests.rs`, `visibility::visible_digest_in`, `oplog::digest` | Every connect recomputes each scope's digest by walking that scope's whole op log. Cost is history × reconnects, and phones reconnect constantly | Rebuildable per-(scope, account) table, transactionally updated on ordinary appends; conservative invalidation for older visibility changes; full reference comparisons in property/chaos/load tests. Up to four window cutoffs stay warm per pair; a fifth evicts the least recently used one. VPS- and PC-shaped kept-seed measurements are in NOTES |
+| **Done, G3b:** `fan_out` (`app/sync.rs`) | Every push looped over every connected device, with a `scopes_of` query per connected account and an `op_visible_to` query per (device, op) | `app::Peers` indexes the devices by the scopes they hold, so a batch touches only the devices it can reach; scopes are recomputed only for ops that can change them (`digests::visibility_changing`); visibility is decided once per (account, op). Frames and their per-device order are compared with the old function, batch by batch, in a unit test. `chorus_fanout_scope_index` reports the index's size |
+| **Done, G3b:** `run_socket`, `hello`, `paged.rs` | Bulk catch-up used one read snapshot for the whole build (pinning the WAL), published a draft that could be stale, and its handoff refolded digests under the only writer | `welcome` goes first, then the catch-up is a series of **segments**: up to `sync_catchup_pages` (default 64) pages and 2 MiB per segment from its own snapshot, published under a short writer hold only while the visibility witness and the account's scopes still match that snapshot (a change costs that segment, not the catch-up; published cursors are kept, so a reconnect loses at most one segment). The next segment waits for the queue to drain, so one segment per socket is spooled. The handoff folds a bounded tail (2 048 ops), `caught` digests computed from a base refolded **outside** the writer plus a bounded delta, and any `scope` change, then registers the peer in that same hold. 8 discarded segments → `catchup_restarting`; no writer-held drain. `/metrics`: `chorus_catchup_spooled_files` / `_bytes`, `chorus_wal_bytes`, `chorus_snapshot_oldest_seconds`, the true queue peaks. Measurements: see NOTES, "After G3" |
+| **Done, G3b (D8 audit):** `/metrics`, `/admin/health` | Each ran `SELECT count(*) FROM op WHERE status='applied'` per request: 14.7 s cold and 1.07 s warm at 2 M ops, on the one core | A maintained counter, `server_meta.op_applied_count`, bumped in `oplog::insert`'s own transaction (the only production writer of `op`; purges mask payloads and keep rows, rebuilds swap projections), filled once at startup; both routes read it. `tests/op_count.rs` |
+| **Done, G3b (D8 audit):** `fan_out`'s re-checked digest | A permission change dropped every member's digest row and then refolded each account's under the ingest writer (3.1 s per 19 k-op scope) | `digests::rechecking` and `invalidate`/`visibility_changing` only treat an override that names `view` (channel) or `history` (space) as visibility-relevant, so the everyday `pin`/`send`/`invite` change costs nothing; a `view`/`history` change still refolds the affected accounts once, under the writer. The connect path's cold digest is refolded outside the writer (step 3) |
+| **Done, G3b (Astra's review):** the special projectors' winner lookups (`project.rs::special`) | A `highlight.reorder` and a role write asked the log whether an earlier op of the same kind/key already won, so every reorder scanned every earlier reorder of every account (quadratic over time, under the single writer): 195 ms at 200 000 | The winner's clock and op id are kept on the projected row (`roles_hlc`/`roles_op`, `role_hlc`/`role_op`, `sort_hlc`/`sort_op`; migration 0028, provisional) and compared in the core's terms (greatest HLC, smallest id on an equal HLC). One reorder: 0.027 ms with 200 000 behind it, 0.028 ms with none. `tests/projector_scale.rs`, `projection::an_equal_clock_write_keeps_the_smallest_op_id_whatever_the_arrival_order` |
+| **Done, D9/F3:** message search (`search.rs`, `messages_with`) | Every full-text match was fetched, visibility-filtered and sorted before the `LIMIT`: 86 890 ms p50 for a common word at 2 M ops (D8) | A walk over `message_time` (migration 0033) tests the newest messages of the reader's channels against the FTS index by rowid. It runs only with one plain term and no channel, `in:`, `channel_id`, `before:`, `after:` or `is:pinned` filter (those keep the whole-match query, where SQLite picks its own index), is capped at 500 candidates, and falls back to the whole-match query when the window does not fill the page. A plain-term hit is accepted without FTS5's prefix expansion (`"people"` implies `"people"*`), which is what makes the walk cheap; a prefix-only word (no plain match) does not walk. Measured on the 2 M seed, route p50: common word 853 ms, multi-word common 2 278 ms, prefix-only 2 145 ms, common word with `in:` a quiet channel 2 192 ms, rare word 15 ms |
+| **Done, G3b:** `get_blob` (`blobs.rs`) | A download read the whole file (up to `max_blob_mb`, 100 MB) into memory with blocking IO | Streamed in 256 KiB reads on the blocking pool: per-download memory is one read plus a buffer, whatever the file size, and the async worker never waits on the disk. Same bytes, status codes, headers, `Content-Length` framing and Range handling; a client that leaves stops the read |
+| **Done, G3b:** `run_notifier` (`app/jobs.rs`) | Pushes are sent one at a time inside the 5 s tick; one slow endpoint delays the rest | `push::deliver` sends `push.concurrency` devices at once (default 4) with `push.timeout_seconds` per push (default 10). One device's pushes keep the order they were decided in; a timeout is the failure an unreachable endpoint already gets (`push_failures`, retried by the next notification) and is also counted in `chorus_push_timeouts_total` |
 
 The incremental digest is the one to design carefully. An op's visibility can change after the
 fact (a public send makes earlier edits readable, `backfill_for_public_send`), so the cache needs
 checking against a full recompute in the chaos test (SYNC §9.3).
 
-**Measure before changing anything.** OPS §7 lists an optional `/metrics`, but nothing in the
-server implements it. Wanted: lock wait and hold time, connected peers, catch-up duration, socket
-queue depth, push latency. `tests/perf.rs` covers only ingest and rebuild; add a many-devices
-load mode to the chaos harness.
+**Measurements.** G1 implemented `/metrics` and `tests/load.rs`; its preserved-seed 500k-op,
+500-account/1,500-device baseline is in NOTES, "Load baseline". G2 adds reader pool wait and
+snapshot hold metrics by class alongside the unchanged writer series. Health/metrics op-log
+counts use `spawn_blocking`, like exports. G3b also moves synchronous HTTP/Home and socket SQLite
+work into bounded blocking lanes. No database guard crosses an await. G2's repeated run belongs immediately
+after that baseline; the 2 M-op D-164 target remains for G3.
 
-**Structure.** `app.rs` is 2,618 lines holding the router, every handler, the sync socket,
-fan-out and the background loops. The lock work is the moment to split it into sync, HTTP and
-jobs modules, since every `s.db()` call site is touched anyway.
+**Structure (G2).** Shared state stays in `app.rs`; the router and HTTP handlers are in
+`app/http.rs`, the sync socket and ordered fan-out in `app/sync.rs`, and background jobs and
+server lifecycle in `app/jobs.rs`. The first G2 commit only moves code and adjusts paths.
+
+**G2 measured (NOTES, "After G2").** On the kept 500k seed / 1,500 devices, run8 converged
+twice with no repairs. The 1,095 REST reader leases over eight fresh-replica windows made zero
+writer acquisitions (G1: 12, writer wait p95 250 ms); reader pool wait p95 was 10 ms. This removes
+the catch-up writer lock from these reads, but **does not fix end-to-end HTTP tails**: p95 was
+289/212/297 ms for channel/follower/profile (382/344/369 samples), versus idle 23/4/15 ms under
+eight samplers. G1's four samples per route gave 90/147/255 ms and are not equal-pressure tail
+estimates. Cold sync was 193.79 s (G1 205.98), reconnect storm 72.73 s (73.27), peak server
+memory 1,470.7 MB (1,476.5; run7 instead peaked at 1,492.4). Scheduling/CPU delays, serialized
+catch-up/ingest and memory above the 955 MB VPS remain; G2 is not G3's load-target acceptance.
+
+**G3a measured (NOTES, "After incremental digests").** On the same 500k seed / 1,500 devices,
+one-worker, one-CPU reconnect wall time changed from 123.31 to 4.19 s;
+channel-page p95 during catch-up changed from 531.5 to 248.0 ms;
+peak server memory changed from 1377.0 to 1377.4 MB against 955 MB.
+The PC-shaped comparison is recorded beside it. Only digest work was addressed here: catch-up
+paging/scheduling, queue bounds, fan-out, blobs and concurrent pushes remain. Both shapes checked
+every stored digest and every replica against full refolds; the 2 M-op target remains untested.
 
 ## 3. Running the VPS
 

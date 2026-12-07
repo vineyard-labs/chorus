@@ -104,11 +104,12 @@ class JournalDraftSession(private val storage: EditorDraftStore, val owner: Stri
                     else -> "${before.body}\n${launch.text}"
                 }, files = before.files + launch.files)
                 "entry" -> next.copy(kind = "entry")
-                // the account's default is for new posts: a reply starts from what was chosen, or Only us
+                // a reply starts with the parent post's audience (D-440); the account default is for new posts only
                 "reply" -> next.copy(reply = launch.post, quote = null,
                     audience = launch.audience ?: if (before.audienceChosen) before.audience else "private",
-                    buckets = if (before.audienceChosen) before.buckets else emptyList())
-                "quote" -> next.copy(quote = launch.post, reply = null)
+                    buckets = if (launch.audience != null) launch.buckets else if (before.audienceChosen) before.buckets else emptyList(),
+                    replyAccount = launch.targetAccount)
+                "quote" -> next.copy(quote = launch.post, reply = null, replyAccount = null)
                 else -> next
             }
             // Explicit launch author intent only initializes an empty editor. Existing text

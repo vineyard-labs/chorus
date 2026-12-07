@@ -106,7 +106,7 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
     if (reordering) { MemberReorder(chorus, model) { reordering = false }; return }
     openPosts.lastOrNull()?.let { id ->
         JournalThread(chorus, model, id, onClose = { postTrail = openPosts.dropLast(1).joinToString("\n") },
-            onReply = { onJournal(null, id) }, onOpenPost = { next -> postTrail = (openPosts + next).joinToString("\n") })
+            onReply = { onJournal(null, it.postId) }, onOpenPost = { next -> postTrail = (openPosts + next).joinToString("\n") })
         return
     }
     profile?.let { id ->
