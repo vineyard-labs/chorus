@@ -2379,7 +2379,7 @@ E6 is built.
 Reviews at `25739cc8`: Hydrogen (`reviews/e0e-r11-hydrogen.md`: 2 High, 4 Medium, 1 Low with four parts; not sign off)
 and DeepSeek (`reviews/e0e-r11-deepseek.md`: 2 High, 3 Medium, 4 Low, its finding 8 raised to High after reading
 Hydrogen; not sign off). Owner decisions D-511 to D-514 unchanged; no new mechanism, no new owner question. Docs
-only: `crates/` and `fixtures/` unchanged. §5.8: 285 lines → 294 (step 7's cancel, the sign-out residual); §9.4:
+only: `crates/` and `fixtures/` unchanged. §5.8: 285 lines → 293 (step 7's cancel, the sign-out residual); §9.4:
 229 → 247 (the counting test written out, the Share condition, the whole-group answers, the file trade-offs).
 
 **Where the two reviews disagree** (DeepSeek's "After reading Hydrogen's review"), decided:
