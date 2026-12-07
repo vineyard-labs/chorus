@@ -2191,7 +2191,7 @@ device). §5.9's N (invited after every reset before it) and a left-out but unre
 | Finding | Verdict | Fix | Commit |
 | --- | --- | --- | --- |
 | Hydrogen H1: `setup` unconstrained to epoch 1 and `reset` exempt from the revocation check let a D-307-window or left-out device advance the head | Agree | §4.8 `key.root`: `setup` iff epoch 1; revocation check on all roots, root-below check skipped only at `setup`/`reset`; §4.2 device reason check; `root.json` and `recovery_split.json` vectors (reset from a revoked device `conflict`, setup above epoch 1 `bad_input`, §5.9's N accepted); D-508 row's E0e r9 note | `709315fb` |
-| Hydrogen M1: §4.2 lacks the split refusals `recovery_split.json` expects | Agree | §4.2 "A root record checks out": `friends` root's `revoked` only the previous split, no code key in `recovery`, roster no split but the new one (other roots: no split but the previous), roster ∩ `revoked` empty, every `recovery` entry in the roster; §4.8 tightened to match. Declined in part: a device-side check against names revoked by *earlier* roots for devices and tokens (a device's first root may come without the history; the server refuses inactive devices and dead tokens; a holder that wraps further already holds the key) | `709315fb` |
+| Hydrogen M1: §4.2 lacks the split refusals `recovery_split.json` expects | Agree | §4.2 "A root record checks out": `friends` root's `revoked` only the previous split, no code key in `recovery`, roster no split but the new one (other roots: no split but the previous), roster ∩ `revoked` empty, every `recovery` entry in the roster; §4.8 tightened to match. Declined in part: a device-side check against names revoked by *earlier* roots for devices and tokens (reasons given then: a device's first root may come without the history, which was wrong, since D-322's walk keeps every revoked name since the newest reset; the server refuses inactive devices and dead tokens; a holder that wraps further already holds the key. The check was added in E0e r10, Hydrogen L-new-1) | `709315fb` |
 | Hydrogen M2: `/recovery/shares/check` `forbidden` handling; holder count and 1:1 shares in `bad_input` | Agree | §5.8 step 2: `forbidden` → sign nothing, sync, "Your recovery friends were not saved: this device has to catch up with this account's keys first."; `bad_input` adds 2–10 holders, one share per holder, malformed `rid`; vectors | `709315fb` |
 | Hydrogen M3: §4.9 "a split made later anchors at the root current then" | Agree | §4.9 and §4.2: every recovery key anchors at the root it is made with (`friends` and `code` included), drawn before that root is signed | `709315fb` |
 | Hydrogen L1: "newest root whose key.recovery…" antecedent | Agree | Reworded | `709315fb` |
@@ -2209,5 +2209,50 @@ behaviour as an explicit exception (if reversed, members admitted without a kept
 until `history` is given again); new strings "Turning off recovery with friends…", "Your recovery friends were not
 saved: this device has to catch up with this account's keys first.", the `friends` "after all" lines, and the token's
 "The token can no longer be used. Changing its keys is not confirmed yet." / "Disabled, key change not confirmed yet".
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r10 (Astra's D-508 review, D-510)
+
+Reviews: Hydrogen r9 (`reviews/e0e-r9-hydrogen.md`, at `a60cf2c5`: stage 1 amendment and §5.8 sign off, Lows
+L-new-1..3) and Astra (`reviews/d508-astra.md`, at `a60cf2c5`: 1 Blocker, 5 High, 4 Medium, 1 Low; both not sign
+off). Scope: §5.8 and D-508's stage 1 amendment only; §9.4 (older history) is on hold and untouched. D-510 (owner,
+answers Q66: "Seal with the new keys") recorded; it is §9.4's existing default, so no spec text changes. Owner words in
+D-502, D-505 to D-508 and D-510 verbatim. E1's bytes unchanged: the `request` tag is untouched; `vouch` is a new MAC
+label (`chorus-recovery-vouch/1`) under the same `Ka_h`, `split` a new signature purpose, both on stage 4 records.
+
+**Stage 1 amendment changes (flagged):** the server verifies `self` on every `key.root` and, but at `setup` and
+`reset`, `chain` by the applied root below's `sign_public` (`bad_input`); the roster-or-`key.device` test is stated as
+a record check, not possession (§4.2 says which actor checks what). A device's root check adds: its roster names
+nothing a root below it since the newest reset revoked, and each `recovery` entry has a rid no root below it since
+the newest reset revoked or carried. §5.9 step 3: an N named in a winning root's `revoked` (or signed out) keeps its
+reset unsettled, keeps the code for now and is sent to a new device invite, distinct from a lost race it may retry.
+Wording: "holds no split" (L-new-3), "neither named in the roster nor added by an applied `key.device`" (L-new-2).
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Astra 1 (Blocker): a keyless N has no independent evidence that the split and anchor are its account's | Agree | Each `key.share` carries `split` = the split's `alg`, `public`, `threshold`, `holders` and a `split` signature by the `friends` root's own `G` (new §4.9 purpose); each holder device checks it against the account's verified chain (§4.7) and keeps its copy ("What a holder keeps"), refusing a split a later `friends` root or reset retired. Each release carries `vouch` = HMAC under `Ka_h` (label `chorus-recovery-vouch/1`) over account, request id, N's device and seal key, holder, rid, `alg`, `public`, `threshold`, `holders` and anchor, computed from the holder's own copy. N accepts a split and anchor only with `threshold` distinct agreeing vouches; disagreement is never settled by majority ("answers don't match", nothing adopted). Soundness checked: 80-bit code, online guess only through a person typing once per holder device, direction separated by label, request id and device bind against replay, fresh codes per request; residuals stated (TOFU pins of `threshold` holders; a signed-out device's earlier `friends` key only against holders kept from every later root) | `8764c920` |
+| Astra 2 (High): author check records an addition, not possession | Agree | Server verifies `chain` by the root below's `sign_public` (and `self`), so only a holder of the root below takes the next epoch on an honest server; §4.2 states which actor checks what; vectors for a recovering device's applied addition (accepted) and a garbage-MAC addition (refused), reset exemption kept | `8764c920` |
+| Astra 3 (High): start over again after a reset that revoked N loops forever | Agree | §5.9 step 3: N named in an applied `revoked` since the newest reset, or signed out, can't start over or be approved; it says so and points to a new invite; a lost race that doesn't revoke N keeps the retry; `root.json` vectors in both cases | `8764c920` |
+| Astra 4 (High): after a lost race the old friends are not always current | Agree | Step 3, the race paragraph, turn-off and the remake bullet: the current split is what the winning root left (friends before / winner's friends / none / none after a reset), shown however late the loser learns; D-508's owner words unchanged in DECISIONS, the general rule in its E0e r10 note; vectors for replacing and disabling devices in each order, a reset, late delivery | `8764c920` |
+| Astra 5 (High): a holder's normal key rotation has two outcomes | Agree | Separate outcomes: rotation takes part as before (opens through `prev`, no offer, 2 of 2 stays usable); reset still delivered and notified but can't open, offer shown; unfollow/block cut off at once (D-506), offer shown; fixture fixed | `8764c920` |
+| Astra 6 (High): a missing wrap reported as retirement | Agree | Step 7: retirement only on positive evidence (a later root with signed reason `friends`, or a `reset`); a missing or unopenable wrap or a chain gap keeps N keyless, keeps the secret and syncs again ("Still getting this account's keys…"); vectors | `8764c920` |
+| Astra 7 (Medium): no historical rid freshness check on devices | Agree | §4.2: a root's roster names nothing revoked since the newest reset, and a new `recovery` rid none revoked or carried since then, checked bottom-up on a first walk; scope stated (the server's all-time unused-rid check covers before the reset); vectors for reintroduction after an intervening root, apart from a bare roster reference | `8764c920` |
+| Astra 8 (Medium): the warning and a concurrent split have no common freshness check | Agree | The unfollow, remove-follower and block ops carry `recovery_seen` (the warned split's rid); from E7 the server refuses one whose other account holds a share of a different current split (`conflict`), and the device warns again. No new step for the person in the normal flow, so no owner question. DATA_MODEL's op rows gain the field with E7 | `8764c920` |
+| Astra 9 (Medium): release lacks a live-request check; N lacks an expected-request comparison | Agree | Step 6: stored only while the request is open (else `conflict`, "This request was cancelled or has expired."); step 7: N uses only its own request's answer and drops releases of another request (the vouch binds the request id too); vectors | `8764c920` |
+| Astra 10 (Medium): fixture expectations beyond device evidence | Agree | Share-batch completeness is server-only (`bad_input`), with reader vectors that an incomplete delivery is not refused; "can only withhold" and "a signed-out device changes nothing" qualified to the real chain, naming stage 1's false-continuation limit; S4-H3 adds the earlier offline observation and its correction on approval | `8764c920` |
+| Astra 11 (Low): stage 3 restart enumeration omits `friends` | Agree | §4.4's ordinary-root list adds `friends`; `restart_chain_since_reset` adds a `friends` root with and without an exposed head | `8764c920` |
+| Hydrogen L-new-1: false premise in the r9 triage; device check against earlier revocations | Agree | Device check added (Astra 7); the r9 triage row now marks the withdrawn reason | `8764c920` and this commit |
+| Hydrogen L-new-2: "holds no wrap of the root below" wording | Agree | Step 2, `root.json`, `recovery_split.json` now say "neither named in the roster nor added under it by an applied `key.device`" | `8764c920` |
+| Hydrogen L-new-3: "its `recovery` none" | Agree | "its `recovery` holds no split" (§4.2, §4.8) | `8764c920` |
+
+**Behaviour to flag:** new strings "This recovery share is no longer in use.", "This request was cancelled or has
+expired.", "Your recovery friends' answers don't match. Use your recovery code, or ask again.", "Still getting this
+account's keys…", and §5.9's "Another of your devices started this account over, or signed this device out, at the
+same moment, so this device can't finish starting over. Keep the recovery code shown here for now. Ask for a new device
+invite: approve that device from the one that signed this one out, or start over on it."; a second warning if another
+device saved new friends while this one was warning. Not changed (out of scope, noted): §5.7 step 3 reads a code
+root with no wrap to the code key as "replaced" the same way (stage 1, signed off); API.md's release and request shapes
+gain `vouch`, and DATA_MODEL's follow/block ops `recovery_seen`, when E7 is built.
 
 **Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
