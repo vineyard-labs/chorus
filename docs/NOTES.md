@@ -4853,6 +4853,13 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   world-writable directory refusal, and `Scratch` RAII (D-424, D-517).
 - `deploy/linux/install.sh` keeps `app.old` until `chorus.service` is active and `/api/v1/server`
   returns 200, then removes it (printing rollback steps on failure).
+- (r3, 2026-12-07) The legacy pool sweep also reads snapshots in folders the owner made in the
+  backup folder (the folder itself and one level down; OPS §5 "Folders you made"). Why: an older
+  build's `backup --to <folder>` is self-contained, but a snapshot moved into such a folder by hand
+  keeps its attachments only in the shared pool, and the sweep would have deleted them. ns2's audit
+  (2026-12-07) found every hand-made folder self-contained, so this is defence in depth. Restore
+  looks only in `<snapshot>/blobs/` and `<snapshot>/../blobs/`, so such a moved snapshot needs
+  `cp -al <backup_dir>/blobs <folder>/blobs` before `restore --from`.
 - (r3) `install.sh` waits up to 600 s (not 30) for the first answer: the first start after an
   upgrade takes the pre-migration copy and migrates before it listens. A synchronous
   `systemctl restart` failure now prints the same rollback steps instead of exiting under `set -e`.

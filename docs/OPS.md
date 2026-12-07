@@ -192,7 +192,8 @@ Each local backup is a **self-contained** directory under `[backup].dir` (defaul
   .chorus-restores         append-only JSONL record of restores made from snapshots here
   blobs/                   legacy shared pool from older builds (swept and removed as legacy snapshots age out;
                            a legacy snapshot with a missing or unreadable manifest stops the sweep, and only
-                           blobs/<aa>/<bb>/<sha256> files are removed: anything else there stays, with the pool)
+                           blobs/<aa>/<bb>/<sha256> files are removed: anything else there stays, with the pool;
+                           snapshots in folders you made count too, see "Folders you made" below)
   .staging-*, .deleting-*  in-progress writes or removals; swept immediately on the next lock acquisition
 ```
 
@@ -256,7 +257,24 @@ Three rules govern local backups (D-443, D-466, D-515):
   When rotation removes the last snapshot hard-linking a purged attachment, the OS frees the blocks
   immediately. If an older build left a shared `<backup_dir>/blobs/` pool, rotation's legacy sweep
   removes files no remaining legacy (no-local-`blobs/`) snapshot or parked `.retiring-*` /
-  `.unfinished-chorus-*` recovery copy names, and removes `<backup_dir>/blobs/` once empty.
+  `.unfinished-chorus-*` recovery copy names, nor a snapshot in a folder you made that lacks its own
+  copy (next bullet), and removes `<backup_dir>/blobs/` once empty.
+- **Folders you made in the backup folder** (such as ns2's `pre-deploy1-20261123/` and
+  `before-*/`, an older build's `backup --to <folder>`). Rotation and the sweep never change
+  them; they only read them. For the legacy sweep, any folder that is not Chorus-shaped counts as a
+  snapshot if it holds a `manifest.json`, and so does each folder one level down that holds one. A
+  blob such a snapshot names stays in the old shared pool unless the snapshot has its own copy where
+  a restore of it looks: `<snapshot>/blobs/`, else `<snapshot>/../blobs/` (an older build's
+  `backup --to` put it there). A manifest there that cannot be read stops the sweep (logged), and so
+  does a folder the server cannot list. To restore such a snapshot:
+  - With `<folder>/blobs/` beside it (every hand-made folder on ns2 as of the 2026-12-07 audit):
+    `chorus-server restore --from <folder>/chorus-<stamp>-<hex> --into <new dir>`, as is.
+  - Without it (a snapshot moved into the folder by hand), the restore stops with "the attachment
+    … is missing from the backup", because its attachments are still in `<backup_dir>/blobs/`. Link
+    them in beside it first, then restore: `sudo -u chorus cp -al <backup_dir>/blobs <folder>/blobs`
+    on the Linux server (hard links on the same disk; `cp -a` copies). The snapshot then holds its own copies and the next sweep may
+    empty the shared pool. Don't move the snapshot back to the top of `<backup_dir>`: rotation would
+    treat it as an ordinary snapshot and may delete it.
 - **Restores and history branches.** `chorus-server restore --from <snapshot> --into <new dir>`
   resolves attachments from `<snapshot>/blobs/` first and falls back to `<snapshot>/../blobs/` for
   legacy snapshots, verifies everything in a private `chorus-restore-<hex>/` scratch, migrates older

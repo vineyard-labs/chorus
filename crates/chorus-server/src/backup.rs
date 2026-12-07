@@ -1715,6 +1715,12 @@ fn remove_doomed(
 /// itself once it is empty (D-515, Neon §2.4). The pool may be such a snapshot's only copy, so a
 /// manifest that is missing or cannot be read stops the sweep: a read failure never shrinks what is
 /// kept. Anything not shaped like a Chorus blob is left where it is.
+///
+/// A folder the owner made in the backup folder (an older build's `backup --to`, a moved snapshot)
+/// counts too: it may be a snapshot itself or hold snapshots one level down, and a blob such a
+/// snapshot names stays unless the snapshot holds its own copy where a restore of it looks
+/// ([`snapshot_blob`]). There a missing manifest means "not a snapshot"; an unreadable one stops
+/// the sweep.
 fn sweep_legacy_pool(dir: &BackupDir) -> anyhow::Result<usize> {
     let pool = dir.root.join(BLOB_POOL);
     if !is_plain_dir(&pool) {
@@ -1725,22 +1731,42 @@ fn sweep_legacy_pool(dir: &BackupDir) -> anyhow::Result<usize> {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
-        if !(is_snapshot_name(&name) || is_legacy_recovery_name(&name))
-            || !is_plain_dir(&path)
-            || is_plain_dir(&path.join(BLOB_POOL))
-        {
+        if !is_plain_dir(&path) || name == BLOB_POOL || is_transient_name(&name) {
             continue;
         }
-        match read_manifest_status(&path) {
-            Ok((manifest, _)) => named.extend(manifest.blobs.into_iter().map(|blob| blob.hash)),
-            Err(ManifestError::NotFound(_) | ManifestError::Invalid(_)) => {
-                tracing::warn!(
-                    backup = %path.display(),
-                    "this backup's manifest is missing or unreadable and its attachments may live only in the old shared pool, so the pool was not swept; repair or remove that backup"
-                );
-                return Ok(0);
+        let chorus = is_snapshot_name(&name) || is_legacy_recovery_name(&name);
+        if chorus && is_plain_dir(&path.join(BLOB_POOL)) {
+            continue;
+        }
+        let mut snapshots = vec![path.clone()];
+        if !chorus {
+            for child in fs::read_dir(&path).with_context(|| format!("reading {}", path.display()))? {
+                let child = child?.path();
+                if is_plain_dir(&child) {
+                    snapshots.push(child);
+                }
             }
-            Err(error) => return Err(error.into_anyhow().context(format!("reading {}", path.display()))),
+        }
+        for snapshot in snapshots {
+            match read_manifest_status(&snapshot) {
+                Ok((manifest, _)) => {
+                    for blob in manifest.blobs {
+                        let own = snapshot_blob(&snapshot, &blob.hash)?;
+                        if own.starts_with(&pool) || !is_plain_file(&own) {
+                            named.insert(blob.hash);
+                        }
+                    }
+                }
+                Err(ManifestError::NotFound(_)) if !chorus => {}
+                Err(ManifestError::NotFound(_) | ManifestError::Invalid(_)) => {
+                    tracing::warn!(
+                        backup = %snapshot.display(),
+                        "this backup's manifest is missing or unreadable and its attachments may live only in the old shared pool, so the pool was not swept; repair or remove that backup"
+                    );
+                    return Ok(0);
+                }
+                Err(error) => return Err(error.into_anyhow().context(format!("reading {}", snapshot.display()))),
+            }
         }
     }
     let shard = |name: &str| name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
@@ -2730,8 +2756,18 @@ mod tests {
         assert!(!orphan.exists());
         all_there(false);
 
+        // The owner renamed the snapshot: a folder of another name that is itself a snapshot still
+        // keeps its attachments, and still restores from the pool beside it.
+        let renamed = backups.join("kept-by-hand");
+        fs::rename(&legacy, &renamed).unwrap();
+        assert_eq!(sweep_legacy_pool(&dir).unwrap(), 0);
+        assert!(kept.is_file());
+        let restored = root.0.join("restored-renamed");
+        restore(&renamed, &restored).unwrap();
+        assert_eq!(fs::read(crate::blobs::sharded(&restored.join(BLOB_POOL), &hash)).unwrap(), body);
+
         // Once no snapshot names it, the attachment goes too; the foreign files and the pool stay.
-        fs::remove_dir_all(&legacy).unwrap();
+        fs::remove_dir_all(&renamed).unwrap();
         assert_eq!(sweep_legacy_pool(&dir).unwrap(), 1);
         assert!(!kept.exists());
         for file in &foreign {

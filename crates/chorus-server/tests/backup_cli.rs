@@ -585,17 +585,24 @@ fn two_installations_sharing_a_backup_root_keep_both_snapshots_across_rotation()
 
 /// Required ns2-shaped upgrade rehearsal test (D-515, Neon §4 Starting Point A, Opus B1/L3).
 ///
-/// Builds a temp backup folder shaped identically to `ns2-up-net-nz` running live build `cff36c05`
-/// (schema 30, no `.chorus-backups` marker, two legacy `chorus-*` snapshots with format-1
-/// manifests and NO local `blobs/` or `verified.json`, shared `<backup_dir>/blobs/`,
-/// `pre-migrate-1795392913182.db`, and hand-made `pre-deploy1-20261123/`), starts a schema-30
+/// Builds a temp backup folder shaped like `ns2-up-net-nz` running live build `cff36c05` (the
+/// 2026-12-07 audit): schema 30, no `.chorus-backups` marker, two legacy `chorus-*` snapshots with
+/// format-1 manifests and NO local `blobs/` or `verified.json`, the shared `<backup_dir>/blobs/`,
+/// the nine `pre-migrate-*.db` copies, and four hand-made folders, each holding one `cff36c05`
+/// snapshot: `before-521c7d2/`, `before-7b4d94a/` (read-only to the server, as root-owned 0755 is
+/// on ns2) and `before-handle-move/` with their own `blobs/` beside it, and `pre-deploy1-20261123/`
+/// WITHOUT one (the worst case: its attachments are only in the shared pool). It starts a schema-30
 /// database against it, and verifies:
 /// 1. startup adopts the folder and writes JSON `.chorus-backups`;
-/// 2. pre-migration copy is taken and migrations run to current schema;
+/// 2. pre-migration copy is taken and migrations run to current schema; rotation keeps two copies;
 /// 3. first backup hard-links blobs from legacy `blobs/` and writes `verified.json`;
 /// 4. rotation keeps legacy snapshots verified & restorable, and legacy pool sweep removes only
-///    unreferenced blobs as legacy snapshots age out (removing `blobs/` once empty);
-/// 5. `pre-deploy1-20261123/` is untouched throughout.
+///    blobs no snapshot needs from it as legacy snapshots age out; `pre-deploy1`'s snapshot keeps
+///    its blobs in the pool, and an unreadable manifest there stops the sweep;
+/// 5. `restore --from` takes the self-contained hand-made snapshots as they are, and
+///    `pre-deploy1`'s once the operator links the pool in beside it (docs/OPS.md section 5);
+///    then the pool goes;
+/// 6. the hand-made folders are untouched throughout.
 #[test]
 fn ns2_upgrade_rehearsal_adopts_migrates_hard_links_rotates_and_preserves_hand_made_dir() {
     let target = env!("CARGO_TARGET_TMPDIR");
@@ -645,8 +652,8 @@ fn ns2_upgrade_rehearsal_adopts_migrates_hard_links_rotates_and_preserves_hand_m
         p
     };
     let write_cff36c05_snapshot =
-        |c: &Connection, name: &str, created_at_ms: i64, blobs: &[(&str, usize)]| -> PathBuf {
-            let dir = backups.join(name);
+        |c: &Connection, parent: &Path, name: &str, created_at_ms: i64, blobs: &[(&str, usize)]| -> PathBuf {
+            let dir = parent.join(name);
             fs::create_dir_all(&dir).unwrap();
             let db_file = dir.join("chorus.db");
             db::backup_to(c, &db_file).unwrap();
@@ -676,12 +683,80 @@ fn ns2_upgrade_rehearsal_adopts_migrates_hard_links_rotates_and_preserves_hand_m
     let pool_old_only = put_pool_blob(&hash_old_only, body_old_only);
     let pool_orphan = put_pool_blob(&hash_orphan, body_orphan);
 
-    let legacy1 = write_cff36c05_snapshot(
-        &conn,
-        "chorus-20261120-040000-00000001",
-        1_795_147_200_000,
-        &[(&hash_shared, body_shared.len()), (&hash_old_only, body_old_only.len())],
-    );
+    let both = [(hash_shared.as_str(), body_shared.len()), (hash_old_only.as_str(), body_old_only.len())];
+    let legacy1 = write_cff36c05_snapshot(&conn, &backups, "chorus-20261120-040000-00000001", 1_795_147_200_000, &both);
+
+    // The hand-made folders on ns2. Three are an older build's `backup --to <folder>`: the snapshot
+    // with its blobs in `<folder>/blobs/`. `pre-deploy1-20261123/` holds only the snapshot (worst
+    // case: its attachments are only in the shared pool).
+    let pre_deploy1 = backups.join("pre-deploy1-20261123");
+    fs::create_dir(&pre_deploy1).unwrap();
+    fs::write(pre_deploy1.join("notes.txt"), b"hand-made pre-deploy1 backup").unwrap();
+    let pre_deploy1_snap =
+        write_cff36c05_snapshot(&conn, &pre_deploy1, "chorus-20261122-234936-568c7538", 1_795_391_376_000, &both);
+    let mut self_contained = Vec::new();
+    for (folder, name) in [
+        ("before-521c7d2", "chorus-20261102-064135-c4c073a7"),
+        ("before-7b4d94a", "chorus-20261102-172254-fefeb2e4"),
+        ("before-handle-move", "chorus-20261031-092723-b72e2df0"),
+    ] {
+        let folder = backups.join(folder);
+        let snap = write_cff36c05_snapshot(&conn, &folder, name, 1_793_600_000_000, &both);
+        for (hash, body) in [(&hash_shared, &body_shared[..]), (&hash_old_only, &body_old_only[..])] {
+            let p = blob_path(&folder.join("blobs"), hash);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, body).unwrap();
+        }
+        self_contained.push(snap);
+    }
+    let hand_made_files = |snap: &Path| -> Vec<(PathBuf, Vec<u8>)> {
+        let folder = snap.parent().unwrap();
+        let mut files = vec![
+            (snap.join("chorus.db"), fs::read(snap.join("chorus.db")).unwrap()),
+            (snap.join("manifest.json"), fs::read(snap.join("manifest.json")).unwrap()),
+        ];
+        for hash in [&hash_shared, &hash_old_only] {
+            let p = blob_path(&folder.join("blobs"), hash);
+            if p.exists() {
+                files.push((p.clone(), fs::read(&p).unwrap()));
+            }
+        }
+        files
+    };
+    let hand_made_before: Vec<_> =
+        self_contained.iter().chain([&pre_deploy1_snap]).map(|snap| hand_made_files(snap)).collect();
+    // `before-7b4d94a/` is root-owned 0755 on ns2: the server can read it and not write it.
+    #[cfg(unix)]
+    let set_read_only = |read_only: bool| {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = backups.join("before-7b4d94a");
+        let mut dirs = vec![folder.clone()];
+        let mut all = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).unwrap().flatten() {
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(entry.path());
+                }
+                all.push(entry.path());
+            }
+            all.push(dir);
+        }
+        // children before parents when locking, parents before children when unlocking
+        if !read_only {
+            all.reverse();
+        }
+        for path in all {
+            let mode = match (path.is_dir(), read_only) {
+                (true, true) => 0o555,
+                (true, false) => 0o755,
+                (false, true) => 0o444,
+                (false, false) => 0o644,
+            };
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    #[cfg(unix)]
+    set_read_only(true);
 
     // Advance live DB: drop old_only blob, add op 2, write legacy snapshot 2 + pre-migrate-1795392913182.db.
     conn.execute("DELETE FROM blob WHERE hash = ?1", [&hash_old_only]).unwrap();
@@ -694,17 +769,26 @@ fn ns2_upgrade_rehearsal_adopts_migrates_hard_links_rotates_and_preserves_hand_m
     .unwrap();
     let legacy2 = write_cff36c05_snapshot(
         &conn,
+        &backups,
         "chorus-20261125-040000-00000002",
         1_795_579_200_000,
         &[(&hash_shared, body_shared.len())],
     );
-    db::backup_to(&conn, &backups.join("pre-migrate-1795392913182.db")).unwrap();
+    // the nine pre-migration copies on ns2
+    for stamp in [
+        1_793_574_491_985u64,
+        1_793_601_704_018,
+        1_793_704_092_941,
+        1_793_949_513_779,
+        1_794_047_500_029,
+        1_794_221_567_104,
+        1_794_451_329_324,
+        1_794_705_707_461,
+        1_795_392_913_182,
+    ] {
+        db::backup_to(&conn, &backups.join(format!("pre-migrate-{stamp}.db"))).unwrap();
+    }
     drop(conn);
-
-    // Hand-made non-Chorus directory that exists on ns2 today.
-    let hand_made = backups.join("pre-deploy1-20261123");
-    fs::create_dir(&hand_made).unwrap();
-    fs::write(hand_made.join("notes.txt"), b"hand-made pre-deploy1 backup").unwrap();
 
     // Confirm starting state: NO `.chorus-backups` marker, NO `verified.json`, NO local `blobs/`.
     assert!(!backups.join(".chorus-backups").exists());
@@ -732,8 +816,8 @@ fn ns2_upgrade_rehearsal_adopts_migrates_hard_links_rotates_and_preserves_hand_m
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("pre-migrate-"))
         .collect();
-    assert_eq!(pre_copies.len(), 2, "kept existing pre-migrate-1795392913182.db and added a new one");
-    assert_eq!(fs::read(hand_made.join("notes.txt")).unwrap(), b"hand-made pre-deploy1 backup");
+    assert_eq!(pre_copies.len(), 10, "kept the nine existing pre-migration copies and added a new one");
+    assert_eq!(fs::read(pre_deploy1.join("notes.txt")).unwrap(), b"hand-made pre-deploy1 backup");
 
     // 3. First backup hard-links `hash_shared` from legacy `blobs/` and writes `verified.json`.
     migrated
@@ -763,14 +847,27 @@ fn ns2_upgrade_rehearsal_adopts_migrates_hard_links_rotates_and_preserves_hand_m
         );
     }
 
+    // A snapshot on the current schema exists: the pre-migration copies rotate to the newest two.
+    assert_eq!(chorus_server::backup::rotate_pre_migration(&cfg).unwrap(), 8);
+    let mut pre_left: Vec<_> = fs::read_dir(&backups)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("pre-migrate-"))
+        .collect();
+    pre_left.sort();
+    assert_eq!(pre_left.len(), 2);
+    assert_eq!(pre_left[0], "pre-migrate-1795392913182.db", "the newest ns2 copy and the new one stay");
+
     // 4a. First rotation (keep_daily = 2): keeps snap3 and legacy2 (verifying legacy2!), drops
-    // legacy1, sweeps `hash_old_only` and `hash_orphan` from legacy `blobs/`, keeps `hash_shared`
-    // in legacy `blobs/` because legacy2 still references it.
+    // legacy1, sweeps `hash_orphan` from legacy `blobs/`, keeps `hash_shared` because legacy2 and
+    // pre-deploy1's snapshot name it and `hash_old_only` because pre-deploy1's snapshot names it and
+    // has no copy of its own (legacy1, which named it too, is gone).
     chorus_server::backup::rotate(&cfg).unwrap();
     assert!(!legacy1.exists(), "oldest legacy1 rotated out");
     assert!(legacy2.is_dir() && legacy2.join("verified.json").is_file(), "legacy2 verified and kept");
     assert!(snap3.is_dir() && snap3.join("verified.json").is_file());
-    assert!(!pool_old_only.exists(), "unreferenced legacy blob_old_only swept");
+    assert!(pool_old_only.is_file(), "pre-deploy1's snapshot keeps blob_old_only in the pool");
     assert!(!pool_orphan.exists(), "unreferenced legacy blob_orphan swept");
     assert!(pool_shared.is_file(), "pool_shared stays while legacy2 references it");
 
@@ -790,12 +887,20 @@ fn ns2_upgrade_rehearsal_adopts_migrates_hard_links_rotates_and_preserves_hand_m
     assert!(pool_shared.is_file(), "an unreadable manifest never shrinks the pool");
     assert!(pool_orphan.is_file(), "an unreadable manifest stops the whole sweep");
     fs::write(&legacy2_manifest, &saved_manifest).unwrap();
+    // The same for the snapshot one level down in a hand-made folder.
+    let nested_manifest = pre_deploy1_snap.join("manifest.json");
+    let saved_nested = fs::read(&nested_manifest).unwrap();
+    fs::write(&nested_manifest, &saved_nested[..saved_nested.len() / 2]).unwrap();
+    chorus_server::backup::rotate(&cfg).unwrap();
+    assert!(pool_orphan.is_file(), "an unreadable hand-made snapshot manifest stops the whole sweep");
+    assert!(pool_old_only.is_file());
+    fs::write(&nested_manifest, &saved_nested).unwrap();
     let restored_again = root.join("restored-legacy2-again");
     chorus_server::backup::restore(&legacy2, &restored_again).unwrap();
     assert_eq!(fs::read(blob_path(&restored_again.join("blobs"), &hash_shared)).unwrap(), body_shared);
 
-    // 4b. Take snap4 on a newer day and rotate: legacy2 ages out, legacy `blobs/` becomes empty
-    // and is removed, while snap3 & snap4 remain self-contained and restorable!
+    // 4b. Take snap4 on a newer day and rotate: legacy2 ages out and the orphan goes, but the pool
+    // keeps what pre-deploy1's snapshot names; snap3 & snap4 remain self-contained and restorable.
     {
         let conn = db::open(&data.join("chorus.db")).unwrap();
         conn.execute(
@@ -811,14 +916,80 @@ fn ns2_upgrade_rehearsal_adopts_migrates_hard_links_rotates_and_preserves_hand_m
     chorus_server::backup::rotate(&cfg).unwrap();
 
     assert!(!legacy2.exists(), "legacy2 aged out");
-    assert!(!backups.join("blobs").exists(), "legacy shared blobs/ removed once empty");
+    assert!(!pool_orphan.exists(), "the orphan goes once every manifest reads");
+    assert!(pool_shared.is_file() && pool_old_only.is_file(), "pre-deploy1's snapshot still needs the pool");
     assert!(snap3.is_dir() && snap4.is_dir());
     let restored_snap3 = root.join("restored-snap3");
     chorus_server::backup::restore(&snap3, &restored_snap3).unwrap();
     assert_eq!(fs::read(blob_path(&restored_snap3.join("blobs"), &hash_shared)).unwrap(), body_shared);
 
-    // 5. Hand-made `pre-deploy1-20261123/` is completely untouched throughout.
-    assert_eq!(fs::read(hand_made.join("notes.txt")).unwrap(), b"hand-made pre-deploy1 backup");
+    // 5. The operator's `restore --from` of the hand-made snapshots.
+    let toml = root.join("chorus.toml");
+    fs::write(
+        &toml,
+        format!("[server]\ndata_dir = '{}'\n[backup]\ndir = '{}'\n", toml_path(&data), toml_path(&backups)),
+    )
+    .unwrap();
+    let restore_cli = |from: &Path, into: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_chorus-server"))
+            .arg("--config")
+            .arg(&toml)
+            .args(["restore", "--from", &from.to_string_lossy(), "--into", &into.to_string_lossy()])
+            .output()
+            .unwrap()
+    };
+    let restored_ok = |into: &Path| {
+        assert_eq!(fs::read(blob_path(&into.join("blobs"), &hash_shared)).unwrap(), body_shared);
+        assert_eq!(fs::read(blob_path(&into.join("blobs"), &hash_old_only)).unwrap(), body_old_only);
+    };
+    for (i, snap) in self_contained.iter().enumerate() {
+        let into = root.join(format!("restored-hand-made-{i}"));
+        let out = restore_cli(snap, &into);
+        assert!(out.status.success(), "restore {}: {}", snap.display(), String::from_utf8_lossy(&out.stderr));
+        restored_ok(&into);
+    }
+    // pre-deploy1's snapshot looks for its attachments beside it, in `pre-deploy1-20261123/blobs/`,
+    // as `cff36c05` did; they are in the shared pool, so the restore refuses ...
+    let into = root.join("restored-pre-deploy1");
+    let out = restore_cli(&pre_deploy1_snap, &into);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is missing from the backup"));
+    assert!(!into.exists());
+    // ... until the operator links the pool in beside it (`cp -al <backup_dir>/blobs <folder>/blobs`).
+    let mut dirs = vec![backups.join("blobs")];
+    while let Some(dir) = dirs.pop() {
+        let target = pre_deploy1.join(dir.strip_prefix(&backups).unwrap());
+        fs::create_dir_all(&target).unwrap();
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(entry.path());
+            } else {
+                fs::hard_link(entry.path(), target.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    let out = restore_cli(&pre_deploy1_snap, &into);
+    assert!(out.status.success(), "restore pre-deploy1: {}", String::from_utf8_lossy(&out.stderr));
+    restored_ok(&into);
+    // Now every hand-made snapshot holds its own copies: the next sweep empties and removes the pool.
+    chorus_server::backup::rotate(&cfg).unwrap();
+    assert!(!backups.join("blobs").exists(), "legacy shared blobs/ removed once nothing needs it");
+    assert_eq!(fs::read(blob_path(&pre_deploy1.join("blobs"), &hash_old_only)).unwrap(), body_old_only);
 
+    // 6. The hand-made folders are untouched throughout (pre-deploy1 gained only the operator's blobs/).
+    assert_eq!(fs::read(pre_deploy1.join("notes.txt")).unwrap(), b"hand-made pre-deploy1 backup");
+    let hand_made_after: Vec<_> =
+        self_contained.iter().chain([&pre_deploy1_snap]).map(|snap| hand_made_files(snap)).collect();
+    for (before, after) in hand_made_before.iter().zip(&hand_made_after) {
+        for file in before {
+            assert!(after.contains(file), "{} changed", file.0.display());
+        }
+    }
+    for snap in self_contained.iter().chain([&pre_deploy1_snap]) {
+        assert!(!snap.join("verified.json").exists(), "nothing is written into a hand-made snapshot");
+    }
+
+    #[cfg(unix)]
+    set_read_only(false);
     let _ = fs::remove_dir_all(&root);
 }
