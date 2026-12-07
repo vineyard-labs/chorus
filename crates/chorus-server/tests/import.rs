@@ -388,6 +388,8 @@ fn an_import_admits_only_the_key_records_the_old_server_admitted() {
     let report = import::import_account(&b.cfg, &mut b.conn, &bundle, &import::Options::default(), now).unwrap();
     assert_eq!(report.key_records_left_out, 1, "{report}");
     assert!(report.to_string().contains("1 key records left out"), "{report}");
+    // E2a r4 (SubQ): the bundle can't say why a record isn't named, so the report doesn't guess
+    assert!(report.to_string().contains("encryption setup starts over here"), "{report}");
     let ids: Vec<String> = b
         .conn
         .prepare("SELECT id FROM op ORDER BY seq")

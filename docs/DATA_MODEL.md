@@ -1263,9 +1263,10 @@ pushes (SYNC.md §7.3), and are projected in their old order. What the bundle ca
 - **Server-scope ops** (custom emoji) stay with the old server.
 - **Devices.** The import prints a one-time device invite instead. The round trip is tested
   (`tests/import.rs`): the same ops, CSV tables and files.
-- **Key records the old server never admitted** (stored before its checks existed, §4.1b) are
-  left out and counted in the report; the admitted ones are asked again as a restore replay, by
-  `--check` too (in a transaction it rolls back). A purged key record
+- **Key records the bundle doesn't name as admitted** (`keys_admitted`, §4.1b: stored before the
+  old server's checks existed, or a bundle from a build that didn't say) are left out and counted
+  in the report, and the account's encryption setup starts over here; the admitted ones are asked
+  again as a restore replay, by `--check` too (in a transaction it rolls back). A purged key record
   is a tombstone, listed in no `keys_admitted`, and comes over as every purged op does: never asked,
   never applied.
 
