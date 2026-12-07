@@ -1001,7 +1001,7 @@ pub const FILES: &[Location] = &[
         path: Some(backups),
         shape: Shape::Named(crate::backup::BLOB_POOL),
         erase: FileErase::OutOfReach(
-            "the legacy shared blobs directory beside the snapshots, written by builds before D-515: a file stays only while a snapshot without its own blobs directory (an older build's) names it; rotation removes the others, and the pool once it is empty. Snapshots this build writes hard-link what they take from it, so its removal frees no bytes they still hold",
+            "the legacy shared blobs directory beside the snapshots, written by builds before D-515: a file stays only while a snapshot without its own blobs directory (an older build's) names it; rotation removes the other Chorus attachment files (blobs/<aa>/<bb>/<sha256>), and the pool once it is empty. A missing or unreadable manifest of such a snapshot stops the sweep, and files of any other shape are left in place. Snapshots this build writes hard-link what they take from it, so its removal frees no bytes they still hold",
         ),
         backup: InBackup::No("it is the backup"),
     },

@@ -779,6 +779,21 @@ fn ns2_upgrade_rehearsal_adopts_migrates_hard_links_rotates_and_preserves_hand_m
     chorus_server::backup::restore(&legacy2, &restored_legacy2).unwrap();
     assert_eq!(fs::read(blob_path(&restored_legacy2.join("blobs"), &hash_shared)).unwrap(), body_shared);
 
+    // 4a'. A kept legacy snapshot whose manifest is truncated stops the pool sweep (fail closed,
+    // Astra): the pool is its only copy. Putting the manifest back makes it restorable again.
+    let pool_orphan = put_pool_blob(&hash_orphan, body_orphan);
+    let legacy2_manifest = legacy2.join("manifest.json");
+    let saved_manifest = fs::read(&legacy2_manifest).unwrap();
+    fs::write(&legacy2_manifest, &saved_manifest[..saved_manifest.len() / 2]).unwrap();
+    chorus_server::backup::rotate(&cfg).unwrap();
+    assert!(legacy2.is_dir(), "legacy2 with a truncated manifest is kept");
+    assert!(pool_shared.is_file(), "an unreadable manifest never shrinks the pool");
+    assert!(pool_orphan.is_file(), "an unreadable manifest stops the whole sweep");
+    fs::write(&legacy2_manifest, &saved_manifest).unwrap();
+    let restored_again = root.join("restored-legacy2-again");
+    chorus_server::backup::restore(&legacy2, &restored_again).unwrap();
+    assert_eq!(fs::read(blob_path(&restored_again.join("blobs"), &hash_shared)).unwrap(), body_shared);
+
     // 4b. Take snap4 on a newer day and rotate: legacy2 ages out, legacy `blobs/` becomes empty
     // and is removed, while snap3 & snap4 remain self-contained and restorable!
     {

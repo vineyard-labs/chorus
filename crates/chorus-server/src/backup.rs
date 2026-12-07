@@ -1675,9 +1675,11 @@ fn remove_doomed(
     Ok(None)
 }
 
-/// An older build's shared pool (`<backup_dir>/blobs/`): remove every file no remaining snapshot
-/// without its own `blobs/` names - including an older build's parked copies - and the pool itself
-/// once it is empty (D-515, Neon §2.4). A manifest that cannot be read leaves the pool as it is.
+/// An older build's shared pool (`<backup_dir>/blobs/`): remove every Chorus blob file
+/// (`blobs/<aa>/<bb>/<sha256>`) no remaining snapshot without its own `blobs/` names, and the pool
+/// itself once it is empty (D-515, Neon §2.4). The pool may be such a snapshot's only copy, so a
+/// manifest that is missing or cannot be read stops the sweep: a read failure never shrinks what is
+/// kept. Anything not shaped like a Chorus blob is left where it is.
 fn sweep_legacy_pool(dir: &BackupDir) -> anyhow::Result<usize> {
     let pool = dir.root.join(BLOB_POOL);
     if !is_plain_dir(&pool) {
@@ -1696,35 +1698,54 @@ fn sweep_legacy_pool(dir: &BackupDir) -> anyhow::Result<usize> {
         }
         match read_manifest_status(&path) {
             Ok((manifest, _)) => named.extend(manifest.blobs.into_iter().map(|blob| blob.hash)),
-            // no manifest, or one no reader accepts: no restore can use what it would name
-            Err(ManifestError::NotFound(_) | ManifestError::Invalid(_)) => {}
+            Err(ManifestError::NotFound(_) | ManifestError::Invalid(_)) => {
+                tracing::warn!(
+                    backup = %path.display(),
+                    "this backup's manifest is missing or unreadable and its attachments may live only in the old shared pool, so the pool was not swept; repair or remove that backup"
+                );
+                return Ok(0);
+            }
             Err(error) => return Err(error.into_anyhow().context(format!("reading {}", path.display()))),
         }
     }
+    let shard = |name: &str| name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
     let mut removed = 0;
+    let mut unknown = false;
     for first in fs::read_dir(&pool)? {
-        let first = first?.path();
-        if !is_plain_dir(&first) {
+        let first = first?;
+        let (first_name, first) = (first.file_name().to_string_lossy().into_owned(), first.path());
+        if !shard(&first_name) || !is_plain_dir(&first) {
+            unknown = true;
             continue;
         }
         for second in fs::read_dir(&first)? {
-            let second = second?.path();
-            if !is_plain_dir(&second) {
+            let second = second?;
+            let (second_name, second) = (second.file_name().to_string_lossy().into_owned(), second.path());
+            if !shard(&second_name) || !is_plain_dir(&second) {
+                unknown = true;
                 continue;
             }
             for file in fs::read_dir(&second)? {
                 let file = file?;
-                if named.contains(file.file_name().to_string_lossy().as_ref()) || !is_plain_file(&file.path()) {
-                    continue;
+                let (name, path) = (file.file_name().to_string_lossy().into_owned(), file.path());
+                let chorus_blob = crate::blobs::valid_hash(&name)
+                    && crate::blobs::blob_shards(&name) == (first_name.as_str(), second_name.as_str())
+                    && is_plain_file(&path);
+                if !chorus_blob {
+                    unknown = true;
+                } else if !named.contains(&name) {
+                    fs::remove_file(&path)?;
+                    removed += 1;
                 }
-                fs::remove_file(file.path())?;
-                removed += 1;
             }
+            // removes only an empty directory
             let _ = fs::remove_dir(&second);
         }
         let _ = fs::remove_dir(&first);
     }
-    if fs::remove_dir(&pool).is_ok() {
+    if unknown {
+        tracing::warn!(pool = %pool.display(), "the old shared attachment pool holds files that are not Chorus attachments; they were left in place, and so is the pool");
+    } else if fs::remove_dir(&pool).is_ok() {
         tracing::info!(pool = %pool.display(), "the old shared attachment pool is empty and was removed");
     }
     Ok(removed)
@@ -2606,5 +2627,81 @@ mod tests {
             #[cfg(target_os = "linux")]
             assert!(leaked_fds().is_empty(), "cycle {i} leaked file descriptors: {:?}", leaked_fds());
         }
+    }
+
+    /// Astra (D7 simplified): the old shared pool may be a kept legacy snapshot's only copy, so a
+    /// truncated or missing manifest stops the sweep instead of shrinking what is kept; restoring
+    /// the manifest makes the snapshot restorable again. Only `blobs/<aa>/<bb>/<sha256>` names are
+    /// ever removed: anything else in the pool stays, and so does the pool.
+    #[test]
+    fn legacy_pool_sweep_fails_closed_on_an_unreadable_manifest_and_keeps_foreign_files() {
+        let root = test_tree("legacy-sweep");
+        let (cfg, conn) = init_server(&root.0);
+        let body = b"attachment only the shared pool holds";
+        let hash = add_blob(&cfg, &conn, body);
+        drop(conn);
+        let backups = cfg.backup_dir();
+
+        // An older build's snapshot: its attachments only in the shared pool beside it.
+        let legacy = create(&cfg, None).unwrap();
+        let pool = backups.join(BLOB_POOL);
+        fs::rename(legacy.join(BLOB_POOL), &pool).unwrap();
+        clear_marker(&legacy).unwrap();
+        let kept = crate::blobs::sharded(&pool, &hash);
+        assert!(kept.is_file());
+        let orphan = crate::blobs::sharded(&pool, &format!("{:x}", Sha256::digest(b"orphan")));
+        fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        fs::write(&orphan, b"orphan").unwrap();
+        // Not Chorus's: a notes file in a shard, a hash in the wrong shard, a suffixed name, a top-level file.
+        let misplaced_hash = format!("{:x}", Sha256::digest(b"misplaced"));
+        assert!(!misplaced_hash.starts_with("0000"));
+        let foreign = [
+            kept.with_file_name("notes.txt"),
+            pool.join("00").join("00").join(&misplaced_hash),
+            kept.with_file_name(format!("{hash}.bak")),
+            pool.join("README"),
+        ];
+        for file in &foreign {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"not a Chorus attachment").unwrap();
+        }
+        let all_there = |orphan_too: bool| {
+            assert!(kept.is_file() && (!orphan_too || orphan.is_file()));
+            for file in &foreign {
+                assert!(file.is_file(), "{} must stay", file.display());
+            }
+        };
+
+        // 1. A truncated, then a missing manifest: nothing in the pool is touched.
+        let manifest = legacy.join(MANIFEST_NAME);
+        let saved = fs::read(&manifest).unwrap();
+        fs::write(&manifest, &saved[..saved.len() / 2]).unwrap();
+        let dir = BackupDir::open(&backups).unwrap();
+        assert_eq!(sweep_legacy_pool(&dir).unwrap(), 0);
+        all_there(true);
+        fs::remove_file(&manifest).unwrap();
+        assert_eq!(sweep_legacy_pool(&dir).unwrap(), 0);
+        all_there(true);
+        drop(dir);
+        fs::write(&manifest, &saved).unwrap();
+        check_restorable(&legacy, &cfg.server.data_dir).unwrap();
+        let restored = root.0.join("restored");
+        restore(&legacy, &restored).unwrap();
+        assert_eq!(fs::read(crate::blobs::sharded(&restored.join(BLOB_POOL), &hash)).unwrap(), body);
+
+        // 2. A readable manifest: only the unnamed Chorus attachment goes.
+        let dir = BackupDir::open(&backups).unwrap();
+        assert_eq!(sweep_legacy_pool(&dir).unwrap(), 1);
+        assert!(!orphan.exists());
+        all_there(false);
+
+        // Once no snapshot names it, the attachment goes too; the foreign files and the pool stay.
+        fs::remove_dir_all(&legacy).unwrap();
+        assert_eq!(sweep_legacy_pool(&dir).unwrap(), 1);
+        assert!(!kept.exists());
+        for file in &foreign {
+            assert!(file.is_file(), "{} must stay", file.display());
+        }
+        assert!(pool.is_dir(), "a pool holding foreign files stays");
     }
 }

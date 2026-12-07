@@ -190,7 +190,9 @@ Each local backup is a **self-contained** directory under `[backup].dir` (defaul
                            blobs/<aa>/<bb>/<sha256> (hard-linked where the filesystem allows)
   pre-migrate-<ms>.db      automatic copy taken before a schema migration (kept 2-deep per install)
   .chorus-restores         append-only JSONL record of restores made from snapshots here
-  blobs/                   legacy shared pool from older builds (swept and removed as legacy snapshots age out)
+  blobs/                   legacy shared pool from older builds (swept and removed as legacy snapshots age out;
+                           a legacy snapshot with a missing or unreadable manifest stops the sweep, and only
+                           blobs/<aa>/<bb>/<sha256> files are removed: anything else there stays, with the pool)
   .staging-*, .deleting-*  in-progress writes or removals; swept immediately on the next lock acquisition
 ```
 
