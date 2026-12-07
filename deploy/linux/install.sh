@@ -225,10 +225,15 @@ systemctl enable -q chorus
 not_running() {
   journalctl -u chorus -n 40 --no-pager >&2 || true
   if [ -d "$OPT/app.old" ]; then
-    warn "the previous program is kept in $OPT/app.old. To go back to it:"
-    note "  systemctl stop chorus && rm -rf $OPT/app && mv $OPT/app.old $OPT/app && systemctl start chorus"
-    note "If the log above says the database was migrated, the previous program cannot open it: the copy"
-    note "taken before migrating is the newest $OPT/backups/pre-migrate-<time>.db (docs/OPS.md section 5)."
+    warn "the previous program is kept in $OPT/app.old. To go back to it (docs/OPS.md section 5):"
+    note "  1. systemctl stop chorus"
+    note "  2. Only if the log above says the database was migrated (the previous program cannot open it):"
+    note "     set it aside WITH its -wal and -shm files (a leftover -wal damages the copy you put back),"
+    note "     then put back the newest copy taken before migrating:"
+    note "     mkdir $OPT/data/migrated-aside && mv $OPT/data/chorus.db* $OPT/data/migrated-aside/"
+    note "     cp -p \$(ls -1 $OPT/backups/pre-migrate-*.db | sort | tail -n 1) $OPT/data/chorus.db"
+    note "     chown chorus:chorus $OPT/data/chorus.db"
+    note "  3. rm -rf $OPT/app && mv $OPT/app.old $OPT/app && systemctl start chorus"
   fi
   fail "$1"
 }

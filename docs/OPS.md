@@ -288,6 +288,14 @@ Three rules govern local backups (D-443, D-466, D-515):
   refuses to migrate. Once a current-schema backup runs, `rotate_pre_migration` keeps the newest 2
   `pre-migrate-*.db` copies per `instance_id` (leaving other installations' copies alone). A database
   migrated by another build (`last_migration` unknown to this binary) is refused.
+- **Going back to the previous program after a migration.** With the service stopped, move the
+  migrated `chorus.db` aside **together with its `chorus.db-wal` and `chorus.db-shm`** (a `-wal` left
+  next to the copy you put back belongs to the migrated database and damages it), copy the newest
+  `pre-migrate-<ms>.db` to `data/chorus.db` (owned by the service user), put the previous program back
+  (`app.old` on Linux) and start it. The deploy-2 rehearsal (2026-12-07) verified this on a 500k-op
+  copy. The previous program cannot restore snapshots a newer build made with their own `blobs/`
+  (it only looks in the shared pool), and its own `backup` may rotate them; take what you need from
+  them before going back.
 - **Errors and health.** Server logs and CLI stderr show the plain reason and configured path so an
   operator can act on them. HTTP `GET /admin/health` stays concise and path-free (`last_backup`,
   `backups_before_restore`, `last_error: "local nightly backup failed"`, and `purge` state).
