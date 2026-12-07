@@ -3564,15 +3564,12 @@ than 30 s leaves `purge_scrub` set in `server_meta`; the next start scrubs befor
   and the unlink loses the file the uploader just promoted. The guard is taken after the commit
   (the rebuild is inside the transaction) and released before the scrub.
 - **Purge finishers are serialized by their own lock, never the upload lock** (`.purge-finish.lock`,
-  `blobs::PurgeFinishGuard`; fix after the D7 merge). D7 round 16 (D-496) needed one finisher per
-  record at a time, so a second cannot re-queue pool work from a record the first already cleared
-  (after which a pool switch is allowed); it took the exclusive *upload* lock for the whole finish,
-  and since every upload holds that lock shared for its whole request, every purge - even of one
-  message without attachments - then waited for any upload in flight
-  (`an_op_purge_does_not_take_the_upload_purge_lock`). The finisher lock is taken first, the
-  record is re-read and its pool copies re-queued in one IMMEDIATE transaction, the upload lock is
-  taken exclusively only around the file phase when the record has files, and the finisher lock is
-  released once the record is deleted, before the scrub.
+  `blobs::PurgeFinishGuard`). The finisher lock ensures two callers finishing the same committed
+  `purge_pending` record cannot replay a phase (or audit line) the first already finished, without
+  making attachment-free purges wait on in-flight uploads (`an_op_purge_does_not_take_the_upload_purge_lock`).
+  The upload lock is taken exclusively only around the file phase when the record has files, and the
+  finisher lock is released once the record is deleted, before the scrub. (D-515 removed the old
+  shared-pool re-queueing that originally motivated the lock.)
 - **A scrub must clear only the marker it captured before `VACUUM`.** A later purge can
   commit after the earlier scrub's `VACUUM` and have its WAL checkpointed by that scrub.
   Each rewrite now records its purge generation in `purge_scrub` in the same commit. The
@@ -4835,4 +4832,26 @@ over a newer one. So the keyring now writes through the fenced writer:
 This matches ENCRYPTION §4.10's later design, where the keyring entries are vault records in the
 same database written only by the tab holding the `chorus-active` lock. Nothing in the app calls the
 keyring yet (E3 wires it), so no stored data moves.
+
+## D7 local backups simplified (D-515 to D-517, 2026-12-07)
+
+Replaced D7's shared `backups/blobs/` pool, origin-scoped `purge_pool_owed*` tickets, versioned
+enrollment / `(st_dev, st_ino)` pinning, `.retiring-*` permanent fencing, `.capture-order` epoch
+allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/held.rs`, `PinnedDir`,
+`HeldDir`) with self-contained snapshots:
+
+- Each snapshot `chorus-<stamp>-<hex>/` holds its own `chorus.db` (`VACUUM INTO`), `manifest.json`
+  (format 1), `verified.json`, and `blobs/<aa>/<bb>/<sha256>` hard-linked from the newest verified
+  snapshot or legacy `<backup_dir>/blobs/` when hash-verified (falling back to copying from live
+  `data/blobs/` on `EXDEV`/`EMLINK`/unsupported or corruption).
+- One exclusive lock `.chorus-backup.lock` serializes mutating backup operations and immediately
+  sweeps crashed `.staging-*` / `.deleting-*` entries and obsolete integration-era protocol files.
+- One JSON marker `.chorus-backups` (`{"format":1,"pool_id":"..."}`) is auto-created for empty
+  folders and unmarked legacy Chorus folders (such as `ns2`'s `cff36c05` layout with `chorus-*`,
+  `pre-migrate-*.db`, `blobs/`, and hand-made `pre-deploy1-*` left untouched).
+- `private_fs` keeps owner-only permissions (`0700`/`0600` Unix, protected owner-only ACL Windows),
+  world-writable directory refusal, and `Scratch` RAII (D-424, D-517).
+- `deploy/linux/install.sh` keeps `app.old` until `chorus.service` is active and `/api/v1/server`
+  returns 200, then removes it (printing rollback steps on failure).
+
 
