@@ -21,16 +21,30 @@ use crate::{ingest, oplog};
 /// Server projection-rules version stamped in `server_meta` (`projection_version`).
 ///
 /// **Bump this constant whenever projection output changes for the same op log** (new or
-/// changed projection columns, `clocks` metadata, derived tables, or FTS indexing). On startup,
-/// `open_and_migrate` checks the stored version (`0` when absent) and, if it is lower than
-/// [`PROJECTION_VERSION`], automatically rebuilds projections via [`rebuild_swap`] before serving
-/// so upgraded databases stay in sync with `backup::verify_rebuild`.
+/// changed projection columns, `clocks` metadata, derived tables, or FTS indexing), and update the
+/// pinned golden digest in `tests::projection_rules_golden_digest_matches_pinned_version`. On
+/// startup (or `chorus-server rebuild`), `open_and_migrate` checks the stored version (`0` when
+/// absent) and, if it is lower than [`PROJECTION_VERSION`], takes a `pre-migrate-*.db` copy and
+/// automatically rebuilds projections via [`rebuild_swap`] before serving so upgraded databases
+/// stay in sync with `backup::verify_rebuild`.
+///
+/// Cost: a bump runs a `VACUUM INTO` copy plus [`rebuild_swap`] (~34.5 s rebuild + ~64 s copy
+/// for 500k ops on Windows) on the first server start after upgrading. Restoring a snapshot taken
+/// before a bump (`projection_version < PROJECTION_VERSION`) rebuilds the staged copy under
+/// current rules instead of comparing against old-rule projections.
 ///
 /// - `0` (absent in `server_meta`): projections built before `projection_version` existed (e.g.
 ///   rows missing `clocks.created_by_account_id`, or older `front_daily` / `message.poll` / FTS).
 /// - `1`: current `project.rs` projection rules.
 pub const PROJECTION_VERSION: u32 = 1;
 pub const PROJECTION_VERSION_KEY: &str = "projection_version";
+pub const NEEDS_REBUILD_MESSAGE: &str =
+    "this database needs a one-time rebuild: start the server once, or stop it and run `chorus-server rebuild`";
+/// Pinned `(PROJECTION_VERSION, golden_digest)` checked by
+/// `tests::projection_rules_golden_digest_matches_pinned_version`. Bump [`PROJECTION_VERSION`] and
+/// update this constant together whenever projection rules change for the same op log.
+#[cfg(test)]
+const PROJECTION_GOLDEN_PIN: (u32, &str) = (1, "b4728ea06fbb231af71f466ce81dad6518d861a949af733e691b2fd0b336c7ee");
 
 /// Read the stored projection-rules version from `server_meta` (`0` when absent).
 pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -40,6 +54,12 @@ pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
 /// Record [`PROJECTION_VERSION`] in `server_meta` as the version the stored projections match.
 pub fn record_projection_version(conn: &Connection) -> anyhow::Result<()> {
     crate::db::set_meta(conn, PROJECTION_VERSION_KEY, &PROJECTION_VERSION.to_string())
+}
+
+/// Refuse non-server commands when stored projections predate [`PROJECTION_VERSION`] (M1).
+pub fn ensure_current_projection_version(conn: &Connection) -> anyhow::Result<()> {
+    anyhow::ensure!(projection_version(conn)? >= PROJECTION_VERSION, "{NEEDS_REBUILD_MESSAGE}");
+    Ok(())
 }
 
 /// Re-project everything `o` touches. Runs inside the ingest transaction.
@@ -1974,6 +1994,57 @@ pub fn set_aside_path(path: &std::path::Path) -> std::path::PathBuf {
     path.with_extension("db.before-rebuild")
 }
 
+fn db_parent_dir(path: &std::path::Path) -> &std::path::Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."))
+}
+
+fn archive_leftover_aside(path: &std::path::Path, aside: &std::path::Path, check: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        check == "ok",
+        "{} failed quick_check ({check}); the previous database is at {}",
+        path.display(),
+        aside.display()
+    );
+    let stamp = u64::try_from(crate::now_ms()).unwrap_or(0);
+    let kept = (0..128u64)
+        .map(|n| {
+            let suffix = if n == 0 { format!("{stamp}") } else { format!("{stamp}-{n}") };
+            std::path::PathBuf::from(format!("{}-{suffix}", aside.display()))
+        })
+        .find(|candidate| std::fs::symlink_metadata(candidate).is_err())
+        .ok_or_else(|| anyhow::anyhow!("no free timestamped name for leftover {}", aside.display()))?;
+    std::fs::rename(aside, &kept)?;
+    crate::private_fs::sync_dir(db_parent_dir(path))?;
+    tracing::warn!(
+        kept = %kept.display(),
+        "an earlier rebuild was interrupted after swapping; kept the previous database aside"
+    );
+    Ok(())
+}
+
+/// Handle a `chorus.db.before-rebuild` file left by an interrupted [`rebuild_swap`]:
+/// - if `path` is missing, put `aside` back in place;
+/// - if both exist, check `path` (`PRAGMA quick_check`) and keep `aside` under a timestamped name,
+///   logging once so it never blocks startup or future rebuilds.
+///
+/// Only callers holding `.server.lock` (or holding `path` exclusively) may run this.
+pub fn recover_set_aside(path: &std::path::Path) -> anyhow::Result<()> {
+    let aside = set_aside_path(path);
+    if !aside.exists() {
+        return Ok(());
+    }
+    if !path.exists() {
+        std::fs::rename(&aside, path)?;
+        crate::private_fs::sync_dir(db_parent_dir(path))?;
+        tracing::warn!("put back the database an interrupted rebuild had set aside");
+        return Ok(());
+    }
+    let conn = crate::db::open(path)?;
+    let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    drop(conn);
+    archive_leftover_aside(path, &aside, &check)
+}
+
 /// Rebuild the database file at `path` with the server stopped (`chorus-server rebuild`,
 /// R19): the projections are built in a fresh file with no journal and no syncing, checked,
 /// then swapped in — so no WAL of every projected row is written and committed (that commit
@@ -1991,12 +2062,15 @@ pub fn rebuild_swap_timed(
     use anyhow::{Context, ensure};
     let fresh = path.with_extension("db.rebuild");
     let aside = set_aside_path(path);
-    ensure!(
-        !aside.exists(),
-        "{} exists: an earlier rebuild was interrupted; start the server once (it puts it back) or move it",
-        aside.display()
-    );
-    for stale in [fresh.clone(), fresh.with_extension("rebuild-journal")] {
+    if !path.exists() && aside.exists() {
+        recover_set_aside(path)?;
+    }
+    for stale in [
+        fresh.clone(),
+        fresh.with_extension("rebuild-journal"),
+        std::path::PathBuf::from(format!("{}-wal", fresh.display())),
+        std::path::PathBuf::from(format!("{}-shm", fresh.display())),
+    ] {
         let _ = std::fs::remove_file(stale);
     }
     // the source, locked for the whole run: an idle connection elsewhere (a running server)
@@ -2005,6 +2079,10 @@ pub fn rebuild_swap_timed(
     src.execute_batch("PRAGMA busy_timeout = 0; PRAGMA main.locking_mode = EXCLUSIVE")?;
     src.execute_batch("BEGIN EXCLUSIVE; COMMIT")
         .map_err(|_| anyhow::anyhow!("the database is in use (is the server running?); stop it first"))?;
+    if aside.exists() {
+        let check: String = src.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        archive_leftover_aside(path, &aside, &check)?;
+    }
     // the fresh file gets this build's schema, so the source must have it too
     ensure!(crate::db::pending_migrations(&src)? == 0, "the database needs migrating first (start the server once)");
     // fold the WAL into the file, so the old file is complete on its own while it waits aside
@@ -2103,20 +2181,50 @@ pub fn rebuild_swap_timed(
             out.execute_batch("PRAGMA locking_mode = NORMAL")?;
             let mode: String = out.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
             ensure!(mode.eq_ignore_ascii_case("wal"), "couldn't switch the rebuilt database to WAL ({mode})");
+            drop(out);
+            let fresh_wal = std::path::PathBuf::from(format!("{}-wal", fresh.display()));
+            if std::fs::metadata(&fresh_wal).is_ok_and(|m| m.len() > 0) {
+                let ckpt = Connection::open(&fresh)?;
+                ckpt.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            }
+            for ext in ["-wal", "-shm"] {
+                let side = std::path::PathBuf::from(format!("{}{ext}", fresh.display()));
+                if let Ok(meta) = std::fs::metadata(&side) {
+                    ensure!(
+                        ext != "-wal" || meta.len() == 0,
+                        "rebuilt database kept an uncheckpointed WAL ({} bytes)",
+                        meta.len()
+                    );
+                    std::fs::remove_file(&side)?;
+                }
+            }
+            // M2: sync the new database file before the swap so a power loss after rename cannot
+            // leave a truncated or partially written chorus.db with the old copy gone.
+            std::fs::OpenOptions::new().read(true).write(true).open(&fresh)?.sync_all()?;
             n
         };
         Ok(n)
     })(&mut src);
     drop(src);
+    let remove_fresh = || {
+        for stale in [
+            fresh.clone(),
+            fresh.with_extension("rebuild-journal"),
+            std::path::PathBuf::from(format!("{}-wal", fresh.display())),
+            std::path::PathBuf::from(format!("{}-shm", fresh.display())),
+        ] {
+            let _ = std::fs::remove_file(stale);
+        }
+    };
     let n = match result {
         Ok(n) => n,
         Err(e) => {
-            let _ = std::fs::remove_file(&fresh);
+            remove_fresh();
             return Err(e);
         }
     };
-    // swap: the old file aside, the new one in, then the old one gone (renaming over an existing
-    // file fails on Windows; an interruption here is undone at the next start, see lib.rs)
+    // swap: the old file aside, the new one in, then the directory synced, then the old one gone
+    // (renaming over an existing file fails on Windows; an interruption here is handled at the next start)
     let t = std::time::Instant::now();
     // the old file's WAL must not outlive it: under the same name, SQLite would replay it into
     // the new file. It was checkpointed and truncated above; anything in it now is a writer
@@ -2125,7 +2233,7 @@ pub fn rebuild_swap_timed(
         let side = std::path::PathBuf::from(format!("{}{ext}", path.display()));
         if let Ok(meta) = std::fs::metadata(&side) {
             if ext == "-wal" && meta.len() > 0 {
-                let _ = std::fs::remove_file(&fresh);
+                remove_fresh();
                 anyhow::bail!(
                     "{} was written to during the rebuild; nothing was changed, run it again with the server stopped",
                     path.display()
@@ -2139,6 +2247,7 @@ pub fn rebuild_swap_timed(
         std::fs::rename(&aside, path)?;
         return Err(e).context("putting the rebuilt database in place");
     }
+    crate::private_fs::sync_dir(db_parent_dir(path))?;
     std::fs::remove_file(&aside)?;
     time("(swap)", t.elapsed());
     Ok(n)
@@ -2500,5 +2609,178 @@ mod tests {
         c.execute("DELETE FROM server_meta WHERE key = ?1", [&lost]).unwrap();
         let error = ensure_copied_rows_kept(&c, &counts, &keys).expect_err("a lost server_meta row must fail the swap");
         assert!(error.to_string().contains(&format!("server_meta lost the row {lost:?}")), "{error}");
+    }
+
+    fn feed_sql_val(h: &mut sha2::Sha256, v: rusqlite::types::ValueRef<'_>) {
+        use sha2::Digest;
+        match v {
+            rusqlite::types::ValueRef::Null => h.update([0]),
+            rusqlite::types::ValueRef::Integer(i) => {
+                h.update([1]);
+                h.update(i.to_le_bytes());
+            }
+            rusqlite::types::ValueRef::Real(f) => {
+                h.update([2]);
+                h.update(f.to_bits().to_le_bytes());
+            }
+            rusqlite::types::ValueRef::Text(s) => {
+                h.update([3]);
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s);
+            }
+            rusqlite::types::ValueRef::Blob(b) => {
+                h.update([4]);
+                h.update((b.len() as u64).to_le_bytes());
+                h.update(b);
+            }
+        }
+    }
+
+    #[test]
+    fn projection_rules_golden_digest_matches_pinned_version() {
+        use sha2::Digest;
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        let now = 1_790_000_000_000i64;
+        let acct = chorus_core::id::new_id(now as u64, [1; 10]);
+        let mem = chorus_core::id::new_id(now as u64, [2; 10]);
+        let space = chorus_core::id::new_id(now as u64, [3; 10]);
+        let chan = chorus_core::id::new_id(now as u64, [4; 10]);
+        let msg = chorus_core::id::new_id(now as u64, [5; 10]);
+        let post = chorus_core::id::new_id(now as u64, [6; 10]);
+        let sw = chorus_core::id::new_id(now as u64, [7; 10]);
+        let acct_scope = format!("account:{acct}");
+        let space_scope = format!("space:{space}");
+        c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'golden', 0)", [&acct])
+            .unwrap();
+        ingest::grant(&c, &acct, &acct_scope).unwrap();
+        ingest::grant(&c, &acct, &space_scope).unwrap();
+
+        let mut step = 0i64;
+        let mut add = |kind: &str, scope: &str, id: Option<&str>, payload: Value| {
+            step += 1;
+            ingest::server_op(&c, &acct, kind, scope, id, payload, now + step * 1000).unwrap();
+        };
+        add("system.set", &acct_scope, Some(&acct), serde_json::json!({"name": "Golden System"}));
+        add("member.create", &acct_scope, Some(&mem), serde_json::json!({"name": "River", "color": "#112233"}));
+        add("space.create", &space_scope, Some(&space), serde_json::json!({"kind": "internal", "name": "Home"}));
+        add(
+            "channel.create",
+            &space_scope,
+            Some(&chan),
+            serde_json::json!({"space_id": space, "kind": "text", "name": "general"}),
+        );
+        add(
+            "message.send",
+            &space_scope,
+            Some(&msg),
+            serde_json::json!({"channel_id": chan, "authors": [mem], "text": "hello golden world", "entities": []}),
+        );
+        add(
+            "message.edit",
+            &space_scope,
+            Some(&msg),
+            serde_json::json!({"message_id": msg, "text": "hello golden world!", "entities": []}),
+        );
+        add(
+            "message.react",
+            &space_scope,
+            None,
+            serde_json::json!({"message_id": msg, "member_id": mem, "emoji": "✨"}),
+        );
+        add(
+            "post.create",
+            &acct_scope,
+            Some(&post),
+            serde_json::json!({"authors": [mem], "text": "first journal entry", "entities": []}),
+        );
+        add(
+            "post.edit",
+            &acct_scope,
+            Some(&post),
+            serde_json::json!({"post_id": post, "text": "edited journal entry", "entities": []}),
+        );
+        add("front.switch", &acct_scope, Some(&sw), serde_json::json!({"members": [mem], "mode": "replace"}));
+        add("pref.set", &acct_scope, None, serde_json::json!({"key": "theme", "value": "dark"}));
+
+        rebuild(&mut c).unwrap();
+
+        let mut hasher = sha2::Sha256::new();
+        for table in DERIVED {
+            let cols = match *table {
+                "front_daily" | "scope_digest" | "identity_cache" => continue,
+                "space" => crate::backup::SPACE_AUTHORITATIVE_COLS,
+                "front_review" => "id, account_id, switch_a, switch_b, resolution, resolved_at",
+                "read_state" => "channel_id, account_id, reader_member_id, last_read_message_id, last_read_message_at",
+                _ => "*",
+            };
+            hasher.update(table.as_bytes());
+            hasher.update([0xff]);
+            let mut stmt = c.prepare(&format!("SELECT {cols} FROM \"{table}\"")).unwrap();
+            let col_count = stmt.column_count();
+            let mut rows = stmt.query([]).unwrap();
+            let mut row_hashes: Vec<[u8; 32]> = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                let mut rh = sha2::Sha256::new();
+                for col in 0..col_count {
+                    feed_sql_val(&mut rh, row.get_ref(col).unwrap());
+                }
+                row_hashes.push(rh.finalize().into());
+            }
+            row_hashes.sort();
+            for rh in row_hashes {
+                hasher.update(rh);
+            }
+        }
+        for fts in ["message_fts", "post_fts"] {
+            hasher.update(fts.as_bytes());
+            let mut stmt = c.prepare(&format!("SELECT rowid, * FROM \"{fts}\" ORDER BY rowid")).unwrap();
+            let col_count = stmt.column_count();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for col in 0..col_count {
+                    feed_sql_val(&mut hasher, row.get_ref(col).unwrap());
+                }
+            }
+        }
+        let digest = crate::hex(&hasher.finalize());
+        assert_eq!(
+            (PROJECTION_VERSION, digest.as_str()),
+            PROJECTION_GOLDEN_PIN,
+            "projection output or PROJECTION_VERSION changed (got version={PROJECTION_VERSION}, digest={digest}): \
+             bump PROJECTION_VERSION and update PROJECTION_GOLDEN_PIN"
+        );
+    }
+
+    #[test]
+    fn rebuild_swap_leaves_no_wal_or_aside_files() {
+        let target =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("proj-swap-clean-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let db_path = root.0.join("chorus.db");
+        {
+            let mut c = crate::db::open(&db_path).unwrap();
+            crate::db::migrate(&mut c).unwrap();
+        }
+        // Leftover aside file alongside an existing valid DB must not block rebuild_swap.
+        let aside = set_aside_path(&db_path);
+        std::fs::copy(&db_path, &aside).unwrap();
+
+        rebuild_swap(&db_path).unwrap();
+        assert!(!aside.exists(), "chorus.db.before-rebuild must not remain after rebuild_swap");
+        assert!(!db_path.with_extension("db.rebuild").exists(), "fresh file must not remain");
+        for ext in ["-wal", "-shm"] {
+            assert!(
+                !std::path::PathBuf::from(format!("{}{ext}", db_path.with_extension("db.rebuild").display())).exists(),
+                "no fresh{ext} left behind"
+            );
+        }
+        let kept: Vec<_> = std::fs::read_dir(&root.0)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("chorus.db.before-rebuild-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "leftover aside was archived with a timestamp: {kept:?}");
     }
 }

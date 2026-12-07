@@ -8,7 +8,7 @@ async fn health_requires_admin_session_and_reports_live_counts() {
     let mut cfg = Config::default();
     cfg.server.data_dir = common::http_test_dir("health-http-test");
     let test_dir = cfg.server.data_dir.clone();
-    let conn = chorus_server::open_and_migrate(&cfg).unwrap();
+    let conn = chorus_server::open_for_cli(&cfg).unwrap();
     let now = chorus_server::now_ms();
     for (id, admin) in [("owner", true), ("friend", false)] {
         conn.execute("INSERT INTO account(id,kind,is_admin,created_at) VALUES (?1,'person',?2,0)", params![id, admin])
@@ -110,7 +110,7 @@ async fn restore_window_shows_in_health_and_closes_for_admins_only() {
     let mut cfg = Config::default();
     cfg.server.data_dir = common::http_test_dir("health-restore-test");
     let test_dir = cfg.server.data_dir.clone();
-    let conn = chorus_server::open_and_migrate(&cfg).unwrap();
+    let conn = chorus_server::open_for_cli(&cfg).unwrap();
     let now = chorus_server::now_ms();
     for (id, admin) in [("owner", true), ("friend", false)] {
         conn.execute(
@@ -207,7 +207,7 @@ async fn failed_local_backup_logs_plain_reason_while_health_stays_short_and_path
     let missing_err = format!("{:#}", chorus_server::backup::create(&cfg, None).unwrap_err());
     assert!(missing_err.contains("does not exist") && missing_err.contains(marker), "{missing_err}");
 
-    let conn = chorus_server::open_and_migrate(&cfg).unwrap();
+    let conn = chorus_server::open_for_cli(&cfg).unwrap();
     let hash = "ab".repeat(32);
     conn.execute(
         "INSERT INTO blob(hash, size, mime, stored_at, uploaded_by, is_complete) VALUES (?1, 4, 'text/plain', 0, 'u', 1)",

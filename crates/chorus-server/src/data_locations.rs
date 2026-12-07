@@ -835,9 +835,6 @@ fn old_data_dir(cfg: &Config) -> PathBuf {
 fn rebuild_files(cfg: &Config) -> PathBuf {
     cfg.db_path().with_extension("db.rebuild")
 }
-fn set_aside(cfg: &Config) -> PathBuf {
-    crate::project::set_aside_path(&cfg.db_path())
-}
 
 const NOT_KEPT: &str = "a copy made for its account on request; asked for again after a restore";
 const BEFORE: &str =
@@ -930,9 +927,11 @@ pub const FILES: &[Location] = &[
     },
     Location {
         name: "database set aside by a rebuild",
-        path: Some(set_aside),
-        shape: Shape::File(&[]),
-        erase: FileErase::OutOfReach("put back (or removed) before the server or a purge opens the database"),
+        path: Some(rotation_work),
+        shape: Shape::Named("chorus.db.before-rebuild"),
+        erase: FileErase::OutOfReach(
+            "put back (or kept aside as `chorus.db.before-rebuild-<ms>`) before the server or a purge opens the database",
+        ),
         backup: InBackup::No("temporary"),
     },
     Location {
@@ -1748,6 +1747,10 @@ mod tests {
         {
             assert!(!parked.covers(&cfg, &cfg.backup_dir().join(name)), "{name}");
         }
+
+        let set_aside = find("database set aside by a rebuild");
+        assert!(set_aside.covers(&cfg, &cfg.server.data_dir.join("chorus.db.before-rebuild")));
+        assert!(set_aside.covers(&cfg, &cfg.server.data_dir.join("chorus.db.before-rebuild-1790000000000")));
     }
 
     /// Astra R2-7: the recovery scratch and the installer's import staging hold a full plaintext

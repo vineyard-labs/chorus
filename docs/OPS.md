@@ -283,17 +283,25 @@ Three rules govern local backups (D-443, D-466, D-515):
   writable, and atomically publishes `--into` (never overwriting an existing destination). Copies from
   before a restore stay on disk until you delete them; `/admin/health` reports how many in
   `backups_before_restore`.
-- **Pre-migration copies.** Before every schema migration, Chorus takes a `VACUUM INTO` copy into
+- **Pre-migration copies.** Before every schema migration or automatic projection rebuild
+  (`project::PROJECTION_VERSION`), Chorus takes a `VACUUM INTO` copy into
   `.staging-pre-migrate-<ms>.db` and renames it to `pre-migrate-<ms>.db`. If this copy fails, Chorus
-  refuses to migrate. Once a current-schema backup runs, `rotate_pre_migration` keeps the newest 2
+  refuses to migrate or rebuild. Once a current-schema backup runs, `rotate_pre_migration` keeps the newest 2
   `pre-migrate-*.db` copies per `instance_id` (leaving other installations' copies alone). A database
   migrated by another build (`last_migration` unknown to this binary) is refused.
-- **Going back to the previous program after a migration.** With the service stopped, move the
-  migrated `chorus.db` aside **together with its `chorus.db-wal` and `chorus.db-shm`** (a `-wal` left
-  next to the copy you put back belongs to the migrated database and damages it), copy the newest
+- **Going back to the previous program after a migration or projection rebuild.** With the service stopped, move the
+  migrated/rebuilt `chorus.db` aside **together with its `chorus.db-wal` and `chorus.db-shm`** (a `-wal` left
+  next to the copy you put back belongs to the newer database and damages it), copy the newest
   `pre-migrate-<ms>.db` to `data/chorus.db` (owned by the service user), put the previous program back
   (`app.old` on Linux) and start it. The deploy-2 rehearsal (2026-12-07) verified this on a 500k-op
-  copy. The previous program cannot restore snapshots a newer build made with their own `blobs/`
+  copy. If you roll back without restoring `pre-migrate-<ms>.db` (e.g. when no migration ran and you
+  keep the live `chorus.db`), `server_meta.projection_version` keeps the newer stamp (such as `1`)
+  over any old-style rows the older build projects afterwards: on a later upgrade to a higher
+  `PROJECTION_VERSION` it rebuilds automatically anyway, whereas re-upgrading to the same
+  `PROJECTION_VERSION` skips the rebuild (which matters if the older build projected ops whose rules
+  changed, because nightly backups will refuse with `projection mismatch after rebuild`). To force a
+  rebuild after rolling back, stop the server and run `chorus-server rebuild` (or delete
+  `projection_version` from `server_meta` before starting the newer server). The previous program cannot restore snapshots a newer build made with their own `blobs/`
   (it only looks in the shared pool), and its own `backup` may rotate them; take what you need from
   them before going back.
 - **Errors and health.** Server logs and CLI stderr show the plain reason and configured path so an

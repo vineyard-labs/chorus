@@ -48,6 +48,19 @@ impl ServerLock {
         file.lock()?;
         Ok(Self { _file: file })
     }
+
+    /// Try to hold `.server.lock` without blocking, for offline operator commands like `rebuild`
+    /// that must exclude both `serve` and concurrent rebuilds.
+    pub fn try_hold(cfg: &Config) -> anyhow::Result<Self> {
+        let file = open(cfg)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => {
+                anyhow::bail!("the database is in use (is the server running?); stop it first")
+            }
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
 }
 
 /// Is a server holding the lock? A non-blocking exclusive try answers both a shared and an

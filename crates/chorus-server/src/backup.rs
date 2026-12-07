@@ -1216,13 +1216,23 @@ fn stage(
     db::migrate(&mut conn).map_err(|error| {
         StageFailure::after_checksum("the snapshot's database could not be migrated to this version", error)
     })?;
-    verify_rebuild(&database).map_err(|error| {
-        if error.chain().any(|cause| cause.is::<ProjectionMismatch>()) {
-            StageFailure::Defect(error)
-        } else {
-            StageFailure::after_checksum("the snapshot's database could not be rebuilt and compared", error)
-        }
-    })?;
+    let snap_proj = crate::project::projection_version(&conn)
+        .map_err(|error| StageFailure::after_checksum("the snapshot's projection version could not be read", error))?;
+    if snap_proj < crate::project::PROJECTION_VERSION {
+        // M3: a snapshot taken before a PROJECTION_VERSION bump used older projection rules, so
+        // comparing against this build's rebuild would fail and clear its verified.json. Rebuild
+        // the private staged copy instead of comparing.
+        crate::project::rebuild(&mut conn)
+            .map_err(|error| StageFailure::after_checksum("the snapshot's database could not be rebuilt", error))?;
+    } else {
+        verify_rebuild(&database).map_err(|error| {
+            if error.chain().any(|cause| cause.is::<ProjectionMismatch>()) {
+                StageFailure::Defect(error)
+            } else {
+                StageFailure::after_checksum("the snapshot's database could not be rebuilt and compared", error)
+            }
+        })?;
+    }
     let restored = (|| -> anyhow::Result<Restored> {
         let epoch = db::meta(&conn, "epoch")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) + 1;
         db::set_meta(&conn, "epoch", &epoch.to_string())?;
@@ -2037,7 +2047,8 @@ mod tests {
         cfg.server.data_dir = root.join("data");
         cfg.backup.dir = Some(root.join("backups"));
         fs::create_dir_all(&cfg.server.data_dir).unwrap();
-        let conn = crate::open_and_migrate(&cfg).unwrap();
+        let lock = crate::server_lock::ServerLock::hold(&cfg).unwrap();
+        let conn = crate::open_for_server(&cfg, &lock).unwrap();
         conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('alice','person','alice',0)", []).unwrap();
         (cfg, conn)
     }
@@ -2480,14 +2491,17 @@ mod tests {
         // Foreign non-empty backup dir -> capture_pre_migration fails -> open_and_migrate refuses!
         fs::create_dir_all(cfg.backup_dir()).unwrap();
         fs::write(cfg.backup_dir().join("foreign.txt"), b"do not touch").unwrap();
-        assert!(crate::open_and_migrate(&cfg).is_err(), "migration must refuse when pre-migration backup fails");
+        let lock = crate::server_lock::ServerLock::hold(&cfg).unwrap();
+        assert!(crate::open_for_server(&cfg, &lock).is_err(), "migration must refuse when pre-migration backup fails");
+        drop(lock);
         let check = db::open(&cfg.db_path()).unwrap();
         assert_eq!(db::schema_version(&check).unwrap(), old_ver, "database was not migrated");
         drop(check);
 
         // Now switch to an empty backup dir: migration succeeds and writes a pre-migrate copy.
         fs::remove_file(cfg.backup_dir().join("foreign.txt")).unwrap();
-        let conn = crate::open_and_migrate(&cfg).unwrap();
+        let lock = crate::server_lock::ServerLock::hold(&cfg).unwrap();
+        let conn = crate::open_for_server(&cfg, &lock).unwrap();
         assert_eq!(db::schema_version(&conn).unwrap(), db::MIGRATIONS.len());
 
         // Add 3 more copies for inst-ours and 1 copy for another installation.
@@ -2869,5 +2883,61 @@ mod tests {
         let error = check_restorable(&snap, &cfg.server.data_dir).unwrap_err();
         assert!(format!("{error:#}").contains("projection mismatch after rebuild"), "{error:#}");
         assert!(!snap.join(VERIFIED).exists(), "a projection mismatch must remove verified.json");
+    }
+
+    /// D7 M3: a snapshot taken before a `PROJECTION_VERSION` bump (or with no `projection_version`
+    /// key) used older projection rules, so comparing it against this build's rules would fail and
+    /// clear its `verified.json`. Staging rebuilds it under current rules instead of comparing, so
+    /// both `check_restorable` and `restore` succeed and heal the restored database.
+    #[test]
+    fn pre_bump_snapshot_rebuilds_on_restore_and_keeps_verified_json() {
+        let root = test_tree("pre-bump-restore");
+        let (cfg, conn) = init_server(&root.0);
+        let now = 1_790_000_000_000i64;
+        let space = chorus_core::id::new_id(now as u64, [7; 10]);
+        let scope = format!("space:{space}");
+        crate::ingest::grant(&conn, "alice", "account:alice").unwrap();
+        crate::ingest::grant(&conn, "alice", &scope).unwrap();
+        crate::ingest::server_op(
+            &conn,
+            "alice",
+            "space.create",
+            &scope,
+            Some(&space),
+            serde_json::json!({"kind": "internal", "name": "Home"}),
+            now,
+        )
+        .unwrap();
+        drop(conn);
+
+        let snap = create(&cfg, None).unwrap();
+        {
+            let copy = db::open(&snap.join(DATABASE_NAME)).unwrap();
+            let raw_clocks: String =
+                copy.query_row("SELECT clocks FROM space WHERE id = ?1", [&space], |r| r.get(0)).unwrap();
+            let mut clocks: serde_json::Value = serde_json::from_str(&raw_clocks).unwrap();
+            assert!(clocks.as_object_mut().unwrap().remove("created_by_account_id").is_some());
+            copy.execute("UPDATE space SET clocks = ?1 WHERE id = ?2", [clocks.to_string(), space.clone()]).unwrap();
+            copy.execute("DELETE FROM server_meta WHERE key = ?1", [crate::project::PROJECTION_VERSION_KEY]).unwrap();
+        }
+        let path = snap.join(MANIFEST_NAME);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest["database_sha256"] = serde_json::Value::String(digest(&snap.join(DATABASE_NAME)).unwrap().0);
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let (_, checked) = read_manifest_status(&snap).map_err(ManifestError::into_anyhow).unwrap();
+        write_marker(&snap, &checked).unwrap();
+        assert!(is_verified(&snap));
+
+        check_restorable(&snap, &cfg.server.data_dir).expect("pre-bump snapshot must still verify");
+        assert!(snap.join(VERIFIED).is_file(), "verified.json must stay intact for pre-bump snapshots");
+
+        let restored = root.0.join("restored");
+        restore(&snap, &restored).expect("pre-bump snapshot must restore");
+        let restored_conn = db::open(&restored.join(DATABASE_NAME)).unwrap();
+        assert_eq!(crate::project::projection_version(&restored_conn).unwrap(), crate::project::PROJECTION_VERSION);
+        let rebuilt_clocks: String =
+            restored_conn.query_row("SELECT clocks FROM space WHERE id = ?1", [&space], |r| r.get(0)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&rebuilt_clocks).unwrap();
+        assert!(json.get("created_by_account_id").is_some(), "restore healed clocks: {json}");
     }
 }

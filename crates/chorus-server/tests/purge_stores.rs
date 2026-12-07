@@ -206,7 +206,7 @@ fn world() -> World {
     fs::create_dir_all(root.join("scratch")).unwrap();
     let mut cfg = Config::default();
     cfg.server.data_dir = data.clone();
-    let c = chorus_server::open_and_migrate(&cfg).unwrap();
+    let c = chorus_server::open_for_cli(&cfg).unwrap();
     // D-466: keys a build that uploaded offsite backups could have left behind. Every purge kind
     // clears them (they describe copies of what a purge erases), so the matrix below proves that
     // rule runs; they carry no marker of their own.
@@ -638,7 +638,8 @@ fn backups_and_pre_migration_snapshots_carry_no_free_pages() {
         .unwrap()
             == 1
     };
-    let conn = chorus_server::open_and_migrate(&cfg).unwrap();
+    let lock = chorus_server::server_lock::ServerLock::hold(&cfg).unwrap();
+    let conn = chorus_server::open_for_server(&cfg, &lock).unwrap();
     assert!(index(&conn), "migrated");
     drop(conn);
     // the backup root also holds the owner-only blob pool D7's `prepare_private_root` makes
@@ -3019,7 +3020,9 @@ fn every_file_the_server_writes_is_registered() {
     // (round 3 finding 8: a rewound version with the latest name is another build's database)
     db::set_meta(&w.c, "schema_version", &(len - 1).to_string()).unwrap();
     db::set_meta(&w.c, "last_migration", db::MIGRATIONS[len - 2].0).unwrap();
-    drop(chorus_server::open_and_migrate(&w.cfg).unwrap());
+    let lock = chorus_server::server_lock::ServerLock::hold(&w.cfg).unwrap();
+    drop(chorus_server::open_for_server(&w.cfg, &lock).unwrap());
+    drop(lock);
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
@@ -3061,7 +3064,9 @@ fn integration_era_purge_pending_and_obsolete_pool_meta_clear_cleanly() {
     ] {
         db::set_meta(&w.c, k, v).unwrap();
     }
-    drop(chorus_server::open_and_migrate(&w.cfg).unwrap());
+    let lock = chorus_server::server_lock::ServerLock::hold(&w.cfg).unwrap();
+    drop(chorus_server::open_for_server(&w.cfg, &lock).unwrap());
+    drop(lock);
     assert!(!purge::pending(&w.c).unwrap(), "integration-era pending record finished");
     assert!(files_with(&w.data(), "zqxmblob").is_empty(), "live file removed");
     for k in [

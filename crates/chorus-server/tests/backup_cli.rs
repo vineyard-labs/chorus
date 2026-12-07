@@ -27,7 +27,7 @@ impl Fixture {
             let mut cfg = chorus_server::config::Config::default();
             cfg.server.data_dir = data.clone();
             cfg.backup.dir = Some(root.join("backups"));
-            chorus_server::open_and_migrate(&cfg).unwrap()
+            chorus_server::open_for_cli(&cfg).unwrap()
         } else {
             let conn = db::open(&data.join("chorus.db")).unwrap();
             for (_, sql) in &db::MIGRATIONS[..version] {
@@ -416,6 +416,16 @@ fn a_restore_of_a_snapshot_with_a_broken_schema_row_publishes_nothing() {
 #[test]
 fn the_backup_before_a_migration_logs_the_copy_and_writes_it() {
     let fixture = Fixture::at_schema(3);
+    // This test exercises pre-migration backup during schema migration without a projection rebuild.
+    {
+        let conn = db::open(&fixture.root.join("data").join("chorus.db")).unwrap();
+        db::set_meta(
+            &conn,
+            chorus_server::project::PROJECTION_VERSION_KEY,
+            &chorus_server::project::PROJECTION_VERSION.to_string(),
+        )
+        .unwrap();
+    }
     let marker = "synthetic-backup-dir-marker";
     let backups = fixture.root.join(format!("backups-{marker}"));
     fs::create_dir(&backups).unwrap();
@@ -804,7 +814,8 @@ fn ns2_upgrade_rehearsal_adopts_migrates_hard_links_rotates_and_preserves_hand_m
     cfg.backup.keep_weekly = 0;
     cfg.backup.keep_monthly = 0;
 
-    let migrated = chorus_server::open_and_migrate(&cfg).unwrap();
+    let server_lock = chorus_server::server_lock::ServerLock::hold(&cfg).unwrap();
+    let migrated = chorus_server::open_for_server(&cfg, &server_lock).unwrap();
     assert_eq!(db::schema_version(&migrated).unwrap(), db::MIGRATIONS.len());
     let marker: serde_json::Value =
         serde_json::from_slice(&fs::read(backups.join(".chorus-backups")).unwrap()).unwrap();
@@ -830,6 +841,7 @@ fn ns2_upgrade_rehearsal_adopts_migrates_hard_links_rotates_and_preserves_hand_m
     drop(migrated);
 
     let snap3_raw = chorus_server::backup::create(&cfg, None).unwrap();
+    drop(server_lock);
     let snap3 = backups.join("chorus-20261126-040000-00000003");
     fs::rename(&snap3_raw, &snap3).unwrap();
     assert!(snap3.join("verified.json").is_file());
@@ -992,4 +1004,104 @@ fn ns2_upgrade_rehearsal_adopts_migrates_hard_links_rotates_and_preserves_hand_m
     #[cfg(unix)]
     set_read_only(false);
     let _ = fs::remove_dir_all(&root);
+}
+
+/// D7 M1: CLI commands that do not hold `.server.lock` refuse when `projection_version` is behind
+/// `PROJECTION_VERSION`, while `chorus-server rebuild` takes `.server.lock` and rebuilds once.
+#[test]
+fn cli_commands_refuse_old_projection_version_and_rebuild_takes_lock_and_runs_once() {
+    let fixture = Fixture::new();
+    let mut cfg = chorus_server::config::Config::default();
+    cfg.server.data_dir = fixture.root.join("data");
+    cfg.backup.dir = Some(fixture.root.join("backups"));
+
+    // Seed a space op, then strip `created_by_account_id` and `projection_version` to simulate
+    // a database written before `PROJECTION_VERSION`.
+    let now = 1_790_000_000_000i64;
+    let space = chorus_core::id::new_id(now as u64, [9; 10]);
+    let scope = format!("space:{space}");
+    {
+        let conn = db::open(&cfg.db_path()).unwrap();
+        chorus_server::ingest::grant(&conn, "alice", "account:alice").unwrap();
+        chorus_server::ingest::grant(&conn, "alice", &scope).unwrap();
+        chorus_server::ingest::server_op(
+            &conn,
+            "alice",
+            "space.create",
+            &scope,
+            Some(&space),
+            serde_json::json!({"kind": "internal", "name": "Home"}),
+            now,
+        )
+        .unwrap();
+        let raw_clocks: String =
+            conn.query_row("SELECT clocks FROM space WHERE id = ?1", [&space], |r| r.get(0)).unwrap();
+        let mut clocks: serde_json::Value = serde_json::from_str(&raw_clocks).unwrap();
+        assert!(clocks.as_object_mut().unwrap().remove("created_by_account_id").is_some());
+        conn.execute("UPDATE space SET clocks = ?1 WHERE id = ?2", [clocks.to_string(), space.clone()]).unwrap();
+        conn.execute("DELETE FROM server_meta WHERE key = ?1", [chorus_server::project::PROJECTION_VERSION_KEY])
+            .unwrap();
+    }
+
+    let export_dir = fixture.root.join("export-out");
+    for args in [
+        vec!["invite", "--kind", "system"],
+        vec!["account", "show", "alice"],
+        vec!["migrate"],
+        vec!["reconcile-status"],
+        vec!["reconcile-close"],
+        vec!["backup"],
+        vec!["export", "--account", "alice", "--kind", "full", "--to", &export_dir.to_string_lossy()],
+    ] {
+        let out = fixture.run(&args);
+        assert!(!out.status.success(), "{args:?} must refuse when projection_version is behind");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(chorus_server::project::NEEDS_REBUILD_MESSAGE),
+            "{args:?} stderr missing NEEDS_REBUILD_MESSAGE: {stderr}"
+        );
+    }
+    assert!(!cfg.backup_dir().exists(), "refused CLI commands must not create pre-migrate copies");
+
+    // `chorus-server rebuild` must fail immediately when `.server.lock` is held by a running server.
+    let server_lock = chorus_server::server_lock::ServerLock::hold(&cfg).unwrap();
+    let blocked = fixture.run(&["rebuild"]);
+    assert!(!blocked.status.success(), "rebuild must refuse while server lock is held");
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(blocked_err.contains("stop it first"), "{blocked_err}");
+    drop(server_lock);
+
+    // With the server stopped, `chorus-server rebuild` takes the lock, captures one pre-migrate
+    // copy, and rebuilds once (without rebuilding a second time).
+    let rebuilt = Command::new(env!("CARGO_BIN_EXE_chorus-server"))
+        .env("RUST_LOG", "info")
+        .arg("--config")
+        .arg(fixture.root.join("chorus.toml"))
+        .arg("rebuild")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&rebuilt.stdout);
+    let stderr = String::from_utf8_lossy(&rebuilt.stderr);
+    assert!(rebuilt.status.success(), "rebuild failed: {stderr}");
+    assert!(stdout.contains("re-projected 1 ops"), "stdout: {stdout}");
+    assert_eq!(
+        stderr.matches("rebuilt projections automatically").count()
+            + stdout.matches("rebuilt projections automatically").count(),
+        1,
+        "rebuild must run auto-rebuild once, not twice: stdout={stdout} stderr={stderr}"
+    );
+    let pre: Vec<_> = fs::read_dir(cfg.backup_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("pre-migrate-"))
+        .collect();
+    assert_eq!(pre.len(), 1, "one pre-migrate copy taken by rebuild: {pre:?}");
+
+    let conn = db::open(&cfg.db_path()).unwrap();
+    assert_eq!(chorus_server::project::projection_version(&conn).unwrap(), chorus_server::project::PROJECTION_VERSION);
+    drop(conn);
+
+    // Now CLI commands succeed cleanly.
+    let backed = fixture.run(&["backup"]);
+    assert!(backed.status.success(), "backup after rebuild: {}", String::from_utf8_lossy(&backed.stderr));
 }

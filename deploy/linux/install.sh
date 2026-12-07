@@ -227,12 +227,13 @@ not_running() {
   if [ -d "$OPT/app.old" ]; then
     warn "the previous program is kept in $OPT/app.old. To go back to it (docs/OPS.md section 5):"
     note "  1. systemctl stop chorus"
-    note "  2. Only if the log above says the database was migrated (the previous program cannot open it):"
+    note "  2. Only if the log above says the database was migrated or its projections were rebuilt:"
     note "     set it aside WITH its -wal and -shm files (a leftover -wal damages the copy you put back),"
-    note "     then put back the newest copy taken before migrating:"
+    note "     then put back the newest copy taken before migrating/rebuilding:"
     note "     mkdir $OPT/data/migrated-aside && mv $OPT/data/chorus.db* $OPT/data/migrated-aside/"
     note "     cp -p \$(ls -1 $OPT/backups/pre-migrate-*.db | sort | tail -n 1) $OPT/data/chorus.db"
     note "     chown chorus:chorus $OPT/data/chorus.db"
+    note "     (if you kept the live DB across a projection rollback, run 'chorus-server rebuild' before upgrading again)"
     note "  3. rm -rf $OPT/app && mv $OPT/app.old $OPT/app && systemctl start chorus"
   fi
   fail "$1"
@@ -242,15 +243,16 @@ answers() {
   systemctl is-active --quiet chorus &&
     [ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:5250/api/v1/server 2> /dev/null)" = 200 ]
 }
-# The first start after an upgrade copies the database (pre-migrate-<time>.db) and migrates it before
-# it answers, which can take minutes on a large database: wait up to 10 minutes while the service
-# stays active, and stop waiting as soon as it is not (it failed, and systemd is restarting it).
+# The first start after an upgrade copies the database (pre-migrate-<time>.db), migrates it, and
+# rebuilds projections if needed before it answers, which can take minutes on a large database:
+# wait up to 10 minutes while the service stays active, and stop waiting as soon as it is not (it
+# failed, and systemd is restarting it).
 waited=0
 until answers; do
   systemctl is-active --quiet chorus || break
   [ "$waited" -ge 600 ] && break
   if [ "$waited" -gt 0 ] && [ $((waited % 30)) -eq 0 ]; then
-    note "still starting (taking the pre-migration copy / migrating), ${waited}s so far"
+    note "still starting (taking the pre-migration copy / migrating / rebuilding projections), ${waited}s so far"
   fi
   sleep 1
   waited=$((waited + 1))

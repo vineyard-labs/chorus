@@ -489,16 +489,22 @@ resource costs and versioned enrollment remain open.
   never withdrawn, so folding the whole log would differ from live ingest. Free buffers on the
   thread that allocated them (glibc cross-thread frees cost ~5 µs each).
 - **Server projection-rules version (`project::PROJECTION_VERSION`):** bump it in
-  `crates/chorus-server/src/project.rs` whenever projection output changes for the same op log
-  (columns, `clocks` metadata, derived tables, FTS). `server_meta.projection_version` records what
-  built the stored projections (`0` when absent); `open_and_migrate` automatically runs
-  `project::rebuild_swap` when `stored < PROJECTION_VERSION` so upgrades stay in sync with
-  `backup::verify_rebuild` (fresh DBs and `rebuild_on` record the current version; equal versions
-  skip rebuild; a failed rebuild refuses startup with the pre-migration copy kept). Measured
-  2026-12-08 on a copy of the 500k `ns2-pristine` seed (schema 30, 509,845 ops, 943 MB DB,
-  `gate` profile, Windows 11 PC): `migrate` took **103.45 s** end-to-end (~64.1 s pre-migration
-  copy + **34.5 s** automatic `rebuild_swap`), second `migrate` **0.04 s** (skipped), `backup`
-  succeeded (`261.84 s`); well inside `deploy/linux/install.sh`'s 600 s first-start wait.
+  `crates/chorus-server/src/project.rs` (and update `PROJECTION_GOLDEN_PIN` for
+  `projection_rules_golden_digest_matches_pinned_version`) whenever projection output changes for
+  the same op log (columns, `clocks` metadata, derived tables, FTS). `server_meta.projection_version`
+  records what built the stored projections (`0` when absent); `open_for_server` / `open_for_rebuild`
+  (holding `.server.lock`) capture one `pre-migrate-<ms>.db` copy before migrating or rebuilding,
+  and automatically run `project::rebuild_swap` when `stored < PROJECTION_VERSION` (fresh DBs and
+  `rebuild_on` record the current version; equal versions skip rebuild; non-server CLI commands
+  refuse with `project::NEEDS_REBUILD_MESSAGE` instead of racing `.server.lock`; a failed rebuild
+  refuses startup with the pre-migration copy kept; a leftover `chorus.db.before-rebuild` beside
+  `chorus.db` is moved to `chorus.db.before-rebuild-<ms>` and logged once). **Cost & restores:** a
+  bump costs a `VACUUM INTO` copy plus `rebuild_swap` on the first start (~64.1 s copy + **34.5 s**
+  rebuild on 509,845 ops, **103.45 s** end-to-end on the 500k `ns2-pristine` seed, `gate` profile,
+  Windows 11 PC; second `migrate` **0.04 s**, `backup` **261.84 s**, inside `install.sh`'s 600 s
+  wait). Restoring a snapshot taken before a `PROJECTION_VERSION` bump would fail `compare_rebuild`
+  against current rules and clear `verified.json`, so `backup::stage` rebuilds the staged copy
+  instead of comparing when `projection_version < PROJECTION_VERSION` (and compares when equal).
 - The server has no IANA timezone database: daily totals use a fixed UTC offset; clients split
   intervals at DST transitions before calling core.
 - Search cursors carry no bm25 score (it depends on unreadable rows); visibility filtering runs
