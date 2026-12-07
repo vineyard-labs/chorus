@@ -2607,6 +2607,22 @@ fn compare_rebuild(verify: &Path, database: &Path) -> anyhow::Result<()> {
                 return Ok(Some(table));
             }
         }
+        // The sealed state is derived too, though `account` is no projection (E2a, ENCRYPTION §9.1):
+        // a snapshot whose roots and `needs` disagree would serve a sealed account with its version
+        // gate open. One entry per derived column of a table the loop above does not cover.
+        for (table, cols) in data_locations::DERIVED_COLUMNS {
+            let differs: bool = rebuilt.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT {cols} FROM main.{table} EXCEPT SELECT {cols} FROM source.{table}) \
+                          OR EXISTS(SELECT {cols} FROM source.{table} EXCEPT SELECT {cols} FROM main.{table})"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            if differs {
+                return Ok(Some(table));
+            }
+        }
         drop(rebuilt);
         Ok(None)
     })();
@@ -3070,6 +3086,8 @@ fn stage(
                 db::set_meta(&conn, BRANCH_ID, &restored.branch)?;
                 db::set_meta(&conn, RESTORED_FROM_BRANCH, &restored.from)?;
                 crate::reconcile::start(&conn, crate::now_ms())?;
+                // a Link pending in the snapshot may have been used or rotated away since
+                crate::keys::expire_restored_links(&conn)?;
                 Ok(restored)
             })()
             .map_err(redacted("the restored database could not be prepared for serving"))
@@ -6206,6 +6224,123 @@ mod tests {
             .collect();
         assert!(left.is_empty(), "a refused older-schema snapshot was published: {left:?}");
         fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    const KEYED: &str = "0190a1b2-c3d4-7e5f-8a9b-00000000000a"; // the key fixture's account
+
+    /// The key fixture's setup root, stored for its account as the log keeps an op.
+    fn store_setup_root(conn: &Connection) -> chorus_core::op::Op {
+        conn.execute("INSERT INTO account (id, kind, created_at) VALUES (?1, 'system', 0)", [KEYED]).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../fixtures/keys/alg.json")).unwrap();
+        let mut o = chorus_core::op::Op {
+            id: chorus_core::id::new_id(1_790_000_000_000, [9; 10]),
+            kind: "key.root".into(),
+            v: 1,
+            scope: format!("account:{KEYED}"),
+            entity_id: None,
+            hlc: chorus_core::hlc::Hlc::new(1_790_000_000_000, 0, 1),
+            device_at: 1_790_000_000_000,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: chorus_core::time::TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: fixture["bases"]["key.root"].clone(),
+            seq: None,
+            account_id: Some(KEYED.into()),
+            device_id: Some("dev_alpha".into()),
+            occurred_at: Some(1_790_000_000_000),
+            received_at: Some(1_790_000_000_000),
+        };
+        o.seq = Some(crate::oplog::insert(conn, &o, false, false).unwrap());
+        o
+    }
+
+    fn sealed_state(conn: &Connection) -> (i64, Option<i64>, String) {
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM key_root), sealed_at, needs FROM account WHERE id = ?1",
+            [KEYED],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// E2a r2 (Astra 5): a `key.*` op an older build stored unchecked has no authority, however well
+    /// shaped. A snapshot of such a database restores, and the restored account is plain.
+    #[test]
+    fn a_snapshot_from_before_key_checks_restores_with_its_key_ops_powerless() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-legacy-key-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let cfg = data_at_the_previous_schema_with_a_stray_projection(&src.0.join("data"));
+        assert_eq!(db::MIGRATIONS.last().unwrap().0, "0041_key_root", "this test needs the schema before 0041");
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            conn.execute("DELETE FROM pref", []).unwrap();
+            store_setup_root(&conn);
+        }
+        fs::create_dir_all(cfg.backup_dir()).unwrap();
+        fs::write(cfg.backup_dir().join(MARKER), b"Chorus backups\n").unwrap();
+        let snapshot = create(&cfg, None).unwrap();
+        let into = src.0.join("restored");
+        restore(&snapshot, &into).unwrap();
+        let mut restored = cfg.clone();
+        restored.server.data_dir = into;
+        let mut conn = db::open(&restored.db_path()).unwrap();
+        assert_eq!(sealed_state(&conn), (0, None, "[]".to_string()));
+        crate::project::rebuild(&mut conn).unwrap();
+        assert_eq!(sealed_state(&conn), (0, None, "[]".to_string()), "nor does a later rebuild seal it");
+        drop(conn);
+        let _ = fs::remove_dir_all(cfg.backup_dir());
+    }
+
+    /// E2a r2 (Astra 6, 9): a snapshot whose roots say the account is sealed and whose gate column says
+    /// it is not would restore with the version gate open; the check compares the derived columns too.
+    /// An intact one restores sealed, and no Link of it is offered again (it may have been used or
+    /// rotated away since), while a redeemed one stays redeemed.
+    #[test]
+    fn a_restore_verifies_the_account_gate_and_offers_no_snapshot_link_again() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-sealed-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let cfg = empty_data_dir(&src.0);
+        let conn = db::open(&cfg.db_path()).unwrap();
+        let root = store_setup_root(&conn);
+        crate::project::after_insert(&conn, &root).unwrap();
+        assert_eq!(sealed_state(&conn).2, "[\"seal1\"]");
+        for (hash, state) in [("l1", "pending"), ("l2", "redeemed")] {
+            conn.execute(
+                "INSERT INTO device_link (code_hash, account_id, link, link_kid, state, created_at) VALUES (?1, ?2, 'x', 'k', ?3, 0)",
+                rusqlite::params![hash, KEYED, state],
+            )
+            .unwrap();
+        }
+        for broken in ["needs = '[]'", "sealed_at = NULL"] {
+            conn.execute(&format!("UPDATE account SET {broken}"), []).unwrap();
+            let error = format!("{:#}", create(&cfg, None).unwrap_err());
+            assert!(error.contains("projection mismatch after rebuild: account"), "{broken}: {error}");
+            crate::accounts::mark_sealed(&conn, KEYED, root.time()).unwrap();
+        }
+        let before = sealed_state(&conn);
+        drop(conn);
+        let snapshot = create(&cfg, None).unwrap();
+        let into = src.0.join("restored");
+        restore(&snapshot, &into).unwrap();
+        let mut restored = cfg.clone();
+        restored.server.data_dir = into;
+        let conn = db::open(&restored.db_path()).unwrap();
+        assert_eq!(sealed_state(&conn), before, "restored sealed, its gate closed");
+        let states: Vec<String> = conn
+            .prepare("SELECT state FROM device_link ORDER BY code_hash")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(states, ["expired", "redeemed"]);
+        drop(conn);
+        let _ = fs::remove_dir_all(cfg.backup_dir());
     }
 
     /// Round 7 finding 4: the pool is reclaimed even when rotation has nothing older to delete, so a

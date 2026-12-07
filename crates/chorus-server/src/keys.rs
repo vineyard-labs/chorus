@@ -11,8 +11,9 @@
 //!
 //! The projection ([`project`]) is the only writer of `key_root`, `key_wrap`, `key_device` and
 //! `key_recovery`, and with [`crate::accounts`] of `account.sealed_at`/`needs`. It tolerates a stored
-//! record the checks would refuse (before E2a the server stored `key.*` as unknown kinds, unchecked):
-//! such a row is skipped, never an error, so a rebuild never fails on one.
+//! record the checks would refuse: such a row is skipped, never an error, so a rebuild never fails on
+//! one. Before E2a the server stored `key.*` as unknown kinds, unchecked; however well shaped, none of
+//! those ever counts ([`ADMITTED_AFTER`]).
 
 use chorus_core::keys::records::{self, Class, DeviceView, KeyState, Record, RecoveryView, Refusal};
 use chorus_core::op::Op;
@@ -129,6 +130,31 @@ pub fn against(conn: &Connection, o: &Op, account: &str, device: &str) -> Option
     records::against(&o.kind, &o.payload, account, device, &Sql(conn)).err().and_then(denial)
 }
 
+/// `server_meta`: the last `op.seq` of the log when migration 0041 ran. Key records after it passed
+/// this module's checks to be stored; a `key.*` op up to it was stored as an unknown kind, unchecked.
+/// It belongs to the log, so it goes where the log goes: a swap and a backup copy `server_meta`, and the
+/// SQLite export carries it over ([`carry_admission`]).
+pub const ADMITTED_AFTER: &str = "key_records_after_seq";
+
+/// Whether a stored key record was admitted by the checks of its time ([`ADMITTED_AFTER`]). A record
+/// is judged once, when it is stored, and never again against today's devices: this is the memory of
+/// that judgement a rebuild needs. A database without the line admits nothing.
+fn admitted(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
+    let after: Option<i64> = conn
+        .prepare_cached("SELECT CAST(value AS INTEGER) FROM server_meta WHERE key = ?1")?
+        .query_row([ADMITTED_AFTER], |r| r.get(0))
+        .optional()?;
+    Ok(after.is_some_and(|after| o.seq.is_some_and(|seq| seq > after)))
+}
+
+/// Give `target`, a copy of some of `source`'s log with its seqs, the same admission line.
+pub fn carry_admission(source: &Connection, target: &Connection) -> anyhow::Result<()> {
+    if let Some(after) = crate::db::meta(source, ADMITTED_AFTER)? {
+        crate::db::set_meta(target, ADMITTED_AFTER, &after)?;
+    }
+    Ok(())
+}
+
 /// Project one accepted key record (`project::special`), inside the op's transaction. A record that
 /// does not parse, or whose root is not applied, is skipped: a row stored before E2a checked
 /// nothing, and a rebuild must replay it without failing (§4.8, "Arms must tolerate").
@@ -143,6 +169,9 @@ pub fn against(conn: &Connection, o: &Op, account: &str, device: &str) -> Option
 /// - `key.recovery`: a `key_recovery` row of an applied root (records never overwrite each other).
 pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let Some(account) = o.scope.strip_prefix("account:") else { return Ok(()) };
+    if !admitted(conn, o)? {
+        return Ok(());
+    }
     let Ok(Some(record)) = records::parse(&o.kind, account, &o.payload) else { return Ok(()) };
     let state = Sql(conn);
     match record {
@@ -250,6 +279,16 @@ pub fn applied(conn: &Connection, o: &Op) -> anyhow::Result<()> {
            AND account_id = (SELECT account_id FROM key_root WHERE op_id = ?1 AND account_id = ?2)",
     )?
     .execute(params![o.id, o.scope.strip_prefix("account:").unwrap_or_default()])?;
+    Ok(())
+}
+
+/// On a restored copy, before it is served (`backup`): no Link of the snapshot is offered again. Since
+/// the snapshot one may have been redeemed, or expired by a root, and the server can't tell; whoever
+/// kept its whole URL could otherwise enroll a device and open a root that was rotated away from it.
+/// They read `expired`, so the person makes a new one. An ordinary rebuild knows its Links are current
+/// and leaves them alone.
+pub fn expire_restored_links(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute("UPDATE device_link SET state = 'expired' WHERE state = 'pending'", [])?;
     Ok(())
 }
 

@@ -717,7 +717,8 @@ pub const TABLES: &[Table] = &[
                  `backup_configured_purge_pool` holds the operator's configured path while purge work is owed (D-496); \
                  `branch_id` and `restored_from_branch` are random ids a \
                  restore writes (the history branch the database is on, and the one it was restored \
-                 from: round 7 item 2, D-466)",
+                 from: round 7 item 2, D-466); `key_records_after_seq` is the last op number stored before \
+                 key records were checked (E2a)",
             ),
         ],
         // D-466: the offsite uploader is parked, but a database from a build that ran it may still
@@ -732,6 +733,11 @@ pub const TABLES: &[Table] = &[
         export: None,
     },
 ];
+
+/// Columns a rebuild derives from the log in a table that is no projection: the rebuild resets them
+/// before it replays, and a restore's check compares them by row key (`backup::compare_rebuild`).
+/// `account`: the sealed state its roots give it (E2a, `accounts::reset_sealed`, `mark_sealed`).
+pub const DERIVED_COLUMNS: &[(&str, &str)] = &[("account", "id, sealed_at, needs")];
 
 /// The full-text search indexes: virtual tables (with their shadow tables) the rebuild drops
 /// and makes again.

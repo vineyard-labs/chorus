@@ -405,11 +405,12 @@ and restore commands continue to use format 1.
 
 **A Link in an older backup (E2a, ENCRYPTION §5.2).** A device invite that carried a Link keeps it
 in `device_link`: the account's root wrapped under a secret that only the invite URL's fragment ever
-held, which the server never sees. A root applied later marks the Link `expired`, but an older local
-backup taken while it was `pending` still holds it (an account purge deletes it from the live
-database and the next backup, not from older ones). Restoring that backup gives nobody the root: the
-wrap opens only with the fragment's secret, and a restored `pending` Link whose invite's day has passed
-reads `expired`.
+held, which the server never sees. A backup taken while the Link was `pending` still holds it, also
+after a rotation expired it or an account purge deleted it from the live database. The file alone
+gives nobody the root, but someone who kept the whole URL or QR has the secret. So a **restore marks
+every pending Link `expired`**: since the snapshot one may have been used or rotated away, and the
+server can't tell. Someone holding an unused, still good link sees it refused as expired and the person
+makes a new one; someone holding an old one gets no root. (A rebuild is no restore: Links stay.)
 
 ### Offsite backups are parked (D-466)
 

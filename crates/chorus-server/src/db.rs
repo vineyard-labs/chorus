@@ -108,6 +108,13 @@ fn key_root_columns(tx: &Connection) -> anyhow::Result<()> {
                 .with_context(|| format!("migration {KEY_ROOT}: {table}.{column}"))?;
         }
     }
+    // Everything in the log now was stored before a build checked key records: a `key.*` op among it
+    // was kept as an unknown kind, by whoever sent it. None of them ever counts (`keys::admitted`),
+    // so a rebuild gives them no authority the live server did not. Written once.
+    tx.execute(
+        "INSERT OR IGNORE INTO server_meta (key, value) SELECT ?1, coalesce(max(seq), 0) FROM op",
+        [crate::keys::ADMITTED_AFTER],
+    )?;
     Ok(())
 }
 

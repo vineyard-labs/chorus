@@ -988,6 +988,15 @@ of the first applied root, first wins) and `account.needs` (a sorted JSON array 
 names, `["seal1"]` from the first root, never shrinking; read only through `accounts::needs`). A
 rebuild resets `sealed_at` and `needs` and replays them from the roots the log still holds.
 
+What a rebuild and a restore may trust (E2a r2). A key record is judged once, when it is stored, and
+never again against today's devices. `server_meta.key_records_after_seq` is the last op number from
+before the checks existed (written once by migration 0041): a `key.*` op up to it was stored as an
+unknown kind by whoever sent it and never counts, in a rebuild, a swap, a restore or the SQLite
+export. `device_link` is operational state: an applied root expires the account's pending Links in its own
+transaction (`keys::applied`), no replay does, and a **restore** expires every pending one (OPS §5). A
+restore's check also compares `account.sealed_at`/`needs` with what the log gives
+(`data_locations::DERIVED_COLUMNS`).
+
 ### 4.2 Front entry JSON
 
 The following is the legacy front shape. D-080's named-front model is under implementation;

@@ -789,3 +789,60 @@ fn a_rebuild_and_a_rebuild_swap_reproduce_the_keys_and_the_sealed_state() {
     drop(c);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Astra 5: an op an older build stored as an unknown kind never gains authority from a rebuild,
+/// however well shaped: not a root naming devices nobody registered, nor a device record. Migration,
+/// rebuild, `rebuild_swap` and the SQLite export agree; a root admitted since counts through all of
+/// them, judged once (its device signed out later changes nothing).
+#[test]
+fn records_stored_before_the_checks_never_count() {
+    let dir =
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("keys-old-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("chorus.db");
+    let at = db::MIGRATIONS.iter().position(|(n, _)| *n == "0041_key_root").unwrap();
+    let c = db::open(&path).unwrap();
+    for (_, sql) in &db::MIGRATIONS[..at] {
+        c.execute_batch(sql).unwrap();
+    }
+    db::set_meta(&c, "schema_version", &at.to_string()).unwrap();
+    db::set_meta(&c, "last_migration", db::MIGRATIONS[at - 1].0).unwrap();
+    let mut old = World { c, n: 1000 };
+    let legacy = [
+        ("key.root", with(base("key.root"), |r| r["kid"] = json!(format!("{}A", "L".repeat(21))))),
+        ("key.device", base("key.device")),
+    ];
+    for (kind, payload) in legacy {
+        let mut o = old.op(kind, A, payload);
+        (o.account_id, o.device_id) = (Some(A.into()), Some("dev_gone".into()));
+        (o.occurred_at, o.received_at) = (Some(NOW), Some(NOW));
+        chorus_server::oplog::insert(&old.c, &o, false, false).unwrap();
+    }
+    db::migrate(&mut old.c).unwrap();
+    let mut w = World { n: 0, ..world_on(old.c) };
+    let plain = key_state(&w.c);
+    assert!(!plain.iter().any(|r| r.contains("seal1")), "migration seals nobody: {plain:?}");
+    project::rebuild(&mut w.c).unwrap();
+    assert_eq!(key_state(&w.c), plain, "nor does a rebuild");
+    // the account's real setup is epoch 1: the legacy root holds no place
+    assert_eq!(w.push("key.root", base("key.root")), "ok");
+    w.c.execute("UPDATE device SET revoked_at = 1 WHERE id = 'dev_alpha'", []).unwrap();
+    let sealed = key_state(&w.c);
+    project::rebuild(&mut w.c).unwrap();
+    assert_eq!(key_state(&w.c), sealed, "a root is judged once, when it is stored");
+    let copy = dir.join("export.sqlite");
+    std::fs::write(&copy, chorus_server::exports::sqlite_copy(&w.c, A, &dir).unwrap()).unwrap();
+    let roots: Vec<String> = Connection::open(&copy)
+        .unwrap()
+        .prepare("SELECT kid FROM key_root")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(roots, [base("key.root")["kid"].as_str().unwrap()], "the export has the admitted root alone");
+    drop(w);
+    project::rebuild_swap(&path).unwrap();
+    assert_eq!(key_state(&db::open(&path).unwrap()), sealed, "and a swap keeps the line");
+    let _ = std::fs::remove_dir_all(&dir);
+}

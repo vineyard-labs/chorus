@@ -387,6 +387,7 @@ pub fn sqlite_copy(source: &Connection, account: &str, work_dir: &Path) -> anyho
     target.execute_batch("PRAGMA foreign_keys = ON")?;
     // push endpoints and keys are delivery credentials, not the account's data
     target.execute("UPDATE device SET push_endpoint = NULL, push_p256dh = NULL, push_auth = NULL", [])?;
+    crate::keys::carry_admission(source, &target)?;
     project::rebuild(&mut target)?;
     for spec in CSV {
         let view = match spec.name {
