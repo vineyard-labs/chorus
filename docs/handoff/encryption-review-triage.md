@@ -2256,3 +2256,56 @@ root with no wrap to the code key as "replaced" the same way (stage 1, signed of
 gain `vouch`, and DATA_MODEL's follow/block ops `recovery_seen`, when E7 is built.
 
 **Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r11 (simplified models, D-511 to D-514)
+
+The owner chose product limits that replace two looping sections with simpler models (NUMBERS.md D-511 to D-514;
+the quoted answers are the owner's words, recorded verbatim in DECISIONS). Each part is its own commits. E1's bytes
+unchanged: `crates/chorus-core/src/keys` and `fixtures/crypto` untouched; a root's `reason` is `lp(reason)` free text
+in E1 (only `reset` is special), and E1's `check_kind` (2 ≤ threshold ≤ holders ≤ 10) and `shamir::recover` stay as
+built (E7 narrows the first; §5.8 no longer uses the second's subset search).
+
+### Part A: §5.8 recovery with friends (D-511, "Always any 2 friends")
+
+Built on Neon's split commitment (`reviews/recovery-trust-neon.md`, Limit 1). 2 to 5 friends, threshold always 2;
+the split's id `rid` is SHA-256 over the account, the anchor (`e₀`, `G_e₀`), `public` and each friend's (account,
+`x`, share hash); the `friends` root's reason is `friends:<rid>` (turn-off: `friends:<random>`); the `split`
+signature is gone; `vouch` = request fields + `rid`. Deleted: the Advanced threshold picker, the threshold
+warnings and the capped "any T of N" remake, the `split` signature purpose and its holder/server checks, seven
+`vouch` fields, the 252-subset search, the two-quorum "answers don't match" rule and message, and the r7/r8
+"What it keeps" invariant list (its content now sits in "The current split" and "Racing another key change").
+§5.8: 308 lines → 285; the fixtures for §5.8 113 → 134 lines (new cases for every finding below, old threshold
+and signature cases removed).
+
+**Stage 1 amendment changes (flagged):** `key.root.reason` gains the form `friends:<43 characters>` (server:
+`bad_input` otherwise; a `friends` root's tag is its new split's rid, or no record's rid when turning off; a
+device checks the same). §4.2 (who checks what), §4.8 (`key.root`'s `chain` note) and §8.2 now say one thing: the
+server verifies `self` and `chain` with public keys, the only signatures it verifies; a `chain` that verifies shows
+that the root below's signing key authorized the public statement, not that the pushing device holds that root
+(a signature names no device and can be passed on) nor that `mac`, `roster`, `revoked`, `wraps` or `recovery`
+are right or usable (devices check those). §8.2's "can't check a signature" now names this one exception.
+
+| Finding (`reviews/d508-astra-r10.md`) | Verdict | Fix |
+| --- | --- | --- |
+| 1 (Blocker): N takes the quorum from the record it authenticates; code channel unspecified | Agree; impossible by construction | The number needed is 2, fixed in the app, never read from a record or asked (D-511). N's screen says to read each friend their own code outside Chorus and never give one person two codes. §5.8 "What it holds against" states why fewer than 2 dishonest friends with the operator can't make N adopt a false account (two valid releases need two codes, so two people; the honest one vouches only for the rid the account's root signed; the rid fixes every share, so the other release counts only if genuine) and plainly that 2 can |
+| 2 (High): an old signing key can certify a second split at `e₀`; TOFU direction reversed | Agree | The split is named in root `e₀`'s signed statement; a holder device that verified `e₀` refuses any other statement for it (§4.7), whatever later roots it has seen. Residual stated exactly: a holder device that had not verified `e₀`, shown a false `e₀` by a device signed out since with the operator, counts as a dishonest friend; remaking the split later does not change that for a device that has verified none of the later roots (Neon's "closes completely" claim not copied: the operator can withhold the later roots). TOFU direction corrected (a holder that pinned a false key risks what it sends the account) |
+| 3 (High): server `self`/`chain` overstated; §8.2 contradicts §4.8 | Agree | Stage 1 amendment above; fixture: a root whose `chain` verifies but whose `mac` or wraps no device accepts is applied by the server and refused by devices |
+| 4 (Medium): two-quorum disagreement not observable; wait vs fail ambiguous | Agree | Rule and message deleted. Each release is valid (vouch under that friend's code, share matches its hash in `rid`) or ignored; three states: waiting, recovered (2 valid), expired or cancelled |
+| 5 (Medium): 7-day deadline not enforced by N; code erasure unclear | Agree | N records `until` (its own clock + 7 days, kept across restarts), takes releases only before it, erases every code at 2 valid releases, at `until` and at cancel; syncing afterwards uses the opened secret (or kept `Kf` if the record must be read again), never a new vouch |
+| 6 (Medium): a reset is not on the `chain` walk; a forged reset is not proven retirement | Agree | Step 7's second outcome: roots since the newest reset starting above `e₀` → "This account may have been started over on another device. Use your recovery code, or start over.", nothing adopted, never "no longer active"; gaps and missing wraps stay retryable |
+| 7 (Medium): `recovery_seen` tracks the rid but not eligibility | Agree | `recovery_seen: {rid, left}`; `left` counted by follows and blocks only, as the server counts (a friend's reset, which the server can't see, is never in it, so it never wedges an op); fixture: two devices each unfollowing a different friend of 3 |
+| 8 (Medium): a holder can't authenticate its own share | Agree | `rid` commits to each share's hash; the holder checks its decrypted share against it before showing "You hold a recovery share"; N checks every release the same way, so no combination search |
+
+Neon's proposal checked rather than copied: its share hash also bound `e₀` (redundant, `rid` binds it; dropped);
+its `recovery_seen` carried the sorted eligible ids (a count is enough for the warning's truth, and a list would
+differ from the server's view on a friend's reset); its "how many friends" question and its residual for a
+forgotten threshold disappear under Limit 1.
+
+**Behaviour to flag:** new strings "Pick 2 to 5 recovery friends. Any 2 of them can help you get back in if you
+lose your devices.", "Call or meet each friend and read them their own code. Give each friend only the code
+shown for them, and never two codes to one person.", "@b is one of your recovery friends. …" (was "@b holds one of
+your recovery shares. … and you need T."), "You'll have N recovery friends instead of M. Any 2 of them can help
+you recover.", "This account may have been started over on another device. Use your recovery code, or start
+over."; removed: "Your recovery friends' answers don't match. …", "Your recovery friends will be any T of N …", "More
+friends will have to answer …", the Advanced threshold setting, "(any T of N)" on the remake offer. Not changed:
+API.md and DATA_MODEL gain `split` (description), `vouch` and `recovery_seen {rid, left}` when E7 is built.
