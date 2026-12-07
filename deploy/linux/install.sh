@@ -139,7 +139,7 @@ chmod 755 "$OPT/app.new/chorus-server"
 rm -rf "$OPT/app.old"
 [ -d "$OPT/app" ] && mv "$OPT/app" "$OPT/app.old"
 mv "$OPT/app.new" "$OPT/app"
-rm -rf "$OPT/app.old"
+# app.old stays until the new service is up and answering (see "Service" below): it is the way back
 ok "$("$EXE" --version 2>/dev/null || echo chorus-server) in $OPT/app"
 
 say "Settings"
@@ -222,14 +222,25 @@ install -m 644 "$TMP/chorus.service" "$UNIT"
 systemctl daemon-reload
 systemctl enable -q chorus
 systemctl restart chorus
+answers() {
+  systemctl is-active --quiet chorus &&
+    [ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:5250/api/v1/server 2> /dev/null)" = 200 ]
+}
 for _ in $(seq 1 30); do
-  curl -fsS -o /dev/null http://127.0.0.1:5250/api/v1/server 2> /dev/null && break
+  answers && break
   sleep 1
 done
-if ! curl -fsS -o /dev/null http://127.0.0.1:5250/api/v1/server 2> /dev/null; then
+if ! answers; then
   journalctl -u chorus -n 40 --no-pager >&2 || true
+  if [ -d "$OPT/app.old" ]; then
+    warn "the previous program is kept in $OPT/app.old. To go back to it:"
+    note "  systemctl stop chorus && rm -rf $OPT/app && mv $OPT/app.old $OPT/app && systemctl start chorus"
+    note "If the log above says the database was migrated, the previous program cannot open it: the copy"
+    note "taken before migrating is the newest $OPT/backups/pre-migrate-<time>.db (docs/OPS.md section 5)."
+  fi
   fail "Chorus didn't answer on 127.0.0.1:5250 (log above)"
 fi
+rm -rf "$OPT/app.old"
 ok "chorus is running (systemctl status chorus, journalctl -u chorus)"
 
 if [ "$CADDY" = 1 ]; then
