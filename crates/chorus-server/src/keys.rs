@@ -135,8 +135,8 @@ pub fn against(conn: &Connection, o: &Op, account: &str, device: &str) -> Option
 ///
 /// - `key.root`: applied only at epoch = latest + 1 (read from the table, first wins); its
 ///   `recovery` entries become `key_recovery` rows; the account is sealed (`sealed_at` first wins,
-///   `needs` gains `seal1`, never loses it); the account's pending Link invites are marked
-///   `expired` (§5.2 step 6), all in this transaction.
+///   `needs` gains `seal1`, never loses it). What a root does to the account's Links is not a
+///   projection ([`applied`]).
 /// - `key.wrap`: a `key_wrap` row of an applied root (first wins).
 /// - `key.device`: the device's `key_device` row (a later epoch replaces it); an `approval` is also
 ///   that device's `key_wrap` of the root of `epoch`, with its `proof` (§4.8).
@@ -185,10 +185,6 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
                 insert_recovery(conn, account, e, &o.id)?;
             }
             crate::accounts::mark_sealed(conn, account, o.time())?;
-            conn.prepare_cached(
-                "UPDATE device_link SET state = 'expired' WHERE account_id = ?1 AND state = 'pending'",
-            )?
-            .execute([account])?;
         }
         Record::Wrap(w) => {
             if state.root_kid(account, &w.kid) {
@@ -238,6 +234,22 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// A key record was just accepted and projected (`ingest::store_and_project`, the same savepoint):
+/// an applied root expires the account's pending Links, whose wrap is of a root it replaces (§5.2 step
+/// 6). Links are operational state, not a projection: a rebuild (in place, swapped, a purge's, an
+/// export's) replays old roots and must leave a Link made after them alone, so this never runs there.
+pub fn applied(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    if o.kind != "key.root" {
+        return Ok(());
+    }
+    conn.prepare_cached(
+        "UPDATE device_link SET state = 'expired' WHERE state = 'pending'
+           AND account_id = (SELECT account_id FROM key_root WHERE op_id = ?1 AND account_id = ?2)",
+    )?
+    .execute(params![o.id, o.scope.strip_prefix("account:").unwrap_or_default()])?;
     Ok(())
 }
 

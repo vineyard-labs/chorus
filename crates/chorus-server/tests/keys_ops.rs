@@ -732,6 +732,7 @@ fn key_state(c: &Connection) -> Vec<String> {
         "SELECT device_id, account_id, epoch, seal_alg, seal_public, link, mac, op_id FROM key_device ORDER BY 1",
         "SELECT account_id, rid, kind, alg, public_key, epoch, mac, op_id FROM key_recovery ORDER BY 1, 2",
         "SELECT id, sealed_at, needs FROM account ORDER BY 1",
+        "SELECT code_hash, account_id, link, link_kid, state, device_id, created_at FROM device_link ORDER BY 1",
     ] {
         let mut st = c.prepare(sql).unwrap();
         let n = st.column_count();
@@ -767,6 +768,16 @@ fn a_rebuild_and_a_rebuild_swap_reproduce_the_keys_and_the_sealed_state() {
         "approval": {"c": "A".repeat(167), "proof": "A".repeat(43)}, "mac": "A".repeat(43)});
     assert_eq!(w.push("key.device", approval), "ok");
     assert_eq!(w.push("key.root", next_root(2)), "ok");
+    // Links made after the last rotation: one still pending, one used (a rebuild replays the roots
+    // before them and must not expire the first, Astra 4)
+    for (hash, state, device) in [("after-1", "pending", None), ("after-2", "redeemed", Some("dev_beta"))] {
+        w.c.execute(
+            "INSERT INTO device_link (code_hash, account_id, link, link_kid, state, device_id, created_at)
+             VALUES (?1, ?2, 'x', 'k', ?3, ?4, 0)",
+            params![hash, A, state, device],
+        )
+        .unwrap();
+    }
     let before = key_state(&w.c);
     assert!(before.iter().any(|r| r.contains("seal1")), "sealed: {before:?}");
     project::rebuild(&mut w.c).unwrap();

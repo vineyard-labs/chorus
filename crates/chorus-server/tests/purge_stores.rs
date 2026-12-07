@@ -3796,6 +3796,13 @@ fn a_purged_root_leaves_the_account_unsealed() {
         )
         .unwrap()
     };
+    // a Link made after the root survives an unrelated purge, whose rebuild replays that root
+    exec(&w.c, "UPDATE device_link SET state = 'pending' WHERE code_hash = 'ic'", []);
+    let unrelated = target(Kind::Post, &w);
+    purge::run(&w.cfg, &mut w.c, &unrelated, "matrix").unwrap();
+    let state: String =
+        w.c.query_row("SELECT state FROM device_link WHERE code_hash = 'ic'", [], |r| r.get(0)).unwrap();
+    assert_eq!(state, "pending", "a purge's rebuild is no rotation");
     let before = sealed(&w.c);
     assert!(before.0.is_some() && before.1 == "[\"seal1\"]" && before.2 == 2, "sealed: {before:?}");
     purge::run(&w.cfg, &mut w.c, &purge::Target::Op(root_op.id), "matrix").unwrap();

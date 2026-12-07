@@ -489,6 +489,8 @@ fn store_and_project(
     o.seq = Some(seq);
     project::take_emoji_renames();
     project::after_insert(conn, o)?;
+    // what an accepted root does beyond its projection: the account's pending Links (E2a)
+    crate::keys::applied(conn, o)?;
     // D-485: a restored emoji whose name a live one holds was stored under the first free `name_2`;
     // the rename goes into the log as the server's own op, so every replica folds the same name
     let mut derived = Vec::new();
