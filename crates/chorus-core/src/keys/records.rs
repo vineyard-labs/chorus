@@ -59,6 +59,8 @@ const SYM_WRAP_LEN: usize = 80;
 /// A bound on the texts the server does not otherwise measure (wrapped private keys, the recovery
 /// secret): far above what a P-256 record carries, so a record can't make the server store junk.
 const MAX_BLOB: usize = 4096;
+/// What AES-GCM adds to a wrapped plaintext: its nonce and its tag (§4.9).
+const NONCE_AND_TAG: usize = 12 + 16;
 /// A bound on a name's id part (`device:<id>`, `recovery:<rid>`).
 const MAX_ID: usize = 64;
 
@@ -255,7 +257,7 @@ pub fn parse(kind: &str, account: &str, payload: &Value) -> Checked<Option<Recor
         "key.root" => Record::Root(root(o, account)?),
         "key.wrap" => Record::Wrap(wrap(o)?),
         "key.device" => Record::Device(device(o)?),
-        _ => Record::Recovery(recovery(o, "key.recovery")?),
+        _ => Record::Recovery(recovery(o, account, "key.recovery")?),
     }))
 }
 
@@ -315,13 +317,22 @@ fn b64_of(kind: &str, what: &str, s: &str, len: usize) -> Checked<()> {
     Ok(())
 }
 
-/// A strict base64url text that is not empty and not over [`MAX_BLOB`]: a wrapped key or secret
-/// whose exact length the server does not know ("well formed").
-fn blob(kind: &str, what: &str, s: &str) -> Checked<()> {
-    if s.is_empty() || s.len() > MAX_BLOB || unb64(s, "field").is_err() {
-        return Err(Refusal::bad(format!("{kind}: {what} must be base64url")));
+/// A private half or a recovery secret wrapped under a symmetric key (§4.9 "well formed"): strict
+/// base64url of a nonce (12 bytes), the ciphertext of at least `least` bytes and the GCM tag (16), not
+/// over [`MAX_BLOB`] characters. Its exact length is its encoder's; whether it opens is the devices'.
+fn wrapped(kind: &str, what: &str, s: &str, least: usize) -> Checked<()> {
+    let bytes = if s.len() <= MAX_BLOB { unb64(s, "field").ok() } else { None };
+    if bytes.is_none_or(|b| b.len() < NONCE_AND_TAG + least) {
+        return Err(Refusal::bad(format!("{kind}: {what} is not a wrapped key")));
     }
     Ok(())
+}
+
+/// The fewest bytes of a recovery secret (§4.9, `"chorus-recovery-key/1"`): the purpose and its zero
+/// byte, the account, the epoch of the anchor, the anchor's SPKI and the private half, each text and key
+/// with its 2-byte length.
+fn recovery_secret_min(account: &str, alg: Alg) -> usize {
+    super::recovery::SECRET_LABEL.len() + 1 + (2 + account.len()) + 4 + (2 + alg.spki_len()) + (2 + alg.pkcs8_min())
 }
 
 fn epoch_of(kind: &str, v: Option<&Value>, what: &str) -> Checked<u32> {
@@ -385,8 +396,8 @@ fn root(o: &Map<String, Value>, account: &str) -> Checked<Root> {
     let exchange_alg =
         Alg::parse(Slot::Exchange, o.get("exchange_alg")).map_err(|e| Refusal::alg("exchange_alg", &e))?;
     let sign_alg = Alg::parse(Slot::Sign, o.get("sign_alg")).map_err(|e| Refusal::alg("sign_alg", &e))?;
-    blob(K, "exchange_private", text(K, o, "exchange_private")?)?;
-    blob(K, "sign_private", text(K, o, "sign_private")?)?;
+    wrapped(K, "exchange_private", text(K, o, "exchange_private")?, exchange_alg.pkcs8_min())?;
+    wrapped(K, "sign_private", text(K, o, "sign_private")?, sign_alg.pkcs8_min())?;
     let reason = text(K, o, "reason")?;
     if !REASONS.contains(&reason) {
         return Err(Refusal::bad(format!("key.root: reason must be one of {}", REASONS.join(", "))));
@@ -450,7 +461,7 @@ fn root(o: &Map<String, Value>, account: &str) -> Checked<Root> {
     let mut recovery = Vec::with_capacity(entries.len());
     for e in entries {
         let e = e.as_object().ok_or_else(|| Refusal::bad("key.root: a recovery entry must be an object"))?;
-        let r = self::recovery(e, "key.root recovery entry")?;
+        let r = self::recovery(e, account, "key.root recovery entry")?;
         if r.epoch != epoch {
             return Err(Refusal::bad("key.root: a recovery entry's epoch must be the root's"));
         }
@@ -565,7 +576,7 @@ fn device(o: &Map<String, Value>) -> Checked<DeviceRecord> {
     })
 }
 
-fn recovery(o: &Map<String, Value>, kind: &str) -> Checked<Recovery> {
+fn recovery(o: &Map<String, Value>, account: &str, kind: &str) -> Checked<Recovery> {
     match o.get("kind").and_then(Value::as_str) {
         Some("code") => {}
         Some("shares") => {
@@ -581,7 +592,7 @@ fn recovery(o: &Map<String, Value>, kind: &str) -> Checked<Recovery> {
     let alg = Alg::parse(Slot::Recovery, o.get("alg")).map_err(|e| Refusal::alg("alg", &e))?;
     let public = text(kind, o, "public")?;
     alg.parse_key_text(public).map_err(|e| Refusal::alg("public", &e))?;
-    blob(kind, "private", text(kind, o, "private")?)?;
+    wrapped(kind, "private", text(kind, o, "private")?, recovery_secret_min(account, alg))?;
     let epoch = epoch_of(kind, o.get("epoch"), "epoch")?;
     let mac = text(kind, o, "mac")?;
     b64_of(kind, "mac", mac, MAC_LEN)?;
@@ -1014,8 +1025,8 @@ mod tests {
         let s = |k: &str| args[k].as_str().unwrap().to_string();
         let filler = |n: usize| "A".repeat(n);
         let payload = json!({"epoch": args["epoch"], "kid": s("kid"), "p": s("p"), "exchange_alg": "p256",
-            "exchange_public": s("exchange_spki"), "exchange_private": "AAAA", "sign_alg": "p256",
-            "sign_public": s("sign_spki"), "sign_private": "AAAA", "reason": s("reason"), "at": s("at"),
+            "exchange_public": s("exchange_spki"), "exchange_private": filler(128), "sign_alg": "p256",
+            "sign_public": s("sign_spki"), "sign_private": filler(128), "reason": s("reason"), "at": s("at"),
             "prev": filler(80), "chain": {"by": s("account"), "e": 4, "s": filler(86)},
             "self": {"by": s("account"), "e": 5, "s": filler(86)},
             "mac": filler(43), "wraps": [], "roster": [], "revoked": [], "recovery": []});
@@ -1033,6 +1044,45 @@ mod tests {
             at: &root.at,
         };
         assert_eq!(crate::seal::enc::b64(&record.fields().unwrap()), v["expect"].as_str().unwrap());
+    }
+
+    /// §4.9: the private halves and the recovery secret are at least as long as the shortest thing they
+    /// wrap (real ones, made by E1's code, included); shorter, over the bound or not base64url is refused.
+    #[cfg(feature = "seal")]
+    #[test]
+    fn wrapped_private_values_have_room_for_what_they_wrap() {
+        use super::super::{crypto, recovery::RecoverySecret};
+        use crate::seal::enc::b64;
+        let fx = fixture();
+        let key = crypto::secret_from_scalar(&[7; 32]).unwrap();
+        let pkcs8 = crypto::pkcs8(&key);
+        let spki = crypto::spki(&key.public_key());
+        let secret = RecoverySecret { account: ACCOUNT, anchor_epoch: 1, sign_spki: &spki, private_pkcs8: &pkcs8 }
+            .encode()
+            .unwrap();
+        let pkcs8_min = NONCE_AND_TAG + Alg::P256.pkcs8_min();
+        let secret_min = NONCE_AND_TAG + recovery_secret_min(ACCOUNT, Alg::P256);
+        for (kind, path, least, real) in [
+            ("key.root", &["exchange_private"][..], pkcs8_min, NONCE_AND_TAG + pkcs8.len()),
+            ("key.root", &["sign_private"], pkcs8_min, NONCE_AND_TAG + pkcs8.len()),
+            ("key.root", &["recovery", "private"], secret_min, NONCE_AND_TAG + secret.len()),
+            ("key.recovery", &["private"], secret_min, NONCE_AND_TAG + secret.len()),
+        ] {
+            let with = |text: String| {
+                let mut r = fx["bases"][kind].clone();
+                match path {
+                    [a, b] => r[a][0][b] = json!(text),
+                    _ => r[path[0]] = json!(text),
+                }
+                answer(shape(kind, ACCOUNT, &r))
+            };
+            assert_eq!(with(b64(&vec![7; real])), "ok", "{kind} {path:?}: a real one");
+            assert_eq!(with(b64(&vec![7; least])), "ok", "{kind} {path:?}: the shortest");
+            assert_eq!(with(b64(&vec![7; least - 1])), "bad_request", "{kind} {path:?}: a byte short");
+            for bad in ["", "AAAA", &"!".repeat(1000), &"A".repeat(MAX_BLOB + 4)] {
+                assert_eq!(with(bad.to_string()), "bad_request", "{kind} {path:?}");
+            }
+        }
     }
 
     /// §4.8: `prev` and `chain` are members of every root, null at epoch 1 and at a reset and set
@@ -1163,8 +1213,9 @@ mod tests {
         assert_eq!(st.mac(&kmac(&args), args["account"].as_str().unwrap()).unwrap(), v["expect"].as_str().unwrap());
 
         let (v, args) = load(include_str!("../../../../fixtures/crypto/recovery_mac.json"));
+        // the vector's `private` is a short stand-in no record may carry: the MAC is over the vector's
         let payload = json!({"rid": args["rid"], "kind": "code", "alg": "p256", "public": args["public_spki"],
-            "private": args["private"], "epoch": 1, "mac": "A".repeat(43)});
+            "private": fixture()["bases"]["key.recovery"]["private"], "epoch": 1, "mac": "A".repeat(43)});
         let Some(Record::Recovery(r)) = parse("key.recovery", args["account"].as_str().unwrap(), &payload).unwrap()
         else {
             panic!("a recovery")

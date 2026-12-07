@@ -113,6 +113,21 @@ impl Alg {
         }
     }
 
+    /// The bytes of a public key's canonical SPKI (91 for `p256`).
+    pub const fn spki_len(self) -> usize {
+        match self {
+            Alg::P256 => 91,
+        }
+    }
+
+    /// The fewest bytes of a private key's PKCS#8: for `p256` 67, the scalar alone; with the public
+    /// key beside it, as WebCrypto, the Keystore and E1 write it, 138.
+    pub const fn pkcs8_min(self) -> usize {
+        match self {
+            Alg::P256 => 67,
+        }
+    }
+
     /// The characters of a signature's `s` by a key of this algorithm (`r ‖ s`, 86 for `p256`).
     pub const fn sig_len(self) -> usize {
         match self {
