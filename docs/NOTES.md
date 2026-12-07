@@ -4861,3 +4861,17 @@ keyring yet (E3 wires it), so no stored data moves.
   gated device online, the price of any cold digest there (2 µs an op, measured above).
 - **`alg.json` is a case table**, not a `fn` fixture: core's `tests/fixtures.rs` skips it by name;
   `keys::records`' tests and the server's `keys_ops` run it.
+- **Two test-environment traps seen in E2a r3 (2026-12-08, Fox).** Neither is from E2a's code; both
+  are recorded so the next agent doesn't blame its own change.
+  - `purge_stores` never removes its `purge-stores-*` worlds from `CARGO_TARGET_TMPDIR` (about 68 a
+    run). With 936 left over in one lane's target dir, the Windows gate failed three runs in a row in
+    the pool tests (`a_purge_waits_for_an_active_backup…`, `a_purge_that_cannot_take_the_pool…`,
+    `a_transient_backup_root_error…`), at `Connection::open` after `backup::hold_pool_share`:
+    "unable to open database file". The same code passed in a fresh target dir, and passed again
+    after the leftovers were deleted. The same binary run alone passed every time, even with the
+    leftovers. So this is a correlation, not a proven cause. If those three fail together, clear
+    `<target>/tmp/purge-stores-*` first.
+  - On Linux (WSL Docker, `--memory=8g`), `load::load_small` fails now and then: the server logs
+    `sync error error=database is locked`, and the new device gets an `internal` error frame.
+    Baseline `73d226cd` failed it 1 run in 3; the r3 tip passed 3 of 3. A busy database there
+    surfaces as `internal`, not as a retry. That is a real follow-up, but not a key-record one.
