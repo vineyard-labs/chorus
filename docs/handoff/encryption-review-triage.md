@@ -2475,3 +2475,39 @@ unchanged. A guest's device may now make a history key later than before (after 
 
 **Verification:** docs only; `git diff 1c9c8462 -- crates fixtures` empty; no builds, `scripts/verify.py` not run
 (a deploy gate's timing tests needed the machine quiet).
+
+## E0e r14 (Hydrogen and SubQ r13 re-checks, D-518)
+
+Re-checks at `db1919fb`: Hydrogen (`reviews/e0e-r13-hydrogen.md`) and SubQ (`reviews/e0e-r13-subq.md`) both sign
+off. SubQ raised two Lows; the owner answered Q67 (D-518). No rule widened, no new mechanism, no new owner question.
+Docs only: `crates/` and `fixtures/` are unchanged. §9.4: 254 → 268 lines (the *What is left* residuals, one
+clause in *Sharing old history*).
+
+**SubQ 1, the choice: (a), document; (b) not taken.** (b) would let *Taking one*'s wrap branch accept `K` when it
+verifies at `sig.e` under `A`'s pinned chain and `A` held `after` then, with no check that `A` still counts. That
+is a few lines, but it opens a trust hole:
+- *Taking one*'s liveness checks are what stop a stale signing key. A sign-out is a revoking root, and so is a
+  reset once accepted (§4.4 "For a signer that has reset"). Either one says the old root's key may be in
+  someone else's hands. With (b), that key and the operator could make a new `K` naming an old `after` (one
+  `A` held), wrap it to members and seal `A`'s still-plain old messages under it. Members' devices would take it,
+  which §9.4 says cannot happen ("a new history key needs A's current signing key").
+- A device can't tell a `K` made before the sign-out from one made after it without trusting the operator's
+  applied times. So the check can't be narrowed to "made while `A` counted" either.
+- The loss is bounded. It needs the author to stop counting before any wrapped member's device syncs. It hides
+  only that author's old messages. A guest let back in with no revoking change counts again.
+
+So the residual is stated, not removed.
+
+| Finding | Verdict | Fix | Fixture case |
+| --- | --- | --- | --- |
+| Owner D-518 (answers Q67): keep the Start new chat keys confirmations' current wording | Applied | D-518 in DECISIONS (owner, 2026-12-07, NUMBERS.md text plus an agent's note); Q67 removed from the table and listed as answered; §4.4's note now reads "D-518: the shown text stays as is; the rule covers restored plain copies"; the stage table's r13 entry says Q67 was answered | None: wording only. The rule's case `restart_seals_never_sealed_history` is unchanged |
+| SubQ r13 1 (Low): a member wrapped in a guest's key can't take it once the guest leaves or resets before that member's device opened it, and no member holds it to share; the `key.history` row's "no author ... keeps members from its old messages" overclaims | Agree; (a) | The `key.history` row: the claim is now "makes a key that leaves out an entitled member who never reset", plus a note that a wrap is taken only while the key's signature counts, pointing to *What is left*. §9.4 *Sharing old history*: the wrapped members can share a guest's key only once their devices have opened it, which needs the guest to still count. *What is left*: that residual (any author who leaves, signs out a device or resets; a member author can still share, a guest can't), why it stays (reasoning above), and the single-holder residual (if every member whose device opened a key leaves, is removed, or loses or resets its devices before sharing, the rest never get it) | `history_key.json`: a guest's key `[G, M]` with `M` offline; `G` leaves, signs out a device or resets first → not taken, no Share shown, messages waiting. `M` opened it first → `M`'s share reaches the others. `G` let back in with no revoking change → taken again. `M` the only opener, leaving before sharing → the others never get it |
+| SubQ r13 2 (Low): "a `role` or `term` present" doesn't say whether `null` counts | Agree; chose "non-null" | The history-share branch: "no `role` and no `term` (each absent or null, signed as empty text)", and `bad_input` for "a non-null `role` or `term`" (a null one is read as omitted). Why non-null: §4.9 already signs `lp(term, empty if null)` and an empty `role` for a history share, so null and absent sign the same bytes and accepting null adds no ambiguity. It also spares clients whose serialisers emit optional fields as null | `history_key.json`: a non-null `role` or `term` → `bad_input`; both null → applied, with the same bytes as the share with both omitted |
+
+**Stage 3 text touched (flagged for the stage 3 reviewers):** only §4.4's note beside the first Start new chat
+keys string (now D-518). No string, rule or signed byte changed.
+
+**Strings:** none changed (D-518).
+
+**Verification:** docs only; `git diff db1919fb -- crates fixtures` empty; no builds, `scripts/verify.py` not run
+(a deploy gate is running).
