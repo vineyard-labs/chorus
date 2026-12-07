@@ -420,9 +420,12 @@ impl SocketSession {
                         send(queue, Frame::Error { code: code.into(), message });
                         Ok(SocketStep::Close)
                     }
+                    Err(AuthError::Internal(e)) => {
+                        send(queue, super::failure::frame(&e));
+                        Ok(SocketStep::Close)
+                    }
                     Err(e) => {
-                        let code = if matches!(e, AuthError::Internal(_)) { "internal" } else { "unauthenticated" };
-                        send(queue, Frame::Error { code: code.into(), message: e.to_string() });
+                        send(queue, Frame::Error { code: "unauthenticated".into(), message: e.to_string() });
                         Ok(SocketStep::Close)
                     }
                 }
@@ -1007,10 +1010,9 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
             Ok(Some(result)) => result,
             Ok(None) => break, // it closed before the work could start
             Err(e) => {
-                tracing::error!(%e, "socket database task failed");
                 // Close it the way a normal end closes it: the last frames (and the close frame)
                 // are flushed, rather than dropping the socket out from under the writer.
-                send(&queue, Frame::Error { code: "internal".into(), message: "internal error".into() });
+                send(&queue, super::failure::frame(&e.context("socket database task failed")));
                 break;
             }
         };
@@ -1182,8 +1184,8 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
             }
             Ok(SocketStep::Close) => break,
             Err(e) => {
-                tracing::error!(error = %e, "sync error");
-                send(&queue, Frame::Error { code: "internal".into(), message: "internal error".into() });
+                // A busy database is a retry (`busy`, D-519); anything else is `internal`.
+                send(&queue, super::failure::frame(&e));
                 break;
             }
         }
@@ -2490,14 +2492,19 @@ mod tests {
     }
 
     async fn socket_server_with(adjust: impl FnOnce(&mut Config)) -> (AppState, String, String, String) {
+        let mut cfg = Config::default();
+        adjust(&mut cfg);
+        socket_server_on(crate::db::open_memory().unwrap(), cfg).await
+    }
+
+    /// [`socket_server`] on a connection the test opened (a file database another connection can
+    /// lock, for one).
+    async fn socket_server_on(mut conn: Connection, cfg: Config) -> (AppState, String, String, String) {
         use base64::Engine as _;
         use p256::pkcs8::EncodePublicKey as _;
-        let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
         crate::db::set_meta(&conn, "instance_id", "test").unwrap();
         crate::db::set_meta(&conn, "epoch", "1").unwrap();
-        let mut cfg = Config::default();
-        adjust(&mut cfg);
         let s = Shared::new(conn, cfg).unwrap();
         let (token, device) = {
             let mut conn = s.db.write(Class::Other);
@@ -3148,6 +3155,159 @@ mod tests {
         }
         drop(held);
         assert_eq!(code.as_deref(), Some("too_many_connections"), "the oldest socket is told why it goes");
+        s.shutdown();
+    }
+
+    /// D-519. Another connection holding the write lock (a backup publishing its snapshot, `purge
+    /// --online`, an operator command) used to reach a syncing device as `internal`: the push ran
+    /// in a DEFERRED transaction, read first, and its upgrade to a write got `SQLITE_BUSY` at once,
+    /// with no wait (`load_small` on Linux, the nightly backup's publish reservation). Now:
+    /// 1. a lock held for less than `busy_timeout` is waited for, and the push is simply accepted;
+    /// 2. a lock held longer is the retryable `busy` (never `internal`), for a push and for a hello;
+    /// 3. once it is released, the device's reconnect and its resent push succeed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_database_locked_by_another_connection_is_waited_for_then_retried_never_internal() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        /// The frames up to the first ack or error, which is returned (`None`: the socket ended).
+        async fn answer(ws: &mut Ws) -> Option<Frame> {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                match tokio::time::timeout_at(deadline, ws.next()).await {
+                    Ok(Some(Ok(WsMessage::Text(text)))) => {
+                        if let Ok(f @ (Frame::Ack { .. } | Frame::Error { .. })) = serde_json::from_str::<Frame>(&text)
+                        {
+                            return Some(f);
+                        }
+                    }
+                    Ok(Some(Ok(_))) => {}
+                    _ => return None,
+                }
+            }
+        }
+        /// Hold the write lock on `path` the way another process does, until `release` is sent.
+        fn hold_write_lock(path: std::path::PathBuf) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let (held, is_held) = std::sync::mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let other = crate::db::open(&path).unwrap();
+                other
+                    .execute_batch(
+                        "BEGIN IMMEDIATE; INSERT INTO server_meta(key, value) VALUES ('busy-test', '1')
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    )
+                    .unwrap();
+                held.send(()).unwrap();
+                let _ = wait.recv();
+                other.execute_batch("COMMIT").unwrap();
+            });
+            is_held.recv().expect("the other connection holds the write lock");
+            (release, thread)
+        }
+
+        let dir = crate::app::TestDir::new("busy-sync");
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        let path = cfg.db_path();
+        let (s, base, token, device) = socket_server_on(crate::db::open(&path).unwrap(), cfg).await;
+        let set_timeout = |ms: u64| {
+            s.db.write(Class::Other).busy_timeout(std::time::Duration::from_millis(ms)).unwrap();
+        };
+        let account: String =
+            s.db.read(Class::Other)
+                .query_row("SELECT account_id FROM device WHERE id = ?1", [&device], |r| r.get(0))
+                .unwrap();
+        let op = |n: u8| {
+            let now = now_ms();
+            Op {
+                id: new_id(now as u64, [n; 10]),
+                kind: "member.create".into(),
+                v: 1,
+                scope: format!("account:{account}"),
+                entity_id: Some(new_id(now as u64, [n.wrapping_add(100); 10])),
+                hlc: chorus_core::hlc::Hlc::new(now as u64, 0, 1),
+                device_at: now,
+                tz_offset_min: 0,
+                mono: None,
+                boot_id: None,
+                time_source: TimeSource::Auto,
+                seen_seq: 0,
+                member_id: None,
+                payload: json!({"name": format!("Kai {n}")}),
+                seq: None,
+                account_id: None,
+                device_id: None,
+                occurred_at: None,
+                received_at: None,
+            }
+        };
+        let push = |batch: &str, op: &Op| {
+            let frame = Frame::Push { batch: batch.into(), ops: vec![op.clone()], restore: false };
+            WsMessage::Text(serde_json::to_string(&frame).unwrap().into())
+        };
+        let stored = |op: &Op| -> bool {
+            s.db.read(Class::Other)
+                .query_row("SELECT count(*) FROM op WHERE id = ?1", [&op.id], |r| r.get::<_, i64>(0))
+                .unwrap()
+                == 1
+        };
+        let accepted = |frame: Option<Frame>, batch: &str| match frame {
+            Some(Frame::Ack { batch: b, results }) => {
+                assert_eq!(b, batch);
+                assert!(results.iter().all(|r| r.error.is_none() && r.seq.is_some()), "accepted: {results:?}");
+            }
+            other => panic!("expected the ack of {batch}, got {other:?}"),
+        };
+        let connect = || async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+            ws.send(WsMessage::Text(hello_frame(&device, &token).into())).await.unwrap();
+            ws
+        };
+        let mut ws = connect().await;
+        wait_registered(&s, &mut ws, &device).await;
+
+        // 1. Held for less than busy_timeout: waited for, not an error.
+        set_timeout(30_000);
+        let (release, holder) = hold_write_lock(path.clone());
+        let first = op(1);
+        ws.send(push("held-briefly", &first)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        accepted(answer(&mut ws).await, "held-briefly");
+        assert!(stored(&first));
+
+        // 2. Held for longer than busy_timeout: the retryable `busy`, then the socket closes.
+        set_timeout(200);
+        let (release, holder) = hold_write_lock(path.clone());
+        let second = op(2);
+        ws.send(push("held-long", &second)).await.unwrap();
+        match answer(&mut ws).await {
+            Some(Frame::Error { code, .. }) => assert_eq!(code, super::super::failure::BUSY, "a retry, not internal"),
+            other => panic!("expected the busy error frame, got {other:?}"),
+        }
+        assert!(answer(&mut ws).await.is_none(), "the socket closes after busy");
+        assert!(!stored(&second), "nothing of the refused batch was kept");
+        // A hello while it is still held is told the same.
+        let mut retry = connect().await;
+        match answer(&mut retry).await {
+            Some(Frame::Error { code, .. }) => {
+                assert_eq!(code, super::super::failure::BUSY, "hello: a retry, not internal")
+            }
+            other => panic!("expected the busy error frame for the hello, got {other:?}"),
+        }
+        drop(retry);
+
+        // 3. Released: the reconnect catches up and the resent batch is accepted.
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        set_timeout(5_000);
+        let mut ws = connect().await;
+        wait_registered(&s, &mut ws, &device).await;
+        ws.send(push("held-long", &second)).await.unwrap();
+        accepted(answer(&mut ws).await, "held-long");
+        assert!(stored(&second));
         s.shutdown();
     }
 

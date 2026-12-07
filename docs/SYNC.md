@@ -432,6 +432,14 @@ rejected: it needs the queued ops kept (the memory the bound exists to cap) or r
 per device, and it makes "complete" depend on a resumption that a permanently dead device never
 reaches.
 
+**A busy database (D-519).** Every write transaction the server begins takes SQLite's write lock at
+`BEGIN` (IMMEDIATE), so a lock another connection holds for a moment (a backup publishing its
+snapshot, an online purge, an operator command) is waited for under the busy timeout, and the hello,
+push or catch-up simply goes on. One held longer is answered `{"t":"error","code":"busy"}` and the
+socket closes, at any step: the device reconnects after its backoff with its cursors and sends its
+outbox again (a batch that got `busy` was not stored), as after `slow_consumer`. Never `internal`,
+which is kept for the server's own faults.
+
 ### 6.4 Digests
 
 Per (scope, account): `count` and `xor` = XOR of `sha256(op.id)` truncated to 128 bits over all

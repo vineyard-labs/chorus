@@ -20,13 +20,19 @@ is for reads, auth, blobs, exports and third-party scripts.
   the op and sends it again no sooner (slow mode, D-076).
   Codes: `bad_request`, `unauthenticated`, `forbidden`, `not_found`, `conflict`, `too_large`,
   `rate_limited`, `too_many_connections`, `stale_tab` (sync socket only: an older web tab, §6a),
-  `unsupported_version`, `internal`; per op in a sync
+  `unsupported_version`, `busy`, `internal`; per op in a sync
   `ack`, also `unprocessable` (valid-looking, but the server couldn't store it; never retried,
   and a gap in `op::validate` to fix: DATA_MODEL §2.2).
   Operator powers (D-167) add two: `suspended` (`403` for every REST write and for enrolling a new
   device; in a sync `ack` it is `retry: true` with `retry_after_ms`, so the device keeps the op and sends
   it again - SYNC §6.5) and `quota` (`507 Insufficient Storage` with `retry: false` when an upload
   would take the account over its stored-file quota; nothing already stored is touched).
+  `busy` (D-519) is the database another connection held for longer than SQLite's busy timeout
+  (a backup publishing, `purge --online`, an operator command): REST answers `503` with `retry:
+  true`; the sync socket sends the error frame `busy` and closes, and the device reconnects with
+  its cursors and sends its outbox again, so nothing is lost (SYNC §6.3a). It is never `internal`,
+  which stays for the server's own faults and says nothing more. (The blob routes still answer such
+  a failure `500 internal`, which is also `retry: true`.)
 - Pagination: cursor-based, `?limit=100&before=<id>` / `after=<id>`; responses carry
   `{"items":[…],"next":"<cursor>|null"}`.
 - Versioning: `/api/v1` is stable. Additive changes only; breaking ones get `/api/v2`. The sync

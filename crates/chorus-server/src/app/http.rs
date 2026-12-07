@@ -163,11 +163,8 @@ impl From<AuthError> for ApiError {
             AuthError::KeyMismatch => (StatusCode::UNAUTHORIZED, "bad_key"),
             AuthError::UnknownDevice => (StatusCode::FORBIDDEN, "forbidden"),
             AuthError::SignedOut { .. } => (StatusCode::FORBIDDEN, "signed_out"),
-            AuthError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+            AuthError::Internal(error) => return super::failure::api(error),
         };
-        if matches!(e, AuthError::Internal(_)) {
-            tracing::error!(error = %e, "internal error");
-        }
         ApiError(s, c, e.to_string())
     }
 }
@@ -180,8 +177,7 @@ impl From<rusqlite::Error> for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        tracing::error!(error = %e, "internal error");
-        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error".into())
+        super::failure::api(&e)
     }
 }
 
@@ -472,10 +468,7 @@ impl From<FollowError> for ApiError {
             FollowError::NoSuchAccount | FollowError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             FollowError::SelfFollow | FollowError::BadPrefs(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             FollowError::NotFollower => (StatusCode::FORBIDDEN, "forbidden"),
-            FollowError::Internal(e) => {
-                tracing::error!(error = %e, "internal error");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal")
-            }
+            FollowError::Internal(e) => return super::failure::api(e),
         };
         ApiError(s, c, e.to_string())
     }
@@ -780,10 +773,7 @@ impl From<crate::api_data::DataError> for ApiError {
             D::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
             D::Scope(_) => (StatusCode::FORBIDDEN, "forbidden"),
             D::Bad(_) => (StatusCode::BAD_REQUEST, "bad_request"),
-            D::Internal(e) => {
-                tracing::error!(error = %e, "internal error");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal")
-            }
+            D::Internal(e) => return super::failure::api(e),
         };
         ApiError(s, c, e.to_string())
     }
@@ -2171,10 +2161,7 @@ impl From<crate::post_alerts::AlertError> for ApiError {
         let (s, c) = match &e {
             AlertError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             AlertError::Own => (StatusCode::BAD_REQUEST, "bad_request"),
-            AlertError::Internal(e) => {
-                tracing::error!(error = %e, "internal error");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal")
-            }
+            AlertError::Internal(e) => return super::failure::api(e),
         };
         ApiError(s, c, e.to_string())
     }

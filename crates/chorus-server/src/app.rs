@@ -25,6 +25,7 @@ use crate::follows::{self, FollowError};
 use crate::metrics::Class;
 use crate::{blobs, db, ingest, now_ms, oplog};
 
+mod failure;
 mod http;
 mod jobs;
 pub(crate) mod paged;
