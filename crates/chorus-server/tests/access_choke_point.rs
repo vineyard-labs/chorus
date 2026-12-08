@@ -205,8 +205,8 @@ const RULES: &[Rule] = &[
                 reason: "`chat_visual` DM peer handle/avatar UI lookup (non-access metadata)",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/blobs.rs",
-                reason: "shared-space member avatar access check until Slice 4 `access/`",
+                file: "crates/chorus-server/src/access/blob.rs",
+                reason: "shared-space member avatar access check (blobs::can_read moved to access/blob.rs; Slice 4 splits journal/profile branches)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/space_fronts.rs",

@@ -15,6 +15,7 @@
 //! Slice 1b moves the rest in stages (`docs/handoff/access-1b-plan.md`): identity policy, notify,
 //! export, redact and scope next, `write::judge` last.
 
+pub mod blob;
 pub mod chain;
 pub mod export;
 pub mod identity;
