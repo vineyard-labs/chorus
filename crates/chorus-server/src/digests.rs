@@ -111,9 +111,9 @@ pub fn digest_for(conn: &Connection, reader: Reader<'_>, scope: &str, window: Op
         return visibility::visible_digest_for(conn, reader, scope, window);
     }
     // The first fill may be at hello, outside a batch. Protect its whole refold and insertion
-    // with a snapshot, including when the caller already owns an ingest transaction.
-    conn.execute_batch("SAVEPOINT fill_scope_digest")?;
-    let result = (|| {
+    // with a snapshot, including when the caller already owns an ingest transaction. Outside one,
+    // `db::savepoint` takes the write lock before the refold reads (D-519).
+    crate::db::savepoint(conn, "fill_scope_digest", || {
         let digest = visibility::visible_digest_for(conn, reader, scope, window)?;
         store(conn, account, scope, cutoff, &digest, oplog::max_seq(conn, scope)?)?;
         if cutoff != FULL {
@@ -121,12 +121,7 @@ pub fn digest_for(conn: &Connection, reader: Reader<'_>, scope: &str, window: Op
             evict(conn, account, scope)?;
         }
         Ok(digest)
-    })();
-    if result.is_err() {
-        conn.execute_batch("ROLLBACK TO fill_scope_digest")?;
-    }
-    conn.execute_batch("RELEASE fill_scope_digest")?;
-    result
+    })
 }
 
 /// The digest at the scope's current end, with that end, for a caller that must not refold under

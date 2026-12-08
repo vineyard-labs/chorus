@@ -4961,4 +4961,41 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
     surfaces as `internal`, not as a retry. That is a real follow-up, but not a key-record one.
     In E2a r4's full Linux run it failed again with another symptom, "steady state: 249 of 660
     deliveries arrived" (no `database is locked`), while it passed alone 3 of 3 at both the r4 tip
-    and its base: it fails under the full suite's load, not alone.
+    and its base: it fails under the full suite's load, not alone. (The `database is locked` /
+    `internal` half is D-519, the next section, merged into integration after E2a.)
+
+## A deferred transaction cannot wait for the write lock (D-519, 2026-12-08, Claude Opus 5.5)
+
+- **The trap.** SQLite calls the busy handler (`busy_timeout`) only when a transaction *starts*.
+  A DEFERRED transaction that has read and then writes must upgrade its read lock, and if another
+  connection holds the write lock at that moment SQLite returns `SQLITE_BUSY` ("database is locked")
+  **at once**: waiting could deadlock, so the busy handler is skipped. rusqlite's `transaction()`
+  and `unchecked_transaction()` are DEFERRED by default, and a bare `SAVEPOINT` outside a
+  transaction begins a DEFERRED one too.
+- **How it showed.** `load::load_small` failed on Linux about 1 run in 2 (3 of 6 on `main`
+  01c52eca, WSL Docker `rust:1.98-bookworm`): "steady state: N of 660 deliveries arrived", with
+  `sync error error=database is locked` in the server log. Every lock error fell within ~0.1 s of
+  the test server's nightly backup publishing its snapshot (the clock in the container is UTC, so
+  past `backup.time` 04:00 every run takes one at start). `backup::take` holds an IMMEDIATE
+  reservation on its own connection around the publishing rename and directory fsyncs; a push on the
+  writer (`conn.transaction()`, read first, then insert) upgraded into it and failed, and the
+  device got `internal`. Windows hit the same window less often (its fsyncs are shorter).
+- **The rule now.** `db::open` and `Db::new` set `TransactionBehavior::Immediate`
+  (`db::write_immediately`); top-level savepoints go through `db::savepoint`. The server's single
+  writer (D-164) means taking the lock at `BEGIN` costs nothing. A still-busy database after
+  `busy_timeout` is the wire code `busy` (`app::failure`), never `internal`.
+  `tests/choke_points.rs::every_write_transaction_begins_immediate_in_one_place` keeps it so.
+- **Reproducing on Linux.** `F:/DunBuild/revisit-scratch/busyfix/linux.sh` (a loop over the
+  `load` test binary in Docker, as a non-root user, with each failing run's server log kept;
+  `locked-linux.ps1` runs it under the machine's gate lock). Two traps: the test server takes its
+  nightly backup at start only once the container's local time is past `backup.time` (04:00), so
+  pass `TZ=UTC-14` (POSIX: UTC+14) to put every run in the window; and extract a source tarball
+  with `tar -m`, or its git-commit mtimes are older than the last build and cargo silently runs
+  the previous binary. Results (2026-12-08): `main` 15 of 26 runs failed; the fix 40 of 40 passed.
+- **Merged into integration after E2a (2026-12-08, Fox).** The failure scan
+  (`a_failure_reaches_the_wire_through_app_failure_only`) caught E2a's `keys::register_seal` turning
+  a SQLite error into `Refused { code: "internal", message: e.to_string() }`: the text reached the
+  caller and a busy database answered `500 internal`. It now returns
+  `anyhow::Result<Result<(), Refused>>` like `keys::device_invite`, so the error keeps its source
+  and goes through `failure::api`. D7's new `db::open_existing` (a writable `open_with_flags`) runs
+  the same pragmas as `db::open`, so it begins IMMEDIATE too.

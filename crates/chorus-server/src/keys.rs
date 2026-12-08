@@ -360,57 +360,65 @@ pub fn register_seal(
     device: &str,
     public_key: &str,
     body: &serde_json::Value,
-) -> Result<(), Refused> {
+) -> anyhow::Result<Result<(), Refused>> {
     use chorus_core::keys::alg::{Alg, Slot};
-    let o = body.as_object().ok_or_else(|| Refused::bad("the body must be a JSON object"))?;
-    let alg = Alg::parse(Slot::Seal, o.get("seal_alg")).map_err(|e| match e {
-        chorus_core::seal::Error::UnsupportedAlg => Refused {
-            code: "unsupported_alg",
-            message: "seal_alg names an algorithm this server does not accept".into(),
-        },
-        other => Refused::bad(other.to_string()),
-    })?;
-    let seal_key = o
-        .get("seal_key")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| Refused::bad("seal_key must be a string"))?;
-    alg.parse_key_text(seal_key)
-        .map_err(|_| Refused { code: "bad_point", message: "seal_key is not a key of its algorithm".into() })?;
-    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "seal_key" | "seal_alg" | "seal_sig" | "approve")) {
-        return Err(Refused::bad(format!("unknown field {k}")));
-    }
-    let seal_sig = o
-        .get("seal_sig")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| Refused::bad("seal_sig must be a string"))?;
-    let approve = match o.get("approve") {
-        None => None,
-        Some(serde_json::Value::Null) => Some(None),
-        Some(serde_json::Value::String(t)) if t.len() == 43 && chorus_core::seal::enc::unb64(t, "approve").is_ok() => {
-            Some(Some(t.clone()))
+    let checked = (|| -> Result<_, Refused> {
+        let o = body.as_object().ok_or_else(|| Refused::bad("the body must be a JSON object"))?;
+        let alg = Alg::parse(Slot::Seal, o.get("seal_alg")).map_err(|e| match e {
+            chorus_core::seal::Error::UnsupportedAlg => Refused {
+                code: "unsupported_alg",
+                message: "seal_alg names an algorithm this server does not accept".into(),
+            },
+            other => Refused::bad(other.to_string()),
+        })?;
+        let seal_key = o
+            .get("seal_key")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Refused::bad("seal_key must be a string"))?;
+        alg.parse_key_text(seal_key)
+            .map_err(|_| Refused { code: "bad_point", message: "seal_key is not a key of its algorithm".into() })?;
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "seal_key" | "seal_alg" | "seal_sig" | "approve")) {
+            return Err(Refused::bad(format!("unknown field {k}")));
         }
-        Some(_) => return Err(Refused::bad("approve must be a 43-character tag or null")),
+        let seal_sig = o
+            .get("seal_sig")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Refused::bad("seal_sig must be a string"))?;
+        let approve = match o.get("approve") {
+            None => None,
+            Some(serde_json::Value::Null) => Some(None),
+            Some(serde_json::Value::String(t))
+                if t.len() == 43 && chorus_core::seal::enc::unb64(t, "approve").is_ok() =>
+            {
+                Some(Some(t.clone()))
+            }
+            Some(_) => return Err(Refused::bad("approve must be a 43-character tag or null")),
+        };
+        let spki = chorus_core::seal::enc::unb64(seal_key, "seal_key")
+            .map_err(|_| Refused::bad("seal_key is not base64url"))?;
+        let enrolment = crate::auth::decode_b64(public_key)
+            .map(|der| chorus_core::seal::enc::b64(&der))
+            .ok_or_else(|| Refused::bad("this device's enrolment key can't be read"))?;
+        let sig = chorus_core::keys::device::SealSig { device_id: device, seal_spki: &spki };
+        if !sig.verifies(&enrolment, seal_sig).unwrap_or(false) {
+            return Err(Refused::bad("seal_sig is not this device's signature over the seal key"));
+        }
+        Ok((alg, seal_key, seal_sig, approve))
+    })();
+    let (alg, seal_key, seal_sig, approve) = match checked {
+        Ok(checked) => checked,
+        Err(refused) => return Ok(Err(refused)),
     };
-    let spki =
-        chorus_core::seal::enc::unb64(seal_key, "seal_key").map_err(|_| Refused::bad("seal_key is not base64url"))?;
-    let enrolment = crate::auth::decode_b64(public_key)
-        .map(|der| chorus_core::seal::enc::b64(&der))
-        .ok_or_else(|| Refused::bad("this device's enrolment key can't be read"))?;
-    let sig = chorus_core::keys::device::SealSig { device_id: device, seal_spki: &spki };
-    if !sig.verifies(&enrolment, seal_sig).unwrap_or(false) {
-        return Err(Refused::bad("seal_sig is not this device's signature over the seal key"));
-    }
     let stored: Option<(Option<String>, Option<String>)> = conn
         .prepare_cached("SELECT seal_key, seal_alg FROM device WHERE id = ?1")
-        .and_then(|mut st| st.query_row([device], |r| Ok((r.get(0)?, r.get(1)?))).optional())
-        .map_err(|e| Refused { code: "internal", message: e.to_string() })?;
+        .and_then(|mut st| st.query_row([device], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
     match stored {
-        None => return Err(Refused { code: "forbidden", message: "unknown device".into() }),
+        None => return Ok(Err(Refused { code: "forbidden", message: "unknown device".into() })),
         Some((Some(k), Some(a))) if k != seal_key || a != alg.name() => {
-            return Err(Refused {
+            return Ok(Err(Refused {
                 code: "conflict",
                 message: "this device already registered another seal key: sign it out and link it again".into(),
-            });
+            }));
         }
         _ => {}
     }
@@ -424,7 +432,9 @@ pub fn register_seal(
             params![device, seal_key, alg.name(), seal_sig, tag],
         ),
     };
-    r.map(|_| ()).map_err(|e| Refused { code: "internal", message: e.to_string() })
+    // a database failure keeps its source, so `app::failure` can tell a busy database (D-519)
+    r?;
+    Ok(Ok(()))
 }
 
 /// The optional body of `POST /devices/invite` (§5.2 step 1): `link` = the root wrapped under the
@@ -585,8 +595,8 @@ mod tests {
         .unwrap();
     }
 
-    fn code(r: Result<(), Refused>) -> &'static str {
-        r.err().map_or("ok", |e| e.code)
+    fn code(r: anyhow::Result<Result<(), Refused>>) -> &'static str {
+        r.expect("no database failure").err().map_or("ok", |e| e.code)
     }
 
     fn stored(c: &Connection, device: &str) -> (Option<String>, Option<String>, Option<String>) {

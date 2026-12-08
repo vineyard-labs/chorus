@@ -464,21 +464,13 @@ fn accept_op(
     // Storing and projecting run in a savepoint: an op the projection can't apply (a payload of a
     // shape `op::validate` let through) is refused on its own. Failing here would roll back the
     // whole pushed batch, and the device would resend it forever, its outbox stuck behind one op.
-    conn.execute_batch("SAVEPOINT accept_op")?;
-    match store_and_project(conn, &mut o, suspect, preserved, now) {
-        Ok(derived) => {
-            conn.execute_batch("RELEASE accept_op")?;
-            Ok((AckResult::ok(&o), Some(Accepted { op: o, derived })))
-        }
+    match db::savepoint(conn, "accept_op", || store_and_project(conn, &mut o, suspect, preserved, now)) {
+        Ok(derived) => Ok((AckResult::ok(&o), Some(Accepted { op: o, derived }))),
         Err(e) if !is_transient(&e) => {
-            conn.execute_batch("ROLLBACK TO accept_op; RELEASE accept_op")?;
             tracing::warn!(op = %o.id, kind = %o.kind, error = %format!("{e:#}"), "ingest: op refused, the projection can't apply it");
             Ok((unprocessable(&o, &e), None))
         }
-        Err(e) => {
-            conn.execute_batch("ROLLBACK TO accept_op; RELEASE accept_op")?;
-            Err(e)
-        }
+        Err(e) => Err(e),
     }
 }
 
