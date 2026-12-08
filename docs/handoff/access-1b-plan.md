@@ -103,7 +103,7 @@ baseline + 5 %** measured the same way, not on the absolute budgets alone.
   branch, not rebased. Migration renamed `0041_channel_root`; every rule integration changed in a function
   stage A moved is ported into `access/` (E2a `Reader`/`receives` in `read`, G0 row shape in `item`/`read`,
   `roster_for` in `redact`, the absent-parent text in `state::Closed`). Report:
-  `F:\DunBuildevisit-scratch\merge-access-1b-report.md`. Stage B starts from the merge commit.
+  `F:/DunBuild/revisit-scratch/merge-access-1b-report.md`. Stage B starts from the merge commit.
 - [x] Stage A steps 1-8: `608a9ecf` chain, `be7e1cf2` rights, `9e03e1ee` item, `592c4ee4` read + subject +
   state (steps 4 and 5 in one commit), `cbf200c7` migration 0040, `a0c377cc` caller matrix + definitions
   scan, `af593412` ACCESS-0 nits.
