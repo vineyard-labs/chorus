@@ -4886,4 +4886,9 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   `busy_timeout` is the wire code `busy` (`app::failure`), never `internal`.
   `tests/choke_points.rs::every_write_transaction_begins_immediate_in_one_place` keeps it so.
 - **Reproducing on Linux.** `F:/DunBuild/revisit-scratch/busyfix/linux.sh` (a loop over the
-  `load` test binary in Docker, as a non-root user, with each failing run's server log kept).
+  `load` test binary in Docker, as a non-root user, with each failing run's server log kept;
+  `locked-linux.ps1` runs it under the machine's gate lock). Two traps: the test server takes its
+  nightly backup at start only once the container's local time is past `backup.time` (04:00), so
+  pass `TZ=UTC-14` (POSIX: UTC+14) to put every run in the window; and extract a source tarball
+  with `tar -m`, or its git-commit mtimes are older than the last build and cargo silently runs
+  the previous binary. Results (2026-12-08): `main` 15 of 26 runs failed; the fix 40 of 40 passed.
