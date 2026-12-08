@@ -15,6 +15,12 @@ All questions from the 2026-09-23 spec round are answered (D-045 to D-054). Q14 
 Q58 (a cancel that raced a send from a tab that lost the lock) was answered 2026-11-30: the cancel becomes a delete of the sent message (D-482).
 Q60 (a restored emoji whose name a live one took) was answered 2026-11-30: stored and renamed to the first free `name_2`; the one the server received first keeps the name (D-485).
 
+Q67 (the Start new chat keys confirmations don't name restored plain copies) was answered 2026-12-07: keep the current wording; the rule is unchanged (D-518).
+
+Q66 (a restored plain copy of a message sealed before a chat's restart, when no device kept the sealed copy) was answered 2026-12-07: seal it with the new keys, as ENCRYPTION §9.4 already says (D-510).
+
+Q65 (a DM where one person left and the other lost every key) was answered 2026-12-06: offer it; the one still in the DM may start new chat keys for themselves alone (D-505).
+
 Q63 (plain messages from before a chat's restart) was answered 2026-12-06: they are sealed under the new keys, a narrow stage 3 exception for never-encrypted messages that needs a two-family review (D-501).
 
 Q64 (a recovery friend stops qualifying) was answered 2026-12-06: warn before your own action weakens recovery; offer, never force, a new split with or without a replacement (D-502).

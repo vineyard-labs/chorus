@@ -1902,3 +1902,612 @@ families)** before E2a builds it. Report: `F:/DunBuild/revisit-scratch/d504-repo
 **For the two reviewers, read-only:** is the field on every public key a record or registration carries (look for
 any SPKI the list misses)? Does the SPKI-binding argument hold for every statement, including `seal_sig`'s text form
 and the recovery secret's anchor? Do the refusal codes fit API.md? Does any E1 byte change?
+
+## E0e r2 (Neon + Astra stage 4, Hydrogen D-504)
+
+Fix round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `19cd4984`. Reviews:
+`reviews/e0e-stage4-neon.md` and `reviews/e0e-stage4-astra.md` (range `10279466..08b32bc2`, both not sign off),
+`reviews/d504-hydrogen.md` (sign off with M1) and `reviews/d504-astra.md` (not sign off, local corrections).
+Commits: `68af40aa` (stage 3 amendment, restart), `7112cdef` (§9.4), `111b4e5c` (§5.8), `cfd3a18e` (§6.9),
+`483ed44e` (D-504), `29153baf` (fixtures, privacy_audit). Every finding was checked against the text first.
+
+**Stage 3 amendments in this round (both reviewers re-check these as stage 3 text, not only stage 4):**
+
+1. `68af40aa` §4.4 **Start new chat keys** eligibility: "no present member's current exchange key was given the
+   current secret" becomes "no exchange key on any present member's current root chain since that account's latest
+   applied `reset` (or its first root) was given it", for devices and the server alike; the server also requires a
+   wrap to the starter's current exchange key in a space restart; the second-restart guard now holds across ordinary
+   rotations. A member with no applied root does not block; one not fully synced makes the action wait. A refuting
+   member already wrapped by the restart opens the warned Ask from Sync issues. D-497's agent text (not the owner's
+   words) follows. Vector `restart_chain_since_reset`.
+2. `68af40aa` §4.4 boundary sentence (H1): old secrets and anything sealed under them or the old `P` never cross;
+   D-501's never-encrypted messages are the one thing that does. Restart copy names D-501 (Astra L1); guest removal
+   depends on the starter's role (Neon L1).
+3. `68af40aa` status row 3 and §11.1 E5: E5 adopts D-498's `space.create` authority object from its first boundary
+   digest (M3).
+4. `7112cdef` §4.8 `key.space_epoch` row's history clauses (the row is stage 3; its history clauses are stage 4):
+   sources, `parent`, author in `members`.
+
+Also touched in a signed-off stage 1 row: the `key.recovery` row gains `replaces?` and clauses marked "Stage 4,
+`shares` only" (`111b4e5c`); nothing changes for `kind: code`, and the `recovery` MAC layout is unchanged.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon B1 / Astra comparison Blocker: restart eligibility on the newest key only | Agree | Chain since latest reset; starter wrap checked by the server; second restart guarded; refuting-member path | `68af40aa` |
+| Neon B2 / Astra H3: `roster` as a source; grant-only holders; missing `parent`; subset rule | Agree | Sources `keep` or the counting admission grant of `after`; `parent` = `after`'s statement; keyless/unknown omitted; grant-only members wrapped without the inviter; row text | `7112cdef` |
+| Neon B3.1 / Astra H4: guest-free internal space refused `stale_key` | Agree | The old-op exception applies only with an applied epoch 1; otherwise the owner's current `P` | `7112cdef` |
+| Neon B3.2 / Astra H1: asides and members-only messages could reach a history key | Agree | Visibility first: they and their edits and files stay under the author's `P`; reseal refused `already_sealed`; D-501 path seals still-plain ones under current `P` | `7112cdef` |
+| Neon B3.3 / Astra H4: attachments, `attachment.set`, edits, forwards | Agree | "Old message ops" take the key of their message (visibility and `received_at` of the message); unlisted attachment under `P`; stop between transactions | `7112cdef` |
+| Neon B3.4: `segment == null` guard on the `P` reseal | Agree | Original segment only | `7112cdef` |
+| Neon B4.1 (race A, stale-root/pre-reset/signing-out batches) / Astra H6 | Agree | `key.recovery.epoch` and the wrap must be the current root (`stale_key`) | `111b4e5c` |
+| Neon B4.2 (race B) / Astra H6 | Agree | Held/waiting/current; the adder restates the split under the newest root (same rid, new epoch, server rules); waiting splits never shadow; "Saved" only once held | `111b4e5c` |
+| Neon B4.3 / Astra M3 (concurrent splits, D-320) | Agree | Plain `replaces` compare-and-set outside the MAC; a restatement loses to a split held meanwhile; the person chooses again | `111b4e5c` |
+| Neon B4.4 (row key `kind`) | Already fixed by the stage 1 merge (`83cfa301`): row key `rid` | Restatement keeps every statement | `111b4e5c` |
+| Neon H1 | Agree | Boundary sentence | `68af40aa` |
+| Neon H2 / Astra comparison High | Agree | History epoch accepted when its writer counts at the device's head now; otherwise a `via=read` grant written as a due item when the writer leaves or rotates | `7112cdef` |
+| Neon H3.1–H3.2 / Astra H7: former or blocked friends still notified and releasing | Agree | D-345 checked at request and release (mutual follow, no block); shares already delivered can't be recalled (What is left) | `111b4e5c` |
+| Neon H3.3: superseded splits requestable | Agree | Requests and releases only for the current split; a request whose split stops being current takes no releases | `111b4e5c` |
+| Neon H3.4: step 7 "retires the old one" | Agree | The fresh split retires the old one at the next root after it is held | `111b4e5c` |
+| Neon H4 / Astra M6: vectors | Agree | Stage 4 fixtures block; a37 (D-487), a39, a40, a41, a48 | `29153baf` |
+| Neon M1 / Astra M5: token revocation | Agree | D-320 proposal; bearer disabled first; crash order from the receipt; `revoked: false` at creation; non-content tokens by DELETE alone | `cfd3a18e` |
+| Neon M2 / Astra M4: `key.share` checks | Agree | `1 ≤ x ≤ holders`, distinct, one per holder, `c` 168, batch completeness incl. the wrap | `111b4e5c` |
+| Neon M3 | Agree | E5 adopts D-498 | `68af40aa` |
+| Neon M4 / Astra M3: D-502 copy and offer | Agree | Block, threshold up/down, turning off, N < T, capped "any T of N", fewer than two friends, recheck before save, effective-follow evidence | `111b4e5c` |
+| Neon L1 | Agree | Role-dependent guest removal | `68af40aa` |
+| Neon L2.1 | Agree | §11.1 E7 row | `111b4e5c` |
+| Neon L2.2: bind `rid` in the `request` tag | Declined | The tag layout is in §4.9's stage 1 table, built with E1's statement builders; changing it changes E1 bytes. N already drops a release whose `rid` differs, and the server now takes releases only for the current split, so a redirected confirmation wastes at most one code | — |
+| Astra H2: history key writer entitlement; projected permissions | Agree for the writer; partly for recipients | Writer must be entitled to the whole piece (server: author in `members`). Internal spaces (text under the owner's `P`): only the owner's own verified `history` choice. Shared spaces and DMs: the range is all plain text the operator already serves, so projected floors decide; a wrap gives nobody text the operator could not hand them. No qualifying writer: nothing written, `seal-status` lists it | `7112cdef` |
+| Astra H5: older backup vs "never encrypted" | Agree | Restoring seal (a replica re-sends its sealed copy, accepted under an older key of the scope); without one, the residual is stated in *Before a restart* and What is left | `7112cdef` |
+| Astra M1: keyless members; DM after a leave | Agree | No applied root: holds nothing, doesn't block, gets no wrap; unsynced: wait. DM with one present participant: not covered by D-497's words, owner question Q65 (default: not offered) | `68af40aa` |
+| Astra M2: floors moving between proposal and apply; same-millisecond messages | Agree | Server checks no floor inside `covers` in the apply transaction; loser recomputes; range by `seq`, `until ≤` epoch 1's time | `7112cdef` |
+| Astra L1 | Agree | Restart copy | `68af40aa` |
+| Hydrogen M1.1 / Astra D-504 #2: gate vs D-504 checks; `null`/number | Agree | §4.9 "Algorithm checks, in order" referenced from §4.1, the §4.8 rows, §5.8, §8.2; shape checks before state checks | `483ed44e` |
+| Hydrogen M1.2: `key.device` equality before `bad_point` | Agree | Parse first, then compare | `483ed44e` |
+| Hydrogen M1.3 / L3 / Astra D-504 #2: ordering and device-side vectors | Agree | `alg.json` ordering, below-gate, off-curve, no-fallback, stored-record cases | `483ed44e` |
+| Hydrogen L1 | Agree for §4.2 rotation; no change for the chain summary and §4.7 pin (sound, as the review says) | Rotation reads `device.seal_alg` | `483ed44e` |
+| Hydrogen L2 | Agree | Status row 4 names D-504; step 4 "`seal_alg` and `seal_key`"; step 5's holder read includes `seal_alg` | `111b4e5c`, `483ed44e` |
+| Hydrogen L3: HTTP status | Agree | `400` stated in §4.9; API.md's error list is E2a's (its writer has the same instruction) | `483ed44e` |
+| Astra D-504 #1: device rows without a seal registration | Agree | Key, algorithm and signature null together until a successful PUT; storage vectors | `483ed44e` |
+| Astra D-504 #3: byte-identical fresh signatures; wrong file names | Agree | Compare statement bytes and deterministic MACs, verify stored signatures, cite the real E1 files | `483ed44e` |
+| Astra D-504 #4: holder checks `seal_alg` before the tag | Agree | §5.8 step 5; zero-release vector in `recovery_request.json` | `111b4e5c`, `29153baf` |
+| Astra D-504 #5: agility note; "encryption key record or seal-key registration"; D-504 quote | Agree | Signature lifetime, 256 KiB per-op cap first, illustrative order; intro wording; the quote is now the owner's actual words, the rest marked as the orchestrator's summary | `483ed44e` |
+
+**Owner questions from this round:** Q65 (a DM where one person left and the other lost every key). To confirm, not
+blocking: D-504 puts no algorithm field on wraps (the recommendation the owner said yes to named "key and wrap
+records"); a wrap's algorithm is always its recipient key's, and a field would change E1's wrap bytes.
+
+**Verification:** docs only; `scripts/verify.py --changed` passed its docs stages (tokens, projection, API, script
+tests, `cargo fmt`) and stopped at `cargo clippy` on this machine's missing `kernel32.lib` (environment, no code
+changed).
+
+## E0e r3 (Neon r2 re-check, D-505, D-506)
+
+Fix round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `25536b7e`. Review:
+`reviews/e0e-r2-neon.md` (range `19cd4984..25536b7e`: stage 3 amendments sign off, D-504 ready, stage 4 not sign
+off). Owner decisions D-505 (answers Q65, "Offer it") and D-506 ("Keep as designed", "Keep it"). Astra's re-check of
+the same range had not arrived when this round ended. Commits: `1b9f9229` (D-505, D-506, Q65), `c0c75447` and
+`62471330` (§5.8), `aa37d3a7` (§9.4), `78eac8a7` and `47e0b094` (§6.9). Every finding was checked against the text first.
+
+**Stage 3 amendments in this round (re-check as stage 3 text):**
+
+1. `1b9f9229` §4.4 **Start new chat keys**, D-505: a new DM case. When the other person's `space.leave` is applied
+   (positively known, else nothing is offered) and the one still in the DM lost every key, that one may start new
+   chat keys for themselves alone. Eligibility is the existing condition over the one present participant; the person
+   who left is not checked (they may still hold the parent secret, since the `leave` successor may never have been
+   written). Server: the starter is the only present account, `members` exactly the starter, a reset of the starter
+   after the parent superseding every exchange key of it given the parent secret, one wrap to its current key, plus
+   the checks every restart has. Warned copy names the person who left. A returning person is a new admission, gets
+   the new segment only when given it, opens the same warned Ask, never refutes it. The two-person DM case, shared
+   and internal spaces, and D-494 are unchanged. Vector `dm_one_present_reset_restart`; status row 3 notes it.
+2. `aa37d3a7` §4.4 vector `restart_seals_never_sealed_history` (D-501) and §9.4 *Before a restart* (D-501 text):
+   the backup case now uses a pre-epoch-1 message E6 had sealed under an old-segment history epoch (or the old `P`),
+   restored only by its author's device; M3 (sealed at write under E3) is no longer claimed to be restorable plain.
+
+Also touched in signed-off stage 1 text (stage 4 only, E1 bytes unchanged): the `key.recovery` row gains
+`replaces_mac` (`shares` only) and the §4.9 MAC table gains `split-replaces` and `recovery-off`; the `recovery` MAC
+layout is untouched.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon B1: unauthenticated `replaces` lets a server invert split replacement | Agree | `replaces_mac` under `Kmac` of `epoch` (`split-replaces`: `lp(rid) lp(replaces)`), remade on restatement; a `shares` record without a valid one is no split and shows in Sync issues, which is no more than withholding it; server: present on `shares`, absent on `code`; tampered-`replaces` cases in `recovery_split.json` and a47. The analogy to `key.device.link` is gone | `c0c75447`, `62471330` |
+| Neon H1.1: `kid\|to` `conflict` invented; deadlock on a second rotation or departure | Agree | Removed from §9.4 and the fixture; a later grant of the same `kid\|to` applies (stage 3 has no duplicate refusal), devices open any counting one | `aa37d3a7` |
+| Neon H1.2: due trigger only on the writer; rule 4 recipients missed | Agree | New *Reading grants as a due item*: H is due for any entitled participant it was given to (H's `members`, rule 4, a reading grant) whenever no wrap to a key on its chain since its reset is signed by an account counting now; rechecked on every departure, revoking change or reset; 0–30 s wait, dropped when a counting grant arrives; authority per §4.4 rule 3 | `aa37d3a7` |
+| Neon H1.3: `after == head` excluded | Agree | "the device's head or an older live epoch reached from it" | `aa37d3a7` |
+| Neon H2.1: M3 under H in the backup case | Agree | Vector rewritten with a pre-epoch-1 P1 sealed under H0 (and internal under the old `P`); *Before a restart* says why post-epoch-1 messages never come back plain | `aa37d3a7` |
+| Neon H2.2: restoring seal ownership and `KeyRule` | Agree | Only a device of the op's author account restores (others `404`, they keep their copy, "Sealed copy differs"); the key must be one the op's `KeyRule` and visibility allow (history epoch for public space messages, the author's `P` for asides, members-only, unlisted attachments and internal spaces, the `KeyRule` family for account ops; never a live epoch); `reseal_race.json` refusals | `aa37d3a7` |
+| Neon M1: turning friends recovery off has no wire op | Agree | `key.recovery_off {rid, epoch, mac}` (`recovery-off` MAC): current root (`stale_key`), current split (`conflict`, D-320); applied: no current split, shares/requests/releases stop, retired at the next root; a later split has `replaces` null; withheld record = the split-not-yet-retired residual. Row in §4.8, E7 row, fixtures | `c0c75447` |
+| Neon M2: restatement racing an ordinary root gets `conflict` | Agree | `stale_key` when `epoch` or the wrap's root is not current; the adder re-reads (held → done, else restates); `conflict` kept for a reset, inactive author device, retired or turned-off split, stale `replaces`; `bad_input` for other field changes or a missing wrap | `c0c75447` |
+| Neon L1: history source tags under `conflict`; "counting" in the server column | Agree | `admit`, `guest`, `roster` on a history epoch are `bad_input`; server column says "an applied account-addressed grant of this space to that account whose `target` is `parent`" | `aa37d3a7` |
+| Neon L2: `key.share` ingest omits the block check | Agree | "with no block either way" | `c0c75447` |
+| Neon L3: when the "not saved" notice clears | Agree | When a newer split is held, after a reset, or after turning off; the Sync issue can be dismissed, the Settings line stays until then | `c0c75447` |
+| Neon L4: "revoke it again" after `DELETE /tokens/{id}` hid the token | Agree | The notice carries "Revoke again"; Settings → Advanced → API tokens keeps listing it as "Disabled, keys not changed" from the root's roster and `key.token` | `78eac8a7`, `47e0b094` |
+| Neon L2.2 (r2, declined) | Neon agrees with the decline | — | — |
+
+**Owner decisions recorded:** D-505 (Q65 answered "Offer it"; removed from OPEN_QUESTIONS), D-506 (D-504 "Keep as
+designed": no algorithm field on wraps; "Keep it": a blocked or no-longer-mutual recovery friend is out from that
+moment). D-497's, D-500's, D-502's and D-504's agent text point to them.
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r4 (Neon r3 re-check)
+
+Fix round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `47800e78`. Review:
+`reviews/e0e-r3-neon.md` (range `25536b7e..47800e78`: stage 1 rows, E1 bytes, owner decisions and the D-501 vector
+clean; B1, M1, M2, L1–L4 closed; stage 3 amendment D-505 and stage 4 not sign off). Astra's re-check of `47800e78`
+had not arrived when this round ended. Commits: `8188bea9` (D-505), `ee3e7ecf` (§9.4 reading grants), `3edb09fb`
+(§9.4 restoring seal), `f28bd7f9` (§5.8). Every finding was checked against the text first; all five hold.
+
+**Stage 3 amendment in this round (re-check as stage 3 text):**
+
+1. `8188bea9` §4.4 **Start new chat keys**, D-505: the server and the device now check one condition, word for word:
+   the starter has an applied reset, and no exchange key on its current root chain since its latest applied reset
+   was given the parent secret (parent's `grants` or a detached grant). The order "a reset that follows the parent"
+   is gone: it refused the honest case where B's device wrote the `revoke` successor E6 after A's reset, listing A
+   unwrapped, and B then left, so A was offered the action and refused `conflict` for ever. The reset may come before
+   or after the leave. A remaining person who never reset is still not offered it (not widened). Vector
+   `dm_one_present_reset_restart`: accepts Neon's trace; refuses a reset before E5 where E5 (or a detached grant)
+   wrapped a key of A's reset chain, and an A that never reset. D-505's agent text says the same. The two-person DM
+   rule ("at least one reset must follow the parent") is unchanged: there it always holds.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon S3-H1: D-505 server order check contradicts device eligibility; wedge after an unwrapped `revoke` successor | Agree | As above. Neon's side note (the D-505 eligibility sentence lacked "since its first root if it never reset"): answered by requiring an applied reset on both sides, which is what the owner's answer covers | `8188bea9` |
+| Neon S4-H1: a non-counting `via=read` grant can be laundered into a counting one | Agree | A holder knows H was given to P only from a record it verified while its signer counted at its head (a cut that attests it too): P in `members` of H as taken (writer counting, or reached by a counting reading grant, which vouches for H), or a rule-4 / `via=read` grant that counted when first verified; recorded then. A grant first seen after its signer stopped counting records nothing and makes nothing due. Laundering case in `history_reading_grant.json` and a47; D-499 text | `ee3e7ecf` |
+| Neon S4-M1: restoring seal bans live epochs for non-message Space ops | Agree | The live-epoch ban is scoped to message ops; `space.create`, `space.set`, `space.set_roles`, `channel.create`, `channel.set` accept an applied live epoch of that space in any segment (or the author's `P` in an internal space sealed before epochs); wording fix for audience/card vs item `keys`; accepted case in `reseal_race.json` | `3edb09fb` |
+| Neon S4-M2: withheld `key.recovery_off` plus a `replaces: null` split gives two current splits | Agree, fixed at the source | A new split's `replaces` is the account's **base**: its current split, else the split turned off since the last root change; null only when neither. So a withheld `key.recovery_off` still leaves one line (the new split replaces the turned-off one). Restatement of such a split after a root retired the turned-off one applies. Defence as Neon asked: two held splits that would each be current → neither is current, "Your recovery friends don't match across your devices." in Settings and Sync issues, a root names neither, until a sync settles it or a reset. `key.recovery` row, D-500 text, `recovery_split.json` | `f28bd7f9` |
+| Neon S4-L1.1: step 7 ignores an applied `key.recovery_off` | Agree | Step 7 adopts nothing and says "Recovery with these friends was turned off" when an applied `key.recovery_off` whose MAC verifies under the adopted roots names the split; fixture case | `f28bd7f9` |
+| Neon S4-L1.2: §4.8 server tables omit `key_recovery_off` | Agree | Added (stage 4) | `f28bd7f9` |
+| Neon info (L4): DESIGN.md groups API tokens under Advanced → Data, the web mounts it at Settings → Data → API tokens | Noted, no change here | ENCRYPTION already names the real screen (`47e0b094`); the DESIGN.md grouping is outside this docs round | — |
+
+**Owner decisions recorded:** none new.
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r5 (Neon r4 re-check)
+
+Fix round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `91b81b16`. Review:
+`reviews/e0e-r4-neon.md` (range `47800e78..91b81b16`: stage 3 amendment D-505 signed off; S3-H1, S4-M1, S4-L1 closed;
+S4-H1 partly closed, S4-M2 closed with a follow-up; stage 4 not sign off). Astra's re-check of `91b81b16` had not
+arrived when this round ended. Commits: `2832f25c` (§9.4), `4cba9d92` (§5.8). D-505 is unchanged. Both findings were
+checked against the text first and hold.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon S4-H2: a counting participant never given H, with a server flipping `history`, signs a `via=read` grant of H holding random bytes, then signs out or leaves, and an honest holder wraps the real H to it | Agree | Each device keeps, per H, the accounts it knows were given H, built only from what it verified: H's `members` as read when it took H, plus the signer of the reading grant it took H by (that grant opened to H's `kid`) and its own account; then the recipient of a rule-4 or `via=read` grant that counted when verified and whose signer was already in the set. A counting grant whose signer is not in the set yet waits and records once its signer is recorded, if it still counts then (the same set whatever the arrival order). A grant from a signer never in the set, or a key-addressed one, records nobody and makes nothing due. Oracle case (to C and to accomplice Z, also on an honest server after a `history` change no holder made) and an ordered-chain accept case in `history_reading_grant.json`; a47; D-499 text. Neon's optional server check (the author of a `via=read` grant entitled to `kid`) declined: a flipped `history` makes the author entitled, so it stops neither variant, and the device rule closes both | `2832f25c` |
+| Neon S4-M3.1: device and server bases differ after a root that missed `key.recovery_off(S1)` and kept S1 | Agree | One rule on both sides: the **base** is the split held under the newest root, named in no root's `revoked`, that no split held under that root replaces; the current split is the base unless an applied `key.recovery_off` names it. Step 2, the `key.recovery` row and Turning it off now all point at it; a root that missed the turn-off does not retire the split, so the base is still S1 | `4cba9d92` |
+| Neon S4-M3.2: which turned-off split is the base after S1 → off → S2 → off → S3 | Agree | Same rule: S1 is replaced by S2, so the base is S2; vector | `4cba9d92` |
+| Neon S4-M3.3: "no split held after it" over-rejects the restated split itself | Agree | The exception now reads: the account has no base and `replaces` names a split an applied `key.recovery_off` turned off that a root has retired since; the restated split's own earlier statement does not count. Two-base defence widened from "current" to "base": in that state the device also sets up no new split until it settles | `4cba9d92` |
+
+**Owner decisions recorded:** none new. One small behaviour addition to flag for review: in the "don't match" state
+(only reachable with a dishonest server) the device sets up no new split until a sync settles it or a reset.
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r6 (Neon r5 re-check)
+
+Fix round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `7f475068`. Review:
+`reviews/e0e-r5-neon.md` (range `91b81b16..7f475068`: D-505 unchanged; S4-H2 and S4-M3 closed; two new, stage 4 not
+sign off). Astra's re-check (Codex) reviews the tip after this round. Commit: `9c1da3f2` (§4.8, §5.8, §9.4
+`recovery_split.json`, D-500). D-505 is unchanged. Both findings were checked against the text first and hold.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon S4-M4: checking a restatement's `replaces` against the base (not the current split) lets a waiting split undo a later `key.recovery_off` (S1 restated under e + 1 or e + 2 after off(S0)), revive after a newer split was held, turned off and retired, or revive an already-replaced S0 when e + 1 missed both | Agree | A restatement is `conflict` once a `reset` root, another `shares` split (a different `rid`) or any `key.recovery_off` applied after its first statement, in the account's applied order (`kind: code` records and the same `rid`'s own restatements do not count); this also makes the retired-turn-off exception need the turn-off before the first statement. The adder does not restate then and drops the split; devices apply the same rule in scope order and never take a refused restatement as holding its split. Vectors for all four traces (trace 1 under e + 1 and e + 2), plus still-applied cases (racing ordinary roots; S1 off, S2, e + 1 revoking or keeping S1, restate S2; a code record between); D-500 text. Trace 3 ends with neither S0 nor S1 restatable: "not saved" shows and the person chooses again (refuse, don't merge, D-320) | `9c1da3f2` |
+| Neon S4-L2.1: the two-base settling list names `key.recovery_off`, which no longer settles under the base rule and pulls against "a root names every turned-off held split in `revoked`" | Agree | Took the second of Neon's two options: in the two-base state the device's root still retires a held split a MAC-valid `key.recovery_off` names (the person turned it off), and that root settles it; otherwise names neither. Settling list now: the withheld linking split, or a root (its own included) naming one in `revoked`; a new split naming one of them does not settle it | `9c1da3f2` |
+| Neon S4-L2.2: a record naming one of them does not settle two `replaces: null` bases; the withheld-link shape is missing from the parenthetical | Agree | Parenthetical now "for instance" and adds A (null) and C naming a withheld B | `9c1da3f2` |
+| Neon S4-L2.3: `recovery_split.json` still says "would each be current" and doesn't pin the setup block | Agree | Vector says "the base", covers the withheld-link shape, B arriving settling it, a new split naming A leaving two bases, no new split offered, and the turned-off one retired by the device's root | `9c1da3f2` |
+
+**Owner decisions recorded:** none new. Behaviour to flag for review: a waiting split is no longer restated after
+the person turned recovery with friends off or set up another split on another device; and in the "don't match"
+state a device's root retires one of the two splits if a valid `key.recovery_off` names it.
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r7 (split lifecycle simplified)
+
+Design round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `e048019a`. Review:
+`reviews/e0e-r6-neon.md` (range `7f475068..e048019a`: D-505 unchanged; S4-M4 closed; S4-M5 and S4-M6 open, stage 4
+not sign off). The orchestrator asked not to patch §5.8 case by case again (rounds r3 to r6 each found new edge
+cases) but to write the invariants down and replace the rules with the simplest model that keeps them. Commit:
+`1bb58cf5` (§4.8 `key.recovery` and `key.recovery_off` rows, §4.9 `split-line` and `recovery-off`, §5.8, §11.1
+E7 row, `recovery_split.json`, `recovery_offers.json`, a47, D-500). D-505, D-502 and D-506 are unchanged.
+
+**Model.** Every split and every turn-off since the newest reset is one record on the account's recovery line,
+numbered by `line` (plain for the server; under `line_mac`, purpose `split-line`, for a split and under the
+turn-off's own `mac` for a `key.recovery_off`; E1's `recovery` MAC is untouched). The server applies only the next
+number (`conflict`, D-320). The head (highest number) is what the person last chose; only a new record moves it,
+roots never do. The current split is the head when it is a split held under the newest root. Each root retires every
+split below the head. The adder restates its split only while it is the head. Two records with one number at the top
+is "don't match"; a gap changes nothing. The `replaces` field, the base, the two-base defence, the restatement
+"followed by" order rule and the retired-turn-off exception are gone. §5.8 "What the line keeps" lists the
+invariants.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon S4-M5: in the two-base state, retiring the split a `key.recovery_off` names lets a withheld link (A, [B], C, off(C)) make A current | Agree | Gone with the two-base state: the head is the highest number, so the device's head is off(C) [4] with B withheld; recovery stays off, no "don't match", its root revokes A and C | `1bb58cf5` |
+| Neon S4-M6: A, B (replaces A), off(B), then an honest racing root keeping A makes A current again | Agree | Roots never move the head: the head is off(B) [3] on the server and every device; A's requests and releases refused; the next informed root revokes A and B | `1bb58cf5` |
+
+**Behaviour to flag (owner question in the report):** while the head is a waiting split (a racing root missed it),
+the account has no current split; the earlier draft kept the replaced split current until the new one was restated.
+A turn-off may name a waiting head. S4-M4 trace 3 (S0, S1, e + 1 missing both) now ends with S1 restated and
+current, not "not saved".
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r8 (D-508: root-owned splits)
+
+Design round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `365d9ab9`. Review:
+`reviews/e0e-r7-neon.md` (range `e048019a..365d9ab9`: the r7 line closes S4-M5, S4-M6 and all ten traces; D-502,
+D-505, D-506 unchanged; new S4-H3, S4-H4, S4-M7, S4-M8, S4-M9, S4-L3, S4-L4; stage 4 not sign off). Owner decisions:
+D-507 ("Pause recovery", the r7 question), then the same day D-508 ("Adopt Neon's model",
+`reviews/recovery-friends-alt-neon.md`), which supersedes D-507. The round started as a patch of the r7 line (records
+counted only under the newest root or its carry, a pause for unconfirmed records); the orchestrator stopped it for
+D-508, and none of that patch is in the tree. D-502, D-505 and D-506 owner words are unchanged.
+
+**Model (D-508).** A split among friends is made, replaced and turned off only by a `key.root` with the new reason
+`friends`, carried in its `recovery` and retired in its `revoked`, as a code key is. The current split is the one
+`kind: shares` recovery key in the newest root's roster; every other root keeps it. Shares are checked first
+(`POST /recovery/shares/check`, stateless: `ok`, `stale_key`, `conflict`, `forbidden`, `bad_input`), so the signed
+root is never refused for a holder change. Racing key changes compete for one epoch (D-320): the loser is discarded,
+"not saved", and the friends before stay current. Step 7 is §5.7 step 3's walk. Gone: `line`, `line_mac`,
+`key.recovery_off`, the `split-line` and `recovery-off` MAC purposes, additions, waiting splits, restatements, "don't
+match". Stage 1 amendment, spec only (E1's bytes unchanged, checked against `crates/chorus-core/src/keys/root.rs` and
+`fixtures/crypto/root_mac.json`): the reason `friends`, a device's split checks in "A root record checks out", and the
+server's author check on every `key.root` but `setup` and `reset`.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon S4-H3: a signed-out device with an older `Kmac` and the operator forges a high-`line` record that overrides later splits, gets them revoked, blocks step 7 and uses up the line | Agree | Gone with the line (D-508): no split record exists apart from a root, and a signed-out device cannot make a root after the one that revoked it (`chain` needs the newer signing key) | `6ed45bf9` |
+| Neon S4-H4: in the D-307 window (or from a keyless device) the honest server applies a garbage-MAC line record and moves its head past every honest device | Agree | Gone with the line; the server's author check on `key.root` and on the check call refuses a revoked or keyless device from the moment the sign-out root applies | `6ed45bf9` |
+| Neon S4-M7: a `stale_key` retry takes the next `line` and silently undoes another device's change | Agree | Gone: a friends change is one proposal at a fixed epoch; a racing change discards it and the person chooses again | `6ed45bf9` |
+| Neon S4-M8: a head split named in an adopted root's `revoked` is a fifth, unspecified state | Agree | Gone: the current split is read from the newest root's roster only | `6ed45bf9` |
+| Neon S4-M9: line records verified under dropped roots outlive an approval | Agree | §4.2's approval bullet: the current split is read from the approved chain alone and an own `friends` proposal on a dropped root is settled as discarded | `6ed45bf9` |
+| Neon S4-L3: the tampered-`line` vector contradicts §5.8 | Agree | Gone with `line`; `recovery_split.json` rewritten for D-508 | `6ed45bf9` |
+| Neon S4-L4: step 7's own-split check, restatement wrap target, device `line` parity, stale phrasing | Agree | Gone with the line and restatements; step 7's stale "retires at the next root change" now says the `friends` root retires it | `6ed45bf9` |
+
+**Behaviour to flag:** each friends change makes other accounts give this account new chat keys, as after a sign-out
+(D-508 accepts it); other accounts see the reason `friends` (§1.2). Step 7 has one message for a replaced or
+turned-off split. The check call is stateless (Neon's proposal stored one staged set per device).
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r9 (Hydrogen r8 review)
+
+Design round by Claude Opus 5.5 (Foxglove), 2026-12-07, on `t3/revisit-lane-e` from `925f06a3`. Reviews:
+`reviews/e0e-r8-hydrogen.md` (range `365d9ab9..925f06a3`: E1 bytes, owner words, wording and every trace pass but
+S4-H4; stage 1 amendment and §5.8 not sign off) and, folded in at the orchestrator's request, Astra's narrowed
+re-check `reviews/e0e-r2-astra.md` at `365d9ab9` (D-504 sign off; stage 3 amendments `68af40aa`, `1b9f9229`,
+`8188bea9` sign off; stage 4 outside §5.8 not sign off). Status rows: stage 1 signed off with D-504, stage 3 signed
+off with the restart-eligibility and D-505 amendments; D-508's stage 1 amendment and stage 4 stay awaiting reviews.
+Owner words in D-502, D-505, D-506, D-507 and D-508 unchanged.
+
+**Stage 1 amendment changes (flagged):** `setup` if and only if epoch 1 (server `bad_input`, device refuses); the
+author check's revocation part on every `key.root`, a reset's pusher included (named in no applied `revoked` since
+the newest reset, that reset's own included), the "holds the root below" part still skipped at `setup` and `reset`;
+a device's new checks that a roster names nothing its own `revoked` names and that every `recovery` entry is in the
+roster; a `friends` root revoking only the previous split and its roster naming no split but the new one (server and
+device). §5.9's N (invited after every reset before it) and a left-out but unrevoked device can still start over.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Hydrogen H1: `setup` unconstrained to epoch 1 and `reset` exempt from the revocation check let a D-307-window or left-out device advance the head | Agree | §4.8 `key.root`: `setup` iff epoch 1; revocation check on all roots, root-below check skipped only at `setup`/`reset`; §4.2 device reason check; `root.json` and `recovery_split.json` vectors (reset from a revoked device `conflict`, setup above epoch 1 `bad_input`, §5.9's N accepted); D-508 row's E0e r9 note | `709315fb` |
+| Hydrogen M1: §4.2 lacks the split refusals `recovery_split.json` expects | Agree | §4.2 "A root record checks out": `friends` root's `revoked` only the previous split, no code key in `recovery`, roster no split but the new one (other roots: no split but the previous), roster ∩ `revoked` empty, every `recovery` entry in the roster; §4.8 tightened to match. Declined in part: a device-side check against names revoked by *earlier* roots for devices and tokens (reasons given then: a device's first root may come without the history, which was wrong, since D-322's walk keeps every revoked name since the newest reset; the server refuses inactive devices and dead tokens; a holder that wraps further already holds the key. The check was added in E0e r10, Hydrogen L-new-1) | `709315fb` |
+| Hydrogen M2: `/recovery/shares/check` `forbidden` handling; holder count and 1:1 shares in `bad_input` | Agree | §5.8 step 2: `forbidden` → sign nothing, sync, "Your recovery friends were not saved: this device has to catch up with this account's keys first."; `bad_input` adds 2–10 holders, one share per holder, malformed `rid`; vectors | `709315fb` |
+| Hydrogen M3: §4.9 "a split made later anchors at the root current then" | Agree | §4.9 and §4.2: every recovery key anchors at the root it is made with (`friends` and `code` included), drawn before that root is signed | `709315fb` |
+| Hydrogen L1: "newest root whose key.recovery…" antecedent | Agree | Reworded | `709315fb` |
+| Hydrogen L2: turn-off unsettled string, `friends` in §4.2's templates and "after all", step 7 anchor, "replaced it" | Agree | "Turning off recovery with friends…"; §4.2 template for `friends` with "saved after all" / "turned off … after all"; dropped-root "not turned off"; step 7 "anchored at that `friends` root"; "replaced or turned it off" | `709315fb` |
+| Hydrogen L3: pin e + 1 across `stale_key`; extra vectors | Agree | Step 2: the device keeps e + 1, and a newer own root means "not saved", never e + 2 by itself; vectors for `key.share` outside a friends batch, token/code-key revocation in a `friends` root, S4-M7 | `709315fb` |
+| Hydrogen L4: §5.7 "or by the next root" | Agree | "retired by the root the new one is made with, and a turned-off split by its `friends` root" | `709315fb` |
+| Astra 1 (High): restored ciphertext crosses the D-501 restart boundary | Agree in part | A restoring seal under the earlier segment's key replaces a D-501 seal of that op (both orders), and the author's device moves the rest of the group; the residual with no kept copy is an owner question (Q66), default the current spec, since D-501's owner words name only never-encrypted messages and the server can't tell them apart | `9803d125` |
+| Astra 2 (High): projected permissions authorize the initial historical wrap | Agree in part | Internal space: rule 4's kept intent on the writing device only; a second owner device leaves the guest out. Shared space/DM: recorded as D-509 (design, the stage 4 reviewers to check): the epoch's first recipients only follow the projected floors, since the text is still plain on the server; later grants need rule 4. Vectors | `9803d125` |
+| Astra 3 (High): token-revocation `conflict` reported as lost; token root makes every space successor due | Agree | §6.9: `conflict` leaves the receipt unsettled ("not confirmed yet", no retry), applied when the device adopts its own root, discarded only on another adopted root or a dropped base; per-space D-494 exposure for the `revoke` successor; `token_revoke.json` | `9803d125` |
+| Astra 4 (Medium): a message and its file across a restart | Agree | One key per message group across a restart, checked by the server from the group's stored payloads; D-501's epoch only for a wholly unsealed group; an unentitled author device leaves the op pending; vectors in both orders | `9803d125` |
+| Astra 5 (Medium): restoring seal must name the exact leaf; lost blobs | Agree | Restoring seal's history epoch must cover the message's `received_at`; a lost sealed blob is uploaded again, resealed under the same key, or the op stays plain and pending; vectors | `9803d125` |
+
+**Behaviour to flag:** Q66 (owner) for the restored no-copy residual; D-509 records the existing shared-space
+behaviour as an explicit exception (if reversed, members admitted without a kept intent lose old messages at sealing
+until `history` is given again); new strings "Turning off recovery with friends…", "Your recovery friends were not
+saved: this device has to catch up with this account's keys first.", the `friends` "after all" lines, and the token's
+"The token can no longer be used. Changing its keys is not confirmed yet." / "Disabled, key change not confirmed yet".
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r10 (Astra's D-508 review, D-510)
+
+Reviews: Hydrogen r9 (`reviews/e0e-r9-hydrogen.md`, at `a60cf2c5`: stage 1 amendment and §5.8 sign off, Lows
+L-new-1..3) and Astra (`reviews/d508-astra.md`, at `a60cf2c5`: 1 Blocker, 5 High, 4 Medium, 1 Low; both not sign
+off). Scope: §5.8 and D-508's stage 1 amendment only; §9.4 (older history) is on hold and untouched. D-510 (owner,
+answers Q66: "Seal with the new keys") recorded; it is §9.4's existing default, so no spec text changes. Owner words in
+D-502, D-505 to D-508 and D-510 verbatim. E1's bytes unchanged: the `request` tag is untouched; `vouch` is a new MAC
+label (`chorus-recovery-vouch/1`) under the same `Ka_h`, `split` a new signature purpose, both on stage 4 records.
+
+**Stage 1 amendment changes (flagged):** the server verifies `self` on every `key.root` and, but at `setup` and
+`reset`, `chain` by the applied root below's `sign_public` (`bad_input`); the roster-or-`key.device` test is stated as
+a record check, not possession (§4.2 says which actor checks what). A device's root check adds: its roster names
+nothing a root below it since the newest reset revoked, and each `recovery` entry has a rid no root below it since
+the newest reset revoked or carried. §5.9 step 3: an N named in a winning root's `revoked` (or signed out) keeps its
+reset unsettled, keeps the code for now and is sent to a new device invite, distinct from a lost race it may retry.
+Wording: "holds no split" (L-new-3), "neither named in the roster nor added by an applied `key.device`" (L-new-2).
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Astra 1 (Blocker): a keyless N has no independent evidence that the split and anchor are its account's | Agree | Each `key.share` carries `split` = the split's `alg`, `public`, `threshold`, `holders` and a `split` signature by the `friends` root's own `G` (new §4.9 purpose); each holder device checks it against the account's verified chain (§4.7) and keeps its copy ("What a holder keeps"), refusing a split a later `friends` root or reset retired. Each release carries `vouch` = HMAC under `Ka_h` (label `chorus-recovery-vouch/1`) over account, request id, N's device and seal key, holder, rid, `alg`, `public`, `threshold`, `holders` and anchor, computed from the holder's own copy. N accepts a split and anchor only with `threshold` distinct agreeing vouches; disagreement is never settled by majority ("answers don't match", nothing adopted). Soundness checked: 80-bit code, online guess only through a person typing once per holder device, direction separated by label, request id and device bind against replay, fresh codes per request; residuals stated (TOFU pins of `threshold` holders; a signed-out device's earlier `friends` key only against holders kept from every later root) | `8764c920` |
+| Astra 2 (High): author check records an addition, not possession | Agree | Server verifies `chain` by the root below's `sign_public` (and `self`), so only a holder of the root below takes the next epoch on an honest server; §4.2 states which actor checks what; vectors for a recovering device's applied addition (accepted) and a garbage-MAC addition (refused), reset exemption kept | `8764c920` |
+| Astra 3 (High): start over again after a reset that revoked N loops forever | Agree | §5.9 step 3: N named in an applied `revoked` since the newest reset, or signed out, can't start over or be approved; it says so and points to a new invite; a lost race that doesn't revoke N keeps the retry; `root.json` vectors in both cases | `8764c920` |
+| Astra 4 (High): after a lost race the old friends are not always current | Agree | Step 3, the race paragraph, turn-off and the remake bullet: the current split is what the winning root left (friends before / winner's friends / none / none after a reset), shown however late the loser learns; D-508's owner words unchanged in DECISIONS, the general rule in its E0e r10 note; vectors for replacing and disabling devices in each order, a reset, late delivery | `8764c920` |
+| Astra 5 (High): a holder's normal key rotation has two outcomes | Agree | Separate outcomes: rotation takes part as before (opens through `prev`, no offer, 2 of 2 stays usable); reset still delivered and notified but can't open, offer shown; unfollow/block cut off at once (D-506), offer shown; fixture fixed | `8764c920` |
+| Astra 6 (High): a missing wrap reported as retirement | Agree | Step 7: retirement only on positive evidence (a later root with signed reason `friends`, or a `reset`); a missing or unopenable wrap or a chain gap keeps N keyless, keeps the secret and syncs again ("Still getting this account's keys…"); vectors | `8764c920` |
+| Astra 7 (Medium): no historical rid freshness check on devices | Agree | §4.2: a root's roster names nothing revoked since the newest reset, and a new `recovery` rid none revoked or carried since then, checked bottom-up on a first walk; scope stated (the server's all-time unused-rid check covers before the reset); vectors for reintroduction after an intervening root, apart from a bare roster reference | `8764c920` |
+| Astra 8 (Medium): the warning and a concurrent split have no common freshness check | Agree | The unfollow, remove-follower and block ops carry `recovery_seen` (the warned split's rid); from E7 the server refuses one whose other account holds a share of a different current split (`conflict`), and the device warns again. No new step for the person in the normal flow, so no owner question. DATA_MODEL's op rows gain the field with E7 | `8764c920` |
+| Astra 9 (Medium): release lacks a live-request check; N lacks an expected-request comparison | Agree | Step 6: stored only while the request is open (else `conflict`, "This request was cancelled or has expired."); step 7: N uses only its own request's answer and drops releases of another request (the vouch binds the request id too); vectors | `8764c920` |
+| Astra 10 (Medium): fixture expectations beyond device evidence | Agree | Share-batch completeness is server-only (`bad_input`), with reader vectors that an incomplete delivery is not refused; "can only withhold" and "a signed-out device changes nothing" qualified to the real chain, naming stage 1's false-continuation limit; S4-H3 adds the earlier offline observation and its correction on approval | `8764c920` |
+| Astra 11 (Low): stage 3 restart enumeration omits `friends` | Agree | §4.4's ordinary-root list adds `friends`; `restart_chain_since_reset` adds a `friends` root with and without an exposed head | `8764c920` |
+| Hydrogen L-new-1: false premise in the r9 triage; device check against earlier revocations | Agree | Device check added (Astra 7); the r9 triage row now marks the withdrawn reason | `8764c920` and this commit |
+| Hydrogen L-new-2: "holds no wrap of the root below" wording | Agree | Step 2, `root.json`, `recovery_split.json` now say "neither named in the roster nor added under it by an applied `key.device`" | `8764c920` |
+| Hydrogen L-new-3: "its `recovery` none" | Agree | "its `recovery` holds no split" (§4.2, §4.8) | `8764c920` |
+
+**Behaviour to flag:** new strings "This recovery share is no longer in use.", "This request was cancelled or has
+expired.", "Your recovery friends' answers don't match. Use your recovery code, or ask again.", "Still getting this
+account's keys…", and §5.9's "Another of your devices started this account over, or signed this device out, at the
+same moment, so this device can't finish starting over. Keep the recovery code shown here for now. Ask for a new device
+invite: approve that device from the one that signed this one out, or start over on it."; a second warning if another
+device saved new friends while this one was warning. Not changed (out of scope, noted): §5.7 step 3 reads a code
+root with no wrap to the code key as "replaced" the same way (stage 1, signed off); API.md's release and request shapes
+gain `vouch`, and DATA_MODEL's follow/block ops `recovery_seen`, when E7 is built.
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r11 (simplified models, D-511 to D-514)
+
+The owner chose product limits that replace two looping sections with simpler models (NUMBERS.md D-511 to D-514;
+the quoted answers are the owner's words, recorded verbatim in DECISIONS). Each part is its own commits. E1's bytes
+unchanged: `crates/chorus-core/src/keys` and `fixtures/crypto` untouched; a root's `reason` is `lp(reason)` free text
+in E1 (only `reset` is special), and E1's `check_kind` (2 ≤ threshold ≤ holders ≤ 10) and `shamir::recover` stay as
+built (E7 narrows the first; §5.8 no longer uses the second's subset search).
+
+### Part A: §5.8 recovery with friends (D-511, "Always any 2 friends")
+
+Built on Neon's split commitment (`reviews/recovery-trust-neon.md`, Limit 1). 2 to 5 friends, threshold always 2;
+the split's id `rid` is SHA-256 over the account, the anchor (`e₀`, `G_e₀`), `public` and each friend's (account,
+`x`, share hash); the `friends` root's reason is `friends:<rid>` (turn-off: `friends:<random>`); the `split`
+signature is gone; `vouch` = request fields + `rid`. Deleted: the Advanced threshold picker, the threshold
+warnings and the capped "any T of N" remake, the `split` signature purpose and its holder/server checks, seven
+`vouch` fields, the 252-subset search, the two-quorum "answers don't match" rule and message, and the r7/r8
+"What it keeps" invariant list (its content now sits in "The current split" and "Racing another key change").
+§5.8: 308 lines → 285; the fixtures for §5.8 113 → 134 lines (new cases for every finding below, old threshold
+and signature cases removed).
+
+**Stage 1 amendment changes (flagged):** `key.root.reason` gains the form `friends:<43 characters>` (server:
+`bad_input` otherwise; a `friends` root's tag is its new split's rid, or no record's rid when turning off; a
+device checks the same). §4.2 (who checks what), §4.8 (`key.root`'s `chain` note) and §8.2 now say one thing: the
+server verifies `self` and `chain` with public keys, the only signatures it verifies; a `chain` that verifies shows
+that the root below's signing key authorized the public statement, not that the pushing device holds that root
+(a signature names no device and can be passed on) nor that `mac`, `roster`, `revoked`, `wraps` or `recovery`
+are right or usable (devices check those). §8.2's "can't check a signature" now names this one exception.
+
+| Finding (`reviews/d508-astra-r10.md`) | Verdict | Fix |
+| --- | --- | --- |
+| 1 (Blocker): N takes the quorum from the record it authenticates; code channel unspecified | Agree; impossible by construction | The number needed is 2, fixed in the app, never read from a record or asked (D-511). N's screen says to read each friend their own code outside Chorus and never give one person two codes. §5.8 "What it holds against" states why fewer than 2 dishonest friends with the operator can't make N adopt a false account (two valid releases need two codes, so two people; the honest one vouches only for the rid the account's root signed; the rid fixes every share, so the other release counts only if genuine) and plainly that 2 can |
+| 2 (High): an old signing key can certify a second split at `e₀`; TOFU direction reversed | Agree | The split is named in root `e₀`'s signed statement; a holder device that verified `e₀` refuses any other statement for it (§4.7), whatever later roots it has seen. Residual stated exactly: a holder device that had not verified `e₀`, shown a false `e₀` by a device signed out since with the operator, counts as a dishonest friend; remaking the split later does not change that for a device that has verified none of the later roots (Neon's "closes completely" claim not copied: the operator can withhold the later roots). TOFU direction corrected (a holder that pinned a false key risks what it sends the account) |
+| 3 (High): server `self`/`chain` overstated; §8.2 contradicts §4.8 | Agree | Stage 1 amendment above; fixture: a root whose `chain` verifies but whose `mac` or wraps no device accepts is applied by the server and refused by devices |
+| 4 (Medium): two-quorum disagreement not observable; wait vs fail ambiguous | Agree | Rule and message deleted. Each release is valid (vouch under that friend's code, share matches its hash in `rid`) or ignored; three states: waiting, recovered (2 valid), expired or cancelled |
+| 5 (Medium): 7-day deadline not enforced by N; code erasure unclear | Agree | N records `until` (its own clock + 7 days, kept across restarts), takes releases only before it, erases every code at 2 valid releases, at `until` and at cancel; syncing afterwards uses the opened secret (or kept `Kf` if the record must be read again), never a new vouch |
+| 6 (Medium): a reset is not on the `chain` walk; a forged reset is not proven retirement | Agree | Step 7's second outcome: roots since the newest reset starting above `e₀` → "This account may have been started over on another device. Use your recovery code, or start over.", nothing adopted, never "no longer active"; gaps and missing wraps stay retryable |
+| 7 (Medium): `recovery_seen` tracks the rid but not eligibility | Agree | `recovery_seen: {rid, left}`; `left` counted by follows and blocks only, as the server counts (a friend's reset, which the server can't see, is never in it, so it never wedges an op); fixture: two devices each unfollowing a different friend of 3 |
+| 8 (Medium): a holder can't authenticate its own share | Agree | `rid` commits to each share's hash; the holder checks its decrypted share against it before showing "You hold a recovery share"; N checks every release the same way, so no combination search |
+
+Neon's proposal checked rather than copied: its share hash also bound `e₀` (redundant, `rid` binds it; dropped);
+its `recovery_seen` carried the sorted eligible ids (a count is enough for the warning's truth, and a list would
+differ from the server's view on a friend's reset); its "how many friends" question and its residual for a
+forgotten threshold disappear under Limit 1.
+
+**Behaviour to flag:** new strings "Pick 2 to 5 recovery friends. Any 2 of them can help you get back in if you
+lose your devices.", "Call or meet each friend and read them their own code. Give each friend only the code
+shown for them, and never two codes to one person.", "@b is one of your recovery friends. …" (was "@b holds one of
+your recovery shares. … and you need T."), "You'll have N recovery friends instead of M. Any 2 of them can help
+you recover.", "This account may have been started over on another device. Use your recovery code, or start
+over."; removed: "Your recovery friends' answers don't match. …", "Your recovery friends will be any T of N …", "More
+friends will have to answer …", the Advanced threshold setting, "(any T of N)" on the remake offer. Not changed:
+API.md and DATA_MODEL gain `split` (description), `vouch` and `recovery_seen {rid, left}` when E7 is built.
+
+### Part B: §9.4 older history (D-512 "Someone taps Share", D-513 "Forward what you want", D-514 "First one stays")
+
+Built on Neon's v2 (`reviews/history-alt-neon-v2.md`) with limits L-A, L-B2 and L-C, and its answer to Q-B taken as
+the agent's default (a guest seals its own old messages in a shared space). Each author makes `key.history` keys for
+its own old public messages (shared spaces and DMs only), first wrapped to everyone entitled by the projected floors
+with keys (D-509's rule, now under D-512); a device takes one while the author's signature counts at its head now,
+else only through a share a member writes when someone taps "Share old history"; internal pre-guest messages stay
+under the owner's `P` (D-513); sealing is write-once and by whole groups (D-514).
+
+Deleted: the history epochs as `key.space_epoch` rows (their writer, entitlement, rows, server and devices rules),
+"Reading grants as a due item" with the `given(H)` set, its waiting queue and the 0–30 s wait, "waiting for a history
+key", the internal `P` → history reseal and its kept-intent rule, the Order-2 rule that a restoring seal replaces a
+D-501 seal, and the fixtures `history_epoch.json` and `history_reading_grant.json` (replaced by `history_key.json`).
+§9.4: 273 lines → 229; its fixtures 77 → 61 lines; seal modes 4 → 1 (plain → sealed, fresh or restoring); background
+history loops on devices 3 → 1 (each author seals its own groups); the `key.space_epoch` row loses five history
+clauses. Added: the `key.history` row and `space-history` signature (§4.8, §4.9), "Whole groups", the §10 size row.
+
+**Stage 3 text touched (flagged; no stage 3 rule on live epochs changed):** the history clauses of the
+`key.space_epoch` row were stage 4 draft text inside a stage 3 row and are removed (its `covers` field and the
+`reason: history`; the statement's `covers` byte stays `u8(0)`, so a live epoch's bytes don't change); the
+`key.space_grant` row gains a stage 4 pointer to `key.history`; §4.4 "Keys and epochs" no longer calls a history epoch
+an epoch, §4.4 "Internal spaces" and "Entitlement" and §5.5 step 1 now say internal pre-guest messages stay under `P`
+(D-513), all three stage 4 pointers; D-501's own vector (`restart_seals_never_sealed_history`, a stage 3 amendment
+that is not signed off) names D-514 and gives the internal case the owner's current `P`. Left in place and never
+reached: §4.4 Nested older keys' edge to a history epoch and its vector (`T → M → O` with O a history epoch), since a
+history key is never key-addressed. §4.4's other sentences about history epochs (detached grants signed `via=read`,
+reading grants counting at the head, entitlement to the whole `covers`) now read "history key" and hold.
+
+| Finding | Verdict (checked at `b18a28ae` and in the code named) | Outcome |
+| --- | --- | --- |
+| Hydrogen B1: vouched and normal paths accept forged keys | Agree | Taking one: K's own signature must count at the head now (a revoking root of A after its signing root, or A gone, stops it) or a share's signer must be a holder of the head, entitled to all of `covers`, counting now; A must hold `after` by §4.4's H(m), which excludes `via: read` recipients |
+| Hydrogen B2: omitted participants and Rule-4 recipients stranded | Agree; closed by L-A | Server requires a wrap to every entitled participant with a non-reset root (no author, a guest included, can lock members out); anyone left out or arriving later gets keys by Share old history, a person's tap, so nothing is stranded for lack of a background rule; no `given(H)` |
+| Hydrogen H1: D-509 floors applied to restarted internal spaces | Agree; closed by L-C | No internal history keys at all |
+| Hydrogen H2: lowered-floor wedge, wording, `H_int` | Agree | A key is usable only in the current segment, at the author's current root, with no current floor inside; new keys avoid only usable keys, so a lowered floor never wedges and a raised one only retires a key for new seals; `H_int` gone (L-C) |
+| Hydrogen H3: `restore_rank`, pre-restart `P`, AD re-seal, SYNC §7.3, archive, partial groups | Agree; 1–4 gone with L-B2 | No ranks: first seal stays; a restoring seal goes back as a whole group and seals any op it kept no copy of (or whose blob is gone) fresh under the same key, so file fields and AD stay consistent; whole-group savepoints with per-group answers; the archive moves whole groups; a partly sealed group (damaged server only) is finished under its own key or left plain |
+| Hydrogen H4: §4.8/§4.9 contract, `to = key:`, D-504 lengths, `seal_key` guards | Agree | `key.history` row and `space-history` bytes; key-addressed grant of a history key `bad_input`; lengths by algorithm; internal → `P`, no epoch → plain scope, `seq` below epoch 1's; "public" is `PUBLIC_MESSAGE_SQL` (checked: `visibility.rs` treats a thread under a non-public message as non-public) |
+| Hydrogen M1: per-author size | Agree, own numbers | ~400 + 235 bytes per recipient per key; §10 row and §9.4 What is left (50 authors × 5 ranges × 50 people ≈ 3 MB); I did not copy v2's ~430 figure |
+| Hydrogen M2: one attachment listed by two messages | Agree (checked: `ingest.rs` checks only the owner) | `P` if any listing message is not public, else the earliest listing message's group only |
+| Hydrogen L1/L2 | Agree | D-510 cited; D-509 sentence in What is left; `space_history` rebuilt from the log; key records are never archived (§4.8); author = op account checked |
+| Neon r9 N1: Order-2 restoring seal | Closed by D-514 | First seal stays; a replica that can't open the newer payload keeps its copy and lists nothing |
+| Neon r9 N2: stale vector | Closed | `restart_seals_never_sealed_history` now matches D-514 (its "if first, wins" was right under write-once) |
+| Neon r9 N3: internal second device, kept intent, D-509 residual | Closed by D-513 and What is left | |
+| Neon r9 N4: cross-segment rule-4 grant for H0; internal partial group | Closed | No history key crosses a restart; a partly sealed group is finished only under its own key by an author device holding it, else left plain |
+| Astra r2 1: restoration changes who can read | Owner decided (D-510, D-514) | Stated in What is left; no person-facing warning is possible (it follows an operator restore) |
+| Astra r2 2: projected permissions for initial wraps | Owner decided (D-512 keeps the rule) | Internal spaces have no history keys |
+| Astra r2 3: token revocation | Out of scope (closed per Neon r9) | |
+| Astra r2 4: a message and its file across a restart | Closed | Whole groups in one transaction |
+| Astra r2 5: exact leaf on restore; lost blobs | Closed | Restoring seal names a key of the op's author whose `covers` holds the message; blob rule kept |
+
+Not copied from v2: its `after_grant` field (§4.4's H(after) already requires a counting admission, so a reader needs
+no pointer); its claim of "~11 rules (~75 lines)" (the written section is longer, mainly the carried-over Replicas,
+Files and Exports text); its overlap scope by `sig.e` is kept but stated as "usable" so devices and server read it
+the same way.
+
+**Behaviour to flag:** new strings "Waiting for someone to share old history", "Share old history", "Share old
+history with @p? They'll be able to read the messages from before this chat was encrypted that you can read.",
+"Earlier messages here are private to @o." (replacing D-479 Q56's line that older history arrives later). A later
+member, a person who sets up or resets later, and sometimes a newly linked phone now wait for a member's tap (D-512);
+a guest can't tap it; a share stops serving devices that hadn't opened it once its signer leaves or signs out a
+device. Not changed: API.md (`key.history`, per-group `POST /ops/seal` answers) and DATA_MODEL (`space_history`) when
+E6 is built.
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run.
+
+## E0e r12 (Hydrogen and DeepSeek r11 reviews)
+
+Reviews at `25739cc8`: Hydrogen (`reviews/e0e-r11-hydrogen.md`: 2 High, 4 Medium, 1 Low with four parts; not sign off)
+and DeepSeek (`reviews/e0e-r11-deepseek.md`: 2 High, 3 Medium, 4 Low, its finding 8 raised to High after reading
+Hydrogen; not sign off). Owner decisions D-511 to D-514 unchanged; no new mechanism, no new owner question. Docs
+only: `crates/` and `fixtures/` unchanged. §5.8: 285 lines → 293 (step 7's cancel, the sign-out residual); §9.4:
+229 → 247 (the counting test written out, the Share condition, the whole-group answers, the file trade-offs).
+
+**Where the two reviews disagree** (DeepSeek's "After reading Hydrogen's review"), decided:
+- `key.space_grant`'s account-addressed branch (Hydrogen 6 calls it stale wording, DeepSeek 1 a High): **DeepSeek is
+  right.** As written the branch requires an epoch kid, an epoch statement as `target`, a signed role and term, and
+  reads `via: read` as "no holder authority", so an honest server refuses every share `bad_input` and the signed
+  bytes are undefined. That is a refusal, not a word, so it is fixed as a High (below).
+- §4.4 Older epochs are for reading (Hydrogen 6: wording; DeepSeek 3: a taking path): **DeepSeek is right.** Its
+  key-addressed clause is a rule devices run, so it now says outright that a history key is taken by none of its
+  paths, and a device shown a key-addressed grant of one ignores it.
+- D-510/D-514 restore convergence (Hydrogen's summary: clean; DeepSeek 2: §4.4 contradicts it): **DeepSeek is
+  right.** §9.4 and both vectors were consistent; §4.4's boundary prose (two places) still said only never-encrypted
+  messages cross. Fixed in §4.4, which is the loser under DECISIONS > spec.
+- A guest's own history key (DeepSeek 8 Low, raised to High; Hydrogen 1 High): **one finding, High**, fixed once.
+
+**Stage 3 text touched (flagged for the stage 3 reviewers):** §4.4 Start new chat keys' boundary (both places) now
+lets a message that is plain on the server cross: never encrypted (D-501), or an older backup's restored plain copy
+of a once-sealed message not re-sealed first by its author (D-510, D-514); a message whose stored copy is sealed
+stays on its side. Nested older keys' edge to a history epoch and `space_due.json`'s history sub-case are removed;
+the detached-grant sentence no longer names a history epoch; Older epochs are for reading says a history key is not
+taken by any of its paths. The `key.space_grant` row's account-addressed and key-addressed branches exclude a
+`key.history`, and the history share is a separate stage 4 branch. No live-epoch rule changed; the `space-grant`
+bytes of every epoch grant are unchanged (a history share signs `via` = `history`, so its bytes never equal one).
+
+| Finding | Verdict | Fix | Fixture case |
+| --- | --- | --- | --- |
+| Hydrogen 1 / DeepSeek 8 (High): *Taking one* reads a guest author's key through §4.4's member-only counting rule, so no member takes it; "unless a cut attests K" is undefined | Agree | §9.4 Taking one writes the test out and says it is its own, not §4.4's grant-signer rule: K verifies under A's pinned chain at `sig.e`; A is a row of H(`after`), member or guest, `sig.e` at or above A's signing floor; A still a participant; no verified revoking root and no shown unaccepted reset of A above `sig.e`. The cut clause is gone (a cut never hashes a `key.history`). A share still needs a member signer (§4.4's rule, D-492) | `history_key.json`: guest author's key taken by members, then shareable; guest gone or with an unaccepted reset → not taken; a cut changes nothing |
+| Hydrogen 2 (High): reset then rotate wedges the author (`conflict`) | Agree | `key.history` row: anyone with an applied `reset` anywhere on their chain may be left out (the server can't tell whether the author accepted it), not only one whose newest root is a reset; a participant who never reset must still be wrapped | `history_key.json`: reset at 5, sign-out at 6, left out → applied; never-reset left out → `conflict`; later share once accepted |
+| Hydrogen 3 (Medium): Share old history ignores the recipient's post-reset keys | Agree | §9.4 Sharing: the button shows unless something counting reaches the person now, a wrap in `grants` while K's signature counts or a counting share, addressed to a key on their chain since their latest reset | `history_key.json`: wrapped at `X₁`, reset to `X₂` → shown; share to `X₂` → not shown; share to `X₁` → still shown |
+| Hydrogen 4 (Medium): §5.8 residual misses a holder that verified `e₀` but not a later sign-out | Agree | What it holds against: any holder device that has not verified the sign-out root (or one above it), whether before `e₀` or after; the false root can be a `friends` root naming another split; remaking after the sign-out helps only devices that verify a root at or above it | `recovery_split.json`: verified `e₀`, not `e₀ + 1` → takes the false split (stated limit); verified real `e₀ + 1` → refuses; after a remake above the sign-out → refuses |
+| Hydrogen 5 (Medium): §4.2 lacks the split bounds and the `friends:<tag>` shape | Agree | §4.2 "A root record checks out": `reason` one of §4.8's seven forms, `friends:` plus exactly 43 characters of canonical base64url; a split has `threshold` 2 and 2 to 5 distinct holders (E1's wider `check_kind` stays as built) | `recovery_split.json`: threshold 3, 6 holders, no tag, wrong length (already), and 43 non-canonical characters, each refused by a device |
+| Hydrogen 6 (Medium): Nested older keys' history edge and vector; "history epoch" wording | Agree (and see DeepSeek 3 for `:1904`, DeepSeek 1 for `:3152`) | Edge and `space_due.json` sub-case removed; Nested older keys says a history key is never O; "history epoch" gone from §4.4 (detached grants, Entitlement, both boundary places), §4.8 and the restart vector; the stage 3 status row records it | `history_key.json`: a key-addressed grant naming a history key as `kid` or `key:<kid>` → `bad_input`, never taken; `space_due.json` T → M → O without the history variant |
+| Hydrogen 7a / DeepSeek 7 (Low): `space_history` missing from Server tables | Agree | Added to §4.8's list (stage 4, E6) | `history_key.json`: rebuilding `space_history` from the log gives the same rows |
+| Hydrogen 7b (Low): an author who left and came back without `history` can't seal its own old messages | Agree (checked: `visibility.rs` `history_sql` always serves an account its own messages) | The author's own floor is aside in the `key.history` row and §9.4 Ranges and Then: a key seals only its author's messages | `history_key.json`: own floor inside → applied and wrapped to the author; another's floor inside → `conflict` |
+| Hydrogen 7c (Low): "each still plain, else `bad_input`" against `already_sealed` | Agree | Whole groups: every still-plain op of the group; a group held wholly sealed answers `already_sealed` (or `200` with the same payloads); partly sealed is the existing case | `old_message_ops.json`: a whole group already sealed by another device → `already_sealed`, never `bad_input` |
+| Hydrogen 7d (Low): restoring seal of internal space ops under `P` "sealed before it had epochs" | Agree | Restoring seal: the author's applied `P` when the space is internal (D-513), whenever restored | `reseal_race.json`: internal `space.create` and `channel.create` under the owner's `P`, restored after the space gained epochs → accepted |
+| DeepSeek 1 (High): "Share old history" can't be written: the `key.space_grant` row refuses it and its signed bytes are undefined | Agree | One definition: a **history share**, its own branch of the `key.space_grant` row: `kid` an applied `key.history`, `target` its reference, `via` = `history` (a new value, so `read` keeps its stage 3 meaning and the bytes never equal an epoch grant's), no role or term (signed as empty text), the signer a present member with its `by_term`, the recipient entitled to all of `covers`, current segment, none of the epoch/role/term/Nested checks. §4.9's `space-grant` row and §9.4 (Taking one, Sharing) name the same shape; the `key.history` row points to it | `history_key.json`: share statement bytes; applied; `via: read` on a history kid and `via: history` on an epoch `bad_input`, guest signer and unentitled recipient `forbidden`, `to = key:` `bad_input`, old segment or old exchange key `stale_key` |
+| DeepSeek 2 (High): §4.4's restart boundary forbids D-510/D-514's crossing | Agree | §4.4 Start new chat keys (both places) states the rule: a message plain on the server crosses, never encrypted or an older backup's restored plain copy not re-sealed first; a stored sealed copy stays on its side | `restart_seals_never_sealed_history` (already tested P1 under H; now listed as the case for this prose) |
+| DeepSeek 3 (Medium): §4.4 still opens a history key through a key-addressed grant | Agree | Older epochs are for reading: a history key is taken by none of its paths, only by §9.4 Taking one; a key-addressed grant of one is ignored; the key-addressed row branch refuses a `key.history` as `kid` or target | `history_key.json` (as Hydrogen 6) and privacy a47: a key-addressed history grant under the live epoch, which no device takes |
+| DeepSeek 4 (Medium): the "usable" parenthetical strands first recipients after an ordinary root change | Agree | Parenthetical rewritten: an older root's key is not used for new seals but still counts for taking while its signature does; adding a device strands nobody | `history_key.json`: A adds a device; a first recipient's unopened device takes K directly; A's new seals use a new key |
+| DeepSeek 5 (Medium): §8.2 doesn't admit a history key as an envelope key | Agree | §8.2: the `KeyRule` list and "every key id the server compares" name `key.history` for an old public message op sealed in place or restored; a new write naming one `stale_key` | `old_message_ops.json`: ingest accepts the history key on a seal; a new write naming one → `stale_key` |
+| DeepSeek 6 (Low): step 7 outcomes 1 and 2 leave the request open and codes live | Agree | Both outcomes: N cancels the request, erases every code, the releases and what it opened, offers the recovery code or Start over | `recovery_request.json`: both outcomes delete the request, free its place, erase codes, offer the code and Start over |
+| DeepSeek 9 (Low): the file trade-offs are not in What is left | Agree | What is left states both: a file under `P` when one listing message is not public, and one sealed only with its earliest public group | `old_message_ops.json` (cases already there) named as the stated trade-offs |
+
+**Strings:** none new or changed. Step 7 outcomes 1 and 2 now offer the recovery code and Start over with their
+existing messages; "Share old history" shows in more cases (after a recipient's reset) and in one fewer (after an
+ordinary root change of the author, the first recipients take the key themselves).
+
+**Verification:** docs only; `git diff 25739cc8 -- crates fixtures` empty; no builds, `scripts/verify.py` not run.
+
+## E0e r13 (Hydrogen and Seaglass r12 re-checks)
+
+Re-checks at `1c9c8462`: Hydrogen (`reviews/e0e-r12-hydrogen.md`: 1 High, 1 Low with three parts; not sign off) and
+Seaglass (`reviews/e0e-r12-seaglass.md`: 1 High, 2 Medium, 1 Low; not sign off). Both close every r11 finding in
+ENCRYPTION.md. Owner decisions D-511 to D-514 are unchanged (D-512's agent clause is updated, its owner words
+are not). No new mechanism. One new owner question (Q67, wording only). Docs only: `crates/` and `fixtures/` are
+unchanged. §9.4: 247 → 254 lines (the guest author's member wrap, two *What is left* clauses).
+
+**Hydrogen 1, the rule chosen.** Of the three ways the brief named, the server-checkable one: a guest author's
+`key.history` must wrap at least one current member (`conflict` otherwise). A member author satisfies it with its
+own wrap.
+- *Rejected: "a reset member may be left out only while the author hasn't accepted the reset".* The server can't
+  see what the author's person accepted (that is why r12 widened the test), so a dishonest guest could still
+  claim it hasn't accepted and leave every member out.
+- *Rejected: the conditional form ("whenever an entitled member with keys exists").* It leaves the keyless case
+  open: a guest that makes a key while no entitled member has keys strands every member who sets up later,
+  because a guest can't share (D-492). The unconditional rule makes the guest wait instead.
+- *The honest guest:* when every entitled member is keyless, or has a reset or key change its person has not
+  accepted, its device makes no key. Those messages stay plain, and the server already serves them to the
+  members. It makes the key once its person accepts one member. That member can then share the key to the
+  others. r12's reset-then-rotate fix stays: the other reset members may still be left out.
+- *The dishonest guest:* a key with no member in `grants` is `conflict`. A member's wrap must be at that
+  member's current exchange key (the row's existing `stale_key` check), so it is one the member's devices can
+  open, unless the guest puts a `c` there that doesn't open. The server can't tell (§8.2). That hides only the
+  guest's own old messages, which deleting them would do anyway. *What is left* now says so.
+
+| Finding | Verdict | Fix | Fixture case |
+| --- | --- | --- | --- |
+| Hydrogen r12 1 (High): a guest author can leave out every member who ever reset; no member can then get the key, since guests can't share | Agree | The `key.history` row: a guest author's `grants` must include at least one current member, else `conflict`. §9.4 *First recipients*: a guest that can wrap no entitled member makes no key and waits; the messages stay plain. *What is left*: both residuals. Reasoning above | `history_key.json`: every entitled member reset (long ago or not yet accepted), guest-only key → `conflict`; the same key with one member → applied, and that member's share reaches the others; a guest that has accepted no member's reset, or that has no entitled member with keys, makes no key and the messages stay plain; a member author leaving out every member who reset → applied |
+| Hydrogen r12 2 (Low, three parts): D-512's stale agent clause; §4.9's wrap table has no row for a history key; a history share's `bad_input` clause doesn't name a stray `role`/`term` | Agree | (1) Same fix as Seaglass 1 and 2. (2) A wrap-table row: a history key to an account, `what` kid(`K`), `to` `account:<id>/<exchange kid>`, context `space:<id>`. (3) The history-share branch: a `role` or `term` present is `bad_input` | `history_key.json`: a history share with a `role` or `term` → `bad_input`. The wrap context is already covered by the existing `space-history` and share cases |
+| Seaglass 1 (High): D-512's agent clause says `via: read` | Agree | D-512's agent clause (owner words untouched) now names the history share: `via: history`, the `key.history` kid and its exact reference as `target`, no role or term, to the current exchange key, current segment, a present member's signature, never a guest's | None needed: DECISIONS text only; the share's cases are in `history_key.json` already |
+| Seaglass 2 (Medium): D-512's agent clause says "non-reset root" | Agree | The same clause now gives the r12 rule (wrap everyone with an applied root and no applied `reset` anywhere on its chain; anyone who ever reset, or has no root, may be left out) plus r13's guest rule | `history_key.json`'s reset-then-rotate case (r12) is the one this matches |
+| Seaglass 3 (Medium): `history_key.json`'s refused list says "a floor inside" | Agree | Now "another participant's floor inside", matching the row and the own-floor case | `history_key.json` (the refused list itself) |
+| Seaglass 4 (Low): the three Start new chat keys confirmations name only never-encrypted messages | Agree it's incomplete; the strings are unchanged | Strings a person sees need the owner (AGENTS.md). Owner question Q67 proposes wording; the current strings stand until it is answered. §4.4 notes, beside the first string, that the strings don't name restored plain copies and points to Q67. The rule itself was already right (r12) | None: wording only. The rule's case is `restart_seals_never_sealed_history` (unchanged) |
+
+**Stage 3 text touched (flagged for the stage 3 reviewers):** §4.4 Start new chat keys gains one note after the
+first confirmation string (pointing to Q67); no string or rule changed. The `key.space_grant` row's history-share
+branch (stage 4) adds `role`/`term` to its `bad_input` list. §4.9's wrap table gains a stage 4 row. No live-epoch
+rule or signed byte changed.
+
+**Strings:** none changed. Proposed in Q67 (owner to approve). The "Share old history" button's own conditions are
+unchanged. A guest's device may now make a history key later than before (after its person accepts a member).
+
+**Verification:** docs only; `git diff 1c9c8462 -- crates fixtures` empty; no builds, `scripts/verify.py` not run
+(a deploy gate's timing tests needed the machine quiet).
+
+## E0e r14 (Hydrogen and SubQ r13 re-checks, D-518)
+
+Re-checks at `db1919fb`: Hydrogen (`reviews/e0e-r13-hydrogen.md`) and SubQ (`reviews/e0e-r13-subq.md`) both sign
+off. SubQ raised two Lows; the owner answered Q67 (D-518). No rule widened, no new mechanism, no new owner question.
+Docs only: `crates/` and `fixtures/` are unchanged. §9.4: 254 → 268 lines (the *What is left* residuals, one
+clause in *Sharing old history*).
+
+**SubQ 1, the choice: (a), document; (b) not taken.** (b) would let *Taking one*'s wrap branch accept `K` when it
+verifies at `sig.e` under `A`'s pinned chain and `A` held `after` then, with no check that `A` still counts. That
+is a few lines, but it opens a trust hole:
+- *Taking one*'s liveness checks are what stop a stale signing key. A sign-out is a revoking root, and so is a
+  reset once accepted (§4.4 "For a signer that has reset"). Either one says the old root's key may be in
+  someone else's hands. With (b), that key and the operator could make a new `K` naming an old `after` (one
+  `A` held), wrap it to members and seal `A`'s still-plain old messages under it. Members' devices would take it,
+  which §9.4 says cannot happen ("a new history key needs A's current signing key").
+- A device can't tell a `K` made before the sign-out from one made after it without trusting the operator's
+  applied times. So the check can't be narrowed to "made while `A` counted" either.
+- The loss is bounded. It needs the author to stop counting before any wrapped member's device syncs. It hides
+  only that author's old messages. A guest let back in with no revoking change counts again.
+
+So the residual is stated, not removed.
+
+| Finding | Verdict | Fix | Fixture case |
+| --- | --- | --- | --- |
+| Owner D-518 (answers Q67): keep the Start new chat keys confirmations' current wording | Applied | D-518 in DECISIONS (owner, 2026-12-07, NUMBERS.md text plus an agent's note); Q67 removed from the table and listed as answered; §4.4's note now reads "D-518: the shown text stays as is; the rule covers restored plain copies"; the stage table's r13 entry says Q67 was answered | None: wording only. The rule's case `restart_seals_never_sealed_history` is unchanged |
+| SubQ r13 1 (Low): a member wrapped in a guest's key can't take it once the guest leaves or resets before that member's device opened it, and no member holds it to share; the `key.history` row's "no author ... keeps members from its old messages" overclaims | Agree; (a) | The `key.history` row: the claim is now "makes a key that leaves out an entitled member who never reset", plus a note that a wrap is taken only while the key's signature counts, pointing to *What is left*. §9.4 *Sharing old history*: the wrapped members can share a guest's key only once their devices have opened it, which needs the guest to still count. *What is left*: that residual (any author who leaves, signs out a device or resets; a member author can still share, a guest can't), why it stays (reasoning above), and the single-holder residual (if every member whose device opened a key leaves, is removed, or loses or resets its devices before sharing, the rest never get it) | `history_key.json`: a guest's key `[G, M]` with `M` offline; `G` leaves, signs out a device or resets first → not taken, no Share shown, messages waiting. `M` opened it first → `M`'s share reaches the others. `G` let back in with no revoking change → taken again. `M` the only opener, leaving before sharing → the others never get it |
+| SubQ r13 2 (Low): "a `role` or `term` present" doesn't say whether `null` counts | Agree; chose "non-null" | The history-share branch: "no `role` and no `term` (each absent or null, signed as empty text)", and `bad_input` for "a non-null `role` or `term`" (a null one is read as omitted). Why non-null: §4.9 already signs `lp(term, empty if null)` and an empty `role` for a history share, so null and absent sign the same bytes and accepting null adds no ambiguity. It also spares clients whose serialisers emit optional fields as null | `history_key.json`: a non-null `role` or `term` → `bad_input`; both null → applied, with the same bytes as the share with both omitted |
+
+**Stage 3 text touched (flagged for the stage 3 reviewers):** only §4.4's note beside the first Start new chat
+keys string (now D-518). No string, rule or signed byte changed.
+
+**Strings:** none changed (D-518).
+
+**Verification:** docs only; `git diff db1919fb -- crates fixtures` empty; no builds, `scripts/verify.py` not run
+(a deploy gate is running).
