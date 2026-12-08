@@ -291,9 +291,13 @@ fn fixtures_pass() {
         if area.is_dir() && area.file_name().and_then(|n| n.to_str()) != Some("access") {
             for f in std::fs::read_dir(&area).expect("area dir") {
                 let f = f.expect("entry").path();
-                // `fixtures/keys/alg.json` (D-504, ENCRYPTION §11.2) is a table of cases over base
-                // records, not one `fn` call: `keys::records`' tests and the server's `keys_ops` run it
-                if f.extension().is_some_and(|e| e == "json") && !f.ends_with("keys/alg.json") {
+                // `fixtures/keys/alg.json` (D-504) and `root.json` (D-508, D-511; ENCRYPTION §11.2) are
+                // tables of cases over base records, not one `fn` call: `keys::records`' tests and the
+                // server's `keys_ops` run them
+                if f.extension().is_some_and(|e| e == "json")
+                    && !f.ends_with("keys/alg.json")
+                    && !f.ends_with("keys/root.json")
+                {
                     files.push(f);
                 }
             }

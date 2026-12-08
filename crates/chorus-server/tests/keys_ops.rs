@@ -632,6 +632,77 @@ fn the_alg_fixture_answers_at_ingest() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// `base` with each `{path, value}` of a fixture case's `set` applied (`{"$missing": true}` removes).
+fn patched(base: &Value, sets: &Value) -> Value {
+    let mut payload = base.clone();
+    for set in sets.as_array().unwrap() {
+        let path = set["path"].as_array().unwrap();
+        let mut at = &mut payload;
+        for step in &path[..path.len() - 1] {
+            at = match step {
+                Value::String(k) => &mut at[k.as_str()],
+                n => &mut at[n.as_u64().unwrap() as usize],
+            };
+        }
+        let last = path.last().unwrap();
+        if set["value"] == json!({"$missing": true}) {
+            at.as_object_mut().unwrap().remove(last.as_str().unwrap());
+        } else {
+            match last {
+                Value::String(k) => at[k.as_str()] = set["value"].clone(),
+                n => at[n.as_u64().unwrap() as usize] = set["value"].clone(),
+            }
+        }
+    }
+    payload
+}
+
+/// The stage 1 amendments to `key.root`'s checks (`fixtures/keys/root.json`; D-508, D-511, §4.8)
+/// through ingest: the shape cases on a plain account, the "against" cases after the base root and
+/// each `before` root, pushed by the case's device. The fixture's devices are this world's.
+#[test]
+fn the_root_fixture_answers_at_ingest() {
+    let fx: Value = serde_json::from_str(include_str!("../../../fixtures/keys/root.json")).unwrap();
+    assert_eq!(fx["account"], json!(A));
+    let probe = world();
+    for d in fx["devices"].as_array().unwrap() {
+        let (active, seal): (bool, String) = probe
+            .c
+            .query_row(
+                "SELECT revoked_at IS NULL, seal_key FROM device WHERE id = ?1 AND account_id = ?2",
+                params![d["id"].as_str().unwrap(), A],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((json!(active), json!(seal)), (d["active"].clone(), d["seal_key"].clone()), "{}", d["id"]);
+    }
+    let base = base("key.root");
+    let mut failures = Vec::new();
+    for case in fx["cases"].as_array().unwrap() {
+        let desc = case["description"].as_str().unwrap();
+        let shape = case["phase"] == "shape";
+        let mut w = if shape { world() } else { sealed() };
+        for b in case["before"].as_array().into_iter().flatten() {
+            let r = patched(&base, &b["set"]);
+            assert_eq!(w.push_as(A, b["device"].as_str().unwrap(), "key.root", r), "ok", "{desc}: a root before it");
+        }
+        let device = case["device"].as_str().unwrap_or("dev_alpha");
+        let got = w.push_as(A, device, "key.root", patched(&base, &case["set"]));
+        let expect = case["expect"].as_str().unwrap();
+        if got != expect {
+            failures.push(format!("{desc}: expected {expect}, got {got}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{}",
+        failures.join(
+            "
+"
+        )
+    );
+}
+
 /// The projection (§4.8, §5.2 step 6, §9.1): an applied root seals the account (`sealed_at`, `needs`
 /// = `["seal1"]`), projects its `recovery` entries and marks the account's pending Links expired in
 /// the same transaction (a redeemed one stays redeemed; another account's is untouched); an

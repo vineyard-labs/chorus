@@ -20,7 +20,8 @@
 //!
 //! Wrap and signature lengths come from the recipient's or signer's algorithm (§4.9), which is
 //! always `p256`'s 167 and 86 today. `token:` names are refused until E8 (no content token exists);
-//! recovery with friends (`kind: shares`) until E7.
+//! recovery with friends (`kind: shares`) until E7, and with it every `friends` root (D-508, D-511):
+//! its reason is checked as §4.8 states, but before E7 it has no split to make or turn off.
 //!
 //! Pure: no IO, no clock, no randomness.
 
@@ -42,11 +43,32 @@ pub fn is_key_record(kind: &str) -> bool {
     KINDS.contains(&kind)
 }
 
-/// A root's `reason` (§4.8): six values, `code` a new recovery code made on its own (§5.7).
-///
-/// TODO(D-508, pending its two reviews; orchestrator to confirm): add the revoking reason `friends`
-/// (lane E `925f06a3`, §4.8's `key.root` row) as a seventh value, in its own commit.
+/// A root's six plain `reason`s (§4.8), `code` a new recovery code made on its own (§5.7). The
+/// seventh form is [`FRIENDS_PREFIX`] and a tag ([`reason_ok`]).
 pub const REASONS: [&str; 6] = ["setup", "signout", "token", "recovery", "code", "reset"];
+
+/// A `friends` root's reason (stage 4, D-508, D-511; §4.8, §5.8): `friends:` and a 43-character tag of
+/// canonical base64url (32 bytes), the new split's `rid` or, turning recovery with friends off, a
+/// random tag (§4.9 "The split's id").
+pub const FRIENDS_PREFIX: &str = "friends:";
+
+/// The characters of a `friends` root's tag: canonical base64url of 32 bytes (§4.9).
+const FRIENDS_TAG_LEN: usize = 43;
+
+/// Whether `reason` is one of [`REASONS`] or `friends:` and a 43-character tag of canonical base64url
+/// (§4.8, E0e r11): another length, a character outside the alphabet or a last symbol with spare bits
+/// set is no tag.
+pub fn reason_ok(reason: &str) -> bool {
+    match reason.strip_prefix(FRIENDS_PREFIX) {
+        Some(tag) => tag.len() == FRIENDS_TAG_LEN && crate::seal::enc::unb64_arr::<32>(tag, "tag").is_ok(),
+        None => REASONS.contains(&reason),
+    }
+}
+
+/// Whether a root's reason makes it a `friends` root (stage 4, D-508).
+pub fn is_friends(reason: &str) -> bool {
+    reason.starts_with(FRIENDS_PREFIX)
+}
 
 /// The pseudo-device of server-made ops (`SERVER_DEVICE`): never the author of a key record.
 const SERVER_DEVICE: &str = crate::server_auth::SERVER_DEVICE;
@@ -399,8 +421,15 @@ fn root(o: &Map<String, Value>, account: &str) -> Checked<Root> {
     wrapped(K, "exchange_private", text(K, o, "exchange_private")?, exchange_alg.pkcs8_min())?;
     wrapped(K, "sign_private", text(K, o, "sign_private")?, sign_alg.pkcs8_min())?;
     let reason = text(K, o, "reason")?;
-    if !REASONS.contains(&reason) {
-        return Err(Refusal::bad(format!("key.root: reason must be one of {}", REASONS.join(", "))));
+    if !reason_ok(reason) {
+        return Err(Refusal::bad(format!(
+            "key.root: reason must be one of {} or {FRIENDS_PREFIX} and 43 characters of base64url",
+            REASONS.join(", ")
+        )));
+    }
+    // §4.8 (E0e r9): the account's first root is its setup, and only the first
+    if (reason == "setup") != (epoch == 1) {
+        return Err(Refusal::bad("key.root: reason is setup at epoch 1 and only there"));
     }
     let at = text(K, o, "at")?;
     if at.parse::<Hlc>().is_err() {
@@ -472,6 +501,9 @@ fn root(o: &Map<String, Value>, account: &str) -> Checked<Root> {
         recovery.push(r);
     }
     ascending(K, "recovery", recovery.iter().map(|r| r.rid.as_str()))?;
+    if is_friends(reason) {
+        friends_shape(&revoked, &recovery)?;
+    }
     Ok(Root {
         epoch,
         kid: kid.into(),
@@ -488,6 +520,24 @@ fn root(o: &Map<String, Value>, account: &str) -> Checked<Root> {
         revoked,
         recovery,
     })
+}
+
+/// A `friends` root alone (§4.8, D-508, D-511): its `revoked` names the previous root's split, if
+/// there is one, and nothing else (no device, token or code key); its `recovery` holds a new split
+/// and no `kind: code` entry; with no new split it must have one to revoke. A split (`kind: shares`)
+/// is refused until E7 ([`recovery`]), so here a `friends` root can only turn a split off, and
+/// [`root_against`] finds none to turn off: no `friends` root applies before E7.
+fn friends_shape(revoked: &[(String, Name)], recovery: &[Recovery]) -> Checked<()> {
+    if let Some((name, _)) = revoked.iter().find(|(_, n)| !matches!(n, Name::Recovery(_))) {
+        return Err(Refusal::bad(format!("key.root: a friends root revokes only the previous split, not {name}")));
+    }
+    if !recovery.is_empty() {
+        return Err(Refusal::bad("key.root: a friends root carries no recovery code"));
+    }
+    if revoked.is_empty() {
+        return Err(Refusal::bad("key.root: a friends root makes a new split or turns the current one off"));
+    }
+    Ok(())
 }
 
 /// A JSON array of `[text, text]` pairs.
@@ -771,6 +821,13 @@ fn root_against(r: &Root, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
         if !known {
             return Err(Refusal::forbidden(format!("revoked names {name}, which is not the account's")));
         }
+        // §4.8 (D-508): a friends root revokes only the previous root's split. Every recovery key the
+        // server holds before E7 is a code key (`key_recovery.kind`), so none is a split to turn off.
+        if is_friends(&r.reason) && matches!(parsed, Name::Recovery(_)) {
+            return Err(Refusal::mismatch(format!(
+                "a friends root revokes only a split, and {name} is a recovery code"
+            )));
+        }
     }
     for e in &r.recovery {
         if state.recovery(account, &e.rid).is_some() {
@@ -1017,6 +1074,86 @@ mod tests {
             ran += 1;
         }
         assert!(ran > 50, "the fixture ran ({ran} cases)");
+    }
+
+    fn root_fixture() -> Value {
+        serde_json::from_str(include_str!("../../../../fixtures/keys/root.json")).unwrap()
+    }
+
+    /// `root.json`'s world: its devices registered and alg.json's base root applied.
+    fn root_book(fx: &Value, alg: &Value) -> KeyBook {
+        let mut book = KeyBook::default();
+        for d in fx["devices"].as_array().unwrap() {
+            book.devices.insert(
+                d["id"].as_str().unwrap().into(),
+                DeviceView {
+                    account: ACCOUNT.into(),
+                    active: d["active"].as_bool().unwrap(),
+                    seal: Some((d["seal_alg"].as_str().unwrap().into(), d["seal_key"].as_str().unwrap().into())),
+                },
+            );
+        }
+        book.apply(ACCOUNT, "key.root", &alg["bases"]["key.root"]);
+        book
+    }
+
+    /// `fixtures/keys/root.json` (D-508, D-511; §4.8, §11.2): the stage 1 amendments to `key.root`'s
+    /// server checks answer as written, every `before` root accepted and applied first.
+    #[test]
+    fn the_root_fixture_answers_as_written() {
+        let (fx, alg) = (root_fixture(), fixture());
+        assert_eq!(fx["account"], alg["account"]);
+        let base = &alg["bases"]["key.root"];
+        let mut ran = 0;
+        for case in fx["cases"].as_array().unwrap() {
+            let desc = case["description"].as_str().unwrap();
+            let mut book = root_book(&fx, &alg);
+            for b in case["before"].as_array().into_iter().flatten() {
+                let r = with(base, &b["set"]);
+                let device = b["device"].as_str().unwrap();
+                let got =
+                    answer(shape("key.root", ACCOUNT, &r).and_then(|()| against("key.root", &r, live(device), &book)));
+                assert_eq!(got, "ok", "{desc}: a root before it");
+                book.apply(ACCOUNT, "key.root", &r);
+            }
+            let r = with(base, &case["set"]);
+            let got = match case["phase"].as_str().unwrap() {
+                "shape" => answer(shape("key.root", ACCOUNT, &r)),
+                _ => {
+                    let device = case["device"].as_str().unwrap();
+                    answer(shape("key.root", ACCOUNT, &r).and_then(|()| against("key.root", &r, live(device), &book)))
+                }
+            };
+            assert_eq!(got, case["expect"].as_str().unwrap(), "{desc}");
+            ran += 1;
+        }
+        assert!(ran >= 18, "the fixture ran ({ran} cases)");
+    }
+
+    /// §4.8 (E0e r11): a `friends` root's tag is 43 characters of canonical base64url, and the six plain
+    /// reasons are exact.
+    #[test]
+    fn reasons_are_the_six_or_friends_and_a_tag() {
+        let tag = format!("{}A", "Ff".repeat(21));
+        for ok in ["setup", "signout", "token", "recovery", "code", "reset"] {
+            assert!(reason_ok(ok), "{ok}");
+        }
+        assert!(reason_ok(&format!("friends:{tag}")));
+        assert!(reason_ok(&format!("friends:{}", crate::seal::enc::b64(&[0xff; 32]))), "any 32 bytes");
+        for bad in [
+            String::new(),
+            "friends".into(),
+            "friends:".into(),
+            format!("friends:{}", &tag[..42]),
+            format!("friends:{tag}A"),
+            format!("friends:{}B", &tag[..42]),
+            format!("friends:={}", &tag[1..]),
+            format!("friends: {}", &tag[1..]),
+            format!("FRIENDS:{tag}"),
+            "Setup".into(),
+        ] {
+            assert!(!reason_ok(&bad), "{bad:?}");
+        }
     }
 
     /// §4.9 "Where it is bound": the algorithm field is in no statement. A root parsed with its
