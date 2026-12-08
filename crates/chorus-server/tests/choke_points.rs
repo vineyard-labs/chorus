@@ -956,10 +956,15 @@ const DEFERRED_BEGIN_ALLOWED: &[&str] = &["db/pool.rs", "exports.rs", "project.r
 /// to a new private file no other connection opens.
 const FILE_OPEN_ALLOWED: &[&str] = &["db.rs", "project.rs"];
 
-/// `file:line: BEGIN …` for every `BEGIN` statement that is neither IMMEDIATE nor EXCLUSIVE. A
-/// statement starts a string, a line or follows a `;`; a trigger body's `BEGIN` or a PEM header's
-/// does not.
-fn deferred_begins(files: &[(String, String)], allowed: &[&str]) -> Vec<String> {
+/// Every place `keyword` (any case) starts an SQL statement, as (file, line, code, what follows): a
+/// statement starts a string (also a raw one), a line, follows a `;` or a `\n`/`\t` escape; a
+/// trigger body's `BEGIN`, a PEM header's or an identifier containing the word does not.
+fn statements<'a>(
+    files: &'a [(String, String)],
+    keyword: &str,
+    allowed: &[&str],
+) -> Vec<(&'a str, usize, &'a str, String)> {
+    let keyword: Vec<char> = keyword.to_ascii_lowercase().chars().collect();
     let mut found = Vec::new();
     for (file, text) in files {
         if allowed.contains(&file.as_str()) {
@@ -967,37 +972,105 @@ fn deferred_begins(files: &[(String, String)], allowed: &[&str]) -> Vec<String> 
         }
         for (line, code) in code_lines(text) {
             let chars: Vec<char> = code.chars().collect();
-            for (i, _) in code.char_indices().filter(|(i, _)| code[*i..].starts_with("BEGIN")) {
-                let at = code[..i].chars().count();
-                let after = at + "BEGIN".len();
-                if (at > 0 && is_ident(chars[at - 1])) || chars.get(after).is_some_and(|c| is_ident(*c)) {
+            let lower: Vec<char> = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
+            for at in 0..lower.len() {
+                if !lower[at..].starts_with(&keyword) {
+                    continue;
+                }
+                let after = at + keyword.len();
+                let escape = at >= 2 && chars[at - 2] == '\\' && matches!(chars[at - 1], 'n' | 't' | 'r');
+                if (at > 0 && !escape && is_ident(chars[at - 1])) || chars.get(after).is_some_and(|c| is_ident(*c)) {
                     continue;
                 }
                 let before = chars[..at].iter().rev().find(|c| !c.is_whitespace());
-                if before.is_some_and(|c| *c != '"' && *c != ';') {
+                if !escape && before.is_some_and(|c| *c != '"' && *c != ';') {
                     continue;
                 }
                 let rest: String = chars[after..].iter().collect();
-                let rest = rest.trim_start();
-                if !(rest.starts_with("IMMEDIATE") || rest.starts_with("EXCLUSIVE")) {
-                    found.push(format!("{file}:{line}: {}", code.trim()));
-                }
+                found.push((file.as_str(), line, code, rest.trim_start().to_ascii_uppercase()));
             }
         }
     }
     found
 }
 
+/// `file:line: BEGIN …` for every `BEGIN` statement (any case) that is neither IMMEDIATE nor
+/// EXCLUSIVE.
+fn deferred_begins(files: &[(String, String)], allowed: &[&str]) -> Vec<String> {
+    statements(files, "BEGIN", allowed)
+        .into_iter()
+        .filter(|(_, _, _, rest)| !(rest.starts_with("IMMEDIATE") || rest.starts_with("EXCLUSIVE")))
+        .map(|(file, line, code, _)| format!("{file}:{line}: {}", code.trim()))
+        .collect()
+}
+
+/// `file:line: SAVEPOINT …` for every `SAVEPOINT` statement (any case, any string form) and every
+/// rusqlite savepoint outside `allowed`.
+fn bare_savepoints(files: &[(String, String)], allowed: &[&str]) -> Vec<String> {
+    let mut found: Vec<String> = statements(files, "SAVEPOINT", allowed)
+        .into_iter()
+        .map(|(file, line, code, _)| format!("{file}:{line}: {}", code.trim()))
+        .collect();
+    for needle in [".savepoint(", ".savepoint_with_name("] {
+        found.extend(occurrences(files, needle, allowed));
+    }
+    found
+}
+
+/// `file:line: open_with_flags` for every `Connection::open_with_flags(…)` whose flags do not
+/// include `SQLITE_OPEN_READ_ONLY`: a writable connection that `db::open` did not make IMMEDIATE.
+fn writable_flag_opens(files: &[(String, String)], allowed: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (file, text) in files {
+        if allowed.contains(&file.as_str()) {
+            continue;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let needle: Vec<char> = "open_with_flags(".chars().collect();
+        for at in 0..chars.len() {
+            if !chars[at..].starts_with(&needle) {
+                continue;
+            }
+            let open = at + needle.len() - 1;
+            let mut depth = 0usize;
+            let mut end = chars.len();
+            for (k, c) in chars.iter().enumerate().skip(open) {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = k + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let call: String = chars[open..end].iter().collect();
+            if !call.contains("SQLITE_OPEN_READ_ONLY") {
+                let line = chars[..at].iter().filter(|c| **c == '\n').count() + 1;
+                found.push(format!("{file}:{line}: open_with_flags"));
+            }
+        }
+    }
+    found
+}
+
+/// Every way the scan below knows a write transaction can begin DEFERRED.
+fn deferred_write_transactions(files: &[(String, String)]) -> Vec<String> {
+    let mut found = occurrences(files, "TransactionBehavior::Deferred", &[]);
+    found.extend(bare_savepoints(files, SAVEPOINT_ALLOWED));
+    found.extend(deferred_begins(files, DEFERRED_BEGIN_ALLOWED));
+    found.extend(occurrences(files, "Connection::open(", FILE_OPEN_ALLOWED));
+    found.extend(writable_flag_opens(files, FILE_OPEN_ALLOWED));
+    found
+}
+
 #[test]
 fn every_write_transaction_begins_immediate_in_one_place() {
     let files = production_sources(&source_root());
-    let mut violations = Vec::new();
-    violations.extend(occurrences(&files, "TransactionBehavior::Deferred", &[]));
-    for needle in ["\"SAVEPOINT ", ".savepoint(", ".savepoint_with_name("] {
-        violations.extend(occurrences(&files, needle, SAVEPOINT_ALLOWED));
-    }
-    violations.extend(deferred_begins(&files, DEFERRED_BEGIN_ALLOWED));
-    violations.extend(occurrences(&files, "Connection::open(", FILE_OPEN_ALLOWED));
+    let violations = deferred_write_transactions(&files);
     assert!(
         violations.is_empty(),
         "a write transaction can begin DEFERRED (use db::open, a transaction or db::savepoint; D-519):\n{}",
@@ -1024,28 +1097,137 @@ fn the_immediate_scan_catches_planted_deferred_writes() {
             "conn.execute_batch(\"BEGIN TRANSACTION\")?;\n",
             "let t = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;\n",
             "let c = Connection::open(path)?;\n",
+            "conn.execute_batch(\"savepoint accept_op\")?;\n",
+            "conn.execute_batch(r#\"Savepoint accept_op\"#)?;\n",
+            "conn.execute_batch(\"SAVEPOINT\\naccept_op\")?;\n",
+            "conn.execute_batch(\"begin\")?;\n",
+            "conn.execute_batch(r\"begin deferred\")?;\n",
+            "conn.execute_batch(\"PRAGMA foreign_keys = ON;\\nBEGIN\")?;\n",
+            "let w = Connection::open_with_flags(\n",
+            "    path,\n",
+            "    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,\n",
+            ")?;\n",
             "conn.execute_batch(\"BEGIN IMMEDIATE\")?;\n",
             "conn.execute_batch(\"BEGIN EXCLUSIVE; COMMIT\")?;\n",
+            "conn.execute_batch(\"begin immediate\")?;\n",
             "let BEGINNING = 1; // BEGIN in a comment\n",
             "\"CREATE TRIGGER t BEFORE INSERT ON x BEGIN SELECT 1; END;\"\n",
             "\"-----BEGIN PRIVATE KEY-----\"\n",
+            "let r = Connection::open_with_flags(\n",
+            "    path,\n",
+            "    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,\n",
+            ")?;\n",
+            "let sp = db::savepoint(conn, \"accept_op\", |c| begin(c))?;\n",
         )
         .to_string(),
     )];
     let files: Vec<(String, String)> = planted.iter().map(|(f, text)| (f.clone(), production_part(text))).collect();
-    let mut found = Vec::new();
-    found.extend(occurrences(&files, "TransactionBehavior::Deferred", &[]));
-    for needle in ["\"SAVEPOINT ", ".savepoint(", ".savepoint_with_name("] {
-        found.extend(occurrences(&files, needle, SAVEPOINT_ALLOWED));
-    }
-    found.extend(deferred_begins(&files, DEFERRED_BEGIN_ALLOWED));
-    found.extend(occurrences(&files, "Connection::open(", FILE_OPEN_ALLOWED));
+    let found = deferred_write_transactions(&files);
     let lines: std::collections::BTreeSet<&str> =
         found.iter().map(|v| v.split(':').nth(1).expect("file:line: …")).collect();
-    assert_eq!(lines, ["1", "2", "3", "4", "5", "6", "7"].into_iter().collect(), "{found:#?}");
+    let expected = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"];
+    assert_eq!(lines, expected.into_iter().collect(), "{found:#?}");
     // The same lines inside the allowed modules are not violations.
     let pool = vec![("db/pool.rs".to_string(), "conn.execute_batch(\"BEGIN DEFERRED\")?;\n".to_string())];
     assert!(deferred_begins(&pool, DEFERRED_BEGIN_ALLOWED).is_empty());
     let db = vec![("db.rs".to_string(), "conn.execute_batch(&format!(\"SAVEPOINT {name}\"))?;\n".to_string())];
-    assert!(occurrences(&db, "\"SAVEPOINT ", SAVEPOINT_ALLOWED).is_empty());
+    assert!(bare_savepoints(&db, SAVEPOINT_ALLOWED).is_empty());
+}
+
+// ─── what a failure looks like on the wire (D-443, D-519) ───────────────────────────────────
+
+/// `app::failure` alone turns a server-side error into the sync error frame `internal`/`busy` or a
+/// `500`/`503` REST answer; every route, socket arm and `From<…>` conversion calls it. The blob
+/// routes keep their own `500 internal` (`retry: true`), the exception API.md §1 names.
+const FAILURE_ALLOWED: &[&str] = &["app/failure.rs", "blobs.rs"];
+/// Each way to answer "is this failure a retry or the server's fault" without `app::failure`.
+const FAILURE_NEEDLES: &[&str] = &[
+    "StatusCode::INTERNAL_SERVER_ERROR",
+    "StatusCode::SERVICE_UNAVAILABLE",
+    "StatusCode::from_u16(",
+    "code: \"internal\"",
+    "code: \"busy\"",
+    "\"internal\".into()",
+    "\"busy\".into()",
+    "\"internal\".to_string()",
+    "\"busy\".to_string()",
+    "failure::BUSY",
+    "db::is_busy(",
+];
+
+/// Every needle, and every `ApiError(…)` built with the code `internal` or `busy`.
+fn wire_failures(files: &[(String, String)]) -> Vec<String> {
+    let mut found: Vec<String> =
+        FAILURE_NEEDLES.iter().flat_map(|needle| occurrences(files, needle, FAILURE_ALLOWED)).collect();
+    for (file, text) in files {
+        if FAILURE_ALLOWED.contains(&file.as_str()) {
+            continue;
+        }
+        for (line, code) in code_lines(text) {
+            if code.contains("ApiError(") && (code.contains("\"internal\"") || code.contains("\"busy\"")) {
+                found.push(format!("{file}:{line}: ApiError with a failure code"));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn a_failure_reaches_the_wire_through_app_failure_only() {
+    let files = production_sources(&source_root());
+    let violations = wire_failures(&files);
+    assert!(
+        violations.is_empty(),
+        "a failure is told to a device or REST caller outside app::failure (use failure::frame / failure::api; D-519):\n{}",
+        violations.join("\n")
+    );
+    let failure = &files.iter().find(|(f, _)| f == "app/failure.rs").expect("app/failure.rs").1;
+    assert!(failure.contains("crate::db::is_busy(error)"), "app::failure classifies with db::is_busy");
+    // The REST conversions and the sync socket call it.
+    let http = &files.iter().find(|(f, _)| f == "app/http.rs").expect("app/http.rs").1;
+    assert!(http.contains("failure::api("), "the REST From<…> conversions route through failure::api");
+    let sync = &files.iter().find(|(f, _)| f == "app/sync.rs").expect("app/sync.rs").1;
+    assert!(sync.contains("failure::frame("), "the sync socket routes through failure::frame");
+}
+
+/// The scan above is not vacuous: each way to map an error onto the wire by hand is caught, and the
+/// same text inside `app::failure` or `blobs.rs` is not.
+#[test]
+fn the_failure_scan_catches_a_planted_bypass() {
+    let planted = concat!(
+        "Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, \"oops\", e.to_string()))
+",
+        "Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, \"later\", m))
+",
+        "Err(ApiError(StatusCode::from_u16(500).unwrap(), \"oops\", m))
+",
+        "send(queue, Frame::Error { code: \"internal\".into(), message: e.to_string() });
+",
+        "send(queue, Frame::Error { code: \"busy\".into(), message: m });
+",
+        "Err(ApiError(status, \"internal\", m))
+",
+        "if crate::db::is_busy(&e) { retry() }
+",
+        "let code = super::failure::BUSY;
+",
+        "send(queue, Frame::Error { code: \"unauthenticated\".into(), message: e.to_string() });
+",
+        "Err(ApiError(StatusCode::BAD_REQUEST, \"bad_request\", m))
+",
+        "send(queue, super::failure::frame(&e));
+",
+        "Err(super::failure::api(&e))
+",
+        "json!({\"kind\": \"internal\", \"name\": \"Home\"})
+",
+    );
+    let files = vec![("app/sync.rs".to_string(), production_part(planted))];
+    let found = wire_failures(&files);
+    let lines: std::collections::BTreeSet<&str> =
+        found.iter().map(|v| v.split(':').nth(1).expect("file:line: …")).collect();
+    assert_eq!(lines, ["1", "2", "3", "4", "5", "6", "7", "8"].into_iter().collect(), "{found:#?}");
+    for allowed in FAILURE_ALLOWED {
+        assert!(wire_failures(&[(allowed.to_string(), production_part(planted))]).is_empty());
+    }
 }
