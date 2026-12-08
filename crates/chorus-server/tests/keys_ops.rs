@@ -864,7 +864,7 @@ fn records_stored_before_the_checks_never_count() {
         std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("keys-old-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("chorus.db");
-    let at = db::MIGRATIONS.iter().position(|(n, _)| *n == "0041_key_root").unwrap();
+    let at = db::MIGRATIONS.iter().position(|(n, _)| *n == "0040_key_root").unwrap();
     let c = db::open(&path).unwrap();
     for (_, sql) in &db::MIGRATIONS[..at] {
         c.execute_batch(sql).unwrap();

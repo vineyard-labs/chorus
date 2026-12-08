@@ -4838,11 +4838,16 @@ keyring yet (E3 wires it), so no stored data moves.
 - **The access reference must answer every new refusal site.** `access_damaged`'s replay table
   compares each standing site's server answer with `judge_write(.., Mode::Replay)` exactly; a new
   site needs the reference to ask the same rule (hence the shared core functions) and a row.
-- **Migration columns added in Rust.** `0041`'s `device`/`account` columns are added by
+- **Migration columns added in Rust.** `0040`'s `device`/`account` columns are added by
   `db::key_root_columns` only if missing: the tests that rewind a database one migration and migrate
   again would fail on a second `ALTER TABLE ADD COLUMN`, and rebuilding `device` or `account` would
-  have to carry every foreign key pointing at them. A later migration that runs 0041's SQL by hand
+  have to carry every foreign key pointing at them. A later migration that runs 0040's SQL by hand
   (`execute_batch` loops in tests) must call `db::migrate` for the columns.
+- **`0040_key_root` was `0041_key_root` before the merge.** E2a reserved 0041 behind ACCESS-1b's 0040
+  and merged first, so it was renamed to follow 0039 (count-tracked, no gaps; ACCESS-1b moves to
+  0041). A database an E2a-branch build migrated records `last_migration = 0041_key_root` at count
+  37 and is refused by every later build ("migrated by a different build"): recreate such test or
+  dev databases. Nothing deployed ever ran it (ns2 is at 36).
 - **Never share `CARGO_TARGET_DIR` with a concurrent checkout.** Cargo's fingerprints for workspace
   members use workspace-relative paths, so two worktrees on different branches building into one
   target dir overwrite each other's `libchorus_server` rlib, and an integration test links the

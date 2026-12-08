@@ -956,7 +956,7 @@ alone and a backup/restore keeps them. One row per account that was ever acted o
   is checked again. A lowered quota never deletes or hides anything: it only refuses the next
   upload. `chorus-server account show` prints the use, the file count and the quota.
 
-### 4.1b Key records and the account's sealed state (migration 0041, E2a; ENCRYPTION §4.8, §9.1)
+### 4.1b Key records and the account's sealed state (migration 0040, E2a; ENCRYPTION §4.8, §9.1)
 
 Five projections of stage 1's key ops (in `project::DERIVED`, rebuilt from the log; `keys.rs` is
 their one writer, tolerant of a stored record its checks would refuse):
@@ -992,7 +992,7 @@ rebuild resets `sealed_at` and `needs` and replays them from the roots the log s
 
 What a rebuild and a restore may trust (E2a r2). A key record is judged once, when it is stored, and
 never again against today's devices. `server_meta.key_records_after_seq` is the last op number from
-before the checks existed (written once by migration 0041): a `key.*` op up to it was stored as an
+before the checks existed (written once by migration 0040): a `key.*` op up to it was stored as an
 unknown kind by whoever sent it and never counts, in a rebuild, a swap, a restore or the SQLite
 export. The access reference reads the same line (`Facts::key_records_after_seq`), so its key state
 is the server's (E2a r3). The fifth path is `import-account` (§7), which gives every op a new seq:

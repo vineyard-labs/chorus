@@ -1774,7 +1774,7 @@ fn gate_g0_handle_shape_and_relationship_type_stand_in_a_replay() {
 
 /// E2a r3 (DeepSeek 1): the reference folds a key record only when the server admitted it
 /// (`Facts::key_records_after_seq`, the server's `server_meta` line), so a well-shaped root stored
-/// unchecked before migration 0041 seals nobody here either; with no line every record counts.
+/// unchecked before migration 0040 seals nobody here either; with no line every record counts.
 #[test]
 fn key_records_at_or_below_the_admission_line_never_count() {
     let fx: Value = serde_json::from_str(include_str!("../../../../../fixtures/keys/alg.json")).unwrap();

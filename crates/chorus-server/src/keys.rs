@@ -126,7 +126,7 @@ pub fn against(conn: &Connection, record: &Record, push: records::Push<'_>) -> a
     Ok(judged.err().map(WriteDenial::key_record))
 }
 
-/// `server_meta`: the last `op.seq` of the log when migration 0041 ran. Key records after it passed
+/// `server_meta`: the last `op.seq` of the log when migration 0040 ran. Key records after it passed
 /// this module's checks to be stored; a `key.*` op up to it was stored as an unknown kind, unchecked.
 /// It belongs to the log, so it goes where the log goes: a swap and a backup copy `server_meta`, and the
 /// SQLite export carries it over ([`carry_admission`]).

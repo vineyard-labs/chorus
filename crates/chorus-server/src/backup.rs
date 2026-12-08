@@ -6274,7 +6274,7 @@ mod tests {
         let src = crate::private_fs::Tree(target.join(format!("backup-legacy-key-{:016x}", rand::random::<u64>())));
         fs::create_dir(&src.0).unwrap();
         let cfg = data_at_the_previous_schema_with_a_stray_projection(&src.0.join("data"));
-        assert_eq!(db::MIGRATIONS.last().unwrap().0, "0041_key_root", "this test needs the schema before 0041");
+        assert_eq!(db::MIGRATIONS.last().unwrap().0, "0040_key_root", "this test needs the schema before 0040");
         {
             let conn = db::open(&cfg.db_path()).unwrap();
             conn.execute("DELETE FROM pref", []).unwrap();

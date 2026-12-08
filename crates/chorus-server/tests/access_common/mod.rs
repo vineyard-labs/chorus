@@ -403,7 +403,7 @@ pub struct RefLog {
     pub key_records_after_seq: Option<i64>,
 }
 
-/// The server's key-record admission line as the reference's `Facts` states it: what migration 0041
+/// The server's key-record admission line as the reference's `Facts` states it: what migration 0040
 /// wrote to `server_meta`, and `i64::MAX` (admits nothing) where it wrote nothing, as `keys::admitted`.
 pub fn key_admission_line(conn: &Connection) -> Option<i64> {
     let line = db::meta(conn, chorus_server::keys::ADMITTED_AFTER).unwrap();

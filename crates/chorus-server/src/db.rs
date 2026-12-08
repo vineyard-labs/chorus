@@ -51,13 +51,13 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0037_blob_promotion", include_str!("../migrations/0037_blob_promotion.sql")),
     ("0038_blob_cleanup", include_str!("../migrations/0038_blob_cleanup.sql")),
     ("0039_identity_cache", include_str!("../migrations/0039_identity_cache.sql")),
-    // E2a (ENCRYPTION §4.8). Provisional number: 0040 is ACCESS-1b's (unmerged); whichever of the two
-    // merges second renames its file to follow (NUMBERS.md). Its columns: [`key_root_columns`].
-    ("0041_key_root", include_str!("../migrations/0041_key_root.sql")),
+    // E2a (ENCRYPTION §4.8). Reserved as 0041 and renamed to 0040 when E2a merged before ACCESS-1b,
+    // which now follows it (NUMBERS.md). Its columns: [`key_root_columns`].
+    ("0040_key_root", include_str!("../migrations/0040_key_root.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.
-const KEY_ROOT: &str = "0041_key_root";
+const KEY_ROOT: &str = "0040_key_root";
 
 /// Run one migration's SQL and the steps it needs in Rust, in the caller's transaction.
 fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
@@ -74,7 +74,7 @@ fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `0041_key_root`'s new columns (its SQL file says what each holds), each added only if missing so
+/// `0040_key_root`'s new columns (its SQL file says what each holds), each added only if missing so
 /// the migration can run again on a database that already has them (a rewound test database): SQLite
 /// has no `ADD COLUMN IF NOT EXISTS`, and a table rebuild of `device` or `account` would have to
 /// carry every foreign key that points at them.
@@ -402,7 +402,7 @@ mod tests {
         assert_eq!(present, 1);
     }
 
-    /// 0041's columns come from Rust (`key_root_columns`): present once, with `needs` defaulting to
+    /// 0040's columns come from Rust (`key_root_columns`): present once, with `needs` defaulting to
     /// an empty JSON array, and running the migration again on a database that has them is harmless.
     #[test]
     fn key_root_columns_are_added_once_and_replay() {
