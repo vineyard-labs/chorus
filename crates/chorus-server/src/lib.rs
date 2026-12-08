@@ -103,10 +103,30 @@ pub fn open_for_rebuild(
     Ok((conn, rebuilt))
 }
 
+/// D-443 choke point: open the live database for a CLI command that does not hold `.server.lock`
+/// (`check`, `backup`, `export`, `purge`, and [`open_for_cli`]). Refuses when
+/// `chorus.db.before-rebuild` is present, when the file is missing, when `schema_version == 0`
+/// (uninitialized), or when `projection_version` is behind [`project::PROJECTION_VERSION`]. Never
+/// creates a missing database file and never migrates or rebuilds it.
+pub fn open_live_existing(cfg: &config::Config) -> anyhow::Result<Connection> {
+    let path = cfg.db_path();
+    // Only a holder of `.server.lock` may touch `chorus.db.before-rebuild`, so a CLI command can
+    // never race a running server's swap or create an empty database over an interrupted swap.
+    let aside = project::set_aside_path(&path);
+    anyhow::ensure!(!aside.exists(), "{} (a rebuild left {} behind)", project::NEEDS_REBUILD_MESSAGE, aside.display());
+    let conn = db::open_existing(&path)?;
+    anyhow::ensure!(db::schema_version(&conn)? > 0, "the server database is not initialized: start the server once");
+    anyhow::ensure!(
+        project::projection_version(&conn)? >= project::PROJECTION_VERSION,
+        "{}",
+        project::NEEDS_REBUILD_MESSAGE
+    );
+    Ok(conn)
+}
+
 /// Open an existing database for CLI commands that do not hold `.server.lock` (`invite`, `account`,
-/// `migrate`, `import-account`, `reconcile-*`). Never creates a missing database file, and refuses
-/// with [`project::NEEDS_REBUILD_MESSAGE`] when `chorus.db.before-rebuild` exists or
-/// `projection_version` is behind [`project::PROJECTION_VERSION`].
+/// `migrate`, `import-account`, `reconcile-*`). Routes through [`open_live_existing`] and applies
+/// any pending migrations that do not bump [`project::PROJECTION_VERSION`].
 pub fn open_for_cli(cfg: &config::Config) -> anyhow::Result<Connection> {
     open_and_migrate(cfg, None, false, false, None)
 }
@@ -119,24 +139,20 @@ fn open_and_migrate(
     rebuilt_ops: Option<&mut Option<u64>>,
 ) -> anyhow::Result<Connection> {
     let path = cfg.db_path();
-    // Only a holder of `.server.lock` may touch `chorus.db.before-rebuild`, so a CLI command can
-    // never race a running server's swap or create an empty database over an interrupted swap.
-    if lock.is_some() {
+    let (mut conn, existed, existing_schema) = if lock.is_some() {
         project::recover_set_aside(&path)?;
-    } else if project::set_aside_path(&path).exists() {
-        anyhow::bail!("{}", project::NEEDS_REBUILD_MESSAGE);
-    }
-    let existed = path.exists();
-    let mut conn = if create_db { db::open(&path)? } else { db::open_existing(&path)? };
-    let existing_schema = db::schema_version(&conn)? > 0;
-    if lock.is_none() {
-        anyhow::ensure!(existing_schema, "the server database is not initialized: start the server once");
-    }
+        let existed = path.exists();
+        let conn = if create_db { db::open(&path)? } else { db::open_existing(&path)? };
+        let existing_schema = db::schema_version(&conn)? > 0;
+        (conn, existed, existing_schema)
+    } else {
+        (open_live_existing(cfg)?, true, true)
+    };
     let pending = db::pending_migrations(&conn)?;
-    let needs_rebuild = existed && existing_schema && project::projection_version(&conn)? < project::PROJECTION_VERSION;
-    if lock.is_none() && needs_rebuild {
-        anyhow::bail!("{}", project::NEEDS_REBUILD_MESSAGE);
-    }
+    let needs_rebuild = lock.is_some()
+        && existed
+        && existing_schema
+        && project::projection_version(&conn)? < project::PROJECTION_VERSION;
     if existed && existing_schema && (pending > 0 || needs_rebuild) {
         // refuse to migrate or auto-rebuild when this copy cannot be taken (OPS §5, H1)
         backup::capture_pre_migration(cfg, &conn)?;
@@ -607,7 +623,53 @@ mod tests {
             conn.execute("DELETE FROM server_meta WHERE key = ?1", [project::PROJECTION_VERSION_KEY]).unwrap();
         }
         let (conn, rebuilt) = open_for_rebuild(&cfg, &lock, false).unwrap();
-        assert_eq!(rebuilt, Some(1), "swapped rebuild ran once inside open_for_rebuild");
+        assert_eq!(rebuilt, Some(1), "open_for_rebuild reports the 1 re-projected op");
+        assert_eq!(project::projection_version(&conn).unwrap(), project::PROJECTION_VERSION);
+    }
+
+    #[test]
+    fn open_live_existing_enforces_leftover_missing_schema0_and_projection_version() {
+        let root = temp_tree("proj-open-live-existing");
+        let cfg = temp_cfg(&root.0);
+        let db_path = cfg.db_path();
+        let aside = project::set_aside_path(&db_path);
+
+        // 1. Missing database -> refuses without creating chorus.db.
+        let err = open_live_existing(&cfg).unwrap_err().to_string();
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(!db_path.exists());
+
+        // 2. Schema 0 -> refuses without migrating or stamping.
+        std::fs::create_dir_all(&cfg.server.data_dir).unwrap();
+        {
+            let c = Connection::open(&db_path).unwrap();
+            c.execute_batch("CREATE TABLE unrelated (x INT);").unwrap();
+        }
+        let err = open_live_existing(&cfg).unwrap_err().to_string();
+        assert!(err.contains("not initialized"), "{err}");
+
+        // 3. Initialized database with behind projection_version -> refuses with NEEDS_REBUILD_MESSAGE.
+        std::fs::remove_file(&db_path).unwrap();
+        {
+            let lock = server_lock::ServerLock::hold(&cfg).unwrap();
+            let conn = open_for_server(&cfg, &lock).unwrap();
+            conn.execute("DELETE FROM server_meta WHERE key = ?1", [project::PROJECTION_VERSION_KEY]).unwrap();
+        }
+        let err = open_live_existing(&cfg).unwrap_err().to_string();
+        assert_eq!(err, project::NEEDS_REBUILD_MESSAGE);
+
+        // 4. Leftover aside present -> refuses with NEEDS_REBUILD_MESSAGE + aside filename.
+        std::fs::copy(&db_path, &aside).unwrap();
+        let err = open_live_existing(&cfg).unwrap_err().to_string();
+        assert!(err.contains(project::NEEDS_REBUILD_MESSAGE) && err.contains("before-rebuild"), "{err}");
+
+        // 5. Leftover aside cleared and projection_version current -> opens cleanly.
+        std::fs::remove_file(&aside).unwrap();
+        {
+            let lock = server_lock::ServerLock::hold(&cfg).unwrap();
+            let _ = open_for_server(&cfg, &lock).unwrap();
+        }
+        let conn = open_live_existing(&cfg).unwrap();
         assert_eq!(project::projection_version(&conn).unwrap(), project::PROJECTION_VERSION);
     }
 

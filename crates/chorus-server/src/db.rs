@@ -66,7 +66,7 @@ pub fn open(path: &Path) -> anyhow::Result<Connection> {
 
 /// Open an existing database file without creating it (`SQLITE_OPEN_CREATE` omitted).
 pub fn open_existing(path: &Path) -> anyhow::Result<Connection> {
-    anyhow::ensure!(path.is_file(), "the server database does not exist");
+    anyhow::ensure!(path.is_file(), "the server database does not exist: start the server once");
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn =
         Connection::open_with_flags(path, flags).map_err(|_| anyhow::anyhow!("the database could not be opened"))?;

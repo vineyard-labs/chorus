@@ -47,7 +47,7 @@ pub const NEEDS_REBUILD_MESSAGE: &str =
 /// custom emoji and named fronts are not in the pin fixture). Bump [`PROJECTION_VERSION`] and
 /// update this constant together whenever projection rules change for the same op log.
 #[cfg(test)]
-const PROJECTION_GOLDEN_PIN: (u32, &str) = (1, "e2ffc2fc8fce83f3c276cad1ed51027eb539efedd22d60c34c1455b12483fd63");
+const PROJECTION_GOLDEN_PIN: (u32, &str) = (1, "180579e3c498bf42272b9b2b2e2f8bd834a75190505420c33e043f35201994f9");
 
 /// Read the stored projection-rules version from `server_meta` (`0` when absent).
 pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -57,12 +57,6 @@ pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
 /// Record [`PROJECTION_VERSION`] in `server_meta` as the version the stored projections match.
 pub fn record_projection_version(conn: &Connection) -> anyhow::Result<()> {
     crate::db::set_meta(conn, PROJECTION_VERSION_KEY, &PROJECTION_VERSION.to_string())
-}
-
-/// Refuse non-server commands when stored projections predate [`PROJECTION_VERSION`] (M1).
-pub fn ensure_current_projection_version(conn: &Connection) -> anyhow::Result<()> {
-    anyhow::ensure!(projection_version(conn)? >= PROJECTION_VERSION, "{NEEDS_REBUILD_MESSAGE}");
-    Ok(())
 }
 
 /// Re-project everything `o` touches. Runs inside the ingest transaction.
@@ -2022,7 +2016,7 @@ pub fn archived_set_aside_copies(path: &std::path::Path) -> Vec<std::path::PathB
     found
 }
 
-fn verify_chorus_db_for_aside(conn: &Connection, file: &std::path::Path) -> anyhow::Result<i64> {
+fn verify_chorus_db_for_aside(conn: &Connection, file: &std::path::Path) -> anyhow::Result<(i64, Option<String>)> {
     let check: String = conn
         .query_row("PRAGMA quick_check", [], |r| r.get(0))
         .map_err(|e| anyhow::anyhow!("{} is not a valid SQLite database ({e})", file.display()))?;
@@ -2037,7 +2031,9 @@ fn verify_chorus_db_for_aside(conn: &Connection, file: &std::path::Path) -> anyh
     let ops: i64 = conn
         .query_row("SELECT count(*) FROM op", [], |r| r.get(0))
         .map_err(|e| anyhow::anyhow!("{} is missing a readable op table ({e})", file.display()))?;
-    Ok(ops)
+    let instance_id = crate::db::meta(conn, "instance_id")
+        .map_err(|e| anyhow::anyhow!("{} has no readable server_meta ({e})", file.display()))?;
+    Ok((ops, instance_id))
 }
 
 fn archive_leftover_aside(
@@ -2045,7 +2041,7 @@ fn archive_leftover_aside(
     path: &std::path::Path,
     aside: &std::path::Path,
 ) -> anyhow::Result<()> {
-    let live_ops = verify_chorus_db_for_aside(live_conn, path)
+    let (live_ops, live_instance) = verify_chorus_db_for_aside(live_conn, path)
         .map_err(|e| anyhow::anyhow!("{e}; the previous database is at {}", aside.display()))?;
     let aside_valid_file = std::fs::symlink_metadata(aside).is_ok_and(|m| m.file_type().is_file() && m.len() > 0);
     anyhow::ensure!(
@@ -2061,10 +2057,16 @@ fn archive_leftover_aside(
             path.display()
         )
     })?;
-    let aside_ops = verify_chorus_db_for_aside(&aside_conn, aside).map_err(|e| {
+    let (aside_ops, aside_instance) = verify_chorus_db_for_aside(&aside_conn, aside).map_err(|e| {
         anyhow::anyhow!("{e}; inspect {} against {} before removing one", aside.display(), path.display())
     })?;
     drop(aside_conn);
+    anyhow::ensure!(
+        live_instance == aside_instance,
+        "{} belongs to a different instance than leftover {}; refusing to set aside — inspect both files before removing one",
+        path.display(),
+        aside.display()
+    );
     anyhow::ensure!(
         live_ops >= aside_ops,
         "{} has fewer ops ({live_ops}) than leftover {}; refusing to set aside the larger database — inspect both files before removing one",
@@ -2091,8 +2093,8 @@ fn archive_leftover_aside(
 /// Handle a `chorus.db.before-rebuild` file left by an interrupted [`rebuild_swap`]:
 /// - if `path` is missing, put `aside` back in place;
 /// - if both exist, archive `aside` under a timestamped name only if `path` is a valid Chorus
-///   database with at least as many ops as `aside`; otherwise refuse with a plain message naming
-///   both files.
+///   database with the same `instance_id` and at least as many ops as `aside`; otherwise refuse
+///   with a plain message naming both files.
 ///
 /// Only callers holding `.server.lock` (or holding `path` exclusively) may run this.
 pub fn recover_set_aside(path: &std::path::Path) -> anyhow::Result<()> {
@@ -2743,7 +2745,35 @@ mod tests {
         let mut step = 0i64;
         let mut add = |kind: &str, scope: &str, id: Option<&str>, payload: Value| {
             step += 1;
-            ingest::server_op(&c, &acct, kind, scope, id, payload, now + step * 1000).unwrap();
+            let ts = now + step * 1000;
+            let op = Op {
+                id: chorus_core::id::new_id(ts as u64, [step as u8; 10]),
+                kind: kind.into(),
+                v: chorus_core::op::CURRENT_V,
+                scope: scope.into(),
+                entity_id: id.map(str::to_string),
+                hlc: chorus_core::hlc::Hlc { pt: ts as u64, c: 0, node: 0 },
+                device_at: ts,
+                tz_offset_min: 0,
+                mono: None,
+                boot_id: None,
+                time_source: chorus_core::time::TimeSource::Auto,
+                seen_seq: 0,
+                member_id: None,
+                payload,
+                seq: None,
+                account_id: None,
+                device_id: None,
+                occurred_at: None,
+                received_at: None,
+            };
+            let s = ingest::Session {
+                account_id: acct.clone(),
+                device_id: ingest::SERVER_DEVICE.into(),
+                sample: chorus_core::time::ClockSample { server_time: ts, mono: None, boot_id: None, offset_ms: 0 },
+            };
+            let (ack, accepted) = ingest::accept(&c, &s, op, ts, false).unwrap();
+            assert!(accepted.is_some(), "golden op {kind} rejected: {:?}", ack.error);
         };
         add("system.set", &acct_scope, Some(&acct), serde_json::json!({"name": "Golden System"}));
         add("member.create", &acct_scope, Some(&mem), serde_json::json!({"name": "River", "color": "#112233"}));
@@ -2871,10 +2901,62 @@ mod tests {
             Some(&bucket_id),
             serde_json::json!({"target_type": "account", "target_id": acct}),
         );
-        add("front.switch", &acct_scope, Some(&sw), serde_json::json!({"members": [mem], "mode": "replace"}));
+        add(
+            "front.switch",
+            &acct_scope,
+            Some(&sw),
+            serde_json::json!({"entries": [{"subject_type": "member", "subject_id": mem, "level": "front", "is_primary": true}]}),
+        );
         add("pref.set", &acct_scope, None, serde_json::json!({"key": "theme", "value": "dark"}));
 
         rebuild(&mut c).unwrap();
+
+        // Assert every covered op kind produced projected rows so a silent no-op cannot hide in the digest.
+        for table in [
+            "system",
+            "member",
+            "member_group",
+            "group_membership",
+            "custom_state",
+            "space",
+            "space_permission",
+            "channel",
+            "channel_permission",
+            "message",
+            "message_author",
+            "message_revision",
+            "reaction",
+            "handover_ack",
+            "checklist_item_state",
+            "read_state",
+            "poll_vote",
+            "poll_tally",
+            "poll_close",
+            "post",
+            "post_author",
+            "post_revision_diff",
+            "member_list",
+            "member_list_item",
+            "bucket",
+            "bucket_assignment",
+            "switch",
+            "front_interval",
+            "pref",
+            "message_fts",
+            "post_fts",
+        ] {
+            let count: i64 = c.query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |r| r.get(0)).unwrap();
+            assert!(count > 0, "golden pin expected projected rows in {table}");
+        }
+        let member_pronouns: Option<String> =
+            c.query_row("SELECT pronouns FROM member WHERE id = ?1", [&mem], |r| r.get(0)).unwrap();
+        assert_eq!(member_pronouns.as_deref(), Some("they/them"), "member.set must project");
+        let pinned_at: Option<i64> =
+            c.query_row("SELECT pinned_at FROM message WHERE id = ?1", [&msg], |r| r.get(0)).unwrap();
+        assert!(pinned_at.is_some(), "message.pin must project pinned_at");
+        let thread_count: i64 =
+            c.query_row("SELECT count(*) FROM channel WHERE kind = 'thread'", [], |r| r.get(0)).unwrap();
+        assert!(thread_count > 0, "thread channel.create must project");
 
         let mut hasher = sha2::Sha256::new();
         for table in DERIVED {
@@ -3020,9 +3102,41 @@ mod tests {
         assert!(aside.is_file());
         assert!(archived_set_aside_copies(&db_path).is_empty());
 
-        // 5. Valid Chorus DB with >= ops (2 >= 2) -> archives aside with a timestamp.
+        // 5. Valid Chorus DB with >= ops but mismatched instance_id (missing vs present, or two
+        // different instance_ids even when live has more ops) -> refuses, names both files.
+        {
+            let c = crate::db::open(&aside).unwrap();
+            crate::db::set_meta(&c, "instance_id", "inst-aside").unwrap();
+        }
+        std::fs::remove_file(&db_path).unwrap();
+        seed_ops_db(&db_path, 3);
+        let err = recover_set_aside(&db_path).unwrap_err().to_string();
+        assert!(
+            err.contains("different instance") && err.contains("chorus.db") && err.contains("before-rebuild"),
+            "{err}"
+        );
+        assert!(aside.is_file());
+        assert!(archived_set_aside_copies(&db_path).is_empty());
+
+        {
+            let c = crate::db::open(&db_path).unwrap();
+            crate::db::set_meta(&c, "instance_id", "inst-other").unwrap();
+        }
+        let err = recover_set_aside(&db_path).unwrap_err().to_string();
+        assert!(
+            err.contains("different instance") && err.contains("chorus.db") && err.contains("before-rebuild"),
+            "{err}"
+        );
+        assert!(aside.is_file());
+        assert!(archived_set_aside_copies(&db_path).is_empty());
+
+        // 6. Valid Chorus DB with matching instance_id and >= ops (2 >= 2) -> archives aside.
         std::fs::remove_file(&db_path).unwrap();
         seed_ops_db(&db_path, 2);
+        {
+            let c = crate::db::open(&db_path).unwrap();
+            crate::db::set_meta(&c, "instance_id", "inst-aside").unwrap();
+        }
         recover_set_aside(&db_path).unwrap();
         assert!(!aside.exists(), "aside was archived");
         assert_eq!(archived_set_aside_copies(&db_path).len(), 1);

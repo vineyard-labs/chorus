@@ -256,13 +256,7 @@ fn main() -> anyhow::Result<()> {
             conn.execute_batch("PRAGMA optimize")?;
         }
         Cmd::Check => {
-            let aside = chorus_server::project::set_aside_path(&cfg.db_path());
-            anyhow::ensure!(
-                !aside.exists(),
-                "a rebuild left {} behind: start the server once, or stop it and run `chorus-server rebuild`",
-                aside.display()
-            );
-            let conn = db::open_existing(&cfg.db_path())?;
+            let conn = chorus_server::open_live_existing(&cfg)?;
             let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
             let ops: i64 = conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap_or(0);
             println!("integrity: {ok}\nschema version: {}\nops: {ops}", db::schema_version(&conn)?);
@@ -339,18 +333,8 @@ fn main() -> anyhow::Result<()> {
             // A snapshot of a database this build has not migrated would be one only a migrating
             // restore can read; the server migrates at start, so the operator starts it once and
             // backs up after (round 4 finding 2). One plain message, before anything is written.
-            anyhow::ensure!(
-                !chorus_server::project::set_aside_path(&cfg.db_path()).exists(),
-                "{}",
-                chorus_server::project::NEEDS_REBUILD_MESSAGE
-            );
-            anyhow::ensure!(cfg.db_path().is_file(), "the server database does not exist");
-            let live = db::open(&cfg.db_path())?;
+            let live = chorus_server::open_live_existing(&cfg)?;
             let pending = db::pending_migrations(&live)?;
-            let existing_schema = db::schema_version(&live)? > 0;
-            if pending == 0 && existing_schema {
-                chorus_server::project::ensure_current_projection_version(&live)?;
-            }
             drop(live);
             anyhow::ensure!(pending == 0, "the database needs migrating first: start the server once, then back up");
             // Always a copy, even with nothing new since the last one (D-484): rotation bounds the
@@ -373,16 +357,7 @@ fn main() -> anyhow::Result<()> {
             println!("restored to {}", into.display());
         }
         Cmd::Export { account, kind, to } => {
-            anyhow::ensure!(
-                !chorus_server::project::set_aside_path(&cfg.db_path()).exists(),
-                "{}",
-                chorus_server::project::NEEDS_REBUILD_MESSAGE
-            );
-            anyhow::ensure!(cfg.db_path().is_file(), "the server database does not exist");
-            let conn = db::open(&cfg.db_path())?;
-            if db::schema_version(&conn)? > 0 {
-                chorus_server::project::ensure_current_projection_version(&conn)?;
-            }
+            let conn = chorus_server::open_live_existing(&cfg)?;
             let exists: bool =
                 conn.query_row("SELECT EXISTS(SELECT 1 FROM account WHERE id = ?1)", [&account], |r| r.get(0))?;
             anyhow::ensure!(exists, "account does not exist: {account}");
@@ -471,18 +446,11 @@ fn main() -> anyhow::Result<()> {
                 _ => anyhow::bail!("say what to purge: --message <id>, --op <id> or --account <id>"),
             };
             // never migrate here: the pre-migration snapshot would keep what this erases (D-458)
-            anyhow::ensure!(
-                !chorus_server::project::set_aside_path(&cfg.db_path()).exists(),
-                "{}",
-                chorus_server::project::NEEDS_REBUILD_MESSAGE
-            );
-            anyhow::ensure!(cfg.db_path().is_file(), "database does not exist: {}", cfg.db_path().display());
-            let mut conn = db::open(&cfg.db_path())?;
+            let mut conn = chorus_server::open_live_existing(&cfg)?;
             anyhow::ensure!(
                 db::pending_migrations(&conn)? == 0,
                 "the database needs migrating first: start the server once (it backs up and migrates), then purge"
             );
-            chorus_server::project::ensure_current_projection_version(&conn)?;
             // A running server holds `.server.lock` for its whole run: ask it before anything is
             // finished or written, so an idle server is never missed (a WAL-mode BEGIN EXCLUSIVE
             // succeeds against it) and an earlier purge's work is not run under it (round 3

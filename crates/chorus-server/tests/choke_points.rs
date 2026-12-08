@@ -938,3 +938,121 @@ fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
         vec!["backup.rs: fn prune".to_string()]
     );
 }
+
+/// The one module that owns `"may this command open the live database"` (`open_live_existing`).
+const CLI_OPEN_MODULE_ALLOWED: &[&str] = &["lib.rs"];
+const CLI_OPEN_FN_ALLOWED: &[(&str, &str)] = &[("lib.rs", "open_live_existing")];
+const SET_ASIDE_CALLER_ALLOWED: &[(&str, &str)] = &[
+    ("lib.rs", "open_live_existing"),
+    ("project.rs", "archived_set_aside_copies"),
+    ("project.rs", "recover_set_aside"),
+    ("project.rs", "rebuild_swap_timed"),
+];
+const OPEN_EXISTING_FN_ALLOWED: &[(&str, &str)] = &[("lib.rs", "open_live_existing"), ("lib.rs", "open_and_migrate")];
+
+/// D-443 (D7 r7 L3): `"may this command open the live database"` is answered in one place,
+/// `chorus_server::open_live_existing` in `lib.rs`. `check`, `backup`, `export`, `purge`, and
+/// `open_and_migrate` (`open_for_cli`) all route through it; no other site in production code
+/// may re-derive the leftover `chorus.db.before-rebuild`, missing/schema-0, or `projection_version`
+/// open gate.
+#[test]
+fn cli_live_database_open_has_one_choke_point() {
+    let files = production_sources(&source_root());
+    let found = functions_in_the_sources(&files);
+
+    assert!(
+        found.iter().any(|(f, n, body, _)| f == "lib.rs"
+            && n == "open_live_existing"
+            && body.contains("set_aside_path(")
+            && body.contains("db::open_existing(")
+            && body.contains("schema_version(")
+            && body.contains("projection_version(")
+            && body.contains("NEEDS_REBUILD_MESSAGE")),
+        "lib.rs: fn open_live_existing must own all four CLI live-DB open checks"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|(f, n, body, _)| f == "lib.rs" && n == "open_and_migrate" && body.contains("open_live_existing(")),
+        "lib.rs: fn open_and_migrate must route lock-less opens through open_live_existing"
+    );
+
+    let mut violations = Vec::new();
+    violations.extend(occurrences(&files, "db::open_existing(", CLI_OPEN_MODULE_ALLOWED));
+    violations.extend(occurrences(&files, "open_existing(", &["db.rs", "lib.rs"]));
+    violations.extend(occurrences(&files, "set_aside_path(", &["lib.rs", "project.rs"]));
+    violations.extend(occurrences(&files, "NEEDS_REBUILD_MESSAGE", &["lib.rs", "project.rs"]));
+    violations.extend(occurrences(&files, "ensure_current_projection_version", &[]));
+    assert!(
+        violations.is_empty(),
+        "a second site re-derives the CLI live-DB open gate outside lib.rs:\n{}",
+        violations.join("\n")
+    );
+
+    // Every CLI subcommand in main.rs must open the live database via open_live_existing /
+    // open_for_cli / open_for_rebuild / open_for_server, never raw db::open or projection_version.
+    let main_files: Vec<_> = files.iter().filter(|(f, _)| f == "main.rs").cloned().collect();
+    let mut main_violations = Vec::new();
+    for needle in ["db::open(", "db::open_existing(", "set_aside_path(", "projection_version(", "NEEDS_REBUILD_MESSAGE"]
+    {
+        main_violations.extend(occurrences(&main_files, needle, &[]));
+    }
+    assert!(
+        main_violations.is_empty(),
+        "main.rs opens or guards the live database outside the choke point:\n{}",
+        main_violations.join("\n")
+    );
+
+    // Inside lib.rs and project.rs, only the designated functions may call these primitives.
+    let set_aside_offenders = offenders(&found, SET_ASIDE_CALLER_ALLOWED, |body, _| body.contains("set_aside_path("));
+    assert!(
+        set_aside_offenders.is_empty(),
+        "set_aside_path called outside its designated functions:\n{}",
+        set_aside_offenders.join("\n")
+    );
+    let open_existing_offenders =
+        offenders(&found, OPEN_EXISTING_FN_ALLOWED, |body, _| body.contains("db::open_existing("));
+    assert!(
+        open_existing_offenders.is_empty(),
+        "db::open_existing called outside open_live_existing / open_and_migrate:\n{}",
+        open_existing_offenders.join("\n")
+    );
+    let lib_rebuild_msg_offenders = offenders(
+        &found.iter().filter(|(f, _, _, _)| f == "lib.rs").cloned().collect::<Vec<_>>(),
+        CLI_OPEN_FN_ALLOWED,
+        |body, _| body.contains("NEEDS_REBUILD_MESSAGE"),
+    );
+    assert!(
+        lib_rebuild_msg_offenders.is_empty(),
+        "NEEDS_REBUILD_MESSAGE used in lib.rs outside open_live_existing:\n{}",
+        lib_rebuild_msg_offenders.join("\n")
+    );
+}
+
+/// The CLI live-DB open scan is not vacuous: planting any of the old five-site guards in `main.rs`
+/// or another module is caught.
+#[test]
+fn the_cli_live_database_open_scan_catches_a_planted_bypass() {
+    let planted_other = vec![(
+        "other/cli.rs".to_string(),
+        "fn backup_cmd(cfg: &Config) {\n    \
+         let _ = crate::project::set_aside_path(&cfg.db_path());\n    \
+         let conn = crate::db::open_existing(&cfg.db_path()).unwrap();\n    \
+         let _ = crate::project::NEEDS_REBUILD_MESSAGE;\n    \
+         let _ = conn;\n}\n"
+            .to_string(),
+    )];
+    assert_eq!(occurrences(&planted_other, "db::open_existing(", CLI_OPEN_MODULE_ALLOWED).len(), 1);
+    assert_eq!(occurrences(&planted_other, "set_aside_path(", &["lib.rs", "project.rs"]).len(), 1);
+    assert_eq!(occurrences(&planted_other, "NEEDS_REBUILD_MESSAGE", &["lib.rs", "project.rs"]).len(), 1);
+
+    let planted_main = vec![(
+        "main.rs".to_string(),
+        "fn export_cmd(cfg: &Config) {\n    \
+         let conn = db::open(&cfg.db_path()).unwrap();\n    \
+         let _ = chorus_server::project::projection_version(&conn);\n}\n"
+            .to_string(),
+    )];
+    assert_eq!(occurrences(&planted_main, "db::open(", &[]).len(), 1);
+    assert_eq!(occurrences(&planted_main, "projection_version(", &[]).len(), 1);
+}

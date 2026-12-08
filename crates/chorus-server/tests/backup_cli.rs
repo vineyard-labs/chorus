@@ -1170,3 +1170,111 @@ fn check_refuses_missing_db_and_interrupted_swap_without_creating_empty_db() {
         assert!(!db_path.exists(), "{args:?} must not create an empty chorus.db");
     }
 }
+
+/// D-443 (D7 r7 L3): table-driven matrix over every CLI caller that opens the live database without
+/// `.server.lock`, verifying all share `open_live_existing`'s exact gate across every failure mode.
+#[test]
+fn every_cli_live_db_caller_shares_open_choke_point() {
+    let fixture = Fixture::new();
+    let db_path = fixture.root.join("data/chorus.db");
+    let aside = chorus_server::project::set_aside_path(&db_path);
+    let export_dir = fixture.root.join("export-out");
+    let bundle_path = fixture.root.join("dummy-bundle.zip");
+    fs::write(&bundle_path, b"not-opened-before-gate").unwrap();
+
+    let all_cli_callers: Vec<Vec<String>> = vec![
+        vec!["invite", "--kind", "system"],
+        vec!["account", "show", "alice"],
+        vec!["account", "suspend", "alice"],
+        vec!["account", "resume", "alice"],
+        vec!["account", "quota", "alice", "10"],
+        vec!["migrate"],
+        vec!["check"],
+        vec!["reconcile-status"],
+        vec!["reconcile-close"],
+        vec!["backup"],
+        vec!["export", "--account", "alice", "--kind", "full", "--to", &export_dir.to_string_lossy()],
+        vec!["purge", "--account", "alice", "--yes"],
+        vec!["import-account", "--from", &bundle_path.to_string_lossy(), "--check"],
+    ]
+    .into_iter()
+    .map(|row| row.into_iter().map(String::from).collect())
+    .collect();
+
+    let run_caller = |args: &[String]| {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        fixture.run(&refs)
+    };
+
+    // 1. Behind projection_version -> every CLI caller refuses with NEEDS_REBUILD_MESSAGE.
+    {
+        let conn = db::open(&db_path).unwrap();
+        conn.execute("DELETE FROM server_meta WHERE key = ?1", [chorus_server::project::PROJECTION_VERSION_KEY])
+            .unwrap();
+    }
+    let backups_dir = fixture.root.join("backups");
+    let _ = fs::remove_dir_all(&backups_dir);
+    for args in &all_cli_callers {
+        let out = run_caller(args);
+        assert!(!out.status.success(), "{args:?} must refuse when projection_version is behind");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(chorus_server::project::NEEDS_REBUILD_MESSAGE),
+            "{args:?} stderr missing NEEDS_REBUILD_MESSAGE: {stderr}"
+        );
+    }
+    assert!(!backups_dir.exists(), "refused CLI commands must not create pre-migrate copies");
+
+    // 2. Leftover chorus.db.before-rebuild alongside chorus.db -> every CLI caller refuses.
+    fs::copy(&db_path, &aside).unwrap();
+    for args in &all_cli_callers {
+        let out = run_caller(args);
+        assert!(!out.status.success(), "{args:?} must refuse when leftover before-rebuild exists");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(chorus_server::project::NEEDS_REBUILD_MESSAGE) && stderr.contains("before-rebuild"),
+            "{args:?} stderr missing expected aside refusal: {stderr}"
+        );
+    }
+
+    // 3. Leftover chorus.db.before-rebuild with chorus.db missing -> refuses without creating chorus.db.
+    for ext in ["", "-wal", "-shm"] {
+        let side = PathBuf::from(format!("{}{ext}", db_path.display()));
+        if side.exists() {
+            fs::remove_file(&side).unwrap();
+        }
+    }
+    for args in &all_cli_callers {
+        let out = run_caller(args);
+        assert!(!out.status.success(), "{args:?} must refuse with missing db + aside");
+        assert!(!db_path.exists(), "{args:?} must not create chorus.db");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(chorus_server::project::NEEDS_REBUILD_MESSAGE) && stderr.contains("before-rebuild"),
+            "{args:?} stderr: {stderr}"
+        );
+    }
+    fs::remove_file(&aside).unwrap();
+
+    // 4. Schema 0 (uninitialized SQLite file) -> every CLI caller refuses without migrating.
+    {
+        let c = Connection::open(&db_path).unwrap();
+        c.execute_batch("CREATE TABLE unrelated (x INT);").unwrap();
+    }
+    for args in &all_cli_callers {
+        let out = run_caller(args);
+        assert!(!out.status.success(), "{args:?} must refuse on schema 0");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("not initialized"), "{args:?} stderr: {stderr}");
+    }
+
+    // 5. Missing chorus.db -> every CLI caller refuses without creating chorus.db.
+    fs::remove_file(&db_path).unwrap();
+    for args in &all_cli_callers {
+        let out = run_caller(args);
+        assert!(!out.status.success(), "{args:?} must refuse when chorus.db is missing");
+        assert!(!db_path.exists(), "{args:?} must not create chorus.db");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("does not exist"), "{args:?} stderr: {stderr}");
+    }
+}
