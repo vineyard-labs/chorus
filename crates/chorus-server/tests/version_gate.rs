@@ -187,12 +187,22 @@ fn alg_fixture() -> Value {
     serde_json::from_str(include_str!("../../../fixtures/keys/alg.json")).unwrap()
 }
 
+/// D-508: the server verifies a root's `self` (and `chain`), a statement of its own account, so a
+/// root built from the D-504 fixture's base for another account is signed again with the base's key
+/// (`root_sign_scalar`).
+fn resign(fx: &Value, account: &str, root: &mut Value) {
+    let scalar = chorus_core::seal::enc::unb64_arr::<32>(fx["root_sign_scalar"].as_str().unwrap(), "scalar").unwrap();
+    let key = chorus_core::keys::crypto::pkcs8(&chorus_core::keys::crypto::secret_from_scalar(&scalar).unwrap());
+    chorus_core::keys::records::sign_root(root, account, &key, Some(&key)).unwrap();
+}
+
 /// The fixture's base setup root, wrapped to `device` (whose seal key is the fixture's).
 fn setup_root(account: &str, device: &str) -> Value {
     let mut root = alg_fixture()["bases"]["key.root"].clone();
     root["self"]["by"] = json!(account);
     root["wraps"][0][0] = json!(format!("device:{device}"));
     root["roster"][0][0] = json!(format!("device:{device}"));
+    resign(&alg_fixture(), account, &mut root);
     root
 }
 

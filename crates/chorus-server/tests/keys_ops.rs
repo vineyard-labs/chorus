@@ -35,6 +35,21 @@ fn keys() -> (String, String) {
     )
 }
 
+/// Sign a root as its writing device does (D-508: the server verifies `self` and `chain`): both by
+/// the key of the fixture's `root_sign_scalar`, the base root's signing key, which every root here
+/// keeps; `account` is whose statement it is.
+fn sign_for(account: &str, r: &mut Value) {
+    let scalar = chorus_core::seal::enc::unb64_arr::<32>(fixture()["root_sign_scalar"].as_str().unwrap(), "s").unwrap();
+    let key = chorus_core::keys::crypto::pkcs8(&chorus_core::keys::crypto::secret_from_scalar(&scalar).unwrap());
+    chorus_core::keys::records::sign_root(r, account, &key, Some(&key)).unwrap();
+}
+
+/// [`sign_for`] Alpha.
+fn sign(mut r: Value) -> Value {
+    sign_for(A, &mut r);
+    r
+}
+
 fn kid(spki_b64: &str) -> String {
     kid_public(&unb64(spki_b64, "spki").unwrap()).unwrap()
 }
@@ -158,7 +173,7 @@ fn next_root(epoch: u32) -> Value {
     r["recovery"] = json!([]);
     r["wraps"] = json!([["device:dev_alpha", "A".repeat(167)]]);
     r["roster"] = json!([["device:dev_alpha", kid(&keys().0)]]);
-    r
+    sign(r)
 }
 
 fn with(mut v: Value, f: impl FnOnce(&mut Value)) -> Value {
@@ -685,11 +700,20 @@ fn the_root_fixture_answers_at_ingest() {
         let mut w = if shape { world() } else { sealed() };
         for b in case["before"].as_array().into_iter().flatten() {
             let kind = b["kind"].as_str().unwrap_or("key.root");
-            let r = patched(&alg["bases"][kind], &b["set"]);
+            let mut r = patched(&alg["bases"][kind], &b["set"]);
+            if kind == "key.root" {
+                r = sign(r);
+            }
             assert_eq!(w.push_as(A, b["device"].as_str().unwrap(), kind, r), "ok", "{desc}: a {kind} before it");
         }
         let device = case["device"].as_str().unwrap_or("dev_alpha");
-        let got = w.push_as(A, device, "key.root", patched(&base, &case["set"]));
+        // signed as its device signs it, but for what `unsigned` names (root.json)
+        let r = patched(&base, &case["set"]);
+        let mut signed = sign(r.clone());
+        for name in case["unsigned"].as_array().into_iter().flatten() {
+            signed[name.as_str().unwrap()] = r[name.as_str().unwrap()].clone();
+        }
+        let got = w.push_as(A, device, "key.root", signed);
         let expect = case["expect"].as_str().unwrap();
         if got != expect {
             failures.push(format!("{desc}: expected {expect}, got {got}"));
@@ -1054,12 +1078,12 @@ fn a_restore_replay_brings_back_roots_whose_registrations_were_lost() {
     assert_eq!(w.push_as(A, "dev_beta", "key.device", device("dev_beta")), "ok");
     assert_eq!(w.push("key.device", approved), "ok");
     let root = |epoch: u32, kid_of: &str, names: &[(&str, &str)], revoked: Value| {
-        with(next_root(epoch), |r| {
+        sign(with(next_root(epoch), |r| {
             r["kid"] = json!(format!("{}A", kid_of.repeat(21)));
             r["wraps"] = names.iter().map(|(n, _)| json!([format!("device:{n}"), "A".repeat(167)])).collect();
             r["roster"] = names.iter().map(|(n, k)| json!([format!("device:{n}"), kid(k)])).collect();
             r["revoked"] = revoked;
-        })
+        }))
     };
     // the third device signs `dev_alpha` out, is signed out itself, and the last one goes on
     let two = root(2, "B", &[("dev_beta", &good2), ("dev_new", &good2)], json!(["device:dev_alpha"]));
@@ -1151,7 +1175,7 @@ fn measure_key_checks_on_a_long_history() {
         r["kid"] = json!(chorus_core::seal::enc::b64(&[&epoch.to_be_bytes()[..], &[0; 12]].concat()));
         r["wraps"] = names.iter().map(|n| json!([format!("device:{n}"), "A".repeat(167)])).collect();
         r["roster"] = names.iter().map(|n| json!([format!("device:{n}"), kid(&good2)])).collect();
-        r
+        sign(r)
     };
     w.c.execute_batch("BEGIN").unwrap();
     let rows: Vec<Value> = (1..=epochs + 200).map(root).collect();

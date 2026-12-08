@@ -1908,8 +1908,16 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     let (e_kshape, e_kauthor, e_kref, e_kstale, e_kconflict) =
         (w.next_id(960), w.next_id(961), w.next_id(962), w.next_id(963), w.next_id(964));
     let alg: Value = serde_json::from_str(include_str!("../../../fixtures/keys/alg.json")).unwrap();
+    // D-508: the server verifies a root's `self` and `chain`, statements of their own account, so a
+    // root built from the base for another account or epoch is signed again with the base's key
+    let sign_as = |account: &str, r: &mut Value| {
+        let scalar =
+            chorus_core::seal::enc::unb64_arr::<32>(alg["root_sign_scalar"].as_str().unwrap(), "scalar").unwrap();
+        let key = chorus_core::keys::crypto::pkcs8(&chorus_core::keys::crypto::secret_from_scalar(&scalar).unwrap());
+        chorus_core::keys::records::sign_root(r, account, &key, Some(&key)).unwrap();
+    };
     let mut root1 = alg["bases"]["key.root"].clone();
-    root1["self"]["by"] = json!(c);
+    sign_as(&c, &mut root1);
     let mut root2 = root1.clone();
     // named by a real device of another account: a replay takes one the server has no row for on trust
     let (a_acc, a_dev) = (w.alpha.clone(), w.dev_alpha.clone());
@@ -1930,6 +1938,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     root2["chain"] = json!({"by": c, "e": 1, "s": "A".repeat(86)});
     root2["self"]["e"] = json!(2);
     root2["recovery"][0]["epoch"] = json!(2);
+    sign_as(&c, &mut root2);
     let bad_wrap = json!({"kid": "A".repeat(22), "to": "nobody", "c": "A"});
     // ENCRYPTION §9.1: Delta's account is sealed (its device registered a seal key, a root applied),
     // and Delta's sessions here state no caps: below the gate
@@ -1962,6 +1971,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
         delta_root["wraps"] = json!([wraps[1], wraps[0]]);
         delta_root["roster"] = json!([roster[1], roster[0]]);
     }
+    sign_as(&d, &mut delta_root);
     w.must_op(&d, "key.root", &format!("account:{d}"), None, delta_root);
     let m_d = w.m_d.clone();
     let e_gate = w.next_id(965);

@@ -1185,7 +1185,7 @@ fn a32_no_root_or_private_key_is_readable_from_the_servers_data() {
     };
     let code_private = crypto::wrap(&code_secret, &nonce, &recovery.encode().unwrap(), f).unwrap();
     let code_spki = crypto::spki(&code.public_key());
-    let root = json!({
+    let mut root = json!({
         "epoch": 1, "kid": crypto::kid_secret(&root_key), "p": crypto::kid_secret(&private),
         "exchange_alg": "p256", "exchange_public": b64(&crypto::spki(&exchange.public_key())), "exchange_private": b64(&exchange_private),
         "sign_alg": "p256", "sign_public": b64(&crypto::spki(&sign.public_key())), "sign_private": b64(&sign_private),
@@ -1197,6 +1197,8 @@ fn a32_no_root_or_private_key_is_readable_from_the_servers_data() {
         "recovery": [{"rid": "r1", "kind": "code", "alg": "p256", "public": b64(&code_spki),
                       "private": b64(&code_private), "epoch": 1, "mac": "A".repeat(43)}],
     });
+    // the server verifies `self` (D-508): signed by the root's own signing key, as a device signs it
+    chorus_core::keys::records::sign_root(&mut root, &w.alice, &crypto::pkcs8(&sign), None).unwrap();
     assert_eq!(w.push(&w.alice.clone(), "key.root", &w.id(), root), None, "the setup root is accepted");
     let rows: i64 = w.c.query_row("SELECT count(*) FROM key_root", [], |r| r.get(0)).unwrap();
     assert_eq!(rows, 1, "and projected");

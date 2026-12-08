@@ -1,5 +1,5 @@
 {
-  "description": "Stage 1 amendments to key.root's server checks (D-508, D-511; ENCRYPTION §4.8 key.root row, §11.2 vectors; E0e r9 to r12). Each record is fixtures/keys/alg.json's base key.root with `set` applied (as alg.json: a path and a value, {\"$missing\": true} removing the field). `phase` \"shape\": the record alone (chorus_core::keys::records::shape). \"against\": pushed into `account`'s scope by `device` to a server holding alg.json's base root (epoch 1, roster dev_alpha and recovery:r1) and the `devices` below, after each of `before` (built the same way from the base of its `kind`, key.root unless named, pushed by its own `device`, each accepted). `expect` is the wire code. A `friends` root's tag is 43 characters of canonical base64url; before E7 no split exists, so no friends root applies.",
+  "description": "Stage 1 amendments to key.root's server checks (D-508, D-511; ENCRYPTION §4.8 key.root row, §11.2 vectors; E0e r9 to r12). Each record is fixtures/keys/alg.json's base key.root with `set` applied (as alg.json: a path and a value, {\"$missing\": true} removing the field). `phase` \"shape\": the record alone (chorus_core::keys::records::shape). \"against\": pushed into `account`'s scope by `device` to a server holding alg.json's base root (epoch 1, roster dev_alpha and recovery:r1) and the `devices` below, after each of `before` (built the same way from the base of its `kind`, key.root unless named, pushed by its own `device`, each accepted). Every key.root (a case's and each `before` one) is signed after `set`, as its writing device does (§4.9): `self` with its own signing key and, when `chain` is set, `chain` with the root below's; every root here keeps alg.json's base `sign_public`, so both are by the key of alg.json's `root_sign_scalar`. A signature named in `unsigned` is left as `set` leaves it (ECDSA signatures are never compared, only verified). `expect` is the wire code. A `friends` root's tag is 43 characters of canonical base64url; before E7 no split exists, so no friends root applies.",
   "account": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
   "devices": [
     {
@@ -3446,6 +3446,568 @@
         }
       ],
       "expect": "ok"
+    },
+    {
+      "description": "signatures: a reset carries self only; signed, it is accepted",
+      "phase": "against",
+      "device": "dev_alpha",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "reset"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "description": "signatures: a chain that verifies while the MAC and wraps are ones no device accepts is applied (the server checks the statement's authorization, not a usable record)",
+      "phase": "against",
+      "device": "dev_alpha",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "mac"
+          ],
+          "value": "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
+            ]
+          ]
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "description": "signatures: a setup whose self is not a signature of its statement",
+      "phase": "shape",
+      "unsigned": [
+        "self"
+      ],
+      "set": [
+        {
+          "path": [
+            "self",
+            "s"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "signatures: a setup whose at changed after self was made",
+      "phase": "shape",
+      "unsigned": [
+        "self"
+      ],
+      "set": [
+        {
+          "path": [
+            "at"
+          ],
+          "value": "019a1b2c3d4e-0007-00000002"
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "signatures: a reset whose self is not a signature of its statement",
+      "phase": "against",
+      "unsigned": [
+        "self"
+      ],
+      "device": "dev_alpha",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "reset"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "self",
+            "s"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "signatures: a sign-out whose chain is not a signature by the root below",
+      "phase": "against",
+      "unsigned": [
+        "chain"
+      ],
+      "device": "dev_alpha",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "signatures: a sign-out whose chain is the root below signing another epoch (self.s of the base)",
+      "phase": "against",
+      "unsigned": [
+        "chain"
+      ],
+      "device": "dev_alpha",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "chain",
+            "s"
+          ],
+          "value": "yc7HZC04pQHLWy_os9Dijh9wJFa9e3mwbQK7-FRyI3GfBDnzyk-y1cWuLfIqSl3sU3hke2uF4oLcAPFwDL4Bqw"
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "signatures: a device holding the root below by its key.device but no chain by that root cannot take the epoch",
+      "phase": "against",
+      "unsigned": [
+        "chain"
+      ],
+      "before": [
+        {
+          "kind": "key.device",
+          "device": "dev_beta",
+          "set": [
+            {
+              "path": [
+                "device_id"
+              ],
+              "value": "dev_beta"
+            },
+            {
+              "path": [
+                "seal_public"
+              ],
+              "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q"
+            }
+          ]
+        }
+      ],
+      "device": "dev_beta",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
     }
   ]
 }

@@ -3142,6 +3142,10 @@ fn a_purged_root_leaves_the_account_unsealed() {
     root["self"]["by"] = json!(A);
     root["wraps"][0][0] = json!("device:dev-a");
     root["roster"][0][0] = json!("device:dev-a");
+    // the server verifies `self` (D-508), a statement of its own account: signed again for A
+    let scalar = chorus_core::seal::enc::unb64_arr::<32>(alg["root_sign_scalar"].as_str().unwrap(), "s").unwrap();
+    let key = chorus_core::keys::crypto::pkcs8(&chorus_core::keys::crypto::secret_from_scalar(&scalar).unwrap());
+    chorus_core::keys::records::sign_root(&mut root, A, &key, None).unwrap();
     let entity = new_id(NOW as u64, [222; 10]);
     // written by the device it is wrapped to: a root's writer is an active device of the account (§4.8)
     let root_op = w.push_from(A, "dev-a", "key.root", &format!("account:{A}"), &entity, root);

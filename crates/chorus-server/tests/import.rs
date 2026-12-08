@@ -323,10 +323,20 @@ fn with_manifest(
     out
 }
 
+/// D-508: the server verifies a root's `self` (and `chain`), a statement of its own account, so a
+/// root built from the D-504 fixture's base for another account is signed again with the base's key
+/// (`root_sign_scalar`).
+fn resign(fx: &serde_json::Value, account: &str, root: &mut serde_json::Value) {
+    let scalar = chorus_core::seal::enc::unb64_arr::<32>(fx["root_sign_scalar"].as_str().unwrap(), "scalar").unwrap();
+    let key = chorus_core::keys::crypto::pkcs8(&chorus_core::keys::crypto::secret_from_scalar(&scalar).unwrap());
+    chorus_core::keys::records::sign_root(root, account, &key, Some(&key)).unwrap();
+}
+
 /// The key-alg fixture's `key.root` for `account` with `kid`, as its device `dev_alpha` sent it.
 fn key_root(fx: &serde_json::Value, account: &str, n: u8, kid: &str, now: i64) -> Op {
     let mut payload = fx["bases"]["key.root"].clone();
     payload["kid"] = json!(kid);
+    resign(fx, account, &mut payload);
     Op {
         id: chorus_core::id::new_id(now as u64, [n; 10]),
         kind: "key.root".into(),

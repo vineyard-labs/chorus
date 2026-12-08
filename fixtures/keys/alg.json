@@ -1,6 +1,7 @@
 {
-  "description": "D-504 (ENCRYPTION §4.9 \"Algorithm names\", §11.2): the server-side algorithm-field cases of stage 1's key records. Each case applies `set` (a path into the base record of `kind`; a value of {\"$missing\": true} removes the field) and expects the wire code. `phase` \"shape\" cases need no state (chorus_core::keys::records::shape); \"against\" cases are checked by the server against device `dev_alpha`, whose registered seal key is `bases[\"key.device\"].seal_public` with `seal_alg` \"p256\", under an applied root of epoch 1, all in the scope of `account` (a root's signatures name it, `by`). `registration`: the same for `PUT /devices/seal-key` (no gate, so step 1 first), each case `set` on its `base` body, sent by `device_id` whose enrolment key is `enrolment_key`; whether a fresh ECDSA signature has the same bytes is never compared. The device-side cases are E2b's.",
+  "description": "D-504 (ENCRYPTION §4.9 \"Algorithm names\", §11.2): the server-side algorithm-field cases of stage 1's key records. Each case applies `set` (a path into the base record of `kind`; a value of {\"$missing\": true} removes the field) and expects the wire code. `phase` \"shape\" cases need no state (chorus_core::keys::records::shape); \"against\" cases are checked by the server against device `dev_alpha`, whose registered seal key is `bases[\"key.device\"].seal_public` with `seal_alg` \"p256\", under an applied root of epoch 1, all in the scope of `account` (a root's signatures name it, `by`). `registration`: the same for `PUT /devices/seal-key` (no gate, so step 1 first), each case `set` on its `base` body, sent by `device_id` whose enrolment key is `enrolment_key`; whether a fresh ECDSA signature has the same bytes is never compared. The device-side cases are E2b's. The base root's `self` is a real signature by its `sign_public`, whose private scalar is `root_sign_scalar` (base64url of 32 bytes; the key of scalar 2, fixtures/crypto/keypair_scalar_2.json): the server verifies a root's `self` and `chain` (D-508, ENCRYPTION §4.8), so a root built from the base for another account or epoch is signed again with it.",
   "account": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+  "root_sign_scalar": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI",
   "registered": {
     "device_id": "dev_alpha",
     "seal_alg": "p256",
@@ -24,7 +25,7 @@
       "self": {
         "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
         "e": 1,
-        "s": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQ"
+        "s": "yc7HZC04pQHLWy_os9Dijh9wJFa9e3mwbQK7-FRyI3GfBDnzyk-y1cWuLfIqSl3sU3hke2uF4oLcAPFwDL4Bqw"
       },
       "mac": "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY",
       "wraps": [
