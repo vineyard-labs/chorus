@@ -676,6 +676,7 @@ fn the_root_fixture_answers_at_ingest() {
             .unwrap();
         assert_eq!((json!(active), json!(seal)), (d["active"].clone(), d["seal_key"].clone()), "{}", d["id"]);
     }
+    let alg = fixture();
     let base = base("key.root");
     let mut failures = Vec::new();
     for case in fx["cases"].as_array().unwrap() {
@@ -683,8 +684,9 @@ fn the_root_fixture_answers_at_ingest() {
         let shape = case["phase"] == "shape";
         let mut w = if shape { world() } else { sealed() };
         for b in case["before"].as_array().into_iter().flatten() {
-            let r = patched(&base, &b["set"]);
-            assert_eq!(w.push_as(A, b["device"].as_str().unwrap(), "key.root", r), "ok", "{desc}: a root before it");
+            let kind = b["kind"].as_str().unwrap_or("key.root");
+            let r = patched(&alg["bases"][kind], &b["set"]);
+            assert_eq!(w.push_as(A, b["device"].as_str().unwrap(), kind, r), "ok", "{desc}: a {kind} before it");
         }
         let device = case["device"].as_str().unwrap_or("dev_alpha");
         let got = w.push_as(A, device, "key.root", patched(&base, &case["set"]));
@@ -1154,8 +1156,9 @@ fn measure_key_checks_on_a_long_history() {
     w.c.execute_batch("BEGIN").unwrap();
     let rows: Vec<Value> = (1..=epochs + 200).map(root).collect();
     let built = Instant::now();
+    // each root is written by a device of the roster below it (§4.8, D-508)
     for r in &rows[..epochs as usize] {
-        assert_eq!(w.push("key.root", r.clone()), "ok");
+        assert_eq!(w.push_as(A, "dev_r10", "key.root", r.clone()), "ok");
     }
     let built = built.elapsed();
     w.c.execute_batch("COMMIT").unwrap();
@@ -1203,7 +1206,7 @@ fn measure_key_checks_on_a_long_history() {
                 if next < rows.len() {
                     let mut w = w.lock().unwrap();
                     let t = Instant::now();
-                    assert_eq!(w.push("key.root", rows[next].clone()), "ok");
+                    assert_eq!(w.push_as(A, "dev_r10", "key.root", rows[next].clone()), "ok");
                     roots.push(t.elapsed());
                     next += 1;
                 }

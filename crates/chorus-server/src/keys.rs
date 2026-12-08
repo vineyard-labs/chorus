@@ -103,6 +103,29 @@ impl KeyState for Sql<'_> {
             |r| Ok(RecoveryView { alg: r.get(0)?, public: r.get(1)? }),
         )
     }
+    fn revoked_since_reset(&self, account: &str, name: &str) -> bool {
+        // the roots from the newest reset up (from 1 when there is none), each `revoked` a JSON array
+        self.one(
+            "SELECT 1 FROM key_root r, json_each(r.revoked) j
+             WHERE r.account_id = ?1 AND j.value = ?2
+               AND r.epoch >= (SELECT coalesce(max(epoch), 1) FROM key_root WHERE account_id = ?1 AND reason = 'reset')
+             LIMIT 1",
+            params![account, name],
+            |_| Ok(()),
+        )
+        .is_some()
+    }
+    fn holds(&self, account: &str, device: &str, epoch: u32) -> bool {
+        self.one(
+            "SELECT 1 FROM key_roster WHERE account_id = ?1 AND to_name = 'device:' || ?2 AND epoch = ?3
+             UNION ALL
+             SELECT 1 FROM key_device WHERE account_id = ?1 AND device_id = ?2 AND epoch = ?3
+             LIMIT 1",
+            params![account, device, epoch],
+            |_| Ok(()),
+        )
+        .is_some()
+    }
 }
 
 /// G0: the record alone (D-504's algorithm fields first), parsed once for [`against`]. `None` for any

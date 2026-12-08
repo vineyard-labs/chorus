@@ -4942,8 +4942,12 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   once for its checks; the projection parses it again, from the stored op, as a rebuild must.
   A permission change that rechecks a chat still refolds its digest once per (account, window) with a
   gated device online, the price of any cold digest there (2 µs an op, measured above).
-- **`alg.json` is a case table**, not a `fn` fixture: core's `tests/fixtures.rs` skips it by name;
-  `keys::records`' tests and the server's `keys_ops` run it.
+  The root's author check (D-508, 2026-12-08: revoked since the newest reset, holds the root below)
+  reads the `revoked` of every root since the newest reset (`json_each`, no index): on the same
+  2 000 rotations, `--release`, a rotation p50 1.3 ms (p99 19.0), the rest unchanged. Roots are rare;
+  if an account ever rotates far more, project the revoked names into a table keyed by name.
+- **`alg.json` and `root.json` are case tables**, not `fn` fixtures: core's `tests/fixtures.rs` skips
+  them by name; `keys::records`' tests and the server's `keys_ops` run them.
 - **Two test-environment traps seen in E2a r3 (2026-12-08, Fox).** Neither is from E2a's code; both
   are recorded so the next agent doesn't blame its own change.
   - `purge_stores` never removes its `purge-stores-*` worlds from `CARGO_TARGET_TMPDIR` (about 68 a

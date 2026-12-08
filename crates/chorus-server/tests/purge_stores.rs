@@ -149,20 +149,29 @@ fn op(n: u8, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
 }
 
 fn session(who: &str, at: i64) -> ingest::Session {
+    session_from(who, "d", at)
+}
+
+fn session_from(who: &str, device: &str, at: i64) -> ingest::Session {
     ingest::Session {
         caps: Vec::new(),
         account_id: who.into(),
-        device_id: "d".into(),
+        device_id: device.into(),
         sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
     }
 }
 
 impl World {
     fn push(&mut self, who: &str, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
+        self.push_from(who, "d", kind, scope, entity, payload)
+    }
+
+    /// [`World::push`] from one named device of `who`'s.
+    fn push_from(&mut self, who: &str, device: &str, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
         self.n += 1;
         let o = op(self.n, kind, scope, entity, payload);
         let at = NOW + i64::from(self.n) * 1000;
-        let (r, _) = ingest::accept(&self.c, &session(who, at), o.clone(), at, false).unwrap();
+        let (r, _) = ingest::accept(&self.c, &session_from(who, device, at), o.clone(), at, false).unwrap();
         assert!(r.error.is_none(), "{kind}: {:?}", r.error);
         o
     }
@@ -3134,7 +3143,8 @@ fn a_purged_root_leaves_the_account_unsealed() {
     root["wraps"][0][0] = json!("device:dev-a");
     root["roster"][0][0] = json!("device:dev-a");
     let entity = new_id(NOW as u64, [222; 10]);
-    let root_op = w.push(A, "key.root", &format!("account:{A}"), &entity, root);
+    // written by the device it is wrapped to: a root's writer is an active device of the account (§4.8)
+    let root_op = w.push_from(A, "dev-a", "key.root", &format!("account:{A}"), &entity, root);
     let sealed = |c: &Connection| -> (Option<i64>, String, i64) {
         c.query_row(
             "SELECT sealed_at, needs, (SELECT count(*) FROM key_root) + (SELECT count(*) FROM key_recovery)

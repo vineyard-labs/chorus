@@ -169,6 +169,12 @@ pub trait KeyState {
     fn key_device(&self, account: &str, device_id: &str) -> bool;
     /// The account's recovery key `rid`, if one was applied.
     fn recovery(&self, account: &str, rid: &str) -> Option<RecoveryView>;
+    /// Whether an applied root of the account since its newest `reset` (that reset included; since
+    /// its setup if it has none) names `name` in its `revoked` (§4.8, D-508).
+    fn revoked_since_reset(&self, account: &str, name: &str) -> bool;
+    /// Whether `device` holds the account's root of `epoch` as the server can tell (§4.8, D-508):
+    /// named in that root's roster, or added under it by an applied `key.device` of that epoch.
+    fn holds(&self, account: &str, device: &str, epoch: u32) -> bool;
 }
 
 // ─── shape (G0) ──────────────────────────────────────────────────────────────
@@ -756,10 +762,6 @@ fn wrap_len_ok(what: &str, c: &str, alg: Option<Alg>) -> Checked<()> {
 
 fn root_against(r: &Root, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
     let account = push.account;
-    // TODO(D-508, pending its two reviews; orchestrator to confirm): a root other than `setup` or
-    // `reset` whose author device is revoked or does not hold the root below is refused `conflict`
-    // (lane E `925f06a3`, §4.8). It needs the writing device here and a `KeyState` question "does this
-    // device hold root e − 1" (in its roster or added under it); its own commit, server and reference.
     let latest = state.latest_epoch(account);
     if u64::from(r.epoch) != u64::from(latest) + 1 {
         return Err(Refusal::new(
@@ -768,6 +770,7 @@ fn root_against(r: &Root, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
             format!("epoch {} is not the next root of the account (first wins)", r.epoch),
         ));
     }
+    root_author(r, push, state)?;
     if let Some(s) = &r.chain {
         let alg = state.root_sign_alg(account, r.epoch - 1).and_then(|a| Alg::named(&a).ok()).unwrap_or(Alg::P256);
         if s.len() != alg.sig_len() || unb64(s, "s").is_err() {
@@ -837,6 +840,30 @@ fn root_against(r: &Root, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
     Ok(())
 }
 
+/// Who may write a root (§4.8, stage 4 amendment of stage 1, D-508, E0e r9): the pushing device is
+/// active and named in no applied root's `revoked` since the newest reset (that reset's own
+/// included), and, other than at `setup` and `reset`, holds the root below. Else `conflict`: from the
+/// moment a root that revokes a device applies, before its session ends (D-307), that device writes
+/// no root, a reset included. A restore replay asks the log's part as ever (revocations, rosters,
+/// `key.device`s) and takes the device's registration on the record's word ([`Push::replay`]).
+fn root_author(r: &Root, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
+    let refused = |why: &str| Refusal::new(Class::Conflict, "conflict", format!("device:{} {why}", push.device));
+    let active =
+        state.device(push.device).map_or(push.replay, |d| d.account == push.account && (d.active || push.replay));
+    if !active {
+        return Err(refused("is not an active device of the account, so it writes no root"));
+    }
+    let name = format!("device:{}", push.device);
+    if state.revoked_since_reset(push.account, &name) {
+        return Err(refused("was revoked by a root since the newest reset, so it writes no root"));
+    }
+    // `chain` is set exactly when the root has a root below: neither at setup nor at a reset
+    if r.chain.is_some() && !state.holds(push.account, push.device, r.epoch - 1) {
+        return Err(refused(&format!("does not hold the root of epoch {}", r.epoch - 1)));
+    }
+    Ok(())
+}
+
 /// A `token:` name: content tokens are stage 4 (E8), so none is live yet.
 fn token(name: &str) -> Refusal {
     Refusal::forbidden(format!("{name}: content tokens are not accepted yet"))
@@ -895,12 +922,15 @@ fn device_against(d: &DeviceRecord, push: Push<'_>, state: &dyn KeyState) -> Che
 
 // ─── an in-memory state ──────────────────────────────────────────────────────
 
-/// An applied root as [`KeyBook`] keeps it: its kid, its signing algorithm and its roster's names.
+/// An applied root as [`KeyBook`] keeps it: its kid, its signing algorithm, its reason and the names
+/// of its roster and its `revoked`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BookRoot {
     pub kid: String,
     pub sign_alg: String,
+    pub reason: String,
     pub roster: BTreeSet<String>,
+    pub revoked: BTreeSet<String>,
 }
 
 /// [`KeyState`] folded from key ops in server order, plus the devices the server registered: the
@@ -915,8 +945,8 @@ pub struct BookRoot {
 pub struct KeyBook {
     /// account → epoch → its applied root
     pub roots: BTreeMap<String, BTreeMap<u32, BookRoot>>,
-    /// (account, device id)
-    pub key_devices: BTreeSet<(String, String)>,
+    /// (account, device id) → the epoch of its newest `key.device` (a later epoch replaces it)
+    pub key_devices: BTreeMap<(String, String), u32>,
     /// (account, rid) → view
     pub recoveries: BTreeMap<(String, String), RecoveryView>,
     /// device id → view
@@ -934,10 +964,15 @@ impl KeyBook {
                     return;
                 }
                 let names = r.wraps.iter().map(|(to, _, _)| to.clone()).collect();
-                self.roots
-                    .entry(account.into())
-                    .or_default()
-                    .insert(r.epoch, BookRoot { kid: r.kid, sign_alg: r.sign_alg.name().into(), roster: names });
+                let revoked = r.revoked.iter().map(|(n, _)| n.clone()).collect();
+                let root = BookRoot {
+                    kid: r.kid,
+                    sign_alg: r.sign_alg.name().into(),
+                    reason: r.reason,
+                    roster: names,
+                    revoked,
+                };
+                self.roots.entry(account.into()).or_default().insert(r.epoch, root);
                 for e in r.recovery {
                     self.recoveries
                         .entry((account.into(), e.rid))
@@ -947,7 +982,8 @@ impl KeyBook {
             Record::Wrap(_) => {}
             Record::Device(d) => {
                 if self.root_sign_alg(account, d.epoch).is_some() {
-                    self.key_devices.insert((account.into(), d.device_id));
+                    let epoch = self.key_devices.entry((account.into(), d.device_id)).or_insert(d.epoch);
+                    *epoch = (*epoch).max(d.epoch);
                 }
             }
             Record::Recovery(r) => {
@@ -983,10 +1019,24 @@ impl KeyState for KeyBook {
         self.devices.get(device_id).cloned()
     }
     fn key_device(&self, account: &str, device_id: &str) -> bool {
-        self.key_devices.contains(&(account.to_string(), device_id.to_string()))
+        self.key_devices.contains_key(&(account.to_string(), device_id.to_string()))
     }
     fn recovery(&self, account: &str, rid: &str) -> Option<RecoveryView> {
         self.recoveries.get(&(account.to_string(), rid.to_string())).cloned()
+    }
+    fn revoked_since_reset(&self, account: &str, name: &str) -> bool {
+        let Some(roots) = self.roots.get(account) else { return false };
+        let newest_reset =
+            roots.iter().rev().find(|(_, r)| r.reason == super::root::RESET_REASON).map_or(1, |(e, _)| *e);
+        roots.range(newest_reset..).any(|(_, r)| r.revoked.contains(name))
+    }
+    fn holds(&self, account: &str, device: &str, epoch: u32) -> bool {
+        let in_roster = self
+            .roots
+            .get(account)
+            .and_then(|r| r.get(&epoch))
+            .is_some_and(|r| r.roster.contains(&format!("device:{device}")));
+        in_roster || self.key_devices.get(&(account.to_string(), device.to_string())) == Some(&epoch)
     }
 }
 
@@ -1109,12 +1159,12 @@ mod tests {
             let desc = case["description"].as_str().unwrap();
             let mut book = root_book(&fx, &alg);
             for b in case["before"].as_array().into_iter().flatten() {
-                let r = with(base, &b["set"]);
+                let kind = b["kind"].as_str().unwrap_or("key.root");
+                let r = with(&alg["bases"][kind], &b["set"]);
                 let device = b["device"].as_str().unwrap();
-                let got =
-                    answer(shape("key.root", ACCOUNT, &r).and_then(|()| against("key.root", &r, live(device), &book)));
-                assert_eq!(got, "ok", "{desc}: a root before it");
-                book.apply(ACCOUNT, "key.root", &r);
+                let got = answer(shape(kind, ACCOUNT, &r).and_then(|()| against(kind, &r, live(device), &book)));
+                assert_eq!(got, "ok", "{desc}: a {kind} before it");
+                book.apply(ACCOUNT, kind, &r);
             }
             let r = with(base, &case["set"]);
             let got = match case["phase"].as_str().unwrap() {
@@ -1127,7 +1177,44 @@ mod tests {
             assert_eq!(got, case["expect"].as_str().unwrap(), "{desc}");
             ran += 1;
         }
-        assert!(ran >= 18, "the fixture ran ({ran} cases)");
+        assert!(ran >= 29, "the fixture ran ({ran} cases)");
+    }
+
+    /// §4.8 (D-508, E0e r9): the writing device must be an active device of the account. Live, one
+    /// signed out or unknown is `conflict`; a restore replay takes an unknown or signed-out device on the
+    /// record's word (`Push::replay`) but still refuses another account's, and asks the log's part
+    /// (rosters, revocations) as ever.
+    #[test]
+    fn a_root_is_written_by_an_active_device_that_holds_the_root_below() {
+        let (fx, alg) = (root_fixture(), fixture());
+        let mut book = root_book(&fx, &alg);
+        let mut rotation = alg["bases"]["key.root"].clone();
+        rotation["epoch"] = json!(2);
+        rotation["reason"] = json!("signout");
+        rotation["prev"] = json!("A".repeat(80));
+        rotation["chain"] = json!({"by": ACCOUNT, "e": 1, "s": "A".repeat(86)});
+        rotation["self"]["e"] = json!(2);
+        rotation["recovery"] = json!([]);
+        rotation["wraps"] = json!([["device:dev_alpha", "A".repeat(167)]]);
+        rotation["roster"] = json!([["device:dev_alpha", alg["bases"]["key.root"]["roster"][0][1]]]);
+        fn push(device: &str, replay: bool) -> Push<'_> {
+            Push { account: ACCOUNT, device, replay }
+        }
+        let refused =
+            |book: &KeyBook, p: Push<'_>| against("key.root", &rotation, p, book).err().map(|e| (e.class, e.code));
+        let conflict = Some((Class::Conflict, "conflict"));
+        assert_eq!(refused(&book, push("dev_alpha", false)), None);
+        for replay in [false, true] {
+            assert_eq!(refused(&book, push("dev_beta", replay)), conflict, "not in the roster of epoch 1");
+        }
+        book.devices.get_mut("dev_alpha").unwrap().active = false;
+        assert_eq!(refused(&book, push("dev_alpha", false)), conflict, "signed out");
+        assert_eq!(refused(&book, push("dev_alpha", true)), None, "a replay: signed out since");
+        book.devices.remove("dev_alpha");
+        assert_eq!(refused(&book, push("dev_alpha", false)), conflict, "unknown");
+        assert_eq!(refused(&book, push("dev_alpha", true)), None, "a replay: a registration the restore lost");
+        book.devices.insert("dev_alpha".into(), DeviceView { account: "another".into(), active: true, seal: None });
+        assert_eq!(refused(&book, push("dev_alpha", true)), conflict, "another account's device");
     }
 
     /// §4.8 (E0e r11): a `friends` root's tag is 43 characters of canonical base64url, and the six plain
