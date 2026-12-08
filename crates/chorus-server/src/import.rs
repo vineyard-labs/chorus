@@ -22,8 +22,9 @@
 //! Key records (E2a r3, DATA_MODEL §4.1b): a `key.*` op counts only if the old server admitted it,
 //! which the manifest's `keys_admitted` lists. Any other one is left out here, since the bundle
 //! doesn't say the old server accepted it (stored there before the checks existed, or a bundle from
-//! a build that didn't list them), and the account's encryption setup starts over. Each admitted one is asked again what a restore
-//! replay push is asked (`keys::shape`, `keys::author`, `keys::against` with `replay`): the log's
+//! a build that didn't list them), so it isn't carried over; the account's encryption setup starts
+//! over here only if no admitted setup came with the rest. Each admitted one is asked again what a
+//! restore replay push is asked (`keys::shape`, `keys::author`, `keys::against` with `replay`): the log's
 //! rules in full, the devices (not carried) on the record's word. A purged key record is a
 //! tombstone like any purged op: it comes over as one, never asked and never applied (E2a r4).
 //! `--check` runs all of this, the key checks included, in a transaction it then rolls back, and
@@ -63,7 +64,8 @@ pub struct Report {
     pub spaces: BTreeMap<String, (u64, bool)>,
     /// server-scope ops left out
     pub server_ops_left_out: u64,
-    /// key records the old server never admitted (stored before its checks existed), left out
+    /// key records the bundle doesn't name as admitted by the old server (stored there before its
+    /// checks existed, or a bundle from a build that didn't list them), left out
     pub key_records_left_out: u64,
     /// accounts the ops name (follows, shared spaces) that aren't on this server
     pub absent_accounts: BTreeSet<String>,
@@ -99,7 +101,7 @@ impl std::fmt::Display for Report {
         if self.key_records_left_out > 0 {
             writeln!(
                 f,
-                "  {} key records left out: the bundle doesn't say its server accepted them, so the account's encryption setup starts over here",
+                "  {} key records left out: the bundle doesn't say its server accepted them, so they aren't carried over (if no accepted setup came with the rest, the account's encryption setup starts over here)",
                 self.key_records_left_out
             )?;
         }

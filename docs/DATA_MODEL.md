@@ -1265,7 +1265,8 @@ pushes (SYNC.md §7.3), and are projected in their old order. What the bundle ca
   (`tests/import.rs`): the same ops, CSV tables and files.
 - **Key records the bundle doesn't name as admitted** (`keys_admitted`, §4.1b: stored before the
   old server's checks existed, or a bundle from a build that didn't say) are left out and counted
-  in the report, and the account's encryption setup starts over here; the admitted ones are asked
+  in the report (the account's encryption setup starts over here only if no admitted setup came
+  with the rest: an account the admitted records set up imports sealed); the admitted ones are asked
   again as a restore replay, by `--check` too (in a transaction it rolls back). A purged key record
   is a tombstone, listed in no `keys_admitted`, and comes over as every purged op does: never asked,
   never applied.

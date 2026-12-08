@@ -134,7 +134,8 @@ chorus-server import-account --from <bundle.zip> [--handle NEW] [--check]   # on
                                         # server's export bundle, server stopped (R27): ids, authors,
                                         # times and files kept; any clash or damage refuses it all;
                                         # key records the bundle doesn't say its server accepted
-                                        # are left out (the account's encryption setup starts over);
+                                        # are left out (its encryption setup starts over only if
+                                        # no accepted setup came with the rest);
                                         # prints a one-time device invite. --check: every check,
                                         # key records too, then report only
 chorus-server check                     # integrity_check, digests, orphan blobs, config
