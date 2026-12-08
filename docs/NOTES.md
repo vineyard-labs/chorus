@@ -4875,3 +4875,6 @@ keyring yet (E3 wires it), so no stored data moves.
     `sync error error=database is locked`, and the new device gets an `internal` error frame.
     Baseline `73d226cd` failed it 1 run in 3; the r3 tip passed 3 of 3. A busy database there
     surfaces as `internal`, not as a retry. That is a real follow-up, but not a key-record one.
+    In E2a r4's full Linux run it failed again with another symptom, "steady state: 249 of 660
+    deliveries arrived" (no `database is locked`), while it passed alone 3 of 3 at both the r4 tip
+    and its base: it fails under the full suite's load, not alone.
