@@ -133,7 +133,11 @@ chorus-server export --account <id> --kind full|csv|sqlite
 chorus-server import-account --from <bundle.zip> [--handle NEW] [--check]   # one account from another
                                         # server's export bundle, server stopped (R27): ids, authors,
                                         # times and files kept; any clash or damage refuses it all;
-                                        # prints a one-time device invite. --check: report only
+                                        # key records the bundle doesn't say its server accepted
+                                        # are left out (its encryption setup starts over only if
+                                        # no accepted setup came with the rest);
+                                        # prints a one-time device invite. --check: every check,
+                                        # key records too, then report only
 chorus-server check                     # integrity_check, digests, orphan blobs, config
 chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--online]
                                         # the only true erase (D-053): asks to confirm; erases every
@@ -333,6 +337,15 @@ catalogue, its trusted revision and digest, and the pinned verification key in i
 custody. The active receipt private key has separate custody. A device-only unsigned protected row beyond the trusted
 backup cannot restore authority under the future gate. Phase 1 defines the format. Current backup
 and restore commands continue to use format 1.
+
+**A Link in an older backup (E2a, ENCRYPTION §5.2).** A device invite that carried a Link keeps it
+in `device_link`: the account's root wrapped under a secret that only the invite URL's fragment ever
+held, which the server never sees. A backup taken while the Link was `pending` still holds it, also
+after a rotation expired it or an account purge deleted it from the live database. The file alone
+gives nobody the root, but someone who kept the whole URL or QR has the secret. So a **restore marks
+every pending Link `expired`**: since the snapshot one may have been used or rotated away, and the
+server can't tell. Someone holding an unused, still good link sees it refused as expired and the person
+makes a new one; someone holding an old one gets no root. (A rebuild is no restore: Links stay.)
 
 ### Offsite backups are parked (D-466)
 

@@ -384,6 +384,7 @@ async fn bad_token_is_refused() {
         outbox: 0,
         window: None,
         fence: None,
+        caps: Vec::new(),
     };
     ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
     let Some(Ok(Message::Text(t))) = ws.next().await else { panic!("no reply") };

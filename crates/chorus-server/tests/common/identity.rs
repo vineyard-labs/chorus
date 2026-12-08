@@ -69,6 +69,7 @@ impl World {
             received_at: None,
         };
         let s = ingest::Session {
+            caps: Vec::new(),
             account_id: who.into(),
             device_id: device.into(),
             sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
@@ -121,6 +122,7 @@ impl World {
             received_at: None,
         };
         let s = ingest::Session {
+            caps: Vec::new(),
             account_id: who.into(),
             device_id: "phone".into(),
             sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },

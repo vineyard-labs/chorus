@@ -196,7 +196,7 @@ fn gate_g1_standing_suspension_upgrade_and_token_own_only() {
     w.accounts.get_mut(&alice).unwrap().suspended = false;
     let old_dev = Subject {
         account: alice.clone(),
-        principal: Principal::Device { device_id: "d_old".into(), ident_level: 2 },
+        principal: Principal::Device { device_id: "d_old".into(), ident_level: 2, caps: Vec::new() },
         is_admin: false,
     };
     let ans = judge_write(&w, &old_dev, &op, Mode::Live, 25);
@@ -1770,4 +1770,29 @@ fn gate_g0_handle_shape_and_relationship_type_stand_in_a_replay() {
             "another account's relationship type is G0 in {mode:?}: {ans}"
         );
     }
+}
+
+/// E2a r3 (DeepSeek 1): the reference folds a key record only when the server admitted it
+/// (`Facts::key_records_after_seq`, the server's `server_meta` line), so a well-shaped root stored
+/// unchecked before migration 0040 seals nobody here either; with no line every record counts.
+#[test]
+fn key_records_at_or_below_the_admission_line_never_count() {
+    let fx: Value = serde_json::from_str(include_str!("../../../../../fixtures/keys/alg.json")).unwrap();
+    let account = "0190a1b2-c3d4-7e5f-8a9b-00000000000a"; // the fixture's
+    let mut root =
+        make_op(3, 30, 30, account, &format!("account:{account}"), "key.root", None, fx["bases"]["key.root"].clone());
+    let sealed = |root: &Op, line: Option<i64>, meta: Option<i64>| {
+        let mut facts = Facts { key_records_after_seq: line, ..Facts::default() };
+        if let Some(seq) = meta {
+            facts.op_meta.insert(root.id.clone(), crate::access::reference::OpMeta { seq, received_at: 30 });
+        }
+        World::from_log(std::slice::from_ref(root), &facts).keys.sealed(account)
+    };
+    assert!(sealed(&root, None, None), "no line: every record was checked when stored");
+    assert!(sealed(&root, Some(2), None), "stored after the line");
+    assert!(!sealed(&root, Some(3), None), "stored at the line: unchecked");
+    assert!(!sealed(&root, Some(i64::MAX), None), "a database without the line admits nothing");
+    root.seq = None;
+    assert!(sealed(&root, Some(2), Some(3)), "the seq from op_meta");
+    assert!(!sealed(&root, Some(2), None), "no known seq under a line: not admitted");
 }

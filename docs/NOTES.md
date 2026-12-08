@@ -4881,4 +4881,84 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   upgrade takes the pre-migration copy and migrates before it listens. A synchronous
   `systemctl restart` failure now prints the same rollback steps instead of exiting under `set -e`.
 
+## E2a: the version gate, the key records, and a shared target dir (2026-12-06, Claude Opus 5.5)
 
+- **A gated device's hello (digest option B).** A device below its sealed account's gate
+  (`visibility::Reader::gated`) never reads, stores, touches or extends a `scope_digest` row: its
+  digest is refolded from the log with the gate's filter at every hello, handoff and recheck
+  (`digests::digest_for`), and it never takes `visible_digest_in`'s two `oplog::digest` shortcuts.
+  So `digests::RULE_VERSION` stays `"3"` and no migration was needed. Measured
+  (`cargo test -p chorus-server --profile gate --test version_gate measure -- --ignored --nocapture`,
+  this PC, one account scope of `member.set` ops, 1 % holding an envelope): 50 000 ops — capable
+  `oplog::digest` 17.6 ms, gated refold 97.3 ms; 200 000 ops — 76.3 ms vs 395.8 ms. Against SPEC
+  §9 (reconnect fully synced ≤ 10 s; a switch on other devices ≤ 1 s) that is well inside; gated
+  devices are rare and transient (they must update). Option A (a gate column in the cache key,
+  rule version 4) stays unneeded unless an account scope grows past a few million ops.
+- **One choke point each.** "Does this op hold an envelope" is `chorus_core::seal::op::holds_envelope`
+  (sealed paths of `seal::classes`, `looks_sealed`; a `$s` object in a payload it can't classify
+  counts, so an old core is never sent what might be sealed). The device filter is
+  `visibility::receives(conn, Reader, op)`; the gate is `accounts::below_gate` over `accounts::needs`
+  (the one reader of `account.needs`). Key-record checks are `chorus_core::keys::records`, asked by
+  both the server (`keys::Sql`) and the access reference (`World::keys`), so the replay differential
+  holds for every new refusal site.
+- **Shared code is not shared state (E2a r3).** `keys::records` makes the two sides judge a record
+  alike, but which records reach the fold is each side's: the server projects only what it admitted
+  (`server_meta.key_records_after_seq`), so the reference's `Facts` carries the same line, and a
+  harness that builds `Facts` from a database must read it (`access_common::key_admission_line`).
+  Any later rule that makes the server skip stored ops needs the same fact in the reference.
+- **The access reference must answer every new refusal site.** `access_damaged`'s replay table
+  compares each standing site's server answer with `judge_write(.., Mode::Replay)` exactly; a new
+  site needs the reference to ask the same rule (hence the shared core functions) and a row.
+- **Migration columns added in Rust.** `0040`'s `device`/`account` columns are added by
+  `db::key_root_columns` only if missing: the tests that rewind a database one migration and migrate
+  again would fail on a second `ALTER TABLE ADD COLUMN`, and rebuilding `device` or `account` would
+  have to carry every foreign key pointing at them. A later migration that runs 0040's SQL by hand
+  (`execute_batch` loops in tests) must call `db::migrate` for the columns.
+- **`0040_key_root` was `0041_key_root` before the merge.** E2a reserved 0041 behind ACCESS-1b's 0040
+  and merged first, so it was renamed to follow 0039 (count-tracked, no gaps; ACCESS-1b moves to
+  0041). A database an E2a-branch build migrated records `last_migration = 0041_key_root` at count
+  37 and is refused by every later build ("migrated by a different build"): recreate such test or
+  dev databases. Nothing deployed ever ran it (ns2 is at 36).
+- **New key tables moved the projection golden pin without a `PROJECTION_VERSION` bump (merge,
+  2026-12-08).** The golden digest hashes every `DERIVED` table, empty ones included, so adding
+  `key_root` … `key_recovery` changed it; hashed without them it was the old pin exactly. A bump would
+  make every install rebuild at first start for nothing: 0040's admission line keeps every `key.*`
+  op stored before it out of the projection, so an upgraded database already equals its rebuild.
+  Bump only when the output for an existing log changes; re-pin when only the table list grows.
+- **Never share `CARGO_TARGET_DIR` with a concurrent checkout.** Cargo's fingerprints for workspace
+  members use workspace-relative paths, so two worktrees on different branches building into one
+  target dir overwrite each other's `libchorus_server` rlib, and an integration test links the
+  other branch's library (here `db::MIGRATIONS.len()` was 36 inside `purge_stores`, 37 in the lib
+  tests). E2a built into `F:\DunBuild\chorus-target-e2a`; since the merge it is integration code
+  and builds into the integration's target.
+- **Key checks on a long history (r2, Astra 12).** The question "is this name in any root's roster"
+  scanned every roster's JSON under the one writer. It is now a seek in `key_roster`. Measured
+  (`cargo test -p chorus-server --profile gate --test keys_ops measure_key -- --ignored --nocapture`,
+  this PC, a database file, 2 000 rotations with a roster of 12, one thread pushing key records without
+  pause and one pushing ordinary ops through the same locked connection; each op its own commit), before
+  → after, p50 (p99): a wrap naming nobody's roster 18.8 ms (28.5) → 0.05 ms (0.08); a rotation
+  6.7 ms (8.7) → 0.8 ms (27.3; not traced, probably a WAL checkpoint); an ordinary op beside them 17.2 ms (28.7) → 0.24 ms
+  (28.3), alone 0.15 ms (about 2). Far inside SPEC §9 (a switch on other devices ≤ 1 s). Ingest parses a key record
+  once for its checks; the projection parses it again, from the stored op, as a rebuild must.
+  A permission change that rechecks a chat still refolds its digest once per (account, window) with a
+  gated device online, the price of any cold digest there (2 µs an op, measured above).
+- **`alg.json` is a case table**, not a `fn` fixture: core's `tests/fixtures.rs` skips it by name;
+  `keys::records`' tests and the server's `keys_ops` run it.
+- **Two test-environment traps seen in E2a r3 (2026-12-08, Fox).** Neither is from E2a's code; both
+  are recorded so the next agent doesn't blame its own change.
+  - `purge_stores` never removes its `purge-stores-*` worlds from `CARGO_TARGET_TMPDIR` (about 68 a
+    run). With 936 left over in one lane's target dir, the Windows gate failed three runs in a row in
+    the pool tests (`a_purge_waits_for_an_active_backup…`, `a_purge_that_cannot_take_the_pool…`,
+    `a_transient_backup_root_error…`; pool tests of the backup code D-515 replaced), at
+    `Connection::open` after `backup::hold_pool_share`:
+    "unable to open database file". The same code passed in a fresh target dir, and passed again
+    after the leftovers were deleted. The same binary run alone passed every time, even with the
+    leftovers. So this is a correlation, not a proven cause. If those three fail together, clear
+    `<target>/tmp/purge-stores-*` first.
+  - On Linux (WSL Docker, `--memory=8g`), `load::load_small` fails now and then: the server logs
+    `sync error error=database is locked`, and the new device gets an `internal` error frame.
+    Baseline `73d226cd` failed it 1 run in 3; the r3 tip passed 3 of 3. A busy database there
+    surfaces as `internal`, not as a retry. That is a real follow-up, but not a key-record one.
+    In E2a r4's full Linux run it failed again with another symptom, "steady state: 249 of 660
+    deliveries arrived" (no `database is locked`), while it passed alone 3 of 3 at both the r4 tip
+    and its base: it fails under the full suite's load, not alone.

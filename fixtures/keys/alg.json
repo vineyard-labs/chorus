@@ -1,0 +1,1277 @@
+{
+  "description": "D-504 (ENCRYPTION §4.9 \"Algorithm names\", §11.2): the server-side algorithm-field cases of stage 1's key records. Each case applies `set` (a path into the base record of `kind`; a value of {\"$missing\": true} removes the field) and expects the wire code. `phase` \"shape\" cases need no state (chorus_core::keys::records::shape); \"against\" cases are checked by the server against device `dev_alpha`, whose registered seal key is `bases[\"key.device\"].seal_public` with `seal_alg` \"p256\", under an applied root of epoch 1, all in the scope of `account` (a root's signatures name it, `by`). `registration`: the same for `PUT /devices/seal-key` (no gate, so step 1 first), each case `set` on its `base` body, sent by `device_id` whose enrolment key is `enrolment_key`; whether a fresh ECDSA signature has the same bytes is never compared. The device-side cases are E2b's.",
+  "account": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+  "registered": {
+    "device_id": "dev_alpha",
+    "seal_alg": "p256",
+    "seal_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q"
+  },
+  "bases": {
+    "key.root": {
+      "epoch": 1,
+      "kid": "AQEBAQEBAQEBAQEBAQEBAQ",
+      "p": "AgICAgICAgICAgICAgICAg",
+      "exchange_alg": "p256",
+      "exchange_public": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q",
+      "exchange_private": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw",
+      "sign_alg": "p256",
+      "sign_public": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q",
+      "sign_private": "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA",
+      "reason": "setup",
+      "at": "019a1b2c3d4e-0007-00000001",
+      "prev": null,
+      "chain": null,
+      "self": {
+        "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+        "e": 1,
+        "s": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQ"
+      },
+      "mac": "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY",
+      "wraps": [
+        [
+          "device:dev_alpha",
+          "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk"
+        ],
+        [
+          "recovery:r1",
+          "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo"
+        ]
+      ],
+      "roster": [
+        [
+          "device:dev_alpha",
+          "XNJS-wzokyQ2-vjM0QQJgQ"
+        ],
+        [
+          "recovery:r1",
+          "3AzmM9vMkT2vr6S4msRNjA"
+        ]
+      ],
+      "revoked": [],
+      "recovery": [
+        {
+          "rid": "r1",
+          "kind": "code",
+          "alg": "p256",
+          "public": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q",
+          "private": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw",
+          "epoch": 1,
+          "mac": "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg"
+        }
+      ]
+    },
+    "key.device": {
+      "device_id": "dev_alpha",
+      "epoch": 1,
+      "seal_alg": "p256",
+      "seal_public": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q",
+      "mac": "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws"
+    },
+    "key.recovery": {
+      "rid": "r2",
+      "kind": "code",
+      "alg": "p256",
+      "public": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q",
+      "private": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw",
+      "epoch": 1,
+      "mac": "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg"
+    }
+  },
+  "cases": [
+    {
+      "description": "key.root: the base record (p256 everywhere) is accepted",
+      "kind": "key.root",
+      "set": [],
+      "expect": "ok",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: the base record (p256 everywhere) is accepted",
+      "kind": "key.device",
+      "set": [],
+      "expect": "ok",
+      "phase": "shape"
+    },
+    {
+      "description": "key.recovery: the base record (p256 everywhere) is accepted",
+      "kind": "key.recovery",
+      "set": [],
+      "expect": "ok",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: exchange_alg missing",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "exchange_alg"
+          ],
+          "value": {
+            "$missing": true
+          }
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: exchange_alg null",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "exchange_alg"
+          ],
+          "value": null
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: exchange_alg a number",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "exchange_alg"
+          ],
+          "value": 256
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: exchange_alg = 'p384' (bytes, no case folding)",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "exchange_alg"
+          ],
+          "value": "p384"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: exchange_alg = 'P256' (bytes, no case folding)",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "exchange_alg"
+          ],
+          "value": "P256"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: exchange_alg = '' (bytes, no case folding)",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "exchange_alg"
+          ],
+          "value": ""
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: exchange_alg = 'p256-mlkem768' (bytes, no case folding)",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "exchange_alg"
+          ],
+          "value": "p256-mlkem768"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: exchange_public a compressed P-256 point",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "exchange_public"
+          ],
+          "value": "MDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgADaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: exchange_public a P-384 SPKI",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "exchange_public"
+          ],
+          "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: exchange_public canonical framing, a point off the curve",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "exchange_public"
+          ],
+          "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9A"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: exchange_alg unknown and exchange_public no key at all: the algorithm answers first",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "exchange_alg"
+          ],
+          "value": "p384"
+        },
+        {
+          "path": [
+            "exchange_public"
+          ],
+          "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: sign_alg missing",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "sign_alg"
+          ],
+          "value": {
+            "$missing": true
+          }
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: sign_alg null",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "sign_alg"
+          ],
+          "value": null
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: sign_alg a number",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "sign_alg"
+          ],
+          "value": 256
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: sign_alg = 'p384' (bytes, no case folding)",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "sign_alg"
+          ],
+          "value": "p384"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: sign_alg = 'P256' (bytes, no case folding)",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "sign_alg"
+          ],
+          "value": "P256"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: sign_alg = '' (bytes, no case folding)",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "sign_alg"
+          ],
+          "value": ""
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: sign_alg = 'p256-mlkem768' (bytes, no case folding)",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "sign_alg"
+          ],
+          "value": "p256-mlkem768"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: sign_public a compressed P-256 point",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "sign_public"
+          ],
+          "value": "MDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgADaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: sign_public a P-384 SPKI",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "sign_public"
+          ],
+          "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: sign_public canonical framing, a point off the curve",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "sign_public"
+          ],
+          "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9A"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: sign_alg unknown and sign_public no key at all: the algorithm answers first",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "sign_alg"
+          ],
+          "value": "p384"
+        },
+        {
+          "path": [
+            "sign_public"
+          ],
+          "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: recovery.0.alg missing",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "recovery",
+            0,
+            "alg"
+          ],
+          "value": {
+            "$missing": true
+          }
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: recovery.0.alg null",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "recovery",
+            0,
+            "alg"
+          ],
+          "value": null
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: recovery.0.alg a number",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "recovery",
+            0,
+            "alg"
+          ],
+          "value": 256
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: recovery.0.alg = 'p384' (bytes, no case folding)",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "recovery",
+            0,
+            "alg"
+          ],
+          "value": "p384"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: recovery.0.alg = 'P256' (bytes, no case folding)",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "recovery",
+            0,
+            "alg"
+          ],
+          "value": "P256"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: recovery.0.alg = '' (bytes, no case folding)",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "recovery",
+            0,
+            "alg"
+          ],
+          "value": ""
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: recovery.0.alg = 'p256-mlkem768' (bytes, no case folding)",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "recovery",
+            0,
+            "alg"
+          ],
+          "value": "p256-mlkem768"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: recovery.0.public a compressed P-256 point",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "recovery",
+            0,
+            "public"
+          ],
+          "value": "MDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgADaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: recovery.0.public a P-384 SPKI",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "recovery",
+            0,
+            "public"
+          ],
+          "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: recovery.0.public canonical framing, a point off the curve",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "recovery",
+            0,
+            "public"
+          ],
+          "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9A"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: recovery.0.alg unknown and recovery.0.public no key at all: the algorithm answers first",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "recovery",
+            0,
+            "alg"
+          ],
+          "value": "p384"
+        },
+        {
+          "path": [
+            "recovery",
+            0,
+            "public"
+          ],
+          "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: seal_alg missing",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_alg"
+          ],
+          "value": {
+            "$missing": true
+          }
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: seal_alg null",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_alg"
+          ],
+          "value": null
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: seal_alg a number",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_alg"
+          ],
+          "value": 256
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: seal_alg = 'p384' (bytes, no case folding)",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_alg"
+          ],
+          "value": "p384"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: seal_alg = 'P256' (bytes, no case folding)",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_alg"
+          ],
+          "value": "P256"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: seal_alg = '' (bytes, no case folding)",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_alg"
+          ],
+          "value": ""
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: seal_alg = 'p256-mlkem768' (bytes, no case folding)",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_alg"
+          ],
+          "value": "p256-mlkem768"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: seal_public a compressed P-256 point",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_public"
+          ],
+          "value": "MDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgADaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: seal_public a P-384 SPKI",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_public"
+          ],
+          "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: seal_public canonical framing, a point off the curve",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_public"
+          ],
+          "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9A"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: seal_alg unknown and seal_public no key at all: the algorithm answers first",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_alg"
+          ],
+          "value": "p384"
+        },
+        {
+          "path": [
+            "seal_public"
+          ],
+          "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.recovery: alg missing",
+      "kind": "key.recovery",
+      "set": [
+        {
+          "path": [
+            "alg"
+          ],
+          "value": {
+            "$missing": true
+          }
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.recovery: alg null",
+      "kind": "key.recovery",
+      "set": [
+        {
+          "path": [
+            "alg"
+          ],
+          "value": null
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.recovery: alg a number",
+      "kind": "key.recovery",
+      "set": [
+        {
+          "path": [
+            "alg"
+          ],
+          "value": 256
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.recovery: alg = 'p384' (bytes, no case folding)",
+      "kind": "key.recovery",
+      "set": [
+        {
+          "path": [
+            "alg"
+          ],
+          "value": "p384"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.recovery: alg = 'P256' (bytes, no case folding)",
+      "kind": "key.recovery",
+      "set": [
+        {
+          "path": [
+            "alg"
+          ],
+          "value": "P256"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.recovery: alg = '' (bytes, no case folding)",
+      "kind": "key.recovery",
+      "set": [
+        {
+          "path": [
+            "alg"
+          ],
+          "value": ""
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.recovery: alg = 'p256-mlkem768' (bytes, no case folding)",
+      "kind": "key.recovery",
+      "set": [
+        {
+          "path": [
+            "alg"
+          ],
+          "value": "p256-mlkem768"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.recovery: public a compressed P-256 point",
+      "kind": "key.recovery",
+      "set": [
+        {
+          "path": [
+            "public"
+          ],
+          "value": "MDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgADaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.recovery: public a P-384 SPKI",
+      "kind": "key.recovery",
+      "set": [
+        {
+          "path": [
+            "public"
+          ],
+          "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.recovery: public canonical framing, a point off the curve",
+      "kind": "key.recovery",
+      "set": [
+        {
+          "path": [
+            "public"
+          ],
+          "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9A"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "shape"
+    },
+    {
+      "description": "key.recovery: alg unknown and public no key at all: the algorithm answers first",
+      "kind": "key.recovery",
+      "set": [
+        {
+          "path": [
+            "alg"
+          ],
+          "value": "p384"
+        },
+        {
+          "path": [
+            "public"
+          ],
+          "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+        }
+      ],
+      "expect": "unsupported_alg",
+      "phase": "shape"
+    },
+    {
+      "description": "key.root: one algorithm field malformed and another unknown: malformed answers first",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "exchange_alg"
+          ],
+          "value": "p384"
+        },
+        {
+          "path": [
+            "sign_alg"
+          ],
+          "value": null
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: a seal_public off the curve is bad_point before it is compared with the registration",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_public"
+          ],
+          "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9A"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "against"
+    },
+    {
+      "description": "key.root: exchange_alg missing over a compressed exchange_public: the field answers first",
+      "kind": "key.root",
+      "set": [
+        {
+          "path": [
+            "exchange_alg"
+          ],
+          "value": {
+            "$missing": true
+          }
+        },
+        {
+          "path": [
+            "exchange_public"
+          ],
+          "value": "MDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgADaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY"
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "shape"
+    },
+    {
+      "description": "key.device: a compressed seal_public that differs from the registration is bad_point, not an equality failure",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_public"
+          ],
+          "value": "MDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgADaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY"
+        }
+      ],
+      "expect": "bad_point",
+      "phase": "against"
+    },
+    {
+      "description": "key.device: seal_alg and seal_public must be the registered seal key",
+      "kind": "key.device",
+      "set": [
+        {
+          "path": [
+            "seal_public"
+          ],
+          "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q"
+        }
+      ],
+      "expect": "bad_request",
+      "phase": "against"
+    }
+  ],
+  "registration": {
+    "device_id": "dev_new",
+    "enrolment_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg",
+    "base": {
+      "seal_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg",
+      "seal_alg": "p256",
+      "seal_sig": "SvwQ-aeUA8j5nRHsdbSsGU1MEIBRQzMEJJerIFZIPwxgNj3A3ZL-2iv8b05N_zMF6Pj9pXMt1o6ywSQBXXNXRQ"
+    },
+    "cases": [
+      {
+        "description": "the base registration is accepted",
+        "set": [],
+        "expect": "ok"
+      },
+      {
+        "description": "the other s of the same signature is accepted",
+        "set": [
+          {
+            "path": [
+              "seal_sig"
+            ],
+            "value": "SvwQ-aeUA8j5nRHsdbSsGU1MEIBRQzMEJJerIFZIPwyfycI-Im0BJtQDkLGyAMz50-39CDPpx_ZA-KbBnu_ODA"
+          }
+        ],
+        "expect": "ok"
+      },
+      {
+        "description": "seal_alg missing",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": {
+              "$missing": true
+            }
+          }
+        ],
+        "expect": "bad_request"
+      },
+      {
+        "description": "seal_alg null",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": null
+          }
+        ],
+        "expect": "bad_request"
+      },
+      {
+        "description": "seal_alg a number",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": 256
+          }
+        ],
+        "expect": "bad_request"
+      },
+      {
+        "description": "seal_alg = 'p384' (bytes, no case folding)",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": "p384"
+          }
+        ],
+        "expect": "unsupported_alg"
+      },
+      {
+        "description": "seal_alg = 'P256' (bytes, no case folding)",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": "P256"
+          }
+        ],
+        "expect": "unsupported_alg"
+      },
+      {
+        "description": "seal_alg = '' (bytes, no case folding)",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": ""
+          }
+        ],
+        "expect": "unsupported_alg"
+      },
+      {
+        "description": "seal_alg = 'p256-mlkem768' (bytes, no case folding)",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": "p256-mlkem768"
+          }
+        ],
+        "expect": "unsupported_alg"
+      },
+      {
+        "description": "seal_key a compressed P-256 point",
+        "set": [
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": "MDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgADaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY"
+          }
+        ],
+        "expect": "bad_point"
+      },
+      {
+        "description": "seal_key a P-384 SPKI",
+        "set": [
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+          }
+        ],
+        "expect": "bad_point"
+      },
+      {
+        "description": "seal_key canonical framing, a point off the curve",
+        "set": [
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMw"
+          }
+        ],
+        "expect": "bad_point"
+      },
+      {
+        "description": "seal_key missing",
+        "set": [
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": {
+              "$missing": true
+            }
+          }
+        ],
+        "expect": "bad_request"
+      },
+      {
+        "description": "seal_alg unknown and seal_key no key at all: the algorithm answers first",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": "p384"
+          },
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+          }
+        ],
+        "expect": "unsupported_alg"
+      },
+      {
+        "description": "seal_alg unknown beside an unknown member: the algorithm answers first",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": "p384"
+          },
+          {
+            "path": [
+              "extra"
+            ],
+            "value": 1
+          }
+        ],
+        "expect": "unsupported_alg"
+      },
+      {
+        "description": "seal_key off the curve beside an unknown member: the key answers first",
+        "set": [
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMw"
+          },
+          {
+            "path": [
+              "extra"
+            ],
+            "value": 1
+          }
+        ],
+        "expect": "bad_point"
+      },
+      {
+        "description": "an unknown member alone",
+        "set": [
+          {
+            "path": [
+              "extra"
+            ],
+            "value": 1
+          }
+        ],
+        "expect": "bad_request"
+      },
+      {
+        "description": "seal_key another key than the signature's",
+        "set": [
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q"
+          }
+        ],
+        "expect": "bad_request"
+      },
+      {
+        "description": "seal_sig missing",
+        "set": [
+          {
+            "path": [
+              "seal_sig"
+            ],
+            "value": {
+              "$missing": true
+            }
+          }
+        ],
+        "expect": "bad_request"
+      }
+    ]
+  }
+}

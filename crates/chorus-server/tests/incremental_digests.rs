@@ -1224,3 +1224,71 @@ fn an_older_role_assignment_arriving_last_cannot_undo_a_newer_one() {
     assert_eq!(role(&conn), before, "the incremental role assignment equals a rebuild");
     drop(conn);
 }
+
+/// E2a (ENCRYPTION §9.1): two devices of one sealed account, one at its gate and one below it,
+/// interleaved with appends of plain ops and of ops holding an envelope. After every step the
+/// capable reader's cached digest is a full refold, the gated reader's digest is its own filtered
+/// view (no envelope), and asking for the gated one never reads, stores or touches a row (option B:
+/// `digests::RULE_VERSION` stays "3").
+#[test]
+fn gated_and_capable_devices_of_one_account_interleave_with_appends() {
+    use chorus_server::visibility::Reader;
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    chorus_server::accounts::mark_sealed(&conn, &id(2), 1).unwrap();
+    let envelope = || json!({"$s": 1, "k": "AAAAAAAAAAAAAAAAAAAAAA", "n": "AAAAAAAAAAAAAAAA", "c": "AAAA"});
+    let account = format!("account:{}", id(2));
+    let two = id(2);
+    let capable = Reader::capable(&two);
+    let gated = Reader { account: &two, gated: true };
+    let rows = |conn: &Connection| -> Vec<(String, String, i64, i64, Vec<u8>)> {
+        let mut st = conn
+            .prepare("SELECT scope, account_id, window_at, at_seq, xor FROM scope_digest ORDER BY 1, 2, 3")
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let mut held = 0u64;
+    for step in 0..12u64 {
+        let clock = 100 + step;
+        match step % 4 {
+            0 => apply(
+                &conn,
+                1,
+                10,
+                "message.send",
+                &fresh(900 + step),
+                json!({"channel_id":id(20),"text":"plain"}),
+                clock,
+            ),
+            1 => {
+                apply(&conn, 1, 10, "channel.set", &id(20), json!({"name": envelope()}), clock);
+                held += 1;
+            }
+            2 => apply_in(&conn, 2, &account, "member.create", &fresh(900 + step), json!({"name": "Kai"}), clock),
+            _ => {
+                apply_in(&conn, 2, &account, "member.create", &fresh(900 + step), json!({"name": envelope()}), clock);
+                held += 1;
+            }
+        }
+        let mut gap = 0u64;
+        for sc in [scope(10), account.clone()] {
+            let c = digests::digest_for(&conn, capable, &sc, None).unwrap();
+            assert_eq!(
+                c,
+                visibility::visible_digest_in(&conn, &id(2), &sc, None).unwrap(),
+                "step {step} {sc}: capable"
+            );
+            let before = rows(&conn);
+            let g = digests::digest_for(&conn, gated, &sc, None).unwrap();
+            assert_eq!(rows(&conn), before, "step {step} {sc}: the gated reader left the cache alone");
+            assert_eq!(g, visibility::visible_digest_for(&conn, gated, &sc, None).unwrap(), "step {step} {sc}: gated");
+            gap += c.count - g.count;
+        }
+        assert_eq!(gap, held, "step {step}: the gated digests leave out exactly the ops holding an envelope");
+        digests::verify(&conn).unwrap();
+    }
+}

@@ -278,6 +278,7 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | `emoji.create` / `emoji.set` / `emoji.delete` / `emoji.restore` | `{name, aliases, category, blob_hash, is_animated}` | LWW-F |
 | `stage.save` / `stage.delete` | stage view definitions | LWW-F |
 | `pref.set` | per-account or per-device preferences (`{scope:'account'|'device', key, value}`). Journal saves are one account pref per post, `bookmark:<post id>` = `true` (null clears): private to the account's own devices, never visible to the post's author (UI7). A member who is a subsystem is `member_subsystem:<member id>` = subsystem group id (D-092). The Members list (D-100): `members.view` = `{pills, role_field?, bio, banners, flat}`, `member_folders` = ordered `[{id, name}]`, `member_folder:<member id>` = folder id. A member's state (D-122, D-138, D-159): `member_status:<member id>` = `{tags, note, at, clear_on_leave, audience, text}` or null to clear; `tags` ≤ 8 texts of 1–40 characters (built-in keys, `state:<custom state id>`, own words), `note` ≤ 200, `at` ms, `audience` a profile-part audience (absent or malformed = private), `text` the one-line form for older readers; a legacy `{text, at}` reads as a private note. `validate_new` checks the shape; the member must be the account's own (D-119). Shared parts reach followers only through the follower front view (NOTIFICATIONS §5 rule 10) | LWW-F |
+| `key.root` / `key.wrap` / `key.device` / `key.recovery` | Stage 1's key records (ENCRYPTION §4.8, E2a): `Action::Special` in the owning account's scope, keyed by their payload (epoch, `kid\|to`, device, rid), written by a device of the account (never the server or a token). Every public key names its algorithm (`exchange_alg`, `sign_alg`, `seal_alg`, `alg`; only `"p256"`, D-504). The server checks plain fields only (`chorus_core::keys::records`, `chorus-server/src/keys.rs`) and projects them into `key_root`, `key_wrap`, `key_device`, `key_recovery` (§8); clients store them unprojected until E2b | first wins (roots by epoch, recoveries by rid) |
 | `admin.*` | invites, device revoke, purge | server-only |
 
 The authoritative list is `CATALOGUE` in `chorus-core/src/op.rs` (kind → table, scope, merge action, settable fields); this table documents it. Every payload type is a Rust struct in `chorus-core` with serde; the JSON Schema for each is
@@ -955,6 +956,55 @@ alone and a backup/restore keeps them. One row per account that was ever acted o
   is checked again. A lowered quota never deletes or hides anything: it only refuses the next
   upload. `chorus-server account show` prints the use, the file count and the quota.
 
+### 4.1b Key records and the account's sealed state (migration 0040, E2a; ENCRYPTION §4.8, §9.1)
+
+Five projections of stage 1's key ops (in `project::DERIVED`, rebuilt from the log; `keys.rs` is
+their one writer, tolerant of a stored record its checks would refuse):
+
+- `key_root (account_id, epoch)`: an applied root, first wins at epoch = latest + 1 (read from the
+  table, never the payload): `kid`, `p`, `reason` (`setup`, `signout`, `token`, `recovery`, `code`,
+  `reset`), `at`, `kid_prev` (the kid of the root of epoch − 1; NULL at epoch 1 and at a reset — the
+  payload's `prev` is the wrap of that root, so the column is spelled `kid_prev`, never `prev`),
+  `exchange_alg`/`exchange_public`, `sign_alg`/`sign_public`, the record's `revoked` as JSON,
+  `op_id`. Index `(account_id, kid)`.
+- `key_roster (account_id, to_name, epoch)`: the root's `roster`, one row per name with the `kid` its
+  wrap is addressed to; by name first, so membership in any root is one seek.
+- `key_wrap (account_id, kid, to_name)`: a wrap of an applied root to `device:<id>` or
+  `recovery:<rid>`; `proof` only on the wrap a `key.device.approval` carried (§5.1 step 7).
+- `key_device (account_id, device_id)`: a device added under a root (`epoch`, `seal_alg`, `seal_public`, `link`,
+  `mac`); a later epoch replaces it.
+- `key_recovery (account_id, rid)`: a recovery key (`kind` `code` only until E7, `alg`,
+  `public_key`, `epoch`, `mac`); never overwritten.
+
+The algorithm columns are TEXT with no CHECK (D-504): a later stage adds a value without a
+migration, and the server's check refuses anything but `p256` today.
+
+Not projections: `device_link (code_hash)` — a device invite's Link (`link`, the root wrapped under
+the Link secret, which the server can't open; `link_kid`; `state` `pending` → `redeemed` (with
+`device_id`) or `expired`, which an applied root sets in its own transaction, §5.2 step 6); and the
+columns `device.seal_key`, `device.seal_alg`, `device.seal_sig` (one registration from `PUT
+/devices/seal-key`: all NULL or all set), `device.approve` (the approval tag, only beside a seal
+key), `device.caps` (the capabilities of the device's latest `hello`, a JSON array: what its REST
+writes meet the version gate with), `account.sealed_at` (the time
+of the first applied root, first wins) and `account.needs` (a sorted JSON array of capability
+names, `["seal1"]` from the first root, never shrinking; read only through `accounts::needs`). A
+rebuild resets `sealed_at` and `needs` and replays them from the roots the log still holds.
+
+What a rebuild and a restore may trust (E2a r2). A key record is judged once, when it is stored, and
+never again against today's devices. `server_meta.key_records_after_seq` is the last op number from
+before the checks existed (written once by migration 0040): a `key.*` op up to it was stored as an
+unknown kind by whoever sent it and never counts, in a rebuild, a swap, a restore or the SQLite
+export. The access reference reads the same line (`Facts::key_records_after_seq`), so its key state
+is the server's (E2a r3). The fifth path is `import-account` (§7), which gives every op a new seq:
+the bundle's manifest names the key records the old server admitted (`keys_admitted`), the import
+leaves every other live `key.*` op out (an older bundle names none) and asks each admitted one what a
+restore replay push is asked — the log's rules in full, the devices (not carried) on the record's
+word. A purged key record is a tombstone: never listed, carried and stored as one, never asked or
+applied (E2a r4). `device_link` is operational state: an applied root expires the account's pending Links in its own
+transaction (`keys::applied`), no replay does, and a **restore** expires every pending one (OPS §5). A
+restore's check also compares `account.sealed_at`/`needs` with what the log gives
+(`data_locations::DERIVED_COLUMNS`).
+
 ### 4.2 Front entry JSON
 
 The following is the legacy front shape. D-080's named-front model is under implementation;
@@ -1213,6 +1263,13 @@ pushes (SYNC.md §7.3), and are projected in their old order. What the bundle ca
 - **Server-scope ops** (custom emoji) stay with the old server.
 - **Devices.** The import prints a one-time device invite instead. The round trip is tested
   (`tests/import.rs`): the same ops, CSV tables and files.
+- **Key records the bundle doesn't name as admitted** (`keys_admitted`, §4.1b: stored before the
+  old server's checks existed, or a bundle from a build that didn't say) are left out and counted
+  in the report (the account's encryption setup starts over here only if no admitted setup came
+  with the rest: an account the admitted records set up imports sealed); the admitted ones are asked
+  again as a restore replay, by `--check` too (in a transaction it rolls back). A purged key record
+  is a tombstone, listed in no `keys_admitted`, and comes over as every purged op does: never asked,
+  never applied.
 
 D-114 search adds read-only scopes and visible context, without changing sync delivery, the op
 catalogue, projections or schema. Bookmarks remain ordinary account-scoped `pref.set` values;

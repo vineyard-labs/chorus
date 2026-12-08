@@ -52,6 +52,7 @@ impl Demo<'_> {
         op.time_source = TimeSource::User;
         op.tz_offset_min = 480;
         let session = ingest::Session {
+            caps: Vec::new(),
             account_id: id(1 + who as u64),
             // The production API writes follow requests on behalf of their target account.
             device_id: if kind == "follow.request" { ingest::SERVER_DEVICE.into() } else { id(11 + who as u64) },

@@ -50,11 +50,42 @@ pub struct Facts {
     /// Restore replay windows `[open_from, open_until)` (server timestamps).
     #[serde(default)]
     pub restore_windows: Vec<(i64, i64)>,
+    /// Devices and their seal-key registrations (`device` table; E2a, ENCRYPTION §4.1): what the
+    /// key-record checks read about a device (`keys::records::KeyState::device`).
+    #[serde(default)]
+    pub devices: BTreeMap<String, DeviceFact>,
+    /// The server's key-record admission line (`server_meta.key_records_after_seq`, E2a r2; DATA_MODEL
+    /// §4.1b): a `key.*` op counts only when its seq is above it, since one at or below it was stored
+    /// as an unknown kind, unchecked. `None`: every key record of the log was checked when it was
+    /// stored (a log begun after E2a, as in core's tests). A server database without the line admits
+    /// nothing, which is `Some(i64::MAX)` here.
+    #[serde(default)]
+    pub key_records_after_seq: Option<i64>,
+}
+
+/// A device as the server registered it: its account, whether it is active, and its seal key.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceFact {
+    pub account_id: String,
+    pub active: bool,
+    #[serde(default)]
+    pub seal_alg: Option<String>,
+    #[serde(default)]
+    pub seal_key: Option<String>,
 }
 
 impl Facts {
     pub fn restore_open_at(&self, now: i64) -> bool {
         self.restore_windows.iter().any(|(from, until)| now >= *from && now < *until)
+    }
+
+    /// Whether the key record `op` was admitted by the checks of its time
+    /// ([`Self::key_records_after_seq`]; the server's `keys::admitted`): its seq, from the op or
+    /// [`Self::op_meta`], above the line. An op with no known seq is not admitted under a line.
+    pub fn key_record_admitted(&self, op: &Op) -> bool {
+        self.key_records_after_seq.is_none_or(|after| {
+            op.seq.or_else(|| self.op_meta.get(&op.id).map(|m| m.seq)).is_some_and(|seq| seq > after)
+        })
     }
 }
 
@@ -371,6 +402,11 @@ pub struct World {
     pub share_reads_since: BTreeMap<String, Option<i64>>,
     /// Identity configs built from projected state per account (`config` parts).
     pub identity_configs: BTreeMap<String, Config>,
+    /// Stage 1's key state (E2a): applied roots, key devices and recovery keys folded from the
+    /// accepted `key.*` ops the server admitted ([`Facts::key_records_after_seq`]) by the server's
+    /// projection rule, plus the registered devices of [`Facts::devices`]; read by the shared
+    /// `keys::records` checks and the `seal1` gate.
+    pub keys: crate::keys::records::KeyBook,
 }
 
 impl World {
@@ -387,6 +423,7 @@ impl World {
         let proj = project(valid_ops.iter().copied());
 
         w.record_op_index(&ordered, facts);
+        w.load_keys(&valid_ops, facts);
         w.load_accounts_and_identity_base(&proj, &valid_ops);
         w.load_spaces(&proj, &valid_ops, facts);
         w.load_channels_and_guest_grants(&proj, &ordered, facts);
@@ -562,6 +599,25 @@ impl World {
         self.entity_first_scope
             .iter()
             .filter_map(move |((table, id), first)| (table == "custom_state" && *first == scope).then_some(id))
+    }
+
+    fn load_keys(&mut self, valid_ops: &[&Op], facts: &Facts) {
+        for (id, d) in &facts.devices {
+            let seal = d.seal_alg.clone().zip(d.seal_key.clone());
+            self.keys.devices.insert(
+                id.clone(),
+                crate::keys::records::DeviceView { account: d.account_id.clone(), active: d.active, seal },
+            );
+        }
+        for o in valid_ops {
+            // a record stored before the checks existed never counts (the server's admission line)
+            if crate::keys::records::is_key_record(&o.kind)
+                && facts.key_record_admitted(o)
+                && let Some(account) = o.scope.strip_prefix("account:")
+            {
+                self.keys.apply(account, &o.kind, &o.payload);
+            }
+        }
     }
 
     fn record_op_index(&mut self, ordered: &[&Op], facts: &Facts) {

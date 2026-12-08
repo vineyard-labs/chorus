@@ -1121,6 +1121,24 @@ fn compare_rebuild(verify: &Path, database: &Path) -> anyhow::Result<()> {
             return Err(ProjectionMismatch(table.to_string()).into());
         }
     }
+    // The sealed state is derived too, though `account` is no projection (E2a, ENCRYPTION §9.1): a
+    // snapshot whose roots and `needs` disagree would serve a sealed account with its version gate
+    // open. One entry per derived column of a table the loop above does not cover.
+    for (table, cols) in data_locations::DERIVED_COLUMNS {
+        let differs: bool = rebuilt
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT {cols} FROM main.{table} EXCEPT SELECT {cols} FROM source.{table}) \
+                          OR EXISTS(SELECT {cols} FROM source.{table} EXCEPT SELECT {cols} FROM main.{table})"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .with_context(|| format!("comparing the rebuilt {table}"))?;
+        if differs {
+            return Err(ProjectionMismatch(table.to_string()).into());
+        }
+    }
     Ok(())
 }
 
@@ -1251,6 +1269,8 @@ fn stage(
         db::set_meta(&conn, BRANCH_ID, &restored.branch)?;
         db::set_meta(&conn, RESTORED_FROM_BRANCH, &restored.from)?;
         crate::reconcile::start(&conn, crate::now_ms())?;
+        // a Link pending in the snapshot may have been used or rotated away since (E2a)
+        crate::keys::expire_restored_links(&conn)?;
         Ok(restored)
     })()
     .context("the restored database could not be prepared for serving")
@@ -3073,5 +3093,128 @@ mod tests {
             restored_conn.query_row("SELECT clocks FROM space WHERE id = ?1", [&space], |r| r.get(0)).unwrap();
         let json: serde_json::Value = serde_json::from_str(&rebuilt_clocks).unwrap();
         assert!(json.get("created_by_account_id").is_some(), "restore healed clocks: {json}");
+    }
+
+    const KEYED: &str = "0190a1b2-c3d4-7e5f-8a9b-00000000000a"; // the key fixture's account
+
+    /// The key fixture's setup root, stored for its account as the log keeps an op.
+    fn store_setup_root(conn: &Connection) -> chorus_core::op::Op {
+        conn.execute("INSERT INTO account (id, kind, created_at) VALUES (?1, 'system', 0)", [KEYED]).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../fixtures/keys/alg.json")).unwrap();
+        let mut o = chorus_core::op::Op {
+            id: chorus_core::id::new_id(1_790_000_000_000, [9; 10]),
+            kind: "key.root".into(),
+            v: 1,
+            scope: format!("account:{KEYED}"),
+            entity_id: None,
+            hlc: chorus_core::hlc::Hlc::new(1_790_000_000_000, 0, 1),
+            device_at: 1_790_000_000_000,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: chorus_core::time::TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: fixture["bases"]["key.root"].clone(),
+            seq: None,
+            account_id: Some(KEYED.into()),
+            device_id: Some("dev_alpha".into()),
+            occurred_at: Some(1_790_000_000_000),
+            received_at: Some(1_790_000_000_000),
+        };
+        o.seq = Some(crate::oplog::insert(conn, &o, false, false).unwrap());
+        o
+    }
+
+    fn sealed_state(conn: &Connection) -> (i64, Option<i64>, String) {
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM key_root), sealed_at, needs FROM account WHERE id = ?1",
+            [KEYED],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// Point a snapshot's manifest and `verified.json` at the database file it now holds.
+    fn reseal_manifest(snap: &Path) {
+        let path = snap.join(MANIFEST_NAME);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest["database_sha256"] = serde_json::Value::String(digest(&snap.join(DATABASE_NAME)).unwrap().0);
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let (_, checked) = read_manifest_status(snap).map_err(ManifestError::into_anyhow).unwrap();
+        write_marker(snap, &checked).unwrap();
+    }
+
+    /// E2a r2 (Astra 5): a `key.*` op an older build stored unchecked has no authority, however well
+    /// shaped. A snapshot of such a database (an older build's, before `0040_key_root`) restores
+    /// through this build's migration, and the restored account is plain.
+    #[test]
+    fn a_snapshot_from_before_key_checks_restores_with_its_key_ops_powerless() {
+        let root = test_tree("legacy-key");
+        let (cfg, conn) = init_server(&root.0);
+        drop(conn);
+        let snap = create(&cfg, None).unwrap();
+        assert_eq!(db::MIGRATIONS.last().unwrap().0, "0040_key_root", "this test needs the schema before 0040");
+        let older = root.0.join("older.db");
+        {
+            let conn = db::open(&older).unwrap();
+            let previous = db::MIGRATIONS.len() - 1;
+            for (_, sql) in &db::MIGRATIONS[..previous] {
+                conn.execute_batch(sql).unwrap();
+            }
+            db::set_meta(&conn, "schema_version", &previous.to_string()).unwrap();
+            store_setup_root(&conn);
+            fs::remove_file(snap.join(DATABASE_NAME)).unwrap();
+            db::backup_to(&conn, &snap.join(DATABASE_NAME)).unwrap();
+        }
+        reseal_manifest(&snap);
+        let into = root.0.join("restored");
+        restore(&snap, &into).unwrap();
+        let mut conn = db::open(&into.join(DATABASE_NAME)).unwrap();
+        assert_eq!(db::schema_version(&conn).unwrap(), db::MIGRATIONS.len(), "the copy was migrated");
+        assert_eq!(sealed_state(&conn), (0, None, "[]".to_string()));
+        crate::project::rebuild(&mut conn).unwrap();
+        assert_eq!(sealed_state(&conn), (0, None, "[]".to_string()), "nor does a later rebuild seal it");
+    }
+
+    /// E2a r2 (Astra 6, 9): a snapshot whose roots say the account is sealed and whose gate column says
+    /// it is not would restore with the version gate open; the check compares the derived columns too.
+    /// An intact one restores sealed, and no Link of it is offered again (it may have been used or
+    /// rotated away since), while a redeemed one stays redeemed.
+    #[test]
+    fn a_restore_verifies_the_account_gate_and_offers_no_snapshot_link_again() {
+        let root = test_tree("sealed");
+        let (cfg, conn) = init_server(&root.0);
+        let key_root = store_setup_root(&conn);
+        crate::project::after_insert(&conn, &key_root).unwrap();
+        assert_eq!(sealed_state(&conn).2, "[\"seal1\"]");
+        for (hash, state) in [("l1", "pending"), ("l2", "redeemed")] {
+            conn.execute(
+                "INSERT INTO device_link (code_hash, account_id, link, link_kid, state, created_at) VALUES (?1, ?2, 'x', 'k', ?3, 0)",
+                params![hash, KEYED, state],
+            )
+            .unwrap();
+        }
+        for broken in ["needs = '[]'", "sealed_at = NULL"] {
+            conn.execute(&format!("UPDATE account SET {broken} WHERE id = ?1"), [KEYED]).unwrap();
+            let error = format!("{:#}", create(&cfg, None).unwrap_err());
+            assert!(error.contains("projection mismatch after rebuild: account"), "{broken}: {error}");
+            crate::accounts::mark_sealed(&conn, KEYED, key_root.time()).unwrap();
+        }
+        let before = sealed_state(&conn);
+        drop(conn);
+        let snap = create(&cfg, None).unwrap();
+        let into = root.0.join("restored");
+        restore(&snap, &into).unwrap();
+        let conn = db::open(&into.join(DATABASE_NAME)).unwrap();
+        assert_eq!(sealed_state(&conn), before, "restored sealed, its gate closed");
+        let states: Vec<String> = conn
+            .prepare("SELECT state FROM device_link ORDER BY code_hash")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(states, ["expired", "redeemed"]);
     }
 }

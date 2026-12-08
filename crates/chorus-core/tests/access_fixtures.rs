@@ -591,7 +591,7 @@ fn build_g1_fixture() -> AccessFixture {
 
     let old_dev = Subject {
         account: alice.clone(),
-        principal: Principal::Device { device_id: "old".into(), ident_level: 2 },
+        principal: Principal::Device { device_id: "old".into(), ident_level: 2, caps: Vec::new() },
         is_admin: false,
     };
     let own_tok = Subject {

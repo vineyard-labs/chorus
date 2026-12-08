@@ -51,7 +51,72 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0037_blob_promotion", include_str!("../migrations/0037_blob_promotion.sql")),
     ("0038_blob_cleanup", include_str!("../migrations/0038_blob_cleanup.sql")),
     ("0039_identity_cache", include_str!("../migrations/0039_identity_cache.sql")),
+    // E2a (ENCRYPTION §4.8). Reserved as 0041 and renamed to 0040 when E2a merged before ACCESS-1b,
+    // which now follows it (NUMBERS.md). Its columns: [`key_root_columns`].
+    ("0040_key_root", include_str!("../migrations/0040_key_root.sql")),
 ];
+
+/// The migration whose `device`/`account` columns [`key_root_columns`] adds.
+const KEY_ROOT: &str = "0040_key_root";
+
+/// Run one migration's SQL and the steps it needs in Rust, in the caller's transaction.
+fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
+    tx.execute_batch(sql).with_context(|| format!("migration {name}"))?;
+    if name == "0013_front_review_resolution" {
+        crate::project::repair_review_resolutions(tx)?;
+    }
+    if name == "0018_post_history_diffs" {
+        crate::post_history::backfill(tx)?;
+    }
+    if name == KEY_ROOT {
+        key_root_columns(tx)?;
+    }
+    Ok(())
+}
+
+/// `0040_key_root`'s new columns (its SQL file says what each holds), each added only if missing so
+/// the migration can run again on a database that already has them (a rewound test database): SQLite
+/// has no `ADD COLUMN IF NOT EXISTS`, and a table rebuild of `device` or `account` would have to
+/// carry every foreign key that points at them.
+fn key_root_columns(tx: &Connection) -> anyhow::Result<()> {
+    const COLUMNS: &[(&str, &str, &str)] = &[
+        ("device", "seal_key", "TEXT"),
+        ("device", "seal_alg", "TEXT"),
+        // A device enrolls before it registers a seal key (auth.rs `redeem`), and every device
+        // enrolled before E2a has none: the registration is the three columns together, all NULL
+        // or all set (D-504, Astra's review), and an approval tag only beside a registered key.
+        (
+            "device",
+            "seal_sig",
+            "TEXT CHECK ((seal_key IS NULL) = (seal_alg IS NULL) AND (seal_alg IS NULL) = (seal_sig IS NULL))",
+        ),
+        ("device", "approve", "TEXT CHECK (approve IS NULL OR seal_key IS NOT NULL)"),
+        // the capabilities of the device's latest `hello` (ENCRYPTION §9.1): what its REST writes are
+        // judged by at the version gate, as its pushes are by the socket's
+        ("device", "caps", "TEXT NOT NULL DEFAULT '[]'"),
+        ("account", "sealed_at", "INTEGER"),
+        ("account", "needs", "TEXT NOT NULL DEFAULT '[]'"),
+    ];
+    for (table, column, decl) in COLUMNS {
+        let present: bool = tx.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
+            |r| r.get(0),
+        )?;
+        if !present {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
+                .with_context(|| format!("migration {KEY_ROOT}: {table}.{column}"))?;
+        }
+    }
+    // Everything in the log now was stored before a build checked key records: a `key.*` op among it
+    // was kept as an unknown kind, by whoever sent it. None of them ever counts (`keys::admitted`),
+    // so a rebuild gives them no authority the live server did not. Written once.
+    tx.execute(
+        "INSERT OR IGNORE INTO server_meta (key, value) SELECT ?1, coalesce(max(seq), 0) FROM op",
+        [crate::keys::ADMITTED_AFTER],
+    )?;
+    Ok(())
+}
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
     if let Some(dir) = path.parent() {
@@ -149,13 +214,7 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
     let from = check_migratable(conn)?;
     for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(from) {
         let tx = conn.transaction()?;
-        tx.execute_batch(sql).with_context(|| format!("migration {name}"))?;
-        if *name == "0013_front_review_resolution" {
-            crate::project::repair_review_resolutions(&tx)?;
-        }
-        if *name == "0018_post_history_diffs" {
-            crate::post_history::backfill(&tx)?;
-        }
+        apply(&tx, name, sql)?;
         tx.execute(
             "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -193,9 +252,13 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
 pub(crate) fn migrate_to(conn: &mut Connection, name: &str) -> anyhow::Result<()> {
     let upto =
         MIGRATIONS.iter().position(|(n, _)| *n == name).ok_or_else(|| anyhow::anyhow!("no migration named {name}"))?;
-    for (i, (_, sql)) in MIGRATIONS.iter().enumerate().take(upto + 1) {
+    for (i, (migration, sql)) in MIGRATIONS.iter().enumerate().take(upto + 1) {
         let tx = conn.transaction()?;
+        // the SQL and the columns a migration adds in Rust, without 0013's and 0018's data repairs
         tx.execute_batch(sql)?;
+        if *migration == KEY_ROOT {
+            key_root_columns(&tx)?;
+        }
         tx.execute(
             "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -362,6 +425,59 @@ mod tests {
         c.execute("INSERT INTO group_membership(group_id, member_id, added_hlc) VALUES ('g','m','a')", []).unwrap();
         let present: i64 = c.query_row("SELECT is_present FROM group_membership", [], |r| r.get(0)).unwrap();
         assert_eq!(present, 1);
+    }
+
+    /// 0040's columns come from Rust (`key_root_columns`): present once, with `needs` defaulting to
+    /// an empty JSON array, and running the migration again on a database that has them is harmless.
+    #[test]
+    fn key_root_columns_are_added_once_and_replay() {
+        // an upgraded database: an account and an enrolled device from before E2a
+        let mut c = open_memory().unwrap();
+        migrate_to(&mut c, "0039_identity_cache").unwrap();
+        set_meta(&c, "last_migration", "0039_identity_cache").unwrap();
+        c.execute("INSERT INTO account (id, kind, created_at) VALUES ('a', 'person', 0)", []).unwrap();
+        c.execute(
+            "INSERT INTO device (id, account_id, short_id, name, platform, public_key, created_at)
+             VALUES ('old', 'a', 'o', 'n', 'android', 'k', 0)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut c).unwrap();
+        let old: (Option<String>, Option<String>, Option<String>) = c
+            .query_row("SELECT seal_key, seal_alg, seal_sig FROM device WHERE id = 'old'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(old, (None, None, None), "an enrolled device has no seal registration");
+        let (needs, sealed): (String, Option<i64>) =
+            c.query_row("SELECT needs, sealed_at FROM account", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((needs.as_str(), sealed), ("[]", None));
+        for col in ["seal_key", "seal_alg", "seal_sig", "approve"] {
+            let n: i64 = c
+                .query_row("SELECT count(*) FROM pragma_table_info('device') WHERE name = ?1", [col], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "device.{col}");
+        }
+        // a device's seal registration is all three columns or none, and a tag needs a key
+        c.execute(
+            "INSERT INTO device (id, account_id, short_id, name, platform, public_key, created_at)
+             VALUES ('d', 'a', 's', 'n', 'web', 'k', 0)",
+            [],
+        )
+        .unwrap();
+        for bad in [
+            "UPDATE device SET seal_key = 'K'",
+            "UPDATE device SET seal_key = 'K', seal_alg = 'p256'",
+            "UPDATE device SET seal_alg = 'p256', seal_sig = 'S'",
+            "UPDATE device SET approve = 'T'",
+        ] {
+            assert!(c.execute(bad, []).is_err(), "{bad}");
+        }
+        c.execute("UPDATE device SET seal_key = 'K', seal_alg = 'p256', seal_sig = 'S', approve = 'T'", []).unwrap();
+        let (name, sql) = MIGRATIONS.iter().find(|(n, _)| *n == KEY_ROOT).unwrap();
+        let tx = c.transaction().unwrap();
+        apply(&tx, name, sql).unwrap();
+        tx.commit().unwrap();
     }
 
     #[test]

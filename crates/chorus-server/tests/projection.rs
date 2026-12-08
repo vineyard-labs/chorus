@@ -234,6 +234,7 @@ fn message_attachment_links_survive_out_of_order_delivery_and_rebuild() {
     let attachment = new_id(1, [71; 10]);
     let message = new_id(1, [72; 10]);
     let session = ingest::Session {
+        caps: Vec::new(),
         account_id: account,
         device_id: "d".into(),
         sample: ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },
@@ -296,6 +297,7 @@ fn sql_matches_model_and_rebuild_is_identical() {
             ops.swap(i, r.below(i + 1));
         }
         let s = ingest::Session {
+            caps: Vec::new(),
             account_id: a.clone(),
             device_id: "d".into(),
             sample: ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },
@@ -399,6 +401,7 @@ fn a_file_rebuild_is_identical_and_keeps_its_indexes() {
         (c, a, acct, space)
     };
     let s = ingest::Session {
+        caps: Vec::new(),
         account_id: a,
         device_id: "d".into(),
         sample: ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },
@@ -461,6 +464,7 @@ fn a_swapped_rebuild_equals_an_in_place_one() {
         ingest::grant(&c, &a, &acct).unwrap();
         ingest::grant(&c, &a, &space).unwrap();
         let s = ingest::Session {
+            caps: Vec::new(),
             account_id: a,
             device_id: "d".into(),
             sample: ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },
@@ -612,6 +616,7 @@ fn thread_reverse_link_survives_arrival_order_and_rebuild() {
         received_at: None,
     };
     let s = ingest::Session {
+        caps: Vec::new(),
         account_id: account.clone(),
         device_id: "phone".into(),
         sample: ClockSample { server_time: T + 2, mono: None, boot_id: None, offset_ms: 0 },
@@ -863,6 +868,7 @@ fn in_order_switches_match_refolding() {
                 let mut o = o.clone();
                 o.scope = acct.clone();
                 let s = ingest::Session {
+                    caps: Vec::new(),
                     account_id: a.clone(),
                     device_id: (*dev).into(),
                     sample: ClockSample { server_time: o.device_at, mono: None, boot_id: None, offset_ms: 0 },
@@ -940,6 +946,7 @@ fn read_states_match_the_model_in_any_order() {
             });
         }
         let s = ingest::Session {
+            caps: Vec::new(),
             account_id: a.clone(),
             device_id: "d".into(),
             sample: ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },
@@ -1113,6 +1120,7 @@ fn accept_at(
         received_at: None,
     };
     let s = ingest::Session {
+        caps: Vec::new(),
         account_id: account.into(),
         device_id: "phone".into(),
         sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
@@ -1737,6 +1745,7 @@ fn the_migration_backfill_restores_the_fold_winner_from_the_log() {
 fn channel_images_are_independent_lww_fields_and_survive_rebuild() {
     let (mut c, account, _, scope) = setup();
     let session = ingest::Session {
+        caps: Vec::new(),
         account_id: account.clone(),
         device_id: "d".into(),
         sample: ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },

@@ -28,9 +28,9 @@ pub use gates::{NamedObject, NamedTarget, named_targets, reader_id_fields};
 pub use journal::post_readable;
 pub use notify::{ExportSet, NotifyPayload, export_set, gone, notify_payload};
 pub use world::{
-    AccountRecord, AttachmentRecord, BlobFact, BucketRecord, ChannelRecord, ErasedKind, ErasedRecord, Facts,
-    FollowRecord, FollowerFrontViewFact, GuestGrant, MemberRecord, MessageRecord, OpMeta, PollVoteRecord, PostRecord,
-    ProfileRelationshipRecord, PurgeFact, SpaceMemberRecord, SpaceRecord, World, valid_message_visibility,
+    AccountRecord, AttachmentRecord, BlobFact, BucketRecord, ChannelRecord, DeviceFact, ErasedKind, ErasedRecord,
+    Facts, FollowRecord, FollowerFrontViewFact, GuestGrant, MemberRecord, MessageRecord, OpMeta, PollVoteRecord,
+    PostRecord, ProfileRelationshipRecord, PurgeFact, SpaceMemberRecord, SpaceRecord, World, valid_message_visibility,
 };
 
 /// D-442: maximum nested thread depth allowed above a message. Defined once, in
@@ -57,7 +57,11 @@ impl Subject {
     pub fn owner(account: impl Into<String>, is_admin: bool) -> Self {
         Self {
             account: account.into(),
-            principal: Principal::Device { device_id: "device".into(), ident_level: u8::MAX },
+            principal: Principal::Device {
+                device_id: "device".into(),
+                ident_level: u8::MAX,
+                caps: vec![crate::sync::CAP_SEAL1.to_string()],
+            },
             is_admin,
         }
     }
@@ -67,9 +71,19 @@ impl Subject {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Principal {
-    Device { device_id: String, ident_level: u8 },
+    /// `caps`: what the device's core states in `hello.caps` (ENCRYPTION §9.1), compared with what
+    /// its sealed account needs by the `seal1` gate.
+    Device {
+        device_id: String,
+        ident_level: u8,
+        #[serde(default)]
+        caps: Vec<String>,
+    },
     ServerDevice,
-    Token { scopes: Vec<String>, own_only: bool },
+    Token {
+        scopes: Vec<String>,
+        own_only: bool,
+    },
 }
 
 /// Closed list of access actions (§1.2).

@@ -150,6 +150,7 @@ fn op(n: u8, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
 
 fn session(who: &str, at: i64) -> ingest::Session {
     ingest::Session {
+        caps: Vec::new(),
         account_id: who.into(),
         device_id: "d".into(),
         sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
@@ -394,6 +395,13 @@ fn world() -> World {
         &w.c,
         "INSERT INTO invite(code_hash,kind,account_id,created_by,created_at,expires_at,max_uses,uses)
          VALUES ('ic','device',?1,'dev-a',0,9999999999999,1,0)",
+        [A],
+    );
+    // E2a: the device invite's Link (ENCRYPTION §5.2 step 6), the root wrapped under its secret
+    exec(
+        &w.c,
+        "INSERT INTO device_link(code_hash,account_id,link,link_kid,state,device_id,created_at)
+         VALUES ('ic',?1,'zqxalink','AAAAAAAAAAAAAAAAAAAAAA','pending',NULL,0)",
         [A],
     );
     exec(
@@ -3083,4 +3091,68 @@ fn integration_era_purge_pending_and_obsolete_pool_meta_clear_cleanly() {
     ] {
         assert_eq!(db::meta(&w.c, k).unwrap(), None, "obsolete key {k} should be forgotten");
     }
+}
+
+/// E2a: a device invite's Link goes with its account — by `account_id`, and by the account's own
+/// invites' code hash, even when the row names another account — and an op purge leaves it.
+#[test]
+fn a_device_link_goes_with_its_account_only() {
+    let mut w = world();
+    exec(
+        &w.c,
+        "INSERT INTO invite(code_hash,kind,account_id,created_by,created_at,expires_at,max_uses,uses)
+         VALUES ('ic2','device',?1,'dev-a',0,9999999999999,1,0)",
+        [A],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO device_link(code_hash,account_id,link,link_kid,state,created_at)
+         VALUES ('ic2',?1,'zqxalinktwo','AAAAAAAAAAAAAAAAAAAAAA','pending',0)",
+        [B],
+    );
+    let links = |c: &Connection| -> i64 { c.query_row("SELECT count(*) FROM device_link", [], |r| r.get(0)).unwrap() };
+    let t = target(Kind::Post, &w);
+    purge::run(&w.cfg, &mut w.c, &t, "matrix").unwrap();
+    assert_eq!(links(&w.c), 2, "an op purge leaves the account's Links");
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Account(A.into()), "matrix").unwrap();
+    assert_eq!(links(&w.c), 0, "an account purge takes them, by account and by its invites' code hash");
+}
+
+/// E2a (ENCRYPTION §9.1): the account's sealed state is replayed from the roots the log still holds,
+/// so purging its only root op leaves it plain (`sealed_at` NULL, `needs` empty) with no key rows.
+#[test]
+fn a_purged_root_leaves_the_account_unsealed() {
+    let mut w = world();
+    let alg: Value = serde_json::from_str(include_str!("../../../fixtures/keys/alg.json")).unwrap();
+    exec(
+        &w.c,
+        "UPDATE device SET seal_key = ?2, seal_alg = 'p256', seal_sig = 'sig' WHERE id = 'dev-a'",
+        params!["dev-a", alg["registered"]["seal_key"].as_str().unwrap()],
+    );
+    let mut root = alg["bases"]["key.root"].clone();
+    root["self"]["by"] = json!(A);
+    root["wraps"][0][0] = json!("device:dev-a");
+    root["roster"][0][0] = json!("device:dev-a");
+    let entity = new_id(NOW as u64, [222; 10]);
+    let root_op = w.push(A, "key.root", &format!("account:{A}"), &entity, root);
+    let sealed = |c: &Connection| -> (Option<i64>, String, i64) {
+        c.query_row(
+            "SELECT sealed_at, needs, (SELECT count(*) FROM key_root) + (SELECT count(*) FROM key_recovery)
+             FROM account WHERE id = ?1",
+            [A],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    // a Link made after the root survives an unrelated purge, whose rebuild replays that root
+    exec(&w.c, "UPDATE device_link SET state = 'pending' WHERE code_hash = 'ic'", []);
+    let unrelated = target(Kind::Post, &w);
+    purge::run(&w.cfg, &mut w.c, &unrelated, "matrix").unwrap();
+    let state: String =
+        w.c.query_row("SELECT state FROM device_link WHERE code_hash = 'ic'", [], |r| r.get(0)).unwrap();
+    assert_eq!(state, "pending", "a purge's rebuild is no rotation");
+    let before = sealed(&w.c);
+    assert!(before.0.is_some() && before.1 == "[\"seal1\"]" && before.2 == 2, "sealed: {before:?}");
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(root_op.id), "matrix").unwrap();
+    assert_eq!(sealed(&w.c), (None, "[]".to_string(), 0), "the purged root's account is plain again");
 }

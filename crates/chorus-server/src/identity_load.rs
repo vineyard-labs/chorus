@@ -1023,7 +1023,12 @@ fn classified(kind: &str) -> Option<Touch> {
         "message.send" | "message.forward" => ChatsIfParent,
 
         // everything else, kind by kind
-        "account.set"
+        // (E2a: stage 1's key records change no identity configuration and no chat)
+        "key.root"
+        | "key.wrap"
+        | "key.device"
+        | "key.recovery"
+        | "account.set"
         | "field.define"
         | "field.set_def"
         | "field.delete_def"

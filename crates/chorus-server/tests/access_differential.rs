@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use access_common::{
     BASE_TIME_MS, DriftTracker, RefLog, ServerEnv, collect_exported_op_ids, db_op, det_id, http_blob_get,
-    http_blob_head, make_op, make_session, seed_account, with_savepoint,
+    http_blob_head, key_admission_line, make_op, make_session, seed_account, with_savepoint,
 };
 use chorus_core::access::reference::{
     AccountRecord, Action, Answer, BlobFact, Decision, ErasedKind, Gate, Mode, NamedObject, NotifyPayload, Object,
@@ -837,7 +837,7 @@ impl WorldHarness {
         let blob_a = env.write_blob_bytes(&devs_a[0].1, blob_a_bytes, Some(&devs_b[0].1));
         let blob_c_unheld = env.write_blob_bytes(&devs_c[0].1, blob_c_bytes, None);
 
-        let mut reflog = RefLog::default();
+        let mut reflog = RefLog { key_records_after_seq: db_op(&env, key_admission_line), ..Default::default() };
         // the handles `seed_account` stored: notification titles name accounts by them (A.5 ii)
         for (id, kind, is_admin, handle) in [
             (&a_id, "system", true, "alpha"),
@@ -1415,7 +1415,11 @@ impl WorldHarness {
     fn device_subject(&self, idx: usize, dev_idx: usize) -> Subject {
         Subject {
             account: self.accounts[idx].id.clone(),
-            principal: Principal::Device { device_id: self.accounts[idx].devices[dev_idx].0.clone(), ident_level: 1 },
+            principal: Principal::Device {
+                device_id: self.accounts[idx].devices[dev_idx].0.clone(),
+                ident_level: 1,
+                caps: Vec::new(),
+            },
             is_admin: self.accounts[idx].is_admin,
         }
     }

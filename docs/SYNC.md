@@ -279,7 +279,11 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
  "clock":{"wall":1790000000000,"mono":81234567,"boot_id":"41"},
  "core":"1.2.0","app":"android 1.0.3","outbox":12,
  "window":1782000000000,          // optional: a windowed replica (§6.5)
- "fence":7}                       // optional: a web tab's lock generation (§6.5 fencing, D-481)
+ "fence":7,                       // optional: a web tab's lock generation (§6.5 fencing, D-481)
+ "caps":["seal1"]}                // optional: what this core can read and write (ENCRYPTION §9.1;
+                                  // `seal1` = envelopes v1). Absent = none. A device below what its
+                                  // account needs (`account.needs`) is the version gate's (§6.5).
+                                  // The server keeps only the names it knows, once each
 
 // S→C
 {"t":"welcome","server_time":1790000000123,"epoch":"…","account_id":"…","offset_ms":-340,
@@ -458,6 +462,14 @@ hellos. Window-specific rows cannot grow without bound. Upgrade,
 rebuild, restore and purge leave rows correct or empty. The reference implementation remains
 independent, and property tests, every chaos step (§9.3) and load final verification compare stored
 rows with it. Aggregate hit/recompute/drop counters are in OPS §7.
+
+**The version gate's digests (ENCRYPTION §9.1, E2a).** A device below its sealed account's gate is
+sent no op holding an envelope, so its digest is its own filtered view: the same refold with that one
+more rule, in every scope (it never takes the account-scope or no-foreign-op shortcuts), at hello,
+at the handoff and in a fan-out recheck — no repair loop. Its digest is never a row: it is folded
+from the log each time and never read, stored, touched or extended (`digests::digest_for`), so every
+row stays a capable reader's and the rule version stays `"3"`. The fan-out's per-batch memos are
+keyed by the gate flag too (two devices of one account may differ).
 
 The same conservative invalidation cases advance `server_meta.digest_visibility_version` in
 the accepting transaction, even when the cache is empty. Clearing the derived table advances it

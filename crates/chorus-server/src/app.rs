@@ -66,6 +66,9 @@ struct Peer {
     paused: BTreeSet<String>,
     /// A windowed replica's window (SYNC §6.5), from its hello.
     window: Option<i64>,
+    /// What its core stated in its hello (`hello.caps`, ENCRYPTION §9.1): the fan-out compares it
+    /// with its account's needs on every batch (the version gate's reader).
+    caps: Vec<String>,
     typing: typing::DeviceTyping,
     /// The socket's bounded outgoing queue (queue.rs). Sending through it never waits.
     queue: queue::Queue,
@@ -143,14 +146,65 @@ impl Peers {
     }
 }
 
+/// How another task closes a signed-in socket, and what the socket is told as it goes.
+#[derive(Default)]
+pub(crate) struct Closer {
+    wake: tokio::sync::Notify,
+    gated: std::sync::atomic::AtomicBool,
+}
+
+impl Closer {
+    /// The account went over its socket limit and this socket is the oldest.
+    fn evict(&self) {
+        self.wake.notify_one();
+    }
+
+    /// The account was sealed and this socket's device is below its gate (ENCRYPTION §9.1).
+    fn below_gate(&self) {
+        self.gated.store(true, std::sync::atomic::Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    async fn notified(&self) {
+        self.wake.notified().await;
+    }
+
+    /// The last frame the closed socket gets. A client reconnects after either.
+    fn frame(&self) -> Frame {
+        if self.gated.load(std::sync::atomic::Ordering::Acquire) {
+            return gate_frame();
+        }
+        Frame::Error {
+            code: "too_many_connections".into(),
+            message: "too many open connections for this account; closing the oldest".into(),
+        }
+    }
+}
+
+/// What a socket whose device turned out to be below its account's version gate is told before it
+/// is closed: its next welcome says `read_only: "upgrade_required"`.
+fn gate_frame() -> Frame {
+    Frame::Error { code: "upgrade_required".into(), message: chorus_core::sync::UPGRADE_REQUIRED_TEXT.into() }
+}
+
+/// One signed-in socket of an account.
+struct SignedSocket {
+    id: u64,
+    close: Arc<Closer>,
+    caps: Vec<String>,
+    /// Its welcome already said `upgrade_required`: a later root changes nothing for it.
+    told: bool,
+}
+
 /// Open sync sockets, for the per-address and per-account limits (OPS.md §9).
 #[derive(Default)]
 struct Sockets {
     next_id: u64,
     /// Sockets that haven't signed in yet, by client address.
     unsigned: HashMap<String, usize>,
-    /// Signed-in sockets by account, oldest first, each with the way to close it.
-    by_account: HashMap<String, Vec<(u64, Arc<tokio::sync::Notify>)>>,
+    /// Signed-in sockets by account, oldest first, each with the way to close it and the caps its
+    /// hello stated (so an account sealed meanwhile can close the ones below its gate, E2a).
+    by_account: HashMap<String, Vec<SignedSocket>>,
     /// Web tabs' lock generations by device (D-481): the newest a hello said, and the device's
     /// signed-in sockets that said one, with the way to close each. Kept while the server runs (one
     /// entry per device that ever said one).
@@ -276,7 +330,7 @@ impl Shared {
             crate::api_data::principal(conn, token, now, self.session_ttl())
         } else {
             let who = self.authenticate(conn, token, now).map_err(|_| crate::api_data::DataError::Unauthenticated)?;
-            Ok(crate::api_data::Principal::owner(&who.account_id))
+            Ok(crate::api_data::Principal::device(who))
         }
     }
 
@@ -311,7 +365,7 @@ impl Shared {
         }
         let (who, touch) = auth::check_session(conn, token, now, self.session_ttl())
             .map_err(|_| crate::api_data::DataError::Unauthenticated)?;
-        Ok((!touch).then(|| crate::api_data::Principal::owner(&who.account_id)))
+        Ok((!touch).then(|| crate::api_data::Principal::device(who)))
     }
 
     /// Stop the background tasks started with this state ([`router`], [`serve`]), so they drop

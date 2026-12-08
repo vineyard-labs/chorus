@@ -54,6 +54,7 @@ fn replay(c: &rusqlite::Connection, account: &str, mut o: Op, at: i64) -> ingest
 
 fn session(account: &str, at: i64) -> ingest::Session {
     ingest::Session {
+        caps: Vec::new(),
         account_id: account.into(),
         device_id: "phone".into(),
         sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },

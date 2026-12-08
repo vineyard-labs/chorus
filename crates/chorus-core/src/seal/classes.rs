@@ -35,8 +35,10 @@
 //!   (`query_ast.value`, `query_ast.from.name`) match that field at any depth in the tree, because
 //!   the AST nests.
 //!
-//! `card.set` (§4.5) and the key records (§4.8) are in §2.2 but not in the catalogue yet; the card
-//! is recorded in [`SEALED_AHEAD`] so the coordinates of its `card` value can be pinned now.
+//! `card.set` (§4.5) is in §2.2 but not in the catalogue yet; it is recorded in [`SEALED_AHEAD`] so
+//! the coordinates of its `card` value can be pinned now. Stage 1's key records (§4.8: `key.root`,
+//! `key.wrap`, `key.device`, `key.recovery`) are in the catalogue since E2a and wholly plain (§2.2:
+//! structure, whose secrets are already ciphertext), so each top-level field is one plain value.
 //!
 //! Nothing here is IO, clock or randomness: these are tables and pure functions.
 
@@ -790,11 +792,49 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("card.set", "of_id"),
     ("card.set", "color"),
     ("card.set", "avatar_blob"),
+    // §2.2 "new key records (§4.8)": all structure; the secrets inside are already ciphertext
+    // (wraps, wrapped private keys, the wrapped recovery secret) or public (keys, kids, MACs)
+    ("key.root", "epoch"),
+    ("key.root", "kid"),
+    ("key.root", "p"),
+    ("key.root", "exchange_alg"),
+    ("key.root", "exchange_public"),
+    ("key.root", "exchange_private"),
+    ("key.root", "sign_alg"),
+    ("key.root", "sign_public"),
+    ("key.root", "sign_private"),
+    ("key.root", "reason"),
+    ("key.root", "at"),
+    ("key.root", "prev"),
+    ("key.root", "chain"),
+    ("key.root", "self"),
+    ("key.root", "mac"),
+    ("key.root", "wraps"),
+    ("key.root", "roster"),
+    ("key.root", "revoked"),
+    ("key.root", "recovery"),
+    ("key.wrap", "kid"),
+    ("key.wrap", "to"),
+    ("key.wrap", "c"),
+    ("key.device", "device_id"),
+    ("key.device", "epoch"),
+    ("key.device", "seal_alg"),
+    ("key.device", "seal_public"),
+    ("key.device", "link"),
+    ("key.device", "approval"),
+    ("key.device", "mac"),
+    ("key.recovery", "rid"),
+    ("key.recovery", "kind"),
+    ("key.recovery", "alg"),
+    ("key.recovery", "public"),
+    ("key.recovery", "private"),
+    ("key.recovery", "epoch"),
+    ("key.recovery", "mac"),
 ];
 
 /// Kinds ENCRYPTION §2.2 names that the catalogue does not have yet: the card (§4.5). Its single
-/// sealed value is `card` under the card key. The key records of §4.8 are not listed yet: their
-/// payload shape does not exist in the code, so there is nothing to classify.
+/// sealed value is `card` under the card key. Stage 1's key records are in the catalogue (E2a) and
+/// in [`PLAIN_PATHS`]; later stages' records come with their kinds.
 ///
 /// The completeness test checks that these kinds stay out of `CATALOGUE`; the day §4.5's op lands,
 /// the entry moves into [`SEALED`] and the test says so.
@@ -2341,6 +2381,27 @@ mod tests {
             ),
             ("emoji.delete", json!({})),
             ("emoji.restore", json!({})),
+            // §4.8: stage 1's key records, as a device writes them (E2a; values shaped, not real keys)
+            (
+                "key.root",
+                json!({"epoch": 2, "kid": "k".repeat(22), "p": "p".repeat(22), "exchange_alg": "p256",
+                "exchange_public": "X", "exchange_private": "x", "sign_alg": "p256", "sign_public": "G",
+                "sign_private": "g", "reason": "signout", "at": "0000000000aa-0001-00000001", "prev": "w",
+                "chain": {"by": "a", "e": 1, "s": "s"}, "self": {"by": "a", "e": 2, "s": "s"}, "mac": "m",
+                "wraps": [["device:d1", "c"], ["recovery:r1", "c"]], "roster": [["device:d1", "k"], ["recovery:r1", "k"]],
+                "revoked": ["device:d0"],
+                "recovery": [{"rid": "r1", "kind": "code", "alg": "p256", "public": "R", "private": "r", "epoch": 2, "mac": "m"}]}),
+            ),
+            ("key.wrap", json!({"kid": "k", "to": "device:d1", "c": "c"})),
+            (
+                "key.device",
+                json!({"device_id": "d1", "epoch": 2, "seal_alg": "p256", "seal_public": "S", "link": "l",
+                "approval": {"c": "c", "proof": "p"}, "mac": "m"}),
+            ),
+            (
+                "key.recovery",
+                json!({"rid": "r2", "kind": "code", "alg": "p256", "public": "R", "private": "r", "epoch": 2, "mac": "m"}),
+            ),
         ]
     }
 

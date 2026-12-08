@@ -31,6 +31,11 @@ pub struct Session {
     pub account_id: String,
     pub device_id: String,
     pub sample: ClockSample,
+    /// What the device's core stated in its hello (`hello.caps`, ENCRYPTION §9.1). A device whose
+    /// account needs more is below the version gate: every push is refused `upgrade_required`.
+    /// Server-made sessions (`SERVER_DEVICE`, a token) are outside the gate, as they are outside a
+    /// suspension.
+    pub caps: Vec<String>,
 }
 
 pub fn can_access(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<bool> {
@@ -158,6 +163,20 @@ fn accept_op(
             None,
         ));
     }
+    // ENCRYPTION §9.1 (D-487, D-503): a device below its sealed account's version gate writes
+    // nothing. Every push is refused `upgrade_required` (never retried), plain spaces included, in a
+    // restore replay too: after the duplicate check and a suspension's hold, before any other rule
+    // (§4.9 "Algorithm checks" step 0) and before E3's `must_seal`. Server-made ops are outside it.
+    if !by_server && crate::accounts::below_gate(conn, &s.account_id, &s.caps)? {
+        return Ok(refused(
+            &o,
+            crate::perms::WriteDenial::standing_with_code(
+                crate::perms::StandingSite::SealGate,
+                "upgrade_required",
+                chorus_core::sync::UPGRADE_REQUIRED_TEXT,
+            ),
+        ));
+    }
     // History may retain an old shape only inside the bounded restore window (SYNC §7.3).
     // The wire flag alone must not let a fresh write bypass today's value rules.
     let restoring = restore && restore_open(conn, now)?;
@@ -173,6 +192,12 @@ fn accept_op(
         ));
     }
     let preserved = restoring && o.account_id.is_some() && o.occurred_at.is_some();
+    // ENCRYPTION §4.8 (E2a): a key record's own shape, D-504's algorithm checks first (§4.9
+    // "Algorithm checks", steps 1 to 3), before anything reads stored state. Both modes (G0).
+    let key_record = match crate::keys::shape(&o) {
+        Ok(record) => record,
+        Err(denial) => return Ok(refused(&o, denial)),
+    };
     if !preserved && let Some(why) = op::subject_mismatch(&o) {
         return Ok(refused(
             &o,
@@ -200,6 +225,13 @@ fn accept_op(
                 format!("{} not writable", o.scope),
             ),
         ));
+    }
+    // A key record is a device of the owning account's, in its own scope: never the server's or a
+    // token's (§4.8). The op's own device counts in a restore replay too (G1, both modes).
+    let writer =
+        if preserved { o.device_id.clone().unwrap_or_else(|| s.device_id.clone()) } else { s.device_id.clone() };
+    if let Some(denial) = crate::keys::author(&o, &author, &[s.device_id.as_str(), writer.as_str()]) {
+        return Ok(refused(&o, denial));
     }
     // D-003: a person's only member is their writing identity, never an archivable/deletable
     // system member. Check account kind even if this op arrives before the member projection.
@@ -274,6 +306,14 @@ fn accept_op(
     }
     if let Some(why) = foreign_reference(conn, &author, &o)? {
         return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignReference, why)));
+    }
+    // A key record against what the server applied and registered (§4.8: references, `stale_key`,
+    // `conflict`; G5, both modes). Plain fields only.
+    if let Some(record) = &key_record {
+        let push = chorus_core::keys::records::Push { account: &author, device: &writer, replay: preserved };
+        if let Some(denial) = crate::keys::against(conn, record, push)? {
+            return Ok(refused(&o, denial));
+        }
     }
     // a file someone else stored: the device holds the op until it has uploaded the bytes itself
     if !preserved && let Some(why) = unproven_blob(conn, &author, &o)? {
@@ -453,6 +493,8 @@ fn store_and_project(
     o.seq = Some(seq);
     project::take_emoji_renames();
     project::after_insert(conn, o)?;
+    // what an accepted root does beyond its projection: the account's pending Links (E2a)
+    crate::keys::applied(conn, o)?;
     // D-485: a restored emoji whose name a live one holds was stored under the first free `name_2`;
     // the rename goes into the log as the server's own op, so every replica folds the same name
     let mut derived = Vec::new();
@@ -819,6 +861,7 @@ pub fn op_as(
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     let o = make_op(conn, kind, scope, entity, payload, now, user_time)?;
     let s = Session {
+        caps: Vec::new(),
         account_id: account.into(),
         device_id: device.into(),
         sample: ClockSample { server_time: now, mono: None, boot_id: None, offset_ms: 0 },

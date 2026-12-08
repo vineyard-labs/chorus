@@ -7,7 +7,7 @@
 //! csv/<name>.csv   the nine tidy tables (DATA_MODEL §7.1)
 //! blobs/<sha256>   every file the account's own ops point at (checked against its hash)
 //! manifest.json    format 1: account, times, ops {count, sha256}, blobs [{hash, size, mime,
-//!                  filenames}], missing, damaged, csv names
+//!                  filenames}], missing, damaged, csv names, keys_admitted (op ids)
 //! ```
 //!
 //! The zip is streamed to `data/exports/<id>.zip.part` (never held in memory) and renamed when
@@ -490,6 +490,8 @@ pub fn build(
                 "filenames": b.filenames, "file": format!("blobs/{h}")})).collect::<Vec<_>>(),
             "missing": missing,
             "damaged": damaged,
+            // the key records this server admitted: an import admits these and no other (E2a r3)
+            "keys_admitted": crate::keys::admitted_records(reader, account)?,
         });
         let text = serde_json::to_vec_pretty(&manifest)?;
         z.add("manifest.json", &text[..], text.len() as u64, |_| {})?;

@@ -99,6 +99,7 @@ pub fn run(cfg: &Config, counts: Counts) -> anyhow::Result<Seeded> {
     ingest::grant(&conn, &account, &account_scope)?;
     ingest::grant(&conn, &account, &space_scope)?;
     let session = ingest::Session {
+        caps: Vec::new(),
         account_id: account.clone(),
         device_id: device,
         sample: ClockSample { server_time: base, mono: None, boot_id: None, offset_ms: 0 },

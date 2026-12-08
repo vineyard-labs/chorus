@@ -46,8 +46,14 @@ pub const NEEDS_REBUILD_MESSAGE: &str =
 /// polls/votes/tallies/close, posts, lists/buckets, front switches, and prefs; server-scoped
 /// custom emoji and named fronts are not in the pin fixture). Bump [`PROJECTION_VERSION`] and
 /// update this constant together whenever projection rules change for the same op log.
+///
+/// Re-pinned at version 1 when E2a merged (2026-12-08): the digest moved only because the five key
+/// tables (`key_root` … `key_recovery`) joined [`DERIVED`]; hashed without them it is the old pin
+/// exactly. No bump: those tables are empty for every log an older build stored (migration
+/// `0040_key_root` writes the admission line, so a `key.*` op stored before it never projects), so an
+/// upgraded database already equals its rebuild and a bump would only cost every install a rebuild.
 #[cfg(test)]
-const PROJECTION_GOLDEN_PIN: (u32, &str) = (1, "180579e3c498bf42272b9b2b2e2f8bd834a75190505420c33e043f35201994f9");
+const PROJECTION_GOLDEN_PIN: (u32, &str) = (1, "7a9e3f88da5e91b089db016792531f4829258878feda6910f7dd043600ab452c");
 
 /// Read the stored projection-rules version from `server_meta` (`0` when absent).
 pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -1403,6 +1409,8 @@ fn winner_of<'a>(ops: &'a [Op], kind: &str) -> Option<&'a Op> {
 fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let p = |k: &str| o.payload.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match o.kind.as_str() {
+        // ENCRYPTION §4.8 (E2a): one writer of the key tables, tolerant of rows stored unchecked
+        "key.root" | "key.wrap" | "key.device" | "key.recovery" => crate::keys::project(conn, o),
         "message.pin" | "message.unpin" => entity(conn, "message", o.entity().unwrap_or("")),
         "follow.request" | "follow.accept" | "follow.end" | "follow.set_ceiling" | "follow.set_prefs" => {
             entity(conn, "follow", o.entity().unwrap_or(""))?;
@@ -1885,6 +1893,13 @@ pub(crate) const DERIVED: &[&str] = &[
     "stage",
     "pref",
     "custom_emoji",
+    // E2a (ENCRYPTION §4.8): the projections of `key.root`, `key.wrap`, `key.device`, `key.recovery`.
+    // `device_link` and `account.sealed_at`/`needs` are not projections (data_locations).
+    "key_root",
+    "key_roster",
+    "key_wrap",
+    "key_device",
+    "key_recovery",
 ];
 
 /// Secondary indexes on derived tables that projecting never reads through (only the read APIs
@@ -2423,6 +2438,8 @@ fn rebuild_on(
         }
         tx.execute(&format!("DELETE FROM {t}"), [])?;
     }
+    // E2a: the accounts' sealed state is replayed from their roots, not copied (ENCRYPTION §9.1)
+    crate::accounts::reset_sealed(tx)?;
     time("(clear)", t.elapsed());
     // message_fts keeps its own copy of the text (not external content), so 'delete-all' doesn't
     // apply to it, and a DELETE takes it apart row by row (3 s at 1M ops): make it anew instead
@@ -2651,6 +2668,34 @@ fn rebuild_on(
 mod tests {
     use super::*;
 
+    /// Trap 4 of E2a's plan: a `Special` kind with no arm in [`special`] falls to `_ => Ok(())` and
+    /// projects nothing, silently. Every `Action::Special` kind of the catalogue is named by an arm
+    /// of `special` (scanned from this file, so a new kind fails here until it has one).
+    #[test]
+    fn every_special_kind_has_an_arm() {
+        let src = include_str!("project.rs");
+        let start = src.find("fn special(conn: &Connection, o: &Op)").expect("special() exists");
+        let end = start
+            + src[start..]
+                .find(
+                    "
+        _ => Ok(()),",
+                )
+                .expect("special()'s catch-all");
+        let arms: Vec<&str> = src[start..end]
+            .lines()
+            .filter(|l| l.starts_with("        \""))
+            .flat_map(|l| l.split("=>").next().unwrap_or("").split('|'))
+            .map(|k| k.trim().trim_matches('"'))
+            .collect();
+        let missing: Vec<&str> = op::CATALOGUE
+            .iter()
+            .filter(|k| k.action == Action::Special && !arms.contains(&k.kind))
+            .map(|k| k.kind)
+            .collect();
+        assert!(missing.is_empty(), "Special kinds with no arm in project::special: {missing:?}");
+    }
+
     /// ACCESS-0 (Opus r3 finding L2, r4 finding N-a): `rebuild_swap` skips `server_meta` because the
     /// fresh file's migrate legitimately *adds* the D-448 generation token, and the rebuild rotates
     /// its value. Skipping it also hid a real loss of `epoch`, `purge_generation`, `instance_id` and
@@ -2771,6 +2816,7 @@ mod tests {
                 account_id: acct.clone(),
                 device_id: ingest::SERVER_DEVICE.into(),
                 sample: chorus_core::time::ClockSample { server_time: ts, mono: None, boot_id: None, offset_ms: 0 },
+                caps: Vec::new(),
             };
             let (ack, accepted) = ingest::accept(&c, &s, op, ts, false).unwrap();
             assert!(accepted.is_some(), "golden op {kind} rejected: {:?}", ack.error);

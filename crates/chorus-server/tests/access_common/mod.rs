@@ -211,6 +211,7 @@ pub fn make_op(
 
 pub fn make_session(account_id: &str, device_id: &str, server_time: i64, offset_ms: i64) -> ingest::Session {
     ingest::Session {
+        caps: Vec::new(),
         account_id: account_id.into(),
         device_id: device_id.into(),
         sample: ClockSample { server_time, mono: None, boot_id: None, offset_ms },
@@ -396,6 +397,17 @@ pub struct RefLog {
     pub purged: BTreeMap<String, PurgeFact>,
     pub follower_front_views: Vec<FollowerFrontViewFact>,
     pub restore_windows: Vec<(i64, i64)>,
+    /// E2a: devices and their seal registrations, as the server's `device` table has them.
+    pub devices: BTreeMap<String, chorus_core::access::reference::DeviceFact>,
+    /// E2a r3: the server's key-record admission line ([`key_admission_line`]).
+    pub key_records_after_seq: Option<i64>,
+}
+
+/// The server's key-record admission line as the reference's `Facts` states it: what migration 0040
+/// wrote to `server_meta`, and `i64::MAX` (admits nothing) where it wrote nothing, as `keys::admitted`.
+pub fn key_admission_line(conn: &Connection) -> Option<i64> {
+    let line = db::meta(conn, chorus_server::keys::ADMITTED_AFTER).unwrap();
+    Some(line.map_or(i64::MAX, |l| l.parse().unwrap()))
 }
 
 impl RefLog {
@@ -407,6 +419,8 @@ impl RefLog {
             purged: self.purged.clone(),
             follower_front_views: self.follower_front_views.clone(),
             restore_windows: self.restore_windows.clone(),
+            devices: self.devices.clone(),
+            key_records_after_seq: self.key_records_after_seq,
         }
     }
 

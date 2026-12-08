@@ -245,6 +245,11 @@ pub enum Frame {
         /// (`stale_tab`). `None` (Android, one process): not fenced.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fence: Option<u64>,
+        /// What this device's core can read and write (ENCRYPTION §9.1, D-178, D-185): `seal1`
+        /// ([`CAP_SEAL1`]) once it opens and makes envelopes v1; track I adds its own. The server
+        /// compares it with what the device's account needs ([`gates_met`]). Empty: nothing.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        caps: Vec<String>,
     },
     Welcome {
         server_time: i64,
@@ -401,6 +406,20 @@ fn pending_page(
         Egress::Unsigned => store.pending(skip, limit, restore).into_iter().map(Record::Unsigned).collect(),
         Egress::Records => store.pending_record_page(skip, limit, restore),
     }
+}
+
+/// The capability of a core that opens and makes envelopes v1 (ENCRYPTION §9.1): what a sealed
+/// account's devices must state in `hello.caps` to write, and to be sent ops holding envelopes.
+pub const CAP_SEAL1: &str = "seal1";
+
+/// The text of an `upgrade_required` refusal (ENCRYPTION §9.1: what today's clients show in Sync
+/// issues). One text, so the server and the access reference say the same.
+pub const UPGRADE_REQUIRED_TEXT: &str = "Update Chorus to keep syncing this chat";
+
+/// Whether a device stating `caps` meets every capability `needs` names (`needs ⊆ caps`, §9.1):
+/// the one answer to "is this device below its account's gate". Exact names, no ordering.
+pub fn gates_met<C: AsRef<str>, N: AsRef<str>>(caps: &[C], needs: &[N]) -> bool {
+    needs.iter().all(|n| caps.iter().any(|c| c.as_ref() == n.as_ref()))
 }
 
 /// The one `welcome.read_only` value: `"upgrade_required"` wins over `"suspended"` when both apply,
@@ -927,6 +946,9 @@ pub struct ClientEngine {
     pub window: Option<i64>,
     /// The lock generation the hello carries (a web tab, D-481); `None`: not fenced.
     pub fence: Option<u64>,
+    /// The capabilities the hello states (`hello.caps`, ENCRYPTION §9.1): what the host sets. No
+    /// host sets [`CAP_SEAL1`] before its sealing build (E2c, E2d).
+    pub caps: Vec<String>,
     /// Ops the server asked to get again later (slow mode, D-076): op id → device time (ms) it
     /// may be sent again. [`ClientEngine::pump`] skips them until then; `now` is the device
     /// time of the latest event, set by the caller (`Replica::on_frame`, `tick`, `create`).
@@ -973,6 +995,7 @@ impl ClientEngine {
             deferred: BTreeSet::new(),
             window: None,
             fence: None,
+            caps: Vec::new(),
             held: BTreeMap::new(),
             blocked_pending: BTreeMap::new(),
             creators: Creators::default(),
@@ -1014,6 +1037,7 @@ impl ClientEngine {
             outbox: store.outbox_len(),
             window: self.window,
             fence: self.fence,
+            caps: self.caps.clone(),
         }
     }
 
@@ -4116,6 +4140,14 @@ mod tests {
         assert_eq!(read_only_value(true, true), Some("upgrade_required"), "the upgrade wins");
         assert_eq!(read_only_value(true, false), Some("upgrade_required"));
 
+        // ENCRYPTION §9.1: needs ⊆ caps, exact names
+        let none: [&str; 0] = [];
+        assert!(gates_met(&none, &none), "a plain account needs nothing");
+        assert!(gates_met(&["seal1"], &none));
+        assert!(!gates_met(&none, &[CAP_SEAL1]), "a device that states nothing is below a sealed account's gate");
+        assert!(gates_met(&["ident2", "seal1"], &[CAP_SEAL1]));
+        assert!(!gates_met(&["Seal1", "seal"], &[CAP_SEAL1]), "names compare exactly");
+
         let mut store = MemStore::default();
         let mut engine = live(&mut store);
         assert_eq!(engine.read_only(), None, "a normal welcome allows writes");
@@ -5014,6 +5046,28 @@ mod tests {
         let kept: BTreeSet<String> = store.ops.keys().cloned().collect();
         assert_eq!(kept, BTreeSet::from([new.id, channel.id, pending.id]));
         assert_eq!(store.removed, BTreeSet::from([old.id]));
+    }
+
+    /// ENCRYPTION §9.1: `hello.caps` is what the host sets, left out when empty (as `fence`), and a
+    /// hello without it (every client before E2c) reads as stating nothing.
+    #[test]
+    fn hello_states_the_caps_its_host_sets() {
+        let mut store = MemStore::default();
+        let mut engine = ClientEngine::new("d");
+        let reading = || ClockReading { wall: 0, mono: None, boot_id: None };
+        let plain = serde_json::to_value(engine.on_connect(&mut store, reading(), "t")).unwrap();
+        assert!(plain.get("caps").is_none(), "no caps, no field: {plain}");
+        engine.caps = vec![CAP_SEAL1.to_string()];
+        let hello = engine.on_connect(&mut store, reading(), "t");
+        assert!(matches!(&hello, Frame::Hello { caps, .. } if caps == &[CAP_SEAL1.to_string()]));
+        let json = serde_json::to_value(&hello).unwrap();
+        assert_eq!(json["caps"], serde_json::json!(["seal1"]));
+        let mut old = json.clone();
+        old.as_object_mut().unwrap().remove("caps");
+        let read: Frame = serde_json::from_value(old).unwrap();
+        assert!(matches!(read, Frame::Hello { caps, .. } if caps.is_empty()));
+        let back: Frame = serde_json::from_value(json).unwrap();
+        assert_eq!(back, hello);
     }
 
     #[test]

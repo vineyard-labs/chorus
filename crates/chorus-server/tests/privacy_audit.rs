@@ -70,6 +70,7 @@ impl World {
             received_at: None,
         };
         let s = ingest::Session {
+            caps: Vec::new(),
             account_id: who.into(),
             device_id: "dev".into(),
             sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
@@ -680,6 +681,7 @@ fn a23_an_open_restore_window_still_refuses_cross_account_writes() {
         received_at: Some(NOW),
     };
     let s = ingest::Session {
+        caps: Vec::new(),
         account_id: w.mallory.clone(),
         device_id: "dev".into(),
         sample: ClockSample { server_time: NOW, mono: None, boot_id: None, offset_ms: 0 },
@@ -1117,4 +1119,164 @@ fn a31_another_account_cannot_take_tick_see_or_be_given_our_handover() {
     for o in ops.iter().filter(|o| !o.kind.starts_with("space.")) {
         assert!(!chorus_server::visibility::op_visible_to(&w.c, &w.mallory, o).unwrap(), "{} reached Mallory", o.kind);
     }
+}
+
+/// Every text and blob value of every table, for the key-record scans (a32).
+fn every_stored_value(c: &Connection) -> Vec<Vec<u8>> {
+    let tables: Vec<String> = c
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut out = Vec::new();
+    for t in tables {
+        let mut st = c.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
+        let n = st.column_count();
+        let mut rows = st.query([]).unwrap();
+        while let Some(r) = rows.next().unwrap() {
+            for i in 0..n {
+                match r.get_ref(i).unwrap() {
+                    rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => out.push(b.to_vec()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+/// ENCRYPTION §11.3 a32 (E2a): no root, exchange-private or signing secret, nor the account-private
+/// key, keyring key or recovery secret, is readable from the server's data. A device's setup root
+/// made with real wraps (ECIES to the device's seal key and the code key, the private halves under
+/// the keyring key) is stored and projected, and every stored value of every table is scanned for
+/// the test's own secrets in every spelling the server could hold (bytes, base64url, hex).
+#[test]
+fn a32_no_root_or_private_key_is_readable_from_the_servers_data() {
+    use chorus_core::keys::code::kid_public;
+    use chorus_core::keys::crypto::{self, Label, WrapFor};
+    use chorus_core::seal::enc::b64;
+    let w = World::new();
+    let secret = |n: u8| crypto::secret_from_scalar(&[n; 32]).unwrap();
+    let (seal, exchange, sign, code, ephemeral) = (secret(8), secret(5), secret(6), secret(9), secret(7));
+    let seal_spki = crypto::spki(&seal.public_key());
+    w.c.execute(
+        "INSERT INTO device (id, account_id, short_id, name, platform, public_key, created_at, seal_key, seal_alg, seal_sig)
+         VALUES ('dev', ?1, 'dev', 'd', 'web', 'k', 0, ?2, 'p256', 'sig')",
+        params![w.alice, b64(&seal_spki)],
+    )
+    .unwrap();
+    let root_key = [0x5au8; 32];
+    let ring = crypto::hkdf(&root_key, Label::Keyring);
+    let private = crypto::hkdf(&root_key, Label::AccountPrivate);
+    let code_secret = [0x3cu8; 32];
+    let f = WrapFor { what: "root", to: "x", context: &[] };
+    let nonce = [1u8; 12];
+    let to_device = crypto::ecies_wrap(&ephemeral, &seal.public_key(), &nonce, &root_key, f).unwrap();
+    let to_code = crypto::ecies_wrap(&ephemeral, &code.public_key(), &nonce, &root_key, f).unwrap();
+    let exchange_private = crypto::wrap(&ring, &nonce, &crypto::pkcs8(&exchange), f).unwrap();
+    let sign_private = crypto::wrap(&ring, &nonce, &crypto::pkcs8(&sign), f).unwrap();
+    let recovery = chorus_core::keys::recovery::RecoverySecret {
+        account: &w.alice,
+        anchor_epoch: 1,
+        sign_spki: &crypto::spki(&sign.public_key()),
+        private_pkcs8: &crypto::pkcs8(&code),
+    };
+    let code_private = crypto::wrap(&code_secret, &nonce, &recovery.encode().unwrap(), f).unwrap();
+    let code_spki = crypto::spki(&code.public_key());
+    let root = json!({
+        "epoch": 1, "kid": crypto::kid_secret(&root_key), "p": crypto::kid_secret(&private),
+        "exchange_alg": "p256", "exchange_public": b64(&crypto::spki(&exchange.public_key())), "exchange_private": b64(&exchange_private),
+        "sign_alg": "p256", "sign_public": b64(&crypto::spki(&sign.public_key())), "sign_private": b64(&sign_private),
+        "reason": "setup", "at": "019a1b2c3d4e-0007-00000001", "prev": null, "chain": null,
+        "self": {"by": w.alice, "e": 1, "s": "A".repeat(86)}, "mac": "A".repeat(43),
+        "wraps": [["device:dev", b64(&to_device)], ["recovery:r1", b64(&to_code)]],
+        "roster": [["device:dev", kid_public(&seal_spki).unwrap()], ["recovery:r1", kid_public(&code_spki).unwrap()]],
+        "revoked": [],
+        "recovery": [{"rid": "r1", "kind": "code", "alg": "p256", "public": b64(&code_spki),
+                      "private": b64(&code_private), "epoch": 1, "mac": "A".repeat(43)}],
+    });
+    assert_eq!(w.push(&w.alice.clone(), "key.root", &w.id(), root), None, "the setup root is accepted");
+    let rows: i64 = w.c.query_row("SELECT count(*) FROM key_root", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 1, "and projected");
+    let mut secrets: Vec<(String, Vec<u8>)> = vec![
+        ("the root key".into(), root_key.to_vec()),
+        ("the keyring key".into(), ring.to_vec()),
+        ("the account-private key".into(), private.to_vec()),
+        ("the code's secret".into(), code_secret.to_vec()),
+    ];
+    for (name, key) in [("exchange", &exchange), ("signing", &sign), ("code key", &code), ("seal", &seal)] {
+        secrets.push((format!("the {name} private key (PKCS#8)"), crypto::pkcs8(key)));
+        secrets.push((format!("the {name} private scalar"), key.to_bytes().to_vec()));
+    }
+    let stored = every_stored_value(&w.c);
+    for (name, bytes) in &secrets {
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        for spelling in [bytes.clone(), b64(bytes).into_bytes(), hex.into_bytes()] {
+            assert!(
+                !stored.iter().any(|v| v.windows(spelling.len()).any(|w| w == spelling.as_slice())),
+                "{name} is readable from the server's data"
+            );
+        }
+    }
+    // the wrap the server keeps (in the root op) opens only with the test's own seal key
+    let wrap: String = w
+        .c
+        .query_row("SELECT json_extract(payload, '$.wraps[0][1]') FROM op WHERE kind = 'key.root'", [], |r| r.get(0))
+        .unwrap();
+    let opened = crypto::ecies_unwrap(&seal, &chorus_core::seal::enc::unb64(&wrap, "c").unwrap(), f).unwrap();
+    assert_eq!(opened, root_key);
+}
+
+/// ENCRYPTION §11.3 a37 (E2a, §9.1): a device without `seal1` of a sealed account receives no op
+/// holding an envelope (per op, page and digest) and can't push, its own scope or any other.
+#[test]
+fn a37_a_device_without_seal1_receives_no_envelope_and_pushes_nothing() {
+    use chorus_server::visibility::{self, Reader};
+    let w = World::new();
+    chorus_server::accounts::mark_sealed(&w.c, &w.alice, 1).unwrap();
+    let alice = w.alice.clone();
+    let member = w.id();
+    // nothing can push an envelope before E3: straight into the log
+    let mut o = Op {
+        id: new_id(NOW as u64, [77; 10]),
+        kind: "member.create".into(),
+        v: 1,
+        scope: format!("account:{alice}"),
+        entity_id: Some(member),
+        hlc: Hlc::new(NOW as u64, 0, 1),
+        device_at: NOW,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"name": {"$s": 1, "k": "AAAAAAAAAAAAAAAAAAAAAA", "n": "AAAAAAAAAAAAAAAA", "c": "AAAA"}}),
+        seq: None,
+        account_id: Some(alice.clone()),
+        device_id: Some("dev".into()),
+        occurred_at: Some(NOW),
+        received_at: Some(NOW),
+    };
+    o.seq = Some(chorus_server::oplog::insert(&w.c, &o, false, true).unwrap());
+    let gated = Reader { account: &alice, gated: true };
+    assert!(visibility::receives(&w.c, Reader::capable(&alice), &o).unwrap(), "the capable device gets it");
+    assert!(!visibility::receives(&w.c, gated, &o).unwrap(), "the gated device does not");
+    let scope = format!("account:{alice}");
+    let full = visibility::visible_digest_in(&w.c, &alice, &scope, None).unwrap();
+    let filtered = visibility::visible_digest_for(&w.c, gated, &scope, None).unwrap();
+    assert_eq!(full.count, filtered.count + 1, "its digest leaves the envelope out");
+    // the World's sessions state no caps: every push is refused, its own scope and a space alike
+    let refused = w.push(&alice, "member.create", &w.id(), json!({"name": "plain"})).unwrap();
+    assert!(refused.starts_with("upgrade_required"), "{refused}");
+    let space = w.id();
+    ingest::grant(&w.c, &alice, &format!("space:{space}")).unwrap();
+    let refused = w
+        .push_in(&alice, &format!("space:{space}"), "space.create", &space, json!({"kind": "shared", "name": "s"}))
+        .unwrap();
+    assert!(refused.starts_with("upgrade_required"), "{refused}");
+    // a plain account's device stating nothing is not gated
+    assert_eq!(w.push(&w.bob.clone(), "member.create", &w.id(), json!({"name": "Bo"})), None);
 }

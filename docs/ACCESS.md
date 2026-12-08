@@ -228,12 +228,16 @@ channel of another space is refused "in another space", as the reference's
 | `RelationshipTarget` | standing G0 | `profiles::relationship_write_allowed` | `check_relationship_target` |
 | `HandleConflict` | standing G0 | `handles::refused` (collision and `valid_claim`) | `check_handle_conflict` (both, since round 10; one text, `handles::INVALID_CLAIM`) |
 | `ForeignReference` | standing G0 | `ingest::foreign_reference` | `check_account_entity_refs` (relationship `type_id` since round 10) |
+| `KeyShape` | standing G0 | `keys::shape` (E2a: a key record's shape, D-504's algorithm checks first) | `g0_write_shape` `key_shape` (the same core `keys::records::shape`) |
 | `ScopeWritable` | standing G1 | `can_write`/`can_access` | `g1_write_standing` |
 | `ServerOnlyFollow` | standing G1 | `follow.request`/`set_prefs` from a device | `g1_write_standing` |
 | `ServerOnlyTally` | standing G1 | a poll tally from a device | `g1_write_standing` |
+| `SealGate` | standing G1 | `accounts::below_gate` in `ingest::accept_op`, first after a suspension's hold (ENCRYPTION §9.1, D-487, D-503) | `g1_seal_gate`, top of `eval_write` |
+| `KeyAuthor` | standing G1 | `keys::author` (a key record from the server, a token, or another scope) | `g1_write_standing` `key_author` (core `keys::records::author`) |
 | `ForeignScope` | standing G5 | `ingest::foreign_scope` (raw in a replay) | `check_foreign_scope` |
 | `ForeignSpace` | standing G5 | `perms::foreign_space` via `replay_refusal` (raw in a replay) | `g5_replay_checks` `check_foreign_space` |
 | `ReferPrivate` | standing G5 | `perms::replay_refusal` | `g5_replay_checks` `refer_private` |
+| `KeyReference`, `KeyStale`, `KeyConflict` | standing G5 | `keys::against` (a name not the account's or not live, a record against the registered seal key; `stale_key`; `conflict`) | `g5_keys` (core `keys::records::against` over `World::keys`, folded from the log's admitted key records (`Facts::key_records_after_seq`) and `Facts::devices`) |
 | `SubjectMismatch` | live | `op::subject_mismatch` | `g0_write_shape`, `!preserved` |
 | `SelfMember` | live | D-003 self member | `d003_self_member`, `!preserved` |
 | `ForeignItem` | live | `ingest::foreign_item` | `check_foreign_item_owner`, `!preserved` |
@@ -333,6 +337,21 @@ G0 reads the payload and the op's own scope; it never looks at a message or chan
   marks and the device's own prefs (D-185); `SERVER_DEVICE`-only kinds (`*.poll_tally`,
   `follow.request`, `follow.set_prefs`); the `server` scope only for `is_admin`; the op's scope must
   be writable and accessible to the session (`can_write`, `can_access`).
+- The `seal1` version gate (ENCRYPTION §9.1, D-487, D-503; E2a): a device of a sealed account whose
+  `hello.caps` lacks what `account.needs` names writes **nothing** — every push is refused
+  `upgrade_required` (`retry: false`), plain spaces, read marks and its own prefs included (no
+  `identN`-style exceptions), and in a restore replay too (a standing site, `SealGate`, unlike the
+  identity gate's replay pass). It is asked first, right after the duplicate check and a
+  suspension's hold, before any shape check (ENCRYPTION §4.9 "Algorithm checks" step 0); the
+  reference asks it at the top of `eval_write` (`g1_seal_gate`, `Principal::Device { caps }`, the
+  account sealed once `World::keys` holds a root). A REST write (stored as the server's op, so
+  ingest can't see who asked) is judged by the caps of the device's latest hello (`device.caps`)
+  through `accounts::write_bar`, the one answer every route and the upload admission ask;
+  `tests/version_gate.rs` lists every mutating route with what it answers, and why the few outside
+  the gate are (`PUT /devices/seal-key`, signing a device out, revoking a token, exports).
+- Stage 1's key records (E2a): a device of the owning account in its own scope, never the server or a
+  token (`KeyAuthor`); their shape is G0 (`KeyShape`) and their references to applied state G5
+  (`KeyReference`, `KeyStale`, `KeyConflict`), all through core's `keys::records`.
 
 ### 2.6 G2 Reach — in the place, with `view` on the root
 
@@ -542,6 +561,8 @@ shows parts' posts only on its own devices (D-452). Feeds, lists, relationships,
 | Rule | Decision | Gate | W |
 | --- | --- | --- | --- |
 | Internal, shared and DM spaces; messages sent as members | D-006 | G2 | |
+| The `seal1` version gate: a sealed account's device below it writes nothing (every push, plain spaces, read marks and own prefs included; live and in a restore replay) and is sent no op holding an envelope (a device filter beside `read::receives`, §4.1, not an access rule) | D-487, D-503 (ENCRYPTION §9.1) | G1 (`SealGate`) | |
+| Stage 1's key records: shape, a device of the owning account, references to its applied state | ENCRYPTION §4.8, D-504 | G0, G1, G5 (`Key*`) | |
 | Asides only the sending system sees | D-010, D-160 | item rule; G8 `aside` | |
 | Chosen-member audience on a message | D-010, D-265 | item rule (account; `find` audience) | W (`see_messages`) |
 | Roles, channel and space overrides | D-047, D-160 | G2, G8 | W (channel over space) |
@@ -735,6 +756,14 @@ Every name in the right column exists on D3 merge `d859c6f6`:
 | Item visibility, leaf or ancestor | `item::sql`, `item::ok` | `visibility::PUBLIC_MESSAGE_SQL`, `visible_message_sql`, `history_sql`, `history_cutoff`; `CurrentView`'s `audience`, `cutoff` |
 | Read a message, channel, space, attachment, blob | `read::message_sql`, `channel_sql`, `space_sql`, `attachment_sql`, `blob::can_read` | `messages::readable`, `visibility::channel_visible`, `visible_attachment_sql`, `CurrentView::message`/`channel_visible`, `blobs::can_read`, `receipts::eligible_space`, `app/typing::channel` |
 | Does this op reach this reader? | `read::receives` (Rust, per op) and `read::receives_sql` (batched): one rule, two forms | `visibility::op_recipients` with `Chains`, `op_visible_to`, `visible_page`, `visible_digest_in`, `filtered_digest` |
+
+The version gate (ENCRYPTION §9.1, E2a) is **not an access rule**: it is a filter on the reading
+*device*, applied beside the access answer. Today `visibility::Reader { account, gated }` carries it
+and `visibility::receives(conn, reader, op)` = `gate_passes(reader, op)` (no op holding an envelope,
+core `seal::op::holds_envelope`, for a gated reader) and `op_visible_to`; every sync reader (per-op
+delivery, pages, digests, the fan-out and its two memos, the backfill) takes a `Reader`. When
+`read::receives` lands it keeps the account-level answer and the `Reader` keeps the device filter,
+one call per site.
 | Chat closed, kept, who may speak? | `identity::policy(conn, account, channel, now)` (§4.3) | `identity_load::chat_policy`, `chat_policy_after`, `perms::kept_answer`, `private_chat`, `attribution`, `chat_target` |
 | Chain state | `state::of` | `perms::read_only` |
 | May this write be accepted? | `write::judge(conn, session, op, mode, now)` | `perms::write_decision`, `foreign_space`, `special_denied`, `visibility::related_write_allowed`, `channel_accessible`, `message_accessible`, `polls::vote_denied`, `close_denied`, `nudge_denied`, the access parts of `ingest::accept` |
@@ -1331,7 +1360,7 @@ reasons).
 - **Every refusal names its class.** `WriteDenial::standing(StandingSite::…)` or
   `WriteDenial::live(LiveSite::…)`; the struct is sealed, the old `forbidden`/`read_only`/`with_code`
   constructors are gone, and the §6.5 scan fails on them, on a literal and on a bare
-  `AckResult::err` (planted bypasses for both). 24 sites: 12 standing (G0 6, G1 3, G5 3), 12 live
+  `AckResult::err` (planted bypasses for both). 30 sites: 18 standing (G0 7, G1 5, G5 6), 12 live
   (§2.2's table). The replay table iterates the registry (one row per site at least; the handle
   site has two, the nudge four) and compares each with `judge_write(..., Mode::Replay)` exactly.
 - **The reference gained two standing G0 rules the server already had**: a handle claim's shape

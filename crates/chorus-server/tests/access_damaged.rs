@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use access_common::{
-    BASE_TIME_MS, DriftTracker, RefLog, ServerEnv, collect_exported_op_ids, db_op, det_id, http_blob_get, make_op,
-    make_session, seed_account, with_savepoint,
+    BASE_TIME_MS, DriftTracker, RefLog, ServerEnv, collect_exported_op_ids, db_op, det_id, http_blob_get,
+    key_admission_line, make_op, make_session, seed_account, with_savepoint,
 };
 use chorus_core::access::reference::{
     AccountRecord, Action, BlobFact, Decision, ErasedKind, Mode, Object, Principal, PurgeFact, Subject, World, can,
@@ -92,7 +92,7 @@ impl FixtureWorld {
             (a.0, a.1, b.0, b.1, c.0, c.1, d.0, d.1)
         });
 
-        let mut reflog = RefLog::default();
+        let mut reflog = RefLog { key_records_after_seq: db_op(&env, key_admission_line), ..Default::default() };
         for (id, kind, is_admin) in [
             (&alpha, "system", true),
             (&bravo, "person", false),
@@ -1624,7 +1624,12 @@ fn every_hold_site_answers_live_only() {
 
 /// The server's live answer (code, text, retry) for `op` by `who`, inside a savepoint.
 fn live_answer(w: &FixtureWorld, who: &str, op: &Op, now: i64) -> (String, String, bool) {
-    let dev = w.dev_for(who).to_string();
+    live_answer_as(w, who, w.dev_for(who), op, now)
+}
+
+/// [`live_answer`] pushed by `dev` (a server-only rule's row pushes as `"server"`).
+fn live_answer_as(w: &FixtureWorld, who: &str, dev: &str, op: &Op, now: i64) -> (String, String, bool) {
+    let dev = dev.to_string();
     let ack = db_op(&w.env, |conn| {
         let s = make_session(who, &dev, now, 0);
         with_savepoint(conn, "r9live", || ingest::accept(conn, &s, op.clone(), now, false).unwrap().0)
@@ -1644,9 +1649,25 @@ fn replay_answer(
     op: &Op,
     now: i64,
 ) -> ((String, String, bool), (String, String, bool), bool) {
-    let dev = w.dev_for(who).to_string();
+    replay_answer_as(w, who, w.dev_for(who), op, now)
+}
+
+/// [`replay_answer`] pushed by `dev`.
+fn replay_answer_as(
+    w: &FixtureWorld,
+    who: &str,
+    dev: &str,
+    op: &Op,
+    now: i64,
+) -> ((String, String, bool), (String, String, bool), bool) {
+    let dev = dev.to_string();
     let world = w.world();
-    let reference = judge_write(&world, &Subject::owner(who, false), op, Mode::Replay, now);
+    // the server's session states no caps (`make_session`); the reference's device says the same
+    let mut subject = Subject::owner(who, false);
+    if let Principal::Device { caps, .. } = &mut subject.principal {
+        caps.clear();
+    }
+    let reference = judge_write(&world, &subject, op, Mode::Replay, now);
     let reference = match reference.decision {
         Decision::Pending { code, text, .. } => (code, text, true),
         Decision::Deny { code, text, .. } => (code, text, false),
@@ -1738,6 +1759,8 @@ struct RefusalRow {
     live: (String, String, bool),
     drift: Option<(&'static str, &'static str)>,
     owner_question: Option<&'static str>,
+    /// The pushing device when it is not `who`'s own (`"server"` for a server-only rule, E2a).
+    device: Option<&'static str>,
 }
 
 /// Review r8 (Kimi) high 1 widened, review r9 (Kimi) medium 3, `ACCESS.md` §2.2: every **classified
@@ -1880,6 +1903,69 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     let (e_restore, e_vote, e_nudge1, e_nudge2) = (w.next_id(939), w.next_id(940), w.next_id(941), w.next_id(942));
     let (e_nudge3, e_nudge4, e_emoji) = (w.next_id(943), w.next_id(944), w.next_id(945));
     let (e_item, e_handle, e_handle_shape) = (w.next_id(946), w.next_id(947), w.next_id(931));
+    // E2a (ENCRYPTION §4.8): Charlie's key records, from the D-504 fixture's base records
+    let sc_c = format!("account:{c}");
+    let (e_kshape, e_kauthor, e_kref, e_kstale, e_kconflict) =
+        (w.next_id(960), w.next_id(961), w.next_id(962), w.next_id(963), w.next_id(964));
+    let alg: Value = serde_json::from_str(include_str!("../../../fixtures/keys/alg.json")).unwrap();
+    let mut root1 = alg["bases"]["key.root"].clone();
+    root1["self"]["by"] = json!(c);
+    let mut root2 = root1.clone();
+    // named by a real device of another account: a replay takes one the server has no row for on trust
+    let (a_acc, a_dev) = (w.alpha.clone(), w.dev_alpha.clone());
+    let root_foreign = {
+        let mut r = root1.clone();
+        r["wraps"] = json!([[format!("device:{a_dev}"), r["wraps"][0][1]]]);
+        r["roster"] = json!([[format!("device:{a_dev}"), r["roster"][0][1]]]);
+        r["recovery"] = json!([]);
+        r
+    };
+    w.reflog.devices.insert(
+        a_dev.clone(),
+        chorus_core::access::reference::DeviceFact { account_id: a_acc, active: true, seal_alg: None, seal_key: None },
+    );
+    root2["epoch"] = json!(2);
+    root2["reason"] = json!("signout");
+    root2["prev"] = json!("A".repeat(80));
+    root2["chain"] = json!({"by": c, "e": 1, "s": "A".repeat(86)});
+    root2["self"]["e"] = json!(2);
+    root2["recovery"][0]["epoch"] = json!(2);
+    let bad_wrap = json!({"kid": "A".repeat(22), "to": "nobody", "c": "A"});
+    // ENCRYPTION §9.1: Delta's account is sealed (its device registered a seal key, a root applied),
+    // and Delta's sessions here state no caps: below the gate
+    let d = w.delta.clone();
+    let dev_d = w.dev_delta.clone();
+    let delta_seal = alg["registered"]["seal_key"].as_str().unwrap().to_string();
+    db_op(&w.env, |conn| {
+        conn.execute(
+            "UPDATE device SET seal_key = ?2, seal_alg = 'p256', seal_sig = 'sig' WHERE id = ?1",
+            params![dev_d, delta_seal],
+        )
+        .unwrap();
+    });
+    w.reflog.devices.insert(
+        dev_d.clone(),
+        chorus_core::access::reference::DeviceFact {
+            account_id: d.clone(),
+            active: true,
+            seal_alg: Some("p256".into()),
+            seal_key: Some(delta_seal.clone()),
+        },
+    );
+    let mut delta_root = root1.clone();
+    delta_root["self"]["by"] = json!(d);
+    delta_root["wraps"][0][0] = json!(format!("device:{dev_d}"));
+    delta_root["roster"][0][0] = json!(format!("device:{dev_d}"));
+    if format!("device:{dev_d}").as_str() > "recovery:r1" {
+        let wraps = delta_root["wraps"].as_array().unwrap().clone();
+        let roster = delta_root["roster"].as_array().unwrap().clone();
+        delta_root["wraps"] = json!([wraps[1], wraps[0]]);
+        delta_root["roster"] = json!([roster[1], roster[0]]);
+    }
+    w.must_op(&d, "key.root", &format!("account:{d}"), None, delta_root);
+    let m_d = w.m_d.clone();
+    let e_gate = w.next_id(965);
+    let shape_text = chorus_core::keys::records::shape("key.wrap", &c, &bad_wrap).unwrap_err().message;
     let replay_ids: Vec<String> = (0..40).map(|_| w.next_id(950)).collect();
     let mut next_replay = replay_ids.into_iter();
     let mut replay_id = || next_replay.next().expect("enough replay ids");
@@ -1895,7 +1981,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                    op: Op,
                    live: (String, String, bool),
                    drift: Option<(&'static str, &'static str)>| {
-            vec![RefusalRow { label, who, op, live, drift, owner_question: None }]
+            vec![RefusalRow { label, who, op, live, drift, owner_question: None, device: None }]
         };
         match site {
             RefusalSite::Validate => one(
@@ -2093,6 +2179,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                     live: ("conflict".into(), "@alpha_one is taken".into(), false),
                     drift: Some(("@alpha_one is taken", "handle @alpha_one is already taken")),
                     owner_question: None,
+                    device: None,
                 },
                 // review r9 medium 3: the shape rule is G0 too, and the reference asks it in a replay
                 RefusalRow {
@@ -2111,6 +2198,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                     live: ("conflict".into(), chorus_core::handles::INVALID_CLAIM.into(), false),
                     drift: None,
                     owner_question: None,
+                    device: None,
                 },
             ],
             RefusalSite::ForeignItem => one(
@@ -2232,6 +2320,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                     live: forbidden("a nudge is from and to your own members"),
                     drift: None,
                     owner_question: None,
+                    device: None,
                 },
                 RefusalRow {
                     label: "poll_nudge: the poll has closed",
@@ -2249,6 +2338,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                     live: forbidden("this poll has closed"),
                     drift: None,
                     owner_question: None,
+                    device: None,
                 },
                 RefusalRow {
                     label: "poll_nudge: a readable message that is no poll",
@@ -2266,6 +2356,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                     live: forbidden("no such poll"),
                     drift: None,
                     owner_question: None,
+                    device: None,
                 },
                 RefusalRow {
                     label: "poll_nudge: a poll that was erased",
@@ -2283,11 +2374,78 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                     live: forbidden("that poll was erased"),
                     drift: None,
                     owner_question: None,
+                    device: None,
                 },
             ],
             // D-485 (answers Q60): the emoji name rule is G8 (live-only); a restored create whose
             // name a live emoji has is stored and renamed to the first free `name_2`
             // (`reg_r9_restore_replay_emoji_name_collision_matches_reference`).
+            RefusalSite::SealGate => one(
+                "seal_gate: a device below its sealed account's gate pushes a plain op",
+                "delta",
+                make_op(
+                    e_gate.clone(),
+                    "member.set",
+                    &format!("account:{d}"),
+                    Some(&m_d),
+                    now,
+                    1,
+                    45,
+                    json!({"name": "x"}),
+                ),
+                ("upgrade_required".into(), chorus_core::sync::UPGRADE_REQUIRED_TEXT.into(), false),
+                None,
+            ),
+            RefusalSite::KeyShape => one(
+                "key_shape: a key.wrap to a name that is no recipient",
+                "charlie",
+                make_op(e_kshape.clone(), "key.wrap", &sc_c, None, now, 1, 40, bad_wrap.clone()),
+                ("bad_request".into(), shape_text.clone(), false),
+                None,
+            ),
+            RefusalSite::KeyAuthor => vec![RefusalRow {
+                label: "key_author: the server writes a key record",
+                who: "charlie",
+                op: make_op(e_kauthor.clone(), "key.root", &sc_c, None, now, 1, 41, root1.clone()),
+                live: ("forbidden".into(), "key records are written by a device of the account".into(), false),
+                drift: None,
+                owner_question: None,
+                device: Some(chorus_core::server_auth::SERVER_DEVICE),
+            }],
+            RefusalSite::KeyReference => one(
+                "key_reference: a root wrapped to a device that is not the account's",
+                "charlie",
+                make_op(e_kref.clone(), "key.root", &sc_c, None, now, 1, 42, root_foreign.clone()),
+                (
+                    "forbidden".into(),
+                    format!("device:{a_dev} is not an active device of the account with a registered seal key"),
+                    false,
+                ),
+                None,
+            ),
+            RefusalSite::KeyStale => one(
+                "key_stale: a wrap of a root that is not applied",
+                "charlie",
+                make_op(
+                    e_kstale.clone(),
+                    "key.wrap",
+                    &sc_c,
+                    None,
+                    now,
+                    1,
+                    43,
+                    json!({"kid": "Q".repeat(22), "to": "device:somewhere", "c": "A".repeat(167)}),
+                ),
+                ("stale_key".into(), "the wrap's root is not applied".into(), false),
+                None,
+            ),
+            RefusalSite::KeyConflict => one(
+                "key_conflict: a root that is not the account's next epoch",
+                "charlie",
+                make_op(e_kconflict.clone(), "key.root", &sc_c, None, now, 1, 44, root2.clone()),
+                ("conflict".into(), "epoch 2 is not the next root of the account (first wins)".into(), false),
+                None,
+            ),
             RefusalSite::EmojiName => vec![RefusalRow {
                 label: "emoji_name: a restored create whose name a live emoji has (D-485)",
                 who: "alpha",
@@ -2304,6 +2462,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                 live: ("conflict".into(), "emoji name :r10taken: is already in use".into(), false),
                 drift: None,
                 owner_question: None,
+                device: None,
             }],
         }
     };
@@ -2317,9 +2476,9 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
             rows.push((*site, row));
         }
     }
-    assert_eq!(RefusalSite::ALL.len(), 24, "the classified sites changed; update this count and §2.2's report");
+    assert_eq!(RefusalSite::ALL.len(), 30, "the classified sites changed; update this count and §2.2's report");
     assert!(
-        RefusalSite::ALL.iter().filter(|s| s.stands()).count() == 12,
+        RefusalSite::ALL.iter().filter(|s| s.stands()).count() == 18,
         "the standing/live split changed; update ACCESS.md §2.2 and the report"
     );
 
@@ -2331,18 +2490,20 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
         let who = match row.who {
             "alpha" => a.clone(),
             "charlie" => c.clone(),
+            "delta" => w.delta.clone(),
             _ => b.clone(),
         };
-        let live = live_answer(&w, &who, &row.op, now);
+        let dev = row.device.unwrap_or_else(|| w.dev_for(&who)).to_string();
+        let live = live_answer_as(&w, &who, &dev, &row.op, now);
         assert_eq!(live, row.live, "{label}: the live answer is this site's");
         assert!(live.0 != "ok", "{label}: the row must reach its refusal site live (not `{}`)", live.0);
         let mut op = row.op;
         op.id = replay_id();
         op.account_id = Some(who.clone());
-        op.device_id = Some(w.dev_for(&who).to_string());
+        op.device_id = Some(dev.clone());
         op.occurred_at = Some(now - 10);
         op.received_at = Some(now - 5);
-        let (server, reference, stored) = replay_answer(&w, &who, &op, now);
+        let (server, reference, stored) = replay_answer_as(&w, &who, &dev, &op, now);
         if let Some(q) = row.owner_question {
             // pinned as today's mismatch: the code follows §2.2 (the check is live-only) but the
             // projection's unique index refuses the restored row, so nothing is stored

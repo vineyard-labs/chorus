@@ -40,6 +40,11 @@ pub(crate) mod test_hooks {
     /// A Hello token whose `hello_start` waits after authentication and before `Welcome` until the
     /// test releases it (the socket-closed-during-hello race, Hb3).
     pub(crate) static HOLD_HELLO: Mutex<Option<(String, std::sync::Arc<Gate>)>> = Mutex::new(None);
+    /// A Hello token whose socket waits after its welcome and before it is listed (a root applied
+    /// in between, ENCRYPTION §9.1).
+    pub(crate) static HOLD_SIGNED: Mutex<Option<(String, std::sync::Arc<Gate>)>> = Mutex::new(None);
+    /// A device whose staged catch-up segment waits just before it takes the writer to publish.
+    pub(crate) static HOLD_PUBLISH: Mutex<Option<(String, std::sync::Arc<Gate>)>> = Mutex::new(None);
     /// A device whose catch-up handoff waits just before `register` until the test releases it (the
     /// register-versus-teardown race). `REGISTER_HELD` tells the test the hold was reached.
     pub(crate) static HOLD_REGISTER: Mutex<Option<(String, std::sync::Arc<Gate>)>> = Mutex::new(None);
@@ -131,17 +136,17 @@ struct Signed {
 
 impl Signed {
     /// Count a socket that just signed in; past the account's limit, the oldest are told to close.
-    fn add(s: &AppState, account: &str, close: Arc<tokio::sync::Notify>) -> Signed {
+    fn add(s: &AppState, account: &str, close: Arc<Closer>, caps: Vec<String>, told: bool) -> Signed {
         let limit = s.cfg.security.sync_limits().per_account;
         let mut sockets = s.sockets();
         sockets.next_id += 1;
         crate::metrics::get().peers_signed.fetch_add(1, Relaxed);
         let id = sockets.next_id;
         let list = sockets.by_account.entry(account.to_string()).or_default();
-        list.push((id, close));
+        list.push(SignedSocket { id, close, caps, told });
         if limit > 0 && list.len() > limit {
-            for (_, oldest) in list.drain(..list.len() - limit) {
-                oldest.notify_one();
+            for oldest in list.drain(..list.len() - limit) {
+                oldest.close.evict();
             }
         }
         Signed { s: s.clone(), account: account.to_string(), id }
@@ -153,10 +158,25 @@ impl Drop for Signed {
         crate::metrics::get().peers_signed.fetch_sub(1, Relaxed);
         let mut sockets = self.s.sockets();
         if let Some(list) = sockets.by_account.get_mut(&self.account) {
-            list.retain(|(id, _)| *id != self.id);
+            list.retain(|socket| socket.id != self.id);
             if list.is_empty() {
                 sockets.by_account.remove(&self.account);
             }
+        }
+    }
+}
+
+/// ENCRYPTION §9.1 (E2a): when an account is sealed, its devices already connected without a
+/// capability it now needs hold a welcome that said they may write. Their sockets are closed, so the
+/// next hello is told `read_only: "upgrade_required"`. Called after the root's commit. A socket not
+/// listed yet checks for itself right after it is listed (`dispatch`), so a hello either is seen
+/// here or sees the root; a catch-up checks again at every publish, under the writer
+/// (`paged::publish`). A socket already told stays open: a rotation is no news to it.
+fn close_below_gate(s: &AppState, account: &str, needs: &[String]) {
+    let sockets = s.sockets();
+    for socket in sockets.by_account.get(account).into_iter().flatten() {
+        if !socket.told && crate::accounts::below(&socket.caps, needs) {
+            socket.close.below_gate();
         }
     }
 }
@@ -337,7 +357,7 @@ struct SocketSession {
     window: Option<i64>,
     /// A web tab's lock generation (D-481).
     tab: TabFence,
-    close: Arc<tokio::sync::Notify>,
+    close: Arc<Closer>,
     /// Set by `run_socket` when the client closes or the connection dies, so a catch-up in flight
     /// stops at its next page instead of running to the end for nobody.
     gone: Arc<std::sync::atomic::AtomicBool>,
@@ -358,7 +378,7 @@ impl SocketSession {
             me: None,
             window: None,
             tab: TabFence::default(),
-            close: Arc::new(tokio::sync::Notify::new()),
+            close: Arc::default(),
             gone,
             catchup: None,
             spool: None,
@@ -383,19 +403,37 @@ impl SocketSession {
             return Ok(SocketStep::Close);
         }
         match (&self.me, frame) {
-            (None, Frame::Hello { token, epoch, cursors, clock, outbox, window, fence, .. }) => {
+            (None, Frame::Hello { token, epoch, cursors, clock, outbox, window, fence, caps, .. }) => {
                 self.window = window;
-                let h = HelloIn { epoch, cursors, clock, outbox, window, fence };
+                let caps = crate::accounts::known_caps(&caps);
+                let h = HelloIn { epoch, cursors, clock, outbox, window, fence, caps };
                 match hello_start(s, queue, &token, &h, &self.gone) {
-                    Ok(HelloStart::Ready(session, catchup)) => {
+                    Ok(HelloStart::Ready { session, gated, catchup }) => {
                         if self.gone.load(Acquire) {
                             // The client went while authentication and `Welcome` ran on the blocking
                             // thread: taking a `Signed` slot now can evict a healthy socket of the
                             // same account (Hb3).
                             return Ok(SocketStep::Close);
                         }
+                        #[cfg(test)]
+                        if let Some(gate) = test_hooks::held(&test_hooks::HOLD_SIGNED, &token) {
+                            gate.wait();
+                        }
                         self.unsigned = None;
-                        self.signed = Some(Signed::add(s, &session.account_id, self.close.clone()));
+                        self.signed =
+                            Some(Signed::add(s, &session.account_id, self.close.clone(), session.caps.clone(), gated));
+                        // Listed first, checked after: a root applied since the welcome either finds
+                        // this socket listed and closes it, or is seen here (ENCRYPTION §9.1).
+                        if !gated
+                            && crate::accounts::below_gate(
+                                &s.db.read(crate::metrics::current_class()),
+                                &session.account_id,
+                                &session.caps,
+                            )?
+                        {
+                            send(queue, gate_frame());
+                            return Ok(SocketStep::Close);
+                        }
                         if let Some(said) = fence {
                             // listed first, checked after: a newer hello that came in between
                             // either closes this socket or is seen here
@@ -510,6 +548,10 @@ impl SocketSession {
             }
             let sess = self.me.clone().expect("a catch-up runs for a signed-in device");
             let mut prepare = false;
+            #[cfg(test)]
+            if let Some(gate) = test_hooks::held(&test_hooks::HOLD_PUBLISH, &sess.device_id) {
+                gate.wait();
+            }
             {
                 let conn = s.db.write(Class::Catchup);
                 if self.gone.load(Acquire) {
@@ -554,6 +596,10 @@ impl SocketSession {
                         drop(conn);
                         return Ok(self.give_up(queue));
                     }
+                    super::paged::Fate::BelowGate => {
+                        send(queue, gate_frame());
+                        return Ok(SocketStep::Close);
+                    }
                     super::paged::Fate::Done => {
                         // Tests only: hold the handoff here so a test can close the socket between
                         // the last check and the registration.
@@ -576,6 +622,7 @@ impl SocketSession {
                                 &sess.device_id,
                                 c.scopes(),
                                 self.window,
+                                sess.caps.clone(),
                                 &self.gone,
                             );
                         }
@@ -722,9 +769,9 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                         break;
                     }
                     // a newer socket of this account went over its limit: this one is the oldest
+                    // (or its account was sealed and its device is below the gate)
                     () = session.close.notified() => {
-                        let message = "too many open connections for this account; closing the oldest".into();
-                        send(&queue, Frame::Error { code: "too_many_connections".into(), message });
+                        send(&queue, session.close.frame());
                         break;
                     }
                     // too far behind to catch up live: say so, close, and let the paged path do it
@@ -856,10 +903,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                                 break;
                             }
                             () = close.notified() => {
-                                watcher.closing(Frame::Error {
-                                    code: "too_many_connections".into(),
-                                    message: "too many open connections for this account; closing the oldest".into(),
-                                });
+                                watcher.closing(close.frame());
                                 gone.store(true, Relaxed);
                                 task.abort();
                                 break;
@@ -987,10 +1031,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                         break;
                     }
                     () = close.notified() => {
-                        watcher.closing(Frame::Error {
-                            code: "too_many_connections".into(),
-                            message: "too many open connections for this account; closing the oldest".into(),
-                        });
+                        watcher.closing(close.frame());
                         gone.store(true, Relaxed);
                         task.abort();
                         break;
@@ -1089,10 +1130,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                             break;
                         }
                         () = close.notified() => {
-                            queue.closing(Frame::Error {
-                                code: "too_many_connections".into(),
-                                message: "too many open connections for this account; closing the oldest".into(),
-                            });
+                            queue.closing(close.frame());
                             gone.store(true, Relaxed);
                             break;
                         }
@@ -1167,10 +1205,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                             break;
                         }
                         () = close.notified() => {
-                            queue.closing(Frame::Error {
-                                code: "too_many_connections".into(),
-                                message: "too many open connections for this account; closing the oldest".into(),
-                            });
+                            queue.closing(close.frame());
                             gone.store(true, Relaxed);
                             break;
                         }
@@ -1235,6 +1270,9 @@ struct HelloIn {
     window: Option<i64>,
     /// A web tab's lock generation (D-481).
     fence: Option<u64>,
+    /// What the device's core states (`hello.caps`, ENCRYPTION §9.1), of what this server knows
+    /// (`accounts::known_caps`).
+    caps: Vec<String>,
 }
 
 fn hello_start(
@@ -1265,17 +1303,22 @@ fn hello_start(
         return Ok(HelloStart::Refused { code: "slow_consumer", message: cooldown_message(left) });
     }
     // D-167: the account may not write while suspended, and the socket says so once - the device
-    // has authenticated, so this tells only the account itself. `upgrade_required` (a device below
-    // what the account needs, D-178/D-185) has no source on the server yet; when the version gate
-    // lands it passes the flag here and wins over a suspension.
+    // has authenticated, so this tells only the account itself. `upgrade_required` (ENCRYPTION
+    // §9.1, D-487): the device states less than its sealed account needs; it wins over a suspension.
     let suspended = crate::accounts::suspended(&conn, &who.account_id)?;
-    let read_only = chorus_core::sync::read_only_value(false, suspended).map(str::to_string);
-    conn.execute("UPDATE device SET clock_offset_ms = ?2 WHERE id = ?1", rusqlite::params![who.device_id, offset])?;
+    let gated = crate::accounts::below_gate(&conn, &who.account_id, &h.caps)?;
+    let read_only = chorus_core::sync::read_only_value(gated, suspended).map(str::to_string);
+    // the device's latest caps, which its REST writes are judged by (`accounts::device_caps`)
+    conn.execute(
+        "UPDATE device SET clock_offset_ms = ?2, caps = ?3 WHERE id = ?1",
+        rusqlite::params![who.device_id, offset, serde_json::to_string(&h.caps).map_err(anyhow::Error::from)?],
+    )?;
     let scopes = ingest::scopes_of(&conn, &who.account_id)?;
     let max_seq: BTreeMap<String, i64> =
         scopes.iter().map(|sc| Ok((sc.clone(), oplog::max_seq(&conn, sc)?))).collect::<anyhow::Result<_>>()?;
     let server_epoch = s.epoch(&conn);
     let session = ingest::Session {
+        caps: h.caps.clone(),
         account_id: who.account_id.clone(),
         device_id: who.device_id.clone(),
         sample: ClockSample {
@@ -1294,7 +1337,7 @@ fn hello_start(
     // `Signed` slot: a slot here can evict a healthy socket of the same account (Hb3). The caller
     // checks the same flag again before taking the slot.
     if gone.load(Acquire) {
-        return Ok(HelloStart::Ready(session, None));
+        return Ok(HelloStart::Ready { session, gated, catchup: None });
     }
     // A restore hello (the epoch moved), or cursors past what the log has, only asks for
     // reconciliation: its subsequent Pulls carry the history. Only scopes the account still holds
@@ -1316,12 +1359,12 @@ fn hello_start(
                 read_only: read_only.clone(),
             },
         );
-        register(s, &conn, queue, &who.account_id, &who.device_id, scopes, h.window, gone);
+        register(s, &conn, queue, &who.account_id, &who.device_id, scopes, h.window, h.caps.clone(), gone);
         drop(conn);
         let m = crate::metrics::get();
         m.hello_seconds.since(started);
         m.hello_ops.observe(0);
-        return Ok(HelloStart::Ready(session, None));
+        return Ok(HelloStart::Ready { session, gated, catchup: None });
     }
     // `Welcome` goes first, before any page: the client's epoch and scope handling runs, and the
     // device is not a peer until the handoff, so no live frame can interleave with its pages.
@@ -1343,15 +1386,26 @@ fn hello_start(
         tracing::warn!(error = %e, "can't note a reconciled device");
     }
     drop(conn);
-    let catchup = super::paged::Catchup::new(&who.account_id, h.window, None, h.cursors.clone(), scopes, &server_epoch);
-    Ok(HelloStart::Ready(session, Some(catchup)))
+    let mut catchup =
+        super::paged::Catchup::new(&who.account_id, h.window, None, h.cursors.clone(), scopes, &server_epoch);
+    catchup.gated = gated;
+    catchup.caps = session.caps.clone();
+    Ok(HelloStart::Ready { session, gated, catchup: Some(catchup) })
 }
 /// What `hello_start` decided: sign the socket in with its catch-up, or refuse it before any
 /// session exists - a device still cooling down after a slow-consumer close (A5).
 #[allow(clippy::large_enum_variant)] // one value per hello; boxing the catch-up would only add indirection
 enum HelloStart {
-    Ready(ingest::Session, Option<super::paged::Catchup>),
-    Refused { code: &'static str, message: String },
+    /// `gated`: the welcome said `upgrade_required`.
+    Ready {
+        session: ingest::Session,
+        gated: bool,
+        catchup: Option<super::paged::Catchup>,
+    },
+    Refused {
+        code: &'static str,
+        message: String,
+    },
 }
 
 #[allow(clippy::too_many_arguments)] // the registration is exactly this: socket, device, scopes
@@ -1363,6 +1417,7 @@ pub(super) fn register(
     device: &str,
     scopes: Vec<String>,
     window: Option<i64>,
+    caps: Vec<String>,
     gone: &std::sync::atomic::AtomicBool,
 ) {
     // The prefix/tail is already queued. Still under the writer, register before any live push.
@@ -1381,6 +1436,7 @@ pub(super) fn register(
             scopes: scopes.into_iter().collect(),
             paused: BTreeSet::new(),
             window,
+            caps,
             typing: typing::DeviceTyping::default(),
             queue: queue.clone(),
         },
@@ -1425,15 +1481,19 @@ fn pull_start(
     }
     drop(peers);
     let epoch = s.epoch(&conn);
+    let gated = crate::accounts::below_gate(&conn, &sess.account_id, &sess.caps)?;
     drop(conn);
-    Ok(Some(super::paged::Catchup::new(
+    let mut catchup = super::paged::Catchup::new(
         &sess.account_id,
         window,
         Some(scope),
         BTreeMap::from([(scope.to_string(), after)]),
         vec![scope.to_string()],
         &epoch,
-    )))
+    );
+    catchup.gated = gated;
+    catchup.caps = sess.caps.clone();
+    Ok(Some(catchup))
 }
 fn push(
     s: &AppState,
@@ -1537,9 +1597,15 @@ fn push(
     t.commit()?;
     crate::metrics::get().ingest_batch_seconds.since(batch_started);
     send(queue, Frame::Ack { batch, results });
-    if !fresh.is_empty() {
-        fan_out(s, &conn, &fresh, Some(&sess.device_id))?;
+    let fanned = if fresh.is_empty() { Ok(()) } else { fan_out(s, &conn, &fresh, Some(&sess.device_id)) };
+    // An account this batch sealed (ENCRYPTION §9.1): close its sockets below the gate, after the
+    // batch's own frames (which the fan-out filtered by the new needs), whatever became of them.
+    let sealed: BTreeSet<&str> =
+        fresh.iter().filter(|a| a.op.kind == "key.root").filter_map(|a| a.op.scope.strip_prefix("account:")).collect();
+    for account in sealed {
+        close_below_gate(s, account, &crate::accounts::needs(&conn, account)?);
     }
+    fanned?;
     Ok(SocketStep::Continue)
 }
 
@@ -1670,10 +1736,24 @@ pub(crate) fn fan_out(
     for scope in deliver.values().map(|o| o.scope.as_str()).chain(rechecked.iter().copied()) {
         devices.extend(peers.holders(scope).cloned());
     }
-    // Visibility is a fact about (account, op), not about the device asked: decide it once.
-    let mut seen: HashMap<(String, i64), bool> = HashMap::new();
+    // Visibility is a fact about (account, gate, op), not about the device asked: decide it once.
+    // The gate (ENCRYPTION §9.1) is the device's: its account's needs are read here, per batch (they
+    // can change while a socket is open), and two devices of one account may differ.
+    let mut needs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut gated_of = |conn: &Connection, p: &Peer| -> anyhow::Result<bool> {
+        let n = match needs.get(&p.account) {
+            Some(n) => n,
+            None => needs.entry(p.account.clone()).or_insert(crate::accounts::needs(conn, &p.account)?),
+        };
+        Ok(crate::accounts::below(&p.caps, n))
+    };
+    let mut gates: HashMap<String, bool> = HashMap::new();
+    let mut seen: HashMap<(String, bool, i64), bool> = HashMap::new();
     for device in &devices {
         let Some(p) = peers.get(device) else { continue };
+        let gated = gated_of(conn, p)?;
+        gates.insert(device.clone(), gated);
+        let reader = crate::visibility::Reader { account: &p.account, gated };
         let mut by_scope: BTreeMap<&str, Vec<Op>> = BTreeMap::new();
         for o in deliver.values().filter(|o| {
             (skip != Some(device.as_str()) || o.device_id.as_deref() != skip)
@@ -1681,11 +1761,11 @@ pub(crate) fn fan_out(
                 && !p.paused.contains(&o.scope)
                 && !chorus_core::sync::outside_window(o, p.window)
         }) {
-            let key = (p.account.clone(), o.seq.unwrap_or(0));
+            let key = (p.account.clone(), gated, o.seq.unwrap_or(0));
             let visible = match seen.get(&key) {
                 Some(visible) => *visible,
                 None => {
-                    let visible = crate::visibility::op_visible_to(conn, &p.account, o)?;
+                    let visible = crate::visibility::receives(conn, reader, o)?;
                     seen.insert(key, visible);
                     visible
                 }
@@ -1704,7 +1784,7 @@ pub(crate) fn fan_out(
     // scope (`filtered_digest` in 1 000-op pages, or `oplog::digest` for an account scope) - the
     // price of an exact digest for a `view`/`history` change. `rechecking` keeps the everyday
     // permission churn (`pin`, `send`, `invite`) out of this path entirely (D8's audit).
-    let mut digests: HashMap<(String, String, Option<i64>), chorus_core::sync::Digest> = HashMap::new();
+    let mut digests: HashMap<(String, bool, String, Option<i64>), chorus_core::sync::Digest> = HashMap::new();
     for scope in &rechecked {
         let to = oplog::max_seq(conn, scope)?;
         for device in &devices {
@@ -1712,11 +1792,13 @@ pub(crate) fn fan_out(
             if !p.scopes.contains(*scope) || p.paused.contains(*scope) {
                 continue;
             }
-            let key = (p.account.clone(), (*scope).to_string(), p.window);
+            let gated = gates.get(device.as_str()).copied().unwrap_or(true);
+            let key = (p.account.clone(), gated, (*scope).to_string(), p.window);
             let digest = match digests.get(&key) {
                 Some(digest) => *digest,
                 None => {
-                    let digest = crate::digests::digest_in(conn, &p.account, scope, p.window)?;
+                    let reader = crate::visibility::Reader { account: &p.account, gated };
+                    let digest = crate::digests::digest_for(conn, reader, scope, p.window)?;
                     digests.insert(key, digest);
                     digest
                 }
@@ -1807,6 +1889,9 @@ fn fan_out_reference(
             p.scopes = now_scopes.clone();
             p.queue.frame(Frame::Scope { add, remove });
         }
+        // the version gate (ENCRYPTION §9.1), as the indexed fan-out decides it
+        let gated = crate::accounts::below_gate(conn, &p.account, &p.caps)?;
+        let reader = crate::visibility::Reader { account: &p.account, gated };
         let mut by_scope: BTreeMap<&str, Vec<Op>> = BTreeMap::new();
         for o in deliver.values().filter(|o| {
             (skip != Some(device.as_str()) || o.device_id.as_deref() != skip)
@@ -1814,7 +1899,7 @@ fn fan_out_reference(
                 && !p.paused.contains(&o.scope)
                 && !chorus_core::sync::outside_window(o, p.window)
         }) {
-            if crate::visibility::op_visible_to(conn, &p.account, o)? {
+            if crate::visibility::receives(conn, reader, o)? {
                 by_scope.entry(o.scope.as_str()).or_default().push(o.clone());
             }
         }
@@ -1823,7 +1908,7 @@ fn fan_out_reference(
         }
         for scope in rechecked.iter().filter(|sc| p.scopes.contains(**sc) && !p.paused.contains(**sc)) {
             let to = oplog::max_seq(conn, scope)?;
-            let digest = crate::digests::digest_in(conn, &p.account, scope, p.window)?;
+            let digest = crate::digests::digest_for(conn, reader, scope, p.window)?;
             p.queue.frame(Frame::Caught { scope: (*scope).into(), to, digest });
         }
     }
@@ -1895,6 +1980,7 @@ mod tests {
                         &id(*device),
                         scopes,
                         None,
+                        Vec::new(),
                         &std::sync::atomic::AtomicBool::new(false),
                     );
                     fixture.devices.push(Device { id: id(*device), queue, rx });
@@ -1973,6 +2059,7 @@ mod tests {
             scopes: BTreeSet::new(),
             paused: BTreeSet::new(),
             window: None,
+            caps: Vec::new(),
             typing: typing::DeviceTyping::default(),
             queue,
         };
@@ -2039,6 +2126,7 @@ mod tests {
         let s = &fixture.s;
         let conn = s.db.write(Class::Ingest);
         let session = ingest::Session {
+            caps: Vec::new(),
             account_id: id(1),
             device_id: id(2),
             sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
@@ -2370,6 +2458,7 @@ mod tests {
         let s = Shared::new(conn, cfg).unwrap();
         let (queue, mut rx) = queue::Queue::new(0, 0);
         let session = ingest::Session {
+            caps: Vec::new(),
             account_id: id(1),
             device_id: id(9),
             sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
@@ -2407,7 +2496,17 @@ mod tests {
                 op.seq = Some(oplog::insert(&conn, &op, false, false).unwrap());
             }
             let scopes = ingest::scopes_of(&conn, &id(1)).unwrap();
-            register(&s, &conn, &queue, &id(1), &id(9), scopes, None, &std::sync::atomic::AtomicBool::new(false));
+            register(
+                &s,
+                &conn,
+                &queue,
+                &id(1),
+                &id(9),
+                scopes,
+                None,
+                Vec::new(),
+                &std::sync::atomic::AtomicBool::new(false),
+            );
         }
         let worker = s.clone();
         let q = queue.clone();
@@ -2422,7 +2521,7 @@ mod tests {
                 me: Some(socket_session),
                 window: None,
                 tab: TabFence::default(),
-                close: Arc::new(tokio::sync::Notify::new()),
+                close: Arc::default(),
                 gone: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 catchup: None,
                 spool: None,
@@ -2586,6 +2685,7 @@ mod tests {
             &id(99),
             vec![scope.clone()],
             None,
+            Vec::new(),
             &std::sync::atomic::AtomicBool::new(false),
         );
         let now = now_ms();
@@ -2745,10 +2845,10 @@ mod tests {
         let scopes = ingest::scopes_of(&conn, &id(1)).unwrap();
         let (queue, _rx) = queue::Queue::new(0, 0);
         let gone = std::sync::atomic::AtomicBool::new(true);
-        register(s, &conn, &queue, &id(1), &id(3), scopes.clone(), None, &gone);
+        register(s, &conn, &queue, &id(1), &id(3), scopes.clone(), None, Vec::new(), &gone);
         assert!(s.peers.lock().unwrap().get(&id(3)).is_none(), "a socket that is gone is never a peer");
         let live = std::sync::atomic::AtomicBool::new(false);
-        register(s, &conn, &queue, &id(1), &id(3), scopes, None, &live);
+        register(s, &conn, &queue, &id(1), &id(3), scopes, None, Vec::new(), &live);
         assert!(s.peers.lock().unwrap().get(&id(3)).is_some(), "a live socket is registered");
         drop(conn);
     }
@@ -3013,6 +3113,126 @@ mod tests {
         s.shutdown();
     }
 
+    /// The account of `device`, sealed as its first root leaves it (`accounts::mark_sealed`), with an
+    /// op holding an envelope right behind the root, in one commit. No projection runs, so the
+    /// visibility witness does not move: the gate check alone has to stop the page.
+    fn seal_with_an_envelope(s: &AppState, device: &str) -> (String, String) {
+        let conn = s.db.write(Class::Other);
+        let account: String =
+            conn.query_row("SELECT account_id FROM device WHERE id = ?1", [device], |r| r.get(0)).unwrap();
+        let now = now_ms();
+        let sealed = Op {
+            id: new_id(now as u64, rand::random()),
+            kind: "member.create".into(),
+            v: 1,
+            scope: format!("account:{account}"),
+            entity_id: Some(new_id(now as u64, rand::random())),
+            hlc: Hlc::new(now as u64, 0, 1),
+            device_at: now,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: chorus_core::time::TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: json!({"name": {"$s": 1, "k": "AAAAAAAAAAAAAAAAAAAAAA", "n": "AAAAAAAAAAAAAAAA", "c": "AAAA"}}),
+            seq: None,
+            account_id: Some(account.clone()),
+            device_id: Some("another".into()),
+            occurred_at: Some(now),
+            received_at: Some(now),
+        };
+        conn.execute_batch("BEGIN").unwrap();
+        crate::accounts::mark_sealed(&conn, &account, now).unwrap();
+        oplog::insert(&conn, &sealed, false, true).unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+        (account, sealed.id)
+    }
+
+    /// Every frame until the socket closes (or 5 s pass).
+    async fn frames_until_closed(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    ) -> (Vec<Frame>, bool) {
+        use futures_util::StreamExt;
+        let mut out = Vec::new();
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t)))) => {
+                    out.push(serde_json::from_str(&t).unwrap())
+                }
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_))) | Ok(None) => {
+                    return (out, true);
+                }
+                Ok(Some(Ok(_))) => {}
+                Err(_) => return (out, false),
+            }
+        }
+    }
+
+    fn assert_stopped_at_the_gate(frames: &[Frame], closed: bool, sealed: &str, what: &str) {
+        assert!(closed, "{what}: the socket is closed");
+        assert!(
+            !frames.iter().any(|f| matches!(f, Frame::Ops { ops, .. } if ops.iter().any(|o| o.id == sealed))),
+            "{what}: no envelope went out"
+        );
+        assert!(
+            matches!(frames.last(), Some(Frame::Error { code, .. }) if code == "upgrade_required"),
+            "{what}: told why: {:?}",
+            frames.last()
+        );
+    }
+
+    /// E2a r2 (Astra 3, Hydrogen 4): a root applied after a hello's welcome and before its socket is
+    /// listed finds nothing to close. The socket checks again once it is listed, so it goes too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_root_during_hello_admission_closes_the_socket_below_the_gate() {
+        use futures_util::SinkExt;
+        let (s, base, token, device) = socket_server().await;
+        let gate = test_hooks::Gate::new();
+        *test_hooks::HOLD_SIGNED.lock().unwrap_or_else(|e| e.into_inner()) = Some((token.clone(), gate.clone()));
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        gate.entered.notified().await;
+        let (account, sealed) = seal_with_an_envelope(&s, &device);
+        close_below_gate(&s, &account, &["seal1".to_string()]); // what the root's batch does: nobody is listed
+        *test_hooks::HOLD_SIGNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        gate.release();
+        let (frames, closed) = frames_until_closed(&mut ws).await;
+        assert!(matches!(&frames[0], Frame::Welcome { read_only: None, .. }), "welcomed before the root");
+        assert_stopped_at_the_gate(&frames, closed, &sealed, "admission");
+
+        // the next hello is told, and a later root does not disconnect a socket already told
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        close_below_gate(&s, &account, &["seal1".to_string()]);
+        let (frames, closed) = frames_until_closed(&mut ws).await;
+        assert!(matches!(&frames[0], Frame::Welcome { read_only: Some(r), .. } if r == "upgrade_required"));
+        assert!(!closed, "a rotation is no news to it");
+        s.shutdown();
+    }
+
+    /// The same root while a staged catch-up segment waits for the writer, before the root's batch has
+    /// closed anything: the publish asks the gate again under the writer, so neither the staged
+    /// page nor the tail the handoff would read goes out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_root_during_a_staged_catch_up_publishes_nothing_below_the_gate() {
+        use futures_util::SinkExt;
+        let (s, base, token, device) = socket_server().await;
+        let gate = test_hooks::Gate::new();
+        *test_hooks::HOLD_PUBLISH.lock().unwrap_or_else(|e| e.into_inner()) = Some((device.clone(), gate.clone()));
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        gate.entered.notified().await;
+        let (_, sealed) = seal_with_an_envelope(&s, &device);
+        *test_hooks::HOLD_PUBLISH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        gate.release();
+        let (frames, closed) = frames_until_closed(&mut ws).await;
+        assert_stopped_at_the_gate(&frames, closed, &sealed, "staged catch-up");
+        assert!(!frames.iter().any(|f| matches!(f, Frame::Caught { .. })), "nor a capable digest");
+        s.shutdown();
+    }
+
     /// A close that lands between the handoff's last check and `register` must leave no peer: the
     /// registration checks the socket's flag under the peers lock while still holding the writer.
     /// Driven through the real `advance` - a test-only hold sits just before the registration, the
@@ -3236,13 +3456,14 @@ mod tests {
             unsigned: None,
             signed: None,
             me: Some(ingest::Session {
+                caps: Vec::new(),
                 account_id: id(1),
                 device_id: id(device),
                 sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
             }),
             window: None,
             tab: TabFence::default(),
-            close: Arc::new(tokio::sync::Notify::new()),
+            close: Arc::default(),
             gone: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             catchup: Some(super::paged::Catchup::new(&id(1), None, None, BTreeMap::new(), scopes, &epoch)),
             spool: None,

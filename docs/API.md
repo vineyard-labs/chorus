@@ -27,6 +27,20 @@ is for reads, auth, blobs, exports and third-party scripts.
   device; in a sync `ack` it is `retry: true` with `retry_after_ms`, so the device keeps the op and sends
   it again - SYNC §6.5) and `quota` (`507 Insufficient Storage` with `retry: false` when an upload
   would take the account over its stored-file quota; nothing already stored is touched).
+  Track E (E2a, ENCRYPTION §4.8, §4.9 "Algorithm checks", §9.1) adds four: `unsupported_alg` (`400`:
+  an algorithm field names a value this server does not accept; today anything but `"p256"`,
+  D-504), `bad_point` (`400`: a public key that is not a key of its named algorithm, for `p256` the
+  canonical 91-byte SPKI of a point on the curve), `stale_key` (per op: a key record names a root
+  epoch the server has not applied; the device redoes it under the applied one, never retried as
+  is) and `upgrade_required` (the device states less than its sealed account needs, `hello.caps`:
+  every push is refused, `retry: false`, SYNC §6.5; and every REST write and upload from that device
+  is `403`, judged by the caps of its latest hello. Outside it: signing in and enrolling,
+  `PUT /devices/seal-key`, signing a device out, revoking a token, exports, and API tokens, which are
+  no device. A blob `HEAD` is never `403`: there is nothing to resume (`404`), and the `PUT` carries
+  the refusal). A key record's shape is
+  `bad_request`, a name that is not the account's or not live (a device, a recovery key, a
+  `token:`, which no content token can be before E8) `forbidden`, an epoch another root took first
+  or a recovery rid already used `conflict`.
 - Pagination: cursor-based, `?limit=100&before=<id>` / `after=<id>`; responses carry
   `{"items":[…],"next":"<cursor>|null"}`.
 - Versioning: `/api/v1` is stable. Additive changes only; breaking ones get `/api/v2`. The sync
@@ -46,8 +60,14 @@ is for reads, auth, blobs, exports and third-party scripts.
 POST /auth/redeem
 { "code": "…", "device": {"name":"Pixel 9","platform":"android","public_key":"<SPKI b64, P-256>"},
   "account": {"kind":"system","display_name":"The Stars","handle":"stars"} }   // omitted for device invites
-→ 201 { "account_id":"…", "device_id":"…", "short_id":"a1b2c3d4", "session":"<token>", "expires_at":… }
+→ 201 { "account_id":"…", "device_id":"…", "short_id":"a1b2c3d4", "session":"<token>", "expires_at":…,
+         "link"?: "<root wrapped under the Link secret>", "link_kid"?: "<kid of that root>" }
 ```
+
+`link` and `link_kid` come only with a device invite that carried a Link (`POST /devices/invite`
+below) while it is `pending` (ENCRYPTION §5.2 steps 4 and 6): the redeem marks it `redeemed` by the
+new device in the same transaction. A Link a root expired first (a rotation between making the
+link and using it) is not echoed: the device enrolls without keys and asks to be approved.
 
 `account.kind` is the joiner's own answer (D-093): `system` or `person` on either kind of account
 invite; omitted, the invite's kind stands. Anything else is `400 bad_request` and leaves the invite
@@ -77,8 +97,49 @@ Link another device of the same account (any enrolled device; one use, 1 day):
 
 ```
 POST /devices/invite            Authorization: Bearer <session>
+{ "link": "<80 chars>", "link_kid": "<22 chars>" }      // optional (ENCRYPTION §5.2 step 1)
 → 200 { "code":"…", "url":"https://chorus.…/i/<code>", "lan_url":null, "qr_svg":"<svg…>", "expires_at":… }
 ```
+
+A sealed account's device sends its Link with the invite: `link` = the current root wrapped under
+`HKDF(L, "chorus/v1/link")` for a fresh Link secret `L` that only the URL fragment carries,
+`link_kid` = that root's kid. Both or neither (`400 bad_request` otherwise, as for any other body).
+`link_kid` must be the kid of the account's newest applied root: `409 stale_key` otherwise, and no
+invite is made (a root was applied meanwhile, or the account has none; the device takes the newer
+root and makes a new Link). The invite and its Link are stored together.
+The server keeps it with the invite (`device_link`, `pending`) and can't open it. The answer is
+unchanged.
+
+The account reads the state of its Links (§5.2 step 6):
+
+```
+GET /devices/links              Authorization: Bearer <session>
+→ 200 { "items": [ { "id":"<the invite's code hash>", "state":"pending"|"redeemed"|"expired",
+                     "device_id":"…"|null, "link_kid":"…", "created_at":…, "expires_at":… } ] }
+```
+
+`redeemed` names the device that used it; `expired` is a Link a root was applied before (its
+devices must make a new one, or approve the device) or whose invite's day has passed.
+
+Register the calling device's seal key (ENCRYPTION §4.1), after enrolment, never inside the redeem:
+
+```
+PUT /devices/seal-key           Authorization: Bearer <session>
+{ "seal_key": "<b64url SPKI>", "seal_alg": "p256", "seal_sig": "<86 chars>", "approve"?: "<43 chars>"|null }
+→ 204
+```
+
+`seal_sig` is ECDSA P-256/SHA-256 by the device's enrolment key over the text
+`"chorus-seal-key
+" + device_id + "
+" + seal_key`, as `r ‖ s` (an Android Keystore's DER is
+converted by the client); either `s` is accepted. The checks run in ENCRYPTION §4.9's order: a
+missing, `null` or non-string `seal_alg` is `400 bad_request`, another value `400 unsupported_alg`,
+a `seal_key` that is not a P-256 key (the canonical 91-byte SPKI of a point on the curve)
+`400 bad_point`; then a signature that does not verify `400 bad_request`. The same `seal_key` and
+`seal_alg` again add or replace the approval tag `approve` (§5.1 step 7; `null` clears it, absent
+keeps it); a different key on a device that has one is `409 conflict` (a device that lost its seal
+key is signed out and linked again). A suspended account registers nothing (`403 suspended`).
 
 On a Chorus Home server (`[server] lan_listen`, D-071) `lan_url` is the home-wifi invite a phone
 opens, `chorus://<lan ip>:<port>/i/<code>#pin=sha256/<b64url>` (https underneath; the app's own
@@ -95,7 +156,8 @@ with an optional body `{"wipe": true}` (absent or `false`: the device keeps its 
 closed on its next frame (`error unauthenticated`). When it next renews it learns when it was
 signed out (§2.2). Revoking the device you're calling from is a 400; another account's device is
 a 404; a body that isn't that JSON is a 400. `GET /me` lists the account's devices (signed-out
-ones aren't listed).
+ones aren't listed), each with `seal_key`, `seal_alg` and `approve` (null until registered), so the
+account's other devices can approve a waiting one by its tag (ENCRYPTION §5.1 step 7).
 
 `GET /push/vapid` → `{public_key}` is the server's VAPID key for browsers' `pushManager.subscribe`
 (D-061). Browsers then register below like any device.
@@ -483,7 +545,9 @@ compression, ZIP64 when needed): `README.txt`, `ops.jsonl` (exactly the direct e
 at — attachments and their thumbnails, avatars, banners, custom emoji; never another account's,
 even one visible in a shared space), and `manifest.json` (format 1: account, times, server
 version, instance, `ops {count, sha256}`, `blobs [{hash, size, mime, filenames, file}]`,
-`missing` and `damaged` hashes — a file that's gone or fails its hash is listed, not fatal).
+`missing` and `damaged` hashes — a file that's gone or fails its hash is listed, not fatal;
+`keys_admitted`, the ids of the account's live key records this server admitted, which an import
+admits and no other; a purged one is a tombstone and isn't listed, DATA_MODEL §4.1b).
 `status`: `queued` → `running` (`phase` `ops`, `csv`, `blobs`, `zip`; `done`/`total` count ops,
 then tables, then files; `bytes` written) → `done` | `failed` (`error` says why, e.g. not enough
 free disk: a job refuses to leave less free space than twice its estimated size) | `cancelled`
@@ -597,7 +661,10 @@ fenced.
 
 The `Welcome` frame carries `read_only` when the account may not write over this connection:
 `"suspended"` (D-167: a suspended account's devices read and export, and write nothing) or
-`"upgrade_required"` (a device below what the account needs; not sent yet). The field is absent
+`"upgrade_required"` (a device whose `hello.caps` lacks what its sealed account needs, ENCRYPTION
+§9.1: every push it makes is refused `upgrade_required`, plain spaces included, and it is sent no op
+holding an envelope; its open sockets are closed when its account's first root is applied, so the
+next welcome says so). The field is absent
 when writes are allowed, `"upgrade_required"` wins when both apply, and a client that does not know
 a value treats the connection as read-only (SYNC.md 6.2).
 
