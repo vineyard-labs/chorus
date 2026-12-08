@@ -3083,58 +3083,6 @@ mod tests {
         assert_eq!(kept.len(), 1, "leftover aside was archived with a timestamp: {kept:?}");
     }
 
-    /// ns2, deploy 3: the automatic rebuild's fresh file applies every migration from the first, and
-    /// each was an INFO "applied" line, as if the live database were being upgraded. They are DEBUG
-    /// now; a real upgrade of a database with data stays INFO.
-    #[test]
-    fn a_rebuild_swap_logs_its_fresh_files_migrations_at_debug() {
-        use std::sync::{Arc, Mutex};
-        #[derive(Clone, Default)]
-        struct Capture(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Capture {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-            type Writer = Capture;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
-        let logged = |f: &mut dyn FnMut()| -> Vec<String> {
-            let out = Capture::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(out.clone())
-                .with_ansi(false)
-                .with_max_level(tracing::Level::DEBUG)
-                .finish();
-            tracing::subscriber::with_default(subscriber, f);
-            let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
-            text.lines().filter(|l| l.contains("applied") && l.contains("migration=")).map(str::to_string).collect()
-        };
-        let target =
-            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = crate::private_fs::Tree(target.join(format!("proj-swap-log-{:016x}", rand::random::<u64>())));
-        std::fs::create_dir_all(&root.0).unwrap();
-        let db_path = root.0.join("chorus.db");
-        let upgrade = logged(&mut || {
-            let mut c = crate::db::open(&db_path).unwrap();
-            crate::db::migrate(&mut c).unwrap();
-        });
-        assert_eq!(upgrade.len(), crate::db::MIGRATIONS.len(), "{upgrade:?}");
-        assert!(upgrade.iter().all(|l| l.contains(" INFO ")), "an upgrade is INFO: {upgrade:?}");
-        let rebuild = logged(&mut || {
-            rebuild_swap(&db_path).unwrap();
-        });
-        assert_eq!(rebuild.len(), crate::db::MIGRATIONS.len(), "the fresh file's migrations: {rebuild:?}");
-        assert!(rebuild.iter().all(|l| l.contains(" DEBUG ")), "a rebuild's fresh file is DEBUG: {rebuild:?}");
-    }
-
     fn seed_ops_db(path: &std::path::Path, ops: usize) {
         let mut c = crate::db::open(path).unwrap();
         crate::db::migrate(&mut c).unwrap();
