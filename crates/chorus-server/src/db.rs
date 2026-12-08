@@ -269,8 +269,21 @@ pub fn check_migratable(conn: &Connection) -> anyhow::Result<usize> {
 }
 
 /// Apply pending migrations, each in its own transaction. The caller backs up first when the
-/// database already holds data (OPS.md §5).
+/// database already holds data (OPS.md §5). Each applied migration is logged at INFO: an upgrade of a
+/// database that holds data is worth reading in the log.
 pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
+    migrate_logged(conn, false)
+}
+
+/// [`migrate`] for a database this process just created to fill itself (a rebuild's fresh file, an
+/// export's copy): every migration from the first is logged at DEBUG, not INFO. Such a build applies
+/// all of them each time, and forty INFO lines per automatic rebuild read like an upgrade that never
+/// happened (ns2, deploy 3).
+pub fn migrate_new(conn: &mut Connection) -> anyhow::Result<usize> {
+    migrate_logged(conn, true)
+}
+
+fn migrate_logged(conn: &mut Connection, quiet: bool) -> anyhow::Result<usize> {
     let from = check_migratable(conn)?;
     for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(from) {
         let tx = conn.transaction()?;
@@ -295,7 +308,11 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
             }
         }
         tx.commit()?;
-        tracing::info!(migration = name, "applied");
+        if quiet {
+            tracing::debug!(migration = name, "applied");
+        } else {
+            tracing::info!(migration = name, "applied");
+        }
     }
     // A database already at this build's schema still starts a new identity cache generation: an
     // in-process entry from any earlier run of this binary must never answer (D-448). A database the

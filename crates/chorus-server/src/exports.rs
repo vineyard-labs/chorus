@@ -373,7 +373,7 @@ pub fn sqlite_copy(source: &Connection, account: &str, work_dir: &Path) -> anyho
     let path = work_dir.join(format!("export-{:016x}.sqlite", rand::random::<u64>()));
     let _cleanup = TemporaryCopy(path.clone());
     let mut target = db::open(&path)?;
-    db::migrate(&mut target)?;
+    db::migrate_new(&mut target)?;
     // the account's own rows of every table data_locations says the export takes: its account
     // and device rows, its authored ops, and retained legacy history of its posts (D-107) that no
     // op can rebuild (only for posts the copied log creates, so the rebuild has nothing
