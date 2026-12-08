@@ -13,6 +13,7 @@
   import PkImport from './PkImport.svelte';
   import Wordmark from './kit/Wordmark.svelte';
   import WelcomeBlobs from './kit/WelcomeBlobs.svelte';
+  import StorageNotes from './kit/StorageNotes.svelte';
 
   let { projection, name, ondone }: { projection: Projection; name: string; ondone: () => void } = $props();
 
@@ -89,6 +90,8 @@
 
 <WelcomeBlobs />
 <main aria-label="Setup">
+  <!-- what the storage can't do yet shows here too: setup makes members and words (r19) -->
+  <StorageNotes />
   <h1 class="art">
     <Wordmark />
     {#if step === 0}<span class="line">VOICE FOR THE MANY</span>
@@ -184,6 +187,7 @@
   .card.dashed { background: none; border: 2px dashed var(--ink); color: var(--cream); gap: var(--s-2); }
   .disc { display: grid; place-items: center; width: 48px; height: 48px; border-radius: 50%; background: var(--cream); color: var(--ink); }
   .card.dashed em { font-size: var(--fs-base); font-weight: 500; }
+  main :global(.storage-note) { width: 100%; box-sizing: border-box; padding: var(--s-2) var(--s-3); border-radius: var(--r-row); background: var(--cream); color: var(--ink); }
   .error { margin: 0; padding: var(--s-2) var(--s-3); border-radius: var(--r-row); background: var(--cream); color: #9e2a1e; font-size: var(--fs-sm); }
   .buttons { width: 100%; display: flex; align-items: center; justify-content: flex-end; gap: var(--s-3); }
   .back { margin-right: auto; display: flex; align-items: center; gap: var(--s-2); padding: 9px var(--s-4); border: 0; background: none; color: var(--cream); font: inherit; font-size: 14px; font-weight: 700; letter-spacing: 0.3px; text-transform: uppercase; cursor: pointer; }

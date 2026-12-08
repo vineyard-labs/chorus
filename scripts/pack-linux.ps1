@@ -84,7 +84,6 @@ if ($WithData) {
     & $exe --config $toml backup --to (Join-Path $stage 'import')
     if ($LASTEXITCODE) { throw 'snapshot failed' }
 }
-
 # shell scripts must reach Linux with LF endings, whatever git's checkout did
 foreach ($sh in @((Join-Path $stage 'install.sh'))) {
     $text = [IO.File]::ReadAllText($sh).Replace("`r`n", "`n")
@@ -97,5 +96,12 @@ $tar = Join-Path $Out "chorus-linux-$version.tar.gz"
 if (Test-Path $tar) { Remove-Item $tar }
 tar.exe -czf $tar -C $Out chorus
 if ($LASTEXITCODE) { throw 'tar failed' }
+if ($WithData) {
+    # The staging copy in the unpacked bundle directory is plaintext of the whole database (Astra
+    # R6-14, data_locations "installer packing stage"): the bundle now holds it, so the stage goes.
+    Remove-Item -Recurse -Force (Join-Path $stage 'import')
+    Write-Host '   The bundle holds a plaintext snapshot of the data. Keep it somewhere only you can' -ForegroundColor Yellow
+    Write-Host '   read, delete it after the import, and delete import/ from the unpacked bundle on the server.' -ForegroundColor Yellow
+}
 Write-Host ("== {0} ({1:N1} MB)" -f $tar, ((Get-Item $tar).Length / 1MB)) -ForegroundColor Green
 Write-Host '   On the server: tar xzf <file> && cd chorus && sudo bash install.sh --domain <domain> [--import]'

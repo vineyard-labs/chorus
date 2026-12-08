@@ -372,6 +372,32 @@ pub const TABLES: &[Table] = &[
         unreached: &[],
         export: None,
     },
+    // E2a (ENCRYPTION §5.2 step 6): a device invite's Link, before the invite it is keyed by.
+    Table {
+        name: "device_link",
+        content: &["link"],
+        plain: &[
+            ("code_hash", "the device invite's code hash (a hash of a credential)"),
+            ("account_id", ACCOUNT_ID),
+            ("link_kid", "the id of the root key the link wraps: a hash, not the key"),
+            ("state", "pending, redeemed or expired"),
+            ("device_id", ID),
+            ("created_at", "a clock"),
+        ],
+        erase: Erase::Rules(&[
+            Rule { targets: ACCOUNT, sql: "DELETE FROM device_link WHERE account_id = ?1" },
+            Rule {
+                targets: ACCOUNT,
+                sql: "DELETE FROM device_link WHERE code_hash IN (SELECT code_hash FROM invite WHERE account_id = ?1)",
+            },
+        ]),
+        unreached: &[
+            (TargetKind::Op, "a link belongs to its account's device invite; purging one op leaves it"),
+            (TargetKind::Message, "a link belongs to its account's device invite; purging one message leaves it"),
+        ],
+        // the account's own Links (a wrap only the URL fragment's secret opens)
+        export: Some("account_id=?1"),
+    },
     Table {
         name: "invite",
         content: &[],
@@ -632,6 +658,12 @@ pub const TABLES: &[Table] = &[
             ("short_id", ID),
             ("platform", "the platform's name"),
             ("public_key", "the device's public key"),
+            // E2a (ENCRYPTION §4.1)
+            ("seal_key", "the device's seal key: a public key"),
+            ("seal_alg", "the seal key's algorithm name (D-504)"),
+            ("seal_sig", "a signature by the device key over the seal key"),
+            ("approve", "a comparison tag the account's other devices read; not secret by design (§4.9)"),
+            ("caps", "capability names the device stated in its latest hello"),
         ],
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM device WHERE account_id = ?1" }]),
         unreached: &[
@@ -643,7 +675,14 @@ pub const TABLES: &[Table] = &[
     Table {
         name: "account",
         content: &["handle", "display_name", "avatar_blob", "settings"],
-        plain: &[("id", ID), ("kind", "the account kind"), ("clocks", CLOCKS)],
+        plain: &[
+            ("id", ID),
+            ("kind", "the account kind"),
+            ("clocks", CLOCKS),
+            // E2a (ENCRYPTION §9.1)
+            ("sealed_at", "a clock: when the account's first root was applied"),
+            ("needs", "the capability names a device must state to write (`seal1`)"),
+        ],
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM account WHERE id = ?1" }]),
         unreached: &[(
             TargetKind::Op,
@@ -661,15 +700,36 @@ pub const TABLES: &[Table] = &[
             ("key", "a setting's name"),
             (
                 "value",
-                "server settings and counters: instance id, epoch, schema version, VAPID key, last \
-                 error, and the identity cache's generation token (ACCESS-0, D-448)",
+                "server settings and counters: instance id, epoch, schema version, projection version, \
+                 VAPID key, last error, and the identity cache's generation token (ACCESS-0, D-448) \
+                 (no content); legacy keys \
+                 from the parked offsite uploader (D-466) - `offsite_receipts`, \
+                 `offsite_last_failure_at`, `offsite_last_failure_kind` and `offsite_publishing_since` - keep \
+                 only object keys, sizes, digests and times, and a purge clears them; obsolete \
+                 integration-era shared-pool keys are forgotten on start (D-515); \
+                 `branch_id` and `restored_from_branch` are random ids a \
+                 restore writes (the history branch the database is on, and the one it was restored \
+                 from: round 7 item 2, D-466); `key_records_after_seq` is the last op number stored before \
+                 key records were checked (E2a)",
             ),
         ],
-        erase: Erase::Rules(&[]),
+        // D-466: the offsite uploader is parked, but a database from a build that ran it may still
+        // keep its receipts and failure record (they name copies of what a purge erases). Any purge
+        // clears them, so an old receipt cannot outlive the content it describes.
+        erase: Erase::Rules(&[Rule {
+            targets: EVERY,
+            sql: "DELETE FROM server_meta WHERE key IN ('offsite_receipts', 'offsite_last_failure_at', \
+                  'offsite_last_failure_kind', 'offsite_publishing_since')",
+        }]),
         unreached: &[],
         export: None,
     },
 ];
+
+/// Columns a rebuild derives from the log in a table that is no projection: the rebuild resets them
+/// before it replays, and a restore's check compares them by row key (`backup::compare_rebuild`).
+/// `account`: the sealed state its roots give it (E2a, `accounts::reset_sealed`, `mark_sealed`).
+pub const DERIVED_COLUMNS: &[(&str, &str)] = &[("account", "id, sealed_at, needs")];
 
 /// The full-text search indexes: virtual tables (with their shadow tables) the rebuild drops
 /// and makes again.
@@ -733,6 +793,10 @@ pub enum Shape {
     Dirs,
     /// Entries directly in the directory whose names start with this.
     Named(&'static str),
+    /// An owner-private scratch tree named with its prefix and 16 lowercase hex digits.
+    Scratch(&'static str),
+    /// A snapshot tree named by the backup protocol's parser.
+    SnapshotDirectory(fn(&str) -> bool),
 }
 
 /// How a purge erases what a location holds.
@@ -794,6 +858,9 @@ fn purge_log(cfg: &Config) -> PathBuf {
 fn upload_lock(cfg: &Config) -> PathBuf {
     cfg.server.data_dir.join(crate::blobs::UploadPurgeGuard::FILE)
 }
+fn purge_finish_lock(cfg: &Config) -> PathBuf {
+    cfg.server.data_dir.join(crate::blobs::PurgeFinishGuard::FILE)
+}
 fn server_lock(cfg: &Config) -> PathBuf {
     cfg.server.data_dir.join(crate::server_lock::FILE)
 }
@@ -803,14 +870,14 @@ fn tls(cfg: &Config) -> PathBuf {
 fn backups(cfg: &Config) -> PathBuf {
     cfg.backup_dir()
 }
+fn rotation_work(cfg: &Config) -> PathBuf {
+    cfg.server.data_dir.clone()
+}
 fn old_data_dir(cfg: &Config) -> PathBuf {
     cfg.server.data_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf()
 }
 fn rebuild_files(cfg: &Config) -> PathBuf {
     cfg.db_path().with_extension("db.rebuild")
-}
-fn set_aside(cfg: &Config) -> PathBuf {
-    crate::project::set_aside_path(&cfg.db_path())
 }
 
 const NOT_KEPT: &str = "a copy made for its account on request; asked for again after a restore";
@@ -864,6 +931,15 @@ pub const FILES: &[Location] = &[
         backup: InBackup::No("made again on start"),
     },
     Location {
+        name: "purge finisher lock",
+        path: Some(purge_finish_lock),
+        shape: Shape::File(&[]),
+        erase: FileErase::NoContent(
+            "an empty cross-process lock: one finisher of a committed purge's record at a time",
+        ),
+        backup: InBackup::No("made again when a purge finishes"),
+    },
+    Location {
         name: "server lock",
         path: Some(server_lock),
         shape: Shape::File(&[]),
@@ -895,33 +971,121 @@ pub const FILES: &[Location] = &[
     },
     Location {
         name: "database set aside by a rebuild",
-        path: Some(set_aside),
-        shape: Shape::File(&[]),
-        erase: FileErase::OutOfReach("put back (or removed) before the server or a purge opens the database"),
-        backup: InBackup::No("temporary"),
+        path: Some(rotation_work),
+        shape: Shape::Named("chorus.db.before-rebuild"),
+        erase: FileErase::OutOfReach(
+            "an interrupted swap's `chorus.db.before-rebuild` is put back before a purge opens the database, \
+             while archived `chorus.db.before-rebuild-<ms>` copies keep pre-purge content until the operator \
+             deletes them; the purge command counts them",
+        ),
+        backup: InBackup::No("temporary while a swap runs, or kept aside after an interrupted swap until deleted"),
     },
     Location {
         name: "backup snapshots",
         path: Some(backups),
         shape: Shape::Named("chorus-"),
+        // each holds its own chorus.db, manifest.json, verified.json and blobs/ (hard links to the
+        // same bytes where the filesystem allows; D-515): an attachment's bytes leave the disk with
+        // the last snapshot that links them
         erase: FileErase::OutOfReach(BEFORE),
         backup: InBackup::No("it is the backup"),
     },
     Location {
-        name: "backup file pool",
+        name: "backup directory marker",
         path: Some(backups),
-        shape: Shape::Named("blobs"),
-        erase: FileErase::OutOfReach(BEFORE),
+        shape: Shape::Named(crate::backup::MARKER),
+        erase: FileErase::NoContent(
+            "a format number and a random folder id: marks a directory Chorus keeps backups in",
+        ),
+        backup: InBackup::No("made again by the next backup"),
+    },
+    Location {
+        name: "backup directory lock",
+        path: Some(backups),
+        shape: Shape::Named(crate::backup::LOCK),
+        erase: FileErase::NoContent("an empty lock file: every change in the backup directory holds it (D-515)"),
+        backup: InBackup::No("made again when needed"),
+    },
+    Location {
+        name: "backup restore record",
+        path: Some(backups),
+        shape: Shape::Named(crate::backup::RESTORES),
+        erase: FileErase::NoContent(
+            "one appended JSON line per restore from a snapshot in this directory: when, the new history branch's random id, the branch it was restored from and the snapshot's name - ids and times only (round 7 item 2, D-466); it tells the owner why copies from before a restore stay until they remove them",
+        ),
+        backup: InBackup::No("a record beside the backups"),
+    },
+    Location {
+        name: "backup being written",
+        path: Some(backups),
+        shape: Shape::Named(crate::backup::STAGING),
+        erase: FileErase::OutOfReach(
+            "a snapshot or pre-migration copy being written (.staging-…): published by one rename once whole and checked; what an interrupted run left is removed the next time the directory's lock is taken, and the purge command counts it with the copies that predate a purge",
+        ),
+        backup: InBackup::No("it is a backup in progress"),
+    },
+    Location {
+        name: "backup being removed",
+        path: Some(backups),
+        shape: Shape::Named(crate::backup::DELETING),
+        erase: FileErase::OutOfReach(
+            "a snapshot rotation has decided to remove (.deleting-…): removed at once, or the next time the directory's lock is taken; the purge command counts it",
+        ),
+        backup: InBackup::No("it is a backup being removed"),
+    },
+    Location {
+        name: "older build's parked snapshot copies",
+        path: Some(backups),
+        shape: Shape::SnapshotDirectory(crate::backup::is_legacy_recovery_name),
+        erase: FileErase::OutOfReach(
+            "a snapshot copy an integration-era build parked (.retiring-…, .unfinished-chorus-…): never removed automatically - the owner checks and deletes it; its manifest keeps its attachments in the old shared pool, and the purge command counts it",
+        ),
+        backup: InBackup::No("it holds a previously captured copy"),
+    },
+    Location {
+        name: "older build's shared attachment pool",
+        path: Some(backups),
+        shape: Shape::Named(crate::backup::BLOB_POOL),
+        erase: FileErase::OutOfReach(
+            "the legacy shared blobs directory beside the snapshots, written by builds before D-515: a file stays only while a snapshot without its own blobs directory (an older build's), or a snapshot in a folder the owner made (that folder, or one level down) without its own copy, names it; rotation removes the other Chorus attachment files (blobs/<aa>/<bb>/<sha256>), and the pool once it is empty. A missing or unreadable manifest of such a snapshot stops the sweep, and files of any other shape are left in place. Snapshots this build writes hard-link what they take from it, so its removal frees no bytes they still hold",
+        ),
         backup: InBackup::No("it is the backup"),
     },
     Location {
         name: "pre-migration snapshots",
         path: Some(backups),
-        shape: Shape::Named("pre-migrate-"),
+        shape: Shape::Named(crate::backup::PRE_MIGRATION),
         erase: FileErase::OutOfReach(
-            "taken before a migration and rotated to the newest two once a nightly snapshot on the current schema exists (D-457); a purge refuses an unmigrated database, so it never makes one of its own target (D-458)",
+            "taken before a migration and rotated to the newest two per installation once a snapshot on the current schema exists (D-457); a purge refuses an unmigrated database (D-458)",
         ),
         backup: InBackup::No("it is a backup"),
+    },
+    Location {
+        name: "pre-migration copy state",
+        path: Some(backups),
+        shape: Shape::Named(crate::backup::PRE_MIGRATION_META),
+        erase: FileErase::NoContent(
+            "size, mtime, schema/projection version and op count of the live database when the last pre-migration copy was taken so repeated failed starts reuse it (no user content)",
+        ),
+        backup: InBackup::No("made again on the next pre-migration copy"),
+    },
+    Location {
+        name: "older build's restore check",
+        path: Some(backups),
+        shape: Shape::Named(crate::private_fs::RESTORE_SCRATCH),
+        erase: FileErase::OutOfReach(
+            "owner-only chorus-restore-<id>/ an integration-era Windows writer left in the backup directory: removed when the directory's lock is taken once it is a day old, and the purge command counts it with the copies that predate a purge",
+        ),
+        backup: InBackup::No("a working copy of a backup"),
+    },
+    Location {
+        name: "backup verification scratch",
+        path: Some(rotation_work),
+        shape: Shape::Scratch(crate::private_fs::RESTORE_SCRATCH),
+        erase: FileErase::OutOfReach(
+            "the owner-only chorus-restore-<id>/ under the server data directory where a backup and rotation run the restore's check on a staged copy: removed by the run, reported by purge, and swept by a later check after a day",
+        ),
+        backup: InBackup::No("temporary verification of a backup"),
     },
     Location {
         name: "catch-up spools",
@@ -949,6 +1113,51 @@ pub const FILES: &[Location] = &[
             "`deploy/linux/install.sh --replace-data` moves the old directory beside the new one and keeps it for good, with its WAL and free pages; the operator deletes it (OPS §5), no purge can",
         ),
         backup: InBackup::No("the previous install's data"),
+    },
+    Location {
+        name: "recovery scratch",
+        path: None,
+        shape: Shape::Named("chorus-restore-"),
+        erase: FileErase::OutOfReach(
+            "owner-only chorus-restore-<id>/ (the restore's staged copy) in the destination's parent, wherever the owner runs it; the run removes it, and the next restore in that directory removes one an interrupted run left once it is a day old (OPS §5). Legacy, kept until the owner deletes it (D-466): a `chorus-offsite-<id>/` an older build's offsite check or restore left in its --work directory",
+        ),
+        backup: InBackup::No("a working copy of a backup"),
+    },
+    Location {
+        name: "installer import staging",
+        path: Some(old_data_dir),
+        shape: Shape::Named("import-work"),
+        erase: FileErase::OutOfReach(
+            "`deploy/linux/install.sh --import` copies the snapshot to import-work/in and restores it to import-work/restored (0700, the chorus user); install.sh removes it when the import ends, on any exit, and a leftover at its next start",
+        ),
+        backup: InBackup::No("a copy of a backup being imported"),
+    },
+    Location {
+        name: "installer packing stage",
+        path: None,
+        shape: Shape::Tree,
+        erase: FileErase::OutOfReach(
+            "`scripts/pack-linux.ps1 -WithData` writes a plaintext snapshot to the bundle's import/ while packing, on the packing machine; the script removes it once the bundle exists (a failed run leaves it for the operator)",
+        ),
+        backup: InBackup::No("it is a backup"),
+    },
+    Location {
+        name: "installer bundle",
+        path: None,
+        shape: Shape::Tree,
+        erase: FileErase::OutOfReach(
+            "the chorus-linux-<version>.tar.gz the operator carries to the server holds the same plaintext snapshot with -WithData; the operator keeps it and deletes it themselves, outside any automatic deletion",
+        ),
+        backup: InBackup::No("it is a backup"),
+    },
+    Location {
+        name: "installer import input",
+        path: None,
+        shape: Shape::Named("import"),
+        erase: FileErase::OutOfReach(
+            "`deploy/linux/install.sh --import` reads the snapshot from import/ beside the unpacked bundle; it copies it into import-work/in (owner-only) and never deletes this operator-held copy: delete the unpacked bundle after a successful import",
+        ),
+        backup: InBackup::No("it is a backup"),
     },
     Location {
         name: "in-memory copies (webhook retries, socket queues)",
@@ -979,6 +1188,18 @@ impl Location {
                 let top = at.join(first);
                 top.is_dir()
             }),
+            Shape::Scratch(prefix) => path
+                .strip_prefix(&at)
+                .ok()
+                .and_then(|r| r.components().next())
+                .and_then(|entry| entry.as_os_str().to_str())
+                .is_some_and(|name| crate::private_fs::is_scratch_name(prefix, name)),
+            Shape::SnapshotDirectory(matches) => path
+                .strip_prefix(&at)
+                .ok()
+                .and_then(|r| r.components().next())
+                .and_then(|entry| entry.as_os_str().to_str())
+                .is_some_and(matches),
             Shape::Named(prefix) => path
                 .strip_prefix(&at)
                 .ok()
@@ -1483,6 +1704,180 @@ mod tests {
             }
         }
         problems
+    }
+
+    /// D-466: offsite uploads are parked, so a bucket copy is no longer a location this build
+    /// writes. What an older build could have left behind is still declared: the receipt and
+    /// failure keys in `server_meta` (legacy, kept until purge) are cleared by every purge, so a
+    /// receipt cannot outlive the content it describes.
+    #[test]
+    fn the_parked_offsite_uploads_leave_only_legacy_entries_that_a_purge_clears() {
+        assert!(
+            !FILES.iter().any(|loc| loc.name.contains("offsite")),
+            "this build uploads nothing offsite (D-466), so no bucket location is declared"
+        );
+        let meta = TABLES.iter().find(|t| t.name == "server_meta").expect("server_meta is declared");
+        assert!(meta.content.is_empty(), "a setting holds no message or post text");
+        let described = meta.plain.iter().find(|(col, _)| *col == "value").map(|(_, what)| *what).unwrap_or("");
+        for key in
+            ["offsite_receipts", "offsite_last_failure_at", "offsite_last_failure_kind", "offsite_publishing_since"]
+        {
+            assert!(described.contains(key), "the legacy offsite key {key} is declared: {described}");
+        }
+        assert!(described.contains("legacy") && described.contains("D-466"), "{described}");
+        for kind in EVERY {
+            assert!(applies(meta, *kind), "a {kind:?} purge clears the legacy offsite keys");
+        }
+    }
+
+    /// Round 7 finding 3 / D-515 (D-443): the plaintext copies a crash can leave in the backup
+    /// directory and data directory are registered under the names this code writes them, with
+    /// what cleans each up. An unregistered one is a copy no purge is told about and no sweep
+    /// knows to remove.
+    #[test]
+    fn the_backup_directory_copies_an_interrupted_run_leaves_are_registered() {
+        let mut cfg = Config::default();
+        cfg.server.data_dir = "/srv/chorus/data".into();
+        cfg.backup.dir = Some(PathBuf::from("/srv/chorus/backups"));
+        let find =
+            |name: &str| FILES.iter().find(|loc| loc.name == name).unwrap_or_else(|| panic!("{name} is registered"));
+
+        // Staged snapshots and pre-migration copies live under `.staging-*` until published.
+        let staged = find("backup being written");
+        let FileErase::OutOfReach(staged_reason) = staged.erase else {
+            panic!("a purge never writes a backup in progress")
+        };
+        assert!(staged_reason.contains(".staging-") && staged_reason.contains("lock"), "{staged_reason}");
+        assert!(matches!(staged.backup, InBackup::No(_)));
+        assert!(staged.covers(&cfg, &PathBuf::from("/srv/chorus/backups/.staging-pre-migrate-1790000000000.db")));
+        assert!(
+            staged
+                .covers(&cfg, &PathBuf::from("/srv/chorus/backups/.staging-chorus-20260101-040000-00000001/chorus.db"))
+        );
+        assert!(!staged.covers(&cfg, &PathBuf::from("/srv/chorus/backups/pre-migrate-1790000000000.db")));
+
+        // Snapshots being removed live under `.deleting-*` until removed.
+        let deleting = find("backup being removed");
+        assert!(matches!(deleting.erase, FileErase::OutOfReach(_)));
+        assert!(matches!(deleting.backup, InBackup::No(_)));
+        assert!(
+            deleting.covers(
+                &cfg,
+                &PathBuf::from("/srv/chorus/backups/.deleting-chorus-20260101-040000-00000001/chorus.db")
+            )
+        );
+        assert!(
+            !deleting.covers(&cfg, &PathBuf::from("/srv/chorus/backups/chorus-20260101-040000-00000001/chorus.db"))
+        );
+
+        // Older build's restore check scratch in the backup directory.
+        let old_check = find("older build's restore check");
+        assert!(matches!(old_check.erase, FileErase::OutOfReach(_)));
+        assert!(matches!(old_check.backup, InBackup::No(_)));
+        assert!(
+            old_check
+                .covers(&cfg, &PathBuf::from("/srv/chorus/backups/chorus-restore-0123456789abcdef/tree/chorus.db"))
+        );
+
+        // Current verification scratch in the data directory.
+        let verify = find("backup verification scratch");
+        assert!(matches!(verify.backup, InBackup::No(_)));
+        assert!(matches!(verify.erase, FileErase::OutOfReach(_)));
+        assert!(verify.covers(&cfg, &cfg.server.data_dir.join("chorus-restore-0123456789abcdef/tree/chorus.db")));
+        for name in ["chorus-restore-notes", "chorus-restore-0123456789ABCDEF", "chorus-restore-0123456789abcdeff"] {
+            assert!(!verify.covers(&cfg, &cfg.server.data_dir.join(name)));
+        }
+
+        // Parked snapshot copies from older builds are registered strictly and never conflated with staging.
+        let parked = find("older build's parked snapshot copies");
+        assert!(matches!(parked.backup, InBackup::No(_)));
+        assert!(matches!(parked.erase, FileErase::OutOfReach(_)));
+        for name in [".retiring-chorus-20260101-040000-00000001", ".unfinished-chorus-20260101-040000-00000001"] {
+            let contents = cfg.backup_dir().join(name).join("chorus.db");
+            assert!(parked.covers(&cfg, &contents), "{name}");
+            assert!(!staged.covers(&cfg, &contents), "{name}");
+        }
+        for name in
+            [".retiring-chorus-notes", ".retiring-chorus-20260101-040000-0000000F", "chorus-20260101-040000-00000001"]
+        {
+            assert!(!parked.covers(&cfg, &cfg.backup_dir().join(name)), "{name}");
+        }
+
+        let set_aside = find("database set aside by a rebuild");
+        assert!(set_aside.covers(&cfg, &cfg.server.data_dir.join("chorus.db.before-rebuild")));
+        assert!(set_aside.covers(&cfg, &cfg.server.data_dir.join("chorus.db.before-rebuild-1790000000000")));
+    }
+
+    /// Astra R2-7: the recovery scratch and the installer's import staging hold a full plaintext
+    /// database and its attachments. They are registered, and the registry names every prefix the
+    /// code makes them under, so removing either entry (or adding a scratch prefix) fails here.
+    #[test]
+    fn recovery_and_import_staging_are_registered() {
+        let scratch = FILES.iter().find(|loc| loc.name == "recovery scratch").expect("recovery scratch is registered");
+        let FileErase::OutOfReach(reason) = scratch.erase else { panic!("a purge cannot reach a caller's directory") };
+        assert!(reason.contains(crate::private_fs::RESTORE_SCRATCH), "the restore's scratch is named: {reason}");
+        assert!(
+            reason.contains("chorus-offsite-") && reason.contains("D-466"),
+            "a leftover from the parked offsite check is still declared as legacy (D-466): {reason}"
+        );
+        assert!(matches!(scratch.backup, InBackup::No(_)));
+        let import =
+            FILES.iter().find(|loc| loc.name == "installer import staging").expect("import staging is registered");
+        assert!(matches!(import.shape, Shape::Named("import-work")));
+        let install = include_str!("../../../deploy/linux/install.sh");
+        assert!(install.contains("work=\"$OPT/import-work\""), "the registry names the directory install.sh uses");
+        // an interrupted import's leftover, under the data directory's parent as install.sh lays it out
+        let mut cfg = Config::default();
+        cfg.server.data_dir = PathBuf::from("/opt/chorus/data");
+        let leftover = PathBuf::from("/opt/chorus/import-work/in/chorus-20261101-040000-00000001/chorus.db");
+        assert!(import.covers(&cfg, &leftover));
+
+        // Astra R6-14: the plaintext copies the installer path makes elsewhere are declared too:
+        // the packing stage the script removes, the bundle the operator carries, and the extracted
+        // import/ the script reads and never deletes.
+        let find =
+            |name: &str| FILES.iter().find(|loc| loc.name == name).unwrap_or_else(|| panic!("{name} is registered"));
+        let packing = find("installer packing stage");
+        let FileErase::OutOfReach(packing_reason) = packing.erase else { panic!("no purge reaches a packing machine") };
+        assert!(packing_reason.contains("pack-linux.ps1") && packing_reason.contains("import/"), "{packing_reason}");
+        let bundle = find("installer bundle");
+        let FileErase::OutOfReach(bundle_reason) = bundle.erase else { panic!("no purge reaches a carried bundle") };
+        assert!(bundle_reason.contains("operator") && bundle_reason.contains("-WithData"), "{bundle_reason}");
+        let input = find("installer import input");
+        assert!(matches!(input.shape, Shape::Named("import")));
+        let FileErase::OutOfReach(input_reason) = input.erase else { panic!("no purge reaches an operator's bundle") };
+        assert!(input_reason.contains("import-work/in"), "{input_reason}");
+        assert!(
+            install.contains("$HERE/import"),
+            "the registry names the directory install.sh reads the snapshot from"
+        );
+        assert!(
+            install.contains("Delete the unpacked bundle") || install.contains("delete the unpacked bundle"),
+            "install.sh tells the operator about the plaintext copy it leaves"
+        );
+        let pack = include_str!("../../../scripts/pack-linux.ps1");
+        assert!(
+            pack.contains("Remove-Item -Recurse -Force (Join-Path $stage 'import')"),
+            "pack-linux.ps1 removes its plaintext staging copy once the bundle exists"
+        );
+    }
+
+    /// H1 (round 3): a snapshot archives a database location as `snapshot/chorus.db`, the one name
+    /// `backup::database_member` answers (D-443 (a)). A second `InBackup::Database` location would
+    /// pack two members under that one archive name, and every reader of an archive would then
+    /// refuse the set with "a tar entry is a duplicate". Fail here, with the reason, when the
+    /// location is added.
+    #[test]
+    fn exactly_one_database_location_is_backed_up() {
+        let databases: Vec<&str> =
+            FILES.iter().filter(|loc| matches!(loc.backup, InBackup::Database)).map(|loc| loc.name).collect();
+        assert_eq!(
+            databases.len(),
+            1,
+            "a snapshot archives every database location as `snapshot/chorus.db` (backup::database_member), \
+             so a second one would give two members the same archive name and break every archive reader; \
+             give each database location its own archive name there, then relax this test: {databases:?}"
+        );
     }
 
     /// L1 (round 2): every table the rebuild keeps (`project::RETAINED`) is a registry entry, so a

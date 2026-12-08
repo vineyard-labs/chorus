@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"at\":\"019a1b2c3d4e-0007-00000001\",\"below\":\"2KzBewxDTjEF1ydam0SZjmu_iXu3kIrQqHdpnhYZDkA\",\"epoch\":5,\"exchange_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb_A7lJJBzh2t1DUZ5pYOCoW0GmmgXDKBA6orzhWUyhY8T3U6Vb8B3FP2wLDH7ueLQMb_fSWpbiKCuYnO9xwUSg\",\"kid\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"kmac\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"p\":\"ERITFBUWFxgZGhscHR4fIA\",\"reason\":\"signout\",\"revoked\":[\"device:d0\",\"token:t1\"],\"roster\":[[\"recovery:r1\",\"YWJjZGVmZ2hpamtsbW5vcA\"],[\"device:d2\",\"UVJTVFVWV1hZWltcXV5fYA\"],[\"device:d1\",\"QUJDREVGR0hJSktMTU5PUA\"]],\"sign_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45g\"}"
+  ],
+  "description": "the roster is in the statement in the record's order: swapped entries are another MAC",
+  "expect": "IiH7e_oi5DCPwx9KW4OcWgs_woVPPLSdPrXx-EAVbvc",
+  "fn": "seal_root_mac"
+}

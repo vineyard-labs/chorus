@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"boundJson\":[[\"size\",\"9007199254740992\"]],\"path\":\"file_key\",\"row\":\"h1\",\"scope\":\"account:a1\",\"table\":\"attachment\"}"
+  ],
+  "description": "an integer past the safe range (±(2^53 - 1)) is refused as written: JavaScript would round it (§3.4; laneB E1 fix-r4 F2)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_ad"
+}

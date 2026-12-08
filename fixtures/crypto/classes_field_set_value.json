@@ -1,0 +1,20 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"fld_role\",\"kind\":\"field.set_value\",\"payload\":{\"field_id\":\"fld_role\",\"member_id\":\"mem_kai\",\"value\":[\"host\"]},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic field.set_value op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "field_id",
+      "member_id"
+    ],
+    "sealed": [
+      {
+        "field": "field_visibility[field_id]",
+        "path": "value",
+        "rule": "audience"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

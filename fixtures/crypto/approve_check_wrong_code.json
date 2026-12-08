@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"a\":\"AwoRGB8mLTQ7Qg\",\"account\":\"acc_vayne\",\"device_id\":\"dev_new\",\"seal_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg\",\"tag\":\"VK_2C5SG2uU4e3XwX03ttI6WzgkUOEBRtv0wK7EklcU\"}"
+  ],
+  "description": "another code does not make the tag: false",
+  "expect": false,
+  "fn": "seal_approve_check"
+}

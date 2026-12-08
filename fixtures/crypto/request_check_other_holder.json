@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"a\":\"AAECAwQFBgcICQ\",\"account\":\"acc_vayne\",\"device_id\":\"dev_new\",\"holder\":\"acc_friend\",\"seal_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg\",\"tag\":\"yP_TE5fpSPj4etrT9LU7NWVsPjdMBH9yWWyQdR0q5CI\"}"
+  ],
+  "description": "another holder's request does not check under this one: false",
+  "expect": false,
+  "fn": "seal_request_check"
+}

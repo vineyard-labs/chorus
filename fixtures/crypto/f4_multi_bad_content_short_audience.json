@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"\",\"audiences\":[{\"key\":\"AQID\",\"wrap_nonce\":\"AAAAAAAAAAAAAAAA\"}],\"content_key\":\"!\",\"nonce\":\"AAAAAAAAAAAAAAAA\",\"value\":null}"
+  ],
+  "description": "The content key is decoded before an audience key is checked.",
+  "expect": {
+    "error": true,
+    "message": "bad_base64"
+  },
+  "fn": "seal_seal_multi"
+}

@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"device_id\":\"dev_new\",\"seal_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg\"}"
+  ],
+  "description": "the statement the link key's HMAC covers, which only the Link's maker can make (ENCRYPTION 4.9)",
+  "expect": "Y2hvcnVzLWxpbmtlZC8xAAAJYWNjX3ZheW5lAAdkZXZfbmV3AFswWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARzED7DCzzPV9quCOk1NK7xRKNZQM9ru6EqDPfL1dZaZNgsjJnp08RfkkW6myeYLJrqjsHblLGcRHlZQsDrIqoy",
+  "fn": "seal_linked_statement"
+}

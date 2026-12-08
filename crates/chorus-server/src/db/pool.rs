@@ -36,9 +36,11 @@ struct Readers {
 }
 
 impl Db {
-    pub fn new(conn: Connection, count: usize) -> anyhow::Result<Self> {
+    pub fn new(mut conn: Connection, count: usize) -> anyhow::Result<Self> {
         anyhow::ensure!((1..=16).contains(&count), "server.db_readers must be between 1 and 16");
         anyhow::ensure!(conn.is_autocommit(), "Db needs a connection outside a transaction");
+        // The writer's transactions take the write lock at BEGIN, however it was opened (D-519).
+        super::write_immediately(&mut conn);
         conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
         let path = conn.path().unwrap_or_default();
         // Private in-memory and temporary databases cannot be reopened as WAL readers. Tests

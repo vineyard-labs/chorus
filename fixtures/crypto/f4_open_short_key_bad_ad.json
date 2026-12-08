@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"!\",\"envelope\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"keys\":[\"AQID\"]}"
+  ],
+  "description": "Held key length is checked before AD is decoded.",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_open"
+}

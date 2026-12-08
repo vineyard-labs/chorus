@@ -190,6 +190,7 @@ fn ingest_and_rebuild_budgets() {
     chorus_server::access::scope::grant(&c, &acct, &format!("space:{space}")).unwrap();
     let ops = history(total, &acct, &space);
     let s = ingest::Session {
+        caps: Vec::new(),
         account_id: acct.clone(),
         device_id: "dev".into(),
         sample: ClockSample { server_time: T0, mono: None, boot_id: None, offset_ms: 0 },
@@ -830,6 +831,7 @@ fn ingest_ms_per_op(w: &mut common::identity::World) -> (f64, f64, f64, f64, u64
         );
         o.entity_id = Some(new_id(at as u64, [n as u8; 10]));
         let s = ingest::Session {
+            caps: Vec::new(),
             account_id: author.clone(),
             device_id: "phone".into(),
             sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },

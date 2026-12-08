@@ -1,0 +1,22 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"stg_1\",\"kind\":\"stage.save\",\"payload\":{\"definition\":{\"post_id\":\"pst_1\",\"sections\":[]},\"name\":\"Morning pages\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic stage.save op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [],
+    "sealed": [
+      {
+        "field": null,
+        "path": "definition",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "name",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

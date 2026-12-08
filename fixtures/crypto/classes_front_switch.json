@@ -1,0 +1,21 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"op_1\",\"kind\":\"front.switch\",\"payload\":{\"based_on\":\"op_0\",\"entries\":[{\"is_primary\":true,\"level\":\"front\",\"subject_id\":\"mem_kai\",\"subject_type\":\"member\"}],\"note\":\"Tired but here.\",\"notify\":\"silent\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic front.switch op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "based_on",
+      "entries",
+      "notify"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "note",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

@@ -1,0 +1,38 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_handover\",\"entities\":[],\"handover\":{\"checklist\":[{\"id\":\"keys\",\"text\":\"Lock the door\"},{\"id\":\"meds\",\"text\":\"Evening meds\"}],\"deliver\":\"next_switch\"},\"text\":\"Handing over.\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic message.send op (variant 3), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "authors",
+      "channel_id",
+      "handover.checklist.keys.id",
+      "handover.checklist.meds.id",
+      "handover.deliver"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "handover.checklist.keys.text",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "handover.checklist.meds.text",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

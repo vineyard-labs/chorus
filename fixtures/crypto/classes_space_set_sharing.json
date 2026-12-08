@@ -1,0 +1,15 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"spc_lanterns\",\"kind\":\"space.set_sharing\",\"payload\":{\"fronts\":false,\"fronts_delay_min\":60,\"member_names\":true},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic space.set_sharing op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "fronts",
+      "fronts_delay_min",
+      "member_names"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

@@ -1,0 +1,27 @@
+{
+  "args": [
+    "{\"kind\":\"post.create\",\"scope\":\"account:acc_vayne\",\"account_id\":\"acc_vayne\",\"entity_id\":\"pst_1\",\"payload\":{\"kind\":\"note\",\"authors\":[\"mem_kai\"],\"tags\":[],\"text\":\"Sun.\",\"entities\":[],\"attachments\":[\"att_5\"],\"visibility\":{\"mode\":\"private\"}}}",
+    "text",
+    ""
+  ],
+  "description": "a post text binds account, authors and attachments (ENCRYPTION 3.3)",
+  "expect": [
+    [
+      "account",
+      "acc_vayne"
+    ],
+    [
+      "authors",
+      [
+        "mem_kai"
+      ]
+    ],
+    [
+      "attachments",
+      [
+        "att_5"
+      ]
+    ]
+  ],
+  "fn": "seal_bound"
+}

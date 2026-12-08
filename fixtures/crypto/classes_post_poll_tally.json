@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"pst_1\",\"kind\":\"post.poll_tally\",\"payload\":{\"counts\":{\"a\":0,\"b\":2},\"voters\":1},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic post.poll_tally op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "counts",
+      "voters"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

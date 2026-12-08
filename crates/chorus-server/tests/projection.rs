@@ -234,6 +234,7 @@ fn message_attachment_links_survive_out_of_order_delivery_and_rebuild() {
     let attachment = new_id(1, [71; 10]);
     let message = new_id(1, [72; 10]);
     let session = ingest::Session {
+        caps: Vec::new(),
         account_id: account,
         device_id: "d".into(),
         sample: ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },
@@ -296,6 +297,7 @@ fn sql_matches_model_and_rebuild_is_identical() {
             ops.swap(i, r.below(i + 1));
         }
         let s = ingest::Session {
+            caps: Vec::new(),
             account_id: a.clone(),
             device_id: "d".into(),
             sample: ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },
@@ -399,6 +401,7 @@ fn a_file_rebuild_is_identical_and_keeps_its_indexes() {
         (c, a, acct, space)
     };
     let s = ingest::Session {
+        caps: Vec::new(),
         account_id: a,
         device_id: "d".into(),
         sample: ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },
@@ -461,6 +464,7 @@ fn a_swapped_rebuild_equals_an_in_place_one() {
         chorus_server::access::scope::grant(&c, &a, &acct).unwrap();
         chorus_server::access::scope::grant(&c, &a, &space).unwrap();
         let s = ingest::Session {
+            caps: Vec::new(),
             account_id: a,
             device_id: "d".into(),
             sample: ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },
@@ -586,17 +590,39 @@ fn thread_reverse_link_survives_arrival_order_and_rebuild() {
     )
     .unwrap();
     // The thread can arrive before its parent message. Reusing the parent's UUID makes a
-    // concurrent Start thread action converge on one channel across devices.
-    ingest::server_op(
-        &c,
-        &account,
-        "channel.create",
-        &scope,
-        Some(&parent),
-        json!({"space_id":space_id,"kind":"thread","name":"Thread","parent_message_id":parent}),
-        T + 2,
-    )
-    .unwrap();
+    // concurrent Start thread action converge on one channel across devices. Live, a thread on a
+    // parent the server has not seen is held (ACCESS.md §2.3), so this one reaches the log ahead
+    // of its parent the way already-accepted history does: in a restore replay.
+    chorus_server::reconcile::start(&c, T + 2).unwrap();
+    let early = Op {
+        id: new_id(1, [215; 10]),
+        kind: "channel.create".into(),
+        v: 1,
+        scope: scope.clone(),
+        entity_id: Some(parent.clone()),
+        hlc: Hlc::new((T + 2) as u64, 0, 1),
+        device_at: T + 2,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"space_id":space_id,"kind":"thread","name":"Thread","parent_message_id":parent}),
+        seq: None,
+        account_id: Some(account.clone()),
+        device_id: None,
+        occurred_at: Some(T + 2),
+        received_at: None,
+    };
+    let s = ingest::Session {
+        caps: Vec::new(),
+        account_id: account.clone(),
+        device_id: "phone".into(),
+        sample: ClockSample { server_time: T + 2, mono: None, boot_id: None, offset_ms: 0 },
+    };
+    let (ack, stored) = ingest::accept(&c, &s, early, T + 2, true).unwrap();
+    assert!(stored.is_some(), "a restore replays the early thread: {ack:?}");
     ingest::server_op(
         &c,
         &account,
@@ -842,6 +868,7 @@ fn in_order_switches_match_refolding() {
                 let mut o = o.clone();
                 o.scope = acct.clone();
                 let s = ingest::Session {
+                    caps: Vec::new(),
                     account_id: a.clone(),
                     device_id: (*dev).into(),
                     sample: ClockSample { server_time: o.device_at, mono: None, boot_id: None, offset_ms: 0 },
@@ -919,6 +946,7 @@ fn read_states_match_the_model_in_any_order() {
             });
         }
         let s = ingest::Session {
+            caps: Vec::new(),
             account_id: a.clone(),
             device_id: "d".into(),
             sample: ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },
@@ -1092,6 +1120,7 @@ fn accept_at(
         received_at: None,
     };
     let s = ingest::Session {
+        caps: Vec::new(),
         account_id: account.into(),
         device_id: "phone".into(),
         sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
@@ -1233,6 +1262,22 @@ fn equal_clock_case(kind: &str, flip: bool, low_first: bool) {
             }
         }
         _ => {
+            // The post exists: since round 7 a highlight naming a post the server has not seen is
+            // held (`unknown_parent`) instead of passing, exactly like a hidden one.
+            seen.push(
+                ingest::server_op(
+                    &c,
+                    &account,
+                    "post.create",
+                    &acct_scope,
+                    Some(&post),
+                    json!({"kind": "note", "authors": [pm], "text": "x", "entities": [],
+                           "visibility": {"mode": "private"}}),
+                    T,
+                )
+                .unwrap()
+                .op,
+            );
             seen.push(
                 ingest::server_op(
                     &c,
@@ -1313,6 +1358,22 @@ fn out_of_order_add(kind: &str, write_first: bool) -> String {
         .unwrap()
         .op,
     ];
+    // A highlight needs its post to exist: since round 7 one naming a post the server has not seen
+    // is the same `unknown_parent` hold as a hidden one, so the projection tests create it first.
+    ops.push(
+        ingest::server_op(
+            &c,
+            &account,
+            "post.create",
+            &acct_scope,
+            Some(&post),
+            json!({"kind": "note", "authors": [pm], "text": "x", "entities": [],
+                   "visibility": {"mode": "private"}}),
+            T,
+        )
+        .unwrap()
+        .op,
+    );
     // One id and one clock for the add, one for the write: the same in both orders and both runs.
     let (add_id, write_id) = (new_id(T as u64 + 91, [3; 10]), new_id(T as u64 + 92, [4; 10]));
     let (add_hlc, write_hlc) = (Hlc::new((T + 100) as u64, 0, 1), Hlc::new((T + 200) as u64, 0, 1));
@@ -1684,6 +1745,7 @@ fn the_migration_backfill_restores_the_fold_winner_from_the_log() {
 fn channel_images_are_independent_lww_fields_and_survive_rebuild() {
     let (mut c, account, _, scope) = setup();
     let session = ingest::Session {
+        caps: Vec::new(),
         account_id: account.clone(),
         device_id: "d".into(),
         sample: ClockSample { server_time: T, mono: None, boot_id: None, offset_ms: 0 },

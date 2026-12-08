@@ -584,8 +584,8 @@ fn upgrade_restore_and_purge_start_correct_or_empty() {
     cfg.server.data_dir = root.join("data");
     let mut conn = db::open(&cfg.db_path()).unwrap();
     let previous = db::MIGRATIONS.len() - 1;
-    for (_, sql) in &db::MIGRATIONS[..previous] {
-        conn.execute_batch(sql).unwrap();
+    for (name, sql) in &db::MIGRATIONS[..previous] {
+        db::apply_bare(&conn, name, sql).unwrap();
     }
     db::set_meta(&conn, "schema_version", &previous.to_string()).unwrap();
     assert_eq!(db::migrate(&mut conn).unwrap(), 1);
@@ -1025,7 +1025,7 @@ fn a_guest_override_reveals_earlier_channel_messages() {
 }
 
 #[test]
-fn a_message_edit_that_links_a_file_reveals_the_earlier_attach_op() {
+fn a_message_edit_naming_a_file_links_nothing() {
     let mut conn = db::open_memory().unwrap();
     db::migrate(&mut conn).unwrap();
     setup(&conn);
@@ -1034,28 +1034,9 @@ fn a_message_edit_that_links_a_file_reveals_the_earlier_attach_op() {
     assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     let before = digests::digest_in(&conn, &id(2), &scope(10), None).unwrap();
-    {
-        let joined: Option<i64> = conn
-            .query_row(
-                "SELECT joined_at FROM space_member WHERE space_id=?1 AND account_id=?2",
-                rusqlite::params![id(10), id(2)],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let hist = chorus_server::access::rights::can_space(&conn, &id(2), &id(10), "history").unwrap();
-        let msg = chorus_server::oplog::scope_after(&conn, &scope(10), 0, 100)
-            .unwrap()
-            .into_iter()
-            .find(|o| o.entity_id.as_deref() == Some(id(57).as_str()))
-            .unwrap();
-        println!(
-            "DBG BEFORE joined {joined:?} history {hist} message visible {}",
-            chorus_server::access::read::op_visible_to(&conn, &id(2), &msg).unwrap()
-        );
-    }
-    // A plain edit: no file on the op itself (it is not a send), no reference to the edited id,
-    // and a member who may view the channel. It is risky because the edit re-projects the
-    // message's links, so the earlier attach op becomes reachable through it.
+    // An edit can't change a message's attachments (D-227, ENCRYPTION §3.3: every sealed field
+    // binds the creating op's list), so an edit naming a file links nothing: the earlier attach op
+    // stays out of reach, and the edit keeps every warm row.
     apply(
         &conn,
         1,
@@ -1065,10 +1046,17 @@ fn a_message_edit_that_links_a_file_reveals_the_earlier_attach_op() {
         json!({"message_id":id(57),"text":"with a file","attachments":[id(61)]}),
         22,
     );
-    assert_eq!(digests::verify(&conn).unwrap(), 0, "a message change drops every space row");
+    let linked: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM item_attachment WHERE owner_type='message' AND owner_id=?1",
+            rusqlite::params![id(57)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(linked, 0, "the edit's attachments are not stored");
+    assert_eq!(digests::verify(&conn).unwrap(), 20, "every warm row is kept, and is still a full refold");
     let after = digests::digest_in(&conn, &id(2), &scope(10), None).unwrap();
-    assert!(after.count > before.count, "the linked file joined account 2's digest");
-    assert!(warm(&conn, &[None]) > 0);
+    assert_eq!(after.count, before.count + 1, "only the edit itself joined account 2's digest");
     apply(&conn, 1, 10, "message.send", &fresh(12), json!({"channel_id":id(20),"text":"ordinary"}), 23);
     check(&conn, &[None]);
 }
@@ -1238,4 +1226,76 @@ fn an_older_role_assignment_arriving_last_cannot_undo_a_newer_one() {
     project::rebuild(&mut conn).unwrap();
     assert_eq!(role(&conn), before, "the incremental role assignment equals a rebuild");
     drop(conn);
+}
+
+/// E2a (ENCRYPTION §9.1): two devices of one sealed account, one at its gate and one below it,
+/// interleaved with appends of plain ops and of ops holding an envelope. After every step the
+/// capable reader's cached digest is a full refold, the gated reader's digest is its own filtered
+/// view (no envelope), and asking for the gated one never reads, stores or touches a row (option B:
+/// `digests::RULE_VERSION` stays "3").
+#[test]
+fn gated_and_capable_devices_of_one_account_interleave_with_appends() {
+    use chorus_server::access::read::Reader;
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    chorus_server::accounts::mark_sealed(&conn, &id(2), 1).unwrap();
+    let envelope = || json!({"$s": 1, "k": "AAAAAAAAAAAAAAAAAAAAAA", "n": "AAAAAAAAAAAAAAAA", "c": "AAAA"});
+    let account = format!("account:{}", id(2));
+    let two = id(2);
+    let capable = Reader::capable(&two);
+    let gated = Reader { account: &two, gated: true };
+    let rows = |conn: &Connection| -> Vec<(String, String, i64, i64, Vec<u8>)> {
+        let mut st = conn
+            .prepare("SELECT scope, account_id, window_at, at_seq, xor FROM scope_digest ORDER BY 1, 2, 3")
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let mut held = 0u64;
+    for step in 0..12u64 {
+        let clock = 100 + step;
+        match step % 4 {
+            0 => apply(
+                &conn,
+                1,
+                10,
+                "message.send",
+                &fresh(900 + step),
+                json!({"channel_id":id(20),"text":"plain"}),
+                clock,
+            ),
+            1 => {
+                apply(&conn, 1, 10, "channel.set", &id(20), json!({"name": envelope()}), clock);
+                held += 1;
+            }
+            2 => apply_in(&conn, 2, &account, "member.create", &fresh(900 + step), json!({"name": "Kai"}), clock),
+            _ => {
+                apply_in(&conn, 2, &account, "member.create", &fresh(900 + step), json!({"name": envelope()}), clock);
+                held += 1;
+            }
+        }
+        let mut gap = 0u64;
+        for sc in [scope(10), account.clone()] {
+            let c = digests::digest_for(&conn, capable, &sc, None).unwrap();
+            assert_eq!(
+                c,
+                chorus_server::access::read::visible_digest_in(&conn, &id(2), &sc, None).unwrap(),
+                "step {step} {sc}: capable"
+            );
+            let before = rows(&conn);
+            let g = digests::digest_for(&conn, gated, &sc, None).unwrap();
+            assert_eq!(rows(&conn), before, "step {step} {sc}: the gated reader left the cache alone");
+            assert_eq!(
+                g,
+                chorus_server::access::read::visible_digest_for(&conn, gated, &sc, None).unwrap(),
+                "step {step} {sc}: gated"
+            );
+            gap += c.count - g.count;
+        }
+        assert_eq!(gap, held, "step {step}: the gated digests leave out exactly the ops holding an envelope");
+        digests::verify(&conn).unwrap();
+    }
 }

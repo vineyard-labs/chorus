@@ -1,6 +1,6 @@
 // Device identity: a non-extractable P-256 key, enrolment by invite, session renewal by signing a
 // server nonce (docs/API.md §2).
-import { saveDevice, type DeviceRecord } from './persist';
+import { enrolling, onBehalf, saveDevice, type DeviceRecord } from './persist';
 import { ApiError, apiFetch } from '../http';
 
 const b64 = (buf: ArrayBuffer): string => btoa(String.fromCharCode(...new Uint8Array(buf)));
@@ -67,6 +67,8 @@ export async function enrol(
   account: { display_name?: string; handle?: string; kind?: 'system' | 'person' } | null,
   deviceName: string,
 ): Promise<DeviceRecord> {
+  // the copy this enrolment saves into: the one there now (refused if another wipe lands first)
+  const fence = await enrolling();
   const keys = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, [
     'sign',
     'verify',
@@ -81,12 +83,15 @@ export async function enrol(
     },
   );
   const dev: DeviceRecord = { ...e, keys };
-  await saveDevice(dev);
+  await saveDevice(dev, fence);
   return dev;
 }
 
-/** Get a fresh session by signing a challenge with the device key. */
+/** Get a fresh session by signing a challenge with the device key. Saved only over the record of
+ * the same device in the copy this tab opened: a record that a wipe or a new enrolment replaced
+ * while the round trip ran stays as it is (the renewal throws `FenceLost`). */
 export async function renew(dev: DeviceRecord): Promise<DeviceRecord> {
+  const fence = onBehalf('device', { device: dev.device_id });
   const { nonce, instance_id } = await post<{ nonce: string; instance_id: string }>('/auth/challenge', {
     device_id: dev.device_id,
   });
@@ -98,6 +103,6 @@ export async function renew(dev: DeviceRecord): Promise<DeviceRecord> {
     signature: b64(sig),
   });
   const next = { ...dev, session: s.session, expires_at: s.expires_at, is_admin: s.is_admin };
-  await saveDevice(next);
+  await saveDevice(next, fence);
   return next;
 }

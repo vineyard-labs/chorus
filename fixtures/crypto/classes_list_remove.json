@@ -1,0 +1,13 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"lst_close\",\"kind\":\"list.remove\",\"payload\":{\"member_id\":\"mem_june\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic list.remove op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "member_id"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

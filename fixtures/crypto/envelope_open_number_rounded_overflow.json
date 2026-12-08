@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"6TclSvQnTrJ3Dw3Td11nGVebZCDvpbRcTEWeQ4Dp_w-Sj-Z6aXsJYuZOqlTCuz5S\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"wMDAwMDAwMDAwMDA\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "serde_json overflows when scaling its parsed significand, where JavaScript rounds the original token to a finite double",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_open"
+}

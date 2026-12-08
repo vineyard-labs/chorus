@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"!!\",\"n\":\"AAAAAAAAAAAAAAAA\"}"
+  ],
+  "description": "The key id's length is judged before its alphabet.",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_envelope_check"
+}

@@ -1,0 +1,19 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"att_1\",\"kind\":\"attachment.set\",\"payload\":{\"alt_text\":\"A brighter lamp\",\"is_spoiler\":true},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic attachment.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "is_spoiler"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "alt_text",
+        "rule": "attached"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

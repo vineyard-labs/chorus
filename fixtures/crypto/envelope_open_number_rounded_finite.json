@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"TSAFP1LifUGyViEoqmsD4UNDdjHBJHwjaWiIKOlWoxkh6xyVPEK6IYhifwGZeKHS\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"wcHBwcHBwcHBwcHB\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "serde_json scales its parsed significand to a finite double, where JavaScript rounds the original token to infinity",
+  "expect": 1.7976931348623157e+308,
+  "fn": "seal_open"
+}

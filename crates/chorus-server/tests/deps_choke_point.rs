@@ -13,7 +13,19 @@
 //!    rather than open-coding `op::spec(..).table` + `op.entity()`.
 //! 4. No function anywhere in `crates/` derives that pair by hand: it must call
 //!    `sync::created_dep` (the send rule, upsert-only `set`s included) or `sync::stored_dep` (the
-//!    server's same-batch hold, `op::creates` only).
+//!    server's same-batch hold, `op::creates` only). The table counts as read through `op::spec`,
+//!    `op::validate` or `Known::Yes(spec)`.
+//! 5. `sync::stored_dep` and `sync::written_dep` are wrappers, not exemptions: `stored_dep` must call
+//!    `created_dep`, `written_dep` must call `stored_dep` for its created half, and neither may read
+//!    a spec's table itself.
+//! 6. `fn home_table` is defined only in `crates/chorus-core/src/op.rs`, and all first-scope table
+//!    consumers (`ingest.rs::kinds_writing`, `ingest.rs::foreign_scope`,
+//!    `gates.rs::check_foreign_scope`, `world.rs::record_first_scope`) route through `op::home_table`.
+//! 7. The reference world's private first-scope index is accessed only by its lookup, writer,
+//!    and fixed custom-state enumerator (Wave 11 r14 review).
+//! 8. `fn follow_prefs_scope_ok` is defined only in `crates/chorus-core/src/op.rs`, and both
+//!    `ingest.rs::foreign_scope` and `gates.rs::check_foreign_scope` call `op::follow_prefs_scope_ok`
+//!    for `follow.set_prefs` scope matching (Wave 11 Opus p5 H1/L1).
 
 mod common;
 
@@ -26,12 +38,41 @@ use std::path::{Path, PathBuf};
 const ALLOWED_ACTION_CREATE_APPEND: &[&str] = &["crates/chorus-core/src/op.rs", "crates/chorus-core/src/model.rs"];
 const SERVER_SYNC: &str = "crates/chorus-server/src/app/sync.rs";
 const LOAD_TEST: &str = "crates/chorus-server/tests/load.rs";
+const CORE_OP: &str = "crates/chorus-core/src/op.rs";
 const CORE_SYNC: &str = "crates/chorus-core/src/sync.rs";
 const CORE_REPLICA: &str = "crates/chorus-core/src/replica.rs";
+const REFERENCE_WORLD: &str = "crates/chorus-core/src/access/reference/world.rs";
 
-/// The one place a created `(table, entity)` pair is built (D-443): `sync::created_dep`, and its
-/// thin `op::creates`-only wrapper `sync::stored_dep` for the server's same-batch hold.
-const CREATED_PAIR_FNS: &[(&str, &str)] = &[(CORE_SYNC, "created_dep"), (CORE_SYNC, "stored_dep")];
+/// Functions that answer the first-scope table rule (SYNC.md §3, D-443): every one must call
+/// `chorus_core::op::home_table` rather than open-coding a table map or reading `spec.table`.
+const HOME_TABLE_CALLERS: &[(&str, &str)] = &[
+    ("crates/chorus-server/src/ingest.rs", "kinds_writing"),
+    ("crates/chorus-server/src/ingest.rs", "foreign_scope"),
+    ("crates/chorus-core/src/access/reference/gates.rs", "check_foreign_scope"),
+    (REFERENCE_WORLD, "record_first_scope"),
+];
+
+/// Functions that answer `follow.set_prefs` scope matching (D-066, D-443): both server and
+/// reference must call `chorus_core::op::follow_prefs_scope_ok`.
+const FOLLOW_PREFS_SCOPE_CALLERS: &[(&str, &str)] = &[
+    ("crates/chorus-server/src/ingest.rs", "foreign_scope"),
+    ("crates/chorus-core/src/access/reference/gates.rs", "check_foreign_scope"),
+];
+
+/// All raw first-scope index accesses, including an iterator or a borrow, live in these methods.
+const FIRST_SCOPE_INDEX_METHODS: &[&str] = &["first_scope", "record_first_scope", "state_ids_in_account"];
+
+/// The one place a created `(table, entity)` pair is built (D-443): `sync::created_dep`. Its
+/// `op::creates`-only wrapper `sync::stored_dep` (the server's same-batch hold) is not exempt: it is
+/// scanned like any other function and must delegate ([`DELEGATES`], Astra r6 #5).
+const CREATED_PAIR_FNS: &[(&str, &str)] = &[(CORE_SYNC, "created_dep")];
+
+/// Functions that answer the created-pair question only by calling the choke point: each must call
+/// the named function, and must not read a projection table from a spec itself (`op::spec`,
+/// `op::validate`). `written_dep` is allowed `entity_table` for the row an edit or delete names
+/// ([`OTHER_TABLE_ENTITY_FNS`]); its created half is `stored_dep`, never a copy.
+const DELEGATES: &[(&str, &str, &str)] =
+    &[(CORE_SYNC, "stored_dep", "created_dep"), (CORE_SYNC, "written_dep", "stored_dep")];
 
 /// Functions that read a projection table and an entity id but answer a different question, so they
 /// are not a second answer to "which `(table, entity)` does this op create". Each entry has to say
@@ -49,12 +90,31 @@ const OTHER_TABLE_ENTITY_FNS: &[(&str, &str, &str)] = &[
         "check_foreign_item_owner",
         "does another account own the row",
     ),
-    // the home table of the entity an op touches, for the scope check
-    ("crates/chorus-server/src/ingest.rs", "foreign_scope", "does this entity come from its own space"),
+    // the reference oracle's per-row op index: builds `entity_ops` keyed by `spec.table` for
+    // `effects.rs` / `restore` readers while keying `entity_first_scope` via `op::home_table`
+    // (enforced by [`HOME_TABLE_CALLERS`]). `ingest::foreign_scope` and `gates::check_foreign_scope`
+    // route solely through `op::home_table` and no longer read `spec.table`, so neither is listed.
+    (
+        "crates/chorus-core/src/access/reference/world.rs",
+        "record_op_index",
+        "builds entity_ops keyed by spec.table while keying entity_first_scope via op::home_table",
+    ),
     // a new op's payload value rules (`message_id` must be the op's entity, D3 r7)
     ("crates/chorus-core/src/op.rs", "payload_shape", "is this payload well formed"),
     // the element key a set op adds or removes
     ("crates/chorus-server/src/project.rs", "element_set", "which element does this set op name"),
+    // the projectors: what an op does to the row it writes (seen once the matcher read the table
+    // through `op::validate` / `Known::Yes(spec)` too, Astra r6 #5)
+    ("crates/chorus-core/src/model.rs", "apply_op", "what does this op do to the client projection"),
+    // E1 sealing: the AD coordinates a sealed value is bound to (ENCRYPTION §3.3), the table and row
+    // it lives in for an edit as for a create; not a created pair, and never a dependency
+    (
+        "crates/chorus-core/src/seal/classes.rs",
+        "coordinates_classified",
+        "where does a sealed value of this op live (its AD coordinates)",
+    ),
+    ("crates/chorus-server/src/project.rs", "project_insert", "what does this op do to the server projection"),
+    ("crates/chorus-server/src/project.rs", "prepare_single", "which columns does a rebuild write for a lone create"),
 ];
 
 const FORBIDDEN_SYNC_IDENTS: &[&str] = &["names_entity", "payload_names"];
@@ -198,13 +258,118 @@ fn scan_hand_rolled_created_pair(rel: &str, lexed: &Lexed, excluded: &[(usize, u
             continue;
         }
         let body = &lexed.code[start..end];
-        let reads_table = (calls(body, "spec") && contains(body, ".table")) || calls(body, "entity_table");
+        let reads_table = reads_spec_table(body) || calls(body, "entity_table");
         if reads_table && (contains(body, ".entity()") || contains(body, ".entity_id")) {
             let line = line_of(&lexed.chars, start);
             violations.push(format!(
                 "{rel}:{line}: `{name}` derives a created `(table, entity)` pair by hand; \
                  use `chorus_core::sync::created_dep` (send rule) or `stored_dep` (same-batch hold)"
             ));
+        }
+    }
+}
+
+/// Whether `body` reads a projection table off an op spec: `.table` together with a spec from
+/// `op::spec(..)`, `op::validate(..)` or a `Known::Yes(spec)` pattern.
+fn reads_spec_table(body: &[char]) -> bool {
+    contains(body, ".table") && (calls(body, "spec") || calls(body, "validate") || contains(body, "Known::Yes"))
+}
+
+/// [`DELEGATES`]: a wrapper of the choke point that stops calling it, or reads a spec's table
+/// itself, is a second answer.
+fn scan_delegates(rel: &str, lexed: &Lexed, excluded: &[(usize, usize)], violations: &mut Vec<String>) {
+    for (name, start, end) in fn_ranges(&lexed.code) {
+        if in_ranges(excluded, start) {
+            continue;
+        }
+        for (_, _, to) in DELEGATES.iter().filter(|(f, n, _)| *f == rel && *n == name) {
+            let body = &lexed.code[start..end];
+            let line = line_of(&lexed.chars, start);
+            if !calls(body, to) || reads_spec_table(body) {
+                let what = if name == "written_dep" {
+                    "its created half to `stored_dep`".to_string()
+                } else {
+                    format!("to `{to}`")
+                };
+                violations.push(format!(
+                    "{rel}:{line}: `{name}` must delegate {what}, never derive the created pair itself (D-443)"
+                ));
+            }
+        }
+    }
+}
+
+/// D-443: `fn home_table` lives only in `crates/chorus-core/src/op.rs`, and every first-scope
+/// consumer in [`HOME_TABLE_CALLERS`] must call `op::home_table`.
+fn scan_home_table(rel: &str, lexed: &Lexed, excluded: &[(usize, usize)], violations: &mut Vec<String>) {
+    for (name, start, end) in fn_ranges(&lexed.code) {
+        if in_ranges(excluded, start) {
+            continue;
+        }
+        let line = line_of(&lexed.chars, start);
+        if name == "home_table" && rel != CORE_OP {
+            violations.push(format!("{rel}:{line}: `fn home_table` must be defined only in `{CORE_OP}` (D-443)"));
+        }
+        if HOME_TABLE_CALLERS.iter().any(|(f, n)| *f == rel && *n == name) {
+            let body = &lexed.code[start..end];
+            if !has_call(body, &[], "op", "home_table") {
+                violations.push(format!(
+                    "{rel}:{line}: `{name}` must call `op::home_table` for first-scope table lookup (D-443)"
+                ));
+            }
+        }
+    }
+}
+
+/// Every raw field access, regardless of whether it is borrowed, iterated, or called.
+fn field_accesses<'a>(code: &'a [char], field: &str) -> impl Iterator<Item = usize> + use<'a> {
+    keyword_at(code, field)
+        .into_iter()
+        .filter(move |&pos| code[..pos].iter().rev().find(|c| !c.is_whitespace()) == Some(&'.'))
+}
+
+fn scan_entity_first_scope(rel: &str, lexed: &Lexed, excluded: &[(usize, usize)], violations: &mut Vec<String>) {
+    if !rel.starts_with("crates/chorus-core/src/") {
+        return;
+    }
+    let methods: Vec<_> = fn_ranges(&lexed.code)
+        .into_iter()
+        .filter(|(name, _, _)| rel == REFERENCE_WORLD && FIRST_SCOPE_INDEX_METHODS.contains(&name.as_str()))
+        .collect();
+    for pos in field_accesses(&lexed.code, "entity_first_scope").filter(|p| !in_ranges(excluded, *p)) {
+        if !methods.iter().any(|(_, start, end)| (*start..*end).contains(&pos)) {
+            let line = line_of(&lexed.chars, pos);
+            violations.push(format!("{rel}:{line}: raw first-scope index access outside its methods (D-443)"));
+        }
+    }
+    for (name, start, end) in methods {
+        if name == "record_first_scope" && field_accesses(&lexed.code[start..end], "table").next().is_some() {
+            let line = line_of(&lexed.chars, start);
+            violations.push(format!("{rel}:{line}: first-scope index must use the catalogue home table (D-443)"));
+        }
+    }
+}
+
+/// D-443 (Wave 11 Opus p5 H1/L1): `fn follow_prefs_scope_ok` lives only in
+/// `crates/chorus-core/src/op.rs`, and every caller in [`FOLLOW_PREFS_SCOPE_CALLERS`] must call
+/// `op::follow_prefs_scope_ok`.
+fn scan_follow_prefs_scope_ok(rel: &str, lexed: &Lexed, excluded: &[(usize, usize)], violations: &mut Vec<String>) {
+    for (name, start, end) in fn_ranges(&lexed.code) {
+        if in_ranges(excluded, start) {
+            continue;
+        }
+        let line = line_of(&lexed.chars, start);
+        if name == "follow_prefs_scope_ok" && rel != CORE_OP {
+            violations
+                .push(format!("{rel}:{line}: `fn follow_prefs_scope_ok` must be defined only in `{CORE_OP}` (D-443)"));
+        }
+        if FOLLOW_PREFS_SCOPE_CALLERS.iter().any(|(f, n)| *f == rel && *n == name) {
+            let body = &lexed.code[start..end];
+            if !has_call(body, &[], "op", "follow_prefs_scope_ok") {
+                violations.push(format!(
+                    "{rel}:{line}: `{name}` must call `op::follow_prefs_scope_ok` for `follow.set_prefs` scope matching (D-443)"
+                ));
+            }
         }
     }
 }
@@ -295,6 +460,10 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
 
     scan_action_create_append(&rel_norm, &lexed, &excluded, &mut violations);
     scan_hand_rolled_created_pair(&rel_norm, &lexed, &excluded, &mut violations);
+    scan_delegates(&rel_norm, &lexed, &excluded, &mut violations);
+    scan_home_table(&rel_norm, &lexed, &excluded, &mut violations);
+    scan_entity_first_scope(&rel_norm, &lexed, &excluded, &mut violations);
+    scan_follow_prefs_scope_ok(&rel_norm, &lexed, &excluded, &mut violations);
 
     if rel_norm == SERVER_SYNC {
         for ident in FORBIDDEN_SYNC_IDENTS {
@@ -399,6 +568,75 @@ fn server_sync_and_load_use_core_deps_and_creates_choke_points() {
 }
 
 #[test]
+fn home_table_choke_point_is_only_in_core_op() {
+    let root = repo_root();
+    let op_text = std::fs::read_to_string(root.join(CORE_OP)).unwrap();
+    let op_lexed = lex(&op_text);
+    let op_excluded = test_module_ranges(&op_lexed.code);
+    let has_def = fn_ranges(&op_lexed.code)
+        .into_iter()
+        .any(|(name, start, _)| !in_ranges(&op_excluded, start) && name == "home_table");
+    assert!(has_def, "`fn home_table` must be defined in `{CORE_OP}`");
+
+    for &(rel, func) in HOME_TABLE_CALLERS {
+        let text = std::fs::read_to_string(root.join(rel)).unwrap();
+        let lexed = lex(&text);
+        let excluded = test_module_ranges(&lexed.code);
+        let found =
+            fn_ranges(&lexed.code).into_iter().find(|(name, start, _)| !in_ranges(&excluded, *start) && name == func);
+        let Some((_, start, end)) = found else {
+            panic!("expected non-test function `{func}` in `{rel}`");
+        };
+        let body = &lexed.code[start..end];
+        assert!(
+            has_call(body, &[], "op", "home_table"),
+            "`{rel}::{func}` must call `op::home_table` for first-scope table lookup (D-443)"
+        );
+    }
+}
+
+#[test]
+fn follow_prefs_scope_ok_and_entity_first_scope_guards_hold() {
+    let root = repo_root();
+    let op_text = std::fs::read_to_string(root.join(CORE_OP)).unwrap();
+    let op_lexed = lex(&op_text);
+    let op_excluded = test_module_ranges(&op_lexed.code);
+    let has_def = fn_ranges(&op_lexed.code)
+        .into_iter()
+        .any(|(name, start, _)| !in_ranges(&op_excluded, start) && name == "follow_prefs_scope_ok");
+    assert!(has_def, "`fn follow_prefs_scope_ok` must be defined in `{CORE_OP}`");
+
+    for &(rel, func) in FOLLOW_PREFS_SCOPE_CALLERS {
+        let text = std::fs::read_to_string(root.join(rel)).unwrap();
+        let lexed = lex(&text);
+        let excluded = test_module_ranges(&lexed.code);
+        let found =
+            fn_ranges(&lexed.code).into_iter().find(|(name, start, _)| !in_ranges(&excluded, *start) && name == func);
+        let Some((_, start, end)) = found else {
+            panic!("expected non-test function `{func}` in `{rel}`");
+        };
+        let body = &lexed.code[start..end];
+        assert!(
+            has_call(body, &[], "op", "follow_prefs_scope_ok"),
+            "`{rel}::{func}` must call `op::follow_prefs_scope_ok` for `follow.set_prefs` scope matching (D-443)"
+        );
+    }
+
+    let world = lex(&std::fs::read_to_string(root.join(REFERENCE_WORLD)).unwrap());
+    let methods = fn_ranges(&world.code);
+    for method in FIRST_SCOPE_INDEX_METHODS {
+        let (_, start, end) = methods
+            .iter()
+            .find(|(name, _, _)| name == method)
+            .unwrap_or_else(|| panic!("expected first-scope method `{method}`"));
+        assert!(
+            field_accesses(&world.code[*start..*end], "entity_first_scope").next().is_some(),
+            "`{method}` no longer accesses the first-scope index"
+        );
+    }
+}
+
+#[test]
 fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
     for (rel, snippet, expected_substr) in [
         (
@@ -489,6 +727,90 @@ fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
             "fn made(o: &Op) -> Option<(&'static str, String)> { if !op::creates(o) { return None } let s = op::spec(&o.kind)?; Some((s.table, o.entity_id.clone()?)) }",
             "derives a created `(table, entity)` pair by hand",
         ),
+        // Astra r6 #5: `stored_dep` is the choke point's wrapper, not a second copy of it. Its
+        // old open-coded body (`op::creates` + `op::spec(..).table` + `op.entity()`) is flagged ...
+        (
+            CORE_SYNC,
+            "pub fn stored_dep(op: &Op) -> Option<Dep> { if !op::creates(op) { return None; }              let table = op::spec(&op.kind)?.table; let id = op.entity().filter(|id| !id.is_empty())?;              Some(Dep { table, id: id.to_string() }) }",
+            "derives a created `(table, entity)` pair by hand",
+        ),
+        // ... and so is a wrapper that stops delegating, whatever it answers instead.
+        (
+            CORE_SYNC,
+            "pub fn stored_dep(op: &Op) -> Option<Dep> { if op::creates(op) { other(op) } else { None } }",
+            "`stored_dep` must delegate to `created_dep`",
+        ),
+        // `written_dep`'s created half delegates to `stored_dep`; a hand-rolled one is flagged even
+        // though the function is allowed to read `entity_table` for its edit half.
+        (
+            CORE_SYNC,
+            "pub(crate) fn written_dep(op: &Op) -> Option<Dep> { if op::creates(op) {              return Some(Dep { table: op::spec(&op.kind)?.table, id: op.entity()?.to_string() }); }              let id = op.entity()?; Some(Dep { table: entity_table(op)?, id: id.to_string() }) }",
+            "`written_dep` must delegate its created half to `stored_dep`",
+        ),
+        // The table read through `op::validate` and `Known::Yes(spec)`, the other common spelling.
+        (
+            "crates/chorus-server/src/project.rs",
+            "fn made(o: &Op) -> Option<(&'static str, String)> { if !op::creates(o) { return None; }              let Ok(Known::Yes(spec)) = op::validate(o) else { return None };              Some((spec.table, o.entity()?.to_string())) }",
+            "derives a created `(table, entity)` pair by hand",
+        ),
+        // D-443 (Wave 11 Hydrogen #1): `fn home_table` must not be defined outside `chorus-core/src/op.rs`.
+        (
+            "crates/chorus-server/src/ingest.rs",
+            "fn home_table(spec: &op::KindSpec) -> Option<&'static str> { Some(spec.table) }",
+            "`fn home_table` must be defined only in `crates/chorus-core/src/op.rs`",
+        ),
+        // And every first-scope consumer must call `op::home_table`, not read `spec.table` by hand.
+        (
+            "crates/chorus-server/src/ingest.rs",
+            "fn kinds_writing(table: &str) -> &'static str { let _ = table; \"''\" }",
+            "`kinds_writing` must call `op::home_table`",
+        ),
+        (
+            "crates/chorus-server/src/ingest.rs",
+            "pub(crate) fn foreign_scope(o: &Op) -> Option<String> { let s = op::spec(&o.kind)?; let _ = (s.table, o.entity()); None }",
+            "`foreign_scope` must call `op::home_table`",
+        ),
+        (
+            "crates/chorus-core/src/access/reference/gates.rs",
+            "fn check_foreign_scope(w: &World, op: &Op) -> Option<String> { let Known::Yes(spec) = op::validate(op).ok()? else { return None }; let _ = (w, spec.table, op.entity()); None }",
+            "`check_foreign_scope` must call `op::home_table`",
+        ),
+        (
+            REFERENCE_WORLD,
+            "fn record_first_scope(&mut self, spec: &KindSpec) { let _ = spec.table; }",
+            "`record_first_scope` must call `op::home_table`",
+        ),
+        (
+            "crates/chorus-core/src/access/reference/gates.rs",
+            "fn rogue_scope_check(w: &World) { let _borrow = &w.entity_first_scope; }",
+            "raw first-scope index access outside its methods",
+        ),
+        (
+            REFERENCE_WORLD,
+            "fn rogue_writer(&mut self) { self.entity_first_scope.clear(); }",
+            "raw first-scope index access outside its methods",
+        ),
+        (
+            REFERENCE_WORLD,
+            "fn record_first_scope(&mut self, spec: &KindSpec, id: &str) { let _ = op::home_table(spec); self.entity_first_scope.entry((spec.table.into(), id.into())); }",
+            "first-scope index must use the catalogue home table",
+        ),
+        // D-443 (Wave 11 Opus p5 H1/L1): `fn follow_prefs_scope_ok` only in `op.rs`, called by both.
+        (
+            "crates/chorus-server/src/ingest.rs",
+            "fn follow_prefs_scope_ok(scope: &str, f: &str) -> bool { scope.strip_prefix(\"account:\") == Some(f) }",
+            "`fn follow_prefs_scope_ok` must be defined only in `crates/chorus-core/src/op.rs`",
+        ),
+        (
+            "crates/chorus-server/src/ingest.rs",
+            "pub(crate) fn foreign_scope(o: &Op) -> Option<String> { let s = op::spec(&o.kind)?; let _ = op::home_table(s); None }",
+            "`foreign_scope` must call `op::follow_prefs_scope_ok`",
+        ),
+        (
+            "crates/chorus-core/src/access/reference/gates.rs",
+            "fn check_foreign_scope(w: &World, op: &Op) -> Option<String> { let Known::Yes(spec) = op::validate(op).ok()? else { return None }; let _ = (w, op::home_table(spec)); None }",
+            "`check_foreign_scope` must call `op::follow_prefs_scope_ok`",
+        ),
     ] {
         let found = scan_source(rel, snippet);
         assert!(
@@ -532,6 +854,16 @@ fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
             CORE_SYNC,
             "pub fn created_dep(op: &Op) -> Option<Dep> { let table = op::spec(&op.kind)?.table; \
              let id = op.entity().filter(|id| !id.is_empty())?; Some(Dep { table, id: id.to_string() }) }"
+        )
+        .is_empty()
+    );
+    // The real wrapper shapes pass: `stored_dep` delegates, `written_dep` delegates its created
+    // half and reads `entity_table` only for the row an edit or delete names.
+    assert!(
+        scan_source(
+            CORE_SYNC,
+            "pub fn stored_dep(op: &Op) -> Option<Dep> { if op::creates(op) { created_dep(op) } else { None } }
+             pub(crate) fn written_dep(op: &Op) -> Option<Dep> { if op::creates(op) { return stored_dep(op); }              let id = op.entity().filter(|id| !id.is_empty())?; Some(Dep { table: entity_table(op)?, id: id.to_string() }) }"
         )
         .is_empty()
     );

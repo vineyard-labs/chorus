@@ -1,0 +1,8 @@
+{
+  "args": [
+    "000g 40r4 0m30 e209"
+  ],
+  "description": "a typed code back to its bytes, ignoring case, spaces and hyphens (ENCRYPTION 4.9)",
+  "expect": "AAECAwQFBgcICQ",
+  "fn": "seal_approve_code_decode"
+}

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"n\":\"é\"}"
+  ],
+  "description": "A fixed-length field's length is its text's UTF-8 byte count, as core counts it: a one-character nonce of two UTF-8 bytes is bad_length, not bad_base64 (laneB F5, Astra 5)",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_envelope_check"
+}

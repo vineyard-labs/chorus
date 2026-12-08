@@ -1,0 +1,15 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":null,\"kind\":\"pref.set\",\"payload\":{\"device\":\"\",\"key\":\"notify_channel:chg_general\",\"value\":\"all\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "a prefixed server-read preference (notify_channel:<id>) keeps its value plain (ENCRYPTION 2.2)",
+  "expect": {
+    "plain": [
+      "device",
+      "key",
+      "value"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

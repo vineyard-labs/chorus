@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"spc_lanterns\",\"kind\":\"space.set_role\",\"payload\":{\"account_id\":\"acc_june\",\"role\":\"admin\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic space.set_role op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "account_id",
+      "role"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

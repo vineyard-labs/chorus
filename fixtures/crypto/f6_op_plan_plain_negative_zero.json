@@ -1,0 +1,27 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":null,\"kind\":\"pref.set\",\"payload\":{\"device\":\"\",\"key\":\"member_status:mem_kai\",\"value\":{\"at\":-0,\"audience\":{\"mode\":\"friends\"},\"clear_on_leave\":false,\"sealed\":\"env9\"}},\"scope\":\"account:acc_vayne\"}",
+    ""
+  ],
+  "description": "A plain value is never judged (only sealed and bound ones are, ENCRYPTION 3.4): an op with -0 at a plain path plans as with any other number, on every reader (laneB F6, Opus 2)",
+  "expect": {
+    "input": "UAvHLbqZ3ZAddcwLCME6MJOv1tb_k_gHhTWk3jV9L9k",
+    "slots": [
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAARwcmVmACBhY2NfdmF5bmV8fG1lbWJlcl9zdGF0dXM6bWVtX2thaQAMdmFsdWUuc2VhbGVkAAA",
+        "bound": [],
+        "canonical": "ImVudjki",
+        "coordinates": {
+          "path": "value.sealed",
+          "row": "acc_vayne||member_status:mem_kai",
+          "scope": "account:acc_vayne",
+          "table": "pref"
+        },
+        "field": "audience",
+        "path": "value.sealed",
+        "rule": "audience"
+      }
+    ]
+  },
+  "fn": "seal_op_plan"
+}

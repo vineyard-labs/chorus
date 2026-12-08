@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"attachments\":[],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"text\":{\"$s\":2}},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "A field of a later version is not the writer's to rewrite: planning the record refuses it whole rather than sealing the marker's object as content (3.1; laneB E1 fix-r5 finding 3).",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_plan"
+}

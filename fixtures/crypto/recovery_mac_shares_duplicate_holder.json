@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"holders\":[\"acc_a\",\"acc_b\",\"acc_a\"],\"kind\":\"shares\",\"kmac\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"private\":\"c2VhbGVkLXByaXZhdGUtaGFsZi0zMmJ5dGVzLWxvbmc\",\"public_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45g\",\"rid\":\"rid_2\",\"threshold\":2}"
+  ],
+  "description": "a split's holders are distinct: a repeated account would be two of the two needed (ENCRYPTION 4.8, 1.1)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_recovery_mac"
+}

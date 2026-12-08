@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"private_pkcs8\":\"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKhRANCAAR88nsYjQNPfopSOAMEtRrDwIlp4nfyGzWmC0j8R2aZeAd3VRDbjtBAKT2axp90MNu6fa3mPOmCKZ4Et50ieHPR\",\"to\":\"device:d1\",\"what\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"wrapped\":\"BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfWxsbGxsbGxsbGxsbHdqcKI0NJ1E5IkRompAFaRodznyNHNXaZnO1h4ywtOoHMQrNLZlWeBxYnYgSUDaCE\"}"
+  ],
+  "description": "opening an ECIES wrap with the recipient's PKCS#8 key",
+  "expect": "ERERERERERERERERERERERERERERERERERERERERERE",
+  "fn": "seal_ecies_unwrap"
+}

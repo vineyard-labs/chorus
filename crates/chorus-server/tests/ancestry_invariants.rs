@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 
 fn session(account: &str, now: i64) -> ingest::Session {
     ingest::Session {
+        caps: Vec::new(),
         account_id: account.into(),
         device_id: format!("dev-{account}"),
         sample: ClockSample { server_time: now, mono: None, boot_id: None, offset_ms: 0 },
@@ -100,7 +101,7 @@ const ONE_HOP_READERS: [&str; 9] = [
 const WHOLE_CHAIN_OR_VALUE: [&str; 33] = [
     "placement_probes_on_this_thread",
     "Structure",
-    // the recorded root (migration 0040, ACCESS.md §4.6): placement from the parent's recorded root
+    // the recorded root (migration 0041, ACCESS.md §4.6): placement from the parent's recorded root
     "place_channel",
     "place_waiting_on",
     "fill_roots",

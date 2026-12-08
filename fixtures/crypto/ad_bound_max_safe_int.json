@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"bound\":[[\"n\",9007199254740991]],\"path\":\"p\",\"row\":\"r\",\"scope\":\"s\",\"table\":\"t\"}"
+  ],
+  "description": "the largest safe integer is a bound value",
+  "expect": "Y2hvcnVzLXNlYWwvMQAAAXMAAXQAAXIAAXAAAQABbgAQOTAwNzE5OTI1NDc0MDk5MQ",
+  "fn": "seal_ad"
+}

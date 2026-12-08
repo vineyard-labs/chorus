@@ -1,0 +1,9 @@
+{
+  "args": [
+    "ERERERERERERERERERERERERERERERERERERERERERE",
+    "chorus/v1/keyring"
+  ],
+  "description": "HKDF of 32 bytes of 0x11 under chorus/v1/keyring",
+  "expect": "JGa1xfhb9xQKwoH8H8S2nCasqSGRUr78lB6qbrx7Kwk",
+  "fn": "seal_hkdf"
+}

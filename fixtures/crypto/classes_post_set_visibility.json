@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"pst_1\",\"kind\":\"post.set_visibility\",\"payload\":{\"keys\":{\"kid_item\":[[\"kid_friends\",\"wrap3\"]]},\"visibility\":{\"mode\":\"friends\"}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic post.set_visibility op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "keys",
+      "visibility"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

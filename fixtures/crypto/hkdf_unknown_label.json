@@ -1,0 +1,12 @@
+{
+  "args": [
+    "ERERERERERERERERERERERERERERERERERERERERERE",
+    "chorus/v1/not-a-label"
+  ],
+  "description": "a label that is not in 4.9 is refused",
+  "expect": {
+    "error": true,
+    "message": "unknown_label"
+  },
+  "fn": "seal_hkdf"
+}

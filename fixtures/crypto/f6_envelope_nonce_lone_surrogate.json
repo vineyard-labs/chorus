@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"n\":\"\\ud800AAAAAAAAAAAAAAA\"}"
+  ],
+  "description": "A lone surrogate in a field is no JSON text core can parse: bad_input before the field's length is judged (a reader that counted it as 3 bytes said bad_length) (laneB F6, Opus 1)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_envelope_check"
+}

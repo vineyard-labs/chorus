@@ -5,6 +5,8 @@ import { apiFetch, RateLimitedError } from '../http';
 import { keepBlob } from './blobs';
 import {
   blockBlob,
+  fenceHolds,
+  onBehalf,
   pendingBlobs,
   queueBlob,
   retryBlob,
@@ -65,9 +67,12 @@ export async function imageThumbnail(file: File): Promise<Blob | null> {
   }
 }
 
+/** Stage a file for `accountId`'s upload. The fence is taken now, before the bytes are read: a file
+ * whose staging began before the copy was erased is not put into what replaced it (FenceLost). */
 export async function stageBlob(blob: Blob, mime: string, accountId: string): Promise<BlobUpload> {
+  const fence = onBehalf('upload', { account: accountId });
   const upload = { hash: await hashBlob(blob), blob, mime: mime || 'application/octet-stream', account_id: accountId };
-  await queueBlob(upload);
+  await queueBlob(upload, fence);
   return upload;
 }
 
@@ -123,6 +128,8 @@ export async function flushUploads(dev: DeviceRecord | null): Promise<void> {
   if (!dev || running) return;
   if (retry) clearTimeout(retry);
   running = true;
+  // what this flush writes is for `dev`'s account, in the copy this tab opened, whatever happens meanwhile
+  const fence = onBehalf('upload', { account: dev.account_id });
   try {
     for (const upload of await pendingBlobs()) {
       if (upload.account_id !== dev.account_id || upload.blocked) continue;
@@ -132,14 +139,16 @@ export async function flushUploads(dev: DeviceRecord | null): Promise<void> {
         if (error instanceof UploadRefused) {
           // nothing waiting will help: set it aside with the reason, keep the bytes, and let the
           // files behind it go (Sync issues offers Retry once the quota or the suspension changes)
-          await blockBlob(upload.hash, error.code, error.message, Date.now());
+          await blockBlob(upload.hash, error.code, error.message, Date.now(), fence);
           continue;
         }
         throw error;
       }
-      // keep this browser's copy for offline viewing before the queued one goes
+      // keep this browser's copy for offline viewing before the queued one goes (the offline cache
+      // is not IndexedDB: the fence is read right before, so an erased copy gets no file back)
+      if (!(await fenceHolds(fence))) break;
       await keepBlob(upload.hash, upload.blob, upload.mime);
-      await uploadedBlob(upload.hash);
+      await uploadedBlob(upload.hash, fence);
     }
   } catch (error) {
     console.warn('Blob upload paused; will retry', error);
@@ -153,6 +162,6 @@ export async function flushUploads(dev: DeviceRecord | null): Promise<void> {
 
 /** Try a refused upload again (the person's Retry in Sync issues) and flush the queue. */
 export async function retryUpload(hash: string, dev: DeviceRecord | null): Promise<void> {
-  await retryBlob(hash);
+  await retryBlob(hash, onBehalf('upload', dev ? { account: dev.account_id } : {}));
   await flushUploads(dev);
 }

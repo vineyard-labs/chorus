@@ -196,7 +196,7 @@ fn gate_g1_standing_suspension_upgrade_and_token_own_only() {
     w.accounts.get_mut(&alice).unwrap().suspended = false;
     let old_dev = Subject {
         account: alice.clone(),
-        principal: Principal::Device { device_id: "d_old".into(), ident_level: 2 },
+        principal: Principal::Device { device_id: "d_old".into(), ident_level: 2, caps: Vec::new() },
         is_admin: false,
     };
     let ans = judge_write(&w, &old_dev, &op, Mode::Live, 25);
@@ -443,7 +443,13 @@ fn gate_g3_chain_depth_32_33_and_erased_ancestor_d463() {
         json!({"channel_id": thread_ch, "text": "x", "entities": []}),
     );
     let ans_out = judge_write(&w2, &Subject::owner(&outsider, false), &reply_out, Mode::Live, 20);
-    assert_eq!(ans_out.code(), Some("forbidden"), "outsider without root view must not get D-271 reason: {ans_out}");
+    // D-480: the destination channel is hidden from the outsider, so the send is the same hold a
+    // never-seen channel gets — never D-271's `chat_read_only` reason.
+    assert_eq!(
+        ans_out.code(),
+        Some("unknown_parent"),
+        "outsider without root view must not get D-271 reason: {ans_out}"
+    );
 }
 
 #[test]
@@ -798,6 +804,7 @@ fn replay_mode_and_blobs_and_notify_payload() {
             kind: ErasedKind::Message,
             account_id: Some(owner.clone()),
             received_at: Some(5),
+            occurred_at: Some(5),
             channel_id: None,
             visibility: None,
         },
@@ -1013,7 +1020,13 @@ fn gate_g3_iterative_erased_ancestor_hold_vs_read_only_and_depth_32() {
         json!({"channel_id": th2, "text": "hi", "entities": []}),
     );
     let a1 = judge_write(&w, &mem_sub, &send_under_hidden_above_erased, Mode::Live, 50);
-    assert_eq!(a1.code(), Some("forbidden"), "send under hidden above erased must not return chat_read_only: {a1}");
+    // D-480: a send into a destination channel whose chain is hidden holds (the same answer a
+    // never-seen channel gets), and it must never leak `chat_read_only`.
+    assert_eq!(
+        a1.code(),
+        Some("unknown_parent"),
+        "send under hidden above erased must not return chat_read_only: {a1}"
+    );
     assert_eq!(a1.text(), Some("you don't have the send permission in this channel"));
 
     // Hold-eligible reaction under aside above erased holds (`unknown_parent`), never leaks `chat_read_only`
@@ -1214,6 +1227,184 @@ fn export_set_excludes_server_poll_tally_ops_d086() {
     let exp = export_set(&b.world(), &owner);
     assert!(!exp.ops.contains(&tally.id), "D-086: server poll_tally ops must not enter export_set");
     assert!(exp.messages.contains(&poll_msg), "poll parent message remains exported");
+}
+
+/// D-463 (1a review r3): a purge rewrites the author's ops to structural tombstones (structure,
+/// nothing said) and leaves them in the author's log, so the author's export keeps them, as the
+/// server's `exports::ops_jsonl` does; another account's export never has them.
+#[test]
+fn export_set_keeps_the_authors_structural_tombstones_d463() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let other = b.add_account(2, "person", false);
+    let sp = id(2, 1);
+    let ch = id(3, 1);
+    let sc = format!("space:{sp}");
+    let gone = id(4, 1);
+    b.push(3, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(5, &owner, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    let tomb = b.push(
+        6,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&gone),
+        json!({"purged": true, "channel_id": ch, "visibility": {"mode": "all"}}),
+    );
+    let w = b.world();
+    assert!(w.erased.contains_key(&gone));
+    assert!(export_set(&w, &owner).ops.contains(&tomb.id), "the author's export keeps its structural tombstone");
+    assert!(!export_set(&w, &other).ops.contains(&tomb.id), "nobody else's export has it");
+}
+
+/// D-463 (1a review r3): a thread whose parent message was erased keeps its parent channel through
+/// the structural tombstone for stage 4 as for the chain (G3), so `chats_for` still names it and
+/// G7 does not close the thread for want of a parent, as the server's loader reads it too.
+#[test]
+fn chats_for_follows_an_erased_parent_through_its_tombstone_d463() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let (sp, ch, th, parent) = (id(2, 1), id(3, 1), id(3, 2), id(4, 1));
+    let sc = format!("space:{sp}");
+    b.push(3, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(5, &owner, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(
+        6,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&parent),
+        json!({"purged": true, "channel_id": ch, "visibility": {"mode": "all"}}),
+    );
+    b.push(
+        7,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&th),
+        json!({"space_id": sp, "kind": "thread", "name": "t", "parent_message_id": parent}),
+    );
+    let w = b.world();
+    assert!(w.erased.contains_key(&parent));
+    assert_eq!(w.chats_for(&owner).get(&th).and_then(|c| c.thread_parent_channel.clone()), Some(ch));
+}
+
+/// §2.7 (1a review r3, found by the exact read classifiers): G3 applies the item rule to every live
+/// ancestor even when another ancestor on the chain is erased. A clear-chat cutoff on the root
+/// hides the thread below a cleared parent from `find`, through an erased middle hop too.
+#[test]
+fn g3_judges_live_ancestors_on_a_chain_with_an_erased_hop() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let (sp, root, t1, t2) = (id(2, 1), id(3, 1), id(3, 2), id(3, 3));
+    let (m0, m1, leaf) = (id(4, 1), id(4, 2), id(4, 3));
+    let sc = format!("space:{sp}");
+    b.push(3, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(5, &owner, &sc, "channel.create", Some(&root), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(6, &owner, &sc, "message.send", Some(&m0), json!({"channel_id": root, "text": "m0", "entities": []}));
+    b.push(
+        7,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&t1),
+        json!({"space_id": sp, "kind": "thread", "name": "t1", "parent_message_id": m0}),
+    );
+    b.push(
+        8,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&m1),
+        json!({"purged": true, "channel_id": t1, "visibility": {"mode": "all"}}),
+    );
+    b.push(
+        9,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&t2),
+        json!({"space_id": sp, "kind": "thread", "name": "t2", "parent_message_id": m1}),
+    );
+    b.push(10, &owner, &sc, "message.send", Some(&leaf), json!({"channel_id": t2, "text": "leaf", "entities": []}));
+    let subj = Subject::owner(&owner, false);
+    let obj = Object::Message(leaf.clone());
+    assert!(b.world().erased.contains_key(&m1));
+    assert!(can(&b.world(), &subj, Action::Find, &obj, 20).is_allowed(), "control: found before the clear");
+    let acct = format!("account:{owner}");
+    b.push(
+        11,
+        &owner,
+        &acct,
+        "pref.set",
+        Some(&owner),
+        json!({"device": "", "key": format!("chat_hidden:{root}"), "value": 7}),
+    );
+    let w = b.world();
+    assert_eq!(w.clear_cutoff(&owner, &root), Some(7));
+    assert!(!can(&w, &subj, Action::Find, &obj, 20).is_allowed(), "the cleared root parent hides the thread below it");
+}
+
+#[test]
+fn find_hides_a_descendant_of_an_erased_parent_cleared_at_or_after_it() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let (sp, root, t1, t2) = (id(2, 2), id(3, 11), id(3, 12), id(3, 13));
+    let (m0, m1, leaf) = (id(4, 11), id(4, 12), id(4, 13));
+    let sc = format!("space:{sp}");
+    b.push(3, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(5, &owner, &sc, "channel.create", Some(&root), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(6, &owner, &sc, "message.send", Some(&m0), json!({"channel_id": root, "text": "m0", "entities": []}));
+    b.push(
+        7,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&t1),
+        json!({"space_id": sp, "kind": "thread", "name": "t1", "parent_message_id": m0}),
+    );
+    b.push(
+        8,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&m1),
+        json!({"purged": true, "channel_id": t1, "visibility": {"mode": "all"}}),
+    );
+    b.push(
+        9,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&t2),
+        json!({"space_id": sp, "kind": "thread", "name": "t2", "parent_message_id": m1}),
+    );
+    b.push(10, &owner, &sc, "message.send", Some(&leaf), json!({"channel_id": t2, "text": "leaf", "entities": []}));
+    let subj = Subject::owner(&owner, false);
+    let obj = Object::Message(leaf.clone());
+    let world = b.world();
+    let erased_at = world.erased.get(&m1).and_then(|e| e.occurred_at).expect("the tombstone keeps when it was written");
+    assert!(can(&world, &subj, Action::Find, &obj, 20).is_allowed(), "control: found before the clear");
+    // 1a review r4 medium: the cutoff applies to the erased hop itself, as the server's search does
+    let acct = format!("account:{owner}");
+    b.push(
+        11,
+        &owner,
+        &acct,
+        "pref.set",
+        Some(&owner),
+        json!({"device": "", "key": format!("chat_hidden:{t1}"), "value": erased_at}),
+    );
+    let w = b.world();
+    assert_eq!(w.clear_cutoff(&owner, &t1), Some(erased_at));
+    assert!(
+        !can(&w, &subj, Action::Find, &obj, 20).is_allowed(),
+        "a clear at the erased parent's own time hides the thread below it"
+    );
 }
 
 #[test]
@@ -1528,4 +1719,80 @@ fn a_thread_on_a_message_in_a_deleted_chat_is_read_only_not_held() {
     );
     let ans = judge_write(&w, &Subject::owner(&bravo, false), &thread, Mode::Live, 30);
     assert_eq!(ans.code(), Some("unknown_parent"), "a soft-deleted parent is never seen: {ans}");
+}
+
+/// Review r9 medium 3, `ACCESS.md` §2.2: the standing rules the server applies in a restore replay
+/// are the reference's too. An invalid handle claim is G0 in both modes (`handles::valid_claim`,
+/// the server's `handles::refused`), and a `relationship.set` naming another account's relationship
+/// type is G0 account-entity ownership (`ingest::foreign_reference`). Both used to be live-only in
+/// the reference, so a preserved op could pass that the server refuses.
+#[test]
+fn gate_g0_handle_shape_and_relationship_type_stand_in_a_replay() {
+    let mut b = WorldBuilder::new();
+    let alice = b.add_account(1, "system", false);
+    let bob = b.add_account(2, "system", false);
+    let bob_type = id(31, 31);
+    let alice_rel = id(32, 32);
+    b.push(1, &bob, &format!("account:{bob}"), "reltype.set", Some(&bob_type), json!({"name": "Friend"}));
+    b.facts.restore_windows.push((0, 1_000));
+    let w = b.world();
+
+    // an invalid claim: the server's `handles::refused` text, in Live and in Replay
+    let set_handle = |seq: i64| {
+        make_op(seq, 40, 40, &alice, &format!("account:{alice}"), "account.set", Some(&alice), json!({"handle": "F"}))
+    };
+    for mode in [Mode::Live, Mode::Replay] {
+        let ans = judge_write(&w, &Subject::owner(&alice, false), &set_handle(30), mode, 40);
+        assert_eq!(
+            (ans.code(), ans.text()),
+            (Some("conflict"), Some(crate::handles::INVALID_CLAIM)),
+            "an invalid handle claim is G0 in {mode:?}: {ans}"
+        );
+    }
+
+    assert!(!w.relationship_types.is_empty(), "map: {:?}", w.relationship_types);
+    // another account's relationship type: refused in Live and in Replay
+    let foreign_type = make_op(
+        31,
+        40,
+        40,
+        &alice,
+        &format!("account:{alice}"),
+        "relationship.set",
+        Some(&alice_rel),
+        json!({"from_member_id": null, "type_id": bob_type, "to_kind": "external", "to_id": "somewhere"}),
+    );
+    for mode in [Mode::Live, Mode::Replay] {
+        let ans = judge_write(&w, &Subject::owner(&alice, false), &foreign_type, mode, 40);
+        assert_eq!(
+            (ans.code(), ans.text()),
+            (Some("forbidden"), Some("that relationship type belongs to another account")),
+            "another account's relationship type is G0 in {mode:?}: {ans}"
+        );
+    }
+}
+
+/// E2a r3 (DeepSeek 1): the reference folds a key record only when the server admitted it
+/// (`Facts::key_records_after_seq`, the server's `server_meta` line), so a well-shaped root stored
+/// unchecked before migration 0040 seals nobody here either; with no line every record counts.
+#[test]
+fn key_records_at_or_below_the_admission_line_never_count() {
+    let fx: Value = serde_json::from_str(include_str!("../../../../../fixtures/keys/alg.json")).unwrap();
+    let account = "0190a1b2-c3d4-7e5f-8a9b-00000000000a"; // the fixture's
+    let mut root =
+        make_op(3, 30, 30, account, &format!("account:{account}"), "key.root", None, fx["bases"]["key.root"].clone());
+    let sealed = |root: &Op, line: Option<i64>, meta: Option<i64>| {
+        let mut facts = Facts { key_records_after_seq: line, ..Facts::default() };
+        if let Some(seq) = meta {
+            facts.op_meta.insert(root.id.clone(), crate::access::reference::OpMeta { seq, received_at: 30 });
+        }
+        World::from_log(std::slice::from_ref(root), &facts).keys.sealed(account)
+    };
+    assert!(sealed(&root, None, None), "no line: every record was checked when stored");
+    assert!(sealed(&root, Some(2), None), "stored after the line");
+    assert!(!sealed(&root, Some(3), None), "stored at the line: unchecked");
+    assert!(!sealed(&root, Some(i64::MAX), None), "a database without the line admits nothing");
+    root.seq = None;
+    assert!(sealed(&root, Some(2), Some(3)), "the seq from op_meta");
+    assert!(!sealed(&root, Some(2), None), "no known seq under a line: not admitted");
 }

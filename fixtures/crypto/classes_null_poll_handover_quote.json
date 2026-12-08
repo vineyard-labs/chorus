@@ -1,0 +1,28 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"handover\":null,\"poll\":null,\"quote\":null,\"text\":\"Plain hello.\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "a message with poll, handover and quote all null: each is a nullable container, so an explicit null is plain absence, not an unclassified value (ENCRYPTION 2.2)",
+  "expect": {
+    "plain": [
+      "authors",
+      "channel_id",
+      "handover",
+      "poll",
+      "quote"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

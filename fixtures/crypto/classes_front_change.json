@@ -1,0 +1,24 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"frt_body\",\"kind\":\"front.change\",\"payload\":{\"action\":\"switch\",\"based_on\":\"op_6\",\"effective_at\":1790000000000,\"entries\":[{\"is_primary\":true,\"layer_id\":\"quiet\",\"subject_id\":\"mem_kai\",\"subject_type\":\"member\"}],\"history_only\":true,\"note\":\"Back.\",\"notify\":\"silent\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic front.change op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "action",
+      "based_on",
+      "effective_at",
+      "entries",
+      "history_only",
+      "notify"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "note",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

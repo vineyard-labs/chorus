@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"quote\":{\"items\":[{\"authors\":[\"mem_kai\"],\"entities\":[],\"message_id\":\"msg_0\",\"occurred_at\":1,\"text\":\"TOP SECRET\"},{\"authors\":[\"mem_kai\"],\"entities\":[],\"id\":\"0\",\"message_id\":\"msg_1\",\"occurred_at\":2,\"text\":\"decoy\"}]},\"text\":\"hi\"},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "quote.items.<i> is index-addressed and lists no id, so an element's id is an unknown field: plan refuses the op (bad_input) instead of naming an element by it (ENCRYPTION 2.1, 3.3)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_plan"
+}

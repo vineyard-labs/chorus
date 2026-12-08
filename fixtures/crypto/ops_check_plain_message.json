@@ -1,0 +1,28 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[{\"length\":7,\"offset\":0,\"type\":\"bold\"}],\"quote\":{\"entities\":[],\"length\":7,\"message_id\":\"msg_2\",\"offset\":0,\"text\":\"Morning\"},\"text\":\"Morning, all.\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "a plain op in a sealed scope: every sealed path is must_seal (ENCRYPTION 2.1, 8.2)",
+  "expect": {
+    "failures": [
+      [
+        "entities",
+        "must_seal"
+      ],
+      [
+        "quote.entities",
+        "must_seal"
+      ],
+      [
+        "quote.text",
+        "must_seal"
+      ],
+      [
+        "text",
+        "must_seal"
+      ]
+    ],
+    "ok": false
+  },
+  "fn": "seal_op_check"
+}

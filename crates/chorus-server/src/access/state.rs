@@ -73,6 +73,16 @@ pub(crate) const PARENT_ERASED: &str = "The message this thread belongs to was d
 
 const GONE: &str = "This thread's chat can't be found";
 
+/// Why [`of`] closes a write's chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closed {
+    /// D-271's read-only chat ([`READ_ONLY`]), with the text that says why.
+    ReadOnly(&'static str),
+    /// A thread whose parent message row is absent: the hidden-or-unknown answer, the write's own
+    /// permission text with code `forbidden` (the write side words it, `perms`).
+    ParentUnknown,
+}
+
 /// D-271 (owner, 2026-11-22) + ACCESS.md §2.10: why a write is refused because its chat is
 /// read-only, for every account, in a DM or shared space (an internal space is the account's own
 /// and keeps its rules). Deleted spaces, deleted channels, and erased-parent threads close all
@@ -80,7 +90,12 @@ const GONE: &str = "This thread's chat can't be found";
 /// the space or loops is closed too, with its own text. An unprojected target is an early reference
 /// and is left alone, as is a target in another space (`foreign_space` refuses that). Each hop is
 /// a primary-key lookup.
-pub fn of(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
+/// A thread's parent whose row is absent (the thread arrived first) is **not** a deleted parent:
+/// only a hop that resolved through a purge tombstone proves erasure (`has_purged_parent`) and
+/// keeps "was deleted". An absent parent is the hidden-or-unknown case (ACCESS.md 2.3), answered
+/// with the permission text ([`Closed::ParentUnknown`]), so a space's owner never learns from the
+/// wording that the parent had existed (review r4 high 1, second half).
+pub fn of(conn: &Connection, o: &Op) -> anyhow::Result<Option<Closed>> {
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
     let row: Option<(Option<String>, bool)> = conn
         .prepare_cached("SELECT kind, deleted_at IS NOT NULL FROM space WHERE id = ?1")?
@@ -102,23 +117,25 @@ pub fn of(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
         return Ok(None);
     }
     if space_deleted {
-        return Ok(Some(SPACE_DELETED.into()));
+        return Ok(Some(Closed::ReadOnly(SPACE_DELETED)));
     }
     for step in outcome.hops() {
         if step.channel.deleted {
-            return Ok(Some(DELETED.into()));
+            return Ok(Some(Closed::ReadOnly(DELETED)));
         }
         if check_archived && step.channel.archived {
-            return Ok(Some(ARCHIVED.into()));
+            return Ok(Some(Closed::ReadOnly(ARCHIVED)));
         }
     }
     // D-271/D-463: a purged parent keeps its thread's structure for reading, never for writing.
     if outcome.has_purged_parent() {
-        return Ok(Some(PARENT_ERASED.into()));
+        return Ok(Some(Closed::ReadOnly(PARENT_ERASED)));
     }
     match outcome {
         crate::access::chain::WalkOutcome::Root { space_id, .. } if space_id == space => Ok(None),
-        crate::access::chain::WalkOutcome::MissingParentMessage { .. } => Ok(Some(PARENT_ERASED.into())),
-        _ => Ok(Some(GONE.into())),
+        // An absent parent row is the never-seen answer, not the deleted one (review r4 high 1):
+        // only `has_purged_parent` above proves erasure.
+        crate::access::chain::WalkOutcome::MissingParentMessage { .. } => Ok(Some(Closed::ParentUnknown)),
+        _ => Ok(Some(Closed::ReadOnly(GONE))),
     }
 }

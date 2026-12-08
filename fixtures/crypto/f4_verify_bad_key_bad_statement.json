@@ -1,0 +1,13 @@
+{
+  "args": [
+    "Am_wO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoW",
+    "!",
+    "hH9WFkFnQZnwdNczV0SZGjcA359B77joAlk6THIW6ztSxGNTePEKvvHI03vOJ2uwuPGhWfMKdZhpuvouyWZScg"
+  ],
+  "description": "The verification key is checked before the statement is decoded.",
+  "expect": {
+    "error": true,
+    "message": "bad_point"
+  },
+  "fn": "seal_verify"
+}

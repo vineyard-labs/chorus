@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"at\":\"019a1b2c3d4e-0007-00000002\",\"epoch\":1,\"exchange_spki\":\"not!b64\",\"kid\":\"ISIjJCUmJygpKissLS4vMA\",\"p\":\"MTIzNDU2Nzg5Ojs8PT4_QA\",\"reason\":\"setup\",\"sign_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWRq3ceu8_W2cuQlNEGUordGmnUTCwfYn8InsWLnGGt-fTmq_DQRcDGk6PGitfJfKcr5k3vSib-zSY92YqSeA8A\",\"signer\":\"chain\",\"signing_pkcs8\":\"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwOhRANCAARZGrdx67z9bZy5CU0QZSit0aadRMLB9ifwiexYucYa359Oar8NBFwMaTo8aK18l8pyvmTe9KJv7NJj3ZipJ4Dw\"}"
+  ],
+  "description": "a chain at epoch 1 has no previous signing key, refused before the exchange key's text is decoded (ENCRYPTION 4.8)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_root_sig"
+}

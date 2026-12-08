@@ -1,0 +1,30 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"bkt_close\",\"kind\":\"bucket.set\",\"payload\":{\"ceiling\":{\"mode\":\"friends\"},\"color\":\"#446688\",\"icon\":\"star\",\"name\":\"Close friends\",\"sort_key\":\"g0001\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic bucket.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "ceiling",
+      "color"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "icon",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "name",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "sort_key",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

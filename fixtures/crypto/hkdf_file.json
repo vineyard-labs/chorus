@@ -1,0 +1,9 @@
+{
+  "args": [
+    "ERERERERERERERERERERERERERERERERERERERERERE",
+    "chorus/v1/file"
+  ],
+  "description": "HKDF of 32 bytes of 0x11 under chorus/v1/file",
+  "expect": "UvXESQesFtzWHH4WuXTCfuqA0KDbKTIWdeJrbmR7WrA",
+  "fn": "seal_hkdf"
+}

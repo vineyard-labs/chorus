@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ephemeral\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"ephemeral_jwk\":{\"x\":\"VQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQ\",\"y\":\"E2CT1wEuUJpzcVy9CwCjzA_0tcAbP_oZarH7MnA2uOY\"},\"ephemeral_pkcs8\":\"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgKhRANCAARVD0cQA_Pfl8PfUGrHl_ZyH7Gh-3uPb4PSJEmKZciOJBNgk9cBLlCac3FcvQsAo8wP9LXAGz_6GWqx-zJwNrjm\",\"nonce\":\"!\",\"recipient_spki\":\"Am_wO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoW\",\"secret\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"to\":\"device:d1\",\"what\":\"env\"}"
+  ],
+  "description": "The recipient point is checked before the nonce is decoded.",
+  "expect": {
+    "error": true,
+    "message": "bad_point"
+  },
+  "fn": "seal_ecies_wrap"
+}

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"!\",\"key\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"nonce\":\"AQID\",\"value\":null}"
+  ],
+  "description": "The nonce's length is checked before AD is decoded.",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_seal"
+}

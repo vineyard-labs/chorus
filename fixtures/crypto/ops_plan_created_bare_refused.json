@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_june\",\"entity_id\":\"msg_1\",\"kind\":\"message.edit\",\"payload\":{\"entities\":[],\"message_id\":\"msg_1\",\"text\":\"Morning, all!\"},\"scope\":\"space:spc_lanterns\"}",
+    "{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"text\":\"Morning\"}"
+  ],
+  "description": "a bare payload as the creating op is refused (bad_input): an edit's envelopes bind the creating op's account, and a payload alone would silently bind the editor's (ENCRYPTION 3.3)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_plan"
+}

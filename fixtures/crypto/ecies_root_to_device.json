@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"ephemeral\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"ephemeral_jwk\":{\"crv\":\"P-256\",\"d\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"kty\":\"EC\",\"x\":\"axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY\",\"y\":\"T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU\"},\"ephemeral_pkcs8\":\"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGhRANCAARrF9Hy4SxCR_i85uVjpEDydwN9gS3rM6D0oTlF2JjClk_jQuL-Gn-bjufrSnwPnhYrzjNXazFezsu2QGg3v1H1\",\"nonce\":\"sbGxsbGxsbGxsbGx\",\"recipient_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q\",\"secret\":\"ERERERERERERERERERERERERERERERERERERERERERE\",\"to\":\"device:d1\",\"what\":\"0sZvhVnrQKNe6Dgp8XsBgQ\"}"
+  ],
+  "description": "a root wrapped to a device's seal key with an ephemeral key",
+  "expect": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfWxsbGxsbGxsbGxsbHdqcKI0NJ1E5IkRompAFaRodznyNHNXaZnO1h4ywtOoHMQrNLZlWeBxYnYgSUDaCE",
+  "fn": "seal_ecies_wrap"
+}

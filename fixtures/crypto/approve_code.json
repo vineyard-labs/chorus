@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"a\":\"AAECAwQFBgcICQ\"}"
+  ],
+  "description": "the 10 secret bytes as a person reads them: 16 Crockford characters in four groups (ENCRYPTION 4.9)",
+  "expect": "000G-40R4-0M30-E209",
+  "fn": "seal_approve_code"
+}

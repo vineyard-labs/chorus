@@ -1,0 +1,21 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":null,\"kind\":\"front.layer\",\"payload\":{\"deleted\":false,\"layer_id\":\"quiet\",\"level\":-10,\"name\":\"Quiet\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic front.layer op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "deleted",
+      "layer_id",
+      "level"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "name",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

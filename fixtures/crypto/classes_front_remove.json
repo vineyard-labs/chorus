@@ -1,0 +1,22 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"op_1\",\"kind\":\"front.remove\",\"payload\":{\"based_on\":\"op_2\",\"note\":\"Stepping back.\",\"notify\":\"now\",\"subject_id\":\"mem_kai\",\"subject_type\":\"member\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic front.remove op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "based_on",
+      "notify",
+      "subject_id",
+      "subject_type"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "note",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

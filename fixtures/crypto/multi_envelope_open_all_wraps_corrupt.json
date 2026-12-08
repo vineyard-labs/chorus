@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMQAACmFjY291bnQ6YTEAB21lc3NhZ2UAAm0xAAR0ZXh0AAQAB2FjY291bnQABCJhMSIACmNoYW5uZWxfaWQABCJjMSIAB2F1dGhvcnMABlsiYTEiXQALYXR0YWNobWVudHMAAltd\",\"envelope\":{\"$s\":1,\"c\":\"l39Krw-m4IkFzWHw7iGtlXc-zpUDvOjT3vkT8L804TzG8o2c2FcdAz5R95rKdni1\",\"n\":\"oaGhoaGhoaGhoaGh\",\"w\":[[\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"sbGxsbGxsbGxsbGxUlCcRhuVybRsLaLMrNwOCb-xE6sIJLOhtjiOfdPfNo6EN6jq6lLLHn62pfJtQWHR\"],[\"Ep8iwQW6TeWFmBzL2jsBVg\",\"srKysrKysrKysrKyTctFbl_sUIUcBRB9AFL3ta0EX5bVBK9rmZ0iLFFev79rQRLevvJ46AyFRL3jewyK\"]]},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\",\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\"]}"
+  ],
+  "description": "both wraps corrupt: the reader holds keys named by the envelope, so open_failed, not no_key",
+  "expect": {
+    "error": true,
+    "message": "open_failed"
+  },
+  "fn": "seal_open"
+}

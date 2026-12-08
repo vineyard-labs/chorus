@@ -1,0 +1,8 @@
+{
+  "args": [
+    "[\"AsjLzs3U19LR0NPW1ezv6un4-_795Ofi4eDj5uUHBAEC\"]"
+  ],
+  "description": "one share alone gives a value that is not the secret: combine cannot know the threshold",
+  "expect": "yMvOzdTX0tHQ09bV7O_q6fj7_v3k5-Lh4OPm5QcEAQI",
+  "fn": "seal_shamir_combine"
+}

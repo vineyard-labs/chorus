@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":0}"
+  ],
+  "description": "version 0 is older than this build, so a malformed envelope, never newer_version",
+  "expect": {
+    "error": true,
+    "message": "bad_envelope"
+  },
+  "fn": "seal_envelope_check"
+}

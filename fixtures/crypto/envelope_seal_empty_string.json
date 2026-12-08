@@ -1,0 +1,13 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMQAACmFjY291bnQ6YTEAB21lc3NhZ2UAAm0xAAR0ZXh0AAQAB2FjY291bnQABCJhMSIACmNoYW5uZWxfaWQABCJjMSIAB2F1dGhvcnMABlsiYTEiXQALYXR0YWNobWVudHMAAltd\",\"key\":\"ERERERERERERERERERERERERERERERERERERERERERE\",\"nonce\":\"oaGhoaGhoaGhoaGh\",\"value\":\"\"}"
+  ],
+  "description": "the empty string is sealed too",
+  "expect": {
+    "$s": 1,
+    "c": "NZFrkTXLQUEzvO6Kqa4WJlbG7xB-B3vNmH_M6BB9agO5QG3ckruFcszgfPotwMJD",
+    "k": "0sZvhVnrQKNe6Dgp8XsBgQ",
+    "n": "oaGhoaGhoaGhoaGh"
+  },
+  "fn": "seal_seal"
+}

@@ -9,7 +9,7 @@
 -- The table is rebuilt (rather than `ALTER TABLE channel ADD COLUMN`) so this migration is replayable, as
 -- 0039 is: a replay copies the structural columns only, and `db::migrate` refills the root columns
 -- (`access::chain::fill_roots`) in the same transaction, for this migration and every replay of it.
-CREATE TABLE IF NOT EXISTS channel_0040 (
+CREATE TABLE IF NOT EXISTS channel_0041 (
   id TEXT PRIMARY KEY,
   space_id TEXT,
   kind TEXT CHECK (kind IS NULL OR kind IN ('text','thread','member_dm')),
@@ -25,12 +25,12 @@ CREATE TABLE IF NOT EXISTS channel_0040 (
   root_channel_id TEXT,
   depth INTEGER
 );
-INSERT INTO channel_0040 (id, space_id, kind, category, name, topic, icon, color, parent_message_id, member_ids,
+INSERT INTO channel_0041 (id, space_id, kind, category, name, topic, icon, color, parent_message_id, member_ids,
                           settings, sort_key, created_at, archived_at, deleted_at, clocks, avatar_blob, special)
     SELECT id, space_id, kind, category, name, topic, icon, color, parent_message_id, member_ids,
            settings, sort_key, created_at, archived_at, deleted_at, clocks, avatar_blob, special FROM channel;
 DROP TABLE channel;
-ALTER TABLE channel_0040 RENAME TO channel;
+ALTER TABLE channel_0041 RENAME TO channel;
 
 CREATE INDEX IF NOT EXISTS channel_special ON channel(space_id, special) WHERE special IS NOT NULL;
 CREATE INDEX IF NOT EXISTS channel_parent_message ON channel(parent_message_id)

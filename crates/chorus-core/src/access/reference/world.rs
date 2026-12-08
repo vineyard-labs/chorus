@@ -18,6 +18,17 @@ use crate::op::{self, Op};
 use crate::perms::PERMISSIONS;
 use crate::poll::{self, Poll};
 
+/// G0 shape for a message's stored audience (`ACCESS.md` 2.4, D-446): unset (the legacy public
+/// default) or one of the three modes the model writes. A row with any other value is damaged and
+/// fails closed like one never seen, so no reader may differ on it for another reason (own
+/// content, history) and no drift entry may excuse that difference (1a review r4 high 4).
+pub fn valid_message_visibility(vis: Option<&Value>) -> bool {
+    match vis {
+        None | Some(Value::Null) => true,
+        Some(v) => matches!(v.get("mode").and_then(Value::as_str), Some("all" | "system_only" | "members")),
+    }
+}
+
 /// Extra facts outside the accepted op log (`docs/ACCESS.md` §3.2).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
@@ -39,11 +50,42 @@ pub struct Facts {
     /// Restore replay windows `[open_from, open_until)` (server timestamps).
     #[serde(default)]
     pub restore_windows: Vec<(i64, i64)>,
+    /// Devices and their seal-key registrations (`device` table; E2a, ENCRYPTION §4.1): what the
+    /// key-record checks read about a device (`keys::records::KeyState::device`).
+    #[serde(default)]
+    pub devices: BTreeMap<String, DeviceFact>,
+    /// The server's key-record admission line (`server_meta.key_records_after_seq`, E2a r2; DATA_MODEL
+    /// §4.1b): a `key.*` op counts only when its seq is above it, since one at or below it was stored
+    /// as an unknown kind, unchecked. `None`: every key record of the log was checked when it was
+    /// stored (a log begun after E2a, as in core's tests). A server database without the line admits
+    /// nothing, which is `Some(i64::MAX)` here.
+    #[serde(default)]
+    pub key_records_after_seq: Option<i64>,
+}
+
+/// A device as the server registered it: its account, whether it is active, and its seal key.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceFact {
+    pub account_id: String,
+    pub active: bool,
+    #[serde(default)]
+    pub seal_alg: Option<String>,
+    #[serde(default)]
+    pub seal_key: Option<String>,
 }
 
 impl Facts {
     pub fn restore_open_at(&self, now: i64) -> bool {
         self.restore_windows.iter().any(|(from, until)| now >= *from && now < *until)
+    }
+
+    /// Whether the key record `op` was admitted by the checks of its time
+    /// ([`Self::key_records_after_seq`]; the server's `keys::admitted`): its seq, from the op or
+    /// [`Self::op_meta`], above the line. An op with no known seq is not admitted under a line.
+    pub fn key_record_admitted(&self, op: &Op) -> bool {
+        self.key_records_after_seq.is_none_or(|after| {
+            op.seq.or_else(|| self.op_meta.get(&op.id).map(|m| m.seq)).is_some_and(|seq| seq > after)
+        })
     }
 }
 
@@ -58,6 +100,9 @@ pub struct PurgeFact {
     pub kind: ErasedKind,
     pub account_id: Option<String>,
     pub received_at: Option<i64>,
+    /// The purged message's occurrence time, for the find cutoff on its hop (review r4 medium).
+    #[serde(default)]
+    pub occurred_at: Option<i64>,
     pub channel_id: Option<String>,
     pub visibility: Option<Value>,
 }
@@ -95,6 +140,10 @@ pub struct ErasedRecord {
     pub kind: ErasedKind,
     pub account_id: Option<String>,
     pub received_at: Option<i64>,
+    /// When it was written (occurred_at) — search's clear-chat cutoff compares against this, the
+    /// same way the server's search_view does for a purged parent (1a review r4 medium).
+    #[serde(default)]
+    pub occurred_at: Option<i64>,
     pub channel_id: Option<String>,
     pub visibility: Option<Value>,
 }
@@ -324,7 +373,7 @@ pub struct World {
     pub seen_ops: BTreeMap<String, Op>,
     pub erased: BTreeMap<String, ErasedRecord>,
     pub accounts: BTreeMap<String, AccountRecord>,
-    pub entity_first_scope: BTreeMap<(String, String), String>,
+    entity_first_scope: BTreeMap<(String, String), String>,
     pub entity_ops: BTreeMap<(String, String), Vec<Op>>,
     pub spaces: BTreeMap<String, SpaceRecord>,
     pub channels: BTreeMap<String, ChannelRecord>,
@@ -339,6 +388,8 @@ pub struct World {
     pub member_groups: BTreeMap<String, MemberGroupRecord>,
     pub states: BTreeMap<String, bool>,
     pub fields: BTreeMap<String, String>,
+    /// A relationship type id → the account that owns it (D-119, as `fields`).
+    pub relationship_types: BTreeMap<String, String>,
     pub relationships: BTreeMap<String, ProfileRelationshipRecord>,
     pub prefs: BTreeMap<(String, String, String), PrefEntry>,
     pub read_marks: BTreeMap<(String, String), ReadMarkRecord>,
@@ -351,6 +402,11 @@ pub struct World {
     pub share_reads_since: BTreeMap<String, Option<i64>>,
     /// Identity configs built from projected state per account (`config` parts).
     pub identity_configs: BTreeMap<String, Config>,
+    /// Stage 1's key state (E2a): applied roots, key devices and recovery keys folded from the
+    /// accepted `key.*` ops the server admitted ([`Facts::key_records_after_seq`]) by the server's
+    /// projection rule, plus the registered devices of [`Facts::devices`]; read by the shared
+    /// `keys::records` checks and the `seal1` gate.
+    pub keys: crate::keys::records::KeyBook,
 }
 
 impl World {
@@ -367,6 +423,7 @@ impl World {
         let proj = project(valid_ops.iter().copied());
 
         w.record_op_index(&ordered, facts);
+        w.load_keys(&valid_ops, facts);
         w.load_accounts_and_identity_base(&proj, &valid_ops);
         w.load_spaces(&proj, &valid_ops, facts);
         w.load_channels_and_guest_grants(&proj, &ordered, facts);
@@ -433,8 +490,14 @@ impl World {
         for (id, ch) in &self.channels {
             let space_kind = ch.space_id.as_deref().and_then(|sid| self.spaces.get(sid));
             let space_deleted = space_kind.is_some_and(|s| s.deleted);
-            let parent_ch =
-                ch.parent_message_id.as_deref().and_then(|pm| self.messages.get(pm)).and_then(|m| m.channel_id.clone());
+            // D-463: an erased parent keeps its channel in the structural tombstone, so the thread
+            // keeps its parent chat for stage 4 as it does for the chain (1a review r3)
+            let parent_ch = ch.parent_message_id.as_deref().and_then(|pm| {
+                self.messages
+                    .get(pm)
+                    .and_then(|m| m.channel_id.clone())
+                    .or_else(|| self.erased.get(pm).and_then(|e| e.channel_id.clone()))
+            });
             let listed = parse_listed_member_ids(ch.member_ids.as_ref());
             let kind = match ch.kind.as_deref() {
                 Some("thread") => ChannelKind::Thread,
@@ -489,6 +552,14 @@ impl World {
             == Some(false)
     }
 
+    /// G0 shape for a message's stored audience (`ACCESS.md` 2.4, D-446): unset (the legacy public
+    /// default) or one of the three modes the model writes. A row with any other value is damaged and
+    /// fails closed like one never seen, so no reader may differ on it for another reason (own
+    /// content, history) and no drift entry may excuse that difference (1a review r4 high 4).
+    pub fn message_visibility_valid(&self, mid: &str) -> bool {
+        self.messages.get(mid).is_some_and(|m| valid_message_visibility(m.visibility.as_ref()))
+    }
+
     /// Shown display name for an account ("@handle" or display_name or "Someone").
     pub fn account_shown_name(&self, account: &str) -> String {
         let Some(acc) = self.accounts.get(account) else { return "Someone".into() };
@@ -512,17 +583,58 @@ impl World {
 }
 
 impl World {
+    /// Scope of the first op on this row. Callers with an op use its catalogue home table.
+    pub(super) fn first_scope(&self, table: &str, id: &str) -> Option<&str> {
+        self.entity_first_scope.get(&(table.to_string(), id.to_string())).map(String::as_str)
+    }
+
+    fn record_first_scope(&mut self, spec: &op::KindSpec, id: &str, scope: &str) {
+        if let Some(table) = op::home_table(spec) {
+            self.entity_first_scope.entry((table.to_string(), id.to_string())).or_insert_with(|| scope.to_string());
+        }
+    }
+
+    fn state_ids_in_account(&self, account: &str) -> impl Iterator<Item = &String> {
+        let scope = format!("account:{account}");
+        self.entity_first_scope
+            .iter()
+            .filter_map(move |((table, id), first)| (table == "custom_state" && *first == scope).then_some(id))
+    }
+
+    fn load_keys(&mut self, valid_ops: &[&Op], facts: &Facts) {
+        for (id, d) in &facts.devices {
+            let seal = d.seal_alg.clone().zip(d.seal_key.clone());
+            self.keys.devices.insert(
+                id.clone(),
+                crate::keys::records::DeviceView { account: d.account_id.clone(), active: d.active, seal },
+            );
+        }
+        for o in valid_ops {
+            // a record stored before the checks existed never counts (the server's admission line)
+            if crate::keys::records::is_key_record(&o.kind)
+                && facts.key_record_admitted(o)
+                && let Some(account) = o.scope.strip_prefix("account:")
+            {
+                self.keys.apply(account, &o.kind, &o.payload);
+            }
+        }
+    }
+
     fn record_op_index(&mut self, ordered: &[&Op], facts: &Facts) {
         for &o in ordered {
             self.seen_ops.insert(o.id.clone(), o.clone());
             if super::is_purged_op(o) {
                 if let Some(eid) = o.entity() {
+                    if let Some(spec) = op::spec(&o.kind) {
+                        self.record_first_scope(spec, eid, &o.scope);
+                    }
                     let kind = infer_erased_kind(&o.kind);
                     let entry = self.erased.entry(eid.to_string()).or_insert_with(|| ErasedRecord {
                         id: eid.to_string(),
                         kind,
                         account_id: o.account_id.clone(),
                         received_at: Some(op_received_at(o, facts)),
+                        occurred_at: Some(o.occurred_at.unwrap_or_else(|| o.time())),
                         channel_id: o.payload.get("channel_id").and_then(Value::as_str).map(str::to_string),
                         visibility: o.payload.get("visibility").cloned(),
                     });
@@ -540,9 +652,7 @@ impl World {
             }
             let Ok(op::Known::Yes(spec)) = op::validate(o) else { continue };
             if let Some(eid) = o.entity() {
-                self.entity_first_scope
-                    .entry((spec.table.to_string(), eid.to_string()))
-                    .or_insert_with(|| o.scope.clone());
+                self.record_first_scope(spec, eid, &o.scope);
                 self.entity_ops.entry((spec.table.to_string(), eid.to_string())).or_default().push(o.clone());
             }
         }
@@ -553,6 +663,7 @@ impl World {
                 kind: pf.kind,
                 account_id: pf.account_id.clone(),
                 received_at: pf.received_at,
+                occurred_at: pf.occurred_at,
                 channel_id: pf.channel_id.clone(),
                 visibility: pf.visibility.clone(),
             });
@@ -590,8 +701,7 @@ impl World {
                 continue;
             }
             let account_id = self
-                .entity_first_scope
-                .get(&("member".into(), id.clone()))
+                .first_scope("member", id)
                 .and_then(|s| s.strip_prefix("account:"))
                 .map(str::to_string)
                 .or_else(|| row.fields.get("created_by_account_id").and_then(Value::as_str).map(str::to_string))
@@ -632,8 +742,7 @@ impl World {
                 continue;
             }
             let account_id = self
-                .entity_first_scope
-                .get(&("member_group".into(), id.clone()))
+                .first_scope("member_group", id)
                 .and_then(|s| s.strip_prefix("account:"))
                 .map(str::to_string)
                 .or_else(|| row.fields.get("created_by_account_id").and_then(Value::as_str).map(str::to_string))
@@ -675,12 +784,21 @@ impl World {
         for (id, row) in proj.rows.get("field_def").into_iter().flatten() {
             if row.exists {
                 let acct = self
-                    .entity_first_scope
-                    .get(&("field_def".into(), id.clone()))
+                    .first_scope("field_def", id)
                     .and_then(|s| s.strip_prefix("account:"))
                     .unwrap_or("")
                     .to_string();
                 self.fields.insert(id.clone(), acct);
+            }
+        }
+        for (id, row) in proj.rows.get("relationship_type").into_iter().flatten() {
+            if row.exists {
+                let acct = self
+                    .first_scope("relationship_type", id)
+                    .and_then(|s| s.strip_prefix("account:"))
+                    .unwrap_or("")
+                    .to_string();
+                self.relationship_types.insert(id.clone(), acct);
             }
         }
         for (id, row) in proj.rows.get("custom_emoji").into_iter().flatten() {
@@ -758,24 +876,14 @@ impl World {
                 },
             );
         }
-        // Space membership (`space.join` / `space.leave` / `space.set_role`) + `joined_at` (D-160 / project.rs:850)
+        // Join history uses server receipt times (D-160); roles come from the core projection.
         let mut join_leave_ops: BTreeMap<(String, String), Vec<&Op>> = BTreeMap::new();
-        let mut role_ops: BTreeMap<(String, String), (Hlc, Option<String>)> = BTreeMap::new();
         for &o in valid_ops {
             let Some(sid) = o.entity() else { continue };
             match o.kind.as_str() {
                 "space.join" | "space.leave" => {
                     if let Some(acct) = o.payload.get("account_id").and_then(Value::as_str) {
                         join_leave_ops.entry((sid.to_string(), acct.to_string())).or_default().push(o);
-                    }
-                }
-                "space.set_role" => {
-                    if let Some(acct) = o.payload.get("account_id").and_then(Value::as_str) {
-                        let role = o.payload.get("role").and_then(Value::as_str).map(str::to_string);
-                        let e = role_ops.entry((sid.to_string(), acct.to_string())).or_insert((o.hlc, None));
-                        if o.hlc >= e.0 {
-                            *e = (o.hlc, role);
-                        }
                     }
                 }
                 "space.set_permission" => {
@@ -844,18 +952,19 @@ impl World {
                         .min()
                 })
                 .flatten();
-            let role = role_ops
-                .remove(&(sid.clone(), acct.clone()))
-                .and_then(|(_, r)| r)
-                .or_else(|| is_present.then(|| "member".into()));
             if let Some(sp) = self.spaces.get_mut(&sid) {
+                let role = is_present.then(|| "member".into());
                 sp.members.insert(acct, SpaceMemberRecord { is_present, role, joined_at });
             }
         }
-        // Any role set without a join op still attaches if present later or preserves role
-        for ((sid, acct), (_, role)) in role_ops {
-            if let Some(sp) = self.spaces.get_mut(&sid) {
-                sp.members.insert(acct, SpaceMemberRecord { is_present: false, role, joined_at: None });
+        for (key, row) in proj.rows.get("space_member").into_iter().flatten() {
+            let Some((sid, acct)) = key.split_once('|') else { continue };
+            if let Some(sp) = self.spaces.get_mut(sid) {
+                // A role row can precede the join. Keep it without granting membership or a floor.
+                let member = sp.members.entry(acct.to_string()).or_default();
+                if let Some(role) = row.fields.get("role").and_then(Value::as_str) {
+                    member.role = Some(role.to_string());
+                }
             }
         }
     }
@@ -987,10 +1096,7 @@ impl World {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| {
-                    self.entity_first_scope
-                        .get(&("attachment".into(), id.clone()))
-                        .and_then(|s| s.strip_prefix("account:"))
-                        .map(str::to_string)
+                    self.first_scope("attachment", id).and_then(|s| s.strip_prefix("account:")).map(str::to_string)
                 });
             self.attachments.insert(
                 id.clone(),
@@ -1034,12 +1140,8 @@ impl World {
             if !row.exists {
                 continue;
             }
-            let target = self
-                .entity_first_scope
-                .get(&("follow".into(), id.clone()))
-                .and_then(|s| s.strip_prefix("account:"))
-                .unwrap_or("")
-                .to_string();
+            let target =
+                self.first_scope("follow", id).and_then(|s| s.strip_prefix("account:")).unwrap_or("").to_string();
             self.follows.insert(
                 id.clone(),
                 FollowRecord {
@@ -1060,12 +1162,8 @@ impl World {
             if !row.exists {
                 continue;
             }
-            let account_id = self
-                .entity_first_scope
-                .get(&("bucket".into(), id.clone()))
-                .and_then(|s| s.strip_prefix("account:"))
-                .unwrap_or("")
-                .to_string();
+            let account_id =
+                self.first_scope("bucket", id).and_then(|s| s.strip_prefix("account:")).unwrap_or("").to_string();
             let mut members = BTreeSet::new();
             for (elem_key, &is_present) in bucket_sets.into_iter().flatten() {
                 if is_present
@@ -1130,12 +1228,8 @@ impl World {
             if !row.exists {
                 continue;
             }
-            let account_id = self
-                .entity_first_scope
-                .get(&("relationship".into(), id.clone()))
-                .and_then(|s| s.strip_prefix("account:"))
-                .unwrap_or("")
-                .to_string();
+            let account_id =
+                self.first_scope("relationship", id).and_then(|s| s.strip_prefix("account:")).unwrap_or("").to_string();
             self.relationships.insert(
                 id.clone(),
                 ProfileRelationshipRecord {
@@ -1297,10 +1391,8 @@ impl World {
                 })
                 .collect();
             let states: BTreeMap<String, State> = self
-                .entity_first_scope
-                .iter()
-                .filter(|((t, _), s)| t == "custom_state" && *s == &format!("account:{acct}"))
-                .filter_map(|((_, sid), _)| {
+                .state_ids_in_account(&acct)
+                .filter_map(|sid| {
                     self.states
                         .get(sid)
                         .map(|&deleted| (sid.clone(), State { id: sid.clone(), deleted, composition: Vec::new() }))

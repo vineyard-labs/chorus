@@ -1,0 +1,16 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"reaction.add\",\"payload\":{\"emoji\":\"🫂\",\"member_id\":\"mem_kai\",\"target_id\":\"msg_1\",\"target_type\":\"message\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic reaction.add op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "emoji",
+      "member_id",
+      "target_id",
+      "target_type"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

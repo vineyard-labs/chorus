@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"fol_1\",\"kind\":\"follow.accept\",\"payload\":{},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic follow.accept op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

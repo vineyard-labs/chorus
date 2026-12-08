@@ -29,6 +29,10 @@ pub const MAX_CLAIMS: usize = 5;
 /// The longest a segment of a default handle gets, in characters.
 const SEGMENT_MAX: usize = 32;
 
+/// Why a claim [`valid_claim`] refuses can't be stored: one text for the server's ingest rule
+/// (`handles::refused`), the reference's G0 handle check and [`claims_problem`].
+pub const INVALID_CLAIM: &str = "a handle is 2–32 of a-z, 0-9 and _";
+
 /// A handle anyone may claim (and an account's handle): 2–32 of `a-z`, `0-9`, `_`.
 pub fn valid_claim(h: &str) -> bool {
     (2..=32).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
@@ -144,7 +148,7 @@ pub fn claims_problem(v: &serde_json::Value) -> Option<&'static str> {
     let mut seen = HashSet::new();
     for h in list {
         let Some(h) = h.as_str().filter(|h| valid_claim(h)) else {
-            return Some("a handle is 2–32 of a-z, 0-9 and _");
+            return Some(INVALID_CLAIM);
         };
         if !seen.insert(h) {
             return Some("a handle is listed twice");

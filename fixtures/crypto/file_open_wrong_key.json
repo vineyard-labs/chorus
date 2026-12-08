@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"blob\":\"Q0hGMQcHBwcHBwcYkhI20R-JHGJY2uVqlLizT3BKpbtjwPEjusv_cRuXLE3rdDB3dK_muDesCqrXJ6o\",\"file_key\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\",\"thumb\":false}"
+  ],
+  "description": "another file key does not open the blob",
+  "expect": {
+    "error": true,
+    "message": "open_failed"
+  },
+  "fn": "seal_file_open"
+}

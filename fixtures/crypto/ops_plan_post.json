@@ -1,0 +1,129 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"pst_1\",\"kind\":\"post.create\",\"payload\":{\"attachments\":[],\"authors\":[\"mem_kai\"],\"entities\":[],\"kind\":\"note\",\"tags\":[\"journal\"],\"text\":\"Sun through the blinds.\",\"title\":\"Sun\",\"visibility\":{\"mode\":\"private\"}},\"scope\":\"account:acc_vayne\"}",
+    ""
+  ],
+  "description": "a post with a title, text and tags — what to seal, with each value's associated data and padded plaintext (ENCRYPTION 3.3, 3.4)",
+  "expect": {
+    "input": "l6bckTLbMiVzJ8fbXm9762PLxFbA2aOh1Ffw3E_AKd4",
+    "slots": [
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAARwb3N0AAVwc3RfMQAIZW50aXRpZXMAAwAHYWNjb3VudAALImFjY192YXluZSIAB2F1dGhvcnMAC1sibWVtX2thaSJdAAthdHRhY2htZW50cwACW10",
+        "bound": [
+          [
+            "account",
+            "acc_vayne"
+          ],
+          [
+            "authors",
+            [
+              "mem_kai"
+            ]
+          ],
+          [
+            "attachments",
+            []
+          ]
+        ],
+        "canonical": "W10",
+        "coordinates": {
+          "path": "entities",
+          "row": "pst_1",
+          "scope": "account:acc_vayne",
+          "table": "post"
+        },
+        "field": null,
+        "path": "entities",
+        "rule": "item"
+      },
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAARwb3N0AAVwc3RfMQAEdGFncwADAAdhY2NvdW50AAsiYWNjX3ZheW5lIgAHYXV0aG9ycwALWyJtZW1fa2FpIl0AC2F0dGFjaG1lbnRzAAJbXQ",
+        "bound": [
+          [
+            "account",
+            "acc_vayne"
+          ],
+          [
+            "authors",
+            [
+              "mem_kai"
+            ]
+          ],
+          [
+            "attachments",
+            []
+          ]
+        ],
+        "canonical": "WyJqb3VybmFsIl0",
+        "coordinates": {
+          "path": "tags",
+          "row": "pst_1",
+          "scope": "account:acc_vayne",
+          "table": "post"
+        },
+        "field": null,
+        "path": "tags",
+        "rule": "item"
+      },
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAARwb3N0AAVwc3RfMQAEdGV4dAADAAdhY2NvdW50AAsiYWNjX3ZheW5lIgAHYXV0aG9ycwALWyJtZW1fa2FpIl0AC2F0dGFjaG1lbnRzAAJbXQ",
+        "bound": [
+          [
+            "account",
+            "acc_vayne"
+          ],
+          [
+            "authors",
+            [
+              "mem_kai"
+            ]
+          ],
+          [
+            "attachments",
+            []
+          ]
+        ],
+        "canonical": "IlN1biB0aHJvdWdoIHRoZSBibGluZHMuIg",
+        "coordinates": {
+          "path": "text",
+          "row": "pst_1",
+          "scope": "account:acc_vayne",
+          "table": "post"
+        },
+        "field": null,
+        "path": "text",
+        "rule": "item"
+      },
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAARwb3N0AAVwc3RfMQAFdGl0bGUAAwAHYWNjb3VudAALImFjY192YXluZSIAB2F1dGhvcnMAC1sibWVtX2thaSJdAAthdHRhY2htZW50cwACW10",
+        "bound": [
+          [
+            "account",
+            "acc_vayne"
+          ],
+          [
+            "authors",
+            [
+              "mem_kai"
+            ]
+          ],
+          [
+            "attachments",
+            []
+          ]
+        ],
+        "canonical": "IlN1biI",
+        "coordinates": {
+          "path": "title",
+          "row": "pst_1",
+          "scope": "account:acc_vayne",
+          "table": "post"
+        },
+        "field": null,
+        "path": "title",
+        "rule": "item"
+      }
+    ]
+  },
+  "fn": "seal_op_plan"
+}

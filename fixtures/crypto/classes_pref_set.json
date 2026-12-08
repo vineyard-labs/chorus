@@ -1,0 +1,20 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":null,\"kind\":\"pref.set\",\"payload\":{\"device\":\"dev_1\",\"key\":\"bookmark:pst_1\",\"value\":true},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic pref.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "device",
+      "key"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "value",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

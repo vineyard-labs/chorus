@@ -1,0 +1,16 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"spc_lanterns\",\"kind\":\"space.set_permission\",\"payload\":{\"allow\":[\"view\"],\"deny\":[\"manage\"],\"target_id\":\"everyone\",\"target_type\":\"role\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic space.set_permission op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "allow",
+      "deny",
+      "target_id",
+      "target_type"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

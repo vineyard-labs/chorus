@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::access::chain::message_channel_sql;
 use crate::access::item::{
     PUBLIC_MESSAGE_SQL, history_cutoff_sql, history_hidden_sql, history_sql, is_public, message_history_sql,
-    message_public_sql,
+    message_public_sql, message_row_shape_sql,
 };
 use crate::api_data::{DataError, Principal};
 use crate::oplog;
@@ -254,6 +254,35 @@ pub(crate) fn op_recipients(
     Ok(out)
 }
 
+/// Who is reading, as the version gate sees it (ENCRYPTION §9.1, E2a): the account, and whether this
+/// device is below what that account needs (`accounts::below_gate`). A gated reader receives no op
+/// holding an envelope, in any scope, and its digests leave them out. The gate is a **device**
+/// filter applied beside the access answer ([`op_visible_to`], ACCESS.md §4.1), not an access rule:
+/// the one predicate is [`receives`], which every sync reader asks.
+#[derive(Clone, Copy, Debug)]
+pub struct Reader<'a> {
+    pub account: &'a str,
+    pub gated: bool,
+}
+
+impl<'a> Reader<'a> {
+    /// A reader at or above its account's gate: the access answer alone.
+    pub fn capable(account: &'a str) -> Self {
+        Reader { account, gated: false }
+    }
+}
+
+/// The version gate's half of "may this device receive `o`": a gated reader gets no op that holds
+/// an envelope (core's `seal::op::holds_envelope`, the one answer to that question).
+pub fn gate_passes(reader: Reader<'_>, o: &Op) -> bool {
+    !reader.gated || !chorus_core::seal::op::holds_envelope(&o.kind, &o.payload)
+}
+
+/// May this device receive `o` through sync? The version gate, then the access answer.
+pub fn receives(conn: &Connection, reader: Reader<'_>, o: &Op) -> anyhow::Result<bool> {
+    Ok(gate_passes(reader, o) && op_visible_to(conn, reader.account, o)?)
+}
+
 /// May `account` receive `o` through sync? [`op_recipients`] for one account.
 pub fn op_visible_to(conn: &Connection, account: &str, o: &Op) -> anyhow::Result<bool> {
     Ok(!op_recipients(conn, o, vec![account.to_string()], &mut Chains::default())?.is_empty())
@@ -341,11 +370,12 @@ fn matching_ids(
 /// count (`chorus_core::sync::outside_window`, SYNC §6.5).
 fn visible_page(
     conn: &Connection,
-    account: &str,
+    reader: Reader<'_>,
     space: &str,
     page: &[Op],
     window: Option<i64>,
 ) -> anyhow::Result<Digest> {
+    let account = reader.account;
     let mut asked = Record::default();
     for o in page {
         visible_with(account, o, &mut asked)?;
@@ -379,7 +409,7 @@ fn visible_page(
         before_join: matching_ids(conn, account, &asked.history, &history_hidden_sql())?,
     };
     let mut digest = Digest::default();
-    for o in page.iter().filter(|o| !chorus_core::sync::outside_window(o, window)) {
+    for o in page.iter().filter(|o| !chorus_core::sync::outside_window(o, window) && gate_passes(reader, o)) {
         if visible_with(account, o, &mut known)? {
             digest.add(&o.id);
         }
@@ -392,9 +422,30 @@ pub fn visible_digest(conn: &Connection, account: &str, scope: &str) -> anyhow::
     visible_digest_in(conn, account, scope, None)
 }
 
+/// [`visible_digest_for`] for a capable reader (the access answer alone).
+pub fn visible_digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i64>) -> anyhow::Result<Digest> {
+    visible_digest_for(conn, Reader::capable(account), scope, window)
+}
+
 /// [`visible_digest`] for a windowed replica (SYNC §6.5): without the message-family ops written
 /// before `window`, which it neither receives nor keeps.
-pub fn visible_digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i64>) -> anyhow::Result<Digest> {
+///
+/// A gated reader never takes the two `oplog::digest` shortcuts (a non-space scope, a space with no
+/// foreign ops): the account scope is exactly where sealed ops are, so its digest is always folded
+/// with the version gate's filter.
+pub fn visible_digest_for(
+    conn: &Connection,
+    reader: Reader<'_>,
+    scope: &str,
+    window: Option<i64>,
+) -> anyhow::Result<Digest> {
+    let account = reader.account;
+    if reader.gated {
+        let started = std::time::Instant::now();
+        let digest = filtered_digest(conn, reader, scope, window);
+        crate::metrics::get().digest_filtered.since(started);
+        return digest;
+    }
     // outside space scopes nothing is filtered, nor windowed (no message-family ops there)
     if !scope.starts_with("space:")
         || (window.is_none()
@@ -407,7 +458,7 @@ pub fn visible_digest_in(conn: &Connection, account: &str, scope: &str, window: 
         return oplog::digest(conn, scope);
     }
     let started = std::time::Instant::now();
-    let digest = filtered_digest(conn, account, scope, window);
+    let digest = filtered_digest(conn, reader, scope, window);
     crate::metrics::get().digest_filtered.since(started);
     digest
 }
@@ -416,7 +467,7 @@ pub fn visible_digest_in(conn: &Connection, account: &str, scope: &str, window: 
 /// computed outside the writer. Reads in [`filtered_digest`]'s pages, so memory stays one page.
 pub fn digest_between(
     conn: &Connection,
-    account: &str,
+    reader: Reader<'_>,
     scope: &str,
     window: Option<i64>,
     after: i64,
@@ -429,7 +480,7 @@ pub fn digest_between(
         let page: Vec<Op> =
             oplog::scope_after(conn, scope, cursor, 1000)?.into_iter().filter(|o| o.seq.unwrap_or(0) <= to).collect();
         let Some(last) = page.last().and_then(|o| o.seq) else { break };
-        let part = visible_page(conn, account, space, &page, window)?;
+        let part = visible_page(conn, reader, space, &page, window)?;
         for (total, part) in digest.xor.iter_mut().zip(part.xor) {
             *total ^= part;
         }
@@ -442,7 +493,7 @@ pub fn digest_between(
     Ok(digest)
 }
 
-fn filtered_digest(conn: &Connection, account: &str, scope: &str, window: Option<i64>) -> anyhow::Result<Digest> {
+fn filtered_digest(conn: &Connection, reader: Reader<'_>, scope: &str, window: Option<i64>) -> anyhow::Result<Digest> {
     let mut digest = Digest::default();
     let mut cursor = 0;
     loop {
@@ -450,7 +501,7 @@ fn filtered_digest(conn: &Connection, account: &str, scope: &str, window: Option
         let Some(last) = page.last().and_then(|o| o.seq) else { break };
         cursor = last;
         let short = page.len() < 1000;
-        let part = visible_page(conn, account, scope.strip_prefix("space:").unwrap_or_default(), &page, window)?;
+        let part = visible_page(conn, reader, scope.strip_prefix("space:").unwrap_or_default(), &page, window)?;
         for (total, page_part) in digest.xor.iter_mut().zip(part.xor) {
             *total ^= page_part;
         }
@@ -515,12 +566,14 @@ pub(crate) fn message_sql() -> String {
 }
 
 /// The row half of every message read (`m` a message, `c` its channel, `account` an SQL
-/// expression): the message and its channel live, an author on record (a damaged authorless row is
-/// never readable), and the space's scope held by the reader.
+/// expression): the message and its channel live, G0's row shape ([`message_row_shape_sql`]: an
+/// author on record and a known visibility mode; a damaged row is never readable, its author's
+/// included, 1a review r3 high 6), and the space's scope held by the reader.
 fn live_message_sql(account: &str) -> String {
     format!(
-        "m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.account_id IS NOT NULL
-         AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id={account} AND sa.scope='space:'||c.space_id)"
+        "m.deleted_at IS NULL AND c.deleted_at IS NULL AND {shape}
+         AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id={account} AND sa.scope='space:'||c.space_id)",
+        shape = message_row_shape_sql("m"),
     )
 }
 
@@ -570,12 +623,15 @@ pub fn readable_by(conn: &Connection, account: &str, id: &str) -> Result<bool, D
 }
 
 /// Row-level visibility inside a channel already verified by [`readable_channel_space`] (Hydrogen 6):
-/// avoids re-walking thread ancestry CTEs for every scanned message row in `page()`.
+/// avoids re-walking thread ancestry CTEs for every scanned message row in `page()`. G0's row shape
+/// applies before the author shortcut, exactly as in [`message_sql`] (1a review r4 high 6: a page
+/// must not return a row the single-message endpoint hides).
 pub(crate) fn message_in_verified_channel_sql() -> String {
     format!(
-        "m.deleted_at IS NULL AND m.account_id IS NOT NULL
+        "m.deleted_at IS NULL AND {shape}
          AND (m.account_id=?2 OR ({PUBLIC_MESSAGE_SQL} AND {} AND ?3 = 0))",
-        history_sql("?2", "m")
+        history_sql("?2", "m"),
+        shape = message_row_shape_sql("m"),
     )
 }
 

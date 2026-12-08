@@ -1,0 +1,26 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMQAACmFjY291bnQ6YTEAB21lc3NhZ2UAAm0xAAR0ZXh0AAQAB2FjY291bnQABCJhMSIACmNoYW5uZWxfaWQABCJjMSIAB2F1dGhvcnMABlsiYTEiXQALYXR0YWNobWVudHMAAltd\",\"audiences\":[{\"key\":\"MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM\",\"wrap_nonce\":\"s7Ozs7Ozs7Ozs7Oz\"},{\"key\":\"ERERERERERERERERERERERERERERERERERERERERERE\",\"wrap_nonce\":\"sbGxsbGxsbGxsbGx\"},{\"key\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\",\"wrap_nonce\":\"srKysrKysrKysrKy\"}],\"content_key\":\"ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY\",\"nonce\":\"oaGhoaGhoaGhoaGh\",\"value\":\"shared\"}"
+  ],
+  "description": "three audience keys given out of order come out sorted by key id, and the supplied wrap nonces are assigned in that sorted order (§4.9)",
+  "expect": {
+    "$s": 1,
+    "c": "l39Krw-m4IkFzWHw7iGtlXc-zpUDvOjT3vkT8L804TzG8o2c2FcdAz5R95rKdni1",
+    "n": "oaGhoaGhoaGhoaGh",
+    "w": [
+      [
+        "0sZvhVnrQKNe6Dgp8XsBgQ",
+        "s7Ozs7Ozs7Ozs7OzUgzzl5mWqDJV6y6_yntVcItTGAlnwoBE4e2GgPqX9bAlS5jqeaz5W8tyUoFzLLuw"
+      ],
+      [
+        "Ep8iwQW6TeWFmBzL2jsBVg",
+        "sbGxsbGxsbGxsbGxPR5i21PCoErMuUMqmohQt86ymci_D93J-44yhoVnVNjL8a4JHNZd8mJYynB2g36Q"
+      ],
+      [
+        "HKK2DcUd8pUQXF1eHiIZEQ",
+        "srKysrKysrKysrKyqhy6375UNdicf1kCW2WLl9JtQL0YbMrSEp9Hjnq0CV9WrvXyF1TH4iiLZ_cEil27"
+      ]
+    ]
+  },
+  "fn": "seal_seal_multi"
+}

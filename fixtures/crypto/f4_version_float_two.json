@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":2.0,\"n\":\"!\"}"
+  ],
+  "description": "2.0 is a newer version, as 2 is.",
+  "expect": {
+    "error": true,
+    "message": "newer_version"
+  },
+  "fn": "seal_envelope_check"
+}

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"bJGdsw-QcG0ejYu-mZ5LW9bG7xB-B3vNmH_M6BB9agPFDCVdFr2Ec1vNQhMHc5b1\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "a number too large for a double (-1e400, nested) is bad_input on open, never an infinity",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_open"
+}

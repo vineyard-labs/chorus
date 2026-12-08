@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"JZ3ZoAD-eHUFjdy4npgjFGbwij1NNktNmH_M6BB9agNEBJPRiBRtn5voMdaFxD2E\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "a subnormal past the 1e308 table: serde_json divides by 1e308 and then by 10^18, rounding twice, so this opens as 2.21559461227655e-310, not the nearest double 2.2155946122765e-310",
+  "expect": 2.21559461227655e-310,
+  "fn": "seal_open"
+}

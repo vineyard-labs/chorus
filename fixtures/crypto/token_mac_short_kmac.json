@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"kmac\":\"AQID\",\"revoked\":false,\"ring\":\"QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD\",\"root\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"token_id\":\"tok_1\"}"
+  ],
+  "description": "a length that is not its statement's is `bad_length` before any key is derived or used (ENCRYPTION 4.9)",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_token_mac"
+}

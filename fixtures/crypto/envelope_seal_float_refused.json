@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"\",\"key\":\"ERERERERERERERERERERERERERERERERERERERERERE\",\"nonce\":\"oaGhoaGhoaGhoaGh\",\"value\":1.5}"
+  ],
+  "description": "a fractional number cannot be sealed: only integers in ±(2^53 - 1)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_seal"
+}

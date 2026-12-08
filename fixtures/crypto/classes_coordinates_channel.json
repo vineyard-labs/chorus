@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"kind\":\"channel.set\",\"scope\":\"space:spc_lanterns\",\"account_id\":\"acc_vayne\",\"entity_id\":\"chg_general\",\"payload\":{\"avatar_blob\":\"ab78\",\"name\":\"general\",\"avatar_key\":\"Ch4w\"}}",
+    "avatar_key"
+  ],
+  "description": "a channel avatar key lives in the channel row (ENCRYPTION 3.3)",
+  "expect": {
+    "path": "avatar_key",
+    "row": "chg_general",
+    "scope": "space:spc_lanterns",
+    "table": "channel"
+  },
+  "fn": "seal_coordinates"
+}

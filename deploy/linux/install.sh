@@ -83,7 +83,21 @@ fi
 case "$DOMAIN" in *[!a-zA-Z0-9.-]*|.*|*.) fail "that doesn't look like a domain name: $DOMAIN" ;; esac
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+# One install at a time: runs share $OPT/import-work, and a second run must never delete the first
+# one's live plaintext copy (Astra R6-1). util-linux's flock is on every Debian install; without it
+# the run goes on as before.
+if command -v flock > /dev/null; then
+  exec 9> /run/chorus-install.lock
+  flock -n 9 || fail "another install.sh is running on this machine (it holds /run/chorus-install.lock)"
+fi
+# The import's work tree holds a plaintext copy of the database (data_locations: "installer import
+# staging"): removed on every exit, and a leftover from a run that was killed is removed now.
+IMPORT_WORK="$OPT/import-work"
+trap 'rm -rf "$TMP" "$IMPORT_WORK"' EXIT
+if [ -e "$IMPORT_WORK" ]; then
+  rm -rf "$IMPORT_WORK"
+  warn "removed $IMPORT_WORK, which an interrupted import left behind"
+fi
 fill() { sed -e "s#@DOMAIN@#$DOMAIN#g" "$1"; }
 
 say "Packages"
@@ -125,7 +139,7 @@ chmod 755 "$OPT/app.new/chorus-server"
 rm -rf "$OPT/app.old"
 [ -d "$OPT/app" ] && mv "$OPT/app" "$OPT/app.old"
 mv "$OPT/app.new" "$OPT/app"
-rm -rf "$OPT/app.old"
+# app.old stays until the new service is up and answering (see "Service" below): it is the way back
 ok "$("$EXE" --version 2>/dev/null || echo chorus-server) in $OPT/app"
 
 say "Settings"
@@ -176,11 +190,14 @@ if [ "$IMPORT" = 1 ]; then
     install -d -o chorus -g chorus -m 750 "$OPT/data"
     warn "the previous data is in $aside"
   fi
-  # restore verifies checksums and the op log, and bumps the epoch so devices re-send anything
-  # newer than the snapshot (SYNC.md §7.3)
+  # The work tree holds plaintext, one directory below a 0755 /opt: create it owner-only BEFORE
+  # anything is copied into it, and copy the bundle into a subdirectory so `cp -a` (whose Windows
+  # directories are 0777) cannot change the work tree's own mode (M3).
   work="$OPT/import-work"
-  rm -rf "$work" && cp -a "$HERE/import" "$work" && chown -R chorus:chorus "$work"
-  if ! runuser -u chorus -- "$EXE" --config "$TOML" restore --from "$work/$(basename "$snap")" --into "$work/restored"; then
+  rm -rf "$work"
+  install -d -o chorus -g chorus -m 700 "$work"
+  cp -a "$HERE/import" "$work/in" && chown -R chorus:chorus "$work/in"
+  if ! runuser -u chorus -- "$EXE" --config "$TOML" restore --from "$work/in/$(basename "$snap")" --into "$work/restored"; then
     rm -rf "$work"
     fail "the snapshot didn't verify; nothing was imported"
   fi
@@ -191,6 +208,9 @@ if [ "$IMPORT" = 1 ]; then
   chmod 750 "$OPT/data"
   rm -rf "$work"
   ok "imported $(basename "$snap")"
+  # import/ beside the unpacked bundle is a plaintext copy of the whole database (Astra R6-14).
+  # It is the operator's own file: named, never deleted by this script.
+  warn "delete the unpacked bundle directory and its import/ now: they still hold a plaintext copy of the data"
   note "devices hand back what the snapshot missed as they reconnect; follow it with 'reconcile-status' (README.txt, step 5)"
 elif [ ! -e "$OPT/data/chorus.db" ]; then
   fresh=1
@@ -201,15 +221,55 @@ fill "$HERE/files/chorus.service" > "$TMP/chorus.service"
 install -m 644 "$TMP/chorus.service" "$UNIT"
 systemctl daemon-reload
 systemctl enable -q chorus
-systemctl restart chorus
-for _ in $(seq 1 30); do
-  curl -fsS -o /dev/null http://127.0.0.1:5250/api/v1/server 2> /dev/null && break
-  sleep 1
-done
-if ! curl -fsS -o /dev/null http://127.0.0.1:5250/api/v1/server 2> /dev/null; then
+# The new program has not answered yet: show the log and how to go back, then stop.
+not_running() {
   journalctl -u chorus -n 40 --no-pager >&2 || true
-  fail "Chorus didn't answer on 127.0.0.1:5250 (log above)"
-fi
+  if [ -d "$OPT/app.old" ]; then
+    warn "the previous program is kept in $OPT/app.old. To go back to it (docs/OPS.md section 5):"
+    note "  1. systemctl stop chorus"
+    note "  2. Only if the log above says the database was migrated or its projections were rebuilt:"
+    note "     set it aside WITH its -wal and -shm files (a leftover -wal damages the copy you put back),"
+    # the copy this install's first start took (the first one newer than what was there before);
+    # a later restart may have copied the already-migrated database, which the old program refuses
+    first_copy="$(ls -1 "$OPT"/backups/pre-migrate-*.db 2> /dev/null | sort | awk -v b="$copy_before" '$0 > b' | head -n 1)"
+    note "     then put back the copy taken before this install migrated or rebuilt it:"
+    note "     mkdir $OPT/data/migrated-aside && mv $OPT/data/chorus.db* $OPT/data/migrated-aside/"
+    if [ -n "$first_copy" ]; then
+      note "     cp -p $first_copy $OPT/data/chorus.db"
+    else
+      note "     cp -p $OPT/backups/pre-migrate-<time>.db $OPT/data/chorus.db   (the first one taken today)"
+    fi
+    note "     chown chorus:chorus $OPT/data/chorus.db"
+    note "  3. rm -rf $OPT/app && mv $OPT/app.old $OPT/app && systemctl reset-failed chorus; systemctl start chorus"
+    note "  (Upgrading again later rebuilds automatically when needed; docs/OPS.md section 5.)"
+  fi
+  fail "$1"
+}
+# the newest pre-migration copy before this start, so a failure can name the copy this start takes
+copy_before="$(ls -1 "$OPT"/backups/pre-migrate-*.db 2> /dev/null | sort | tail -n 1 || true)"
+# a start limit tripped by an earlier failed attempt would refuse this restart without a word
+systemctl reset-failed chorus 2> /dev/null || true
+systemctl restart chorus || not_running "systemctl restart chorus failed (log above)"
+answers() {
+  systemctl is-active --quiet chorus &&
+    [ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:5250/api/v1/server 2> /dev/null)" = 200 ]
+}
+# The first start after an upgrade copies the database (pre-migrate-<time>.db), migrates it, and
+# rebuilds projections if needed before it answers, which can take minutes on a large database:
+# wait up to 10 minutes while the service stays active, and stop waiting as soon as it is not (it
+# failed, and systemd is restarting it).
+waited=0
+until answers; do
+  systemctl is-active --quiet chorus || break
+  [ "$waited" -ge 600 ] && break
+  if [ "$waited" -gt 0 ] && [ $((waited % 30)) -eq 0 ]; then
+    note "still starting (taking the pre-migration copy / migrating / rebuilding projections), ${waited}s so far"
+  fi
+  sleep 1
+  waited=$((waited + 1))
+done
+answers || not_running "Chorus didn't answer on 127.0.0.1:5250 (log above)"
+rm -rf "$OPT/app.old"
 ok "chorus is running (systemctl status chorus, journalctl -u chorus)"
 
 if [ "$CADDY" = 1 ]; then

@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"pst_1\",\"kind\":\"poll.vote\",\"payload\":{\"choices\":[\"a\"],\"member_id\":\"mem_kai\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic poll.vote op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "choices",
+      "member_id"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

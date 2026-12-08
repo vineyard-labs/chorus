@@ -6,6 +6,7 @@ import android.content.pm.ShortcutManager
 import android.os.Build
 import android.util.Log
 import androidx.work.WorkManager
+import garden.vayne.chorus.data.seal.SealKeyStore
 import java.io.File
 
 /**
@@ -56,7 +57,7 @@ internal object Erase {
     internal fun keepsPrefs(name: String): Boolean =
         name == MARKER_PREFS || name.startsWith("androidx.work") || name.startsWith("com.google") || name.startsWith("Firebase")
 
-    /** The on-device steps, in order: no more work, push, the store and its key, the device key,
+    /** The on-device steps, in order: no more work, push, the store and its key, the device and seal keys,
      * files, preferences, shown notifications, launcher shortcuts. The caller has closed the store. */
     fun deviceSteps(ctx: Context, pushState: String?): List<Step> = listOf(
         Step("work") { val wm = WorkManager.getInstance(ctx); WORK.forEach(wm::cancelUniqueWork) },
@@ -69,6 +70,7 @@ internal object Erase {
         },
         Step("store key") { DatabaseKey.forget(ctx) },
         Step("device key") { DeviceKey.forget() },
+        Step("seal key") { SealKeyStore.eraseAll(ctx) },
         Step("files") {
             for (dir in listOf(ctx.filesDir, ctx.cacheDir)) dir.listFiles()?.forEach { check(it.deleteRecursively()) { "${it.name} is still there" } }
         },

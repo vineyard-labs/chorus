@@ -1,0 +1,11 @@
+{
+  "args": [
+    "zzz abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+  ],
+  "description": "a word that is not in the list is a typo",
+  "expect": {
+    "error": true,
+    "message": "typo"
+  },
+  "fn": "seal_recovery_code_decode"
+}

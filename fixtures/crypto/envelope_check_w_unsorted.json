@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\",\"n\":\"oaGhoaGhoaGhoaGh\",\"w\":[[\"IiIiIiIiIiIiIiIiIiIiIg\",\"VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV\"],[\"EREREREREREREREREREREQ\",\"RERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERE\"]]}"
+  ],
+  "description": "a w list out of key-id order is malformed",
+  "expect": {
+    "error": true,
+    "message": "bad_envelope"
+  },
+  "fn": "seal_envelope_check"
+}

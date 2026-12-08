@@ -1,0 +1,13 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.edit\",\"payload\":{\"entities\":{\"$s\":1,\"c\":\"JywsPk6MbcVDWnDKIgX_mDERdnFvx_QSRXjAB0vK51kHL00YsNexGnsuMmnejjcw\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"AQEBAQEBAQEBAQEB\"},\"message_id\":\"msg_1\",\"text\":{\"$s\":1,\"c\":\"oeqcHfbmN3WKKBZFKZUORsDdGU5LKbaqilSNyeTVAXMtPXN25M94Lk5fvLR-Jfnj\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"AgICAgICAgICAgIC\"}},\"scope\":\"space:spc_lanterns\"}",
+    "\uFEFF{\"account_id\":\"acc_vayne\",\"payload\":{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"text\":\"Morning\"}}",
+    "{\"space\":[\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\"]}"
+  ],
+  "description": "the web raw reader passes the creating op's text as written: a byte-order mark is kept, so this is bad_input as in core (§4.9)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_open"
+}

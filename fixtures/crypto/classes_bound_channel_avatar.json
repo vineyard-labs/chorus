@@ -1,0 +1,15 @@
+{
+  "args": [
+    "{\"kind\":\"channel.set\",\"scope\":\"space:spc_lanterns\",\"account_id\":\"acc_vayne\",\"entity_id\":\"chg_general\",\"payload\":{\"avatar_blob\":\"ab78\",\"name\":\"general\",\"avatar_key\":\"Ch4w\"}}",
+    "avatar_key",
+    ""
+  ],
+  "description": "a channel avatar key binds its avatar blob (ENCRYPTION 3.3)",
+  "expect": [
+    [
+      "avatar_blob",
+      "ab78"
+    ]
+  ],
+  "fn": "seal_bound"
+}

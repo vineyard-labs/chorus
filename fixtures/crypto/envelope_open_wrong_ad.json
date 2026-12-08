@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"b3RoZXI\",\"envelope\":{\"$s\":1,\"c\":\"NduO_VmkY8EzvO6Kqa4WJlbG7xB-B3vNmH_M6BB9agMMaRepGWPtCt50it7EwtW9\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "a different associated data does not open",
+  "expect": {
+    "error": true,
+    "message": "open_failed"
+  },
+  "fn": "seal_open"
+}

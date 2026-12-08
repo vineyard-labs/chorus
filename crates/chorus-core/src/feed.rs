@@ -237,13 +237,21 @@ fn boolean(v: &str, pos: usize) -> Result<bool, ParseError> {
     }
 }
 
+/// The date form the query parser accepts.
+pub(crate) fn is_date(value: &str) -> bool {
+    value.len() == 10
+        && value.bytes().enumerate().all(|(i, byte)| match i {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
 fn time_ref(v: &str, pos: usize) -> Result<TimeRef, ParseError> {
     let bad = || ParseError { pos, message: format!("expected a date (2026-09-01) or an age (30d, 12h), got {v}") };
-    if v.len() == 10 && v.as_bytes()[4] == b'-' && v.as_bytes()[7] == b'-' {
-        let ok = v.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() });
-        return if ok { Ok(TimeRef::Date { date: v.to_string() }) } else { Err(bad()) };
+    if is_date(v) {
+        return Ok(TimeRef::Date { date: v.to_string() });
     }
-    let (num, unit) = v.split_at(v.len().saturating_sub(1));
+    let (num, unit) = v.split_at_checked(v.len().saturating_sub(1)).ok_or_else(bad)?;
     let n: i64 = num.parse().map_err(|_| bad())?;
     let unit_ms = match unit {
         "m" => 60_000,
@@ -353,7 +361,7 @@ pub fn eval(e: &Expr, item: &Item, ctx: &dyn Context) -> bool {
 
 fn resolve(t: &TimeRef, ctx: &dyn Context) -> Option<i64> {
     match t {
-        TimeRef::Ago { ms } => Some(ctx.now() - ms),
+        TimeRef::Ago { ms } => Some(ctx.now().saturating_sub(*ms)),
         TimeRef::Date { date } => ctx.date_start(date),
     }
 }
@@ -382,6 +390,52 @@ mod tests {
 
     fn item(author: &str, kind: &str) -> Item {
         Item { kind: kind.into(), author_ids: vec![author.into()], occurred_at: 95 * 86_400_000, ..Item::default() }
+    }
+
+    fn classify_query_ast(ast: serde_json::Value) -> Result<crate::seal::classes::Classified, String> {
+        crate::seal::classes::classify("feed.set", &serde_json::json!({"query_ast": ast}))
+    }
+
+    #[test]
+    fn sealing_requires_a_plain_feed_date_in_the_parser_format() {
+        let parsed = parse("until:2026-11-01").unwrap();
+        assert!(classify_query_ast(serde_json::to_value(parsed).unwrap()).is_ok());
+        for date in ["private notes", "2026-aa-01"] {
+            let ast = serde_json::json!({"op": "until", "at": {"type": "date", "date": date}});
+            assert!(classify_query_ast(ast).is_err(), "{date}");
+        }
+    }
+
+    #[test]
+    fn sealing_accepts_the_parsers_signed_feed_age_domain() {
+        let parsed = parse("since:-1d").unwrap();
+        assert!(classify_query_ast(serde_json::to_value(parsed).unwrap()).is_ok());
+        let ast = serde_json::json!({"op": "since", "at": {"type": "ago", "ms": i64::MAX as u64 + 1}});
+        assert!(classify_query_ast(ast).is_err());
+    }
+
+    #[test]
+    fn sealing_requires_a_feed_name_or_list_name() {
+        use crate::seal::classes::KeyRule;
+        use serde_json::json;
+
+        for kind in ["name", "list"] {
+            for from in
+                [json!({"type": kind}), json!({"type": kind, "name": false}), json!({"type": kind, "name": null})]
+            {
+                assert!(classify_query_ast(json!({"op": "from", "from": from})).is_err(), "{from}");
+            }
+            for name in [json!("Kai"), json!({"$s": 1})] {
+                let class = classify_query_ast(json!({"op": "from", "from": {"type": kind, "name": name}})).unwrap();
+                assert_eq!(class.sealed, vec![("query_ast.from.name".into(), KeyRule::Audience("visibility"))]);
+            }
+        }
+    }
+
+    #[test]
+    fn evaluating_an_extreme_feed_age_keeps_the_timestamp_in_range() {
+        let Expr::Since { at } = parse("since:-9999999999999d").unwrap() else { unreachable!() };
+        assert_eq!(resolve(&at, &Ctx), Some(i64::MAX));
     }
 
     #[test]

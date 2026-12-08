@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.edit\",\"payload\":{\"entities\":{\"$s\":1,\"c\":\"JywsPk6MbcVDWnDKIgX_mDERdnFvx_QSRXjAB0vK51kHL00YsNexGnsuMmnejjcw\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"AQEBAQEBAQEBAQEB\"},\"message_id\":\"msg_1\",\"text\":{\"$s\":1,\"c\":\"oeqcHfbmN3WKKBZFKZUORsDdGU5LKbaqilSNyeTVAXMtPXN25M94Lk5fvLR-Jfnj\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"AgICAgICAgICAgIC\"}},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "an edit, whose envelope binds the values of the message it edits — the server's keyless check of the sealed op passes",
+  "expect": {
+    "failures": [],
+    "ok": true
+  },
+  "fn": "seal_op_check"
+}

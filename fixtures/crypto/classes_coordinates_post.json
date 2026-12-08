@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"kind\":\"post.create\",\"scope\":\"account:acc_vayne\",\"account_id\":\"acc_vayne\",\"entity_id\":\"pst_1\",\"payload\":{\"attachments\":[],\"kind\":\"entry\",\"authors\":[\"mem_kai\"],\"text\":\"Sun through the blinds.\",\"title\":\"A morning\",\"entities\":[],\"visibility\":{\"mode\":\"private\"}}}",
+    "text"
+  ],
+  "description": "a post text lives in the post row (ENCRYPTION 3.3)",
+  "expect": {
+    "path": "text",
+    "row": "pst_1",
+    "scope": "account:acc_vayne",
+    "table": "post"
+  },
+  "fn": "seal_coordinates"
+}

@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"quote\":{\"entities\":[],\"length\":1,\"message_id\":\"msg_0\",\"offset\":0,\"text\":\"x\"},\"quote.text\":\"secret\",\"text\":\"hi\"},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "a key holding a dot aliases the sealed path quote.text; plan refuses it (bad_input) instead of dropping the slot (ENCRYPTION 2.1)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_plan"
+}

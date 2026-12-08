@@ -51,27 +51,113 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0037_blob_promotion", include_str!("../migrations/0037_blob_promotion.sql")),
     ("0038_blob_cleanup", include_str!("../migrations/0038_blob_cleanup.sql")),
     ("0039_identity_cache", include_str!("../migrations/0039_identity_cache.sql")),
-    ("0040_channel_root", include_str!("../migrations/0040_channel_root.sql")),
+    // E2a (ENCRYPTION §4.8). Reserved as 0041 and renamed to 0040 when E2a merged before ACCESS-1b,
+    // which now follows it (NUMBERS.md). Its columns: [`key_root_columns`].
+    ("0040_key_root", include_str!("../migrations/0040_key_root.sql")),
+    // ACCESS-1b (ACCESS.md §4.6): every channel's recorded root and depth. Reserved as 0040, moved to
+    // 0041 because E2a merged first. Its late fill: [`crate::access::chain::fill_roots`].
+    ("0041_channel_root", include_str!("../migrations/0041_channel_root.sql")),
 ];
+
+/// The migration whose `device`/`account` columns [`key_root_columns`] adds.
+const KEY_ROOT: &str = "0040_key_root";
+
+/// The migration whose recorded roots [`crate::access::chain::fill_roots`] fills by the walk.
+const CHANNEL_ROOT: &str = "0041_channel_root";
+
+/// Run one migration's SQL and the steps it needs in Rust, in the caller's transaction.
+fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
+    tx.execute_batch(sql).with_context(|| format!("migration {name}"))?;
+    if name == "0013_front_review_resolution" {
+        crate::project::repair_review_resolutions(tx)?;
+    }
+    if name == "0018_post_history_diffs" {
+        crate::post_history::backfill(tx)?;
+    }
+    if name == KEY_ROOT {
+        key_root_columns(tx)?;
+    }
+    if name == CHANNEL_ROOT {
+        crate::access::chain::fill_roots(tx)?;
+    }
+    Ok(())
+}
+
+/// `0040_key_root`'s new columns (its SQL file says what each holds), each added only if missing so
+/// the migration can run again on a database that already has them (a rewound test database): SQLite
+/// has no `ADD COLUMN IF NOT EXISTS`, and a table rebuild of `device` or `account` would have to
+/// carry every foreign key that points at them.
+fn key_root_columns(tx: &Connection) -> anyhow::Result<()> {
+    const COLUMNS: &[(&str, &str, &str)] = &[
+        ("device", "seal_key", "TEXT"),
+        ("device", "seal_alg", "TEXT"),
+        // A device enrolls before it registers a seal key (auth.rs `redeem`), and every device
+        // enrolled before E2a has none: the registration is the three columns together, all NULL
+        // or all set (D-504, Astra's review), and an approval tag only beside a registered key.
+        (
+            "device",
+            "seal_sig",
+            "TEXT CHECK ((seal_key IS NULL) = (seal_alg IS NULL) AND (seal_alg IS NULL) = (seal_sig IS NULL))",
+        ),
+        ("device", "approve", "TEXT CHECK (approve IS NULL OR seal_key IS NOT NULL)"),
+        // the capabilities of the device's latest `hello` (ENCRYPTION §9.1): what its REST writes are
+        // judged by at the version gate, as its pushes are by the socket's
+        ("device", "caps", "TEXT NOT NULL DEFAULT '[]'"),
+        ("account", "sealed_at", "INTEGER"),
+        ("account", "needs", "TEXT NOT NULL DEFAULT '[]'"),
+    ];
+    for (table, column, decl) in COLUMNS {
+        let present: bool = tx.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
+            |r| r.get(0),
+        )?;
+        if !present {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))
+                .with_context(|| format!("migration {KEY_ROOT}: {table}.{column}"))?;
+        }
+    }
+    // Everything in the log now was stored before a build checked key records: a `key.*` op among it
+    // was kept as an unknown kind, by whoever sent it. None of them ever counts (`keys::admitted`),
+    // so a rebuild gives them no authority the live server did not. Written once.
+    tx.execute(
+        "INSERT OR IGNORE INTO server_meta (key, value) SELECT ?1, coalesce(max(seq), 0) FROM op",
+        [crate::keys::ADMITTED_AFTER],
+    )?;
+    Ok(())
+}
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).context("the database's directory could not be created")?;
     }
-    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-    pragmas(&conn)?;
+    // A fixed category, with SQLite's own text dropped: it can name the configured pathname, which
+    // is not for stderr or a log (Astra R6-16).
+    let mut conn = Connection::open(path).map_err(|_| anyhow::anyhow!("the database could not be opened"))?;
+    pragmas(&mut conn)?;
+    Ok(conn)
+}
+
+/// Open an existing database file without creating it (`SQLITE_OPEN_CREATE` omitted).
+pub fn open_existing(path: &Path) -> anyhow::Result<Connection> {
+    anyhow::ensure!(path.is_file(), "the server database does not exist: start the server once");
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut conn =
+        Connection::open_with_flags(path, flags).map_err(|_| anyhow::anyhow!("the database could not be opened"))?;
+    pragmas(&mut conn)?;
     Ok(conn)
 }
 
 pub fn open_memory() -> anyhow::Result<Connection> {
-    let conn = Connection::open_in_memory()?;
-    pragmas(&conn)?;
+    let mut conn = Connection::open_in_memory()?;
+    pragmas(&mut conn)?;
     Ok(conn)
 }
 
-fn pragmas(conn: &Connection) -> anyhow::Result<()> {
+fn pragmas(conn: &mut Connection) -> anyhow::Result<()> {
     // projections use a few dozen statement shapes per op mix; keep them all prepared
     conn.set_prepared_statement_cache_capacity(256);
+    write_immediately(conn);
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -81,6 +167,65 @@ fn pragmas(conn: &Connection) -> anyhow::Result<()> {
          PRAGMA mmap_size = 268435456;",
     )?;
     Ok(())
+}
+
+/// Every transaction a writable connection begins takes the write lock at `BEGIN` (D-519).
+///
+/// A DEFERRED transaction reads first and takes the write lock at its first write. If another
+/// connection holds that lock then (a backup's publish reservation, a purge, an operator command),
+/// SQLite answers `SQLITE_BUSY` at once: the busy handler is never called for a read transaction
+/// that wants to become a write, so `busy_timeout` cannot help. An IMMEDIATE `BEGIN` waits for the
+/// lock under `busy_timeout` like any other. The server has one writer connection (D-164), so taking
+/// the lock early costs it nothing. `transaction()` and `unchecked_transaction()` follow this
+/// setting; a savepoint opened outside a transaction goes through [`savepoint`].
+pub fn write_immediately(conn: &mut Connection) {
+    conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
+}
+
+/// Run `work` inside `SAVEPOINT name`: released when it succeeds, rolled back to when it fails.
+/// The one way the server opens a savepoint (D-519). Outside a transaction, a bare `SAVEPOINT`
+/// begins a DEFERRED one, with the trap [`write_immediately`] describes, so here it is wrapped in
+/// `BEGIN IMMEDIATE` … `COMMIT` (or `ROLLBACK`). Inside the caller's transaction it is only the
+/// savepoint. `name` is a fixed SQL identifier written by the caller.
+pub fn savepoint<T>(conn: &Connection, name: &str, work: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    debug_assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'), "a savepoint name is an identifier");
+    let outer = conn.is_autocommit();
+    if outer {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+    }
+    if let Err(error) = conn.execute_batch(&format!("SAVEPOINT {name}")) {
+        if outer {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(error.into());
+    }
+    let result = work();
+    let end = match (&result, outer) {
+        (Ok(_), true) => format!("RELEASE {name}; COMMIT"),
+        (Ok(_), false) => format!("RELEASE {name}"),
+        (Err(_), true) => "ROLLBACK".to_string(),
+        (Err(_), false) => format!("ROLLBACK TO {name}; RELEASE {name}"),
+    };
+    if let Err(error) = conn.execute_batch(&end) {
+        if outer && !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(error.into());
+    }
+    result
+}
+
+/// Whether a failure is SQLite saying the database is busy or locked: another connection held it
+/// longer than `busy_timeout`. Nothing is wrong with the request or the data; the same work later
+/// succeeds. `app::failure` is the one place that turns this into a retry on the wire (D-519).
+pub fn is_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(f, _))
+                if matches!(f.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    })
 }
 
 pub fn schema_version(conn: &Connection) -> anyhow::Result<usize> {
@@ -100,9 +245,9 @@ pub fn pending_migrations(conn: &Connection) -> anyhow::Result<usize> {
     Ok(MIGRATIONS.len().saturating_sub(schema_version(conn)?))
 }
 
-/// Apply pending migrations, each in its own transaction. The caller backs up first when the
-/// database already holds data (OPS.md §5).
-pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
+/// Verify the database's schema version and migration lineage are known to this binary, returning
+/// the stored schema version.
+pub fn check_migratable(conn: &Connection) -> anyhow::Result<usize> {
     let from = schema_version(conn)?;
     // The version is a count, so a database written by a NEWER build would silently skip whatever
     // this binary does not know (and keeps its data in a state this code cannot read). Refuse it
@@ -122,24 +267,23 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
         && !recorded.is_empty()
         && MIGRATIONS[from - 1].0 != recorded
     {
+        // The stored name is database-supplied text: never printed (Astra R6-16). The category
+        // keeps the actionable explanation.
         anyhow::bail!(
-            "this database was migrated by a different build (its last migration is {recorded}, not the \
-             one this binary would have applied at that version): refusing to touch it - start it on the \
+            "this database was migrated by a different build: refusing to touch it - start it on the \
              build that wrote it, or restore a backup taken by this one"
         );
     }
+    Ok(from)
+}
+
+/// Apply pending migrations, each in its own transaction. The caller backs up first when the
+/// database already holds data (OPS.md §5).
+pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
+    let from = check_migratable(conn)?;
     for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(from) {
         let tx = conn.transaction()?;
-        tx.execute_batch(sql).with_context(|| format!("migration {name}"))?;
-        if *name == "0013_front_review_resolution" {
-            crate::project::repair_review_resolutions(&tx)?;
-        }
-        if *name == "0018_post_history_diffs" {
-            crate::post_history::backfill(&tx)?;
-        }
-        if *name == "0040_channel_root" {
-            crate::access::chain::fill_roots(&tx)?;
-        }
+        apply(&tx, name, sql)?;
         tx.execute(
             "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -155,6 +299,9 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
         // a missing token collapsed every cache key to ("", 0, "", 0, "") and served stale answers).
         if i + 1 == MIGRATIONS.len() {
             rotate_generation(&tx)?;
+            if from == 0 {
+                crate::project::record_projection_version(&tx)?;
+            }
         }
         tx.commit()?;
         tracing::info!(migration = name, "applied");
@@ -168,15 +315,32 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
     Ok(MIGRATIONS.len() - from)
 }
 
+/// One migration's SQL and the schema steps it takes in Rust (`0040`'s [`key_root_columns`], `0041`'s
+/// root fill), without 0013's and 0018's data repairs, recording nothing: how a test builds a
+/// database "N migrations behind" (`for (name, sql) in &MIGRATIONS[..n]`). A bare `execute_batch`
+/// of the SQL is not enough since 0040 added columns in Rust: a later rebuild then fails on a
+/// missing `account.sealed_at` (the ACCESS-1b merge found five such loops).
+#[doc(hidden)]
+pub fn apply_bare(conn: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
+    conn.execute_batch(sql).with_context(|| format!("migration {name}"))?;
+    if name == KEY_ROOT {
+        key_root_columns(conn)?;
+    }
+    if name == CHANNEL_ROOT {
+        crate::access::chain::fill_roots(conn)?;
+    }
+    Ok(())
+}
+
 /// Apply migrations up to and including `name`, recording the schema version as `migrate` does
 /// (tests that must start from a pre-upgrade schema).
 #[cfg(test)]
 pub(crate) fn migrate_to(conn: &mut Connection, name: &str) -> anyhow::Result<()> {
     let upto =
         MIGRATIONS.iter().position(|(n, _)| *n == name).ok_or_else(|| anyhow::anyhow!("no migration named {name}"))?;
-    for (i, (_, sql)) in MIGRATIONS.iter().enumerate().take(upto + 1) {
+    for (i, (migration, sql)) in MIGRATIONS.iter().enumerate().take(upto + 1) {
         let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
+        apply_bare(&tx, migration, sql)?;
         tx.execute(
             "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -225,21 +389,253 @@ pub fn generation(conn: &Connection) -> anyhow::Result<String> {
 /// compact file, so no free page, freed cell or WAL frame of the source reaches it (D-457): a
 /// row deleted or purged before the copy is not in it, whatever its pages still hold.
 pub fn backup_to(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
-    if let Some(dir) = dest.parent() {
+    // Named for SQLite first: a destination that has no SQLite name must fail before anything is
+    // created, or the copy would leave an empty file behind.
+    //
+    // A bare relative name (`out.db`) has an empty parent, which is no directory to create.
+    let target = crate::backup::sqlite_uri(dest, "mode=rw").context("the backup destination has no SQLite name")?;
+    if let Some(dir) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    anyhow::ensure!(!dest.exists(), "backup destination already exists: {}", dest.display());
-    let result = conn.execute("VACUUM main INTO ?1", [dest.to_string_lossy().as_ref()]);
+    // SQLite accepts an existing empty file, so create it here rather than letting the copy make it
+    // with the process's default mode: a copy of the whole database must not be readable by another
+    // OS user (D-424; the pre-migration copy is one too).
+    let file = crate::private_fs::create_private_file(dest)
+        .context("the backup destination already exists or could not be created")?;
+    drop(file);
+    // The URI was built from the native path, never a lossy string: under a non-UTF-8 parent
+    // `to_string_lossy` names a different file, and the copy would then fail its digest (R8-10).
+    // The destination exists and is empty, so `mode=rw` (not `rwc`) is right.
+    let result = vacuum_into(conn, &target);
     if let Err(error) = result {
+        // The file is this call's own (created exclusively above), so it may remove it.
         let _ = std::fs::remove_file(dest);
-        return Err(error.into());
+        return Err(error);
     }
+    Ok(())
+}
+
+fn vacuum_into(conn: &Connection, target: &str) -> anyhow::Result<()> {
+    conn.execute("VACUUM main INTO ?1", [target])?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file database in its own directory, a table to write and a second connection that holds
+    /// the write lock (as a backup's publish reservation or a purge does) until the returned sender
+    /// is used; the holder commits then.
+    fn locked_by_another_connection(
+        name: &str,
+    ) -> (std::path::PathBuf, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let target =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = target.join(format!("db-{name}-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("chorus.db");
+        open(&path).unwrap().execute_batch("CREATE TABLE t(n INTEGER)").unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (held, is_held) = std::sync::mpsc::channel::<()>();
+        let holder_path = path.clone();
+        let holder = std::thread::spawn(move || {
+            let other = open(&holder_path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (100)").unwrap();
+            held.send(()).unwrap();
+            let _ = wait.recv();
+            other.execute_batch("COMMIT").unwrap();
+        });
+        is_held.recv().unwrap();
+        (path, release, holder)
+    }
+
+    fn busy_code(error: &rusqlite::Error) -> bool {
+        matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy))
+    }
+
+    /// D-519: a write transaction on a connection from `open` waits for another connection's write
+    /// lock (under `busy_timeout`) instead of failing. The control shows the trap it avoids: a
+    /// DEFERRED transaction that reads first fails at its first write at once, busy_timeout or not.
+    #[test]
+    fn a_write_transaction_waits_for_another_connections_write_lock() {
+        let (path, release, holder) = locked_by_another_connection("immediate");
+        // The trap: DEFERRED, read, then write. SQLite does not call the busy handler for it.
+        let mut deferred = open(&path).unwrap();
+        deferred.set_transaction_behavior(rusqlite::TransactionBehavior::Deferred);
+        let started = std::time::Instant::now();
+        let tx = deferred.transaction().unwrap();
+        let _: i64 = tx.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        let error = tx.execute("INSERT INTO t VALUES (1)", []).unwrap_err();
+        assert!(busy_code(&error), "the upgrade fails as busy: {error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "and at once, not after busy_timeout");
+        drop(tx);
+        // `open`'s own: IMMEDIATE, so `BEGIN` waits until the other connection commits.
+        let mut conn = open(&path).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            release.send(()).unwrap();
+        });
+        let tx = conn.transaction().unwrap();
+        let before: i64 = tx.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        tx.execute("INSERT INTO t VALUES (2)", []).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(before, 1, "it began after the other connection committed");
+        releaser.join().unwrap();
+        holder.join().unwrap();
+        // `unchecked_transaction` too, and the writer `Db` takes whatever connection it is given.
+        let conn = open(&path).unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        tx.execute("INSERT INTO t VALUES (3)", []).unwrap();
+        tx.commit().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// D-519: `savepoint` outside a transaction takes the write lock at its start, so the work's
+    /// reads and writes wait for another connection's lock rather than failing at the first write.
+    #[test]
+    fn a_savepoint_outside_a_transaction_waits_for_another_connections_write_lock() {
+        let (path, release, holder) = locked_by_another_connection("savepoint");
+        let conn = open(&path).unwrap();
+        // The trap a bare top-level SAVEPOINT was: a DEFERRED transaction.
+        conn.execute_batch("SAVEPOINT bare").unwrap();
+        let _: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        let error = conn.execute("INSERT INTO t VALUES (1)", []).unwrap_err();
+        assert!(busy_code(&error), "the bare savepoint's upgrade fails as busy: {error}");
+        conn.execute_batch("ROLLBACK TO bare; RELEASE bare").unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            release.send(()).unwrap();
+        });
+        let seen = savepoint(&conn, "fill", || {
+            let n: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0))?;
+            conn.execute("INSERT INTO t VALUES (2)", [])?;
+            Ok(n)
+        })
+        .unwrap();
+        assert_eq!(seen, 1, "it began after the other connection committed");
+        assert!(conn.is_autocommit(), "the transaction it began is committed");
+        releaser.join().unwrap();
+        holder.join().unwrap();
+        // A failing work rolls back everything it began.
+        let failed: anyhow::Result<()> = savepoint(&conn, "fill", || {
+            conn.execute("INSERT INTO t VALUES (3)", [])?;
+            anyhow::bail!("refused")
+        });
+        assert!(failed.is_err());
+        assert!(conn.is_autocommit());
+        let n: i64 = conn.query_row("SELECT count(*) FROM t WHERE n = 3", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Inside the caller's transaction `savepoint` is only a savepoint: a failure undoes its own
+    /// work and leaves the caller's, and nothing is committed before the caller commits.
+    #[test]
+    fn a_savepoint_inside_a_transaction_keeps_the_callers_work() {
+        let mut conn = open_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(n INTEGER)").unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        savepoint(&tx, "ok", || Ok(tx.execute("INSERT INTO t VALUES (2)", [])?)).unwrap();
+        let failed: anyhow::Result<()> = savepoint(&tx, "bad", || {
+            tx.execute("INSERT INTO t VALUES (3)", [])?;
+            anyhow::bail!("refused")
+        });
+        assert!(failed.is_err());
+        assert!(!tx.is_autocommit(), "still the caller's transaction");
+        tx.rollback().unwrap();
+        let n: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "the caller's rollback undoes it all");
+        let tx = conn.transaction().unwrap();
+        tx.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        savepoint(&tx, "ok", || Ok(tx.execute("INSERT INTO t VALUES (2)", [])?)).unwrap();
+        let _ = savepoint(&tx, "bad", || -> anyhow::Result<()> {
+            tx.execute("INSERT INTO t VALUES (3)", [])?;
+            anyhow::bail!("refused")
+        });
+        tx.commit().unwrap();
+        let kept: Vec<i64> = conn
+            .prepare("SELECT n FROM t ORDER BY n")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(kept, vec![1, 2]);
+    }
+
+    /// Astra R6-16: migration and open diagnostics never echo database-supplied text or the
+    /// configured database pathname. A value stored by another build and a path that cannot be
+    /// opened both come back as fixed categories, with the actionable explanation kept.
+    #[test]
+    fn database_diagnostics_never_echo_supplied_text_or_the_configured_path() {
+        let target =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = target.join(format!("db-redact-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = "synthetic-database-marker";
+
+        // a name another build stored as its last migration
+        let db = root.join("marked.db");
+        let conn = open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO server_meta (key, value) VALUES ('schema_version', '1');",
+        )
+        .unwrap();
+        set_meta(&conn, "last_migration", &format!("{marker}_migration")).unwrap();
+        drop(conn);
+        let mut conn = open(&db).unwrap();
+        let error = format!("{:#}", migrate(&mut conn).unwrap_err());
+        assert!(error.contains("different build") && error.contains("restore a backup"), "{error}");
+        assert!(!error.contains(marker), "the stored migration text was echoed: {error}");
+
+        // a configured path that cannot be opened
+        let marked_path = root.join(marker);
+        std::fs::create_dir(&marked_path).unwrap();
+        let error = format!("{:#}", open(&marked_path).unwrap_err());
+        assert!(error.contains("could not be opened"), "{error}");
+        assert!(!error.contains(marker), "the configured path was echoed: {error}");
+    }
+
+    /// A bare relative destination has an empty parent, which is not a directory to create: the copy
+    /// must land beside the process, the same way `backup::create` and the restore treat the empty
+    /// parent. (`create_dir_all("")` happens to be a no-op in this std, so this pins the intent.)
+    #[test]
+    fn a_bare_relative_destination_copies_beside_the_process() {
+        let conn = open_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (x)").unwrap();
+        let name = format!("chorus-backup-to-bare-{:016x}.db", rand::random::<u64>());
+        let dest = Path::new(&name);
+        assert_eq!(dest.parent(), Some(Path::new("")), "the case under test");
+        let result = backup_to(&conn, dest);
+        let copied = dest.exists();
+        let _ = std::fs::remove_file(dest);
+        result.unwrap();
+        assert!(copied, "the copy was written beside the process");
+    }
+
+    /// The destination's SQLite name is resolved before anything is created: a name SQLite cannot
+    /// take must not leave an empty file behind.
+    #[cfg(windows)]
+    #[test]
+    fn a_destination_without_a_sqlite_name_leaves_no_file_behind() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::path::PathBuf;
+
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = target.join(format!("db-uri-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = open_memory().unwrap();
+        // a lone surrogate is a path Windows accepts but `Path::to_str` (and so the URI) refuses
+        let dest = root.join(OsString::from_wide(&[0xD800]));
+        let error = backup_to(&conn, &dest).unwrap_err().to_string();
+        assert!(error.contains("no SQLite name"), "{error}");
+        assert!(!dest.exists(), "a failed name left an empty file behind");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn migrates_fresh_and_is_idempotent() {
@@ -252,6 +648,59 @@ mod tests {
         c.execute("INSERT INTO group_membership(group_id, member_id, added_hlc) VALUES ('g','m','a')", []).unwrap();
         let present: i64 = c.query_row("SELECT is_present FROM group_membership", [], |r| r.get(0)).unwrap();
         assert_eq!(present, 1);
+    }
+
+    /// 0040's columns come from Rust (`key_root_columns`): present once, with `needs` defaulting to
+    /// an empty JSON array, and running the migration again on a database that has them is harmless.
+    #[test]
+    fn key_root_columns_are_added_once_and_replay() {
+        // an upgraded database: an account and an enrolled device from before E2a
+        let mut c = open_memory().unwrap();
+        migrate_to(&mut c, "0039_identity_cache").unwrap();
+        set_meta(&c, "last_migration", "0039_identity_cache").unwrap();
+        c.execute("INSERT INTO account (id, kind, created_at) VALUES ('a', 'person', 0)", []).unwrap();
+        c.execute(
+            "INSERT INTO device (id, account_id, short_id, name, platform, public_key, created_at)
+             VALUES ('old', 'a', 'o', 'n', 'android', 'k', 0)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut c).unwrap();
+        let old: (Option<String>, Option<String>, Option<String>) = c
+            .query_row("SELECT seal_key, seal_alg, seal_sig FROM device WHERE id = 'old'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(old, (None, None, None), "an enrolled device has no seal registration");
+        let (needs, sealed): (String, Option<i64>) =
+            c.query_row("SELECT needs, sealed_at FROM account", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((needs.as_str(), sealed), ("[]", None));
+        for col in ["seal_key", "seal_alg", "seal_sig", "approve"] {
+            let n: i64 = c
+                .query_row("SELECT count(*) FROM pragma_table_info('device') WHERE name = ?1", [col], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "device.{col}");
+        }
+        // a device's seal registration is all three columns or none, and a tag needs a key
+        c.execute(
+            "INSERT INTO device (id, account_id, short_id, name, platform, public_key, created_at)
+             VALUES ('d', 'a', 's', 'n', 'web', 'k', 0)",
+            [],
+        )
+        .unwrap();
+        for bad in [
+            "UPDATE device SET seal_key = 'K'",
+            "UPDATE device SET seal_key = 'K', seal_alg = 'p256'",
+            "UPDATE device SET seal_alg = 'p256', seal_sig = 'S'",
+            "UPDATE device SET approve = 'T'",
+        ] {
+            assert!(c.execute(bad, []).is_err(), "{bad}");
+        }
+        c.execute("UPDATE device SET seal_key = 'K', seal_alg = 'p256', seal_sig = 'S', approve = 'T'", []).unwrap();
+        let (name, sql) = MIGRATIONS.iter().find(|(n, _)| *n == KEY_ROOT).unwrap();
+        let tx = c.transaction().unwrap();
+        apply(&tx, name, sql).unwrap();
+        tx.commit().unwrap();
     }
 
     #[test]

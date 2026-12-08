@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"at\":\"019a1b2c3d4e-0007-00000002\",\"epoch\":1,\"exchange_spki\":\"not!b64\",\"kid\":\"ISIjJCUmJygpKissLS4vMA\",\"p\":\"MTIzNDU2Nzg5Ojs8PT4_QA\",\"reason\":\"setup\",\"sig\":\"hWYoJZg0p6aKfwCvN8Wi_MwV1atwcxsEnNQW2D_-yVlGWUsSi2BHz0F4zgXp8Q6-Bk_D3ThoJ699miVV1zWRxQ\",\"sign_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWRq3ceu8_W2cuQlNEGUordGmnUTCwfYn8InsWLnGGt-fTmq_DQRcDGk6PGitfJfKcr5k3vSib-zSY92YqSeA8A\",\"signer\":\"chain\",\"signing_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWRq3ceu8_W2cuQlNEGUordGmnUTCwfYn8InsWLnGGt-fTmq_DQRcDGk6PGitfJfKcr5k3vSib-zSY92YqSeA8A\"}"
+  ],
+  "description": "the same order on the check side: bad_input, not the key's bad_base64 (ENCRYPTION 4.8)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_root_sig_check"
+}

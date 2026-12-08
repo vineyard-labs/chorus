@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"device_id\":\"dev_new\",\"kmac\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"seal_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg\"}"
+  ],
+  "description": "a key.device MAC over the device id and the seal key's SPKI (ENCRYPTION 4.9)",
+  "expect": "iB2tGrM7vhWn40lMKQpaOEDQK9DFQHVpFnVfil8buQU",
+  "fn": "seal_device_mac"
+}

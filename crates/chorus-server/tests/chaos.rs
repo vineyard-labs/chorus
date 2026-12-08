@@ -123,7 +123,7 @@ impl Dev {
             self.projector.sync(self.store.visible());
         } else {
             let store = &self.store;
-            self.projector.sync_ids(touched, |id| store.ops.get(id).filter(|o| !store.rejected.contains_key(&o.id)));
+            self.projector.sync_ids(touched, |id| store.shown(id));
         }
         self.projector.projection()
     }
@@ -307,7 +307,7 @@ impl World {
             .store
             .ops
             .values()
-            .flat_map(chorus_core::restore::blob_hashes)
+            .flat_map(|r| chorus_core::restore::blob_hashes(r.op()))
             .filter(|h| dev.files.contains_key(h))
             .collect();
         let line = format!("{}: uploads {} file(s) again after the restore", self.devs[d].name, hashes.len());
@@ -399,12 +399,12 @@ impl World {
 
     async fn new(seed: u64, root: PathBuf) -> World {
         let mut server = ServerProc::new(root);
+        server.start().await;
         let invite = |kind: &str| -> String {
             let out = server.cli(&["invite", "--kind", kind]);
             out.lines().next().unwrap().rsplit('/').next().unwrap().trim().to_string()
         };
         let codes = [invite("system"), invite("system"), invite("person")];
-        server.start().await;
         let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
         let redeem = |code: String, key: u8, handle: &'static str| {
             let http = http.clone();
@@ -1019,9 +1019,14 @@ impl World {
         self.server.start().await;
     }
 
-    /// Everyone online until nothing moves: no frames for a while and every outbox empty.
+    /// Everyone online until nothing moves: no frames for a while and every outbox empty. The
+    /// deadline allows for ACCESS.md §2.3's hold cap: a dependent op held with
+    /// `unknown_parent` is retried every 30 s and ends after five tries, so a run that hits one
+    /// needs about 150 s, not 90 (2026-11-29). A seed-1 thread create whose parent was hidden was
+    /// the first; since D-480 a send into a hidden or never-seen destination channel holds the same
+    /// way instead of being refused, so a doubly dependent send waits out the cap too.
     async fn quiesce(&mut self) {
-        let end = Instant::now() + Duration::from_secs(90);
+        let end = Instant::now() + Duration::from_secs(240);
         loop {
             for d in 0..self.devs.len() {
                 self.connect(d).await;
@@ -1048,17 +1053,32 @@ impl World {
                     .devs
                     .iter()
                     .map(|d| {
+                        let stuck = |restore| {
+                            d.store
+                                .pending(&BTreeSet::new(), usize::MAX, restore)
+                                .into_iter()
+                                .map(|o| {
+                                    format!(
+                                        "{} {} {} {:?}",
+                                        o.kind,
+                                        o.scope,
+                                        o.entity_id.unwrap_or_default(),
+                                        o.payload
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        };
                         format!(
-                            "{}: connected {}, outbox {}, restoring {}, uploads due {:?}",
+                            "{}: connected {}, outbox {:?}, restoring {:?}, uploads due {:?}",
                             d.name,
                             d.conn.is_some(),
-                            d.store.pending(&BTreeSet::new(), usize::MAX, false).len(),
-                            d.store.pending(&BTreeSet::new(), usize::MAX, true).len(),
+                            stuck(false),
+                            stuck(true),
                             d.uploads_due
                         )
                     })
                     .collect();
-                panic!("seed {}: no quiescence after 90 s\n{}\n{}", self.seed, state.join("\n"), self.tail());
+                panic!("seed {}: no quiescence after 240 s\n{}\n{}", self.seed, state.join("\n"), self.tail());
             }
         }
     }
@@ -1411,7 +1431,8 @@ async fn one_seed(seed: u64, steps: usize) -> Stats {
     // a final re-check of every scope: nothing may need repairing any more
     let repairs: Vec<u64> = w.devs.iter().map(|d| d.engine.repairs).collect();
     for d in 0..w.devs.len() {
-        let frames = w.devs[d].engine.recheck(&w.devs[d].store);
+        let dev = &mut w.devs[d];
+        let frames = dev.engine.recheck(&dev.store);
         w.devs[d].send(frames).await;
     }
     w.quiesce().await;

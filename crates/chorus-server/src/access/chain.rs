@@ -836,7 +836,7 @@ pub(crate) fn message_channel(conn: &Connection, message: &str) -> rusqlite::Res
     conn.prepare_cached(&sql)?.query_row([message], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).optional()
 }
 
-// ─── the recorded root (migration 0040, `docs/ACCESS.md` §4.6) ─────────────────────────────────
+// ─── the recorded root (migration 0041, `docs/ACCESS.md` §4.6) ─────────────────────────────────
 
 thread_local! {
     static PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -995,7 +995,7 @@ pub(crate) fn structure_of(conn: &Connection, o: &chorus_core::op::Op) -> rusqli
     Ok(None)
 }
 
-/// Record every channel's root from scratch (the 0040 migration and the end of a rebuild): roots
+/// Record every channel's root from scratch (the 0041 migration and the end of a rebuild): roots
 /// first, then one thread level per statement, so the result is the same fixpoint the projector's
 /// incremental placement reaches in any arrival order.
 pub fn fill_roots(conn: &Connection) -> rusqlite::Result<()> {

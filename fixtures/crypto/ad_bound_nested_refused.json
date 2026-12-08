@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"bound\":[[\"n\",{\"a\":1}]],\"path\":\"p\",\"row\":\"r\",\"scope\":\"s\",\"table\":\"t\"}"
+  ],
+  "description": "a bound value is null, a string, a safe integer or a flat list of strings, never an object",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_ad"
+}

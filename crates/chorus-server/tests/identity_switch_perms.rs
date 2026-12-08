@@ -32,6 +32,16 @@ const EXCLUDED_FULL: &str = "this chat is closed to some of your members: they c
 
 /// The refusal a write into a nested chat with `damage` gets: D-271's reason when the chain is
 /// archived, deleted or broken, else the speaker rule's own text (`policy`).
+/// 2.3's permission text for a write into a chat its chain cannot reach, by the op's kind (review
+/// r4 high 1: a thread whose parent row is gone without a D-463 tombstone answers as unknown).
+fn perm_text(kind: &str) -> &'static str {
+    match kind {
+        "message.send" | "message.forward" => "you don't have the send permission in this channel",
+        "reaction.add" | "reaction.remove" => "you don't have the react permission in this channel",
+        _ => "you don't have the view permission in this channel",
+    }
+}
+
 fn closed_reason(damage: &str, policy: &'static str) -> &'static str {
     match damage {
         "archived" => "This channel was archived",
@@ -203,10 +213,12 @@ fn a_dm_thread_whose_parent_is_gone_refuses_speakers() {
     w.c.execute("DELETE FROM message WHERE id = ?1", [&parent]).unwrap();
     for member in [&kai, &rin] {
         let why = denied(&w, &a, &space, &thread, member);
+        // review r4 high 1: a parent row deleted without a D-463 tombstone is the never-arrived
+        // case, so the sender takes 2.3's permission text, not the deleted-parent reason
         assert_eq!(
             why.as_deref(),
-            Some("The message this thread belongs to was deleted"),
-            "a DM thread with no parent is closed (D-271): {member} must be refused"
+            Some("you don't have the send permission in this channel"),
+            "a DM thread with no parent row is refused as unknown (D-271): {member} must be refused"
         );
     }
 }
@@ -466,7 +478,9 @@ fn closed_nested_chats_refuse_each_access_consumer() {
                 op.entity_id = Some(target.clone());
             }
             let why = perms::write_denied(&w.c, &a, &op).unwrap();
-            assert_eq!(why.as_deref(), Some(closed_reason(damage, KEPT_FULL)), "{damage}: {kind} into closed chat");
+            // review r4 high 1: a raw-deleted parent row is unknown, so the send takes 2.3's text
+            let expected = if damage == "missing parent" { perm_text(kind) } else { closed_reason(damage, KEPT_FULL) };
+            assert_eq!(why.as_deref(), Some(expected), "{damage}: {kind} into closed chat");
         }
 
         let mut preserved = send_op(&space, &nested, &robin, at);
@@ -585,8 +599,6 @@ fn only_the_attribution_a_projector_reads_counts_as_a_speaker() {
         ("message.send", json!({"channel_id": kept, "authors": [], "member_id": kai, "text": "x"})),
         ("message.send", json!({"channel_id": kept, "member_id": kai, "text": "x"})),
         ("message.forward", json!({"channel_id": kept, "authors": [], "member_id": kai})),
-        ("message.edit", json!({"message_id": target, "authors": [], "member_id": kai, "text": "x"})),
-        ("message.edit", json!({"message_id": target, "segments": [], "authors": [], "member_id": kai})),
         ("reaction.add", json!({"target_type": "message", "target_id": target, "emoji": "heart", "authors": [kai]})),
         (
             "reaction.add",
@@ -598,6 +610,15 @@ fn only_the_attribution_a_projector_reads_counts_as_a_speaker() {
     for (kind, payload) in ignored {
         let why = check(kind, payload.clone());
         assert!(why.as_deref().is_some_and(|w| w.contains(KEPT)), "{kind} {payload}: unattributed: {why:?}");
+    }
+    // An edit can't change a message's `authors` (D-227, ENCRYPTION §3.3): an edit's empty `authors`
+    // (and a `member_id` the projector ignores) leaves Kai's stored attribution, so it is judged as
+    // Kai, who may speak in Kai's kept chat
+    for payload in [
+        json!({"message_id": target, "authors": [], "member_id": kai, "text": "x"}),
+        json!({"message_id": target, "segments": [], "authors": [], "member_id": kai}),
+    ] {
+        assert_eq!(check("message.edit", payload.clone()), None, "message.edit {payload}: stays Kai's");
     }
     // a segment the projector stores with nobody is unattributed speech too
     let unattributed_segment = json!({"channel_id": kept, "authors": [kai], "text": "xy",
@@ -751,7 +772,14 @@ fn a_closed_chat_is_read_only_for_everyone_with_its_reason() {
                     &id,
                     json!({"channel_id": target, "authors": [member], "text": "late", "entities": []}),
                 );
-                assert_eq!((code.as_str(), why.as_str()), (READ_ONLY, text), "{damage}: a send into {target}");
+                // review r4 high 1: a parent row deleted without a tombstone is the never-arrived
+                // case, which D-480 answers with the live destination-channel hold
+                let expected = if damage == "erased parent" {
+                    ("unknown_parent", perm_text("message.send"))
+                } else {
+                    (READ_ONLY, text)
+                };
+                assert_eq!((code.as_str(), why.as_str()), expected, "{damage}: a send into {target}");
             }
         }
         if damage != "erased parent" {
@@ -921,7 +949,18 @@ fn closed_nested_shared_chats_refuse_each_access_consumer() {
                 // the slow path keeps a nested chain with a malformed list anywhere in it closed for
                 // `a`, whose exclusion applies (`server_chat_policy`); `b` has no speaker rule
                 let narrowed = writer == &a && damage.starts_with("malformed");
-                let expected = if read_only {
+                let expected = if read_only
+                    && matches!(kind, "message.send" | "message.forward")
+                    && matches!(damage, "missing parent" | "cycle" | "other space")
+                {
+                    // D-480: the destination channel's chain cannot be walked, so the channel is
+                    // hidden and the send holds — the same answer a never-seen channel gets.
+                    Some(("unknown_parent", perm_text(kind)))
+                } else if read_only && damage == "missing parent" {
+                    // review r4 high 1: the deletion reason needs a purge tombstone; a raw-deleted
+                    // parent row is the never-arrived case and takes 2.3's kind-specific text
+                    Some(("forbidden", perm_text(kind)))
+                } else if read_only {
                     Some((READ_ONLY, closed_reason(damage, "")))
                 } else if narrowed || (writer == &a && unattributed) {
                     Some(("forbidden", EXCLUDED_FULL))

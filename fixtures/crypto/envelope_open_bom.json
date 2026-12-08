@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"-AhU_0CnLcEzvO6Kqa4WJlbG7xB-B3vNmH_M6BB9agMFwIfgJRlbC1N4O5OooeG6\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "a value whose plaintext starts with a UTF-8 byte order mark (EF BB BF, then null) is bad_input: JSON text has no BOM, and no reader strips one",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_open"
+}

@@ -1,0 +1,17 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"emo_1\",\"kind\":\"emoji.set\",\"payload\":{\"aliases\":[\"wave\",\"hello\"],\"blob_hash\":\"h13\",\"category\":\"Custom\",\"is_animated\":true,\"name\":\"kai_wave\"},\"scope\":\"server\"}"
+  ],
+  "description": "one realistic emoji.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "aliases",
+      "blob_hash",
+      "category",
+      "is_animated",
+      "name"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

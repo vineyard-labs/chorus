@@ -11,11 +11,18 @@ use serde_json::{Value, json};
 use crate::api_data::{DataError, Principal};
 use crate::spaces::SpaceError;
 
-fn accounts_in_for(conn: &Connection, me: &str, space: &str) -> rusqlite::Result<Vec<Value>> {
+/// The one place the space's account roster is released (D-443; review r3 medium 2): to its owner
+/// or a present member ([`crate::access::read::space_members_visible`]), never to a guest of one of
+/// its channels (`None`).
+pub(crate) fn roster_for(conn: &Connection, me: &str, space: &str) -> rusqlite::Result<Option<Vec<Value>>> {
     if !crate::access::read::space_members_visible(conn, me, space)? {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    crate::spaces::accounts_in(conn, space)
+    crate::spaces::accounts_in(conn, space).map(Some)
+}
+
+fn accounts_in_for(conn: &Connection, me: &str, space: &str) -> rusqlite::Result<Vec<Value>> {
+    Ok(roster_for(conn, me, space)?.unwrap_or_default())
 }
 
 /// D-133: does `account` withhold its members' names from the other accounts in `space` (its own

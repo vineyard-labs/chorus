@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"context\":\"cHJldg\",\"key\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\",\"nonce\":\"oaGhoaGhoaGhoaGh\",\"secret\":\"ERERERERERERERERERERERERERERERERERERERERERE\",\"to\":\"key:Ep8iwQW6TeWFmBzL2jsBVg\",\"what\":\"0sZvhVnrQKNe6Dgp8XsBgQ\"}"
+  ],
+  "description": "a root's prev wrapped under the new root, bound to key:<kid> and prev",
+  "expect": "oaGhoaGhoaGhoaGhs2ysoJjq9cU25U86wxcnOQOxotZV9deMyboHZgjrdpJwN1hJTA_10WcUIBdPDkk5",
+  "fn": "seal_wrap"
+}

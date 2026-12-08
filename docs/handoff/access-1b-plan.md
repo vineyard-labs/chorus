@@ -2,7 +2,7 @@
 
 Owner of the plan: Claude Opus 5.5, 2026-11-28. Branch `t3/access-slice-1b`, created at `18747ff3`
 (`t3/merge-wave11`). Specs: `docs/ACCESS.md` §4 (4.1 the module table, 4.2, 4.3, 4.6, 4.7), §6.5,
-§7 "Slice 1b"; D-442..D-463. Migration **0040** is reserved for this slice in `NUMBERS.md`.
+§7 "Slice 1b"; D-442..D-463. Migration **0040** was reserved for this slice in `NUMBERS.md`; E2a merged first with `0040_key_root`, so since the integration merge (2026-12-08) it is **`0041_channel_root`** (every "0040" below that names the recorded root means 0041).
 
 Slice 1b moves every access check of the server into `crates/chorus-server/src/access/`, reads
 first and ingest (`write::judge`) last (§7). It changes no answer: every move keeps the logic of the
@@ -14,7 +14,7 @@ names it.
 
 | Stage | What | Files | Guards that tighten |
 | --- | --- | --- | --- |
-| **A** (this task) | Skeleton + the **read** side: `access::{subject, chain, rights, item, read, state}`; migration 0040 (`channel.root_channel_id` + `depth`, whole-subtree late fill); `tests/access_callers.rs` for the read callers moved so far; ACCESS-0's two nits | new `access/{mod,subject,chain,rights,item,read,state}.rs`; `ancestry.rs` removed (all of it is `chain`); the read half of `visibility.rs` and the evaluator half of `perms.rs` removed; read callers in `messages.rs`, `search_view.rs`, `receipts.rs`, `app/typing.rs`, `spaces.rs`, `activity.rs`, `polls.rs`, `digests.rs`, `app/sync.rs`, `app/paged.rs`, `identity_load.rs`, `project.rs`; `db.rs` + `migrations/0040_channel_root.sql`; `identity_load.rs` (nits) | `access_choke_point`: every "until Slice 1b `access/`" entry of a file stage A empties is removed (the stale check forces it) and the moved generators are allowed only in their `access/` file; a new rule: the read entry points (`op_recipients`, `op_visible_to`, `visible_page`, `visible_digest_in`, `chain_admits`, `channel_visible`, `visible_channel_sql`, `visible_message_sql`, `history_sql`, `can_sql`, `can_space_sql`) are *defined* only in `access/`; `ancestry_invariants`' file names follow the move |
+| **A** (this task) | Skeleton + the **read** side: `access::{subject, chain, rights, item, read, state}`; migration 0040 (`channel.root_channel_id` + `depth`, whole-subtree late fill); `tests/access_callers.rs` for the read callers moved so far; ACCESS-0's two nits | new `access/{mod,subject,chain,rights,item,read,state}.rs`; `ancestry.rs` removed (all of it is `chain`); the read half of `visibility.rs` and the evaluator half of `perms.rs` removed; read callers in `messages.rs`, `search_view.rs`, `receipts.rs`, `app/typing.rs`, `spaces.rs`, `activity.rs`, `polls.rs`, `digests.rs`, `app/sync.rs`, `app/paged.rs`, `identity_load.rs`, `project.rs`; `db.rs` + `migrations/0040_channel_root.sql` (now `0041_channel_root.sql`); `identity_load.rs` (nits) | `access_choke_point`: every "until Slice 1b `access/`" entry of a file stage A empties is removed (the stale check forces it) and the moved generators are allowed only in their `access/` file; a new rule: the read entry points (`op_recipients`, `op_visible_to`, `visible_page`, `visible_digest_in`, `chain_admits`, `channel_visible`, `visible_channel_sql`, `visible_message_sql`, `history_sql`, `can_sql`, `can_space_sql`) are *defined* only in `access/`; `ancestry_invariants`' file names follow the move |
 | **B** | `identity::policy(conn, account, channel, now)` (threads `now`), `notify::{may, payload}`, `export::set`, `redact::row`, `scope::refresh` (the one `space:*` `scope_access` writer), `blob::can_read` chat branch, `read::space_sql` for guests (no member list) | `access/{identity,notify,export,redact,scope,blob}.rs`; `identity_load.rs` (policy part), `activity.rs`, `handover.rs`, `post_alerts.rs`, `exports.rs`, `export_job.rs`, `spaces.rs`, `blobs.rs`, `project.rs` (`space_access`), `perms::refresh_guest`, `ingest::grant` | `chat_policy_choke_point` names `access/identity.rs`; `scope_access` write rule allows `access/scope.rs` only; callers matrix grows a row per notify/export/redact/scope surface |
 | **C** (last, after ACCESS-core-deps, which has landed) | `write::judge(conn, session, op, mode, now)`: the access parts of `ingest::accept`, `perms::write_decision`, `foreign_space`, `special_denied`, `target_hold`, the write half of `visibility.rs` (`related_write_allowed(_in)`, `channel_accessible`, `message_accessible`, `referenced_message_accessible`, `write_target_visible`, `erased_target_told`), `polls::{vote,close,nudge}_denied` | `access/write.rs`; `ingest.rs`, `perms.rs` (removed), `visibility.rs` (removed), `polls.rs`, `fronts.rs` | `restore::allowed`/`subject_mismatch`/`message_subject` rule allows `access/{write,subject}.rs` only; `perms.rs`/`visibility.rs` leave every allow-list |
 | **D** | Benches and load gate against the baseline below; NOTES/PROGRESS | — | — |
@@ -99,6 +99,11 @@ baseline + 5 %** measured the same way, not on the absolute budgets alone.
 ## Status
 
 - [x] Plan, baseline (`3683a0f8`).
+- [x] **Integration merged in (2026-12-08):** `60da0ba6` (Wave 11, D7, E2a, sync-busy) merged into this
+  branch, not rebased. Migration renamed `0041_channel_root`; every rule integration changed in a function
+  stage A moved is ported into `access/` (E2a `Reader`/`receives` in `read`, G0 row shape in `item`/`read`,
+  `roster_for` in `redact`, the absent-parent text in `state::Closed`). Report:
+  `F:\DunBuildevisit-scratch\merge-access-1b-report.md`. Stage B starts from the merge commit.
 - [x] Stage A steps 1-8: `608a9ecf` chain, `be7e1cf2` rights, `9e03e1ee` item, `592c4ee4` read + subject +
   state (steps 4 and 5 in one commit), `cbf200c7` migration 0040, `a0c377cc` caller matrix + definitions
   scan, `af593412` ACCESS-0 nits.

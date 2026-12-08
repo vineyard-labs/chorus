@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.forward\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"forward_of_id\":\"msg_0\",\"forward_snapshot\":[{\"authors\":[],\"entities\":[],\"message_id\":\"msg_0\",\"occurred_at\":1,\"text\":\"a\",\"text.x\":\"secret\"}],\"text\":\"hi\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "a dotted key nested inside a forward snapshot is refused (ENCRYPTION 2.1)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_classify"
+}

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"\",\"key\":\"ERERERERERERERERERERERERERERERERERERERERERE\",\"nonce\":\"oaGhoaGhoaGhoaGh\",\"value\":{\"a\":-0.0}}"
+  ],
+  "description": "negative zero nested in an object cannot be sealed: its text differs by platform",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_seal"
+}

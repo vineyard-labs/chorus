@@ -1,0 +1,15 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":null,\"kind\":\"pref.set\",\"payload\":{\"device\":\"\",\"key\":\"notify_chat\",\"value\":\"mentions\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "a preference the server reads (notify_chat) keeps its value plain: sealing it would stop the server enforcing the notification rule (ENCRYPTION 2.2)",
+  "expect": {
+    "plain": [
+      "device",
+      "key",
+      "value"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

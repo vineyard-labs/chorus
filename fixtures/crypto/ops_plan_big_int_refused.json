@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"text\":9007199254740992},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "an integer above 2^53 - 1 cannot be carried unchanged by every platform, so plan refuses the op (bad_input, ENCRYPTION 3.4) rather than seal it",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_plan"
+}

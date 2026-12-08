@@ -26,6 +26,8 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/challenge", post(challenge))
         .route("/auth/session", post(session))
         .route("/devices/invite", post(device_invite))
+        .route("/devices/seal-key", put(seal_key))
+        .route("/devices/links", get(device_links))
         .route("/devices/{id}/revoke", post(device_revoke))
         .route("/follows", get(follows_list).post(follow_request))
         .route("/follows/{id}/prefs", put(follow_prefs))
@@ -163,11 +165,8 @@ impl From<AuthError> for ApiError {
             AuthError::KeyMismatch => (StatusCode::UNAUTHORIZED, "bad_key"),
             AuthError::UnknownDevice => (StatusCode::FORBIDDEN, "forbidden"),
             AuthError::SignedOut { .. } => (StatusCode::FORBIDDEN, "signed_out"),
-            AuthError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+            AuthError::Internal(error) => return super::failure::api(error),
         };
-        if matches!(e, AuthError::Internal(_)) {
-            tracing::error!(error = %e, "internal error");
-        }
         ApiError(s, c, e.to_string())
     }
 }
@@ -180,8 +179,7 @@ impl From<rusqlite::Error> for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        tracing::error!(error = %e, "internal error");
-        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error".into())
+        super::failure::api(&e)
     }
 }
 
@@ -363,25 +361,70 @@ async fn emoji_list(
     .await
 }
 
-/// A one-use, 1-day invite that links another device to the caller's account (API.md §2.1).
-async fn device_invite(
+/// A key-record refusal over HTTP (E2a): `conflict` is 409, `forbidden` 403, the rest 400.
+fn key_refused(r: crate::keys::Refused) -> ApiError {
+    let status = match r.code {
+        "conflict" | "stale_key" => StatusCode::CONFLICT,
+        "forbidden" => StatusCode::FORBIDDEN,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    ApiError(status, r.code, r.message)
+}
+
+/// `PUT /devices/seal-key` (ENCRYPTION §4.1, API.md §2.1): register the calling device's seal key,
+/// or add or replace its approval tag beside the same key. A suspended account registers nothing.
+async fn seal_key(
+    State(s): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<StatusCode, ApiError> {
+    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
+        let mut conn = s.db.write(crate::metrics::current_class());
+        // §4.9 "Algorithm checks": an HTTP call with no gate (a device registers its seal key
+        // before it states `seal1`); a suspension still stops it
+        let me = who(&s, &mut conn, &headers)?;
+        may_write(&conn, &me.account_id, None)?;
+        let v: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "bad_request", "the body must be JSON".into()))?;
+        let public_key: String =
+            conn.query_row("SELECT public_key FROM device WHERE id = ?1", [&me.device_id], |r| r.get(0))?;
+        crate::keys::register_seal(&conn, &me.device_id, &public_key, &v)?.map_err(key_refused)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await?
+}
+
+/// `GET /devices/links` (ENCRYPTION §5.2 step 6, API.md §2.1): the state of each Link the asking
+/// account made.
+async fn device_links(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
+        let mut conn = s.db.write(crate::metrics::current_class());
+        let me = who(&s, &mut conn, &headers)?;
+        Ok(Json(json!({"items": crate::keys::links(&conn, &me.account_id, now_ms())?})))
+    })
+    .await?
+}
+
+/// A one-use, 1-day invite that links another device to the caller's account (API.md §2.1). An
+/// optional `{link, link_kid}` body keeps the device's Link with it (ENCRYPTION §5.2).
+async fn device_invite(
+    State(s): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let now = now_ms();
         let mut conn = s.db.write(crate::metrics::current_class());
+        // the caller first: an unauthenticated request is 401 whatever its body (`early_answer`)
         let who = s.authenticate(&mut conn, bearer(&headers)?, now)?;
-        may_write(&conn, &who.account_id)?;
-        let code = auth::create_invite(
-            &conn,
-            auth::InviteKind::Device,
-            Some(&who.account_id),
-            &who.device_id,
-            86_400_000,
-            1,
-            now,
-        )?;
+        may_write(&conn, &who.account_id, Some(&who.device_id))?;
+        let link = crate::keys::parse_link(&body).map_err(key_refused)?;
+        let code =
+            crate::keys::device_invite(&mut conn, &who.account_id, &who.device_id, link.as_ref(), 86_400_000, now)?
+                .map_err(key_refused)?;
         let url = format!("{}/i/{code}", s.cfg.server.public_url.trim_end_matches('/'));
         // Chorus Home: phones join over the home wifi, pinning this server's certificate (tls.rs)
         let lan_url = crate::tls::home_invite(&s.cfg, &code);
@@ -472,10 +515,7 @@ impl From<FollowError> for ApiError {
             FollowError::NoSuchAccount | FollowError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             FollowError::SelfFollow | FollowError::BadPrefs(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             FollowError::NotFollower => (StatusCode::FORBIDDEN, "forbidden"),
-            FollowError::Internal(e) => {
-                tracing::error!(error = %e, "internal error");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal")
-            }
+            FollowError::Internal(e) => return super::failure::api(e),
         };
         ApiError(s, c, e.to_string())
     }
@@ -500,36 +540,41 @@ fn who_lazy(
     Ok(s.authenticate_on_read(conn, bearer(headers)?, now_ms())?)
 }
 
-/// D-167: a suspended account's devices and tokens read and export; everything that writes is
-/// refused, with a code an app can recognise. The op path has its own answer (a held ack in
-/// `ingest`); this is the one every REST write uses.
-fn may_write(conn: &rusqlite::Connection, account: &str) -> Result<(), ApiError> {
-    if crate::accounts::suspended(conn, account)? {
-        return Err(ApiError(
+/// The check every REST write makes (`accounts::write_bar`, the one answer): a suspended account's
+/// devices and tokens read and export and write nothing (D-167), and a device below its sealed
+/// account's version gate writes nothing (ENCRYPTION §9.1, D-487), each with a code an app can
+/// recognise. `device` is the calling device, `None` for an API token. The op path has its own
+/// answers in `ingest`.
+fn may_write(conn: &rusqlite::Connection, account: &str, device: Option<&str>) -> Result<(), ApiError> {
+    match crate::accounts::write_bar(conn, account, device)? {
+        None => Ok(()),
+        Some(crate::accounts::Bar::Suspended) => Err(ApiError(
             StatusCode::FORBIDDEN,
             "suspended",
             "this account is suspended: it can read and export, but not write".into(),
-        ));
+        )),
+        Some(crate::accounts::Bar::UpgradeRequired) => {
+            Err(ApiError(StatusCode::FORBIDDEN, "upgrade_required", chorus_core::sync::UPGRADE_REQUIRED_TEXT.into()))
+        }
     }
-    Ok(())
 }
 
-/// [`who`], then the suspension check: for a handler that changes stored state on the account's
-/// behalf. Reads keep calling `who`.
+/// [`who`], then [`may_write`]: for a handler that changes stored state on the account's behalf.
+/// Reads keep calling `who`.
 fn writing(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::HeaderMap) -> Result<auth::Authed, ApiError> {
     let me = who(s, conn, headers)?;
-    may_write(conn, &me.account_id)?;
+    may_write(conn, &me.account_id, Some(&me.device_id))?;
     Ok(me)
 }
 
-/// [`principal`], then the suspension check (API tokens belong to their account).
+/// [`principal`], then [`may_write`] for the device or the token it is.
 fn writing_principal(
     s: &AppState,
     conn: &mut db::Guard<'_>,
     headers: &axum::http::HeaderMap,
 ) -> Result<crate::api_data::Principal, ApiError> {
     let p = principal(s, conn, headers)?;
-    may_write(conn, &p.account_id)?;
+    may_write(conn, &p.account_id, p.device_id.as_deref())?;
     Ok(p)
 }
 
@@ -780,10 +825,7 @@ impl From<crate::api_data::DataError> for ApiError {
             D::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
             D::Scope(_) => (StatusCode::FORBIDDEN, "forbidden"),
             D::Bad(_) => (StatusCode::BAD_REQUEST, "bad_request"),
-            D::Internal(e) => {
-                tracing::error!(error = %e, "internal error");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal")
-            }
+            D::Internal(e) => return super::failure::api(e),
         };
         ApiError(s, c, e.to_string())
     }
@@ -849,7 +891,11 @@ fn session_repair<T>(
 
 /// Admin endpoints take a signed-in device of an admin account (not API tokens). Returns the
 /// admin's account id, for callers that then check whether it may write (D-167).
-fn require_admin(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::HeaderMap) -> Result<String, ApiError> {
+fn require_admin(
+    s: &AppState,
+    conn: &mut db::Guard<'_>,
+    headers: &axum::http::HeaderMap,
+) -> Result<auth::Authed, ApiError> {
     let who = s.authenticate(conn, bearer(headers)?, now_ms())?;
     let is_admin: bool = conn
         .query_row("SELECT is_admin FROM account WHERE id=?1", [&who.account_id], |r| r.get(0))
@@ -857,7 +903,7 @@ fn require_admin(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::H
     if !is_admin {
         return Err(ApiError(StatusCode::FORBIDDEN, "forbidden", "admin account required".into()));
     }
-    Ok(who.account_id)
+    Ok(who)
 }
 
 /// [require_admin] for a GET that starts on the Read lane (D2): None when the session is due for its
@@ -911,14 +957,9 @@ async fn admin_health(
             }
         })
         .await?;
-    // The disk part (sizes, last backup, free space) scans the backup directory and reads every
-    // manifest: run it on a blocking thread like the database part (D1), never on the async worker.
-    let disk = s
-        .clone()
-        .db_task(Class::Other, WorkLane::Read, move |s| crate::health::snapshot_disk(&s.cfg))
-        .await
-        .map_err(ApiError::from)?;
-    for (key, value) in disk?.as_object().cloned().unwrap_or_default() {
+    // The disk part (sizes, last backup, free space) runs with no database guard held, entirely on
+    // the blocking pool (`health::snapshot_disk`): none of its syscalls may touch the async worker.
+    for (key, value) in crate::health::snapshot_disk(&s.cfg).await?.as_object().cloned().unwrap_or_default() {
         health[key] = value;
     }
     if let Some(url) = &s.cfg.push.ntfy_url {
@@ -985,7 +1026,7 @@ async fn admin_reconcile_close(
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
         let admin = require_admin(&s, &mut conn, &headers)?;
-        may_write(&conn, &admin)?;
+        may_write(&conn, &admin.account_id, Some(&admin.device_id))?;
         crate::reconcile::close(&conn)?;
         tracing::info!("restore window closed from the admin view");
         Ok(StatusCode::NO_CONTENT)
@@ -2178,10 +2219,7 @@ impl From<crate::post_alerts::AlertError> for ApiError {
         let (s, c) = match &e {
             AlertError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             AlertError::Own => (StatusCode::BAD_REQUEST, "bad_request"),
-            AlertError::Internal(e) => {
-                tracing::error!(error = %e, "internal error");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal")
-            }
+            AlertError::Internal(e) => return super::failure::api(e),
         };
         ApiError(s, c, e.to_string())
     }

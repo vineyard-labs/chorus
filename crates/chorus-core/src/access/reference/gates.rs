@@ -15,9 +15,9 @@ use crate::access::reference::blob::{can_read_attachment, can_read_blob, may_nam
 use crate::access::reference::effects::{Effects, effects};
 use crate::access::reference::journal::{member_profile_open, member_profile_part, post_readable};
 use crate::access::reference::{
-    Action, Answer, ChannelRecord, ErasedRecord, Gate, HOLD_RETRY_MS, MAX_THREAD_DEPTH, Mode, Object, Principal,
-    READ_ONLY_CODE, SERVER_DEVICE, SpaceRecord, Subject, TOO_DEEP_CODE, TOO_DEEP_MESSAGE, TraceStep, World,
-    classify_channel, classify_message, subject_id,
+    Action, Answer, ChannelRecord, ErasedKind, ErasedRecord, Gate, HOLD_RETRY_MS, MAX_THREAD_DEPTH, Mode, Object,
+    Principal, READ_ONLY_CODE, SERVER_DEVICE, SpaceRecord, Subject, TOO_DEEP_CODE, TOO_DEEP_MESSAGE, TraceStep, World,
+    classify_channel, classify_message, subject_id, valid_message_visibility,
 };
 use crate::emoji;
 use crate::front::SubjectType;
@@ -80,6 +80,9 @@ pub(crate) fn eval_write(w: &World, s: &Subject, op: &Op, mode: Mode, now: i64) 
     let preserved = restoring && op.account_id.is_some() && op.occurred_at.is_some();
     let author = if preserved { op.account_id.as_deref().unwrap_or(&s.account) } else { s.account.as_str() };
 
+    if let Err((code, text)) = g1_seal_gate(w, s, &mut trace) {
+        return Answer::deny(Gate::G1Standing, code, text, false, trace);
+    }
     if let Err((code, text)) = g0_write_shape(w, author, op, preserved, now, &mut trace) {
         return Answer::deny(Gate::G0Shape, code, text, false, trace);
     }
@@ -91,6 +94,9 @@ pub(crate) fn eval_write(w: &World, s: &Subject, op: &Op, mode: Mode, now: i64) 
     }
 
     if preserved {
+        if let Err((code, text)) = g5_keys(w, s, author, op, preserved, &mut trace) {
+            return Answer::deny(Gate::G5Ownership, code, text, false, trace);
+        }
         return eval_write_replay(w, author, op, &mut trace);
     }
 
@@ -101,6 +107,9 @@ pub(crate) fn eval_write(w: &World, s: &Subject, op: &Op, mode: Mode, now: i64) 
     }
 
     if let Err((code, text)) = g5_ownership(w, author, op, now, &mut trace) {
+        return Answer::deny(Gate::G5Ownership, code, text, false, trace);
+    }
+    if let Err((code, text)) = g5_keys(w, s, author, op, preserved, &mut trace) {
         return Answer::deny(Gate::G5Ownership, code, text, false, trace);
     }
 
@@ -120,7 +129,7 @@ pub(crate) fn eval_write(w: &World, s: &Subject, op: &Op, mode: Mode, now: i64) 
 fn eval_write_replay(w: &World, author: &str, op: &Op, trace: &mut Vec<TraceStep>) -> Answer {
     // §2.2 Restore replay skips holds, create-only, authorship, and G6-G8.
     // Re-runs G5 same-space and reference checks (`foreign_scope`, `foreign_reference`, `related_write_allowed`).
-    if let Err((code, text)) = g5_replay_checks(w, author, op, trace) {
+    if let Err((code, text)) = g5_replay_checks(w, author, op, true, trace) {
         return Answer::deny(Gate::G5Ownership, code, text, false, trace.clone());
     }
     trace.push(TraceStep {
@@ -254,13 +263,6 @@ fn valid_json_roles(v: &Value) -> bool {
     v.is_null() || v.is_array()
 }
 
-fn valid_message_visibility(vis: Option<&Value>) -> bool {
-    match vis {
-        None | Some(Value::Null) => true,
-        Some(v) => matches!(v.get("mode").and_then(Value::as_str), Some("all" | "system_only" | "members")),
-    }
-}
-
 /// **G0 Write Shape** (D-119, D-123, D-446): `op::validate_new`/`validate`, `subject_mismatch`,
 /// account-entity first-scope lock, foreign speakers/refs, front ownership, relationships, handles.
 fn g0_write_shape(
@@ -274,6 +276,12 @@ fn g0_write_shape(
     let checked = if preserved { op::validate(op) } else { op::validate_new(op) };
     if let Err(e) = checked {
         return record_write_fail(trace, Gate::G0Shape, "validate", e.code(), e.to_string());
+    }
+    // E2a (ENCRYPTION §4.8, §4.9 "Algorithm checks"): a key record's own shape, the server's
+    // `keys::shape`, in both modes, before anything reads stored state
+    if let Err(r) = crate::keys::records::shape(&op.kind, op.scope.strip_prefix("account:").unwrap_or(""), &op.payload)
+    {
+        return record_write_fail(trace, Gate::G0Shape, "key_shape", r.code, r.message);
     }
     if !preserved && let Some(why) = op::subject_mismatch(op) {
         return record_write_fail(
@@ -300,11 +308,23 @@ fn g0_write_shape(
     if let Some(why) = check_front_write_ownership(w, author, op) {
         return record_write_fail(trace, Gate::G0Shape, "front_ownership", "forbidden", why);
     }
-    // Defer `message` / `channel` entity foreign-scope check to G5 when op is in an existing space (§2.4, §2.9)
+    // Defer `message` / `channel` entity foreign-scope check to G5 when op is in an existing space (§2.4, §2.9),
+    // skip `post.poll_close` in Live mode so readability/hold and poll-close ownership answer first
+    // without leaking private/purged post existence (A.4, §2.3), and defer server-only kinds so G1
+    // refuses client pushes before any target lookup (no Live existence oracle).
     let defer_space_entity = op.scope.starts_with("space:")
-        && (op.kind.starts_with("message.") || op.kind.starts_with("channel."))
+        && (op.kind.starts_with("message.")
+            || op.kind.starts_with("channel.")
+            || matches!(op.kind.as_str(), "handover.ack" | "checklist.set"))
         && w.spaces.contains_key(op.scope.strip_prefix("space:").unwrap_or(""));
-    if !defer_space_entity && let Some(why) = check_foreign_scope(w, op) {
+    let defer_post_poll_close = !preserved && op.kind == "post.poll_close";
+    let defer_server_only =
+        matches!(op.kind.as_str(), "message.poll_tally" | "post.poll_tally" | "follow.request" | "follow.set_prefs");
+    if !defer_space_entity
+        && !defer_post_poll_close
+        && !defer_server_only
+        && let Some(why) = check_foreign_scope(w, op)
+    {
         return record_write_fail(trace, Gate::G0Shape, "foreign_scope", "forbidden", why);
     }
     if let Some(why) = check_account_entity_refs(w, author, op) {
@@ -322,14 +342,8 @@ fn g0_write_shape(
     if let Some(why) = check_foreign_speaker(w, author, op) {
         return record_write_fail(trace, Gate::G0Shape, "foreign_speaker", "forbidden", why);
     }
-    if !check_relationship_target(w, author, op) {
-        return record_write_fail(
-            trace,
-            Gate::G0Shape,
-            "relationship_target",
-            "forbidden",
-            "relationship target unavailable".into(),
-        );
+    if let Some(why) = check_relationship_target(w, author, op) {
+        return record_write_fail(trace, Gate::G0Shape, "relationship_target", "forbidden", why);
     }
     if let Some(why) = check_handle_conflict(w, author, op) {
         return record_write_fail(trace, Gate::G0Shape, "handle_conflict", "conflict", why);
@@ -428,6 +442,14 @@ fn g1_write_standing(
             format!("{} not writable", op.scope),
         );
     }
+    // E2a (§4.8): a key record is a device of the owning account's, never the server's or a token's
+    let session_device = writing_device(s, op, false);
+    let writer = writing_device(s, op, preserved);
+    if let Err(r) =
+        crate::keys::records::author(&op.kind, &op.scope, author, &[session_device.as_str(), writer.as_str()])
+    {
+        return record_write_fail(trace, Gate::G1Standing, "key_author", r.code, r.message);
+    }
     if !preserved {
         if w.accounts.get(author).is_some_and(|a| a.suspended) {
             return record_write_fail(
@@ -438,7 +460,7 @@ fn g1_write_standing(
                 "this account is suspended".into(),
             );
         }
-        if let Principal::Device { device_id, ident_level } = &s.principal {
+        if let Principal::Device { device_id, ident_level, .. } = &s.principal {
             let needs = w.accounts.get(author).map_or(0, |a| a.needs_ident_level);
             let is_own_device_pref =
                 op.kind == "pref.set" && op.payload.get("device").and_then(Value::as_str) == Some(device_id.as_str());
@@ -568,22 +590,22 @@ fn g3_chain<'a>(
         | ResolvedTarget::ReadMark(_, ch) => *ch,
         ResolvedTarget::Unknown | ResolvedTarget::Erased | ResolvedTarget::Damaged => return Err(true),
     };
+    let mut through_erased = None;
     let walk = match walk_chain_raw(w, ch) {
         Ok(walk) => walk,
         // An erased ancestor (`ACCESS.md` §2.3 G3, D-463) keeps the thread's structure: G3 passes
         // to G6 when the chain's recorded root is reached and the purged message passes the aside,
         // token and history parts of the item rule on its kept fields. Writes are refused by
-        // `g6_state_write`; a chain whose erased hop lost its channel stays broken.
+        // `g6_state_write`; a chain whose erased hop lost its channel stays broken. The live
+        // ancestors on that chain still take the item rule below (§2.7; 1a review r3).
         Err(ChainError::ErasedAncestor { resolved_root: Some((root, space)), hops, ancestors, erased })
-            if erased.iter().all(|(er, _)| erased_ancestor_ok(w, s, space, root, er)) =>
+            if erased.iter().all(|(er, er_ch)| {
+                erased_ancestor_ok(w, s, space, root, er)
+                    && (a != Action::Find || erased_not_cleared(w, &s.account, er, er_ch.as_deref()))
+            }) =>
         {
-            trace.push(TraceStep {
-                gate: Gate::G3Chain,
-                passed: true,
-                rule: "g3_chain_erased_ancestor".into(),
-                detail: format!("{} hops to root {} through {} erased ancestor(s)", hops.len(), root.id, erased.len()),
-            });
-            return Ok(Some(ChainWalk { space, root, hops, ancestors }));
+            through_erased = Some(erased.len());
+            ChainWalk { space, root, hops, ancestors }
         }
         Err(ChainError::Unknown | ChainError::Damaged | ChainError::ErasedAncestor { .. }) => {
             trace.push(TraceStep {
@@ -608,11 +630,19 @@ fn g3_chain<'a>(
             return Err(true);
         }
     }
-    trace.push(TraceStep {
-        gate: Gate::G3Chain,
-        passed: true,
-        rule: "g3_chain".into(),
-        detail: format!("{} hops to root {}", walk.hops.len(), walk.root.id),
+    trace.push(match through_erased {
+        Some(n) => TraceStep {
+            gate: Gate::G3Chain,
+            passed: true,
+            rule: "g3_chain_erased_ancestor".into(),
+            detail: format!("{} hops to root {} through {n} erased ancestor(s)", walk.hops.len(), walk.root.id),
+        },
+        None => TraceStep {
+            gate: Gate::G3Chain,
+            passed: true,
+            rule: "g3_chain".into(),
+            detail: format!("{} hops to root {}", walk.hops.len(), walk.root.id),
+        },
     });
     Ok(Some(walk))
 }
@@ -912,8 +942,29 @@ fn g7_identity_read(
     ok
 }
 
-/// **G8 Right (Reads)** (D-087, D-131, D-157): `live` opt-ins (`share_typing`/`share_reads`).
+/// **G8 Right (Reads)** (D-087, D-131, D-157): `live` opt-ins (`share_typing`/`share_reads`), and
+/// the channel's `send` permission for [`Action::Speak`] — the question a `message.send` /
+/// `message.forward` destination channel asks in G2 before the op's references are judged
+/// (round 7: a viewer who may not speak must not learn anything about a reference first, as the
+/// server's `perms::pre_related_channel_denial` orders it).
 fn g8_right_read(w: &World, s: &Subject, a: Action, target: &ResolvedTarget<'_>, trace: &mut Vec<TraceStep>) -> bool {
+    if a == Action::Speak {
+        let ch = match target {
+            ResolvedTarget::Channel(ch) | ResolvedTarget::Message(_, ch) | ResolvedTarget::Poll(_, ch) => *ch,
+            _ => return true,
+        };
+        let ok = match walk_chain_raw(w, ch) {
+            Ok(walk) => can_channel_perm(w, &s.account, walk.space, walk.root, "send"),
+            Err(_) => false,
+        };
+        trace.push(TraceStep {
+            gate: Gate::G8Right,
+            passed: ok,
+            rule: "g8_right_speak".into(),
+            detail: format!("channel send={ok}"),
+        });
+        return ok;
+    }
     if a != Action::Live {
         return true;
     }
@@ -1046,30 +1097,89 @@ enum TargetKind {
     PollTarget,
 }
 
-fn write_targets(w: &World, op: &Op) -> Vec<WriteTarget> {
-    let mut out = Vec::new();
-    let k = op.kind.as_str();
+/// Which kind of object a write's named id points at (`ACCESS.md` §2.3, §6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NamedObject {
+    Channel,
+    Message,
+    Post,
+    Poll,
+    Member,
+    Space,
+    Highlight,
+    /// A nested attachment descriptor in a message or post payload (`attachments[].blob`): the
+    /// account's own upload (D-119 first scope; G0's `blob_pending`), never a G2–G4 target.
+    Attachment,
+    /// An account id in a special op's payload (`space.set_role.account_id`,
+    /// `bucket.assign.follower_account_id`, a permission's `target_id` when it names an account):
+    /// first scope, checked by G5, never a G2–G4 target.
+    Account,
+    /// One of the author's own account-scoped rows named by an op's payload or entity (a list, a
+    /// bucket, a draft, a stage): first scope (D-119), never a G2–G4 target.
+    OwnRow,
+}
+
+/// One object a write op names by id: the payload key that carries it (`"entity"` for the op's
+/// own entity) and what kind of object it points at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedTarget {
+    pub field: &'static str,
+    pub object: NamedObject,
+    pub id: String,
+}
+
+/// Every object a write op names by id, in the order the gates judge them (round 7, `ACCESS.md`
+/// §6.1): the single list the reference's G2–G4 targets are built from, and the list the
+/// differential's A.4 hidden-vs-unknown probes are derived from, so a kind cannot be probed for
+/// two of its fields and silently miss a third. Pure (no `World`): which named ids are *stored*
+/// is the gates' question, not the list's.
+pub fn named_targets(op: &Op) -> Vec<NamedTarget> {
     let p = &op.payload;
-    if matches!(k, "message.send" | "message.forward") {
-        // Destination channel (from stored message if existing, else payload.channel_id)
-        let ch = op
-            .entity()
-            .and_then(|mid| w.messages.get(mid))
-            .and_then(|m| m.channel_id.clone())
-            .or_else(|| p.get("channel_id").and_then(Value::as_str).map(str::to_string));
-        if let Some(cid) = ch {
-            out.push(WriteTarget { obj: classify_channel(w, &cid), kind: TargetKind::DestinationChannel });
+    let k = op.kind.as_str();
+    let get = |key: &str| p.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    let mut out: Vec<NamedTarget> = Vec::new();
+    let mut push = |field: &'static str, object: NamedObject, id: Option<String>| {
+        if let Some(id) = id.filter(|i| !i.is_empty()) {
+            out.push(NamedTarget { field, object, id });
         }
-        // Stored entity (only if entity ALREADY exists or was erased — new ids go to G5 create-only only!)
-        if let Some(mid) = op.entity()
-            && (w.messages.contains_key(mid) || w.erased.contains_key(mid))
-        {
-            out.push(WriteTarget { obj: classify_message(w, mid), kind: TargetKind::MessageSubject });
+    };
+    let entity = || op.entity().filter(|s| !s.is_empty()).map(str::to_string);
+    // The ids nested in arrays (round 8): an attachment descriptor's blob, an author's member id, a
+    // `member_ids` list. All first scope (D-119's own uploads and own members, G0's blob rule), so
+    // they are reported for the probes and the completeness test, never judged as G2–G4 targets.
+    // Extracted before the per-kind arms below, which return early.
+    let arrays: &[(&str, Option<&str>, NamedObject)] = match k {
+        "message.send" | "message.forward" | "message.edit" | "post.create" | "post.edit" => {
+            &[("attachments[].blob", Some("blob"), NamedObject::Attachment), ("authors[]", None, NamedObject::Member)]
         }
-        for key in ["reply_to", "forward_of_id"] {
-            if let Some(rid) = p.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                out.push(WriteTarget { obj: classify_message(w, rid), kind: TargetKind::Reference });
+        "channel.create" | "channel.set" | "poll.nudge" => &[("member_ids[]", None, NamedObject::Member)],
+        // the payload ids an account-scoped row names are reported below; the row itself is the
+        // op's own (first scope, D-119)
+        _ => &[],
+    };
+    for (field, inner, object) in arrays {
+        let field = *field;
+        let name = field.split('[').next().unwrap_or(field);
+        let Some(list) = p.get(name).and_then(Value::as_array) else { continue };
+        let mut seen = std::collections::BTreeSet::new();
+        for cell in list {
+            let id = match (inner, cell) {
+                (Some(key), Value::Object(_)) => cell.get(*key).and_then(Value::as_str),
+                (None, Value::String(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            if let Some(id) = id.filter(|s| !s.is_empty())
+                && seen.insert(id.to_string())
+            {
+                push(field, *object, Some(id.to_string()));
             }
+        }
+    }
+    if matches!(k, "message.send" | "message.forward") {
+        push("channel_id", NamedObject::Channel, get("channel_id"));
+        push("entity", NamedObject::Message, entity());
+        for key in op::REFERENCE_KEYS {
+            push(key, NamedObject::Message, get(key));
         }
         return out;
     }
@@ -1083,60 +1193,242 @@ fn write_targets(w: &World, op: &Op) -> Vec<WriteTarget> {
             | "message.poll_close"
             | "handover.ack"
             | "checklist.set"
-    ) && let Some(mid) = subject_id(op)
-    {
-        out.push(WriteTarget { obj: classify_message(w, &mid), kind: TargetKind::MessageSubject });
+    ) {
+        push("entity", NamedObject::Message, entity());
         return out;
     }
     if matches!(k, "reaction.add" | "reaction.remove") {
-        if p.get("target_type").and_then(Value::as_str) != Some("post")
-            && let Some(mid) = subject_id(op)
-        {
-            out.push(WriteTarget { obj: classify_message(w, &mid), kind: TargetKind::MessageSubject });
-        }
+        let object = if p.get("target_type").and_then(Value::as_str) == Some("post") {
+            NamedObject::Post
+        } else {
+            NamedObject::Message
+        };
+        push("target_id", object, get("target_id").or_else(|| get("message_id")).or_else(entity));
         return out;
     }
-    if matches!(k, "poll.vote" | "poll.nudge")
-        && let Some(pid) = subject_id(op)
-    {
-        // A message or post that is not a poll is judged as itself (G2-G4: may the voter see it?),
-        // so a visible one reaches G8's "no such poll" and only a hidden one takes §2.3's never-seen
-        // answer; it is not an unknown poll (review r2 finding 2).
-        let obj = if w.posts.get(&pid).is_some_and(|post| post.poll.is_some()) {
-            Object::Post(pid)
-        } else if w.messages.get(&pid).is_some_and(|m| m.poll.is_none()) {
-            Object::Message(pid)
-        } else if w.posts.contains_key(&pid) {
-            Object::Post(pid)
-        } else {
-            super::classify_poll(w, &pid)
-        };
-        out.push(WriteTarget { obj, kind: TargetKind::PollTarget });
+    if matches!(k, "poll.vote" | "poll.nudge") {
+        push("entity", NamedObject::Poll, entity());
         return out;
     }
     if k == "channel.create" {
-        if let Some(pm) = p.get("parent_message_id").and_then(Value::as_str) {
-            out.push(WriteTarget { obj: classify_message(w, pm), kind: TargetKind::ThreadParent });
-        }
-        if let Some(cid) = op.entity()
-            && (w.channels.contains_key(cid) || w.erased.contains_key(cid))
-        {
-            out.push(WriteTarget { obj: classify_channel(w, cid), kind: TargetKind::ChannelSubject });
-        }
+        push("parent_message_id", NamedObject::Message, get("parent_message_id"));
+        push("entity", NamedObject::Channel, entity());
         return out;
     }
-    if k.starts_with("channel.")
-        && let Some(cid) = op.entity()
-    {
-        out.push(WriteTarget { obj: classify_channel(w, cid), kind: TargetKind::ChannelSubject });
+    if k.starts_with("channel.") {
+        push("entity", NamedObject::Channel, entity());
+        if k == "channel.set_permission" {
+            // the grant subject (an account, a member, a role) is first scope (D-119), reported so
+            // the completeness test sees it (round 8)
+            push("target_id", NamedObject::Account, get("target_id"));
+        }
         return out;
     }
     if k.starts_with("read.") {
-        if let Some(mid) = subject_id(op) {
-            out.push(WriteTarget { obj: classify_message(w, &mid), kind: TargetKind::MessageSubject });
-        } else if let Some(cid) = p.get("channel_id").and_then(Value::as_str) {
-            out.push(WriteTarget { obj: classify_channel(w, cid), kind: TargetKind::ChannelSubject });
+        // `read.*`'s entity is the read-state row; it names BOTH a message (`message_id`) and a
+        // channel (`channel_id`), and the server checks both (round 8): report every field it
+        // carries, not one of them.
+        push("message_id", NamedObject::Message, get("message_id"));
+        push("channel_id", NamedObject::Channel, get("channel_id"));
+        return out;
+    }
+    if k == "post.create" {
+        push("entity", NamedObject::Post, entity());
+        for key in ["reply_to", "repost_of"] {
+            push(key, NamedObject::Post, get(key));
         }
+        push(
+            "quote.post_id",
+            NamedObject::Post,
+            p.get("quote").and_then(|q| q.get("post_id")).and_then(Value::as_str).map(str::to_string),
+        );
+        return out;
+    }
+    if k.starts_with("post.") && k != "post.attachment" {
+        // `post.attachment`'s entity is the attachment row it appends, not a post.
+        push("entity", NamedObject::Post, entity());
+        if matches!(k, "post.react" | "post.unreact") {
+            push("target_id", NamedObject::Post, get("target_id"));
+        }
+        return out;
+    }
+    if k == "highlight.add" {
+        push("entity", NamedObject::Highlight, entity());
+        push("post_id", NamedObject::Post, get("post_id"));
+        push("profile_member_id", NamedObject::Member, get("profile_member_id"));
+        return out;
+    }
+    if k.starts_with("highlight.") {
+        push("entity", NamedObject::Highlight, entity());
+        push("profile_member_id", NamedObject::Member, get("profile_member_id"));
+        return out;
+    }
+    // A `space.*` op's entity is the space it is *sent in* (its scope), not another named object:
+    // scope access refuses an unwritable one before any target rule runs (ACCESS.md §2.4, §6.1).
+    // `space.create`'s entity is its own new row; neither is a hidden-vs-unknown target. The ids its
+    // *payload* carries are reported (round 8): a role change names the account, a permission names
+    // its grant subject. Both are first scope (G5), never G2–G4 targets.
+    if k.starts_with("space.") {
+        if matches!(
+            k,
+            "space.join" | "space.leave" | "space.set_role" | "space.set_permissions" | "space.set_permission"
+        ) {
+            push("account_id", NamedObject::Account, get("account_id"));
+        }
+        if k == "space.set_permission" {
+            push("target_id", NamedObject::Account, get("target_id"));
+        }
+        return out;
+    }
+    // The account-scoped rows whose payload ids name another of the account's own objects
+    // (D-119): a known foreign one is refused, an unarrived one passes for offline ordering.
+    match k {
+        "field.set_value" => {
+            push("member_id", NamedObject::Member, get("member_id"));
+            push("field_id", NamedObject::Member, get("field_id"));
+        }
+        "group.add_member" | "group.remove_member" => push("member_id", NamedObject::Member, get("member_id")),
+        "relationship.set" => {
+            push("from_member_id", NamedObject::Member, get("from_member_id"));
+            push("to_id", NamedObject::Member, get("to_id"));
+        }
+        "list.add" | "list.remove" => {
+            // the list row is the op's entity, the member it adds or removes is its payload (D-119)
+            push("entity", NamedObject::OwnRow, entity());
+            push("member_id", NamedObject::Member, get("member_id"));
+        }
+        "bucket.assign" | "bucket.unassign" => {
+            push("entity", NamedObject::OwnRow, entity());
+            push("follower_account_id", NamedObject::Account, get("follower_account_id"));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The payload fields whose ids the *readers* check, per kind (round 8): the list the probe
+/// completeness test is driven from, beside the catalogue's own field names. Every id a reader
+/// reads must be a `named_targets` entry or a `NOT_NAMED_FIELDS` one with a reason.
+pub fn reader_id_fields(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "message.send" | "message.forward" => {
+            &["channel_id", "entity", "reply_to", "forward_of_id", "attachments[].blob", "authors[]"]
+        }
+        "message.edit" => &["entity", "attachments[].blob", "authors[]"],
+        "message.delete" | "message.restore" | "message.pin" | "message.unpin" | "message.poll_close" => &["entity"],
+        "handover.ack" | "checklist.set" => &["entity", "message_id", "member_id"],
+        "reaction.add" | "reaction.remove" => &["target_id", "member_id"],
+        "poll.vote" => &["entity", "member_id"],
+        "poll.nudge" => &["entity", "member_ids[]", "by_member_id"],
+        "channel.create" => &["entity", "parent_message_id", "member_ids[]"],
+        "channel.set" => &["entity", "member_ids[]"],
+        "channel.archive" | "channel.unarchive" | "channel.delete" | "channel.restore" => &["entity"],
+        "channel.set_permission" => &["entity", "target_id"],
+        "read.mark" | "read.set" => &["message_id", "channel_id"],
+        "post.create" => &["entity", "reply_to", "repost_of", "quote.post_id", "attachments[].blob", "authors[]"],
+        "post.edit" => &["entity", "attachments[].blob", "authors[]"],
+        "post.delete" | "post.restore" | "post.set_visibility" | "post.poll_close" => &["entity"],
+        "post.react" | "post.unreact" => &["target_id", "member_id"],
+        "post.attachment" => &["entity", "post_id"],
+        "highlight.add" | "highlight.remove" | "highlight.reorder" => &["entity", "post_id", "profile_member_id"],
+        "space.set_role" | "space.set_permissions" => &["account_id"],
+        "space.set_permission" => &["account_id", "target_id"],
+        "space.join" | "space.leave" => &["entity", "account_id"],
+        "list.add" | "list.remove" => &["entity", "member_id"],
+        "bucket.assign" | "bucket.unassign" => &["entity", "follower_account_id"],
+        "group.add_member" | "group.remove_member" => &["entity", "member_id"],
+        "relationship.set" => &["entity", "from_member_id", "to_id", "type_id"],
+        "field.set_value" => &["member_id", "field_id"],
+        _ => &[],
+    }
+}
+
+/// The `Object` a named id resolves to in `w`, as the gates classify it.
+fn named_object(w: &World, object: NamedObject, id: &str) -> Object {
+    match object {
+        NamedObject::Channel => classify_channel(w, id),
+        NamedObject::Message => classify_message(w, id),
+        NamedObject::Post => Object::Post(id.to_string()),
+        NamedObject::Poll => super::classify_poll(w, id),
+        // a member id is checked by G5's ownership rule (D-119), never as a G2–G4 target
+        NamedObject::Member => Object::Unknown(id.to_string()),
+        NamedObject::Space => super::classify_space(w, id),
+        // a highlight is one of the account's own journal rows; it is checked in G5, never a
+        // G2–G4 target, so no gate ever resolves this
+        NamedObject::Highlight => Object::Unknown(id.to_string()),
+        // an attachment, an account id and an own row (a list, a bucket, a draft) are all first
+        // scope too: G0's blob rule or G5's ownership rule answers them, never G2–G4
+        NamedObject::Attachment | NamedObject::Account | NamedObject::OwnRow => Object::Unknown(id.to_string()),
+    }
+}
+
+fn write_targets(w: &World, op: &Op) -> Vec<WriteTarget> {
+    let k = op.kind.as_str();
+    let mut out = Vec::new();
+    for t in named_targets(op) {
+        let kind = match (k, t.field, t.object) {
+            ("message.send" | "message.forward", "channel_id", _) => TargetKind::DestinationChannel,
+            ("message.send" | "message.forward", "entity", _) => {
+                // only if the entity already exists or was erased; a new id feeds G5's create-only
+                if !(w.messages.contains_key(&t.id) || w.erased.contains_key(&t.id)) {
+                    continue;
+                }
+                TargetKind::MessageSubject
+            }
+            ("message.send" | "message.forward", f, _) if op::REFERENCE_KEYS.contains(&f) => TargetKind::Reference,
+            (_, "entity", _)
+                if matches!(
+                    k,
+                    "message.edit"
+                        | "message.delete"
+                        | "message.restore"
+                        | "message.pin"
+                        | "message.unpin"
+                        | "message.poll_close"
+                        | "handover.ack"
+                        | "checklist.set"
+                ) =>
+            {
+                TargetKind::MessageSubject
+            }
+            ("reaction.add" | "reaction.remove", "target_id", NamedObject::Message) => TargetKind::MessageSubject,
+            ("poll.vote" | "poll.nudge", "entity", _) => TargetKind::PollTarget,
+            ("channel.create", "parent_message_id", _) => TargetKind::ThreadParent,
+            ("channel.create", "entity", _) => {
+                if !(w.channels.contains_key(&t.id) || w.erased.contains_key(&t.id)) {
+                    continue;
+                }
+                TargetKind::ChannelSubject
+            }
+            (_, "entity", _) if k.starts_with("channel.") => TargetKind::ChannelSubject,
+            ("read.mark" | "read.set", "message_id", _) => TargetKind::MessageSubject,
+            ("read.mark" | "read.set", "channel_id", _) => TargetKind::ChannelSubject,
+            // A post the write names (§2.3: references, post reactions and a post poll's parent
+            // take the hold rule; `Reference` is the hold-eligible kind).
+            ("post.create", "reply_to" | "repost_of" | "quote.post_id", _)
+            | ("post.react" | "post.unreact", "target_id", _)
+            | ("post.poll_close", "entity", _)
+            | ("reaction.add" | "reaction.remove", "target_id", NamedObject::Post)
+            | ("highlight.add", "post_id", _) => TargetKind::Reference,
+            _ => continue,
+        };
+        // A poll's id may name a message or a post instead: such a target is judged as itself (may
+        // the voter see it?), so a visible one reaches G8's "no such poll"; it is not an unknown
+        // poll (review r2 finding 2).
+        let obj = if matches!(kind, TargetKind::PollTarget) {
+            if w.posts.get(&t.id).is_some_and(|post| post.poll.is_some()) {
+                Object::Post(t.id.clone())
+            } else if w.messages.get(&t.id).is_some_and(|m| m.poll.is_none()) {
+                Object::Message(t.id.clone())
+            } else if w.posts.contains_key(&t.id) {
+                Object::Post(t.id.clone())
+            } else {
+                super::classify_poll(w, &t.id)
+            }
+        } else {
+            named_object(w, t.object, &t.id)
+        };
+        out.push(WriteTarget { obj, kind });
     }
     out
 }
@@ -1217,6 +1509,23 @@ fn g2_to_g4_write_targets(
         if !ans.is_allowed() || dead_parent {
             return Some(apply_hold_rule(w, s, op, &wt.obj, wt.kind, trace));
         }
+        // A send that carries a reference must also be able to speak here, before the reference is
+        // judged (round 7; the server's `perms::pre_related_channel_denial`): a reader who may view
+        // but not speak gets the send text, never a hint about the referenced message.
+        if wt.kind == TargetKind::DestinationChannel
+            && op::REFERENCE_KEYS
+                .iter()
+                .any(|k| op.payload.get(*k).and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
+            && !eval_can(w, s, Action::Speak, &wt.obj, now).is_allowed()
+        {
+            return Some(Answer::deny(
+                Gate::G2Reach,
+                "forbidden",
+                hold_deny_text_for_write(op, s, w),
+                false,
+                trace.clone(),
+            ));
+        }
     }
     None
 }
@@ -1257,39 +1566,64 @@ fn apply_hold_rule(
     target_kind: TargetKind,
     trace: &mut Vec<TraceStep>,
 ) -> Answer {
-    // Check own-target rows (§2.3) first: own items never leak others' existence
-    let target_id = match target_obj {
+    // Check own-target rows (§2.3) first: own items never leak others' existence.
+    // `Object::Post(id)` for `post.poll_close` enters ONLY the own-erased-post check and never
+    // falls into the `w.messages` own-message channel `view` branch (Wave 11 Opus p5 M1).
+    let erased_id = match target_obj {
+        Object::Message(id) | Object::Poll(id) | Object::Erased(id) | Object::Unknown(id) => Some(id.as_str()),
+        Object::Post(id) if op.kind == "post.poll_close" => Some(id.as_str()),
+        _ => None,
+    };
+    if let Some(tid) = erased_id
+        && let Some(er) = w.erased.get(tid)
+        && er.account_id.as_deref() == Some(s.account.as_str())
+        && (op.kind != "post.poll_close" || er.kind == ErasedKind::Post)
+    {
+        let text = if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge" | "message.poll_close" | "post.poll_close")
+        {
+            "that poll was erased"
+        } else {
+            "that message was erased"
+        };
+        trace.push(TraceStep {
+            gate: Gate::G4Item,
+            passed: false,
+            rule: "erased_own_target".into(),
+            detail: text.into(),
+        });
+        return Answer::deny(Gate::G4Item, "forbidden", text, false, trace.clone());
+    }
+    let msg_target_id = match target_obj {
         Object::Message(id) | Object::Poll(id) | Object::Erased(id) | Object::Unknown(id) => Some(id.as_str()),
         _ => None,
     };
-    if let Some(tid) = target_id {
-        if let Some(er) = w.erased.get(tid)
-            && er.account_id.as_deref() == Some(s.account.as_str())
-        {
-            let text = if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge" | "message.poll_close") {
-                "that poll was erased"
-            } else {
-                "that message was erased"
-            };
-            trace.push(TraceStep {
-                gate: Gate::G4Item,
-                passed: false,
-                rule: "erased_own_target".into(),
-                detail: text.into(),
-            });
-            return Answer::deny(Gate::G4Item, "forbidden", text, false, trace.clone());
-        }
-        if let Some(m) = w.messages.get(tid)
-            && m.account_id.as_deref() == Some(s.account.as_str())
-        {
-            return Answer::deny(
-                Gate::G2Reach,
-                "forbidden",
-                format!("you don't have the {} permission in this channel", perm_label_for_op(op)),
-                false,
-                trace.clone(),
-            );
-        }
+    if let Some(tid) = msg_target_id
+        && let Some(m) = w.messages.get(tid)
+        && m.account_id.as_deref() == Some(s.account.as_str())
+    {
+        return Answer::deny(
+            Gate::G2Reach,
+            "forbidden",
+            format!("you don't have the {} permission in this channel", perm_label_for_op(op)),
+            false,
+            trace.clone(),
+        );
+    }
+
+    // `ACCESS.md` §2.3 (D-480): a send/forward into a destination channel that is hidden or that
+    // the log never saw takes ONE answer — a live `unknown_parent` hold carrying the send text —
+    // before the owner's shortcut and before any reference is read, so an honest early-arriving
+    // send waits for its channel instead of being lost and the two halves cannot be told apart. A
+    // device that gives up at §2.3's hold cap files the refusal text this hold carries, the same
+    // for both halves.
+    if target_kind == TargetKind::DestinationChannel {
+        return Answer::pending(
+            Gate::G4Item,
+            "unknown_parent",
+            hold_deny_text_for_write(op, s, w),
+            HOLD_RETRY_MS,
+            trace.clone(),
+        );
     }
 
     let hold_eligible = is_hold_eligible(op, target_kind);
@@ -1297,7 +1631,18 @@ fn apply_hold_rule(
         return Answer::deny(Gate::G2Reach, "forbidden", hold_deny_text_for_write(op, s, w), false, trace.clone());
     }
     if op.scope.starts_with("account:") {
-        let what = if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge") { "poll" } else { "message" };
+        // §2.3's account-scoped row: the same text whichever account the target belongs to. A post
+        // target (a quote, a repost, a highlight, a post reaction) says "post" (round 7).
+        // A poll's own answer is "that poll isn't here yet" (the server's `polls.rs` path, for a
+        // vote, a nudge and `post.poll_close`); `message.poll_close` keeps `target_hold`'s message
+        // wording; any other post target is a post.
+        let what = if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge" | "post.poll_close") {
+            "poll"
+        } else if matches!(target_obj, Object::Post(_)) {
+            "post"
+        } else {
+            "message"
+        };
         return Answer::pending(
             Gate::G4Item,
             "unknown_parent",
@@ -1314,6 +1659,8 @@ fn apply_hold_rule(
     if in_op_space {
         let text = if op.kind == "channel.create" && target_kind == TargetKind::ThreadParent {
             "the thread's message isn't here yet"
+        } else if matches!(target_obj, Object::Post(_)) {
+            "that post isn't here yet"
         } else {
             "that message isn't here yet"
         };
@@ -1370,7 +1717,7 @@ fn g5_ownership(
     _now: i64,
     trace: &mut Vec<TraceStep>,
 ) -> Result<(), (&'static str, String)> {
-    g5_replay_checks(w, author, op, trace)?;
+    g5_replay_checks(w, author, op, false, trace)?;
     let k = op.kind.as_str();
     let p = &op.payload;
 
@@ -1406,18 +1753,6 @@ fn g5_ownership(
             "forbidden",
             "that message already exists".into(),
         );
-    }
-    if k == "channel.create"
-        && let Some(id) = op.entity()
-        && let Some(ch) = w.channels.get(id)
-    {
-        let mut msg = "that channel already exists";
-        if ch.space_id.as_deref() != op.scope.strip_prefix("space:") {
-            msg = "a channel's space cannot be changed";
-        } else if ch.kind.as_deref() != p.get("kind").and_then(Value::as_str) {
-            msg = "a channel's kind cannot be changed";
-        }
-        return record_write_fail(trace, Gate::G5Ownership, "create_only_channel_id", "forbidden", msg.into());
     }
 
     // Only author edits (D-073)
@@ -1518,6 +1853,20 @@ fn g5_ownership(
             );
         }
     }
+    if k == "post.poll_close"
+        && let Some(pid) = op.entity()
+        && let Some(post) = w.posts.get(pid)
+        && post.poll.is_some()
+        && post.account_id != author
+    {
+        return record_write_fail(
+            trace,
+            Gate::G5Ownership,
+            "poll_close_author",
+            "forbidden",
+            "only the poll's author can close it".into(),
+        );
+    }
 
     trace.push(TraceStep {
         gate: Gate::G5Ownership,
@@ -1532,11 +1881,15 @@ fn g5_replay_checks(
     w: &World,
     author: &str,
     op: &Op,
+    replay: bool,
     trace: &mut Vec<TraceStep>,
 ) -> Result<(), (&'static str, String)> {
-    if let Some(why) = check_foreign_scope(w, op) {
+    if (replay || op.kind != "post.poll_close")
+        && let Some(why) = check_foreign_scope(w, op)
+    {
         return record_write_fail(trace, Gate::G5Ownership, "foreign_scope", "forbidden", why);
     }
+
     if let Some(space) = op.scope.strip_prefix("space:")
         && let Some(elsewhere) = check_foreign_space(w, op, space)
     {
@@ -1549,7 +1902,7 @@ fn g5_replay_checks(
         );
     }
     // References in posts/messages (`related_write_allowed` equivalent in G5)
-    for key in ["reply_to", "forward_of_id"] {
+    for key in op::REFERENCE_KEYS {
         if matches!(op.kind.as_str(), "message.send" | "message.forward")
             && let Some(mid) = op.payload.get(key).and_then(Value::as_str)
             && let Some(msg) = w.messages.get(mid)
@@ -1810,6 +2163,13 @@ fn g8_right_write(
         return Ok(());
     }
 
+    if k == "post.poll_close" {
+        if !op.entity().and_then(|id| w.posts.get(id)).is_some_and(|p| p.poll.is_some()) {
+            return record_write_fail(trace, Gate::G8Right, "poll_missing", "forbidden", "no such poll".into());
+        }
+        return Ok(());
+    }
+
     let Some(space_id) = op.scope.strip_prefix("space:") else { return Ok(()) };
     let Some(sp) = w.spaces.get(space_id) else { return Ok(()) };
     let check_poll_present = |trace: &mut Vec<TraceStep>| -> Result<(), (&'static str, String)> {
@@ -1953,6 +2313,63 @@ fn g8_right_write(
 
 // ─── Supporting pure checks ──────────────────────────────────────────────────
 
+/// **G1, the `seal1` version gate** (ENCRYPTION §9.1, D-487, D-503): a device whose sealed account
+/// needs a capability its `hello.caps` lacks writes nothing — every push, plain spaces included, live
+/// and in a restore replay (a standing gate, unlike the identity gate's replay pass). The server asks
+/// it first (after the duplicate check), before any shape (§4.9 "Algorithm checks" step 0); a
+/// suspended account's push is held `suspended` before it, so this one passes those. An account is
+/// sealed once a root is applied ([`World::keys`]); then it needs `seal1`.
+fn g1_seal_gate(w: &World, s: &Subject, trace: &mut Vec<TraceStep>) -> Result<(), (&'static str, String)> {
+    let Principal::Device { caps, .. } = &s.principal else { return Ok(()) };
+    if w.accounts.get(&s.account).is_some_and(|a| a.suspended) {
+        return Ok(());
+    }
+    let needs: Vec<&str> = if w.keys.sealed(&s.account) { vec![crate::sync::CAP_SEAL1] } else { Vec::new() };
+    if !crate::sync::gates_met(caps, &needs) {
+        return record_write_fail(
+            trace,
+            Gate::G1Standing,
+            "seal_gate",
+            "upgrade_required",
+            crate::sync::UPGRADE_REQUIRED_TEXT.into(),
+        );
+    }
+    Ok(())
+}
+
+/// The device that wrote `op`: the session's live, the op's own in a restore replay (as the server
+/// stamps and keeps it).
+fn writing_device(s: &Subject, op: &Op, preserved: bool) -> String {
+    let session = match &s.principal {
+        Principal::Device { device_id, .. } => device_id.clone(),
+        Principal::ServerDevice => SERVER_DEVICE.to_string(),
+        Principal::Token { .. } => "token:".to_string(),
+    };
+    if preserved { op.device_id.clone().unwrap_or(session) } else { session }
+}
+
+/// **G5, key records** (E2a, ENCRYPTION §4.8): the record against the account's applied state —
+/// the server's `keys::against`, the same core function over [`World::keys`]. Both modes ask it; a
+/// replay asks less of registrations a restore may have lost (`keys::records::Push::replay`).
+fn g5_keys(
+    w: &World,
+    s: &Subject,
+    author: &str,
+    op: &Op,
+    preserved: bool,
+    trace: &mut Vec<TraceStep>,
+) -> Result<(), (&'static str, String)> {
+    if !crate::keys::records::is_key_record(&op.kind) {
+        return Ok(());
+    }
+    let writer = writing_device(s, op, preserved);
+    let push = crate::keys::records::Push { account: author, device: &writer, replay: preserved };
+    match crate::keys::records::against(&op.kind, &op.payload, push, &w.keys) {
+        Ok(()) => Ok(()),
+        Err(r) => record_write_fail(trace, Gate::G5Ownership, "key_against", r.code, r.message),
+    }
+}
+
 fn record_write_fail(
     trace: &mut Vec<TraceStep>,
     gate: Gate,
@@ -2013,10 +2430,9 @@ fn check_front_write_ownership(w: &World, author: &str, op: &Op) -> Option<Strin
         let foreign = match st {
             SubjectType::Member => w.members.get(sid).is_some_and(|m| m.account_id != author),
             SubjectType::Group => w.member_groups.get(sid).is_some_and(|g| g.account_id != author),
-            SubjectType::State => w
-                .entity_first_scope
-                .get(&("custom_state".into(), sid.to_string()))
-                .is_some_and(|sc| sc != &format!("account:{author}")),
+            SubjectType::State => {
+                w.first_scope("custom_state", sid).is_some_and(|sc| sc != format!("account:{author}"))
+            }
         };
         if foreign {
             return Some("front subjects belong to the owning account".into());
@@ -2027,21 +2443,38 @@ fn check_front_write_ownership(w: &World, author: &str, op: &Op) -> Option<Strin
 
 fn check_foreign_scope(w: &World, op: &Op) -> Option<String> {
     let Known::Yes(spec) = op::validate(op).ok()? else { return None };
+    // A follower's prefs live in the *follower's* scope (D-066), not the follow's first scope
+    // (the target's account). Check that scope matches the follow's `follower_account_id` when
+    // known, through the single `op::follow_prefs_scope_ok` choke point (D-443).
+    if op.kind == "follow.set_prefs" {
+        let id = op.entity()?;
+        let follower =
+            w.follows.get(id).map(|f| f.follower_account_id.as_str()).filter(|f| !f.is_empty()).or_else(|| {
+                w.entity_ops.get(&("follow".to_string(), id.to_string())).and_then(|ops| {
+                    ops.iter().find(|o| o.kind == "follow.request").and_then(|o| {
+                        o.payload
+                            .get("follower_account_id")
+                            .and_then(Value::as_str)
+                            .or(o.account_id.as_deref())
+                            .or_else(|| o.scope.strip_prefix("account:"))
+                            .filter(|f| !f.is_empty())
+                    })
+                })
+            });
+        return follower
+            .filter(|f| !op::follow_prefs_scope_ok(&op.scope, f))
+            .map(|_| "that follow belongs to another account".to_string());
+    }
+    let table = op::home_table(spec)?;
     if matches!(op.kind.as_str(), "account.set" | "system.set") {
         return (op.scope.strip_prefix("account:") != op.entity())
-            .then(|| format!("{} belongs to another account", spec.table));
-    }
-    // A vote or nudge names its poll, and each lives in its voter's own account (D-086): the same
-    // poll id in another account's scope is every voter's, never a first-scope collision (the
-    // server's `home_table` has no row for them either; review r2 finding 2).
-    if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge") {
-        return None;
+            .then(|| format!("that {table} belongs to another account"));
     }
     let id = op.entity()?;
-    let existing_scope = w.entity_first_scope.get(&(spec.table.to_string(), id.to_string()))?;
-    if existing_scope != &op.scope {
+    let existing_scope = w.first_scope(table, id)?;
+    if existing_scope != op.scope {
         let whose = if op.scope.starts_with("space:") { "is in another space" } else { "belongs to another account" };
-        return Some(format!("{} {whose}", spec.table));
+        return Some(format!("that {table} {whose}"));
     }
     None
 }
@@ -2065,15 +2498,36 @@ fn check_foreign_space(w: &World, op: &Op, space: &str) -> Option<&'static str> 
             .flatten()
             .is_some_and(|s| s != space)
     };
-    if k == "channel.create"
-        && (p.get("space_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty() && s != space)
-            || check_msg(p.get("parent_message_id").and_then(Value::as_str)))
-    {
-        return Some(if p.get("space_id").and_then(Value::as_str).is_some_and(|s| s != space) {
-            "channel"
-        } else {
-            "message"
-        });
+    if k == "channel.create" {
+        if p.get("space_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty() && s != space) {
+            return Some("channel");
+        }
+        if let Some(id) = op.entity()
+            && let Some(ch) = w.channels.get(id)
+        {
+            if ch.space_id.as_deref().is_some_and(|home| home != space) {
+                return Some("channel");
+            }
+            // Match `perms::foreign_space` (StandingSite::ForeignSpace): all four create-only
+            // structural fields on an existing channel are immutable in both Live and Replay, while
+            // matching repeated creates remain valid.
+            for (key, before) in [
+                ("space_id", ch.space_id.as_deref()),
+                ("kind", ch.kind.as_deref()),
+                ("parent_message_id", ch.parent_message_id.as_deref()),
+                ("special", ch.special.as_deref()),
+            ] {
+                if let Some(after) = p.get(key)
+                    && after.as_str() != before
+                {
+                    return Some("channel (its structural fields are create-only)");
+                }
+            }
+        }
+        if check_msg(p.get("parent_message_id").and_then(Value::as_str)) {
+            return Some("message");
+        }
+        return None;
     }
     if k.starts_with("channel.") && check_ch(op.entity()) {
         return Some("channel");
@@ -2148,7 +2602,16 @@ fn check_account_entity_refs(w: &World, author: &str, op: &Op) -> Option<String>
                 return Some("that member belongs to another account".into());
             }
         }
-        "message.send" | "message.forward" | "post.create" => {
+        // a relationship's type is one of the author's own (D-119; the server's
+        // `ingest::foreign_reference`, review r9 medium 3)
+        "relationship.set" => {
+            if let Some(t) = p("type_id")
+                && w.relationship_types.get(t).is_some_and(|owner| owner != author)
+            {
+                return Some("that relationship type belongs to another account".into());
+            }
+        }
+        "message.send" | "message.edit" | "message.forward" | "post.create" | "post.edit" => {
             for aid in
                 op.payload.get("attachments").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
             {
@@ -2211,26 +2674,27 @@ fn check_foreign_speaker(w: &World, author: &str, op: &Op) -> Option<String> {
     None
 }
 
-fn check_relationship_target(w: &World, author: &str, op: &Op) -> bool {
+fn check_relationship_target(w: &World, author: &str, op: &Op) -> Option<String> {
     if op.kind != "relationship.set" {
-        return true;
+        return None;
     }
     if let Some(from) = op.payload.get("from_member_id").and_then(Value::as_str)
         && w.members.get(from).is_some_and(|m| m.account_id != author)
     {
-        return false;
+        // the server's `ingest::foreign_reference` wording, so the two answer text-identically
+        return Some("that member belongs to another account".into());
     }
     let existing = op.entity().and_then(|id| w.relationships.get(id)).filter(|r| r.account_id == author);
     if !op.payload.as_object().is_some_and(|p| p.contains_key("to_kind") || p.contains_key("to_id")) {
-        return true;
+        return None;
     }
     let to_kind =
         op.payload.get("to_kind").and_then(Value::as_str).or_else(|| existing.and_then(|r| r.to_kind.as_deref()));
     if to_kind == Some("external") {
-        return true;
+        return None;
     }
     let to_id = op.payload.get("to_id").and_then(Value::as_str).or_else(|| existing.and_then(|r| r.to_id.as_deref()));
-    let Some(tid) = to_id else { return false };
+    let Some(tid) = to_id else { return Some("relationship target unavailable".into()) };
     let member_id = match to_kind {
         Some("member") => Some(tid.to_string()),
         Some("account") => w.accounts.get(tid).filter(|a| a.kind == "person").and_then(|_| {
@@ -2238,13 +2702,23 @@ fn check_relationship_target(w: &World, author: &str, op: &Op) -> bool {
         }),
         _ => None,
     };
-    member_id.and_then(|mid| w.members.get(&mid)).is_some_and(|m| member_profile_open(w, author, m))
+    if member_id.and_then(|mid| w.members.get(&mid)).is_some_and(|m| member_profile_open(w, author, m)) {
+        None
+    } else {
+        Some("relationship target unavailable".into())
+    }
 }
 
 fn check_handle_conflict(w: &World, author: &str, op: &Op) -> Option<String> {
     if op.kind == "account.set"
-        && let Some(raw) = op.payload.get("handle").and_then(Value::as_str)
+        && let Some(given) = op.payload.get("handle").filter(|h| !h.is_null())
     {
+        // the server's `handles::refused` shape rule (`handles::valid_claim`, any non-null value
+        // that is not a valid claim), so a preserved invalid claim is refused in a replay too
+        // (review r9 medium 3; G0 stands in both modes)
+        let Some(raw) = given.as_str().filter(|h| handles::valid_claim(h)) else {
+            return Some(handles::INVALID_CLAIM.into());
+        };
         let h = handles::normalize_claim(raw);
         let taken_by_acc = w.accounts.values().any(|a| a.id != author && a.handle.as_deref() == Some(h.as_str()));
         let taken_by_mem = w.members.values().any(|m| !m.deleted && m.handles.iter().any(|c| c == &h));
@@ -2545,6 +3019,14 @@ pub(crate) fn can_space_perm(w: &World, account: &str, sp: &SpaceRecord, perm: &
 /// keeps: its author, receive time and `{"mode": ...}`-only visibility. An account that could read
 /// the purged message keeps the thread's structure for reading; everything else fails closed. A
 /// legacy bare `{"purged":true}` tombstone has no visibility and is never public.
+/// Search's clear-chat cutoff on an **erased** hop (`chat_hidden:<channel>`, D-097; 1a review r4
+/// medium): a purged parent at or before the reader's cutoff for the channel it lived in hides the
+/// descendant, the same rule the server's `search_view` applies to a live ancestor and to a purged
+/// parent's occurrence time. A tombstone that kept no occurrence time fails open, as before.
+fn erased_not_cleared(w: &World, account: &str, er: &ErasedRecord, channel: Option<&str>) -> bool {
+    let (Some(ch), Some(at)) = (channel, er.occurred_at) else { return true };
+    w.clear_cutoff(account, ch).is_none_or(|cut| at > cut)
+}
 fn erased_ancestor_ok(w: &World, s: &Subject, space: &SpaceRecord, root: &ChannelRecord, er: &ErasedRecord) -> bool {
     let acct = s.account.as_str();
     let is_author = er.account_id.as_deref() == Some(acct);

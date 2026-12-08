@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"oaGhoaGhoaGhoaGh\",\"w\":[[\"EREREREREREREREREREREQ\",\"RERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERE\"]]}"
+  ],
+  "description": "an envelope with both k and w is malformed",
+  "expect": {
+    "error": true,
+    "message": "bad_envelope"
+  },
+  "fn": "seal_envelope_check"
+}

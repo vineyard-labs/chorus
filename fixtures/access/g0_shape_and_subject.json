@@ -553,7 +553,7 @@
       "decision": {
         "status": "deny",
         "code": "forbidden",
-        "text": "member belongs to another account",
+        "text": "that member belongs to another account",
         "unknown": false
       },
       "decided_by": "G0Shape"

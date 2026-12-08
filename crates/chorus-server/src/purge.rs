@@ -90,8 +90,9 @@ fn blobs_of(conn: &Connection, ids: &[String]) -> anyhow::Result<BTreeSet<String
 /// [`crate::blobs::destination_may_go`]). The check and the delete are one IMMEDIATE transaction, so
 /// an upload that settles between them is either seen by the check or waits for it (D1 round 7
 /// finding 3); the caller holds the upload/purge lock, so the unlink cannot race a rename onto the
-/// same file either.
-pub(crate) fn drop_unused_blob(
+/// same file either. Backup copies of the bytes stay in the snapshots taken before the purge until
+/// rotation removes them (OPS §4, D-515).
+fn decide_live_blob(
     cfg: &Config,
     conn: &Connection,
     hash: &str,
@@ -145,6 +146,17 @@ pub(crate) fn drop_unused_blob(
     Ok(true)
 }
 
+#[cfg(test)]
+pub(crate) fn drop_unused_blob(
+    cfg: &Config,
+    conn: &Connection,
+    hash: &str,
+    going: &[String],
+    named: &mut Option<std::collections::HashSet<String>>,
+) -> anyhow::Result<bool> {
+    decide_live_blob(cfg, conn, hash, going, named)
+}
+
 /// Refuse to erase an admin account (the owner's): a mistyped id must not take it.
 pub fn check(conn: &Connection, target: &Target) -> anyhow::Result<()> {
     if let Target::Account(id) = target {
@@ -160,7 +172,7 @@ pub fn check(conn: &Connection, target: &Target) -> anyhow::Result<()> {
 }
 
 /// `server_meta` key set while a committed purge's database file may still hold erased bytes
-/// (free pages, the WAL); cleared once [`scrub`] has rewritten it.
+/// (free pages, the WAL). New markers carry the purge generation, distinct from the legacy "1".
 const SCRUB: &str = "purge_scrub";
 
 /// `server_meta` key holding what a committed purge still has to do outside the database
@@ -213,7 +225,7 @@ pub fn crashes_after(n: usize) {
 
 /// Every step a test can stop after (1: the commit, then one per stage of [`finish_pending`]). There
 /// is no step 6: the last durable thing is the scrub, whose own key is retried, so the pending key
-/// is gone by then (round 3 finding 4).
+/// is gone by then.
 pub const CRASH_STEPS: &[usize] = &[1, 2, 3, 4, 5];
 
 fn step(n: usize) -> anyhow::Result<()> {
@@ -287,6 +299,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
     let (ids, pending) = {
         // chosen under the write lock, so nothing arriving meanwhile is missed
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        anyhow::ensure!(!pending(&tx)?, "another purge is still finishing; retry after it clears");
         let ids = ops_for(&tx, target)?;
         if ids.is_empty() && account.is_none() {
             return Ok(ids);
@@ -314,7 +327,9 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         data_locations::erase_rows(&tx, target.kind(), account, PURGED)?;
         data_locations::clear_statistics(&tx)?;
         // a nightly backup that overlapped this purge can tell its copy predates it (M1)
-        let generation: i64 = crate::db::meta(&tx, "purge_generation")?.and_then(|v| v.parse().ok()).unwrap_or(0) + 1;
+        let generation = crate::backup::generation(&tx)?
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("purge generation exhausted"))?;
         crate::db::set_meta(&tx, "purge_generation", &generation.to_string())?;
         // ACCESS-0 (D-448): the rebuild below rotates it too; naming it here keeps every purge path
         // (a rebuild, an interrupted run finished later) starting a fresh identity cache generation.
@@ -346,7 +361,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
             exports_done: false,
         };
         crate::db::set_meta(&tx, PENDING, &serde_json::to_string(&pending)?)?;
-        crate::db::set_meta(&tx, SCRUB, "1")?;
+        crate::db::set_meta(&tx, SCRUB, &format!("generation:{generation}"))?;
         // Everything the uploads could own is recorded: uploads may go on again while the
         // projections rebuild (round 6, Opus 3). They still wait on the transaction's write lock.
         drop(purge_guard);
@@ -365,14 +380,20 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
 /// Every step is idempotent, so a run that stops in the middle is finished by the next one; the
 /// key goes last. `None` when there was nothing pending.
 pub fn finish_pending(cfg: &Config, conn: &Connection) -> anyhow::Result<Option<Pending>> {
-    let Some(pending) = read_pending(conn)? else { return Ok(None) };
-    tracing::warn!(
-        asked = %pending.asked,
-        ops = pending.ids.len(),
-        "finishing a purge that an earlier run could not complete"
-    );
-    finish_recorded(cfg, conn, &pending)?;
-    Ok(Some(pending))
+    let recorded = read_pending(conn)?;
+    let finished = match recorded {
+        Some(pending) => {
+            tracing::warn!(
+                asked = %pending.asked,
+                ops = pending.ids.len(),
+                "finishing a purge that an earlier run could not complete"
+            );
+            finish_recorded(cfg, conn, &pending)?;
+            Some(pending)
+        }
+        None => None,
+    };
+    Ok(finished)
 }
 
 /// Write the pending record after a phase, so a retry starts from what is left (round 3 finding 4).
@@ -381,15 +402,24 @@ fn save_pending(conn: &Connection, pending: &Pending) -> anyhow::Result<()> {
 }
 
 /// [`finish_pending`]'s steps for one recorded purge, in the order a crash shrinks:
-/// (1) the export bundles and CLI exports of the authors (D-458), (2) the target's upload part
-/// files, (3) the stored files nothing needs any more, (4) the audit line, (5) the scrub.
+/// (1) the export bundles and CLI exports of
+/// the authors (D-458), (2) the target's upload part files, (3) the stored files nothing needs any
+/// more, (4) the audit line, (5) the scrub.
 ///
 /// Each finished phase is cleared from [`PENDING`] before the next one starts, and the key is
-/// deleted before the scrub: a retried step must never run again against files that arrived after
-/// the purge (a survivor's new upload of the same bytes, a new CLI export), and `purge_scrub` is
-/// its own durable key that [`finish_if_pending`] retries (round 3 finding 4).
+/// deleted before the scrub. A retried step must never run again against files that arrived after the purge (a survivor's new upload of
+/// the same bytes, a new CLI export). `purge_scrub` is its own durable key that [`finish_if_pending`]
+/// retries (round 3 finding 4). One finisher runs at a time ([`crate::blobs::PurgeFinishGuard`],
+/// held until the key is deleted); the upload lock is taken only for a file phase with files.
 fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyhow::Result<()> {
-    let mut pending = recorded.clone();
+    // One finisher at a time: a second one re-reads the record and finds it gone or advanced, so it
+    // never replays a phase another one finished. Its own lock, never the upload lock, so a purge
+    // with no file work does not wait for an upload in flight.
+    let finisher = crate::blobs::PurgeFinishGuard::exclusive(cfg)?;
+    let claimed = read_pending(conn)?.filter(|current| current.run == recorded.run);
+    let Some(mut pending) = claimed else {
+        return Ok(());
+    };
     if !pending.exports_done {
         data_locations::erase_files(cfg, conn, &pending.authors)?;
         pending.exports_done = true;
@@ -400,15 +430,17 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     // upload/purge lock (round 5, Astra #4/#5) for every target kind: no upload can start, write
     // a part or rename onto the destination while the one rule and the unlinks run (D1 round 7
     // finding 3). It is taken after the commit - the projections are already rebuilt inside the
-    // transaction - and released before the scrub, so it never spans either.
-    // every hash a live op still names, one pass over the log: the rule below reads this set per
-    // candidate instead of scanning the whole log once per file (D1 round 7 finding 9)
-    let mut named: Option<std::collections::HashSet<String>> = None;
+    // transaction - only when there are files to re-check, and released before the audit line, so
+    // it never spans the scrub, and a purge with no file work never waits for an upload (round 6,
+    // Opus 3).
     let file_guard = if pending.uploads.is_empty() && pending.blobs.is_empty() {
         None
     } else {
         Some(crate::blobs::UploadPurgeGuard::exclusive(cfg)?)
     };
+    // every hash a live op still names, one pass over the log: the rule below reads this set per
+    // candidate instead of scanning the whole log once per file (D1 round 7 finding 9)
+    let mut named: Option<std::collections::HashSet<String>> = None;
     // Each upload entry is dropped from `pending.uploads` before the next, like `pending.blobs`
     // below: an error on a later entry must not replay an earlier one whose part was already
     // unlinked (round 5 finding 5).
@@ -421,9 +453,10 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
             if name == hash {
                 // the shared destination is a stored file: the one "who still needs these bytes"
                 // rule decides, never this loop (D-456)
-                if drop_unused_blob(cfg, conn, &hash, &pending.authors, &mut named)? {
+                if decide_live_blob(cfg, conn, &hash, &pending.authors, &mut named)? {
                     pending.deleted.push(hash.clone());
                 }
+                pending.blobs.retain(|x| x != &hash);
                 crate::blobs::cleanup_done(conn, &hash, &account, &file)?;
             } else {
                 match std::fs::remove_file(&file) {
@@ -446,7 +479,7 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     // Each hash is dropped and forgotten from `pending.blobs` before the next: an error on a later
     // hash must not replay an earlier one onto a survivor's post-purge re-upload (round 4 finding 9a).
     while let Some(h) = pending.blobs.first().cloned() {
-        if drop_unused_blob(cfg, conn, &h, &pending.authors, &mut named)? {
+        if decide_live_blob(cfg, conn, &h, &pending.authors, &mut named)? {
             pending.deleted.push(h.clone());
         }
         pending.blobs.retain(|x| x != &h);
@@ -461,7 +494,12 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     // from what is left to do, can never replay over a survivor's new upload or export (round 3
     // finding 4).
     conn.execute("DELETE FROM server_meta WHERE key = ?1", [PENDING])?;
-    scrub(cfg, conn)?;
+    drop(finisher);
+    // only when a scrub is still owed (a retry that found the work already scrubbed does not VACUUM
+    // the database again)
+    if let Some(marker) = ready_scrub_marker(conn)? {
+        scrub_database(cfg, conn, Some(&marker))?;
+    }
     Ok(())
 }
 
@@ -535,11 +573,34 @@ static SCRUB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[doc(hidden)]
 pub static SCRUB_TEMP_STORE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_VACUUM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Capture the scrub marker and the absence of file work in one snapshot. The file phase can
+/// still delete rows, so only a scrub starting after that phase may clear this marker.
+fn ready_scrub_marker(conn: &Connection) -> anyhow::Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM server_meta WHERE key = ?1
+             AND NOT EXISTS (SELECT 1 FROM server_meta WHERE key = ?2)",
+            params![SCRUB, PENDING],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// Rewrite the database file whole (`VACUUM`) and fold its WAL back in and empty it, so the
 /// bytes of what a purge erased are in no free page, no freed cell and no old WAL frame (D-457).
 /// Measured cost: docs/NOTES.md "Purge scrub". False when a reader kept old pages in use for
 /// longer than it waits; the key stays set and the server's next start scrubs again.
 pub fn scrub(cfg: &Config, conn: &Connection) -> anyhow::Result<bool> {
+    let marker = ready_scrub_marker(conn)?;
+    scrub_database(cfg, conn, marker.as_deref())
+}
+
+fn scrub_database(cfg: &Config, conn: &Connection, marker: Option<&str>) -> anyhow::Result<bool> {
     // The VACUUM builds the new file in a temporary database: on disk, never in RAM (D-462), and
     // it needs about the database's own size free. Both were the OOM kill that left a purge
     // half-done and then stopped the server from starting (round 2 H3).
@@ -569,12 +630,20 @@ pub fn scrub(cfg: &Config, conn: &Connection) -> anyhow::Result<bool> {
             std::sync::atomic::Ordering::Relaxed,
         );
         conn.execute_batch("VACUUM")?;
+        #[cfg(test)]
+        if let Some(after_vacuum) = AFTER_VACUUM.with(std::cell::RefCell::take) {
+            after_vacuum();
+        }
         let started = std::time::Instant::now();
         loop {
             let (busy, log, done): (i64, i64, i64) =
                 conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             if busy == 0 && log == done {
-                conn.execute("DELETE FROM server_meta WHERE key = ?1", [SCRUB])?;
+                // A later purge can commit after VACUUM and have its WAL checkpointed here.
+                // Compare and delete in one SQLite write so its marker survives either way.
+                if let Some(marker) = marker {
+                    conn.execute("DELETE FROM server_meta WHERE key = ?1 AND value = ?2", params![SCRUB, marker])?;
+                }
                 return Ok(true);
             }
             if started.elapsed() > std::time::Duration::from_secs(30) {
@@ -604,23 +673,22 @@ pub fn scrub(cfg: &Config, conn: &Connection) -> anyhow::Result<bool> {
 /// here is logged and left for the next attempt: it must never keep the server from starting
 /// (round 2 H3 - a systemd restart loop over a nearly full disk is not an answer).
 pub fn finish_if_pending(cfg: &Config, conn: &Connection) {
-    let outcome = if pending(conn).unwrap_or(false) {
-        tracing::warn!(
-            "finishing a purge that a stop, a crash or a failure cut short after its commit (this may rewrite the whole database)"
-        );
-        finish_pending(cfg, conn).map(|_| ())
-    } else {
-        match crate::db::meta(conn, SCRUB) {
-            Ok(Some(_)) => {
-                tracing::warn!(
-                    "finishing a purge's scrub of the database file (VACUUM: this rewrites the whole database and can take a minute per GB)"
-                );
-                scrub(cfg, conn).map(|_| ())
-            }
-            Ok(None) => Ok(()),
-            Err(e) => Err(e),
+    let outcome = (|| -> anyhow::Result<()> {
+        if pending(conn)? {
+            tracing::warn!(
+                "finishing a purge that a stop, a crash or a failure cut short after its commit (this may rewrite the whole database)"
+            );
+            finish_pending(cfg, conn)?;
+            return Ok(());
         }
-    };
+        if let Some(marker) = ready_scrub_marker(conn)? {
+            tracing::warn!(
+                "finishing a purge's scrub of the database file (VACUUM: this rewrites the whole database and can take a minute per GB)"
+            );
+            scrub_database(cfg, conn, Some(&marker))?;
+        }
+        Ok(())
+    })();
     match outcome {
         Ok(()) => {
             let _ = crate::db::set_meta(conn, "purge_last_error", "");
@@ -646,4 +714,143 @@ pub fn state(conn: &Connection) -> anyhow::Result<Value> {
         })),
         "last_error": crate::db::meta(conn, "purge_last_error")?.filter(|e| !e.is_empty()),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn data_dir(name: &str) -> (TempDir, Config) {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-{name}-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        (dir, cfg)
+    }
+
+    /// Finish `record` on another thread and its own connection, as a second process would.
+    fn finish_elsewhere(
+        cfg: &Config,
+        record: Pending,
+        contended: Option<std::sync::mpsc::Sender<()>>,
+    ) -> std::sync::mpsc::Receiver<anyhow::Result<()>> {
+        let (done, finished) = std::sync::mpsc::channel();
+        let cfg = cfg.clone();
+        std::thread::spawn(move || {
+            let conn = crate::db::open(&cfg.db_path()).unwrap();
+            crate::blobs::PURGE_FINISH_CONTENDED.with(|probe| probe.set(contended));
+            done.send(finish_recorded(&cfg, &conn, &record)).unwrap();
+        });
+        finished
+    }
+
+    /// Two finishers of one record are serialized by their own lock, and the one that comes second
+    /// re-reads the record: once the first has cleared it, no phase runs again (no second audit line).
+    #[test]
+    fn a_second_finisher_does_not_replay_a_cleared_record() {
+        let (_dir, cfg) = data_dir("purge-two-finishers");
+        let conn = crate::db::open(&cfg.db_path()).unwrap();
+        let stale = Pending {
+            run: "first".into(),
+            blobs: vec![format!("{:064x}", 1u32)],
+            deleted: vec![format!("{:064x}", 2u32)],
+            exports_done: true,
+            ..Pending::default()
+        };
+        save_pending(&conn, &stale).unwrap();
+
+        // The first finisher is mid-way: it holds the finisher lock. The second, holding the same
+        // record, waits for it.
+        let first = crate::blobs::PurgeFinishGuard::exclusive(&cfg).unwrap();
+        let (contended, probe) = std::sync::mpsc::channel();
+        let second = finish_elsewhere(&cfg, stale, Some(contended));
+        probe
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the second finisher's lock attempt must contend with the first");
+        // The first finishes: the record is gone.
+        conn.execute("DELETE FROM server_meta WHERE key = ?1", [PENDING]).unwrap();
+        drop(first);
+
+        second.recv_timeout(std::time::Duration::from_secs(30)).expect("the second finisher proceeds").unwrap();
+        assert!(!cfg.server.data_dir.join("purge.log").exists(), "the cleared record's phases did not run again");
+    }
+
+    /// The finisher lock is not the upload lock: a record with no file work is finished while an
+    /// upload holds the shared upload lock.
+    #[test]
+    fn a_finisher_with_no_file_work_does_not_wait_for_an_upload() {
+        let (_dir, cfg) = data_dir("purge-finish-no-files");
+        let conn = crate::db::open(&cfg.db_path()).unwrap();
+        let deleted = format!("{:064x}", 3u32);
+        let record = Pending { run: "only".into(), deleted: vec![deleted], exports_done: true, ..Pending::default() };
+        save_pending(&conn, &record).unwrap();
+
+        let _upload = crate::blobs::UploadPurgeGuard::shared(&cfg).unwrap();
+        finish_elsewhere(&cfg, record, None)
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("a finisher with no file work must not wait for an upload's lock")
+            .unwrap();
+        assert!(!pending(&conn).unwrap(), "the record is finished");
+    }
+
+    #[test]
+    fn a_scrub_leaves_a_purge_committed_after_vacuum_for_recovery() {
+        const ERASED: &str = "the second purge's private text";
+        let (_dir, cfg) = data_dir("purge-scrub-race");
+        let mut first = crate::db::open(&cfg.db_path()).unwrap();
+        for (id, text) in [("first", "first purged text"), ("second", ERASED), ("keep", "keep this text")] {
+            first
+                .execute(
+                    "INSERT INTO op(id,scope,kind,payload,hlc,account_id,device_id,occurred_at,device_at,
+                                    tz_offset_min,received_at)
+                     VALUES (?1,'account:owner','noop',?2,'0:0:0','owner','owner',0,0,0,0)",
+                    params![id, json!({"text": text.repeat(512)}).to_string()],
+                )
+                .unwrap();
+        }
+        let other_cfg = cfg.clone();
+        AFTER_VACUUM.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                let mut second = crate::db::open(&other_cfg.db_path()).unwrap();
+                second.execute_batch("PRAGMA secure_delete = OFF").unwrap();
+                crashes_after(1);
+                let err = run(&other_cfg, &mut second, &Target::Op("second".into()), "second").unwrap_err();
+                assert_eq!(err.to_string(), "purge test: stopped after step 1");
+                assert_eq!(crate::db::meta(&second, SCRUB).unwrap().as_deref(), Some("generation:2"));
+                assert!(ready_scrub_marker(&second).unwrap().is_none(), "the second file phase is still pending");
+            })));
+        });
+        run(&cfg, &mut first, &Target::Op("first".into()), "first").unwrap();
+        assert_eq!(crate::db::meta(&first, SCRUB).unwrap().as_deref(), Some("generation:2"));
+        let db_path = cfg.db_path();
+        let has_erased_bytes = |bytes: &[u8]| bytes.windows(ERASED.len()).any(|window| window == ERASED.as_bytes());
+        assert!(
+            has_erased_bytes(&std::fs::read(&db_path).unwrap()),
+            "the first scrub checkpointed the second purge without scrubbing it"
+        );
+        drop(first);
+
+        let recovery = crate::db::open(&db_path).unwrap();
+        finish_if_pending(&cfg, &recovery);
+        assert!(!pending(&recovery).unwrap());
+        assert!(crate::db::meta(&recovery, SCRUB).unwrap().is_none());
+        assert!(!has_erased_bytes(&std::fs::read(&db_path).unwrap()));
+        let wal = db_path.with_extension("db-wal");
+        if wal.try_exists().unwrap() {
+            assert!(!has_erased_bytes(&std::fs::read(wal).unwrap()));
+        }
+        let kept: String =
+            recovery.query_row("SELECT payload FROM op WHERE id = 'keep'", [], |row| row.get(0)).unwrap();
+        assert_eq!(kept, json!({"text": "keep this text".repeat(512)}).to_string());
+    }
 }

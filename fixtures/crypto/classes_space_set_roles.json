@@ -1,0 +1,21 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"spc_lanterns\",\"kind\":\"space.set_roles\",\"payload\":{\"roles\":[{\"color\":\"#335577\",\"id\":\"mod\",\"name\":\"Moderator\",\"perms\":[\"view\",\"send\"]}]},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic space.set_roles op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "roles.mod.color",
+      "roles.mod.id",
+      "roles.mod.perms"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "roles.mod.name",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

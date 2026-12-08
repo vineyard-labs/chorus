@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMQAACmFjY291bnQ6YTEAB21lc3NhZ2UAAm0xAAR0ZXh0AAQAB2FjY291bnQABCJhMSIACmNoYW5uZWxfaWQABCJjMSIAB2F1dGhvcnMABlsiYTEiXQALYXR0YWNobWVudHMAAltd\",\"envelope\":{\"$s\":1,\"c\":\"l39Krw-m4IkFzWHw7iGtlXc-zpUDvOjT3vkT8L804TzG8o2c2FcdAz5R95rKdni1\",\"n\":\"oaGhoaGhoaGhoaGh\",\"w\":[[\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"sbGxsbGxsbGxsbGxUlCcRhuVybRtLaLMrNwOCb-xE6sIJLOhtjiOfdPfNo6EN6jq6lLLHn62pfJtQWHR\"],[\"Ep8iwQW6TeWFmBzL2jsBVg\",\"srKysrKysrKysrKyTctFbl_sUIUdBRB9AFL3ta0EX5bVBK9rmZ0iLFFev79rQRLevvJ46AyFRL3jewyK\"]]},\"keys\":[\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\"]}"
+  ],
+  "description": "opening a w envelope with its second audience key",
+  "expect": "shared",
+  "fn": "seal_open"
+}

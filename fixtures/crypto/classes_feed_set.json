@@ -1,0 +1,65 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"fed_vents\",\"kind\":\"feed.set\",\"payload\":{\"description\":\"Tagged vents.\",\"name\":\"Vents\",\"query\":\"tag:vent or mood:tired\",\"query_ast\":{\"args\":[{\"op\":\"tag\",\"value\":\"vent\"},{\"arg\":{\"op\":\"mood\",\"value\":\"tired\"},\"op\":\"not\"},{\"args\":[{\"from\":{\"name\":\"kai\",\"type\":\"name\"},\"op\":\"from\"},{\"from\":{\"name\":\"close friends\",\"type\":\"list\"},\"op\":\"from\"},{\"op\":\"kind\",\"value\":\"entry\"},{\"op\":\"has\",\"value\":\"image\"},{\"at\":{\"ms\":2592000000,\"type\":\"ago\"},\"op\":\"since\"}],\"op\":\"and\"}],\"op\":\"or\"},\"visibility\":{\"mode\":\"private\"}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic feed.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "query_ast.args.0.op",
+      "query_ast.args.1.arg.op",
+      "query_ast.args.1.op",
+      "query_ast.args.2.args.0.from.type",
+      "query_ast.args.2.args.0.op",
+      "query_ast.args.2.args.1.from.type",
+      "query_ast.args.2.args.1.op",
+      "query_ast.args.2.args.2.op",
+      "query_ast.args.2.args.2.value",
+      "query_ast.args.2.args.3.op",
+      "query_ast.args.2.args.3.value",
+      "query_ast.args.2.args.4.at.ms",
+      "query_ast.args.2.args.4.at.type",
+      "query_ast.args.2.args.4.op",
+      "query_ast.args.2.op",
+      "query_ast.op",
+      "visibility"
+    ],
+    "sealed": [
+      {
+        "field": "visibility",
+        "path": "description",
+        "rule": "audience"
+      },
+      {
+        "field": "visibility",
+        "path": "name",
+        "rule": "audience"
+      },
+      {
+        "field": "visibility",
+        "path": "query",
+        "rule": "audience"
+      },
+      {
+        "field": "visibility",
+        "path": "query_ast.args.0.value",
+        "rule": "audience"
+      },
+      {
+        "field": "visibility",
+        "path": "query_ast.args.1.arg.value",
+        "rule": "audience"
+      },
+      {
+        "field": "visibility",
+        "path": "query_ast.args.2.args.0.from.name",
+        "rule": "audience"
+      },
+      {
+        "field": "visibility",
+        "path": "query_ast.args.2.args.1.from.name",
+        "rule": "audience"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

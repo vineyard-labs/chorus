@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"device_id\":\"dev_new\",\"seal_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg\"}"
+  ],
+  "description": "the text seal_sig signs: chorus-seal-key, the device id and the seal key, no frame (ENCRYPTION 4.1)",
+  "expect": "chorus-seal-key\ndev_new\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg",
+  "fn": "seal_seal_sig_input"
+}

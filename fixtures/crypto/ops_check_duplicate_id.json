@@ -1,0 +1,16 @@
+{
+  "args": [
+    "{\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"poll\":{\"multiple\":false,\"options\":[{\"id\":\"opt_b\",\"text\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"n\":\"AAAAAAAAAAAAAAAA\"}},{\"id\":\"opt_b\",\"text\":\"ATTACKER PLAINTEXT\"}],\"question\":\"Lunch?\"},\"text\":\"hi\"}}"
+  ],
+  "description": "an op whose poll has two elements with one id is refused at ingest (bad_input): the server never validates one element twice and passes the other in the clear (ENCRYPTION 2.1, 8.2)",
+  "expect": {
+    "failures": [
+      [
+        "",
+        "bad_input"
+      ]
+    ],
+    "ok": false
+  },
+  "fn": "seal_op_check"
+}

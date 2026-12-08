@@ -4,6 +4,8 @@ import { mount } from 'svelte';
 import App from './App.svelte';
 import { loadCore } from './lib/core';
 import { sync } from './lib/sync/client';
+import { onStorageWait } from './lib/sync/persist';
+import { RESTORING_TEXT, STORAGE_BLOCKED_TEXT } from './lib/notices';
 
 import { pathTarget } from './lib/share-links';
 import { watchUpdates } from './lib/updates.svelte';
@@ -19,7 +21,30 @@ if (shared) {
 }
 
 await loadCore();
-await sync.start();
+/** A note shown before the app opens. */
+const note = (text: string): HTMLParagraphElement => {
+  const p = document.createElement('p');
+  p.setAttribute('role', 'alert');
+  p.style.cssText = 'margin: 2rem auto; max-width: 32rem; padding: 0 1rem; font: 16px/1.5 system-ui, sans-serif;';
+  p.textContent = text;
+  return p;
+};
+// an older Chorus open in another tab holds the storage: say so until it closes (the app opens then)
+const waitNote = note(STORAGE_BLOCKED_TEXT);
+const stopWaiting = onStorageWait((w) => { if (w === 'blocked' && !waitNote.isConnected) document.body.prepend(waitNote); });
+// changes only the page-close journal holds couldn't be read back: the app stays closed until they
+// are (r19). Retry tries again here; a second Retry reloads, which fetches every file again.
+const restoring = (attempt: number) => new Promise<void>((retry) => {
+  const p = note(`${RESTORING_TEXT} `);
+  const b = document.createElement('button');
+  b.textContent = 'Retry';
+  b.onclick = () => { if (attempt > 1) location.reload(); else { p.remove(); retry(); } };
+  p.append(b);
+  document.body.prepend(p);
+});
+await sync.start(restoring);
+stopWaiting();
+waitNote.remove();
 mount(App, { target: document.getElementById('app')! });
 performance.mark('chorus:mounted');
 warmIcons();

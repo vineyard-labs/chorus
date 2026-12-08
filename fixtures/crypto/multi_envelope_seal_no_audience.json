@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMQAACmFjY291bnQ6YTEAB21lc3NhZ2UAAm0xAAR0ZXh0AAQAB2FjY291bnQABCJhMSIACmNoYW5uZWxfaWQABCJjMSIAB2F1dGhvcnMABlsiYTEiXQALYXR0YWNobWVudHMAAltd\",\"audiences\":[],\"content_key\":\"ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY\",\"nonce\":\"oaGhoaGhoaGhoaGh\",\"value\":\"shared\"}"
+  ],
+  "description": "a w envelope for no audience is refused, as core refuses it: bad_input",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_seal_multi"
+}

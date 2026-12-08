@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"at\":\"019a1b2c3d4e-0007-00000001\",\"below\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\u00e9\",\"epoch\":5,\"exchange_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb_A7lJJBzh2t1DUZ5pYOCoW0GmmgXDKBA6orzhWUyhY8T3U6Vb8B3FP2wLDH7ueLQMb_fSWpbiKCuYnO9xwUSg\",\"kid\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"kmac\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"p\":\"ERITFBUWFxgZGhscHR4fIA\",\"reason\":\"signout\",\"revoked\":[\"device:d0\",\"token:t1\"],\"roster\":[[\"device:d1\",\"QUJDREVGR0hJSktMTU5PUA\"],[\"device:d2\",\"UVJTVFVWV1hZWltcXV5fYA\"],[\"recovery:r1\",\"YWJjZGVmZ2hpamtsbW5vcA\"]],\"sign_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45g\"}"
+  ],
+  "description": "the predecessor's text is a MAC's 43 *bytes*: 43 code units of which one is two UTF-8 bytes is bad_length (ENCRYPTION 4.9)",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_root_mac"
+}

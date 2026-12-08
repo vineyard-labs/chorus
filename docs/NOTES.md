@@ -108,6 +108,13 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 - Budgets checked by `verify.py`: the web JS that opens the app ≤ 300 KB gz (D-116; since D-156 the
   entry script and its static imports, not every chunk; over budget, move a screen into
   `web/src/lib/lazy-screens.ts`), wasm ≤ 500 KB gz (D-108). Notes or handoffs quoting 200 KB JS / 300 KB wasm predate those decisions.
+  Moving code behind `import()` can make the opening script *bigger*: rolldown (Vite 8) moves every
+  module that both the opening script and the new lazy file import into a shared chunk of its own,
+  and each extra chunk costs gzip overhead. Making AdvancedSharing lazy added 1.3 KB gz, and a
+  recovery.ts that imported journal.ts/persist.ts added 0.5 KB. What works (r18): a lazy file that
+  imports types only and gets what it needs passed in (`recovery.ts`'s `Host`), or a screen that
+  already sits in a shared chunk of its own (Trash, which the lazy Settings shell also imports:
+  -1.3 KB). Measure every try with `npm run build` and verify.py's `bundle_budgets` arithmetic.
 - Several worktrees sharing `F:\DunBuild\chorus-target` can see each other's artifacts as fresh
   (clippy: `no profiles in the root` with the module present; CLI tests running another tree's
   `debug/chorus-server.exe`; `os error 32` on a test exe). `touch` the crate's `lib.rs`, serialize
@@ -130,6 +137,200 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   let it queue; for any other one-off heavy `cargo`, take the same lock the same way and remove it in
   `finally`. A `cargo fmt`/`cargo test` started outside the lock can hang on another gate's package
   cache lock - format with the toolchain's `rustfmt.exe` directly when that happens.
+
+## Agent tooling (2026-11-29, DeepSeek, REVISIT wave 11)
+
+- Wall-clock budget tests are named once in `scripts/verify.py` `TIMING_TESTS`. Every other run
+  skips them (one `--skip` per name) and `--perf` runs only them, one at a time; both check the
+  names against `cargo test -- --list`, so a renamed test fails the run instead of drifting out of
+  the list. Merges and deploys run `--perf` (gate `-Perf`). Ratio-based scale tests
+  (`search_scale`, `activity_scale`, `authors_scale`, `notifier_scale`) stay in the default run:
+  they assert shapes and relative cost, not an absolute number of milliseconds; the web
+  `search.test.ts` 16 ms tests also stay (vitest has no exclusion the test honours).
+- Load-sensitive tests are named once in `scripts/verify.py` `LOAD_SENSITIVE_TESTS` and handled
+  like `TIMING_TESTS` (skipped by default, run by `--perf` alone, the same name check): tests with
+  no millisecond budget but a fixed wall-clock wait a loaded machine outruns, each passing alone.
+  Today: `chaos` (`tests/chaos.rs`; its setup asserts "A's other device has the ack" after a
+  fixed settle, the flake core-deps r7 and r13 gates hit) and
+  `blobs::tests::a_page_of_uploads_in_flight_does_not_reset_the_sweep` (full-gate-only).
+- `F:\DunBuild\chorus-gate.ps1` now touches `crates/chorus-core/src/lib.rs` (mtime only) and
+  removes `chorus-acc-diff-*` directories older than 2 h in the env's `CARGO_TARGET_DIR` before
+  verify (the differential test leaves them; they filled F: on 2026-11-28), and logs both.
+- **Shared-target trap** (what the `lib.rs` touch is for): two worktrees on one
+  `CARGO_TARGET_DIR` can reuse the other's `chorus-core` build through a path-dependency
+  fingerprint ("cannot find access/identity", "no profiles in the root", another tree's test exe).
+  Touch that `lib.rs` or `cargo clean -p chorus-core --profile gate` before a gate; give a
+  long-lived worktree its own target.
+- `F:\DunBuild\save-wip.ps1 -Worktree <path> -Lane <name> -CoAuthor <who>` saves a stopped lane's
+  dirty tree as one `wip:` commit by explicit path (ignored files are never staged; refuses `main`,
+  the integration branch, or a half-finished merge/rebase) and prints the hash.
+
+## D7 round 14a local backup handoff
+
+The typed shared and exclusive claims in `private_fs.rs` own the pinned root. The Unix
+`HeldDir` in `private_fs/held.rs` uses directory-relative no-follow opens and stats, preserves
+native names and syncs open directories. Windows pins the root and ancestors, then holds each
+opened child against deletion and rejects reparse points. A snapshot directory with a non-link
+reparse tag still counts as a candidate, so a refused open blocks cleanup. Windows retains the
+ordinary publication contract and reports `Unsupported` for the pool cleanup directory barrier.
+
+- `PoolLock`, `CaptureLock`, the pool ID and local reclaim marker use the open root. Capture
+  state and its per-snapshot receipt are written and synced through opened handles.
+  `pool_references` reads marker presence and a bounded manifest from each held snapshot
+  directory. Purge, direct reclaim, after-writer reclaim and rotation's reclaim share that
+  rule and clean the shards belonging to their claim. Sibling digest, file sync, replacement
+  and unlink use the same shard handle. Cleanup syncs leaf to root, including surviving
+  ancestors when a purge shard is already absent. Purge checks the original root and
+  configured spelling before returning durable hashes to the queue.
+- The shared writer opens or creates the shard under its claim, reads the existing hash there,
+  writes and syncs the part, and publishes or removes that part within the same directory.
+  Snapshot staging, scratch lock, manifest creation, final no-replace rename and root sync
+  also use held directories. Moving the root before a subsequent location check can leave an
+  interrupted attempt in the original directory for a later sweep.
+- Round 14b and round 15 cover the held-entry work described in round 14 design §3. The round 16
+  handoff below records the merge gate and first-deploy requirements. Offsite stays parked under D-466.
+
+## D7 round 14b snapshot rotation handoff
+
+Rotation selects candidates relative to the exclusive pool claim. A candidate retains a
+directory handle throughout selection and comparison. Rotation reads the marker, bounded
+manifest and attachments from held directories. The shared restore staging code checks held
+files and changes the marker in the opened snapshot. For comparisons and the full check, SQLite
+opens one owner-private database copy at a time under the live data directory, outside the
+backup pool. The ranking pass checks each copied database's manifest checksum. The keeper check
+runs at most once for a keeper in a pass and streams attachments without staging duplicate blobs.
+The registry declares the strict `chorus-rotation-<16 hex>/` name, purge reports it, and rotation uses
+the existing abandoned-scratch cleanup in the data directory.
+
+For deletion, rotation rechecks both published names against the opened directories and uses
+the same root's no-replace move to the retirement recovery name. It confirms the moved identity and keeper
+again before unlinking anything. On Unix a no-replace rename has no inode comparison argument.
+If the source changes at the move itself, the unexpected entry stays in the recovery namespace.
+The moved name fences cleanup from the instant it becomes visible. A matched copy can return to
+its original slot in the same pass if the keeper check fails and the slot is free. An occupied
+slot, identity error, interruption or unexpected nested entry can leave material in recovery.
+Windows releases the doomed child handle for the native move and reopens the result to confirm
+its identity. The root, ancestors and surviving keeper remain pinned. The fixtures model same-user
+moves at explicit phase boundaries. Trusted directory and ACL checks remain the boundary against
+other local users modifying the namespace.
+
+The reference scan used by reclaim and purge refuses recovery entries before dropping canonical
+bytes, repair siblings or owed rows. Rotation also refuses them at selection. The strict parser
+and data-location registry cover both the retirement namespace and old ambiguous unfinished
+names. New writers use a distinct staging namespace and keep the age and run-lock sweep.
+Recovery is deliberately conservative. Even an empty left-over directory or a torn writer stage
+under the legacy name can block cleanup across the pool. New captures can accumulate, reclaim
+stays pending once armed, and affected purge debt stays queued. Later work needs durable
+pre-move intent and post-check authorization to recover safely after a process restart, including
+after a partial unlink. A visible recovery name fences the retirement's output. It cannot describe
+an independently moved directory that disappeared before the retirement made its outbound move.
+
+Ranking still reads and hashes every eligible database into private staging under the exclusive
+claim and retains one descriptor per candidate. Validate disk and handle bounds, cleanup progress
+under resource failures, and the peak lock duration on both native platforms before the first D7
+deploy (D-496).
+
+Targeted verification passed on 2026-12-04 with 220 Windows and 236 native Linux fixtures and
+source guards. Both ran the post-move interruption and writer-stage sweep cases. Linux also ran
+the root and child replacement, occupied rollback, repair sibling and ambiguous legacy cases.
+Windows covered rename denial, private ACLs and the unconfirmed pool directory durability barrier.
+Windows formatting and all-target server Clippy passed. The Linux source matched staged tree
+`44e403cb77d3eacb49a3c148b65cf06a659e5044` byte for byte before and after testing on Ubuntu WSL
+ext4 as a non-root user in a network-disabled container. Exact timings and remaining resource
+checks are in `F:/DunBuild/revisit-scratch/d7-r14b-verification-sol.md`.
+
+Round 15 covers writer and restore verification, scratch sweeps, rollback files and root admission.
+
+**Round 15 writer.** On Unix, SQLite capture and readback use owner-private scratch under the
+server data directory. The writer streams the database into its opened stage, then verifies
+that stage and the claimed pool through directory handles. The stage stays open through the
+Unix move. Publication checks the source before the move and the result before parent sync.
+If the native move returns a different identity, the writer attempts to park that entry in the
+recovery namespace and reports an error. Unix provides no way to condition the atomic rename
+on the expected inode. Windows retains the stage identity while releasing the handle that
+denies delete sharing. The private working copies use the registered rotation scratch names.
+
+**Round 15 rollback copies.** The startup migration waits for a synced rollback image and
+exclusive publication under the capture claim. Unix uses the data-side private SQLite workspace,
+then streams the compact image to the opened pool and reads its digest and size back. The workspace
+needs space for one additional database image. A rollback name collision advances the numeric
+stamp without replacing the existing file or recapturing the database. A filesystem that cannot
+make the exclusive move may use a hard link for regular-file publication. An interrupted link can
+leave the same image under both names. The age sweep uses the same installation check as before.
+Rollback retention reads SQLite from a private copy of the opened file, confirms the selected
+identity before moving it out of the published namespace, and checks the moved identity before
+unlinking. A move with an unexpected identity leaves the file intact.
+Rollback retention needs temporary space for one full rollback image and reads each candidate
+in full when deciding which published copies can be removed, on both Unix and Windows. With
+two or fewer published names it skips those reads. Old staged images still get checked for
+cleanup. The hard-link publication path verifies the linked identity before allowing migration.
+
+**Round 15 root admission and sweeps.** Unix creates missing pool components relative to the
+nearest opened ancestor, retaining the canonical name chosen at admission. Legacy evidence
+reads a held manifest and streams the opened database into private data-side scratch before
+reading its installation identity. A changed root blocks binding. Unix age sweeps keep the
+abandoned-run lock while removing entries through opened directories. Writer cleanup only
+accepts its recorded stage identity, and a substituted directory at a sweep's original name
+stays untouched.
+
+**Round 16 (D-496).** The selected `backup.dir` stays recorded in the live database while a purge
+record or pooled cleanup is outstanding. Startup, backup and purge refuse a change before retrying
+the queue. A background batch uses the selected path, and settlement rechecks the selection and
+purge generation before clearing rows. Earlier D7 test installations with conflicting pool bindings
+keep the debt queued until its origin can be established.
+D7 merged under D-496. The first-deploy round adds exact origin/run/hash tickets, preserves
+legacy hash-only debt until historical evidence can identify its pool, and resumes private,
+versioned pool enrollment on the same directory after an interruption. The Windows rollback
+writer pins its stage before SQLite opens the path. Capture failures remove the matching stage,
+and retention reports an error if it cannot safely park an image. Legacy evidence is copied
+before taking the SQLite writer reservation.
+
+**D7 first-deploy resource check (2026-12-07, Windows).** The ignored test seeds 30,000 log rows
+with 1,211-byte synthetic payloads and 96 distinct 512 KiB attachments. It samples apparent
+filesystem bytes and total process handles, probes the live SQLite writer, and times held file
+locks and binding transactions. Start/peak/end columns are for each operation. Busy time is
+sampled, while the lock timings are measured inside the guards.
+
+| Operation | Wall ms | Peak SQLite busy sample ms | Disk bytes start/peak/end | Handles start/peak/end | Longest measured guard |
+| --- | ---: | ---: | --- | --- | --- |
+| Backup, injected storage exhaustion | 1,732.87 | 3.00 | 94,593,024 / 138,524,204 / 94,609,802 | 113 / 156 / 134 | Pool 1,699.26 ms |
+| Backup | 10,738.16 | 1.50 | 94,609,802 / 327,094,146 / 188,866,464 | 134 / 182 / 134 | Shared pool 10,711.96 ms |
+| Purge finish, failed pool barrier | 1,179.59 | 337.58 | 144,941,450 / 189,189,400 / 143,634,976 | 135 / 143 / 135 | Finisher 71.51 ms |
+| Purge pool retry, injected confirmed barrier | 2.62 | 0.21 | 143,634,976 / 143,643,216 / 143,643,216 | 135 / 137 / 135 | Pool 0.85 ms |
+| Pool switch | 1.60 | 1.42 | 143,643,216 / 143,647,336 / 143,647,336 | 138 / 140 / 138 | SQLite binding writer 1.52 ms |
+
+Backup's peak capture guard was 1,630.52 ms on success. The failure left no published
+snapshot or unfinished writer stage. Its final process count was 21 handles above its starting
+count. The following phases returned to their own baselines. Purge removed the file and scrubbed
+the database and WAL while keeping the origin ticket after the injected barrier failure. The
+next retry injected a successful barrier to exercise receipt handling on Windows. Pool switches
+under outstanding debt and SQLite writer contention preserved the previous selection.
+
+Repeat from the repo on either native platform, with `CARGO_TARGET_DIR` on a private native
+filesystem. Windows handle sampling uses Python 3 on PATH. The native Linux runner can use
+its existing offline Cargo cache.
+
+```sh
+cargo test --offline -p chorus-server --lib d7_predeploy_resources -- --ignored --nocapture --test-threads=1
+```
+
+Before the first deploy, the orchestrator runs the native Linux resource test and applies the
+read-only ns2 data-directory trust check from
+`F:/DunBuild/revisit-scratch/d7-predeploy-report.md` against OPS §5.
+
+**Recheck 2026-12-04 (round 14b, Opus).** Clean for the round: no Blocker or High. The Medium and
+the two actionable Lows are fixed. A fenced pool no longer makes the nightly report a failed
+backup: the published copy is the night's backup, pre-migration copies rotate regardless (they
+never touch the pool), and `server_meta.last_error` records source `backup_rotation` with the
+recovery entries, which `/admin/health` reports as a distinct message plus `entries` (not
+"local nightly backup failed"). `chorus-server backup` prints a fenced rotation on stderr and still
+rotates pre-migration copies; stdout stays the snapshot path. The minute purge drain now warns
+once per blocked cause instead of every 60 s. Captures still accumulate one per night while an
+entry exists - rotation cannot delete by design - so the entry is still an owner task. Fixtures
+added: a retirement killed between unlinks, an unexpected nested directory in a parked copy, and
+(on Windows) the keeper-invalidated rollback that republishes the parked copy. The two recovery
+fixtures stay Unix-only; run them on the Linux runner, they do not execute on Windows. L4's
+resource costs and versioned enrollment remain open.
 
 ## Fixtures and the shared core
 
@@ -287,6 +488,23 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   A rebuild folds the front only up to the op being replayed (`REPLAYED_UPTO`): review cards are
   never withdrawn, so folding the whole log would differ from live ingest. Free buffers on the
   thread that allocated them (glibc cross-thread frees cost ~5 µs each).
+- **Server projection-rules version (`project::PROJECTION_VERSION`):** bump it in
+  `crates/chorus-server/src/project.rs` (and update `PROJECTION_GOLDEN_PIN` for
+  `projection_rules_golden_digest_matches_pinned_version`) whenever projection output changes for
+  the same op log (columns, `clocks` metadata, derived tables, FTS). `server_meta.projection_version`
+  records what built the stored projections (`0` when absent); `open_for_server` / `open_for_rebuild`
+  (holding `.server.lock`) capture one `pre-migrate-<ms>.db` copy before migrating or rebuilding,
+  and automatically run `project::rebuild_swap` when `stored < PROJECTION_VERSION` (fresh DBs and
+  `rebuild_on` record the current version; equal versions skip rebuild; non-server CLI commands
+  refuse with `project::NEEDS_REBUILD_MESSAGE` instead of racing `.server.lock`; a failed rebuild
+  refuses startup with the pre-migration copy kept; a leftover `chorus.db.before-rebuild` beside
+  `chorus.db` is moved to `chorus.db.before-rebuild-<ms>` and logged once). **Cost & restores:** a
+  bump costs a `VACUUM INTO` copy plus `rebuild_swap` on the first start (~64.1 s copy + **34.5 s**
+  rebuild on 509,845 ops, **103.45 s** end-to-end on the 500k `ns2-pristine` seed, `gate` profile,
+  Windows 11 PC; second `migrate` **0.04 s**, `backup` **261.84 s**, inside `install.sh`'s 600 s
+  wait). Restoring a snapshot taken before a `PROJECTION_VERSION` bump would fail `compare_rebuild`
+  against current rules and clear `verified.json`, so `backup::stage` rebuilds the staged copy
+  instead of comparing when `projection_version < PROJECTION_VERSION` (and compares when equal).
 - The server has no IANA timezone database: daily totals use a fixed UTC offset; clients split
   intervals at DST transitions before calling core.
 - Search cursors carry no bm25 score (it depends on unreadable rows); visibility filtering runs
@@ -536,7 +754,8 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `a_held_op_is_counted_by_reason` (a suspended account pushes one op over the socket: held by
   `suspended`, `result="held"` grew, `rejected` did not).
 
-- Order-independent dependent ops (second review of the ordering rule, A and B): the outbox order
+- Order-independent dependent ops (second review of the ordering rule, A and B; `reload_meta` was
+  removed in ACCESS-core-deps r9, D-468, a takeover now builds from what is saved): the outbox order
   can be wrong without a restart — `reload_meta` appends this tab's ops after another tab's list,
   `adopt_local` appends another tab's op, and `relist_unsent` returns before its sort when nothing
   is unlisted — and its HLC sort was not creation order across tabs anyway (`absorb` did not
@@ -1634,7 +1853,7 @@ window cutoffs beside it (a phone and a browser of one account usually ask with 
 Migration 0026 creates the disposable table and three narrow
 indexes (`op_target_ref`, `op_parent_ref`, `channel_parent_message`) used to detect late sends;
 migration 0027 adds `used_at`, the per-pair counter that orders those cutoffs. A miss refolds
-with the unchanged `visibility::visible_digest_in` reference, inside a savepoint on the writer.
+with the unchanged `crate::access::read::visible_digest_in` reference, inside a savepoint on the writer.
 A read-only snapshot can read or refold but never fill. Every row carries the scope's max seq:
 a stale watermark is a miss, never an answer. The SQLite integer count is checked when written
 and converted back to the core's u64 on read; the schema enforces a nonnegative count and a
@@ -1864,8 +2083,7 @@ the deletion is narrowed, in `digests::invalidate`. Two facts decide every rule:
 | `channel.set_permission`, role or everyone target | every `space:*` row of present members and owner | `can_sql`'s role levels; guests are answered before any role rule | only the op author's row: `renames_settings_sharing_archive_and_edits_keep_every_warm_row` |
 | `channel.set`, `channel.archive`, `channel.unarchive`, `channel.delete`, `channel.restore` | **nothing** | the create-only fields cannot change, and no predicate reads a channel's name, settings, `archived_at` or `deleted_at` | — (the narrowing; asserted by `renames_settings_sharing_archive_and_edits_keep_every_warm_row`) |
 | `message.send`, `message.forward` that are risky (a file, or an earlier reference to the id) | every `space:*` row | the message becomes visible, its `attachment.create` op can live in another space, and an op elsewhere that named it becomes visible with it | any narrowing: the five `late ...`/`attach` regressions and the proptest |
-| `message.edit` whose payload carries `attachments` | every `space:*` row | the link set changes; the `attachment.create` op it reaches can be in another space | any narrowing: `a_message_edit_that_links_a_file_reveals_the_earlier_attach_op` |
-| other `message.*` (edit without `attachments`, delete, restore, `poll_close`; `pin`/`unpin`/`poll_tally` were never risky) | **nothing** | `visibility`, `channel_id`, `received_at`, `account_id` and a thread's parent are create-only, the text is not read, and no predicate reads `deleted_at` or a poll's state | — (the narrowing; the proptest compares every pair after these ops) |
+| other `message.*` (edit, delete, restore, `poll_close`; `pin`/`unpin`/`poll_tally` were never risky) | **nothing** | `visibility`, `channel_id`, `received_at`, `account_id`, a thread's parent and (since the E1 merge, D-227) `attachments` are create-only, the text is not read, and no predicate reads `deleted_at` or a poll's state | — (the narrowing; `a_message_edit_naming_a_file_links_nothing`, and the proptest compares every pair after these ops) |
 
 **The witness was narrowed later (the 76f5518a review).** `visibility_changing` returned `Ok(true)` for
 everything it did not recognise in a space, and an unrecognised kind reached `invalidate`'s last
@@ -1931,8 +2149,9 @@ envelope, not which entity a payload points at - and the reference digest decide
 visibility from the payload, so the cache's rule has to as well.
 
 The proptest also found that `message.edit` cannot change a message's `visibility` (it is in
-`REVISE_IMMUTABLE_FIELDS`), but it can change `attachments`, which is what the `message.*` rule
-protects: a linked file makes an earlier `attachment.create` reachable.
+`REVISE_IMMUTABLE_FIELDS`). It could change `attachments` until the E1 merge, which made the risky
+edit rule above; since D-227 (`authors` and `attachments` joined `REVISE_IMMUTABLE_FIELDS`) an edit
+links no file, and the rule is gone.
 
 **Everyday acts in the load run.** The steady traffic of `tests/load.rs` now also performs what
 real use does, at rates stated in OPS.md's "Load mode": 5% of messages are followed by an edit of
@@ -2418,9 +2637,26 @@ which otherwise waits out a hung test from another lane.
   `CHORUS_E2E_CHANNEL=chrome CARGO_TARGET_DIR='F:\DunBuild\chorus-target' bash scripts/e2e-web.sh --no-build`.
   Playwright's pinned Chromium is absent; use installed Chrome. `page.goto('/#/chat')` can report
   ERR_ABORTED (the app rewrites the hash): click through instead.
-- Ops reach IndexedDB a moment after they show (write-behind). Unsaved ones go to localStorage
-  (`chorus-unsaved-ops`) on `pagehide` and back into IndexedDB at the next start; core's
-  `relist_unsent` re-queues them. Without it, a reload right after an offline send lost the message.
+- Ops reach IndexedDB a moment after they show (write-behind). This device's own unsaved writes
+  (the core's `local_ids`) go to localStorage (one key per row, `chorus-unsaved-record:[...]`:
+  Web Storage has no cross-window read-modify-write, so a shared key loses rows; an older Chorus
+  wrote `chorus-unsaved-ops`, of which only this device's own unsent writes are imported, once
+  (recorded in `kv`); that key is never written by this code, since an older tab may still be
+  appending to it and Web Storage can't make a check-then-write atomic) when they are made (and
+  again on `pagehide` for what didn't fit), and back into IndexedDB at the next start; a row
+  localStorage can't take is shown as not saved yet until IndexedDB has it (r18: comparing the older
+  key with what was imported and removing it when the page-close write hits the quota is not safe
+  either: each browser process reads a cached copy of localStorage, so the compare can miss an
+  older tab's append that already landed elsewhere);
+  core's `relist_unsent` re-queues them. Without it, a reload right after an offline send lost the
+  message.
+- `web/src/lib/sync/persist.ts`: the fence scan (`fenced_writes_choke_point.rs`) reads any `.add(`,
+  `.delete(`, `.put(` or `.clear(` in that file as an IndexedDB write, a `Set`'s included. Keep
+  in-memory collections there as arrays (D-488 web host lane, 2026-12-04).
+- IndexedDB `chorus` is at version 3 since the record-aware web host (D-488 phase 2C). A tab still
+  running an older bundle blocks the upgrade until it closes (the new tab says so before mounting),
+  and a stale cached bundle opening afterwards gets `VersionError` (it cannot open; reloading fixes
+  it). `FakeIdb` in `browser.test.kit.ts` models these rules; no real-browser test covers them yet.
 - e2e: `page.goto` waits only for `commit` (the app rewrites its address while loading, and a new
   tab can be taken over by the service worker); a spec that restarts its server fires `online`.
   Run one spec with `bash scripts/e2e-web.sh --no-build -- e2e/<spec>.ts --max-failures=1`.
@@ -2502,6 +2738,49 @@ which otherwise waits out a hung test from another lane.
 - After a `chorus-core` change, an APK still carries the old core until `scripts/build-android-core.ps1` rebuilds `jniLibs` (ignored): `verify.py` only builds the host `chorus-ffi` for JVM tests, so those pass while the emulator shows the old projection (2026-11-09, UI21 Trash).
 - Google's code scanner (`play-services-code-scanner`, F1.1 Link device) needs Play services' `barcode_ui` module; the manifest asks for it at install. Its first Gradle resolve needs dl.google.com (cached in `F:\DunBuild\gradle` since 2026-11-09), then `--offline` works (UI21).
 - A fresh worktree's Android build needs `android/local.properties` and the generated core bindings (`android/core-bridge/src/main/{kotlin,jniLibs}`, ignored); copy them from the main checkout when the core hasn't changed, else run `scripts/build-android-core.ps1` (UI20).
+
+## 2026-11-18: sealing paths, the created op, and the seal key's losses (lane B, E1d)
+
+`seal::classes::classify` now records a typed segment list beside each path's text (`Key`, `Id`,
+`Index`) and `seal::op` resolves paths by those, never by re-splitting the text. The reason is worth
+keeping: an array's element name is decided by the tables, not by the payload — an array is
+id-addressed when the tables list a `…*.id` entry for it (`poll.options`, `handover.checklist`,
+`roles`, quoted attachments) and index-addressed otherwise (`quote.items`, `forward_snapshot`, a
+feed's `args`). `id_addressed` derives that from `SEALED`/`PLAIN_PATHS`, so a new array needs its
+`.id` entry to be addressable by id, and `classify` refuses an id-addressed array whose elements
+lack an id or repeat one. The reviewer's `quote.items` example with `"id": "0"` cannot occur: an
+`id` there has no class, so the op is refused before the shadow ever mattered. Duplicate ids in an
+id-addressed array were the live shape, and are now refused.
+
+The JSON entry points (`seal_op_plan`, `seal_op_open`, `seal_bound`) take the creating op for an
+edit as `{"account_id": …, "payload": {…}}`; a bare payload is refused, because it would silently
+bind the editing account (3.3 says the creating op's). `plan` also refuses a sealed value outside
+3.4's domain (fractions, integers over 2^53 − 1, nesting past `envelope::MAX_DEPTH`) by calling
+`envelope::canonical_value`, and `Slot::canonical` is the unpadded canonical text: `seal_k`/`seal_w`
+pad once. The JSON reader allows for the containers around a sealed leaf, including split member
+states and quoted attachments. The shared parser bounds nesting before deserialization, so
+decrypted plaintext is capped at the leaf limit without serde_json refusing the last valid level.
+
+Android, the seal key (ENCRYPTION 4.1, 4.10): `SealKeyProvider` uses one process-wide lock. Reads
+return the saved key or raise `SealKeyLostException`, even when all local evidence has vanished.
+A readable legacy file regains its marker before returning the key. New-device enrollment checks
+both the marker and the wrapping alias before generating. On a registered device, key loss goes
+through explicit re-approval (5.2). Sign-out erases the wrapped file, marker and alias. Its pending
+flag lets deletion failures retry after a restart.
+
+What the JVM tests do and do not prove: `SealKeyProviderTest` runs the file, the one-time creation
+under the shared lock, the unique temporary name, the typed loss for a *changed* wrapping key (the
+GCM tag fails) and for a *missing* one (the wrapper has no key, as `getKey` returning null does),
+erase, and the "never regenerate" rule; the wrapper is a plain JCA AES-256-GCM key.
+`KeyringTest` covers the chunking against a fake DAO. `SealBackupExclusionsTest` pins the manifest's
+`allowBackup="false"` and the source's `noBackupFilesDir`, not a real backup. **Not executed
+anywhere**: `AndroidKeyStore` itself (key generation, a `KeyPermanentlyInvalidatedException` after a
+Keystore reset or a new enrolment, `UnrecoverableKeyException`), a Room migration of a populated SQLCipher
+database to `seal_keys` on a device (version 3 since the E1 merge; JVM SQLite runs of 2 → 3 and 1 → 3 are in `SealKeyMigrationTest`), and `SealKeyDao`'s SQL against real SQLite/SQLCipher. Those need
+an instrumented/emulator run and are not claimed.
+
+Then next: `crates/chorus-server` reads sealed ops (`seal::op::check` at ingest) and the keyring
+wire-up (E3), in lane E.
 
 ## Deploy and ops
 
@@ -2682,7 +2961,7 @@ catch-up lane.
 **The handoff is bounded (N1-3).** Under the writer: a tail of at most `HANDOFF_OPS` (2 048 ops,
 one 256 KiB page per scope); a `caught` digest per scope built from a **base computed outside the
 writer** (`paged::prepare` → `digests::digest_at`, a cached row or a refold in 1 000-op pages) plus
-a delta of at most `HANDOFF_OPS` (`visibility::digest_between`); a `scope` frame for a scope gained
+a delta of at most `HANDOFF_OPS` (`crate::access::read::digest_between`); a `scope` frame for a scope gained
 or lost since `welcome`; then the enqueue and `register`/unpause in the same hold. A tail that does
 not fit is **another segment** — the writer-held drain is gone (H-1). `digests::remember` stores the
 computed digest at the current end when the row is cold (and touches the window LRU, as the old
@@ -3301,6 +3580,19 @@ than 30 s leaves `purge_scrub` set in `server_meta`; the next start scrubs befor
   a Message or Op purge unlinks a shared destination too, and a rename landing between the check
   and the unlink loses the file the uploader just promoted. The guard is taken after the commit
   (the rebuild is inside the transaction) and released before the scrub.
+- **Purge finishers are serialized by their own lock, never the upload lock** (`.purge-finish.lock`,
+  `blobs::PurgeFinishGuard`). The finisher lock ensures two callers finishing the same committed
+  `purge_pending` record cannot replay a phase (or audit line) the first already finished, without
+  making attachment-free purges wait on in-flight uploads (`an_op_purge_does_not_take_the_upload_purge_lock`).
+  The upload lock is taken exclusively only around the file phase when the record has files, and the
+  finisher lock is released once the record is deleted, before the scrub. (D-515 removed the old
+  shared-pool re-queueing that originally motivated the lock.)
+- **A scrub must clear only the marker it captured before `VACUUM`.** A later purge can
+  commit after the earlier scrub's `VACUUM` and have its WAL checkpointed by that scrub.
+  Each rewrite now records its purge generation in `purge_scrub` in the same commit. The
+  scrub reads the marker only once the pending file work is gone and deletes it after the
+  checkpoint only if it still matches, in one SQLite write. The old marker value `1` still
+  works on recovery and is distinct from the first generation's marker.
 - **`still_needed` is `blobs::destination_may_go` now** (one answer for the purge, a dropped
   upload, the orphan repair and the cleanup sweep), and `forget_promotion` is the one step that
   deletes a rename record while keeping its destination tracked. Two source-scan tests fail if a
@@ -3599,8 +3891,9 @@ direction alone, so the leaks the test exists for went green (review r2 finding 
   outsider, stranger x 15 kinds (`message.edit/delete/restore/pin/unpin/poll_close`, reactions,
   `handover.ack`, `checklist.set`, a thread's parent, `reply_to`, `forward_of_id`, `poll.vote`,
   `poll.nudge`); the two ops differ only in the target id. Each is also checked against the
-  reference. Listed exceptions: §6.3's pre-1b unknown-reply pass, the owner's thread on an unarrived
-  parent (both D-446, waiting on `ACCESS-core-deps`) and D-454's history floor.
+  reference. Listed exceptions: §6.3's pre-1b unknown-reply pass (D-446, waiting on
+  `ACCESS-core-deps`) and D-454's history floor. (Round 2 also listed the owner's thread on an
+  unarrived parent; round 3 closed it: §6.3 stages no such exception, and members were already held.)
 - **Receive for erased ids is checked every step** (`check_erased_target_receives`), and two
   never-seen ids join the read matrix every step. D-463's "an op naming a purged message syncs to
   whoever could read what the purge kept" is the reference's own `receives` rule now, not a drift
@@ -3634,6 +3927,1079 @@ its own `chorus-core` with a newer mtime, this worktree's build reuses it: here 
 "cannot find `access` in `chorus_core`". Touching `crates/chorus-core/src/lib.rs` forces the local
 copy to rebuild; do it before a gate in a worktree that shares the target directory.
 
+## chaos: quiescence must allow for the hold cap (2026-11-29)
+
+- `chaos` waits for every outbox to drain (`quiesce`). Its deadline was 90 s, but §2.3's hold cap
+  retries a dependent op held with `unknown_parent` every 30 s and ends it after five tries, so a
+  run that hits one needs about 150 s. Seed 1 does: a `channel.create` thread whose parent message
+  the sender cannot see (round 7's send-to-an-unknown-channel refusal can leave such a parent
+  unarrived in a permuted batch), which then waits the cap. The deadline is 240 s now, and the
+  failure message prints each device's pending ops (kind, scope, entity, payload) so a sighting
+  needs no re-run to diagnose. Round-7 report: the refusal itself is the brief's item 2a; the
+  alternative, holding both halves, is a §2.3 change for the owner.
+
+## ACCESS-1a review round 7: A.4 probes are derived from the catalogue (2026-11-29)
+
+- **A hand list of probe kinds will always fall behind.** Every round found the next kind someone had
+  not listed, so A.4 now asks `chorus_core::access::reference::named_targets(&op)` — the same
+  construction `write_targets` builds the gates' targets from — which objects each write names, and
+  probes every (kind, field) it reports against an existing-but-hidden object and a fresh id, for
+  each author role the world offers. A new catalogue kind that names an object fails
+  `every_catalogue_kind_that_names_an_object_has_an_a4_probe` until it has a probe. When adding a
+  payload field that carries another object's id, add it to `named_targets` and to the probe
+  template; the coverage test also checks every `spec.fields` `*_id`/`*_ids` against
+  `NOT_NAMED_FIELDS`.
+- **Post references were never targets in the reference.** `post.create`'s `reply_to`/`repost_of`/
+  `quote.post_id`, `highlight.add`'s `post_id`, `post.react` and post reactions were absent from
+  `write_targets`, so the reference allowed what the server refused and the server refused what it
+  let through. They are `Reference` targets now, and both sides answer one account-scoped
+  `unknown_parent` hold for a hidden and an unarrived post. That turns an honest offline quote or
+  highlight of a not-yet-arrived post from a permanent refusal into a wait — the round-7 brief asked
+  for it, and it is in the report for the owner to confirm.
+- **An owner shortcut is a claim about where the target is (again).** `channel.*` was behind the same
+  owner skip `read.*` had in rounds 5–6: with `foreign_space` now reach-first, an owner could delete
+  a channel in another space, and a fresh channel id was accepted while a hidden one was named. The
+  skip now needs `channel_space(entity)` to be absent (an op that arrived before its create — the
+  offline create-then-set batch, §2.3's accepted create-only oracle) or the op's own space; a channel
+  in another space takes the target rules and nothing is written.
+- **Order matters for a referenced send.** `perms::pre_related_channel_denial` refuses a sender who
+  cannot speak before judging `reply_to`/`forward_of_id`; the reference now asks the same `send`
+  question (a new `Action::Speak` in G8) for a referenced `message.send`/`forward` before the
+  references, so a non-speaker cannot learn anything from a reference in either.
+
+## ACCESS-1a review round 8: holds are live-only, and the pair rule is the server's own (2026-11-30)
+
+- **A hold added after the fact forgets the mode.** Round 7's post-reference hold was built in
+  `related_refusal_denial` without reading `preserved`, so a restore replay of a preserved quote,
+  reply, repost, highlight or post reaction to a post not yet restored was held and could be filed
+  by the device's cap — the never-lose-user-data path regressed. Every hold now comes from
+  `perms::WriteDenial::hold(preserved, …)` (the only way to build a retryable denial), `target_hold`
+  reads the mode itself, and a §6.5 scan fails on an `unknown_parent` literal anywhere else. When
+  adding a hold path, go through that constructor; a `Mode::Replay` table test over every hold site
+  (`every_hold_site_answers_live_only`) catches one that does not.
+- **"Hidden" must be asked with the action the rule asks.** A.4 chose its hidden half with
+  `Action::Fetch` for every kind, but a direct write target is judged with `Exist` (§2.9): another
+  account's aside is hidden to `Fetch` and visible to `Exist`, so pairing it with a fresh id reported
+  a split both server and reference make, and the strict rule then flagged real code for it. The
+  probe now uses `Fetch` only for references and poll targets.
+- **A split both implementations share is still a leak.** The pair check used to continue whenever
+  the reference split the same way; it now asserts `hidden == unknown` on the server alone and only
+  lets a *named* slot differ (the D-446 first-scope list, the pre-1b reply/forward drift, or a half
+  explained by `d454_guest_or_history_drift` on its exact condition). The `Plant::SharedSplit`
+  control plants the same wrong answer on both sides and must fail.
+- **`named_targets` is only as good as the reader survey beside it.** `KindSpec.fields` is empty for
+  `Special`/`SetAdd` kinds, so a completeness test over it could not see a missing `account_id`, a
+  permission `target_id` or an array id. `reader_id_fields(kind)` lists the payload ids the readers
+  actually read and `named_targets` reports them (including `read.*`'s both ids and
+  `attachments[].blob`/`authors[]`/`member_ids[]`); `write_targets` stays field-explicit so an
+  extraction-only field never becomes a gate target. Keep the two tables in step when a reader starts
+  reading a new id.
+
+## ACCESS-1a review round 11: a restored emoji whose name is taken (D-485, 2026-11-30)
+
+- **A rename only the server's projection knows never reaches a client.** Web and Android project
+  the op log themselves (`chorus_core::projector`), each row from its own ops in HLC order, and know
+  nothing of the server's arrival order, so a projection-only rename would leave both emoji named
+  `:tada:` in every picker. The projection still renames when it writes the row (the store and a
+  rebuild never hold two live emoji with one name), and ingest writes that name back as a
+  server-authored `emoji.set`, a derived op returned with the ack. Its clock must beat every op on
+  the emoji, not just the server's last clock: the restored op's clock is the device's, and a set
+  that loses the name field (LWW) would bring the collision back on every replica.
+- **A test world's clock is not real time.** The access fixtures advance `w.now` by 100 ms per op,
+  so an op pushed after a replay at `w.now + 600` can carry an *older* clock than the server's
+  derived op and lose LWW; set `w.now` past the replay before pushing the "later" op.
+
+## ACCESS-1a review round 10: a refusal names its class where it is built (2026-11-30)
+
+- **A list of "every site" kept by hand misses sites; a type that every refusal must name does
+  not.** `perms::WriteDenial` is sealed and takes a `StandingSite` or a `LiveSite`, both generated
+  from one `refusal_sites!` list that the replay table iterates, so a new refusal cannot be added
+  without a class and a row. Two traps found on the way: the live code's "hidden equals unknown"
+  suppressions (`channel_lacks_view`, `read_target_reachable`) must not run in a replay, where the
+  reach check that followed them is skipped; and a cargo build can keep a stale `chorus-core` when a
+  checkout's sources are older than the artifacts (a saved wip commit): touch the changed files or
+  the server's tests judge an old reference.
+
+## ACCESS-1a review round 9: the refusal of a skipped gate is skipped too (2026-11-30)
+
+- **A gate that a replay skips also loses its refusal.** Round 8 made holds live-only but left
+  permanent denials of G2–G4/G6–G8 running in a restore replay: `polls::nudge_denied`'s closed-poll
+  and own-member branches (and its unreadable / no-such-poll / erased-poll ones) refused a preserved
+  nudge the server had already accepted, and `visibility::related_write_refusal`'s channel, item,
+  reference and post branches refused a preserved write because a target it had seen before is now
+  out of reach. A restore replay now answers through one place: `perms::WriteDenial::live(preserved,
+  …)` for a live-only permanent refusal (with `hold` for a retryable one), the reference-graph door
+  returns before its reach checks, and `perms::replay_refusal` asks only §2.2's G5 pair — the
+  same-space rule (`foreign_space`) and a send's reference to another account's non-public message
+  (the reference's `refer_private`) — which live mode already asked inside `write_decision`.
+  When adding a permanent refusal, decide which side of §2.2 it is on; the table tests compare a
+  replay with `judge_write(..., Mode::Replay)` exactly, not just "not retryable".
+- **An implicit field is still a target.** `post.react.target_id` is the post being reacted to, not
+  the author's own reaction row, so it belongs in A.4's pairs; the round-8 skip hid a whole target
+  family from the derived probes. A `PROBE_SKIPPED` entry now needs a reason that names the op's own
+  entity or first-scope row, not a field whose id is something else.
+
+## ACCESS-1a review round 6 (2026-11-29)
+
+- **A shortcut keyed on "not elsewhere" still says yes to nowhere.** The round-5 owner skip in
+  `read.*` asked `channel_space(..).is_none_or(..)`, so a channel the log never saw kept the owner's
+  `view`; a channel-only `read.set` then answered `ok` for a fresh channel id and the view text for
+  a foreign public one, an oracle. It now needs `channel_space(..) == Some(op space)`; the ordered
+  offline flow (create then mark read, same batch) still passes because the batch loop projects each
+  op before judging the next.
+
+## ACCESS-1a review round 5 (2026-11-29)
+
+- **An owner shortcut is a claim about where the target is.** `write_decision`'s owner skipped the
+  `read.*` view check because `foreign_space` used to refuse every target in another space; once
+  round 4 let an unreachable foreign target through (so it answers as unknown), the skip accepted it.
+  Every account owns its internal space, so this was an oracle open to all. The shortcut now holds
+  only for a channel in the op's own space. When a check is moved later, re-read the shortcuts that
+  assumed it ran first.
+- **Scans need a unit smaller than a file.** The round-4 choke points sit in files other rules allow
+  whole, so `access_choke_point.rs` now treats a `const` item like a function for its allow-lists
+  (`REFERENCE_KEYS`, `EXCLUDED_CHANNELS`). Core's `model::REVISE_IMMUTABLE_FIELDS` lists
+  `reply_to` and `forward_of_id` for another reason (create-only fields) and is allowed by name.
+- **Fan-out cost.** `queue` builds a message's sender once (per variant) and picks per recipient;
+  `process_due` still asks the same rule at delivery.
+
+## ACCESS-1a review round 4 (2026-11-29)
+
+- **One reach question for `read.` targets.** `read.` is not hold-eligible, so 2.3's hidden-or-unknown
+  answer is the view-first text; but `foreign_space` named "another space" before any reach check, so
+  a public message in a space the reader never joined was distinguishable from an unknown id. Read
+  targets now ask one reach rule (audience, history, ancestry and root `view`) before the space
+  mismatch.
+- **The deletion reason needs proof.** `read_only` mapped a thread's absent parent row to "The
+  message this thread belongs to was deleted", which told a space's owner the parent had existed. A
+  raw row delete keeps no D-463 tombstone, so it is the never-arrived case and takes 2.3's permission
+  text; only a hop that resolved through a purge tombstone keeps `chat_read_only`.
+- **Notification payloads are decided at delivery.** `queue` copied the author's member names and
+  the first member's avatar; `process_due` now rebuilds title, sender and chat from the same
+  `shown_sender` rule at the delivery clock, so a withdrawn or restored share is honoured. The
+  reference's `NotifyPayload` gained `sender_avatar`, and A.5's set comparison tracks each row from
+  enqueue to delivery or cancellation rather than only rows still pending at a `Deliver`.
+- **Classifiers in the op's own terms.** Every alternative judgement now takes the subject and mode
+  the op was actually judged by (an owner subject at a Live mode could match a device-standing or
+  restore answer), and D-453's entry requires the decision's exact condition (own op, a row G0
+  accepts, refused at or after reach). Negative controls: a world whose account needs identity level
+  2, and a preserved replay whose live answer is nobody's entry.
+- **A managed field is not a reference.** `reply_to_id` is the SQL column the projector derives from
+  `reply_to`; ingest's reference checks read it too, so an otherwise ordinary send carrying only that
+  ignored field was refused for a hidden target and held for an unarrived one. `op::REFERENCE_KEYS`
+  is now the one list (reference, `perms`, `visibility`, the harness).
+- **The page is compared, not just rebuilt.** Reader family 2 compares `messages::channels` and
+  `messages::list` with the reference's sets both ways (100-row page bound), family 1 requires the
+  spaces the account holds a scope for, and two plants prove an extra private item and a missing
+  visible one are caught. The space list's completeness is bounded by the account's own scope rows:
+  the server's `refresh_guest` counts no thread or special channel while the reference's reach does.
+- **Search's cutoff on an erased hop.** The tombstone now keeps its occurrence time (`ErasedRecord`,
+  `PurgeFact`), so clearing the channel that held an erased public parent at or after it hides the
+  descendant in the reference too, as the server's `search_view` already did.
+- **One exclusion decision.** The fan-out shortcut and search's `ChatReader` both ask
+  `identity_load::exclusion_on_chain` (search keeps its per-request set cache).
+
+## ACCESS-1a review round 3 (2026-11-28)
+
+- **Drift is matched by re-judging, never by heuristics.** Each `known_drift.json` entry is accepted
+  only when the reference, re-run with just that entry's legacy rule put back (today's history floor,
+  an unarrived/hidden reference passing or refused as today, today's gate order, today's own-row
+  read), gives the server's exact answer. The loader also checks the cited decision's row and the
+  §6.3 class it permits. Two reference bugs surfaced this way: `chats_for` lost a thread's parent
+  chat behind an erased parent, and G3 skipped the item rule for live ancestors on a chain with an
+  erased hop (D-463, §2.7).
+- **Search and stage 4.** `search_view::CurrentView` asks `identity_load::ChatReader` only for a chat
+  with a `chat_exclude:` row on its chain (one pref read per view, at most one load and resolve).
+  Resolving every DM/internal chat took `search.rs`'s 50k first-screen test to 157-186 ms against
+  its 150 ms budget.
+- **Budget.** With the wider A.3/A.4 probes, the notification sets and tier B's full matrices, the
+  default 40 cases take ~82 s in `--profile gate` and the 12 debug cases ~45-49 s on the shared
+  machine (round 2: 54 s / 30 s). The count stays 40 (Astra: meets §6.2's floor).
+
+## Web Locks in tests: the request's promise settles when the holder lets go (2026-11-29, D-469)
+
+`navigator.locks.request(name, cb)` returns a promise that settles only once the lock is released
+(the promise `cb` returned settles), or rejects with `AbortError` when another context steals the
+lock. Since D-469 `SyncClient` relies on that: when the request that held the lock settles and the
+tab did not let go itself (`letLockGo`), the lock was taken from it while it is open, and it steps
+down (`lockGone`: stops syncing and writing the shared metadata, follows). A fake lock manager whose
+`request` resolves at once makes every tab step down right after it got the lock. The fakes in
+`web/src/lib/sync/*.test.ts` resolve the request only when its holder lets go;
+`restore-takeover.test.ts` adds `steal()`. Also there: a real-core web test can give each tab its
+own module instance (`vi.resetModules()` + `vi.doMock('./persist', ...)` + a fresh `import`), so
+each tab's disk writes are its own, while the globals (sockets, channel, locks) stay shared.
+
+## A fake IndexedDB for fencing tests (2026-11-29, ACCESS-core-deps r11)
+
+`web/src/lib/sync/browser.test.kit.ts` runs the real `persist.ts` over a fake of the `idb` package
+(`vi.doMock('idb', ...)`), shared by the tabs of one test browser. Three traps, all found the hard
+way:
+- **Commit on a real turn, not a fake timer.** IndexedDB commits a transaction once a turn of the
+  event loop passes with no request left on it. With `vi.useFakeTimers()`, a fake that commits on
+  `setTimeout` never commits under a plain `await tab.start()`; the kit captures the real
+  `setImmediate` at import and commits on it, and `settle()` waits for real turns as well as fake
+  timers.
+- **Hold back a read as a slow page, a write as a slow commit.** Transactions run one after another
+  in the order they were made (that order is what the fencing relies on). A held-back *read* that
+  kept its transaction open would block every later write of every tab, which no browser does:
+  a paused `loadHead` is the page awaiting, not a stuck transaction. So `gate` delivers a read's
+  result late while its transaction completes, and keeps a held-back write's transaction open
+  (later ones wait, as they would behind a slow commit).
+- **Name the kit `*.test.kit.ts`.** Vitest runs `*.test.ts` only, and the source scans skip
+  `.test.` files, so a helper with that name is neither a test suite nor scanned as app code.
+
+## Android on the record-aware contract (D-488 phase 2C, 2026-12-05)
+
+- **The UniFFI Kotlin bindings are generated and gitignored** (`android/core-bridge/src/main/kotlin/uniffi/`).
+  A worktree keeps whatever was generated last: after the FFI gains methods, regenerate them
+  (`pwsh scripts/build-android-core.ps1 -Debug`, or only its `uniffi-bindgen generate --library` step against
+  the host `chorus_ffi.dll`) or Kotlin won't see them. The jniLibs `.so` files are stale the same way.
+- **The JVM tests' org.json refuses a duplicate key** (Android's own keeps the last). The receipt fixture
+  has one, so a host that parses a frame first and drops what it can't read would drop a valid page in
+  tests and maybe not on a phone. The host's look at a frame is optional; the core decides.
+- **Room can't open on the JVM here** (no Robolectric, no device). The migration and storage tests run on a
+  real SQLite file made from `app/schemas/*.json` (`RoomFiles.kt`); a device check of the real open
+  helper (old APK with data → new APK, and the downgrade refusal) is still worth doing before a deploy.
+
+## D7: offsite backups and the S3 stand-in (2026-11-17)
+
+*Parked in full by D-466 (2026-11-28): this branch makes local backups only, and the offsite
+uploader and these notes live on `t3/offsite-parked` until after track E. The notes below are kept
+for when it returns.*
+
+*Superseded in part by D-425 (2026-11-22): there is no sidecar manifest, no server-side monthly
+check and no `offsite-state.json` any more; see "D7 simplified" below. The provider notes, the tar
+and the memory notes still hold.*
+
+**What an S3-compatible provider may differ in** (the stand-in accepts all of these, so none of it
+is exercised by a test; the first real upload is the first external check):
+
+- **URL style.** MinIO, Ceph/RADOS and most self-hosted gateways want path style
+  (`endpoint/bucket/key`, `offsite.path_style = true`); AWS and most cloud providers want
+  virtual-host style (`bucket.endpoint/key`). A virtual-host endpoint needs a DNS name that
+  resolves `bucket.host`, not a bare IP.
+- **Payload hash.** Some S3-compatible gateways and proxies insist on `UNSIGNED-PAYLOAD` (or a
+  special trailer) for a streamed body, and some reject it. This client hashes each part body and
+  signs that hash, which AWS documents and every gateway seen accepts; a gateway that rejects a
+  signed payload hash needs `UNSIGNED-PAYLOAD` in `sigv4`'s `Payload` (already implemented, not
+  wired to the client).
+- **Part size.** A real provider requires every part but the last to be at least 5 MiB; the
+  stand-in does not care. `offsite.part_bytes` defaults to 8 MiB and config validation refuses a
+  value below 5 MiB; the uploader also caps the part it holds at 8 MiB (`MAX_BUFFERED`), so a
+  larger configured value is accepted but the object is written in 8 MiB parts (the health answer
+  reports the effective size).
+- **`ETag` quotes.** A part's ETag comes back quoted (`"…"`) and may not be a plain MD5 for
+  multipart or SSE-KMS objects; the client passes it back verbatim in the completion body, which is
+  what the protocol wants.
+- **Clock.** SigV4 refuses a request whose `x-amz-date` is more than 15 minutes off; the server's
+  clock must be NTP-synced.
+- **Consistency.** A list right after an upload may not show it on some providers; the monthly
+  check therefore never trusts the listing: it reads the object the *state file* recorded uploading,
+  and an object this server did not upload is never reported as verified.
+
+**The age header does not name the recipient.** An `age` X25519 stanza carries an ephemeral share,
+not the recipient's public key, so the server cannot prove from the ciphertext alone that it was
+encrypted *to* the configured recipient. The monthly check therefore verifies the age magic, the
+`X25519` stanza tag, the manifest's recorded recipient, and the size and SHA-256 of the whole
+object; only the owner's identity proves decryption. D-165's "a monthly job restores the newest
+one into a scratch directory and checks it" is impossible with only the public half; the check
+plus `chorus-server offsite restore` are the two halves that are possible (reported to the owner).
+
+**Why a tar.** The set is `manifest.json`, `chorus.db` and the blobs the manifest lists, already
+on disk. A ustar tar of exactly those files (blobs at their sharded `blobs/<aa>/<bb>/<hash>` path,
+so `backup::restore` finds them under `<into>/blobs`) means a restore needs no Chorus build: `age
+-d` and `tar -xf` on any machine. The tar is written and read by hand in `offsite/set.rs` (only
+regular files, names under 100 bytes or split into the prefix field, no absolute or `..` names on
+unpack), because the workspace has no tar crate and adding one for this was unnecessary.
+
+**Memory.** Upload: producer thread tar → age → a one-slot `tokio::mpsc` of 64 KiB chunks; the
+async side keeps one `part_bytes` buffer. Peak is one part plus one chunk (`Uploaded::max_buffered`
+reports the observed maximum; the 200 MB test asserts it stays at or under the part size). On a
+part boundary the buffer is handed over whole, so a chunk that straddles a boundary is the only
+case that copies, and with 64 KiB chunks and a part size that is a multiple of 64 KiB that case
+does not arise. Restore streams the download into a temporary file beside the destination (the
+owner's PC has the space; the server never restores), hashing as it goes, then decrypts and unpacks;
+the temporary file is always removed.
+
+**`db::backup_to` and the nightly job.** The offsite step runs after `backup::create` returns, not
+inside it: the set must be finished and closed, and the upload must not hold the database writer or
+the async worker. `backup::start_nightly` returns the snapshot path from its blocking task and only
+then awaits `offsite::run_nightly`.
+
+**The trap the 200 MB test found: `sha256_hex(&hasher.finalize())` hashes the digest again.**
+`sha256_hex` takes bytes and returns hex(SHA-256(bytes)); passing it a finished digest computes the
+hash of the hash, which is self-consistent between the producer and the manifest but never equal to
+the object's SHA-256. `s3::hex` now formats a digest and `sha256_hex` is defined in terms of it, so
+`hex(&hasher.finalize())` is the one correct form, and the invariant in `upload` (the bytes sent
+must have the producer's length and hash) catches a dropped or duplicated chunk before completion.
+The small tests hid this because they compared two double hashes; the large one compared against
+the stand-in's own single hash of the stored object. Python's `hashlib` and `Get-FileHash` are what
+settled which side was wrong.
+
+**Traps the N4 reviews found, written down so they are not repeated.**
+
+- **S3 completes a multipart upload with `200 OK` before the object is assembled.** The body can be
+  `<Error>` even though the status is 2xx; a client that trusts the status marks a backup successful
+  when nothing was committed. The client now reads the completion body, treats `InternalError`,
+  `SlowDown` and `ServiceUnavailable` as retryable and anything else as terminal, and aborts the
+  upload on failure; the `.json` manifest is written first so a half-finished object can never be
+  "newest".
+- **A stand-in that reads `HeaderMap::get` hides a duplicate header.** The client once sent
+  `content-type` twice (from the signed headers and appended again), which real S3 either joins into
+  a different canonical value or refuses, while `get` saw only the first. The stand-in now reads
+  every value of each signed header and refuses a duplicate; the client sends what it signed, once.
+- **On Windows, `Path::join` with an archive member escapes the directory.** `..\victim`,
+  `C:\victim`, `C:relative` or `\\server\share\victim` passed the old `/`-only checks and
+  `File::create` truncated the victim. Only the exact names the writer produces are unpacked now,
+  checked as whole strings before a path is built, and restore unpacks into a staging directory it
+  created and renames it to the target only when every check passed.
+- **A counting global allocator cannot be used here.** The workspace sets `unsafe_code = "forbid"`,
+  so the memory tests run each measured upload in a process of its own and sample *that* process's
+  working set from `Get-Process` between two markers: the child writes an upload-start marker just
+  before `offsite::upload`, then a done marker when it returns and waits for the sampler to write a
+  stopped marker, so fixture setup and the post-upload hash/decrypt checks are never charged to the
+  upload. With an 8 MiB part the 200 MB upload reads 39.1 MiB, including the in-process stand-in's
+  request body; 100,000 blobs read about 50 MiB (repeated runs 49.7-50.4 MiB) and allow 70 MiB.
+  Measuring the shared test binary instead made the bound depend on test order (the 144 MB
+  round-trip test leaves allocator pages behind), and a sampler that does not stay for the whole
+  upload undercounts. A measurement that returns no number fails the test on Windows; on a platform
+  with no sampler the assertion is skipped explicitly, never passed on 0.
+- **A virtual-host list signs the bucket host but must also address it.** With `path_style = false`
+  the listing request went to the endpoint host while the signature named `bucket.endpoint`; the
+  client now builds the wire target from `signed.path` and sends the signed `Host` in both styles.
+- **Windows metadata-only handles do not pin directories.** Restore opens the canonical ancestors
+  with directory-list access and omits delete sharing. It checks the immediate parent's ACL for
+  delete-child grants that could override the scratch directory's own ACL. The key and staged tree
+  get protected ACLs from the native creation calls. An NTFS alternate stream would use the ACL of
+  its existing file, so it is refused as a key destination. Cleanup uses the native volume/file
+  identity, which is independent of timestamps.
+
+## D7 simplified: one object, a receipt, the ordinary restore (D-425, 2026-11-22)
+
+**Shape.** Offsite is now the local snapshot as one `age` tar object per upload attempt, a receipt
+(key, bytes, SHA-256) in `server_meta`, and an owner-side fetch that verifies the receipt before
+decrypting and then calls `backup::restore` or `backup::check_restorable`. The owner-private
+staging (`Scratch`, `EntryId`, `create_private_*`, the Windows ACL helpers) moved from
+`offsite::nightly` into `private_fs`, shared by both paths, so the local backup no longer depends
+on offsite code.
+
+**Traps found on the way, written down so they are not repeated.**
+
+- **SQLite URI authorities.** This bundled SQLite is built without `SQLITE_ALLOW_URI_AUTHORITY`, so
+  `file://server/share/x` is refused ("invalid uri authority") and `file://localhost/share/x` is
+  accepted but names `/share/x` on the *current drive*. A UNC share must be an empty authority with
+  the share as the path: `file:////server/share/x` (Windows opens `//server/share` as UNC). The
+  Windows test opens `\\localhost\<drive>$\...` when the admin share is reachable.
+- **ATTACH by a lossy path silently makes a new file.** `ATTACH DATABASE ?1` with
+  `to_string_lossy()` under a non-UTF-8 parent names a different path, which SQLite creates empty;
+  the rebuild check then compared against nothing. Attach a `file:` URI built from the native bytes,
+  `mode=ro` but not `immutable` (the staged copy's WAL must stay visible).
+- **`synchronous = NORMAL` in WAL mode can lose the last commit on power loss.** The receipt write
+  opens its own connection with `PRAGMA synchronous = FULL`, so a night counts as a success only
+  once its receipt is durable.
+- **Directory fsync.** Unix needs the parent directory synced after a rename or create for the entry
+  to survive power loss; the standard library cannot open a directory on Windows for flushing, and
+  NTFS journals directory changes, so `private_fs::sync_dir` is a no-op there.
+- **Rotation and aliases.** `Path::is_dir` follows symlinks and junctions, and canonicalizing an
+  alias before `remove_dir_all` deletes the directory it points at. Snapshots are now plain
+  directories only (`symlink_metadata`, and on Windows the reparse-point attribute as well, since a
+  junction is a reparse point too).
+- **Health and corrupt manifests.** Summing blob sizes with `sum()` panics on overflow in debug
+  builds, i.e. one corrupt manifest took the whole admin health handler down; use checked addition
+  and skip that snapshot.
+- **What a receipt proves.** Anyone with the public recipient can make a well-formed backup, so
+  decryption proves nothing about origin. The receipt, obtained from the server rather than from
+  storage, is what binds a restore to this server's upload; without one (the server is gone and no
+  receipt was kept) the only check left is the owner comparing `sha256sum` by hand.
+
+## D7 H1 re-review: the web tests need a fresh `web/src/lib/core/pkg` (2026-11-27)
+
+`scripts/verify.py` builds `chorus-wasm` into the cargo target and then runs `npm test`, but it never
+runs `scripts/build-web-core.ps1`, which is what copies the built `.wasm` plus the `wasm-bindgen`
+shims into `web/src/lib/core/pkg/`. That directory is gitignored, so a worktree that never built it
+inherits a stale copy (or none), and the conformance tests that load the real bridge
+(`web/src/lib/core/validate.test.ts` and friends) then run against an old core: ten new
+`fixtures/validate/` cases failed as "expected to throw" while the Rust side passed, which reads
+like a validation bug and is not. Run `pwsh -NoProfile -File scripts/build-web-core.ps1` once in the
+worktree after any `chorus-core` / `chorus-wasm` change (`wasm-bindgen` CLI 0.2.129 processes the
+0.2.128 crate in this workspace without complaint).
+
+## Sealing cost (E1f, 2026-11-16)
+
+Measured by hand on the owner's PC (Ryzen 5 5600X, Windows 11), six times-tabulated runs with the
+gate lock free and no `rustc` running. Code: `chorus-core` at the E1f commit and
+`web/src/lib/seal/` at the same commit; the class table (which field is sealed, E1d) is not merged
+here, so a payload is sealed directly at `text` with the associated data §3.3 gives a message's
+text. The full table, the raw logs and the per-run notes are in
+`F:\DunBuild\revisit-scratch\laneB-e1f-measurements.md`.
+
+Reproduce (both print 5 000 envelopes from the same fixed xorshift32 sequence, so the byte totals
+must agree between the languages):
+
+```
+. F:\DunBuild\chorus-env-revisit-b.ps1
+cargo test -p chorus-core --features seal --profile gate --test seal_cost -- --ignored --nocapture --test-threads=1
+
+cd web; $env:SEAL_COST='1'
+npx vitest run src/lib/seal/cost.bench.test.ts --disableConsoleIntercept
+```
+
+`--test-threads=1` because the two `#[ignore]`d tests in one binary otherwise run at once and
+measure each other wrong; `--disableConsoleIntercept` because vitest otherwise swallows the
+`console.log` of a passing test, so the run printed no numbers at all.
+
+1. **Reconnect with 5 000 queued ops ≤ 10 s: comfortable on native.** 17–20 ms to seal all 5 000
+   and 41–47 ms to open them with a small key ring, still under 0.5 s with a ring of 100. Sealing
+   is nowhere near this budget on Android.
+2. **The same budget on the web is tight to over.** 0.88–0.95 s to open 5 000 with a ring of 1,
+   but 11.6–12.4 s with a ring of 100: 200 of an open's 204 `crypto.subtle` calls at that size were
+   kid derivations, one HKDF per held key per open. Precomputed kid → key, and `CryptoKey` handles
+   (E1g), are what makes this comfortable; without them a large ring breaks the budget on any
+   client.
+3. **"A short message's op is about 2× on the wire" is over, and it is the base64 that does it.**
+   A `k` envelope is 1.78× the plain payload but **2.28×** the deflated plaintext that sync frames
+   carry; a `w` envelope for 3 audiences is 3.70×. If 2× is a budget, the envelope's base64url
+   (or binary in the frame) is the first thing to change.
+4. **Files: 1.02–1.03× the file size on the wire, and fast; memory is the cost.** A 50 MB file
+   seals in ~0.2 s and opens in ~0.17–0.24 s (≈220–320 MB/s of AES-GCM), but peaks at ~2.6× the
+   file size above baseline, so a phone sealing photos this way wants the chunked path rather than
+   the whole-file one.
+5. **Sizes look comfortable except the web's opening-JS headroom.** The Android `.so` is 2.64–3.28
+   MiB per ABI (the ciphers' share of it is not separable without a second checkout, so §10's
+   150–250 KB estimate stays untested), the wasm is 340 KB gz of its 500 KB budget, and the opening
+   JS is **294 KB gz of its 300 KB budget with 6 KB left** while the seal module that must live in
+   it gzips to 11.8 KB before minification. That budget is likely to fail in E2 unless the opening
+   script imports less.
+
+One caveat on the numbers: **the web numbers for a large key ring were taken before the handle API
+(E1g).** It removed the per-open key-id derivation, which is what made a ring of 100 take 11.6–12.4 s
+and 204 `crypto.subtle` calls an open, so those rows (open with a ring of 10 and 100, `k` and `w`)
+must be measured again with `cost.bench.test.ts` as it stands now; the other web rows and every
+native and byte row are unaffected.
+
+### 2026-11-18: runtime handle purposes
+
+TypeScript readonly does not prevent JavaScript mutation. Seal handles now freeze
+the public object and retain purpose beside the CryptoKey in the private WeakMap.
+Crypto dispatch and keyring persistence validate the private purpose. Regression
+covers Reflect.set, defineProperty, wrong-purpose encryption and persistence.
+
+
+### 2026-11-18 (later): b2 second F1 re-review
+
+Hydrogen re-reviewed `06186fe4..15880253` read-only: **MERGE**, F1-R1 closed, all seven F1 items
+pass; five non-blocking findings (handle minting through the exposed constructor; the worker's
+`aesKey` lacks `instanceof CryptoKey`; device records are validated twice and fields read twice;
+two stale comments; two test gaps). The saved notes are
+`F:\DunBuild\revisit-scratch\reviews\b2-f1-rereview2-hydrogen.md`.
+
+The constructor finding is fixed here (wip): `Handle` takes a module-private symbol token and its
+prototype is frozen, so `new (handle.constructor)('seal', key)` throws; `crypto.test.ts` proves it
+and fails on the pre-fix code. The other four findings remain; they are web-only edits.
+
+**Blocker:** a changed-base gate now covers 198 files (the base branch moved) and runs
+rust+wasm+android; the Android stage crashed twice with "Gradle daemon disappeared", and that run
+brought F: from 3.26 GiB free to 0.06 GiB. Builds, gates and reviewer sessions are stopped until
+F: is back above the 8 GiB rule; no other lane's process or artifact was touched (only stale
+`F:\DunBuild\tmp\chorus-catchup-writes-*` test temp and one idle antigravity run folder were
+removed). Next: gate this commit alone, fix the remaining four findings with regression tests,
+gate, then commission a focused re-review.
+
+
+### 2026-11-19: b2 F2 fixes, and the gate base they were verified against
+
+`5791f245` (the constructor fix) is gated: the follow-up gate uses the **immutable base
+`15880253`**, not `HEAD` (which would omit a committed WIP) and not the moving
+`t3/decisions-revisit-rearchitecture` ref (which selected 198 unrelated files and ran
+rust+wasm+android).
+
+The other four findings from `reviews/b2-f1-rereview2-hydrogen.md` are fixed in the same round:
+
+- **F2-2:** the worker's `aesKey` requires a real `CryptoKey` (`bad_key`), so a lookalike object or
+  a page-side opaque handle is refused before any crypto instead of reaching WebCrypto
+  (`open_failed`) or being reported as `bad_length`. Regression in `sw.test.ts`; it fails on the
+  pre-fix code.
+- **F2-3:** `storedFromRecord`, `deviceRecords` and `halvesBelong` read each record field exactly
+  once, so a getter cannot hand one value to the checks and another to the record; the IndexedDB
+  backend is a store again (a device record is validated once, in `openKeyring`). Two regressions in
+  `keyring.test.ts` (both fail before).
+- **F2-4:** the persistence comments in `sw.ts` and `index.ts` say what the code does: the keyring
+  keeps each half's key beside its purpose and rebuilds the handle on read; a handle is never stored.
+- **F2-5:** `sources.test.ts` fails if any file outside `lib/seal/` imports `seal/handles` or
+  `seal/raw`, and `keyring.test.ts` refuses a one-usage handle on `putKey`.
+
+Second-family sign-off is still pending, and the branch has no JVM seal coverage (no seal surface in
+`chorus-ffi` here; lane-e runs that suite after its binding rebuild).
+
+
+### 2026-11-19 (later): round 3 residual findings
+
+Hydrogen's focused review of `15880253..da096e21` returned MERGE with three non-blocking findings,
+all fixed here:
+
+- **test gap, `sources.test.ts`:** the walk now skips the exact `lib/seal` directory (not any name
+  ending in `seal`, so a future `unseal/` cannot hide), recognises an internal import written with an
+  explicit extension (`seal/handles.ts`, `seal/raw.js`), and fails if it scanned nothing. A pattern
+  test pins the cases, including that `web/src/lib/handles.ts` (the app's own UI module) is not one.
+- **`sw.ts` `openK`:** passes `key?.seal`, so the exported function gives `bad_key` for a missing key
+  instead of throwing a TypeError on `key.seal` (the regression fails on `da096e21`).
+- **`keyring-read.ts`:** `storedKey` and `isHalf` read every field once, so the getter-swap class is
+  closed at the store's boundary too (`indexedDbBackend().putKey` calls `storedKey` directly); the
+  regression fails on `da096e21`.
+
+
+### 2026-11-19 (later still): round 4 residual findings
+
+Hydrogen's narrow review of `da096e21..5058b379` returned NOT MERGE with three minor findings, all
+fixed:
+
+- **`sources.test.ts` on Windows:** the walk built child paths with `'/'` while the skip target came
+  from a `'\\'`-resolved path, so the exact seal directory was never skipped and only the test's
+  current imports (`./handles`) hid it. The walk now uses `node:path`'s `join`/`resolve` throughout,
+  and asserts the seal directory was never visited (the assertion fails on the old mixed
+  separators).
+- **`storedKey` halves:** `asHalf` rebuilds each half as a fresh `{ purpose, key }` from the values
+  it checked, so an extra field or a `key` getter cannot ride into the record or be read again by the
+  store (`indexedDbBackend().putKey`); the regression fails on `5058b379`.
+- **Worker arguments:** `open`/`openW` answer `no_key` for a nullish key list or nullish entries, and
+  `unwrap` answers `bad_length` for a wrap that is not bytes, instead of throwing a TypeError; the
+  regressions fail on `5058b379`.
+
+
+### 2026-11-19 (final): round 5 clean
+
+Hydrogen's narrow review of `5058b379..f6a7a5b5` returned **MERGE with no findings in the delta**: the
+three round-4 fixes PASS and the F2/F1 spot-check is clean (condensed in the scratch at
+`reviews/b2-f1-rereview5-hydrogen.md`). Two informational, pre-existing shape-trust notes in `sw.ts`
+are accepted as limits: `buildAd` expects an `SwAdInput`, and the worker's `ad`/`context` bytes always
+come from `buildAd`/`concat`; a future untrusted caller should guard them with `SwError`.
+
+Review chain: F1 range `06186fe4..15880253` MERGE (5 findings) → `15880253..da096e21` MERGE (3
+findings) → `da096e21..5058b379` NOT MERGE (3 findings) → `5058b379..f6a7a5b5` MERGE, no findings.
+Every fix landed with a regression that fails on the previous tip, and every commit since `15880253`
+is gate-verified against that immutable base (web stages: the delta is web-only).
+
+
+### 2026-11-20: the second-family review's blockers (B1-B5)
+
+The independent review of `0b60ccc2` (`reviews/b2-final-sol62.md` in the revisit scratch)
+found five blocking issues; each was checked against the code, given a regression that fails on
+`0b60ccc2`, and fixed in its own commit:
+
+- **B1, a `SealKey` assembled from two secrets:** a handle proves its purpose, not its secret, so
+  `{ ...a, seal: b.seal }` passed every per-half check and sealed under B's key an envelope labelled
+  A. A held key is now one frozen `{ kid, seal, wrap }` registered when it is issued (`importSecret`,
+  or the keyring's reader from a validated stored record: stored halves are trusted local data,
+  §4.10); `seal`, `sealMulti`, `open`, `wrap`, `unwrap` and `unwrapSecret` take only an issued key
+  (`bad_key`) and the keyring's `putKey` only an issued key (`bad_input`). Regressions:
+  `handles.test.ts` and `keyring.test.ts`, "(B1)".
+- **B2, device bytes changed during the check:** `deviceRecords` kept references to the caller's
+  three public byte arrays across the asynchronous ECDH and signature proofs, so a caller could
+  change the SPKI after WebCrypto imported it and the store received bytes that were never proved.
+  It now copies the three arrays before anything awaits and checks, stores and returns only the
+  copies (reads go through the same function). Regression: `keyring.test.ts`, "(B2)".
+- **B3, numbers the wasm binding changed:** a `u32` parameter takes a JS number modulo 2^32 and
+  truncates a fraction, so `sealFilePlan(2 ** 32, …)` planned an empty file and `sealIsPaddedLen(2 **
+  32)` answered for 0; `JSON.stringify` turned a bound -0 into 0 and NaN, an infinity or a hole into
+  `null`. `layout.ts` now checks before the call: a file length that is not a `u32` is `bad_size`
+  (as `filePlan` and `file::plan`), an epoch or a Shamir count `bad_input`, a padding length past
+  2^32 uses `./pad`'s copy of core's arithmetic (so the predicate answers for 2^32, the padding of
+  2^32 - 1 bytes), and the AD input is checked as the worker's `buildAd` checks it. Regressions:
+  `seal.test.ts`, "(B3)".
+- **B5, the worker's `openK` ignored the key id:** the exported helper opened a `k` envelope with
+  whatever key it was handed, so an envelope relabelled to another id still opened under the key
+  that sealed it, where `open`, the page and core answer `no_key`. `openK` now requires the key's id
+  to be the envelope's (`no_key`; a missing key stays `bad_key`). Regression: `sw.test.ts`, "(B5)".
+- **B4, plaintext the web opened and core refuses:** both web readers stripped a leading BOM
+  (`TextDecoder`'s default) and accepted what `JSON.parse` accepts, so `EF BB BF null`, a string or
+  member name escaping a lone surrogate, and `1e400` (an infinity) opened on the web and were
+  `bad_input` in core (`serde_json`). The decoders now keep the BOM (`ignoreBOM: true`, as
+  `String::from_utf8` does), and the page's `checkOpened` and the worker's copy refuse lone
+  surrogates in strings and member names and non-finite numbers, beside the depth rule. Five shared
+  `seal_open` vectors pin it on Rust, the page and the worker (`envelope_open_bom`,
+  `_lone_surrogate`, `_lone_surrogate_name`, `_number_overflow`, and the `_surrogate_pair` control);
+  the first four fail on the web before the fix.
+- **`MAX_DEPTH` comments:** every comment on this branch already says 126; the remaining mentions of
+  128 are `serde_json`'s own container limit, which is correct. The stale 128 comments the handoff
+  names are in b3's `op.rs`/`NOTES.md`, not on this branch.
+- **B4 gate is still open (committed `wip:`):** the change adds `fixtures/`, so its gate runs every
+  stage. Run 1 failed only on `chorus-server`'s `sparse_current_view_50k_first_screen_stays_within_budget`
+  (152.9 ms against 150 ms). Run 2, that test alone, also failed, but it overlapped another lane's
+  gate. No file under `crates/` changed since `15880253`, so the test is unrelated to this change.
+  Before it, `cargo test -p chorus-core --features seal --test fixtures` passed with the new vectors,
+  and the web seal suite and `npm run check` are clean. Next: run the full gate once more while the
+  machine is quiet, then drop the `wip:`.
+
+
+### 2026-11-21: b2 F2 encryption review fixes
+
+The page and service-worker readers share the plaintext parser. Rust checks the syntax of every
+source member before duplicate names collapse, with a 127-container source limit. The 126-container
+sealed-value limit applies to the surviving object. Rust's default serde_json number parser rounds
+its integer significand before scaling, so JavaScript's Number conversion can overflow where Rust
+is finite, and vice versa. Shared vectors exercise both directions, overwritten strings and
+numbers, and the two source nesting boundaries.
+
+WebCrypto captures BufferSource arguments when a native operation starts. Any argument the module
+needs for a later operation or for serialization must be captured before yielding. The page and
+worker clear their temporary byte buffers when finished, including when a crypto operation rejects.
+The worker accepts only frozen tuples issued by the validated IndexedDB reader or its fixture
+importer. The keyring still treats IndexedDB as trusted local storage.
+
+During this round a cached Cargo fixture executable reported three old nested-number failures
+against the current fixture files. Updating the source file timestamp forced a rebuild without a
+source change, and the complete Rust fixture runner passed.
+
+### 2026-11-21: b2 F3 encryption review fixes
+
+- **A byte argument is a `Uint8Array`, nothing else (F3-A1, F3-O1).** `new Uint8Array(x)` is not a
+  copy for every `x`: over an `ArrayBuffer` it is a *view* of the caller's storage, so a cleanup
+  that zeroes "its copy" erased the caller's secret; over a number it is that many zero bytes, and
+  over `undefined` it is empty (an ECIES wrap of no secret at all). `bytes.copy`, `lp`, `lp32` and
+  `concat` now read the intrinsic `%TypedArray%` tag and length and refuse anything else with
+  `bad_input` (the worker with its own `SwError`), as core refuses a byte argument that is not
+  base64url text. WebCrypto also reads an absent `additionalData` as empty, so the worker checks the
+  AD and a wrap context before any decrypt.
+- **Opened numbers are serde_json's doubles, not the nearest ones (F3-A2).** The opener in core
+  accepts any JSON number a writer sealed, and serde_json 1.0.151 without `float_roundtrip` (nothing
+  in the workspace enables it) is not correctly rounded: it rounds a u64 significand to a double and
+  then multiplies or divides once by the nearest double to 10^|e| (repeatedly by 1e308 past the
+  table). `1.0000000000000003` opens as `1.0000000000000004` in Rust, where `Number()` gives
+  `…02`. `opened-json.ts`'s `serdeNumber` is a step-by-step copy of `de.rs`; every number token
+  that is not an integer of at most 19 digits goes through it, and the source is rewritten where it
+  differs from `JSON.parse`. Six `envelope_open_number_*` vectors (significand, scaled exponent,
+  negative exponent, past-u64 integer, subnormal past the table, smallest normal) pin it on Rust,
+  the page and the worker; their `expect` is written in ryu's float form so the Rust runner compares
+  a float with a float. If serde_json is bumped or `float_roundtrip` is enabled, re-derive
+  `serdeNumber` and these vectors.
+- **A JSON array is its own indexed data (F3-A4).** `for…of` reads an array through
+  `Symbol.iterator`, which an own property or a patched prototype can point at other values, while
+  `JSON.stringify` (and so the wasm check and core) reads the indexed elements. The page, the worker
+  and the wasm wrapper now read the wrap list and each pair through `elements.ts`'s
+  `jsonElements`: own data elements, each read once, a hole or an accessor refused.
+- **A lone surrogate is refused on the page as in the worker and core (F3-O2).** `TextEncoder`
+  and wasm-bindgen's string passing both write U+FFFD for an unpaired surrogate, so a wrap `what`
+  of `'\uD800'` collided with `'�'` on the page while the worker refused it. The page's `lpText`
+  and every string argument of the layout wrappers now refuse a non-string or a lone surrogate with
+  `bad_input` before anything awaits. An envelope read as a parsed value is where the web and core
+  can still part: serde refuses a lone surrogate anywhere in that text before any field is read, so
+  both envelope parsers walk the whole value first (`boundary.ts`'s `wellFormedDeep`) and answer
+  `bad_input` before the version, a length or an alphabet — as far as the parsed value still shows
+  the text, which is not every place core looks (laneB F6; vectors `f6_envelope_*_lone_surrogate`;
+  what a duplicate member hides is the F7 entry below).
+- **Core had two judges of a bound value, and the one plan used judged nothing (laneB F6).**
+  `seal::ad::bound_text` refuses what §3.4 forbids a writer to bind (-0, a fraction, an exponent,
+  a larger integer, an object, a boolean, a list holding anything but strings), but `classes.rs` had
+  its own private `bound_text` that only wrote `canonical(value)`, and plan, open and `seal_bound`
+  all went through it (`check` builds no bound value at all: it judges what is already sealed, so it
+  reached neither judge): an `attachment.create` with `size: -0` planned and bound the
+  text `-0.0`, which a JavaScript reader re-serialising the op writes as `0` (an unopenable value).
+  `classes.rs` now asks `ad::bound_text`. A -0 at a plain path is still never judged (Rust plans it),
+  and the web's whole-op wrappers hand it to core as `-0` (`boundary.ts`'s `opText`). Vectors
+  `f6_op_plan_bound_negative_zero` (refused) and `f6_op_plan_plain_negative_zero` (planned).
+
+### 2026-11-23: F7 — the envelope's own text, and what a parsed value cannot show
+
+An envelope read as a **parsed value** cannot see what core's `serde_json::from_str` refuses in the
+envelope's *text*, and F6's `wellFormedDeep` (which walks the value) is not a substitute for it:
+
+- a duplicated member: core reads the first, `JSON.parse` keeps the last, so the overwritten one can
+  hold a lone surrogate the walk never sees — a value the web **accepted** where core refuses;
+- a number outside a double's range: `1e400` arrives as `Infinity`, so `$s` is not an integer
+  (`bad_envelope`) where core refuses the token (`bad_input`);
+- nesting past serde's own limit: 128 containers, because serde counts the outermost value as a
+  level; `{"$s":2,"x":[[…]]}` was `newer_version` where core answers `bad_input`. That limit is one
+  container below a sealed plaintext's 128 (§3.4), which core counts on the source itself
+  (`envelope::parse_bounded`) rather than through serde.
+
+`opened-json.ts`'s source scan is now `serdeJson(source, containers)`; `parseOpenedJson` is the
+plaintext form (`MAX_DEPTH` 128, §3.4) and the envelope text form passes the new `SERDE_DEPTH`
+(127). The page's `parseEnvelopeText`/`checkEnvelopeText` and the worker's copies read the text
+through that scan and then run the **same judge** as the parsed forms (`parseEnvelope`): one judge,
+two doorways. The fixture adapters hand the vector's text — never its parsed value — to the text
+forms, so `seal_envelope_check` now pins the web against core's codes. Vectors
+`f7_envelope_duplicate_lone_surrogate`, `f7_envelope_version_overflow`,
+`f7_envelope_unknown_member_too_deep`, and `f7_envelope_unknown_member_depth_limit` as the control;
+six web failures before the fix (three per implementation: accepted, `bad_envelope`,
+`newer_version`).
+
+The parsed readers also read an envelope twice: `plainObject` walked the live value and then copied
+it, so a Proxy that answers differently on a second read could show the walk a well-formed nonce and
+the copy a lone surrogate, and the field answered a length or alphabet code instead of `bad_input`.
+The walk is now of the copy itself: each member's name is checked as it is copied, `plainObject` deep-copies
+nested arrays once via `elements.ts`'s `jsonArrayCopy` so every wrap pair and list element is read
+once, and `jsonArrayCopy` bails out at the first hole or accessor in O(own keys) without stepping
+through sparse holes; the regressions are a Proxy whose `getOwnPropertyDescriptor` lies from its
+second read and sparse-array wrap inputs (`envelope.test.ts`).
+
+What the text forms do not close (E1d's job): every reader that takes an envelope **already parsed**
+still cannot see those three cases, because the text is gone by the time it is called —
+`parseEnvelope`/`snapshotEnvelope`/`checkEnvelope`/`open`, `layout.sealEnvelopeCheck` (the wasm
+binding re-parses a snapshot), `raw.open`, and the worker's `parseEnvelope`/`openK`/`openW`/`open`/
+`swFixtureApi.open`. `checkEnvelopeText` (exported by `index.ts`) is the only web check that answers
+as core does today; at E1d the op opener reads the op's text and hands each envelope's source to it.
+F6's claim is narrowed accordingly: a lone surrogate is refused anywhere **the text keeps** — every
+member and value a duplicate did not overwrite.
+
+### 2026-11-22: b2 and b3 integrated into lane E; one nesting limit again
+
+Lane E now carries b2 (`t3/e1-seal-fixes` to `3241a107`) and b3 (`t3/seal-payload-classes` to
+`f4bf188c`), cherry-picked with `-x`; each conflict resolution is its own `integrate:` commit that
+says which side's fix it kept (usually both).
+
+**The nesting limit is 128 containers, counted on the source.** b2 had lowered `MAX_DEPTH` to 126
+because serde_json's own recursion limit (128) refused `{"value": …}` around a deeper value before
+the check could answer, and its web reader copied serde's budget (127 source containers, 126 for the
+surviving value). b3 then gave core its own bounded reader (`envelope::parse_bounded`, serde's
+`unbounded_depth` feature with the limit disabled after counting), so serde no longer decides, and
+ENCRYPTION §3.4 and D-305 both say 128. Every reader now counts the plaintext's source brackets,
+overwritten duplicate members included, and refuses the 129th container: core (`parse_bounded`,
+`check_depth`, `canonical_value`) and the page and worker (`opened-json.ts`). The shared vectors are
+`envelope_{seal,open}_depth_{limit,over}` (128 and 129) and `envelope_open_duplicate_depth_*` (128
+and 129 source containers). The Rust fixture runner reads vector files without serde's limit, since
+a 128-deep answer sits one container deeper in its file.
+
+### 2026-11-28: fix round 4 - what "already sealed" means to a writer
+
+- **Plan and finish share one rule for what still needs sealing (F1).** A value at a sealed path that
+  parses as a well-formed envelope of a version this build reads is already sealed: `plan` gives it
+  no slot, so a retry plans the empty list, and `finish` accepts the empty list and gives the op back
+  unchanged. Before this, plan exempted such a value from the §3.6 file-key rule but still returned
+  the envelope's canonical JSON as a slot's plaintext, so a caller that sealed it produced an
+  envelope inside an envelope that every reader refuses at a file-key path. A value whose `$s` is a
+  version this build cannot read is **content** on the write side: a caller's own JSON may be any
+  object, so the writer seals what it is given and leaves "needs a newer Chorus" to the reader
+  (`open_plan`'s `newer` list). Do not widen `needs_sealing` to newer versions: every payload value
+  then becomes unsealed by shape, and `check` reports `newer_version` for an op plan accepted (the
+  props generator found exactly that).
+- **A bound number's spelling only survives in text (F2).** `ad::bound_token` (Rust) and
+  `boundTextOf` (worker) judge a bound value from the wire's own token, so `12e0`, `12.0`, `-0` and
+  `9007199254740992` are refused before anything normalises them. `api::seal_ad` takes `boundJson`
+  (tokens) beside `bound` (parsed values), never both; the page's split `sealOpOpenPlan` takes the
+  op's text only; the worker's `buildAd` reads tokens only and `buildAdFromValues` is the separate
+  local builder. Vectors `ad_bound_tokens` (same AD bytes as `ad_attachment_file_key`) and
+  `ad_bound_token_{exponent,fraction,negative_zero,big_int}`.
+- **Default features must build every core test target (F3).** `cargo test -p chorus-core` with no
+  flags is the check the gate runs for the default feature set; a seal-only test file without
+  `#![cfg(feature = "seal")]` (or a feature-gated fixture dispatch arm for a keyless API) fails the
+  whole run to compile. The keyless refill (`seal_op_open_finish`) exists without the feature and its
+  vectors run there.
+- **A stale slot or refill list costs one pass (F4).** `finish`/`open_finish` compare their sorted
+  list with the payload's with `same_paths`, not with a `contains` scan per path, and answer one
+  `slots do not match the sealed paths` error; the API discarded the missing/extra detail anyway.
+
+### 2026-11-28: fix round 5 - one read of a record, for the writer and the reader
+
+- **The writer reads a record exactly as its reader does, once (`seal::op` `Held` + `review`).** Every
+  present sealed path is read as plaintext, a readable v1 envelope (its rule's form and a padded
+  ciphertext), a later version, or something that looks sealed and is not readable. `plan` and
+  `finish` require the writer's acceptance of it — no slot for an envelope, a refusal for a card that
+  carries a wrap list, a refusal for anything the reader would refuse — and the AD budget is measured
+  over every field that will carry an envelope, including the already-sealed ones. Rounds 2-4 each
+  fixed one path (a file-key slot, a retry, a partly sealed message) that the writer produced and its
+  own reader refused; the state read is what stops the next one.
+- **A field of a later version refuses the retry; it is not content.** Round 4's note said a newer
+  value is content on the write side. Round 5's review showed the consequence: `{"$s":2}` was sealed
+  as an object, so opening the v1 envelope delivered the object and the marker was gone (§3.1 says
+  the marker wins "whatever else the envelope holds"). The writer now refuses the record, which also
+  keeps the property "plan accepted ⇒ `check` passes" true; the generator in `seal_op_props` found
+  the other branch immediately when the field was preserved instead.
+- **`finish` re-reads its own output, but cannot re-measure the AD.** `finish(kind, payload, slots)`
+  has no op coordinates, account or creating op, so it checks the states of the finished payload
+  (envelope form, padded size, nothing left plaintext) and leaves the budget to `plan`. That is sound
+  because finishing replaces values only at sealed paths and §3.3 binds no sealed value: the bound
+  data, and its measured length, are the ones plan accepted. A caller that finishes without planning
+  can still hand over a record over the cap; do not grow `finish` a second budget, give it the op
+  parts if that ever matters.
+- **A padded-size check belongs to the reader's state.** `Held` refuses a ciphertext whose
+  `c - 16` is no Padmé size as `bad_size`, so `open_plan` answers it before the cipher would fail
+  `bad_padding`, and `check` still says `bad_size` (§8.2). The keyless tests in `open_tests` build
+  their envelopes through `pad::padded_len` for the same reason.
+- **Blessing fixtures rewrites all of them.** `CHORUS_FIXTURES_BLESS=1` re-serialises every case
+  through `serde_json`'s sorted map, so 173 existing files picked up key-order diffs that had nothing
+  to do with the change. Bless only what you added (or restore the rest with
+  `git checkout-index -f -- <paths>`), and read the new `expect` before committing it.
+- **The gate lock can look like a hung test run.** `chorus-env-revisit-b.ps1` waits up to 12 minutes
+  while `F:\DunBuild\revisit-scratch\gate.lock` is fresh, and a gate process that dies mid-build
+  leaves the lock behind. Before debugging a `cargo`/`vitest` command that "hangs", check that file
+  and whether its pid is still alive.
+- **The worker's local AD builder takes one form.** `buildAdFromValues` now refuses a non-null
+  `boundJson` as `buildAd` refuses `bound`: both forms present used to mean one was silently
+  dropped, and a token table alone meant an AD with no bindings.
+- **A bound token takes its range from `bound_text`.** Only the spelling (no fraction, exponent,
+  leading zero, negative zero) is the wire's; the parsed value goes through the one bound-value judge,
+  so the canonical range has one answer for both forms.
+- **The sources guard looks for judgement, not a read.** A file-key member read is a rule copy only
+  where the value's length (or a comparison with 32) is judged; a forwarded read is not, and a
+  destructured alias or an assignment from the read is followed to its check. Keep every pattern
+  bounded: one unbounded `{...}` window still ran over every production source and took minutes.
+
+### 2026-11-29: fix round 6 - the writer returns only what every reader accepts, by construction
+
+- **One acceptance function and one limits function (`seal::op::accept`, `seal::op::limits`).**
+  Round 5 shared the per-field state read but still composed acceptance five times, and the limits
+  lived in three places, so the payload cap and the per-value `lp` limit were each missed by a writer
+  exit. Every writer exit and every reader now calls `accept`, whose `Reader` table is the only
+  place a state becomes an answer, and `limits` is the only place a limit is applied: the 256 KiB
+  payload cap (`op::MAX_PAYLOAD_BYTES`), the per-value `lp` limit and the 65 535 bound pairs
+  (`ad::ad_len`, which `ad::ad` asks before building), and the 8 MiB AD total (D-465). The source
+  scan `acceptance_and_limits_are_one_function_each` fails when either leaks into another function;
+  if you add a limit, put it in `limits`, not in a consumer.
+- **`finish` takes what `plan` took.** `finish(op, created, input, slots)`: `input` is the plan's
+  digest (`plan_input`, SHA-256 over the op's kind, identity parts, payload and creating op), so an
+  op changed between the two calls (an attachment added) is refused instead of finished into
+  envelopes that bind the old list. This supersedes round 5's note that `finish` cannot re-measure
+  the AD: it now runs the whole acceptance, bindings included, on its output. On the wire
+  `seal_op_plan` answers `{input, slots}` and `seal_op_finish(op, created, {input, slots})`.
+- **`plan` judges its own output.** It builds the record each slot will become with the smallest
+  envelope its value can take (a `k` envelope over the padded plaintext) and asks `accept` about
+  that, so a text that fits as plaintext but not once sealed is refused before anything is
+  encrypted. A `w` envelope is larger; `finish` measures the real one.
+- **The refill is a writer exit too.** `open_finish`'s output is a plaintext record a device plans
+  again, judged by the `Plain` reader: a refilled value that looks sealed is refused, since a plan
+  would keep it as an envelope rather than seal it as content.
+- **A reseal starts from plaintext (`seal::op::reseal`, `api::seal_op_reseal`, `sealOpReseal`).**
+  `plan` keeps a well-formed envelope already in the record, which is right for the `must_seal`
+  retry of fields this device sealed for this op, but a writer holds no keys to tell whether that
+  envelope is under the current epoch or binds the record's current values. After `stale_key` the
+  device calls `reseal` on its pending plaintext (or the op opened with `open`); handed a sealed op
+  it refuses with "a reseal starts from plaintext" instead of planning nothing and resending the
+  stale envelopes (r5 review finding 4; ENCRYPTION.md §8.2).
+- **A `w` envelope binds at most one `lp` of AD.** Each wrap carries the field's whole AD as
+  `lp(context)` (§3.5), so a message whose `attachments` list is just under one `lp` (5 461 ids)
+  seals `k` but can never seal `w`: `cipher::seal_w` refuses, and a hostile record carrying a `w`
+  envelope there failed every reader `open_failed` while plan and finish passed it. `limits` now
+  refuses that field `too_long` for writer and readers alike. The property test found it.
+- **The property test reports what it reached** (`every_writer_success_opens_with_the_reader`,
+  run with `--nocapture`): per kind, records sealed and opened vs skipped (with the reason), and per
+  class, writer successes vs refusals. It fails when a kind with a sealed path is never sealed or a
+  class never reaches the side it exists for, so a regression that makes `plan` refuse cannot turn
+  it into a no-op. Its last round carries every listed path, since the 1-in-3 picks never drew the
+  sealed fields of some kinds; `card.set` (SEALED_AHEAD) is generated by hand.
+- **`-0` and `0` plan to different digests.** The digest binds the op as written; the slots are
+  the same. A test comparing a whole plan across the two compares `.slots`.
+- **§3.6's file-key rule is part of `accept` (fix-r7 item 1).** Round 6 kept it as a separate
+  check in `plan` and in the readers, so a caller that sealed a bad `avatar_key` itself (§3.3's AD
+  does not depend on the sealed value, so the good record's plan gives the slots) got it back from
+  `finish`, and `open` refused the result. `accept` now refuses a plaintext file key (or a card's own
+  avatar key) that is not `b64(F)` for 32 bytes for the `Writer` and `Plain` readers: `plan`,
+  `reseal` and `finish` on their input, and the refill on its output. `open` asks the same `Plain`
+  acceptance about the values it opened (`opened_failures`), so a bad key still fails at its own
+  path. The one copy outside `accept` is `value_problem`, the rule exposed whole to the page's
+  WebCrypto opener, and the source scan allows exactly that. The shared vector
+  `ops_finish_attachment` finished a 3-byte key (`Fh3k`); it now finishes the 32-byte key the plan
+  and open vectors use, and the short key is `ops_finish_attachment_short_key_refused`.
+- **The refill measures (fix-r7 item 2).** `open_finish(op, created, opened)` takes the op's parts
+  and the creating op, as `open_plan` does, and asks `accept` with `Bind::Measure` on its input and
+  its output. Round 6's refill took only the kind and payload and skipped every binding, so a
+  sealed message one byte past one `lp` of `attachments` (or many quote items past the 8 MiB AD
+  total) refilled into a record `plan` and `reseal` refuse. On the wire it is
+  `seal_op_open_finish(op, created, slots)` (wasm `sealOpOpenFinish`, UniFFI, the page's
+  `sealOpOpenFinishJson(op, created, slots)`; `openOpPlanned` passes the creating op's text it
+  planned with). The source scan fails when any call of `accept` passes `Bind::Skip`, but the
+  server's keyless check, allowed by (file, function).
+- **`check` refuses past the cap before it classifies (fix-r7 item 3).** It used to classify the
+  payload and then hand the classification to `accept`, so an over-cap record got a full field walk
+  before its refusal, against §8.3. `check` now asks `accept(Reader::Server, …, None)` directly, and
+  `accept` applies the cap first; `check_classified` remains only for a test that passes a
+  fabricated classification.
+
+### 2026-12-03: E1 round 9 copied attachment compatibility
+
+The review pin, `4b4ea132`, was outside `main`. A first-party source scan found E1 whole-op
+sealing in core, boundary wrappers and fixtures. The Web and Android snapshot callers still
+emitted plaintext copies. There was no evidence of persisted E1 copies using the previous
+id-addressed coordinates. E1 fixtures use the signed §2.2 decimal positions and §3.3 binding
+order. E3/E5 own acceptance, projection and emission. If persisted copies using the old
+coordinates are discovered, resolve compatibility before using the new coordinates on those
+records.
+
+## E1 merge: the web keyring is fenced (2026-12-06, Claude Opus 5.5)
+
+Lane E kept the web keyring (`web/src/lib/seal/keyring.ts`, `keyring-read.ts`) in an IndexedDB
+database of its own, `chorus-keys`. Integration's D-481 fencing scan
+(`crates/chorus-server/tests/fenced_writes_choke_point.rs`) allows nothing but `sync/persist.ts` to
+reach IndexedDB, so the merge failed it with no textual conflict. The orchestrator's rule was an
+allow-list entry only if every keyring write is add-only or idempotent per key id and the database
+closes on `versionchange`. The second held (`blocking()` closed the connection). The first did not:
+a `keys` row is idempotent (the kid is `kidSecret` of the same secret both halves derive from), and
+`sealed_scopes` is add-only, but `pins` is replaced when the person accepts a new key (ENCRYPTION
+§4.7) and `device` is one overwritten record. A tab that lost the lock could have put an older pin
+over a newer one. So the keyring now writes through the fenced writer:
+
+- Its records are rows of the replica database's `kv`: `seal-key:<kid>`, `seal-device`,
+  `seal-pin:<account>`, `seal-scope:<scope>` (all under `persist.KEYRING_PREFIX`). An IndexedDB
+  transaction cannot span two databases, so a fence check in `chorus` could never cover a write in
+  `chorus-keys`. Same database, no schema change and no version bump (`kv` takes any key).
+- `persist.ts` stores and returns them unread: `keyringPut` / `keyringErase` are `write(['kv'],
+  fence, …)`; `keyringGet`, `keyringFind` (cursor presence, for a pin's "no row" vs "unreadable
+  row") and `keyringScan` are plain reads, which the service worker can make too.
+- `indexedDbBackend(fence)` takes the syncing tab's grant (`KeyringFence`, `{ gen, token }`) and
+  nothing else, checked at run time too. A write on behalf of the device or of a tab's own ops is
+  admitted by the copy's `store` alone, which a lock handover keeps, so a tab that lost the lock
+  could still write with one (Neon's review of the merge). `openKeyring(backend)` has no default. A
+  lost grant or a wipe since refuses the write whole (`FenceLost`): `keyring-indexeddb.test.ts`,
+  "writes nothing once another tab claimed the lock" and "refuses every fence but the syncing tab's
+  grant".
+- `wipe()` (D-152) clears the keyring with the rest of `kv`; `eraseAll` and its blocked-delete path
+  are gone, and `Keyring.erase()` deletes only the keyring rows, fenced.
+- `allKeysForRole` scans the `seal-key:` rows and filters by role after validation (no index; a
+  device holds few keys).
+
+This matches ENCRYPTION §4.10's later design, where the keyring entries are vault records in the
+same database written only by the tab holding the `chorus-active` lock. Nothing in the app calls the
+keyring yet (E3 wires it), so no stored data moves.
+
+## D7 local backups simplified (D-515 to D-517, 2026-12-07)
+
+Replaced D7's shared `backups/blobs/` pool, origin-scoped `purge_pool_owed*` tickets, versioned
+enrollment / `(st_dev, st_ino)` pinning, `.retiring-*` permanent fencing, `.capture-order` epoch
+allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/held.rs`, `PinnedDir`,
+`HeldDir`) with self-contained snapshots:
+
+- Each snapshot `chorus-<stamp>-<hex>/` holds its own `chorus.db` (`VACUUM INTO`), `manifest.json`
+  (format 1), `verified.json`, and `blobs/<aa>/<bb>/<sha256>` hard-linked from the newest verified
+  snapshot or legacy `<backup_dir>/blobs/` when hash-verified (falling back to copying from live
+  `data/blobs/` on `EXDEV`/`EMLINK`/unsupported or corruption).
+- One exclusive lock `.chorus-backup.lock` serializes mutating backup operations and immediately
+  sweeps crashed `.staging-*` / `.deleting-*` entries and obsolete integration-era protocol files.
+- One JSON marker `.chorus-backups` (`{"format":1,"pool_id":"..."}`) is auto-created for empty
+  folders and unmarked legacy Chorus folders (such as `ns2`'s `cff36c05` layout with `chorus-*`,
+  `pre-migrate-*.db`, `blobs/`, and hand-made `pre-deploy1-*` left untouched).
+- `private_fs` keeps owner-only permissions (`0700`/`0600` Unix, protected owner-only ACL Windows),
+  world-writable directory refusal, and `Scratch` RAII (D-424, D-517).
+- `deploy/linux/install.sh` keeps `app.old` until `chorus.service` is active and `/api/v1/server`
+  returns 200, then removes it (printing rollback steps on failure).
+- (r3, 2026-12-07) The legacy pool sweep also reads snapshots in folders the owner made in the
+  backup folder (the folder itself and one level down; OPS §5 "Folders you made"). Why: an older
+  build's `backup --to <folder>` is self-contained, but a snapshot moved into such a folder by hand
+  keeps its attachments only in the shared pool, and the sweep would have deleted them. ns2's audit
+  (2026-12-07) found every hand-made folder self-contained, so this is defence in depth. Restore
+  looks only in `<snapshot>/blobs/` and `<snapshot>/../blobs/`, so such a moved snapshot needs
+  `cp -al <backup_dir>/blobs <folder>/blobs` before `restore --from`.
+- (r3) `install.sh` waits up to 600 s (not 30) for the first answer: the first start after an
+  upgrade takes the pre-migration copy and migrates before it listens. A synchronous
+  `systemctl restart` failure now prints the same rollback steps instead of exiting under `set -e`.
+
+## E2a: the version gate, the key records, and a shared target dir (2026-12-06, Claude Opus 5.5)
+
+- **A gated device's hello (digest option B).** A device below its sealed account's gate
+  (`crate::access::read::Reader::gated`) never reads, stores, touches or extends a `scope_digest` row: its
+  digest is refolded from the log with the gate's filter at every hello, handoff and recheck
+  (`digests::digest_for`), and it never takes `visible_digest_in`'s two `oplog::digest` shortcuts.
+  So `digests::RULE_VERSION` stays `"3"` and no migration was needed. Measured
+  (`cargo test -p chorus-server --profile gate --test version_gate measure -- --ignored --nocapture`,
+  this PC, one account scope of `member.set` ops, 1 % holding an envelope): 50 000 ops — capable
+  `oplog::digest` 17.6 ms, gated refold 97.3 ms; 200 000 ops — 76.3 ms vs 395.8 ms. Against SPEC
+  §9 (reconnect fully synced ≤ 10 s; a switch on other devices ≤ 1 s) that is well inside; gated
+  devices are rare and transient (they must update). Option A (a gate column in the cache key,
+  rule version 4) stays unneeded unless an account scope grows past a few million ops.
+- **One choke point each.** "Does this op hold an envelope" is `chorus_core::seal::op::holds_envelope`
+  (sealed paths of `seal::classes`, `looks_sealed`; a `$s` object in a payload it can't classify
+  counts, so an old core is never sent what might be sealed). The device filter is
+  `crate::access::read::receives(conn, Reader, op)`; the gate is `accounts::below_gate` over `accounts::needs`
+  (the one reader of `account.needs`). Key-record checks are `chorus_core::keys::records`, asked by
+  both the server (`keys::Sql`) and the access reference (`World::keys`), so the replay differential
+  holds for every new refusal site.
+- **Shared code is not shared state (E2a r3).** `keys::records` makes the two sides judge a record
+  alike, but which records reach the fold is each side's: the server projects only what it admitted
+  (`server_meta.key_records_after_seq`), so the reference's `Facts` carries the same line, and a
+  harness that builds `Facts` from a database must read it (`access_common::key_admission_line`).
+  Any later rule that makes the server skip stored ops needs the same fact in the reference.
+- **The access reference must answer every new refusal site.** `access_damaged`'s replay table
+  compares each standing site's server answer with `judge_write(.., Mode::Replay)` exactly; a new
+  site needs the reference to ask the same rule (hence the shared core functions) and a row.
+- **Migration columns added in Rust.** `0040`'s `device`/`account` columns are added by
+  `db::key_root_columns` only if missing: the tests that rewind a database one migration and migrate
+  again would fail on a second `ALTER TABLE ADD COLUMN`, and rebuilding `device` or `account` would
+  have to carry every foreign key pointing at them. A later migration that runs 0040's SQL by hand
+  (`execute_batch` loops in tests) must call `db::migrate` for the columns.
+- **`0040_key_root` was `0041_key_root` before the merge.** E2a reserved 0041 behind ACCESS-1b's 0040
+  and merged first, so it was renamed to follow 0039 (count-tracked, no gaps; ACCESS-1b moves to
+  0041). A database an E2a-branch build migrated records `last_migration = 0041_key_root` at count
+  37 and is refused by every later build ("migrated by a different build"): recreate such test or
+  dev databases. Nothing deployed ever ran it (ns2 is at 36).
+- **New key tables moved the projection golden pin without a `PROJECTION_VERSION` bump (merge,
+  2026-12-08).** The golden digest hashes every `DERIVED` table, empty ones included, so adding
+  `key_root` … `key_recovery` changed it; hashed without them it was the old pin exactly. A bump would
+  make every install rebuild at first start for nothing: 0040's admission line keeps every `key.*`
+  op stored before it out of the projection, so an upgraded database already equals its rebuild.
+  Bump only when the output for an existing log changes; re-pin when only the table list grows.
+- **Never share `CARGO_TARGET_DIR` with a concurrent checkout.** Cargo's fingerprints for workspace
+  members use workspace-relative paths, so two worktrees on different branches building into one
+  target dir overwrite each other's `libchorus_server` rlib, and an integration test links the
+  other branch's library (here `db::MIGRATIONS.len()` was 36 inside `purge_stores`, 37 in the lib
+  tests). E2a built into `F:\DunBuild\chorus-target-e2a`; since the merge it is integration code
+  and builds into the integration's target.
+- **Key checks on a long history (r2, Astra 12).** The question "is this name in any root's roster"
+  scanned every roster's JSON under the one writer. It is now a seek in `key_roster`. Measured
+  (`cargo test -p chorus-server --profile gate --test keys_ops measure_key -- --ignored --nocapture`,
+  this PC, a database file, 2 000 rotations with a roster of 12, one thread pushing key records without
+  pause and one pushing ordinary ops through the same locked connection; each op its own commit), before
+  → after, p50 (p99): a wrap naming nobody's roster 18.8 ms (28.5) → 0.05 ms (0.08); a rotation
+  6.7 ms (8.7) → 0.8 ms (27.3; not traced, probably a WAL checkpoint); an ordinary op beside them 17.2 ms (28.7) → 0.24 ms
+  (28.3), alone 0.15 ms (about 2). Far inside SPEC §9 (a switch on other devices ≤ 1 s). Ingest parses a key record
+  once for its checks; the projection parses it again, from the stored op, as a rebuild must.
+  A permission change that rechecks a chat still refolds its digest once per (account, window) with a
+  gated device online, the price of any cold digest there (2 µs an op, measured above).
+- **`alg.json` is a case table**, not a `fn` fixture: core's `tests/fixtures.rs` skips it by name;
+  `keys::records`' tests and the server's `keys_ops` run it.
+- **Two test-environment traps seen in E2a r3 (2026-12-08, Fox).** Neither is from E2a's code; both
+  are recorded so the next agent doesn't blame its own change.
+  - `purge_stores` never removes its `purge-stores-*` worlds from `CARGO_TARGET_TMPDIR` (about 68 a
+    run). With 936 left over in one lane's target dir, the Windows gate failed three runs in a row in
+    the pool tests (`a_purge_waits_for_an_active_backup…`, `a_purge_that_cannot_take_the_pool…`,
+    `a_transient_backup_root_error…`; pool tests of the backup code D-515 replaced), at
+    `Connection::open` after `backup::hold_pool_share`:
+    "unable to open database file". The same code passed in a fresh target dir, and passed again
+    after the leftovers were deleted. The same binary run alone passed every time, even with the
+    leftovers. So this is a correlation, not a proven cause. If those three fail together, clear
+    `<target>/tmp/purge-stores-*` first.
+  - On Linux (WSL Docker, `--memory=8g`), `load::load_small` fails now and then: the server logs
+    `sync error error=database is locked`, and the new device gets an `internal` error frame.
+    Baseline `73d226cd` failed it 1 run in 3; the r3 tip passed 3 of 3. A busy database there
+    surfaces as `internal`, not as a retry. That is a real follow-up, but not a key-record one.
+    In E2a r4's full Linux run it failed again with another symptom, "steady state: 249 of 660
+    deliveries arrived" (no `database is locked`), while it passed alone 3 of 3 at both the r4 tip
+    and its base: it fails under the full suite's load, not alone. (The `database is locked` /
+    `internal` half is D-519, the next section, merged into integration after E2a.)
+
+## A deferred transaction cannot wait for the write lock (D-519, 2026-12-08, Claude Opus 5.5)
+
+- **The trap.** SQLite calls the busy handler (`busy_timeout`) only when a transaction *starts*.
+  A DEFERRED transaction that has read and then writes must upgrade its read lock, and if another
+  connection holds the write lock at that moment SQLite returns `SQLITE_BUSY` ("database is locked")
+  **at once**: waiting could deadlock, so the busy handler is skipped. rusqlite's `transaction()`
+  and `unchecked_transaction()` are DEFERRED by default, and a bare `SAVEPOINT` outside a
+  transaction begins a DEFERRED one too.
+- **How it showed.** `load::load_small` failed on Linux about 1 run in 2 (3 of 6 on `main`
+  01c52eca, WSL Docker `rust:1.98-bookworm`): "steady state: N of 660 deliveries arrived", with
+  `sync error error=database is locked` in the server log. Every lock error fell within ~0.1 s of
+  the test server's nightly backup publishing its snapshot (the clock in the container is UTC, so
+  past `backup.time` 04:00 every run takes one at start). `backup::take` holds an IMMEDIATE
+  reservation on its own connection around the publishing rename and directory fsyncs; a push on the
+  writer (`conn.transaction()`, read first, then insert) upgraded into it and failed, and the
+  device got `internal`. Windows hit the same window less often (its fsyncs are shorter).
+- **The rule now.** `db::open` and `Db::new` set `TransactionBehavior::Immediate`
+  (`db::write_immediately`); top-level savepoints go through `db::savepoint`. The server's single
+  writer (D-164) means taking the lock at `BEGIN` costs nothing. A still-busy database after
+  `busy_timeout` is the wire code `busy` (`app::failure`), never `internal`.
+  `tests/choke_points.rs::every_write_transaction_begins_immediate_in_one_place` keeps it so.
+- **Reproducing on Linux.** `F:/DunBuild/revisit-scratch/busyfix/linux.sh` (a loop over the
+  `load` test binary in Docker, as a non-root user, with each failing run's server log kept;
+  `locked-linux.ps1` runs it under the machine's gate lock). Two traps: the test server takes its
+  nightly backup at start only once the container's local time is past `backup.time` (04:00), so
+  pass `TZ=UTC-14` (POSIX: UTC+14) to put every run in the window; and extract a source tarball
+  with `tar -m`, or its git-commit mtimes are older than the last build and cargo silently runs
+  the previous binary. Results (2026-12-08): `main` 15 of 26 runs failed; the fix 40 of 40 passed.
+- **Merged into integration after E2a (2026-12-08, Fox).** The failure scan
+  (`a_failure_reaches_the_wire_through_app_failure_only`) caught E2a's `keys::register_seal` turning
+  a SQLite error into `Refused { code: "internal", message: e.to_string() }`: the text reached the
+  caller and a busy database answered `500 internal`. It now returns
+  `anyhow::Result<Result<(), Refused>>` like `keys::device_invite`, so the error keeps its source
+  and goes through `failure::api`. D7's new `db::open_existing` (a writable `open_with_flags`) runs
+  the same pragmas as `db::open`, so it begins IMMEDIATE too.
+
 ## ACCESS-1b stage A: the access module's read side and the recorded root (2026-11-28)
 
 - **Where things went** (`docs/handoff/access-1b-plan.md` has the table): `ancestry.rs` is now
@@ -3646,7 +5012,7 @@ copy to rebuild; do it before a gate in a worktree that shares the target direct
   write half and `perms.rs` the write decisions until stage C. `CurrentView` (search's `find`) waits
   for stage B with `access::identity`.
 - **Name-based guards follow file names.** `data_locations.rs`'s parent-channel scan keys on the
-  bare file name (`chain.rs`, `read.rs`), `ancestry_invariants` on `access/chain.rs` and on the list
+  file name (`chain.rs`, `read.rs`; since Astra A-6 the path under `src/`, `access/chain.rs`), `ancestry_invariants` on `access/chain.rs` and on the list
   of public items there (a new public fn in `chain.rs` must be classified one-hop or whole-chain), and
   `access_choke_point` fails on a stale allow entry, so a move shows up as both a leak and a stale
   entry until the lists are edited in the same commit.
@@ -3655,8 +5021,29 @@ copy to rebuild; do it before a gate in a worktree that shares the target direct
   ≤ 32); nothing else is placed. The projector re-places a channel after every `channel.*` op (a
   `channel.set` payload may name the columns: the generic `.set` writes any payload key that is a
   column) and settles the space's unplaced threads when a channel is placed or a waited-on message
-  arrives; a rebuild and the 0040 migration run `fill_roots` once. `tests/channel_root.rs` pins it
+  arrives; a rebuild and the 0041 migration (reserved as 0040; E2a merged first) run `fill_roots` once. `tests/channel_root.rs` pins it
   equal to `walk` after every op in 40 arrival orders, across a purge (the tombstone's `channel_id`),
   a late root, the depth cap and a replayed migration. Readers still walk in stage A.
 - **Trap: Python on Windows writes CRLF** in text mode. Scripts that rewrite sources must open with
   `newline=''` (`cargo fmt` turns most files back, not all).
+
+## ACCESS-1b: integration merged in (60da0ba6, 2026-12-08)
+
+- **Every rule integration changed in a function 1b had moved now lives in `access/`.** E2a's
+  version gate (`Reader`, `gate_passes`, `receives`, `visible_digest_for`, `Reader` on the digest
+  pages) is in `access::read`; Wave 11's G0 row shape (`message_row_shape_sql`) is in `access::item`
+  and `access::read`'s REST rules (`live_message_sql`, `message_in_verified_channel_sql`) apply it, so
+  `one`, `list`, `readable_by` and polls get it in one place; the roster release (`roster_for`) is in
+  `access::redact`; the r4-high-1 absent-parent text is `access::state::Closed::ParentUnknown`, worded
+  by `perms::closed_denial` (the sealed `WriteDenial` stays in `perms` until stage C). The notification
+  sender (`activity::ShownSender`) stays in `activity.rs`: it is payload rendering, and its one access
+  question, `access::redact::names_hidden`, is already the choke point.
+- **A poll's parent message reads by the REST device rule *and* r12 #4.** `polls::readable` asks
+  `access::read::device_message_sql` (Astra A-4) and, for the author's own message, also
+  `access::read::channel_visible` (ACCESS-1a r12 #4, Wave 11 Hydrogen F4). REST keeps D-453's own-row
+  reading until slice 1c; the two answers differ there on purpose.
+- **Trap: building a database "one migration behind" with a bare `execute_batch`.** Since 0040 adds
+  columns in Rust (`db::key_root_columns`), a hand-run `MIGRATIONS[..n]` loop leaves them out and the
+  next rebuild fails on `account.sealed_at`. Use `db::apply_bare(conn, name, sql)` per migration
+  (`db::migrate_to` does). And never assert that a named migration is `MIGRATIONS.last()`: find its
+  position.

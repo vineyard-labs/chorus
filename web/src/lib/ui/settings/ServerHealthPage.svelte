@@ -11,6 +11,7 @@
   interface Health {
     db_bytes: number; wal_bytes: number; op_count: number; connected_devices: number;
     pending_notifications: number; last_backup: { at: number; size_bytes: number } | null;
+    backups_before_restore?: number;
     last_error: { source: string; at: number; message: string } | null;
     ntfy_configured: boolean; ntfy_reachable: boolean | null;
     restore_window?: {
@@ -39,6 +40,8 @@
   });
 
   const restore = $derived(health?.restore_window?.open ? health.restore_window : null);
+  // copies from before a restore: rotation never deletes them, so the owner should know they exist
+  const beforeRestore = $derived(health?.backups_before_restore ?? 0);
   const back = $derived(restore ? restore.devices.filter((d) => d.back_at !== null).length : 0);
   async function close() {
     asking = false;
@@ -73,6 +76,9 @@
         <span class="s">{health.op_count.toLocaleString()} changes · {size(health.db_bytes)}</span>
       </div>
     </div>
+    {#if beforeRestore}
+      <p class="s">{beforeRestore === 1 ? '1 backup from before a restore is kept until you remove it' : `${beforeRestore} backups from before a restore are kept until you remove them`}</p>
+    {/if}
     {#if restore}
       <div class="card">
         <div class="head">

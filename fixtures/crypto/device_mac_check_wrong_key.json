@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"device_id\":\"dev_new\",\"kmac\":\"W1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1s\",\"seal_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg\",\"tag\":\"iB2tGrM7vhWn40lMKQpaOEDQK9DFQHVpFnVfil8buQU\"}"
+  ],
+  "description": "another Kmac does not make the device MAC: false",
+  "expect": false,
+  "fn": "seal_device_mac_check"
+}

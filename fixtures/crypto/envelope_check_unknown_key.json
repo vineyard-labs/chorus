@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"oaGhoaGhoaGhoaGh\",\"x\":1}"
+  ],
+  "description": "an envelope with another key is malformed",
+  "expect": {
+    "error": true,
+    "message": "bad_envelope"
+  },
+  "fn": "seal_envelope_check"
+}

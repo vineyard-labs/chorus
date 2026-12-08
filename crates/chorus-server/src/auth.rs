@@ -130,9 +130,16 @@ pub struct Enrolled {
     pub short_id: String,
     pub session: String,
     pub expires_at: i64,
+    /// A device invite's Link while it is `pending` (ENCRYPTION §5.2 steps 4 and 6): the root
+    /// wrapped under the Link secret and its kid. Absent for any other invite, and for a Link a root
+    /// expired first (the device enrolls without keys).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_kid: Option<String>,
 }
 
-fn decode_b64(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_b64(s: &str) -> Option<Vec<u8>> {
     use base64::engine::general_purpose::{STANDARD, URL_SAFE};
     let t = s.trim();
     [STANDARD.decode(t).ok(), URL_SAFE.decode(t).ok(), B64.decode(t).ok()].into_iter().flatten().next()
@@ -221,6 +228,7 @@ pub fn redeem(
         return Err(AuthError::BadInvite);
     }
     tx.execute("UPDATE invite SET uses = uses + 1 WHERE code_hash = ?1", [hash(code)])?;
+    let device_invite = kind == "device";
 
     let account_id = if kind == "device" {
         inv_account.ok_or(AuthError::BadInvite)?
@@ -303,10 +311,23 @@ pub fn redeem(
         params![device_id, account_id, short_id, device.name, device.platform, device.public_key, now],
     )?;
     let session = new_session(&tx, &device_id, now, session_ttl_ms)?;
+    // the invite's Link, in this transaction: echoed while pending, then `redeemed` by this device
+    let link = if device_invite { crate::keys::redeem_link(&tx, &hash(code), &device_id)? } else { None };
+    let (link, link_kid) = link.map_or((None, None), |(l, k)| (Some(l), Some(k)));
     let (is_admin, kind) = tx
         .query_row("SELECT is_admin, kind FROM account WHERE id = ?1", [&account_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     tx.commit()?;
-    Ok(Enrolled { account_id, kind, is_admin, device_id, short_id, session, expires_at: now + session_ttl_ms })
+    Ok(Enrolled {
+        account_id,
+        kind,
+        is_admin,
+        device_id,
+        short_id,
+        session,
+        expires_at: now + session_ttl_ms,
+        link,
+        link_kid,
+    })
 }
 
 /// Give a person account its self member if it has none (enrolment, and at start-up for accounts

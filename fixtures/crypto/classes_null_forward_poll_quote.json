@@ -1,0 +1,28 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.forward\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_notes\",\"entities\":[],\"forward_of_id\":\"msg_11\",\"forward_snapshot\":[],\"poll\":null,\"quote\":null,\"text\":\"Look\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "a forward with poll and quote null (ENCRYPTION 2.2)",
+  "expect": {
+    "plain": [
+      "authors",
+      "channel_id",
+      "forward_of_id",
+      "poll",
+      "quote"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

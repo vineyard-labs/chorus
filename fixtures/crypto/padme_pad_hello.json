@@ -1,0 +1,8 @@
+{
+  "args": [
+    "aGVsbG8"
+  ],
+  "description": "pad the 5 bytes of hello",
+  "expect": "aGVsbG-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "fn": "seal_pad"
+}

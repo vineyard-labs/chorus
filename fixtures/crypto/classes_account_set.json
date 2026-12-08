@@ -1,0 +1,16 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"acc_vayne\",\"kind\":\"account.set\",\"payload\":{\"avatar_blob\":\"ab\",\"display_name\":\"Vayne\",\"handle\":\"vayne\",\"settings\":{\"follow_ceiling\":{\"mode\":\"friends\"}}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic account.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "avatar_blob",
+      "display_name",
+      "handle",
+      "settings"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

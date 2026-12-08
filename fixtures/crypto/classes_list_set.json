@@ -1,0 +1,24 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"lst_close\",\"kind\":\"list.set\",\"payload\":{\"description\":\"People we trust.\",\"name\":\"Close friends\",\"visibility\":{\"mode\":\"private\"}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic list.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "visibility"
+    ],
+    "sealed": [
+      {
+        "field": "visibility",
+        "path": "description",
+        "rule": "audience"
+      },
+      {
+        "field": "visibility",
+        "path": "name",
+        "rule": "audience"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

@@ -74,6 +74,75 @@ impl Op {
     }
 }
 
+/// Whether two copies of an op are the same copy to every reader (D-488 phase 2C): every envelope
+/// field and server stamp, and the payload compared by representation ([`same_value`]). The derived
+/// `==` follows `serde_json`, which calls `0.0` and `-0.0` equal, so a server copy that differs from
+/// the held one only there would be taken for it. A copy the server replaces under the same id and
+/// stamps (an awaiting copy's canonical record, a purge) is a new copy here.
+pub fn same_copy(a: &Op, b: &Op) -> bool {
+    // destructured, so a new envelope field cannot be left out of the comparison
+    let Op {
+        id,
+        kind,
+        v,
+        scope,
+        entity_id,
+        hlc,
+        device_at,
+        tz_offset_min,
+        mono,
+        boot_id,
+        time_source,
+        seen_seq,
+        member_id,
+        payload,
+        seq,
+        account_id,
+        device_id,
+        occurred_at,
+        received_at,
+    } = a;
+    *seq == b.seq
+        && *occurred_at == b.occurred_at
+        && *received_at == b.received_at
+        && *account_id == b.account_id
+        && *device_id == b.device_id
+        && *id == b.id
+        && *kind == b.kind
+        && *v == b.v
+        && *scope == b.scope
+        && *entity_id == b.entity_id
+        && *hlc == b.hlc
+        && *device_at == b.device_at
+        && *tz_offset_min == b.tz_offset_min
+        && *mono == b.mono
+        && *boot_id == b.boot_id
+        && *time_source == b.time_source
+        && *seen_seq == b.seen_seq
+        && *member_id == b.member_id
+        && same_value(payload, &b.payload)
+}
+
+/// JSON equality by representation, as the record-auth canonical bytes see it: an integer is never
+/// a float (`1` is not `1.0`), floats compare by their binary64 bits (`-0.0` is not `0.0`), object
+/// members in any order, unknown keys included.
+pub fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            match (x.as_f64().filter(|_| x.is_f64()), y.as_f64().filter(|_| y.is_f64())) {
+                (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
+                (None, None) => x == y,
+                _ => false,
+            }
+        }
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_value(x, y)),
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, x)| y.get(k).is_some_and(|y| same_value(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
 /// Whether `op` creates the entity it names (`Create` | `Append`, DATA_MODEL §3): the op a
 /// dependent op waits for, and the one whose own id must never read as a dependency of itself
 /// (ACCESS §3.1, D-443 one answer to "does this op make an entity").
@@ -474,6 +543,12 @@ pub static CATALOGUE: &[KindSpec] = &[
     k!("stage.save", "stage", Account, Set, STAGE_FIELDS),
     k!("stage.delete", "stage", Account, Delete),
     k!("pref.set", "pref", Account, Special),
+    // ENCRYPTION §4.8 (E2a): stage 1's key records, keyed by their payload and checked from plain
+    // fields only (`keys::records`); projected by the server, stored unprojected by clients until E2b
+    k!("key.root", "key_root", Account, Special),
+    k!("key.wrap", "key_wrap", Account, Special),
+    k!("key.device", "key_device", Account, Special),
+    k!("key.recovery", "key_recovery", Account, Special),
     k!("emoji.create", "custom_emoji", Server, Create, EMOJI_FIELDS),
     k!("emoji.set", "custom_emoji", Server, Set, EMOJI_FIELDS),
     k!("emoji.delete", "custom_emoji", Server, Delete),
@@ -488,6 +563,52 @@ pub fn set_upserts(table: &str) -> bool {
 
 pub fn spec(kind: &str) -> Option<&'static KindSpec> {
     CATALOGUE.iter().find(|k| k.kind == kind)
+}
+
+/// The row an op writes into, for the rule that an entity lives in the scope it was made in
+/// (SYNC.md §3, D-443). Element sets keyed by the entity id belong to their parent row (a bucket's
+/// assignments are the bucket's); sets keyed by the payload alone (reactions, highlights) have no
+/// such row. `follow.set_prefs` (D-066) returns `None` here because it lives in the *follower's*
+/// scope rather than the target's (checked via [`follow_prefs_scope_ok`]); `poll.vote` and
+/// `poll.nudge` (D-086) return `None` because they live in the voter's own scope. Derived poll
+/// tallies (`message.poll_tally`, `post.poll_tally`) always live in their parent's own scope.
+pub fn home_table(spec: &KindSpec) -> Option<&'static str> {
+    use Action::*;
+    match spec.action {
+        Create | Set | Delete | Restore | Archive | Unarchive | Append | Revise => Some(spec.table),
+        SetAdd | SetRemove => match spec.table {
+            "group_membership" => Some("member_group"),
+            "member_list_item" => Some("member_list"),
+            "bucket_assignment" => Some("bucket"),
+            "space_member" => Some("space"),
+            _ => None,
+        },
+        // a follower's prefs are the one op on a follow kept in the follower's scope (D-066,
+        // checked by `follow_prefs_scope_ok`); poll votes and nudges live in the voter's own scope
+        // (D-086). Derived tallies always live in the parent message/post's scope.
+        Special => match spec.kind {
+            "follow.request" | "follow.accept" | "follow.set_ceiling" | "follow.end" => Some("follow"),
+            "message.pin" | "message.unpin" | "handover.ack" | "checklist.set" | "message.poll_close"
+            | "message.poll_tally" => Some("message"),
+            "post.poll_close" | "post.poll_tally" => Some("post"),
+            "space.set_role" | "space.set_roles" | "space.set_permission" | "space.set_sharing" => Some("space"),
+            "channel.set_permission" => Some("channel"),
+            // ENCRYPTION §4.8: a key record's row is keyed by its payload (an epoch, `kid|to`, a
+            // device, a rid), not by an entity made in some scope, and lives only in the owning
+            // account's own scope, which `keys::records::author` checks: no entity row to compare.
+            "key.root" | "key.wrap" | "key.device" | "key.recovery" => None,
+            _ => None,
+        },
+        Front | NamedFront | Admin => None, // fronts.rs: only in the owning account's scope
+    }
+}
+
+/// Whether a `follow.set_prefs` op's scope matches the follow's own follower account (D-066,
+/// D-443). Both the server (`ingest::foreign_scope`) and the reference evaluator
+/// (`gates::check_foreign_scope`) call this one helper so a forged replay in another account's
+/// scope cannot overwrite someone else's follow preferences.
+pub fn follow_prefs_scope_ok(scope: &str, follower_account: &str) -> bool {
+    !follower_account.is_empty() && scope.strip_prefix("account:") == Some(follower_account)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -541,6 +662,13 @@ pub enum Known {
 /// server agree on what a tombstone is (D-443).
 pub const TOMBSTONE_KEYS: &[&str] =
     &["channel_id", "reply_to", "visibility", "thread_id", "parent_message_id", "space_id"];
+
+/// The payload keys a reply or forward reference may come in as — one list for the projector and
+/// every access reader (1a review r4). The stored reference is folded from `reply_to` (and
+/// `forward_of_id`), while `reply_to_id` is the managed SQL column (`model::MANAGED_FIELDS`): the
+/// fold drops it and no reader may treat it as a reference, or an ignored field would change an
+/// access answer (a hidden target refused, an unarrived id accepted, and nothing stored either way).
+pub const REFERENCE_KEYS: [&str; 2] = ["reply_to", "forward_of_id"];
 
 /// A payload the server admin erased (DATA_MODEL.md §2): any JSON object carrying the marker is a
 /// tombstone, whatever structural fields [`TOMBSTONE_KEYS`] it also keeps. This is the one core-side
@@ -1055,6 +1183,10 @@ fn ranges(p: &Value) -> Result<(), OpError> {
 /// Shared-space permissions (SPEC §5.1, D-047, D-133); the rule is [`crate::perms`].
 pub use crate::perms::PERMISSIONS;
 
+/// ENCRYPTION §2's field classes (§2.1 names them `op::SEALED` and `op::PLAIN_PATHS`); the tables
+/// and the completeness test live in [`crate::seal::classes`].
+pub use crate::seal::classes::{KeyRule, PLAIN_PATHS, SEALED};
+
 /// What a `space.set_sharing` payload may say (D-133), each LWW per (space, account, field).
 pub const SHARING_FIELDS: &[&str] = &["member_names", "fronts", "fronts_delay_min"];
 
@@ -1093,6 +1225,65 @@ mod tests {
 
     fn acct() -> String {
         format!("account:{}", new_id(1, [3; 10]))
+    }
+
+    /// D-488 phase 2C: copies are compared by representation. An integer is not the float of the
+    /// same value, floats are their bits (signed zero), member order does not matter, unknown keys
+    /// do, and so does every envelope field and stamp.
+    #[test]
+    fn same_copy_tells_numeric_tags_float_bits_and_every_field_apart() {
+        let num = |s: &str| -> Value { serde_json::from_str(s).unwrap() };
+        for (a, b) in [
+            ("1", "1.0"),
+            ("0", "0.0"),
+            ("0.0", "-0.0"),
+            ("9007199254740993", "9007199254740992"),
+            ("9007199254740993", "9007199254740992.0"),
+            ("18446744073709551615", "18446744073709551614"),
+            ("-1", "-1.0"),
+            ("5e-324", "0.0"),
+        ] {
+            assert!(!same_value(&num(a), &num(b)), "{a} vs {b}");
+            assert!(same_value(&num(a), &num(a)) && same_value(&num(b), &num(b)), "{a} and {b} equal themselves");
+        }
+        assert_eq!(num("0.0"), num("-0.0"), "why: serde_json's own == calls the signed zeros equal");
+
+        let base = op("pref.set", &acct(), json!({"key": "zoom", "value": 0.0, "extra": [1, {"x": 1.5}]}));
+        let reordered: Value = serde_json::from_str(r#"{"extra":[1,{"x":1.5}],"value":0.0,"key":"zoom"}"#).unwrap();
+        assert!(same_copy(&base, &Op { payload: reordered, ..base.clone() }), "member order is not a change");
+
+        let changes: Vec<fn(&mut Op)> = vec![
+            |o| o.payload["value"] = serde_json::from_str("-0.0").unwrap(),
+            |o| o.payload["value"] = json!(0),
+            |o| o.payload["extra"][1]["x"] = json!(1.5000000000000002),
+            |o| o.payload["extra"] = json!([{"x": 1.5}, 1]),
+            |o| o.payload["unknown"] = Value::Null,
+            |o| o.payload = Value::Null,
+            |o| o.id.push('x'),
+            |o| o.kind = "pref.unset".into(),
+            |o| o.v = 2,
+            |o| o.scope.push('x'),
+            |o| o.entity_id = None,
+            |o| o.hlc = Hlc::new(1, 1, 1),
+            |o| o.device_at += 1,
+            |o| o.tz_offset_min = 60,
+            |o| o.mono = Some(1),
+            |o| o.boot_id = Some("b".into()),
+            |o| o.time_source = TimeSource::User,
+            |o| o.seen_seq = 1,
+            |o| o.member_id = Some("m".into()),
+            |o| o.seq = Some(1),
+            |o| o.account_id = Some("a".into()),
+            |o| o.device_id = Some("d".into()),
+            |o| o.occurred_at = Some(1),
+            |o| o.received_at = Some(1),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut other = base.clone();
+            change(&mut other);
+            assert!(!same_copy(&base, &other) && !same_copy(&other, &base), "change {i}");
+            assert!(same_copy(&other, &other.clone()), "change {i} equals itself");
+        }
     }
 
     /// Finding 1 (D-443): a tombstone that keeps the structural fields is still a tombstone in core,

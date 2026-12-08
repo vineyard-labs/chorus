@@ -39,17 +39,7 @@ pub fn ensure(conn: &Connection, account: &str, now: i64) -> anyhow::Result<usiz
     let kind: Option<String> =
         conn.query_row("SELECT kind FROM account WHERE id = ?1", [account], |r| r.get(0)).optional()?;
     let Some(kind) = kind else { return Ok(0) };
-    conn.execute_batch("SAVEPOINT specials")?;
-    match make(conn, account, &kind, now) {
-        Ok(n) => {
-            conn.execute_batch("RELEASE specials")?;
-            Ok(n)
-        }
-        Err(e) => {
-            conn.execute_batch("ROLLBACK TO specials; RELEASE specials")?;
-            Err(e)
-        }
-    }
+    crate::db::savepoint(conn, "specials", || make(conn, account, &kind, now))
 }
 
 fn make(conn: &Connection, account: &str, kind: &str, now: i64) -> anyhow::Result<usize> {

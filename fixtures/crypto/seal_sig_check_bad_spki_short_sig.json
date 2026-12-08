@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"device_id\":\"dev_new\",\"device_spki\":\"Am_wO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoW\",\"seal_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg\",\"sig\":\"AQID\"}"
+  ],
+  "description": "the signature is checked before the device key: a short signature is bad_signature, not the key's bad_point (ENCRYPTION 4.1)",
+  "expect": {
+    "error": true,
+    "message": "bad_signature"
+  },
+  "fn": "seal_seal_sig_check"
+}

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"\",\"key\":\"ERERERERERERERERERERERERERERERERERERERERERE\",\"nonce\":\"oaGhoaGhoaGhoaGh\",\"value\":9007199254740992}"
+  ],
+  "description": "an integer above 2^53 - 1 cannot be sealed: no platform holds it exactly",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_seal"
+}

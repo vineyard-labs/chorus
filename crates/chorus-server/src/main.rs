@@ -213,7 +213,7 @@ fn main() -> anyhow::Result<()> {
             // `BEGIN EXCLUSIVE` cannot tell an idle server from a stopped one (round 3 finding 9)
             let _server_lock = chorus_server::server_lock::ServerLock::hold(&cfg)?;
             loop {
-                let conn = chorus_server::open_and_migrate(&cfg)?;
+                let conn = chorus_server::open_for_server(&cfg, &_server_lock)?;
                 if cli.dev && conn.query_row("SELECT count(*) = 0 FROM account", [], |r| r.get::<_, bool>(0))? {
                     let code = chorus_server::auth::create_invite(
                         &conn,
@@ -251,12 +251,12 @@ fn main() -> anyhow::Result<()> {
         Cmd::Uninstall { delete_data } => home_uninstall(delete_data)?,
         Cmd::Service => home_service(cli.config)?,
         Cmd::Migrate => {
-            let conn = chorus_server::open_and_migrate(&cfg)?;
+            let conn = chorus_server::open_for_cli(&cfg)?;
             println!("schema version {}", db::schema_version(&conn)?);
             conn.execute_batch("PRAGMA optimize")?;
         }
         Cmd::Check => {
-            let conn = db::open(&cfg.db_path())?;
+            let conn = chorus_server::open_live_existing(&cfg)?;
             let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
             let ops: i64 = conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap_or(0);
             println!("integrity: {ok}\nschema version: {}\nops: {ops}", db::schema_version(&conn)?);
@@ -288,7 +288,7 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::ReconcileStatus => {
             use chorus_server::reconcile;
-            let conn = chorus_server::open_and_migrate(&cfg)?;
+            let conn = chorus_server::open_for_cli(&cfg)?;
             let now = chorus_server::now_ms();
             let ago = |t: i64| {
                 let days = (now - t) as f64 / 86_400_000.0;
@@ -311,14 +311,17 @@ fn main() -> anyhow::Result<()> {
             println!("{} of {} devices back", devices.len() - waiting, devices.len());
         }
         Cmd::ReconcileClose => {
-            let conn = chorus_server::open_and_migrate(&cfg)?;
+            let conn = chorus_server::open_for_cli(&cfg)?;
             chorus_server::reconcile::close(&conn)?;
             println!("restore window closed");
         }
         Cmd::Rebuild { in_place } => {
-            let mut conn = chorus_server::open_and_migrate(&cfg)?;
+            let _server_lock = chorus_server::server_lock::ServerLock::try_hold(&cfg)?;
             let t = std::time::Instant::now();
-            let n = if in_place {
+            let (mut conn, auto_rebuilt) = chorus_server::open_for_rebuild(&cfg, &_server_lock, in_place)?;
+            let n = if let Some(ops) = auto_rebuilt {
+                ops
+            } else if in_place {
                 chorus_server::project::rebuild(&mut conn)?
             } else {
                 drop(conn);
@@ -327,11 +330,26 @@ fn main() -> anyhow::Result<()> {
             println!("re-projected {n} ops in {:.1?}", t.elapsed());
         }
         Cmd::Backup { to } => {
+            // A snapshot of a database this build has not migrated would be one only a migrating
+            // restore can read; the server migrates at start, so the operator starts it once and
+            // backs up after (round 4 finding 2). One plain message, before anything is written.
+            let live = chorus_server::open_live_existing(&cfg)?;
+            let pending = db::pending_migrations(&live)?;
+            drop(live);
+            anyhow::ensure!(pending == 0, "the database needs migrating first: start the server once, then back up");
+            // Always a copy, even with nothing new since the last one (D-484): rotation bounds the
+            // copies, not a skip.
             let snapshot = backup::create(&cfg, to.as_deref())?;
             println!("{}", snapshot.display());
             if to.is_none() {
-                backup::rotate(&cfg)?;
-                backup::rotate_pre_migration(&cfg)?;
+                if let Err(error) = backup::rotate(&cfg) {
+                    eprintln!("warning: the backup was published but rotation kept every copy: {error:#}");
+                }
+                if let Err(error) = backup::rotate_pre_migration(&cfg) {
+                    eprintln!(
+                        "warning: the backup was published but old pre-migration copies were not rotated: {error:#}"
+                    );
+                }
             }
         }
         Cmd::Restore { from, into } => {
@@ -339,7 +357,7 @@ fn main() -> anyhow::Result<()> {
             println!("restored to {}", into.display());
         }
         Cmd::Export { account, kind, to } => {
-            let conn = db::open(&cfg.db_path())?;
+            let conn = chorus_server::open_live_existing(&cfg)?;
             let exists: bool =
                 conn.query_row("SELECT EXISTS(SELECT 1 FROM account WHERE id = ?1)", [&account], |r| r.get(0))?;
             anyhow::ensure!(exists, "account does not exist: {account}");
@@ -376,7 +394,7 @@ fn main() -> anyhow::Result<()> {
             println!("{}", out.display());
         }
         Cmd::ImportAccount { from, handle, check } => {
-            let mut conn = chorus_server::open_and_migrate(&cfg)?;
+            let mut conn = chorus_server::open_for_cli(&cfg)?;
             // the server must be stopped: it would otherwise miss what arrives under it
             conn.execute_batch("PRAGMA busy_timeout = 0; PRAGMA main.locking_mode = EXCLUSIVE")?;
             conn.execute_batch("BEGIN EXCLUSIVE; COMMIT")
@@ -428,8 +446,7 @@ fn main() -> anyhow::Result<()> {
                 _ => anyhow::bail!("say what to purge: --message <id>, --op <id> or --account <id>"),
             };
             // never migrate here: the pre-migration snapshot would keep what this erases (D-458)
-            anyhow::ensure!(cfg.db_path().is_file(), "database does not exist: {}", cfg.db_path().display());
-            let mut conn = db::open(&cfg.db_path())?;
+            let mut conn = chorus_server::open_live_existing(&cfg)?;
             anyhow::ensure!(
                 db::pending_migrations(&conn)? == 0,
                 "the database needs migrating first: start the server once (it backs up and migrates), then purge"
@@ -478,14 +495,25 @@ fn main() -> anyhow::Result<()> {
             }
             println!("This erases {} op(s) for {asked} from the server for good.", ids.len());
             println!("Devices that already synced them keep their copies. Projections are rebuilt.");
-            // what a purge cannot reach, said plainly (M4, M5, D-460)
-            let (nightly, pre) = backup::snapshots_before_purge(&cfg);
-            if !nightly.is_empty() || !pre.is_empty() {
+            // what a purge cannot reach, said plainly (M4, M5, D-460, round 7 finding 3)
+            let (nightly, pre, checks) = backup::snapshots_before_purge(&cfg);
+            let aside_copies = chorus_server::project::archived_set_aside_copies(&cfg.db_path());
+            let listed: std::collections::HashSet<std::path::PathBuf> = nightly.iter().cloned().collect();
+            if !nightly.is_empty() || !pre.is_empty() || !checks.is_empty() {
                 println!(
-                    "{} backup snapshot(s) and {} pre-migration snapshot(s) predate this purge and keep a copy \
-                     of it until rotation removes them (see docs/OPS.md §5).",
+                    "{} backup snapshot(s), {} pre-migration snapshot(s) and {} restore check(s) predate this purge \
+                     and keep a copy of it until rotation removes them (see docs/OPS.md §5).",
                     nightly.len(),
-                    pre.len()
+                    pre.len(),
+                    checks.len()
+                );
+            }
+            if !aside_copies.is_empty() {
+                println!(
+                    "{} archived pre-rebuild database copy/copies in {} predate this purge and keep a copy of it \
+                     until you delete them (see docs/OPS.md §5).",
+                    aside_copies.len(),
+                    cfg.server.data_dir.display()
                 );
             }
             // A running server holds the database: every write of it fails for the whole purge
@@ -520,11 +548,27 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             let done = purge::run(&cfg, &mut conn, &target, &asked)?;
+            // A snapshot published while this purge was pending - after the listing above, before
+            // the commit - also keeps a copy of it: name it, so the operator knows every copy that
+            // predates the commit (Astra R6-6).
+            let cutoff = backup::generation(&conn).unwrap_or(0);
+            let late: Vec<_> = backup::snapshots(&cfg.backup_dir())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|path| !listed.contains(path) && backup::snapshot_generation(path).is_some_and(|g| g < cutoff))
+                .collect();
+            if !late.is_empty() {
+                println!(
+                    "{} backup snapshot(s) were published while this purge was pending and keep a copy of it until \
+                     rotation removes them (see docs/OPS.md 5).",
+                    late.len()
+                );
+            }
             println!("purged {} op(s); logged to {}", done.len(), cfg.server.data_dir.join("purge.log").display());
         }
         Cmd::Invite { kind, account, days, uses } => {
             use chorus_server::auth::{self, InviteKind};
-            let conn = chorus_server::open_and_migrate(&cfg)?;
+            let conn = chorus_server::open_for_cli(&cfg)?;
             let kind = match kind {
                 InviteArg::System => InviteKind::System,
                 InviteArg::Person => InviteKind::Person,
@@ -572,7 +616,7 @@ fn main() -> anyhow::Result<()> {
 /// operator would shut themselves out of the server's own administration), and prints what changed.
 fn account_command(cfg: &Config, action: AccountCmd) -> anyhow::Result<()> {
     use chorus_server::accounts;
-    let conn = chorus_server::open_and_migrate(cfg)?;
+    let conn = chorus_server::open_for_cli(cfg)?;
     let now = chorus_server::now_ms();
     let resolve = |given: &str| accounts::resolve(&conn, given);
     match action {

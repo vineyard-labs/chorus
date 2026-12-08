@@ -36,6 +36,7 @@ const CLOSED: access::ChatPolicy =
 
 fn session(account: &str) -> ingest::Session {
     ingest::Session {
+        caps: Vec::new(),
         account_id: account.into(),
         device_id: "phone".into(),
         sample: ClockSample { server_time: common::identity::NOW, mono: None, boot_id: None, offset_ms: 0 },

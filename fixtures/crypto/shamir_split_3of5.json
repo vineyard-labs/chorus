@@ -1,0 +1,17 @@
+{
+  "args": [
+    "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    3,
+    5,
+    "AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dzj6vH4_wYNFBsiKTA3PkVMU1phaG92fYSLkpmgp661vA"
+  ],
+  "description": "3 of 5 with randomness (i * 7 + 3) mod 256",
+  "expect": [
+    "AQkIOxp9HA8OAQATMhV0BwYZGOsKLQwfHhEQA-IFJBcW",
+    "Ai5DpIlhzMtmHQZhjL9JjuNIJe9ZqoeAts1gB8dvgsWo",
+    "AydKnZAY1cJvFA94taYwh-pBLBZAk56Jv8RpHj52u8yh",
+    "BKzeKNqkTdYSPmOj50NraxmT4aN8bpwHtJhcnGzlobrI",
+    "BaXXEcPdVN8bN2q63loSYhCa6FplV4UOvZFVhZX8mLPB"
+  ],
+  "fn": "seal_shamir_split"
+}

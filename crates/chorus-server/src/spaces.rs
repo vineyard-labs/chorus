@@ -222,10 +222,9 @@ pub fn list(conn: &Connection, me: &str) -> Result<Value, SpaceError> {
         st.query_map([me], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
     let mut items = Vec::new();
     for (id, kind, name, owner) in rows {
-        // a guest learns the space's name, never its member list (ACCESS.md §2.6, §4.2)
-        let guest = !crate::access::read::space_members_visible(conn, me, &id)?;
-        items.push(json!({"id": id, "kind": kind, "name": name, "owner_account_id": owner, "guest": guest,
-            "accounts": if guest { Vec::new() } else { accounts_in(conn, &id)? }}));
+        let roster = crate::access::redact::roster_for(conn, me, &id)?;
+        items.push(json!({"id": id, "kind": kind, "name": name, "owner_account_id": owner,
+            "guest": roster.is_none(), "accounts": roster.unwrap_or_default()}));
     }
     Ok(json!({"items": items}))
 }

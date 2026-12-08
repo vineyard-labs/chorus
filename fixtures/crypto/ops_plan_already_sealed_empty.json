@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"ch_1\",\"kind\":\"channel.create\",\"payload\":{\"avatar_key\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"avatar_blob\":[],\"color\":[]},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "A well-formed envelope at a file-key path is an already-sealed value, not plaintext to seal: plan gives it no slot, so a caller re-planning a sealed op cannot seal an envelope inside an envelope and hand the reader an object where it requires b64(F) for 32 bytes (laneB E1 fix-r4 F1).",
+  "expect": {
+    "input": "NUlUWreIjk2WXoVXMVq7-2V4iAZrW4ysnom3u6mtYqE",
+    "slots": []
+  },
+  "fn": "seal_op_plan"
+}

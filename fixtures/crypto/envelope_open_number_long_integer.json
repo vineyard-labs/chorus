@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"L4HfowX8dXUKj9--mpsvE2Dw1iJLh3vNmH_M6BB9agOk3h02vH89S5aT4NGKNJG3\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "an integer past u64: serde_json keeps the first 20 digits, drops the last as a power of ten and scales, so this opens as 824207449314359600000, not the nearest double 824207449314359500000",
+  "expect": 8.242074493143596e20,
+  "fn": "seal_open"
+}

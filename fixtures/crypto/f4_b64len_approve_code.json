@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"a\":\"!!\"}"
+  ],
+  "description": "The comparison code's length is judged before its alphabet.",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_approve_code"
+}

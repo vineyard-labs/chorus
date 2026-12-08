@@ -150,6 +150,7 @@ fn op(n: u8, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
 
 fn session(who: &str, at: i64) -> ingest::Session {
     ingest::Session {
+        caps: Vec::new(),
         account_id: who.into(),
         device_id: "d".into(),
         sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
@@ -206,8 +207,16 @@ fn world() -> World {
     fs::create_dir_all(root.join("scratch")).unwrap();
     let mut cfg = Config::default();
     cfg.server.data_dir = data.clone();
-    let mut c = db::open(&cfg.db_path()).unwrap();
-    db::migrate(&mut c).unwrap();
+    let lock = chorus_server::server_lock::ServerLock::hold(&cfg).unwrap();
+    let c = chorus_server::open_for_server(&cfg, &lock).unwrap();
+    drop(lock);
+    // D-466: keys a build that uploaded offsite backups could have left behind. Every purge kind
+    // clears them (they describe copies of what a purge erases), so the matrix below proves that
+    // rule runs; they carry no marker of their own.
+    for key in ["offsite_receipts", "offsite_last_failure_at", "offsite_last_failure_kind", "offsite_publishing_since"]
+    {
+        db::set_meta(&c, key, "legacy").unwrap();
+    }
     for (id, handle, name, admin) in [(A, "zqxahandle", "zqxaname", false), (B, "zqxbhandle", "zqxbname", true)] {
         exec(
             &c,
@@ -386,6 +395,13 @@ fn world() -> World {
         &w.c,
         "INSERT INTO invite(code_hash,kind,account_id,created_by,created_at,expires_at,max_uses,uses)
          VALUES ('ic','device',?1,'dev-a',0,9999999999999,1,0)",
+        [A],
+    );
+    // E2a: the device invite's Link (ENCRYPTION §5.2 step 6), the root wrapped under its secret
+    exec(
+        &w.c,
+        "INSERT INTO device_link(code_hash,account_id,link,link_kid,state,device_id,created_at)
+         VALUES ('ic',?1,'zqxalink','AAAAAAAAAAAAAAAAAAAAAA','pending',NULL,0)",
         [A],
     );
     exec(
@@ -614,8 +630,8 @@ fn backups_and_pre_migration_snapshots_carry_no_free_pages() {
     cfg.backup.dir = Some(w.scratch().join("pre"));
     {
         let old = db::open(&cfg.db_path()).unwrap();
-        for (_, sql) in &db::MIGRATIONS[..len - 1] {
-            old.execute_batch(sql).unwrap();
+        for (name, sql) in &db::MIGRATIONS[..len - 1] {
+            db::apply_bare(&old, name, sql).unwrap();
         }
         db::set_meta(&old, "schema_version", &(len - 1).to_string()).unwrap();
         db::set_meta(&old, "zqxjunk", &junk).unwrap();
@@ -623,6 +639,8 @@ fn backups_and_pre_migration_snapshots_carry_no_free_pages() {
         old.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
     }
     assert!(contains(&fs::read(cfg.db_path()).unwrap(), "zqxjunk"), "the test needs free-page residue");
+    fs::create_dir_all(cfg.backup_dir()).unwrap();
+    fs::write(cfg.backup_dir().join(".chorus-backups"), b"Chorus backups\n").unwrap();
     let index = |c: &Connection| -> bool {
         c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'message_time'", [], |r| {
             r.get::<_, i64>(0)
@@ -630,10 +648,17 @@ fn backups_and_pre_migration_snapshots_carry_no_free_pages() {
         .unwrap()
             == 1
     };
-    let conn = chorus_server::open_and_migrate(&cfg).unwrap();
+    let lock = chorus_server::server_lock::ServerLock::hold(&cfg).unwrap();
+    let conn = chorus_server::open_for_server(&cfg, &lock).unwrap();
     assert!(index(&conn), "migrated");
     drop(conn);
-    let pre: Vec<PathBuf> = fs::read_dir(w.scratch().join("pre")).unwrap().flatten().map(|e| e.path()).collect();
+    // the backup root also holds the owner-only blob pool D7's `prepare_private_root` makes
+    let pre: Vec<PathBuf> = fs::read_dir(w.scratch().join("pre"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("pre-migrate-")))
+        .collect();
     assert_eq!(pre.len(), 1, "{pre:?}");
     assert!(files_with(&w.scratch().join("pre"), "zqxjunk").is_empty(), "the pre-migration snapshot copied free pages");
     let old = Connection::open(&pre[0]).unwrap();
@@ -966,15 +991,20 @@ fn a_scrub_that_cannot_run_does_not_stop_the_server() {
 #[test]
 fn a_backup_taken_before_a_purge_committed_is_stale() {
     let mut w = world();
-    let copy = w.scratch().join("during.db");
-    db::backup_to(&w.c, &copy).unwrap();
-    assert!(backup::copy_is_current(&copy, &w.c).unwrap(), "nothing purged yet, so it is current");
+    let dir = w.scratch().join("during");
+    fs::create_dir_all(&dir).unwrap();
+    db::backup_to(&w.c, &dir.join("chorus.db")).unwrap();
+    assert_eq!(backup::snapshot_generation(&dir), Some(backup::generation(&w.c).unwrap()));
     purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap();
-    assert!(!backup::copy_is_current(&copy, &w.c).unwrap(), "the copy predates the purge and is stale");
+    assert_ne!(
+        backup::snapshot_generation(&dir),
+        Some(backup::generation(&w.c).unwrap()),
+        "the copy predates the purge and is stale"
+    );
     // and a fresh backup is current again
     let snapshot = backup::create(&w.cfg, Some(&w.scratch().join("b"))).unwrap();
     let live = db::open(&w.cfg.db_path()).unwrap();
-    assert!(backup::copy_is_current(&snapshot.join("chorus.db"), &live).unwrap());
+    assert_eq!(backup::snapshot_generation(&snapshot), Some(backup::generation(&live).unwrap()));
 }
 
 /// An export whose last report passes just before a purge cancels its job, and whose `finish` write
@@ -1718,9 +1748,71 @@ fn a_scrub_restores_temp_store_even_when_the_previous_directory_is_gone() {
     assert_eq!(after, before, "the scrub left temp_store = FILE on the connection");
 }
 
-/// Finding 11 (round 3): `create` used to copy every blob of a stale copy into the shared pool
-/// before noticing the purge, and nothing ever cleaned an unreferenced pool file up. The overlap is
-/// checked right after `VACUUM INTO` now, so no blob of a purged copy is copied at all.
+/// Astra R6-6 (round 6 finding 6): the final generation comparison and the publication are one
+/// step. A purge trying to commit between them cannot: the backup holds a write reservation on the
+/// live database from the comparison through the rename, so the snapshot that is published is never
+/// one that predates a purge that already committed, and the purge waits instead of slipping in.
+#[test]
+fn a_purge_cannot_commit_between_the_checks_and_the_publication_of_a_backup() {
+    let w = world();
+    let live = w.cfg.db_path();
+    let attempted = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen = attempted.clone();
+    let hook_live = live.clone();
+    backup::before_publish(Some(Box::new(move |_path: &Path| {
+        // exactly the gap: the snapshot is checked and not yet renamed
+        let c = Connection::open(&hook_live).unwrap();
+        c.busy_timeout(std::time::Duration::from_millis(100)).unwrap();
+        let outcome = c
+            .execute_batch(
+                "BEGIN IMMEDIATE; UPDATE server_meta SET value = '2' WHERE key = 'purge_generation'; COMMIT;",
+            )
+            .map_err(|error| error.to_string());
+        *seen.lock().unwrap() = Some(match outcome {
+            Ok(()) => "committed".into(),
+            Err(error) => error,
+        });
+    })));
+    let snapshot = backup::create(&w.cfg, None);
+    backup::before_publish(None);
+    let snapshot = snapshot.expect("the snapshot is taken and published");
+    let outcome = attempted.lock().unwrap().clone().unwrap_or_default();
+    assert!(outcome.contains("locked") || outcome.contains("busy"), "a purge committed in the gap: {outcome}");
+    assert!(snapshot.join("manifest.json").is_file(), "the snapshot was published");
+    // the live generation did not move: the attempted purge rolled back entirely
+    assert_eq!(backup::generation(&w.c).unwrap(), 0);
+}
+
+/// D-515 / OPS §4: snapshots taken before a purge keep their own copies of attachments until
+/// rotation removes them (even an unverified legacy snapshot from before `verified.json`), while
+/// the purge immediately deletes the live attachment.
+#[test]
+fn a_pre_purge_snapshot_keeps_its_attachment_until_rotation_while_live_bytes_go() {
+    let mut w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let backups = w.scratch().join("pre-purge-backups");
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(backups.clone());
+    let snapshot = backup::create(&cfg, Some(&backups)).unwrap();
+    // Simulate a legacy unverified snapshot (no verified.json yet).
+    fs::remove_file(snapshot.join("verified.json")).unwrap();
+    let snap_blob = snapshot.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    assert!(snap_blob.is_file());
+
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap();
+
+    assert!(snap_blob.is_file(), "pre-purge snapshot keeps its copy until rotation removes it");
+    assert!(files_with(&w.data(), "zqxmblob").is_empty(), "the live copy is gone");
+    let work = w.scratch().join("legacy-work");
+    fs::create_dir(&work).unwrap();
+    backup::check_restorable(&snapshot, &work).unwrap();
+    assert!(backup::snapshots(&backups).unwrap().contains(&snapshot));
+}
+
+/// Finding 11 (round 3): a backup that straddles a purge notices the generation change right after
+/// `VACUUM INTO`, discards its staging directory, and retries so no purged blob stays in the backup
+/// directory.
 #[test]
 fn a_backup_that_straddles_a_purge_copies_no_blob_of_it() {
     let w = world();
@@ -1728,8 +1820,6 @@ fn a_backup_that_straddles_a_purge_copies_no_blob_of_it() {
     let hash = format!("{:x}", Sha256::digest(body));
     let pool = w.scratch().join("straddle-pool");
     let hook_hash = hash.clone();
-    // the purge, as it looks to a backup: the blob row goes and the generation moves, at exactly the
-    // moment the database copy has been taken and no blob has been copied yet
     backup::after_db_copy(Some(Box::new(move |live: &Path| {
         let c = Connection::open(live).unwrap();
         c.execute("DELETE FROM blob WHERE hash = ?1", [&hook_hash]).unwrap();
@@ -1738,8 +1828,107 @@ fn a_backup_that_straddles_a_purge_copies_no_blob_of_it() {
     let snapshot = backup::create(&w.cfg, Some(&pool)).unwrap();
     backup::after_db_copy(None);
     assert!(snapshot.is_dir(), "a fresh copy is published");
-    let leaked = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
-    assert!(!leaked.exists(), "the stale copy's blob was left in the shared pool: {}", leaked.display());
+    assert!(files_with(&pool, "zqxmblob").is_empty(), "no purged blob bytes remain in the backup directory");
+}
+
+/// A purge committing while a backup stages blobs causes the attempt to be discarded (removing its
+/// entire `.staging-*` directory and hard links) and retried cleanly.
+#[test]
+fn a_purge_during_blob_copy_does_not_leave_purged_bytes_in_backups() {
+    let w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let pool = w.scratch().join("during-blob-pool");
+    let hook_hash = hash.clone();
+    let once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    backup::after_blob_copy(Some(Box::new(move |live: &Path| {
+        if once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let c = Connection::open(live).unwrap();
+        c.execute("DELETE FROM blob WHERE hash = ?1", [&hook_hash]).unwrap();
+        db::set_meta(&c, "purge_generation", "1").unwrap();
+    })));
+    let snapshot = backup::create(&w.cfg, Some(&pool)).unwrap();
+    backup::after_blob_copy(None);
+    assert!(snapshot.is_dir(), "the retried backup is published");
+    assert!(files_with(&pool, "zqxmblob").is_empty(), "no purged blob bytes remain in the backup directory");
+}
+
+/// Hydrogen (D7 simplified): an online purge that unlinks a live attachment while the backup takes
+/// the attachments is the overlap the retry is for - the backup is taken again, not reported as
+/// failed. An attachment missing without any purge is still an error.
+#[test]
+fn a_purge_unlinking_a_live_attachment_during_the_copy_retries_the_backup() {
+    let w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let live_file = w.cfg.blob_dir().join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    assert!(live_file.is_file());
+    let pool = w.scratch().join("unlinked-during-copy");
+    let (hook_file, hook_hash) = (live_file.clone(), hash.clone());
+    backup::before_blob_copy(Some(Box::new(move |live: &Path| {
+        if !hook_file.exists() {
+            return;
+        }
+        // what `purge --online` does: commit the new generation, then unlink the bytes
+        let c = Connection::open(live).unwrap();
+        c.execute("DELETE FROM blob WHERE hash = ?1", [&hook_hash]).unwrap();
+        db::set_meta(&c, "purge_generation", "1").unwrap();
+        fs::remove_file(&hook_file).unwrap();
+    })));
+    let taken = backup::create(&w.cfg, Some(&pool));
+    backup::before_blob_copy(None);
+    let snapshot = taken.expect("the overlapping purge is retried, not reported");
+    assert!(snapshot.join("verified.json").is_file(), "the retried snapshot is verified");
+    assert!(!live_file.exists());
+    assert!(files_with(&pool, "zqxmblob").is_empty(), "no purged blob bytes remain in the backup directory");
+
+    // no purge: a complete attachment whose live file is gone fails the backup
+    let lost = format!("{:x}", Sha256::digest(b"lost without any purge"));
+    exec(
+        &w.c,
+        "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,22,'text/plain',0,?2,22,1)",
+        params![lost, A],
+    );
+    let error = backup::create(&w.cfg, Some(&w.scratch().join("lost-attachment"))).unwrap_err();
+    assert!(format!("{error:#}").contains("is missing from"), "{error:#}");
+}
+
+/// A failing `--to` backup mid-copy removes its `.staging-*` directory immediately, leaving no
+/// stranded copies of any attachments it already staged.
+#[test]
+fn an_alternate_destination_backup_that_fails_mid_copy_removes_staged_blobs() {
+    let mut w = world();
+    let hash1 = format!("{:x}", Sha256::digest(b"zqxmblob the attached bytes"));
+    let mut n = 0u64;
+    let (hash2, file2) = loop {
+        n += 1;
+        let body = format!("second-attachment-{n}");
+        let h = format!("{:x}", Sha256::digest(body.as_bytes()));
+        if h > hash1 {
+            let p = w.cfg.blob_dir().join(&h[..2]).join(&h[2..4]).join(&h);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, body.as_bytes()).unwrap();
+            exec(
+                &w.c,
+                "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,?2,'text/plain',0,?3,?2,1)",
+                params![h, body.len() as i64, A],
+            );
+            break (h, p);
+        }
+    };
+    assert!(hash1 < hash2);
+    fs::remove_file(&file2).unwrap();
+
+    let alt_pool = w.scratch().join("failed-alt-pool");
+    let err = backup::create(&w.cfg, Some(&alt_pool)).unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    exec(&w.c, "DELETE FROM blob WHERE hash = ?1", [&hash2]);
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap();
+
+    assert!(files_with(&alt_pool, "zqxmblob").is_empty(), "no purged bytes may remain in the alternate directory");
 }
 
 // ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
@@ -2348,6 +2537,8 @@ fn real_purge_of_public_thread_parent_enforces_d271_for_all_accounts_and_hides_r
         ),
         (chorus_server::access::state::READ_ONLY.into(), RO_MSG.into()),
     );
+    // D-480: C may not see `t_sec`'s restricted channel, so the send is the destination-channel
+    // hold carrying the send text (the same answer a never-seen channel gets).
     assert_eq!(
         reject(
             C,
@@ -2355,7 +2546,7 @@ fn real_purge_of_public_thread_parent_enforces_d271_for_all_accounts_and_hides_r
             "0192f8c2-0000-7000-8000-000000000869",
             json!({"channel_id": t_sec, "authors": [mem_c], "text": "zqxccsec", "entities": []}),
         ),
-        ("forbidden".into(), "you don't have the send permission in this channel".into()),
+        ("unknown_parent".into(), "you don't have the send permission in this channel".into()),
     );
 }
 
@@ -2839,7 +3030,9 @@ fn every_file_the_server_writes_is_registered() {
     // (round 3 finding 8: a rewound version with the latest name is another build's database)
     db::set_meta(&w.c, "schema_version", &(len - 1).to_string()).unwrap();
     db::set_meta(&w.c, "last_migration", db::MIGRATIONS[len - 2].0).unwrap();
-    drop(chorus_server::open_and_migrate(&w.cfg).unwrap());
+    let lock = chorus_server::server_lock::ServerLock::hold(&w.cfg).unwrap();
+    drop(chorus_server::open_for_server(&w.cfg, &lock).unwrap());
+    drop(lock);
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
@@ -2854,4 +3047,112 @@ fn every_file_the_server_writes_is_registered() {
     let unregistered: Vec<_> =
         all.iter().filter(|p| !data_locations::FILES.iter().any(|l| l.covers(&w.cfg, p))).collect();
     assert!(unregistered.is_empty(), "files in no data_locations::FILES entry: {unregistered:?}");
+}
+
+/// D-515 (Starting Point B): a `purge_pending` record written by an integration-era build (carrying
+/// an obsolete `pool_origin` field) is still deserialized and finished cleanly, and obsolete
+/// `backup_pool_*` / `purge_pool_owed*` rows are forgotten on start without blocking startup.
+#[test]
+fn integration_era_purge_pending_and_obsolete_pool_meta_clear_cleanly() {
+    let mut w = world();
+    purge::crashes_after(1);
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "integration build").unwrap_err();
+    let raw: String =
+        w.c.query_row("SELECT value FROM server_meta WHERE key = 'purge_pending'", [], |r| r.get(0)).unwrap();
+    let mut record: Value = serde_json::from_str(&raw).unwrap();
+    record.as_object_mut().unwrap().insert("pool_origin".into(), json!("id.00112233445566778899aabbccddeeff"));
+    exec(&w.c, "UPDATE server_meta SET value = ?1 WHERE key = 'purge_pending'", [record.to_string()]);
+    for (k, v) in [
+        ("backup_pool_identity_tracking", "2"),
+        ("backup_configured_purge_pool", "/old/pool"),
+        ("backup_pool_initialized:abc", "deadbeef"),
+        ("backup_pool_enrollment:abc", "{}"),
+        ("backup_pool_entry:deadbeef", "1:2"),
+        ("purge_pool_owed", "[\"deadbeef\"]"),
+        ("purge_pool_owed:id.x:r:h", "ready"),
+        ("purge_pool_owed_cursor", "x"),
+    ] {
+        db::set_meta(&w.c, k, v).unwrap();
+    }
+    let lock = chorus_server::server_lock::ServerLock::hold(&w.cfg).unwrap();
+    drop(chorus_server::open_for_server(&w.cfg, &lock).unwrap());
+    drop(lock);
+    assert!(!purge::pending(&w.c).unwrap(), "integration-era pending record finished");
+    assert!(files_with(&w.data(), "zqxmblob").is_empty(), "live file removed");
+    for k in [
+        "backup_pool_identity_tracking",
+        "backup_configured_purge_pool",
+        "backup_pool_initialized:abc",
+        "backup_pool_enrollment:abc",
+        "backup_pool_entry:deadbeef",
+        "purge_pool_owed",
+        "purge_pool_owed:id.x:r:h",
+        "purge_pool_owed_cursor",
+    ] {
+        assert_eq!(db::meta(&w.c, k).unwrap(), None, "obsolete key {k} should be forgotten");
+    }
+}
+
+/// E2a: a device invite's Link goes with its account — by `account_id`, and by the account's own
+/// invites' code hash, even when the row names another account — and an op purge leaves it.
+#[test]
+fn a_device_link_goes_with_its_account_only() {
+    let mut w = world();
+    exec(
+        &w.c,
+        "INSERT INTO invite(code_hash,kind,account_id,created_by,created_at,expires_at,max_uses,uses)
+         VALUES ('ic2','device',?1,'dev-a',0,9999999999999,1,0)",
+        [A],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO device_link(code_hash,account_id,link,link_kid,state,created_at)
+         VALUES ('ic2',?1,'zqxalinktwo','AAAAAAAAAAAAAAAAAAAAAA','pending',0)",
+        [B],
+    );
+    let links = |c: &Connection| -> i64 { c.query_row("SELECT count(*) FROM device_link", [], |r| r.get(0)).unwrap() };
+    let t = target(Kind::Post, &w);
+    purge::run(&w.cfg, &mut w.c, &t, "matrix").unwrap();
+    assert_eq!(links(&w.c), 2, "an op purge leaves the account's Links");
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Account(A.into()), "matrix").unwrap();
+    assert_eq!(links(&w.c), 0, "an account purge takes them, by account and by its invites' code hash");
+}
+
+/// E2a (ENCRYPTION §9.1): the account's sealed state is replayed from the roots the log still holds,
+/// so purging its only root op leaves it plain (`sealed_at` NULL, `needs` empty) with no key rows.
+#[test]
+fn a_purged_root_leaves_the_account_unsealed() {
+    let mut w = world();
+    let alg: Value = serde_json::from_str(include_str!("../../../fixtures/keys/alg.json")).unwrap();
+    exec(
+        &w.c,
+        "UPDATE device SET seal_key = ?2, seal_alg = 'p256', seal_sig = 'sig' WHERE id = 'dev-a'",
+        params!["dev-a", alg["registered"]["seal_key"].as_str().unwrap()],
+    );
+    let mut root = alg["bases"]["key.root"].clone();
+    root["self"]["by"] = json!(A);
+    root["wraps"][0][0] = json!("device:dev-a");
+    root["roster"][0][0] = json!("device:dev-a");
+    let entity = new_id(NOW as u64, [222; 10]);
+    let root_op = w.push(A, "key.root", &format!("account:{A}"), &entity, root);
+    let sealed = |c: &Connection| -> (Option<i64>, String, i64) {
+        c.query_row(
+            "SELECT sealed_at, needs, (SELECT count(*) FROM key_root) + (SELECT count(*) FROM key_recovery)
+             FROM account WHERE id = ?1",
+            [A],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    // a Link made after the root survives an unrelated purge, whose rebuild replays that root
+    exec(&w.c, "UPDATE device_link SET state = 'pending' WHERE code_hash = 'ic'", []);
+    let unrelated = target(Kind::Post, &w);
+    purge::run(&w.cfg, &mut w.c, &unrelated, "matrix").unwrap();
+    let state: String =
+        w.c.query_row("SELECT state FROM device_link WHERE code_hash = 'ic'", [], |r| r.get(0)).unwrap();
+    assert_eq!(state, "pending", "a purge's rebuild is no rotation");
+    let before = sealed(&w.c);
+    assert!(before.0.is_some() && before.1 == "[\"seal1\"]" && before.2 == 2, "sealed: {before:?}");
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(root_op.id), "matrix").unwrap();
+    assert_eq!(sealed(&w.c), (None, "[]".to_string(), 0), "the purged root's account is plain again");
 }

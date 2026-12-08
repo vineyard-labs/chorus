@@ -1,4 +1,4 @@
-//! The recorded root (`channel.root_channel_id` + `depth`, migration 0040, `docs/ACCESS.md` §4.6):
+//! The recorded root (`channel.root_channel_id` + `depth`, migration 0041, `docs/ACCESS.md` §4.6):
 //! derived from structural ids only, equal to `access::chain::walk` for every channel after every
 //! op in any arrival order, rebuild-equal (purged parents included, D-463), refilled by a replayed
 //! migration, and reached through its indexes.
@@ -308,11 +308,11 @@ fn a_replayed_migration_refills_every_root() {
     }
     let live = recorded(&c);
     c.execute("UPDATE channel SET root_channel_id = NULL, depth = NULL", []).unwrap();
-    // one migration behind: 0040 runs again (replayable, like 0039) and its fill runs with it
+    // one migration behind: 0041 runs again (replayable, like 0039) and its fill runs with it
     let len = db::MIGRATIONS.len();
     db::set_meta(&c, "schema_version", &(len - 1).to_string()).unwrap();
     db::set_meta(&c, "last_migration", db::MIGRATIONS[len - 2].0).unwrap();
-    assert_eq!(db::MIGRATIONS[len - 1].0, "0040_channel_root");
+    assert_eq!(db::MIGRATIONS[len - 1].0, "0041_channel_root");
     assert_eq!(db::migrate(&mut c).unwrap(), 1);
     assert_eq!(recorded(&c), live);
     assert_equals_walk(&c, "after the migration's fill");

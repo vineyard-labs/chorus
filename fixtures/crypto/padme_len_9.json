@@ -1,0 +1,8 @@
+{
+  "args": [
+    9
+  ],
+  "description": "the padded length of 9 bytes (ENCRYPTION.md 3.4)",
+  "expect": 32,
+  "fn": "seal_padded_len"
+}

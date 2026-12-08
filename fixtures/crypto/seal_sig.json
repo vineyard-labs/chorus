@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"device_id\":\"dev_new\",\"device_pkcs8\":\"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAShRANCAARzED7DCzzPV9quCOk1NK7xRKNZQM9ru6EqDPfL1dZaZNgsjJnp08RfkkW6myeYLJrqjsHblLGcRHlZQsDrIqoy\",\"seal_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg\"}"
+  ],
+  "description": "seal_sig: ECDSA by the device key over that text (ENCRYPTION 4.1)",
+  "expect": {
+    "sig": "SvwQ-aeUA8j5nRHsdbSsGU1MEIBRQzMEJJerIFZIPwxgNj3A3ZL-2iv8b05N_zMF6Pj9pXMt1o6ywSQBXXNXRQ",
+    "statement": "chorus-seal-key\ndev_new\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg"
+  },
+  "fn": "seal_seal_sig"
+}

@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"a\":\"AAECAwQFBgcICQ\",\"account\":\"acc_vayne\",\"device_id\":\"dev_new\",\"root_kid\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"sign_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45g\"}"
+  ],
+  "description": "the proof: the approved root's kid and signing key under the device's code (ENCRYPTION 4.9)",
+  "expect": "nmIBXcBXopKaUoEdl_3Hckv7FtUDk83q8zSFqZpJJMs",
+  "fn": "seal_proof"
+}

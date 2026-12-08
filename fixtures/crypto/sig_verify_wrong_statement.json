@@ -1,0 +1,10 @@
+{
+  "args": [
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q",
+    "YmhvcnVzLXNpZy8xAAAEcm9vdAAKYWNjb3VudDphMQAAAAEAAAABABZYTkpTLXd6b2t5UTItdmpNMFFRSmdRAFswWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARrF9Hy4SxCR_i85uVjpEDydwN9gS3rM6D0oTlF2JjClk_jQuL-Gn-bjufrSnwPnhYrzjNXazFezsu2QGg3v1H1AFswWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAR88nsYjQNPfopSOAMEtRrDwIlp4nfyGzWmC0j8R2aZeAd3VRDbjtBAKT2axp90MNu6fa3mPOmCKZ4Et50ieHPRAAVmaXJzdA",
+    "OXyzGDZ4g1R8TJTFdaVrzSfI4qgHQDFdN5q0I_apaxW6FpYRgaEAQCsxEoFyXxVGshoFAzLtt_wlLC0aMfCmGg"
+  ],
+  "description": "another statement does not verify",
+  "expect": false,
+  "fn": "seal_verify"
+}

@@ -1,0 +1,27 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_handover\",\"entities\":[],\"handover\":{\"checklist\":null,\"deliver\":\"now\"},\"text\":\"No list this time.\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "a handover whose checklist is null: the checklist is a container, so null is absence (ENCRYPTION 2.2)",
+  "expect": {
+    "plain": [
+      "authors",
+      "channel_id",
+      "handover.checklist",
+      "handover.deliver"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

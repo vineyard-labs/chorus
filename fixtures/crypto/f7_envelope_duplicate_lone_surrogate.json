@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"n\":\"\\ud800AAAAAAAAAAAAAAA\",\"n\":\"AAAAAAAAAAAAAAAA\"}"
+  ],
+  "description": "A lone surrogate in the first of two n members is bad_input: core reads the first n before the duplicate collapses, so a reader of the parsed value (which keeps only the valid last one) accepts what core refuses (laneB F7, Opus 1)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_envelope_check"
+}

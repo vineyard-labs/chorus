@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"kind\":\"code\",\"kmac\":\"W1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1tbW1s\",\"private\":\"c2VhbGVkLXByaXZhdGUtaGFsZi0zMmJ5dGVzLWxvbmc\",\"public_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45g\",\"rid\":\"rid_1\",\"tag\":\"p0qh7NjHXQH0sDjiSyBwBIpBhKAPzgdB5N1soCLiuF8\"}"
+  ],
+  "description": "another Kmac does not make the recovery MAC: false",
+  "expect": false,
+  "fn": "seal_recovery_mac_check"
+}

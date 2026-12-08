@@ -68,7 +68,7 @@
 
 {#if discarding}
   <ConfirmSheet title="Discard this?" message="It is deleted from this device too." confirm="Discard" danger
-    onconfirm={() => { sync.dismissIssue(discarding!.id); discarding = null; }} onclose={() => (discarding = null)} />
+    onconfirm={() => { void sync.dismissIssue(discarding!.id).catch(() => {}); discarding = null; }} onclose={() => (discarding = null)} />
 {/if}
 
 <style>

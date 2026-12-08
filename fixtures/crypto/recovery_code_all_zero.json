@@ -1,0 +1,8 @@
+{
+  "args": [
+    "AAAAAAAAAAAAAAAAAAAAAA"
+  ],
+  "description": "all-zero s is eleven \"abandon\" and \"about\" (ENCRYPTION 4.9, 11.2)",
+  "expect": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+  "fn": "seal_recovery_code"
+}

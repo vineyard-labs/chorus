@@ -194,7 +194,66 @@ whatever G2–G4 say, plus the blobs it uploaded or holds; never another account
   plus its account-entity ownership; G1's scope writability for the **original** author; G5's
   same-space and reference checks (`foreign_scope`, `foreign_reference`, `related_write_allowed`).
   Holds, create-only, authorship and G6–G8 are skipped, as today: a replayed op was judged when first
-  written, and refusing it now would lose data. Replay is a named mode of `judge_write`.
+  written, and refusing it now would lose data. **A refusal of a skipped gate is skipped with the
+  gate** — a reach, state, speaker or right rule that denied live is not asked again
+  (`perms::WriteDenial::live`, `perms::replay_refusal`) — while a refusal that stands in both modes
+  (G0, G1, G5) stands. Replay is a named mode of `judge_write`.
+
+**D-488 (pending enforcement).** For an unseen protected replay, G1 will also require verified
+same-lineage evidence before looking up protected targets. The original author still needs scope
+writability and the device retains its own standing and scope visibility checks. The live writer's
+local origin and a replay's verified evidence are separate inputs. Implementations and the
+reference evaluator must agree on the protected forms and dispositions in the
+[restore evidence contract](RESTORE_AUTH.md#3-restore-acceptance-and-recovery-limits).
+
+**The two refusal classes (round 10).** Every refusal the server builds on the write path names its
+class where it is built: `WriteDenial::standing(StandingSite::…)` (G0, G1 or G5: asked in live
+*and* in a replay) or `WriteDenial::live(LiveSite::…)` / `live_if(preserved, LiveSite::…)` (a rule
+a replay skips). The site enums are the registry: one `refusal_sites!` list in `perms` declares each
+site once with its class, `WriteDenial` is sealed (a private field) so nothing else can build one,
+ingest turns a denial into an ack in one place (`ingest::denial_ack`), and a §6.5 scan fails on an
+unclassified constructor, a `WriteDenial { … }` literal or a bare `AckResult::err` anywhere else.
+`every_refusal_site_answers_like_the_reference_in_replay` iterates `RefusalSite::ALL` through an
+exhaustive `match`, so a new site without a replay row does not compile. In a replay the G5 checks
+are **raw**: the live suppressions that answer a hidden target's space as unknown
+(`channel_lacks_view`, `read_target_reachable`) stay live-only, so a replayed write into a hidden
+channel of another space is refused "in another space", as the reference's
+`check_foreign_space`/`check_foreign_scope` refuse it.
+
+| Site | Class | Server rule | Reference rule |
+| --- | --- | --- | --- |
+| `Validate` | standing G0 | `op::validate` (`validate_new` live) | `g0_write_shape` `validate` |
+| `ForeignSpeaker` | standing G0 | `ingest::foreign_speaker` | `check_foreign_speaker` |
+| `FrontOwnership` | standing G0 | `fronts::write_denied` | `check_front_write_ownership` |
+| `RelationshipTarget` | standing G0 | `profiles::relationship_write_allowed` | `check_relationship_target` |
+| `HandleConflict` | standing G0 | `handles::refused` (collision and `valid_claim`) | `check_handle_conflict` (both, since round 10; one text, `handles::INVALID_CLAIM`) |
+| `ForeignReference` | standing G0 | `ingest::foreign_reference` | `check_account_entity_refs` (relationship `type_id` since round 10) |
+| `KeyShape` | standing G0 | `keys::shape` (E2a: a key record's shape, D-504's algorithm checks first) | `g0_write_shape` `key_shape` (the same core `keys::records::shape`) |
+| `ScopeWritable` | standing G1 | `can_write`/`can_access` | `g1_write_standing` |
+| `ServerOnlyFollow` | standing G1 | `follow.request`/`set_prefs` from a device | `g1_write_standing` |
+| `ServerOnlyTally` | standing G1 | a poll tally from a device | `g1_write_standing` |
+| `SealGate` | standing G1 | `accounts::below_gate` in `ingest::accept_op`, first after a suspension's hold (ENCRYPTION §9.1, D-487, D-503) | `g1_seal_gate`, top of `eval_write` |
+| `KeyAuthor` | standing G1 | `keys::author` (a key record from the server, a token, or another scope) | `g1_write_standing` `key_author` (core `keys::records::author`) |
+| `ForeignScope` | standing G5 | `ingest::foreign_scope` (raw in a replay) | `check_foreign_scope` |
+| `ForeignSpace` | standing G5 | `perms::foreign_space` via `replay_refusal` (raw in a replay) | `g5_replay_checks` `check_foreign_space` |
+| `ReferPrivate` | standing G5 | `perms::replay_refusal` | `g5_replay_checks` `refer_private` |
+| `KeyReference`, `KeyStale`, `KeyConflict` | standing G5 | `keys::against` (a name not the account's or not live, a record against the registered seal key; `stale_key`; `conflict`) | `g5_keys` (core `keys::records::against` over `World::keys`, folded from the log's admitted key records (`Facts::key_records_after_seq`) and `Facts::devices`) |
+| `SubjectMismatch` | live | `op::subject_mismatch` | `g0_write_shape`, `!preserved` |
+| `SelfMember` | live | D-003 self member | `d003_self_member`, `!preserved` |
+| `ForeignItem` | live | `ingest::foreign_item` | `check_foreign_item_owner`, `!preserved` |
+| `TargetHold` | live | `perms::target_hold`'s permanent half | `apply_hold_rule` (G2–G4) |
+| `PreRelatedChannel` | live | `perms::pre_related_channel_denial` | `g2_to_g4_write_targets` |
+| `RelatedReach` | live | `visibility::related_write_refusal` | `g2_to_g4_write_targets` |
+| `WriteDecision` | live | `perms::write_decision` (bar its G5 pair) | G4, `g6_state_write`, `g7_identity_write`, `g8_right_write` |
+| `ReadOnly` | live | `perms::read_only` (D-271) | `g6_state_write` |
+| `RestoreAllowed` | live | `restore::allowed` (D-053) | `g8_right_write` |
+| `PollVote` | live | `polls::vote_denied`/`close_denied` | `g8_right_write` |
+| `PollNudge` | live | `polls::nudge_denied` | `g8_right_write` |
+| `EmojiName` | live | the emoji name pre-check | `g8_right_write` (emoji name); a replayed collision is stored and renamed to the first free `name_2` (D-485) |
+
+Not refusals, and outside the registry: the holds (`WriteDenial::hold`, `blob_pending`, `slow_mode`,
+all live-only), the D-167 suspension hold (a device push of a suspended account waits, in both
+modes), and `ingest::unprocessable` (the projection could not apply an op the gates allowed).
 
 ### 2.3 The hold rule: one answer for hidden and unknown
 
@@ -211,7 +270,8 @@ kind and the subject's standing in **the op's space**, the space in the op's own
 | hold-eligible kind, `space:` scope | owner or present member of the op's space | `Pending(unknown_parent, 30 s)` |
 | hold-eligible kind, `space:` scope | anyone else | `Deny(forbidden, "no such message")` |
 | hold-eligible kind, `account:` scope (`poll.vote`, `poll.nudge` have no op's space) | anyone | `Pending(unknown_parent, 30 s)` (today's unknown-poll answer) |
-| any other write into a channel (`message.send`/`forward`, `channel.*`), including a thread whose chain has a hidden or never-seen ancestor | anyone | `Deny(forbidden, "you don't have the <perm> permission in this channel")` (D3 r8's view-first text) |
+| `message.send`/`message.forward` into a destination channel, including a thread whose chain has a hidden or never-seen ancestor (D-480) | anyone | `Pending(unknown_parent, 30 s)`, carrying the text below, so an honest early-arriving send waits instead of being lost; a device that gives up at the hold cap files that text. The hidden and never-seen halves answer alike at every step |
+| any other write into a channel (`channel.*`) | anyone | `Deny(forbidden, "you don't have the <perm> permission in this channel")` (D3 r8's view-first text) |
 
 **Hold-eligible kinds**: `message.edit`, `message.delete`/`restore`/`pin`/`unpin`,
 `reaction.add`/`remove`, `message.poll_close`, `poll.vote`, `poll.nudge`, `channel.create` with
@@ -227,8 +287,10 @@ Rows that depend on the target, all about the subject's own items, so they revea
 | erased, authored by another account | the never-seen row |
 
 **Accepted oracles** (D-446). *Create-only*: a `message.send`/`forward` naming an existing id whose
-message is hidden from the sender, or a `channel.create` naming an existing hidden channel's id, into
-a channel or space the sender may write, is refused while a fresh id is accepted. The check runs after
+message is hidden from the sender, a `channel.create` naming an existing hidden channel's id, or a
+`channel.*` op (set, archive, delete, restore, permission) sent by the space's owner naming another
+space's channel, into a channel or space the sender may write, is refused while a fresh id is
+accepted (a `channel.*` op on a channel the log never saw is how a create-then-set batch converges). The check runs after
 `view` on the **stored** channel (D3 r8), so the text is the generic permission text, but
 refused-versus-accepted still says the id exists. Closing it would mean accepting the op and
 dropping it, losing a device's words silently. The prober must already hold an 80-bit random id
@@ -275,6 +337,21 @@ G0 reads the payload and the op's own scope; it never looks at a message or chan
   marks and the device's own prefs (D-185); `SERVER_DEVICE`-only kinds (`*.poll_tally`,
   `follow.request`, `follow.set_prefs`); the `server` scope only for `is_admin`; the op's scope must
   be writable and accessible to the session (`can_write`, `can_access`).
+- The `seal1` version gate (ENCRYPTION §9.1, D-487, D-503; E2a): a device of a sealed account whose
+  `hello.caps` lacks what `account.needs` names writes **nothing** — every push is refused
+  `upgrade_required` (`retry: false`), plain spaces, read marks and its own prefs included (no
+  `identN`-style exceptions), and in a restore replay too (a standing site, `SealGate`, unlike the
+  identity gate's replay pass). It is asked first, right after the duplicate check and a
+  suspension's hold, before any shape check (ENCRYPTION §4.9 "Algorithm checks" step 0); the
+  reference asks it at the top of `eval_write` (`g1_seal_gate`, `Principal::Device { caps }`, the
+  account sealed once `World::keys` holds a root). A REST write (stored as the server's op, so
+  ingest can't see who asked) is judged by the caps of the device's latest hello (`device.caps`)
+  through `accounts::write_bar`, the one answer every route and the upload admission ask;
+  `tests/version_gate.rs` lists every mutating route with what it answers, and why the few outside
+  the gate are (`PUT /devices/seal-key`, signing a device out, revoking a token, exports).
+- Stage 1's key records (E2a): a device of the owning account in its own scope, never the server or a
+  token (`KeyAuthor`); their shape is G0 (`KeyShape`) and their references to applied state G5
+  (`KeyReference`, `KeyStale`, `KeyConflict`), all through core's `keys::records`.
 
 ### 2.6 G2 Reach — in the place, with `view` on the root
 
@@ -446,8 +523,11 @@ any references); a brand-new entity id of `message.send`/`forward` or `channel.c
 create-only in G5, never G2–G4 (otherwise every new send would trigger §2.3). The target checks run
 whether or not the op changes anything, so an LWW-losing or no-op write on a hidden or closed target
 is still refused (Hydrogen H3). The fold uses the entity's history, the same `model::fold_message`
-devices run (D3), so a field whose clock loses is judged as lost and an authors-only edit regenerates
-the implicit segment (r6 Astra 5). The reference computes `diff` generically over the whole folded
+devices run (D3), so a field whose clock loses is judged as lost. An edit can't change a message's
+`authors` or `attachments` (D-227; ENCRYPTION §3.3 binds them into every sealed field), so the fold
+keeps the creating op's `authors` and their implicit segment, and an edit attributes words only
+through `segments`. (r6 Astra 5 had an authors-only edit regenerate the implicit segment; the E1
+merge reconciled that with D-227, which takes precedence.) The reference computes `diff` generically over the whole folded
 world; the server's `access::effects(kind, history, op)` is per kind; the differential test compares
 them.
 
@@ -481,6 +561,8 @@ shows parts' posts only on its own devices (D-452). Feeds, lists, relationships,
 | Rule | Decision | Gate | W |
 | --- | --- | --- | --- |
 | Internal, shared and DM spaces; messages sent as members | D-006 | G2 | |
+| The `seal1` version gate: a sealed account's device below it writes nothing (every push, plain spaces, read marks and own prefs included; live and in a restore replay) and is sent no op holding an envelope (a device filter beside `read::receives`, §4.1, not an access rule) | D-487, D-503 (ENCRYPTION §9.1) | G1 (`SealGate`) | |
+| Stage 1's key records: shape, a device of the owning account, references to its applied state | ENCRYPTION §4.8, D-504 | G0, G1, G5 (`Key*`) | |
 | Asides only the sending system sees | D-010, D-160 | item rule; G8 `aside` | |
 | Chosen-member audience on a message | D-010, D-265 | item rule (account; `find` audience) | W (`see_messages`) |
 | Roles, channel and space overrides | D-047, D-160 | G2, G8 | W (channel over space) |
@@ -602,15 +684,20 @@ code and text. Shared with server only: data types, `op` (validation, `message_s
     waiting"), and `hard` grows with each chosen batch, so a dependent always waits one round trip per
     level (`a_dependent_never_rides_in_the_same_batch_as_what_it_names`, P-3). A walk cut short by
     `PUMP_SCAN` is never taken for a cycle: only a full scan with no `hard` blocker sends the earliest
-    op of a synthetic cycle, so the pump cannot deadlock and the outbox order cannot decide a chain
-    (`a_scan_cut_short_by_the_bound_is_not_a_cycle`, `a_cycle_of_two_pending_ops_does_not_deadlock`).
+    member of a synthetic cycle (following "waits for" links, never a dependent of it), so the pump
+    cannot deadlock and the outbox order cannot decide a chain
+    (`a_scan_cut_short_by_the_bound_is_not_a_cycle`, `a_cycle_of_two_pending_ops_does_not_deadlock`,
+    `a_cycle_behind_a_long_head_sends_a_member_of_the_cycle`). A walk cut short with nothing in
+    flight is resumed in the same pump, so the pump never goes idle with no event to wake it
+    (`a_welcome_sends_a_creator_behind_a_long_blocked_head`).
     Creating entities are classified only by `op::creates` (+ `op::set_upserts` for upsert-only tables,
     through `op::creates_for_send`), never by a payload walk, and the `(table, entity)` pair they make
     is built in exactly one place, `sync::created_dep` (`sync::stored_dep` is its `op::creates`-only
-    wrapper), so the pump and `parent_state` agree: `pending_creates` walks the new outbox, the pump
-    keeps the pair of every restore copy it pushed (in flight or held) in `restore_creates`, so a
-    large restore is classified once per batch instead of once per op per pump
-    (`a_large_restore_is_classified_once_not_once_per_pump`), and a refused upsert-only parent reads
+    wrapper), so the pump and `parent_state` agree: `pending_creates` walks the new outbox every
+    pump, `restoring_creates` is indexed once per connection (`ClientEngine`'s `Creators`, checked
+    against `ClientStore::unaccepted` on every hit), so a large restore is classified once
+    (`a_large_restore_is_classified_once_not_once_per_pump`) and restore copies obey the rule among
+    themselves (`a_restoring_reaction_waits_across_a_batch_boundary`), and a refused upsert-only parent reads
     `Rejected` at once (`an_upsert_only_parent_holds_and_reads_rejected_like_a_create`,
     `a_held_restore_copy_holds_a_new_op_that_names_it`). Keying by `(table, entity)` means a thread
     sharing its parent message's UUID never collides. Rejected/dismissed ops leave `in_flight`/`held`
@@ -677,6 +764,14 @@ Every name in the right column exists on D3 merge `d859c6f6`:
 | Field scrubbing | `redact::row` | `messages::link_replies`, `CurrentView::card`, `spaces::names_hidden`, `author_avatar_visible`, `authors` |
 | Scopes held | `scope::refresh`, the only writer of `space:*` `scope_access` | `project.rs` space access, `perms::refresh_guest` |
 
+The version gate (ENCRYPTION §9.1, E2a) is **not an access rule**: it is a filter on the reading
+*device*, applied beside the access answer. Since the ACCESS-1b merge (2026-12-08) it lives in
+`access::read`: `Reader { account, gated }` carries it and `receives(conn, reader, op)` =
+`gate_passes(reader, op)` (no op holding an envelope, core `seal::op::holds_envelope`, for a gated
+reader) and `op_visible_to`; every sync reader (per-op delivery, pages, digests, the fan-out and its
+two memos, the backfill) takes a `Reader`. The batched `read::receives_sql` form, when it lands,
+keeps the account-level answer and the `Reader` keeps the device filter, one call per site.
+
 **One rule, two forms.** Sync and fan-out need a per-op answer in Rust; digest pages and REST need it
 in SQL. They are one rule written twice inside `access/`, declared so, and pinned by D3's
 `tests/fanout_agreement.rs` (whole and windowed), which moves with them and grows a case for each
@@ -735,7 +830,7 @@ G7 goes through one function, `identity::policy(conn, account, channel, now)` (s
      accept_op` or `Db::read()` (`BEGIN DEFERRED`). The LRU keys on `(generation, account_id, config_seq,
      config_op_id, presence_seq, presence_op_id)` and stores `(Config, Presence, Resolution)` with
      `[valid_from, valid_until)`. Each `*_op_id` is a **chained revision id**, `rev = H(prev_rev ‖
-     digest(op as stored))` (`chained_rev`/`stored_op_digest` in `identity_load.rs`), not the op id:
+     digest(op as stored))` (`chained_rev`/`stored_op_digest` in `access/identity.rs`, formerly `identity_load.rs`), not the op id:
      the key names the counter's whole history, so a fill can only ever be reused by the same
      history. The digest covers every field of the stored row a counter's reader folds — `id`, `kind`,
      `v`, `scope`, `entity_id`, `member_id`, `hlc`, `occurred_at`, `device_at`, `account_id` (the pref
@@ -1072,7 +1167,7 @@ points; each row is replaced in 1b by the module function as its reader moves:
 
 | (action, object kind) | Entry point in 1a (D3 merge `d859c6f6`) | In 1b |
 | --- | --- | --- |
-| `receive` | `visibility::op_visible_to` (`pub`, wraps `pub(crate)` `op_recipients`); `visible_digest_in` (`pub`) | `read::receives`, `receives_sql` |
+| `receive` | `crate::access::read::op_visible_to` (`pub`, wraps `pub(crate)` `op_recipients`); `visible_digest_in` (`pub`) | `read::receives`, `receives_sql` |
 | `exist`/`fetch` (channel, message) | `messages::channels`, `list`, `one`, `thread`, `revisions` (`pub`) | `read::channel_sql`, `message_sql` |
 | `exist` (space) | `spaces::list`, `spaces::authors` (`pub`) | `read::space_sql` |
 | `find` | `CurrentView::message`, `channel_visible`, `card` (`pub`); `search::messages` (`pub`) | `read::message_sql(find)` |
@@ -1083,11 +1178,223 @@ points; each row is replaced in 1b by the module function as its reader moves:
 | every write | `ingest::accept` (`pub`) in a rolled-back `SAVEPOINT` | `write::judge` |
 
 In 1a the read matrix asks these per (account, object), unbatched, so it runs the **full** matrix
-every **3rd** step and **touched objects** every step (§6.2). In 1a the test's synthetic clock must
+every **3rd** step and **touched objects** every step (§6.2).
+
+**What 1a drives, and its known gaps (1a review r3).** Driven and compared both ways with the
+reference: A.1 every generated write; A.3 for every account (the space's owner too) and each probed
+message `message.edit`/`delete`/`restore`/`pin`, `reaction.add`, `read.mark`, a reply, a
+`message.forward` and a thread naming it, plus a send into each touched channel; A.4 the
+hand-listed kinds (the hold-eligible ones with a real `message.forward`, `read.mark`/`read.set`,
+the `@own`/`@ownch` variants) **plus the catalogue-derived set of round 7** (§6.1, round 7);
+A.5 the enqueue and delivery sets of forced-wants recipients (`notify_channel:<root>` = `all` for
+every account) with title, text and `reply_as`; the reader families (sync over every op of the log,
+`messages::one`/`list`/`channels`, `spaces::list`/`authors`, `search::messages` and
+`CurrentView::message`, blobs over HTTP, receipts and typing, `scope_access`); and at case end the
+full read and write matrices and every family for every account before the rebuild snapshot.
+**Known gaps**, each closed by the slice that moves its reader into `access/`: digest equality
+(`visible_digest_in` is called, not compared with a digest of `receives`: slice 1b, `receives_sql`);
+live fan-out, backfill, SSE and webhooks (no socket in the harness: slice 1b's caller matrix,
+`tests/access_callers.rs`); REST `thread`, `revisions`, cards and search context (slice 1b);
+`channel.*` and `space.*` writes as probes, and a send into a thread under a hidden or never-seen
+ancestor as a generated probe (named case `reg_r3f1_…` only: slice 1b, `write::judge` over the
+full action table); search results the reference finds but the server omits are checked through
+`CurrentView::message`, not through `search::messages` pages (slice 1b, `read::message_sql(find)`);
+the leaving author's own `space.leave`, which §2.6 returns as the scope's last op while today's sync
+drops the scope with it, so the harness cannot see it return (slice 1b, `receives_sql`). In 1a the test's synthetic clock must
 stay **before** the wall clock (`crate::now_ms()`), because `perms.rs` (`:626`, `:734`) and
 `activity.rs` (`:485`) pass `crate::now_ms()` to `identity_load`'s front-boundary check
 (`front_boundaries`/`bounds_in`, a front op after `at`); slice 1b
 threads `now` through `identity::policy`.
+
+**Round 4 (1a review r4, Astra).** What the harness now also compares, and its one new bound:
+
+- **Listings both ways.** Reader family 2 compares `messages::channels` and `messages::list` with the
+  reference's sets, not only the entries the server returned: a message or channel the account may
+  `fetch` must be listed (within the page's 100-row bound), and nothing else may be; family 1
+  requires every live space the account holds a `scope_access` row for and may `exist` in to be
+  listed. Two plants (`PageShowsPrivate`, `PageOmitsVisible`) prove the page checks catch an extra
+  private item and a missing visible one. The space list's completeness is bounded by the account's
+  own scope rows because the server's guest rule (`refresh_guest`) counts no thread or special
+  channel while the reference's reach does; that difference is not this slice's and the extras-only
+  half still holds. The scope list itself stays extras-only for the same reason.
+- **Sender cards.** `notify_payload` now carries `sender_avatar`, and A.5 compares the sender's name
+  and avatar as well as title, text and `reply_as`; A.5's set comparison keys on the row (queued
+  with wants forced), not on the recipient's state at delivery, so a ping cancelled between enqueue
+  and delivery is judged too (`Plant::PrematureCancel`).
+- **Classifiers in the op's own terms.** `compare_answers` passes the subject and mode the op was
+  judged by into every alternative judgement, so a level-1 device (negative control:
+  `InitConfig.identity_level`) and a restore replay are not explained by an owner-subject or
+  live-mode answer; D-453's entry is the decision's exact condition (own op, a row G0 accepts,
+  refused at or after reach).
+- **The page and the poll path.** Tier C's cut `space_id` channel shape and the malformed-visibility
+  rows are asserted on the page as well as on `messages::one` and the poll lookup.
+- `read.*` into a space the reader cannot enter answers as an unknown id through the read-side reach
+  rule, and a thread whose parent row is absent (no D-463 tombstone) takes 2.3's permission text,
+  never the deletion reason.
+
+**Round 5 (1a review r4, Opus).**
+
+- **Owners outside their own space.** The seed world gives Delta an internal space too (every
+  account owns one), and A.4 also probes `read.mark`/`read.set` sent in a space the actor owns at a
+  target in another space (with a fresh entity, so §6.1's accepted first-scope oracle does not
+  answer first). The owner's `view` shortcut holds only inside the op's own space.
+- **Staged principal.** "A device below its account's identity level" is checked by a direct
+  classifier control (the reference refuses it `upgrade_required`; a synthesized acceptance is no
+  entry's), not by the property run: `spec_strategy` keeps `identity_level: false` until the
+  server's version gate (D-178/D-185) exists, since today's ingest has no source for that refusal.
+- D-453's classifier asks G1 read standing (the account exists) of the author's own tombstones and
+  erased targets as of live rows (a tombstone may keep nothing that names its target, so the
+  standing is the author's own), and the `space.leave` skip is one function (`own_leave_unobserved`) pinned to its one op,
+  one account and one direction.
+
+**Round 6 (1a review r5, Kimi).**
+
+- **A channel, not only a message.** `owner_here` requires `channel_space(channel) == Some(space)`:
+  a channel-only `read.*` (no `message_id`) is a write target in its own right
+  (`access/reference/gates.rs`, `ChannelSubject`), so a channel the log never saw answered as the
+  owner's before while a foreign public channel took the view text. A.4 gains
+  `read.mark@ownch`/`read.set@ownch` — a channel the account may not see vs a fresh channel id —
+  and the offline flow the shortcut was there for stays green: the owner's read mark on a channel
+  created earlier in the same batch (the batch loop projects each op before the next) and in an
+  earlier batch (`reg_r5_owner_read_mark_on_its_own_new_channel_still_passes`).
+
+**Round 7 (1a review r6, Kimi).** A.4's probe set is now derived, not hand-listed:
+
+- **One construction.** `chorus_core::access::reference::named_targets(&op)` returns every object a
+  write names by id (`field`, the object kind, the id) — the payload field list the reference's
+  G2–G4 targets are built from (`write_targets` consumes it) and the list the probes are generated
+  from. It is pure (no `World`), so the suite can ask it about any op.
+  `every_catalogue_kind_that_names_an_object_has_an_a4_probe` fails when a catalogue kind reports
+  a named object and `PROBE_KINDS` has no probe for it, when a catalogue `*_id`/`*_ids` field is
+  neither reported nor declared in `NOT_NAMED_FIELDS` with a reason, or when a probe kind is not a
+  catalogue kind. `PROBE_SKIPPED` names, with reasons, the only slots not paired (a fresh id the
+  author itself creates — §6.1's accepted create-only oracle, D-446 — and the author's own member).
+- **What runs.** For a quarter of the kinds per pass (so every kind within four passes) and each
+  author role the world offers — owner of the op's space, present member of the shared space,
+  outsider (the target's own space) — two ops that differ only in one named id (an existing object
+  the author cannot see, a fresh id, fresh entities otherwise) must answer alike; each half must
+  equal the reference; a split the reference does not make is a leak unless a listed entry explains
+  each half (`known_drift.json`).
+- **Post references are targets.** `post.create`'s `reply_to`/`repost_of`/`quote.post_id`,
+  `highlight.add`'s `post_id`, `post.react`/`unreact` and a post-targeted `reaction.add`/`remove`,
+  and `post.poll_close`'s parent are `Reference` targets in the reference. A post the author may
+  not read and one the log never saw get one account-scoped `unknown_parent` hold — a space-scoped
+  post reaction holds for the space's owner or a present member and answers "no such message" for
+  anyone else, the same pair `target_hold` gives a message. The server answers the same
+  (`visibility::post_readable` now distinguishes *unreadable* from *absent*, and
+  `perms::related_refusal_denial` makes both a hold). This changes user-visible behaviour for an
+  honest offline reference (a quote or highlight of a post that has not arrived waits instead of
+  failing), which the owner's brief for round 7 asked for; the round-7 report records it for the
+  owner to confirm.
+- **Send destinations and channel ops.** A `message.send`/`forward` destination the log never saw
+  takes the send-permission text before the owner's shortcut (`perms::write_decision`), and an
+  owner's `channel.*` write reaches the target rules for a channel the server placed in another
+  space (the manage text, never a cross-space write), while a channel the log never saw keeps the
+  owner's shortcut so a create-then-set batch converges (§2.3's accepted create-only oracle). `perms::foreign_space` and
+  `ingest::foreign_scope` apply the reach-first rule (a channel it cannot see is not named as "in
+  another space"), and the reference gains `Action::Speak` (G8's channel `send`), asked for a
+  referenced send before the reference is judged, matching the server's
+  `perms::pre_related_channel_denial`.
+- **Poll parents.** `polls::close_denied` asks `can_act` right after loading the parent, before
+  authorship and scope, as vote and nudge already did.
+
+**Bounds.** A member, group, field or highlight row is the account's own payload id (D-119,
+first scope): the pair can split on existence in both server and reference, because ownership is
+visibility-independent, so §2.3's hold rule does not reach it (the coverage test names those kinds
+in `PROBE_KIND_SKIPPED` with that reason). A `space.*` op's entity is the place it is sent in, and
+scope access refuses an unwritable one before any target rule (D-119, §2.4). `post.attachment`'s
+entity is the attachment row, not a post. `pinned_post_id`, `short_id`, `pk_id`, `parent_id`,
+`space_id`, `member_ids` and `type_id` are not named object targets (`NOT_NAMED_FIELDS`, with
+reasons).
+
+**Round 8 (1a review r7, Kimi).** The pair rule, the extraction and D-480:
+
+- **Hidden equals unknown, checked on the server's own answers.** Both A.4 passes now assert
+  `hidden == unknown` for the server alone, then each half against the reference; before, a split
+  was skipped whenever the reference made the same one, so two implementations agreeing on a leak
+  passed (the new `Plant::SharedSplit` control plants exactly that and must fail). Only named slots
+  may differ: the D-446 first-scope slots are listed by kind and field in `PROBE_SKIPPED`, the
+  pre-1b `reply_to`/`forward_of_id` drift in `A4_ACCEPTED_SPLITS`, and a split is accepted only when
+  each half is explained by one of those entries (or by `d454_guest_or_history_drift`) on its exact
+  condition. The derived pass records every `(kind, role, field)` it offers and fails at tier B if
+  one never ran a pair.
+- **The probe asks the question the rule asks.** A pair's "may not see" half is chosen with `Fetch`
+  for a reference or a poll target and `Exist` for a direct target (§2.9): an aside hidden to
+  `Fetch` but visible to `Exist` is not a hidden *target*, and pairing it with a fresh id reported a
+  split both implementations share.
+- **Every id a write names.** `named_targets` also reports `read.*`'s `message_id` **and**
+  `channel_id`, the special-op payload ids (`space.set_role.account_id`, `space.set_permission` and
+  `channel.set_permission` `target_id`, `list.add`/`remove` and `bucket.assign`/`unassign` entities
+  and payload rows) and the ids nested in arrays (`attachments[].blob`, `authors[]`,
+  `member_ids[]`). `write_targets` maps fields explicitly, so an extraction-only field is never a
+  G2–G4 target. `reader_id_fields` lists the payload ids the readers read; the completeness test
+  asserts every one is reported or explained, with two controls (a `read.*` op carrying both ids,
+  and a special op whose `target_id` the extraction must not miss).
+- **D-480 sends hold.** A `message.send`/`forward` into a destination channel that is hidden or never
+  seen is a live `unknown_parent` hold carrying the send text (§2.3's row), one answer for both
+  halves, so an honest early-arriving send waits instead of being lost.
+- **Holds are live-only.** `perms::WriteDenial::hold(preserved, …)` is the one constructor of a
+  retryable denial; `target_hold` reads the mode itself, the reference-graph door passes a
+  destination that only holds, and a §6.5 scan fails on an `unknown_parent` built anywhere else. A
+  restore replay of a preserved post reference or of a send into a channel that is now hidden is
+  accepted (`reg_r7_restore_replay_never_holds_post_reference`,
+  `reg_r7_restore_replay_never_holds_a_send_destination`, `every_hold_site_answers_live_only`).
+
+**Round 9 (1a review r8, Kimi).** Live-only refusals, and the pair A.4 was skipping:
+
+- **A permanent refusal of a skipped gate is skipped too.** §2.2 skips G2–G4, holds, authorship and
+  G6–G8 in a replay, so the *refusal* of any of those gates is live-only; only G0, G1 and G5's
+  same-space and reference checks stand. `perms::WriteDenial::live(preserved, …)` is the second
+  mode-reading constructor (with `hold`): the poll nudge's closed-poll, own-member, unreadable and
+  no-such/erased-poll refusals all answer through it, and the reference-graph door
+  (`visibility::related_write_refusal`, the channel/item/reference/post reach checks) now returns
+  before any of them in a replay. The one refusal a replay still asks there is the reference's
+  `refer_private`: `perms::replay_refusal` answers §2.2's G5 pair — `foreign_space` ("that
+  channel/message is in another space") and a send's `reply_to`/`forward_of_id` naming another
+  account's message that is not public (§2.3's never-seen text, the named pre-1b drift) — in one
+  place, so a replay never re-decides a reach rule. `every_hold_site_answers_live_only` and the new
+  `every_refusal_site_answers_like_the_reference_in_replay` compare the replay answer with
+  `judge_write(..., Mode::Replay)` exactly (code, text, retry), and a row per site proves its live
+  answer first, so a row that stops reaching its site fails.
+- **`post.react`/`post.unreact` `target_id` is a G2–G4 target.** The two ids are the post being
+  reacted to (the reference's `TargetKind::Reference`), not the author's own reaction row (that is
+  the op's `entity`, still skipped), so they left `PROBE_SKIPPED` and their pair runs; the new
+  `Plant::SharedSplitPostTarget` negative control plants the same wrong hidden/unknown split in
+  server and reference on exactly that slot and must fail with `ORACLE LEAK`.
+
+**Round 10 (1a review r9, Kimi).** The refusal classes are declared where a refusal is built:
+
+- **Every refusal names its class.** `WriteDenial::standing(StandingSite::…)` or
+  `WriteDenial::live(LiveSite::…)`; the struct is sealed, the old `forbidden`/`read_only`/`with_code`
+  constructors are gone, and the §6.5 scan fails on them, on a literal and on a bare
+  `AckResult::err` (planted bypasses for both). 30 sites: 18 standing (G0 7, G1 5, G5 6), 12 live
+  (§2.2's table). The replay table iterates the registry (one row per site at least; the handle
+  site has two, the nudge four) and compares each with `judge_write(..., Mode::Replay)` exactly.
+- **The reference gained two standing G0 rules the server already had**: a handle claim's shape
+  (`handles::valid_claim`, one text `handles::INVALID_CLAIM`) and relationship-type ownership
+  (`check_account_entity_refs`, the world's `relationship_types`). A preserved invalid claim or a
+  `relationship.set` naming another account's type is refused on both sides in a replay.
+- **Replay's G5 checks are raw.** `ingest::foreign_scope` and `perms::foreign_space` take the mode;
+  their `channel_lacks_view`/`read_target_reachable` suppressions are live-only, so a preserved
+  `channel.set` or `read.*` naming a hidden channel of another space is refused "that channel is in
+  another space" on both sides (`reg_r9_restore_replay_hidden_foreign_channel_is_refused`); live
+  still answers a hidden channel exactly like a never-seen one.
+- **The emoji name rule is live-only (G8)**, but the projection's unique index cannot store two live
+  emoji with one name, so a replayed collision is still refused at the projection. How the restored
+  one is kept and shown is owner question Q60 (answered in round 11: D-485).
+
+**Round 11 (D-485, answers Q60).** A restore replay of a custom emoji whose name a live emoji took
+meanwhile is accepted (the reference's `Mode::Replay` answer) and stored under the first free
+`name_2`, `name_3`, … (`chorus_core::emoji::suffixed`, trimmed to stay a valid name). The emoji the
+server received first keeps the name: the projection writes rows in the log's order and gives a row
+whose name another live row holds the free name (`project::emoji_name_in_force`), and ingest records
+the rename in the same transaction as a server-authored `emoji.set {name}`, a derived op, so web,
+Android, an export and a rebuild all fold the same name. The `EmojiName` row now compares equal
+(no owner question is left in the table); a live create of a taken name, the new name included, is
+still refused `conflict`. Messages are unaffected: a `:name:` in a message carries the emoji id it
+was written with (D-054), so it keeps drawing that emoji under whatever name it has now. Cases:
+`reg_r9_restore_replay_emoji_name_collision_matches_reference` (un-ignored), `d485_*` in
+`access_damaged.rs`, core `emoji::tests`, and the client pickers (`CustomEmojiTest`, `data.test.ts`).
 
 **Seeds and shrinking.** The test builds its own `ProptestConfig`: `cases` from `ACCESS_CASES`
 (default 18), `rng_seed: RngSeed::Fixed(ACCESS_SEED)` (nightly passes a date seed and prints it),
@@ -1109,7 +1416,7 @@ Corrected for A.4 rotation and G7 (release build, SQLite in memory, ≤ 4 accoun
 | read matrix, G7 for restricted pairs | load + resolve on both sides, 0.05–0.15 ms each | 12 ms |
 | read matrix, reference | ≈ 1,100 evaluations × 5 µs | 6 ms |
 | write matrix (touched objects + one eighth) | ≈ 130 dry runs × 150 µs, plus reference | 20 ms |
-| hidden = unknown (A.4 rotated every 4 steps: ≈ 50 dry runs) + notifications | | 10 ms |
+| hidden = unknown (A.4 rotated every 4 steps: ≈ 50 dry runs; round 7's derived probes add a quarter of their kinds per pass, ≈ 30 more) + notifications | | 13 ms |
 | one reader family | | 12 ms |
 | **step total** | | **≈ 80 ms** |
 
@@ -1157,6 +1464,11 @@ against IDENTITY §5.8), own messages after losing `view` (D-453), guest history
   "no such channel"); owner early reactions are held; D3's fifth read-only text ("This thread's chat
   can't be found", `GONE`) becomes `Unknown`; threads whose parent was purged **before D-463 / amended
   D-457** (tombstones lacking `channel_id`) keep NULL `root_channel_id` and get `Deny(forbidden, ...)`.
+- **Post references** (round 7): a private or not-yet-arrived post named by `post.create`'s
+  `reply_to`/`repost_of`/`quote`, `highlight.add`, `post.react` or a post reaction is
+  `Pending(unknown_parent, 30 s)` for an `account:`-scoped op (a space-scoped post reaction holds
+  for the space's owner or a present member and says "no such message" to anyone else), where the
+  server used to answer `forbidden` "that item is private" for a hidden post and accept a fresh id.
 
 ### 6.4 Fixtures
 
@@ -1179,7 +1491,7 @@ shape, which an alias or a wrapper would get past:
 | `channel_permission`, `space_permission` in a read; `space_member` with `is_present`/`joined_at`/`role` in a read | `access/`; `project.rs` (writes); `spaces.rs` membership writes; migrations |
 | message `visibility` / `'$.mode'`, `received_at` compared with a join or let-in | `access/item.rs` |
 | `parent_message_id` walks, `WITH RECURSIVE` over channels | `access/chain.rs`, the reference |
-| `server_chat_policy`, `may_speak`, `Kept::`, `Speakers::`, `chat_exclude:`, `chat_hidden:`, `excluded_on_chain`, `identity_cache` | `access/identity.rs`, `identity_load.rs`, `identity/` (seq writes: `project.rs`; rebuild skip: `backup.rs`) |
+| `server_chat_policy`, `may_speak`, `Kept::`, `Speakers::`, `chat_exclude:`, `chat_hidden:`, `excluded_on_chain`, `identity_cache` | `access/identity.rs` (formerly `identity_load.rs`), `identity/` (seq writes: `project.rs`; rebuild skip: `backup.rs`) |
 | `scope_access` writes | `access/scope.rs` |
 | `restore::allowed`, `subject_mismatch`, `message_subject` | `access/write.rs`, `access/subject.rs`, core |
 | `audience_sql`, `bucket_assignment` in a read | `posts.rs`, `profiles.rs` until slice 4, then `access/journal.rs` |
@@ -1187,7 +1499,10 @@ shape, which an alias or a wrapper would get past:
 
 Patterns that are not access (a membership count in metrics, `space_member` in `spaces::add`)
 are listed by file and line in the allow-list with a reason, so the list is explicit, not a blanket
-exemption. The **caller matrix** (`tests/access_callers.rs`) has one row per surface in Appendix B
+exemption. A rule about one predicate (space membership, the guest roster) allows it only inside
+**named functions** (`FnAllow`: file + function + reason), never a whole file, so a second copy in
+the same file still fails (1a review r3); membership rebuilt in Rust from the role row
+(`role(..).is_some()`) is its own rule. The **caller matrix** (`tests/access_callers.rs`) has one row per surface in Appendix B
 with a closure that drives it; the scan also lists every HTTP route, socket frame handler and job
 loop, and fails if one has no row.
 
@@ -1312,6 +1627,72 @@ From the round-3 re-review (Opus):
 | R3-11 guest-scoped `history` override; 4c + exclusion | `reg_r3_member_keeps_space_history_against_channel_override`, `reg_r3_4c_dm_with_exclusion_not_shortcut` |
 | R3 Nit 3 hidden channel id oracle | `create_only_channel_on_hidden_id` (excluded by name in A.4, §2.3) |
 
+From the round-4 re-review (Astra):
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| r4-1 read marks reveal a message in another space | read-side reach rule before the space mismatch | `reg_r4f1_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown` |
+| r4-1 a thread's absent parent told as deleted | deletion reason only with a purge tombstone | `reg_r4f1_thread_with_an_unarrived_parent_answers_as_unknown` |
+| r4-5 a withdrawn member name and avatar delivered | payload decided at delivery (`ShownSender`) | `withdrawn_member_names_are_redacted_at_delivery_not_at_enqueue` (+ A.5 sender/avatar comparison) |
+| r4-4 a device-standing or restore failure filed as D-454 | the op's own subject and mode in every classifier | `InitConfig.identity_level` and the replay negative controls |
+| r4-4 D-453 accepted any extra own sync | the decision's exact condition (`d453_explains`) | the same controls, D-453 entry |
+| r4-6 the page showed a row `one` hides | one G0 row-shape predicate | the damaged suite's page assertions |
+| r4-6 a NULL `space_id` parent decoded on the poll path | damaged parents filtered before decoding | `reg_r3f6_damaged_null_author_row_answers_as_unknown_everywhere` (orphan-channel poll) |
+| r4 an ignored `reply_to_id` changed the answer | one reference-key list (`op::REFERENCE_KEYS`) | `reg_r4f7_an_ignored_reply_field_does_not_change_the_access_answer` |
+| r4-7 an empty or leaking page compared equal | both-ways listing comparison | reader family 2, `PageShowsPrivate` / `PageOmitsVisible` |
+| r4 medium find missed the cutoff on an erased hop | occurrence time on the tombstone | core `find_hides_a_descendant_of_an_erased_parent_cleared_at_or_after_it` |
+| r4 medium two exclusion decisions in one module | `exclusion_on_chain` for fan-out and search | `one_exclusion_answer_serves_the_fanout_and_search` |
+
+From the round-4 re-review (Opus), answered in round 5:
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| High 1 an owner's read mark on another space's public message accepted | the owner's `view` shortcut only inside the op's space | `reg_r4f1_owner_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown`; A.4's `read.*@own` probes |
+| High 2 the round-4 choke points unscanned; search's own row-shape copy | three D-443 scans (reference keys, the mode list, the chain exclusion); search asks `message_row_shape_sql` | `access_choke_points_hold_across_server_and_core`, planted copies in `choke_point_catches_planted_bypasses_and_ignores_tests_and_comments` |
+| Low 1 the sender rebuilt per recipient at ingest | one sender per message, the per-recipient rule picks a variant | `a_message_builds_its_sender_once_whatever_its_recipient_count` |
+| Low 2 the identity-level control depended on a missing gate | the classifier asked directly | `access_differential_catches_planted_leaks` (control 1) |
+| Nit 3 D-453 for an own tombstone skipped the standing check | G1 read standing for every own op | `d453_never_explains_a_standing_refusal_of_an_own_tombstone` |
+| Nit 4 the `space.leave` skip unpinned | `own_leave_unobserved` | `the_own_leave_skip_is_one_op_to_one_account_one_way` |
+
+From the round-5 re-review (Kimi), answered in round 6:
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| High 1 a channel-only `read.set` split hidden from unknown for an owner | the owner's `view` shortcut needs the channel projected in the op's own space; A.4's `read.*@ownch` probes | `reg_r5_owner_channel_only_read_set_foreign_and_unknown_answer_alike`, `reg_r5_owner_read_mark_on_its_own_new_channel_still_passes` |
+
+From the round-6 re-review (Kimi), answered in round 7:
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| High 1 an owner split a hidden destination channel from an unknown one with `message.send`/`forward` | the send-permission answer for a destination the log never saw, before the owner's shortcut; A.4's derived channel probes | `reg_r6_owner_send_to_foreign_and_unknown_channel_answer_alike` |
+| High 2 a private post reference refused while a fresh id was accepted | post references are `Reference` targets in the reference; one account-scoped `unknown_parent` hold for both (`visibility::post_readable`, `perms::related_refusal_denial`); A.4's derived post probes | `reg_r6_private_and_unknown_post_references_answer_alike` |
+| High 3 `post.poll_close` checked authorship before readability | `can_act` before the author and scope checks, as vote and nudge already did | `reg_r6_post_poll_close_private_and_unknown_answer_alike` |
+| (found by the derived probes) an owner's `channel.*` write on another space's channel was accepted, and answered "in another space" where a fresh id was accepted | the owner's shortcut needs the channel in the op's own space (a never-seen id keeps it, §2.3's accepted create-only oracle); reach-first in `foreign_space` and `foreign_scope` | `reg_r7_owner_channel_op_on_a_foreign_spaces_channel_is_refused` |
+
+From the round-7 re-review (Kimi), answered in round 8:
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| High 1 a post reference's hold also ran in restore replay | `perms::WriteDenial::hold(preserved, …)`, the one mode gate every hold path goes through; `target_hold` reads the mode itself; the reference-graph door passes a target that only holds; a §6.5 scan fails on an `unknown_parent` built elsewhere | `reg_r7_restore_replay_never_holds_post_reference`, `reg_r7_restore_replay_never_holds_a_send_destination`, `every_hold_site_answers_live_only` |
+| Medium 1 A.4 accepted a split whenever the reference made it | the pair rule is the server's own (`hidden == unknown`), named slots only (`PROBE_SKIPPED`, `A4_ACCEPTED_SPLITS`), every offered slot must run, and `Plant::SharedSplit` proves a shared split fails | `every_catalogue_kind_that_names_an_object_has_an_a4_probe`, `access_differential_catches_planted_leaks` |
+| Medium 2 `named_targets` omitted whole field families | `named_targets` now reports every id a write names (both `read.*` ids, special-op payload ids, nested array ids) and `write_targets` stays field-explicit; `reader_id_fields` drives the completeness test, with a read-with-both-ids and a special-op control | `every_catalogue_kind_that_names_an_object_has_an_a4_probe` |
+| (D-480, owner) a send into a hidden or never-seen destination channel was refused | the destination-channel hold, before the owner's shortcut and any reference read; `perms::destination_hidden` is the one predicate | `reg_r6_owner_send_to_foreign_and_unknown_channel_answer_alike` |
+
+From the round-8 re-review (Kimi), answered in round 9:
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| High 1 restore replay permanently refused previously accepted poll nudges | every permanent refusal of a skipped gate answers through `perms::WriteDenial::live(preserved, …)` (the nudge's closed-poll, own-member, unreadable and no-such/erased-poll branches), and the reference-graph door returns before its reach refusals in a replay; `perms::replay_refusal` asks only §2.2's G5 pair (`foreign_space`, a send's private reference); the table compares the replay answer with the reference's `Mode::Replay` exactly | `reg_r8_restore_replay_skips_permanent_nudge_refusals`, `every_refusal_site_answers_like_the_reference_in_replay` |
+| Medium 1 A.4 skipped `post.react`/`post.unreact` `target_id` as first scope | the post being reacted to is a G2–G4 target: both `PROBE_SKIPPED` rows are gone, the pair runs, and `Plant::SharedSplitPostTarget` requires `ORACLE LEAK` on that slot | `access_differential_catches_planted_leaks` |
+
+From the round-9 re-review (Kimi), answered in round 10:
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| Medium 3 "every refusal site" was a hand list, and missed standing G0 rules | the `refusal_sites!` registry and the sealed `WriteDenial`: every refusal names `StandingSite`/`LiveSite` where it is built, a §6.5 scan fails on any other construction or a bare refusal ack, and the replay table iterates `RefusalSite::ALL` through an exhaustive `match`; the reference gained the handle-shape and relationship-type rules | `every_refusal_site_answers_like_the_reference_in_replay`, `choke_point_catches_planted_bypasses_and_ignores_tests_and_comments`, `gate_g0_handle_shape_and_relationship_type_stand_in_a_replay` |
+| High 1 replay wrote into a hidden channel of another space | the replay's G5 checks are raw: `foreign_scope`/`foreign_space` take the mode and keep their reach suppressions live-only | `reg_r9_restore_replay_hidden_foreign_channel_is_refused` |
+| High 2 the emoji name collision was a permanent replay refusal | the pre-check is live-only (G8); round 11 (D-485, answering Q60) stores the restored emoji under the first free `name_2` and records the rename as a server `emoji.set` | `reg_r9_restore_replay_emoji_name_collision_matches_reference`, `d485_*`, the table's `EmojiName` row |
+
 ---
 
 ## 7. Migration
@@ -1399,7 +1780,7 @@ those the round-2 re-review reopened, which the next table answers: Neon 3 and 4
 | 5 guest who joins space (Q54) | Q54 filed (`NUMBERS.md`, `OPEN_QUESTIONS.md`, §8) with earliest-applicable-floor default inside G4; §4.4 fixed for `J < G` leave case; `reg_q54_guest_joins_keeps_earlier_floor`, `reg_q49_member_before_grant_leaves_loses_pre_grant` (§2.7, §4.4, §6.6, §8, D-454) |
 | 6 load-run gate rows | G3b NOTES figures quoted (319/658 ops/s, 6.3–13.1 ms/op, 55.2 s reconnect p95); load run gated on `1b ≤ 1a + 5%`; §5 tables triggered only when an `access::*` timer blames access (§4.7, D-448) |
 | 7 step budget & shrinking | A.4 rotates every 4 steps (`≈ 50` dry runs/step, step total 80 ms); 1a full read matrix every 3rd step, touched every step; `max_shrink_time = 60_000` ms + `RngSeed::Fixed` pre-shrink seed (§6.1, §6.2, D-450) |
-| 8 three 1a entry points | `visibility::op_visible_to`, `receipts::eligible_space` (or `#[doc(hidden)] pub visibility::channel_visible`), `GET /blobs/{hash}` (§6.1 table) |
+| 8 three 1a entry points | `crate::access::read::op_visible_to`, `receipts::eligible_space` (or `#[doc(hidden)] pub visibility::channel_visible`), `GET /blobs/{hash}` (§6.1 table) |
 | 9 purged root details | purged parent's `channel_id` read from purged op row (`TOMBSTONE_KEYS`, D-463); late-fill cascade covers late thread `channel.create`; pre-D-463 purges (`forbidden` instead of D-271 text) listed in §6.3; `reg_r3_pre_d463_purged_parent_is_forbidden`, `reg_r3_late_thread_create_fills_subtree` (§1.3, §2.8, §4.6, §6.3, §6.6) |
 | 10 wall clock in 3 paths | 1a synthetic clock stays before wall clock (`perms.rs:626,:734`, `activity.rs:485`); 1b threads `now` through `identity::policy`; `reg_r3_policy_uses_passed_now` (§4.1, §4.3, §6.1, §6.6, §7) |
 | 11 precision gaps | 4c includes 4b's `excluded_on_chain`; §2.11 runs G2–G4 on §2.3 targets (not new `message.send`/`channel.create` ids); `refer` in G5 only; D-454 channel `history` scoped to guest floor; all concrete board rows added to `PROGRESS.md` (§2.7, §2.9, §2.10, §2.11, §4.3, §4.4, §6.6, §7, `PROGRESS.md`) |

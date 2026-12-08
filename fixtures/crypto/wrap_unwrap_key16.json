@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"context\":\"cHJldg\",\"key\":\"EREREREREREREREREREREQ\",\"to\":\"key:Ep8iwQW6TeWFmBzL2jsBVg\",\"what\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"wrapped\":\"oaGhoaGhoaGhoaGhs2ysoJjq9cU25U86wxcnOQOxotZV9deMyboHZgjrdpJwN1hJTA_10WcUIBdPDkk5\"}"
+  ],
+  "description": "a wrap key of 16 bytes is bad_length before any crypto",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_unwrap"
+}

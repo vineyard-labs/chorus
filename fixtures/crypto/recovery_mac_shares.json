@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"holders\":[\"acc_b\",\"acc_a\",\"acc_c\"],\"kind\":\"shares\",\"kmac\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"private\":\"c2VhbGVkLXByaXZhdGUtaGFsZi0zMmJ5dGVzLWxvbmc\",\"public_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45g\",\"rid\":\"rid_2\",\"threshold\":2}"
+  ],
+  "description": "a split's MAC: the threshold byte and the holders sorted (ENCRYPTION 4.9)",
+  "expect": "O5R6ga16Cfr3Y6P4Pp_o2Kaur_jj2wqgSZUvqUBiWBg",
+  "fn": "seal_recovery_mac"
+}

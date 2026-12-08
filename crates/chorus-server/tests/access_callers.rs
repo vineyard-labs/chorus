@@ -245,6 +245,11 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "the paged catch-up's op filter: `sync_e2e::a_guest_override_before_its_channel_streams_once_the_channel_arrives`, `sync_e2e::a_hidden_confirmed_op_is_evicted_by_the_digest_repair`",
     ),
     (
+        "app/paged.rs",
+        "reader",
+        "the paged catch-up's version-gate reader (E2a): `version_gate::a_device_below_its_sealed_accounts_gate_reads_no_envelope_and_writes_nothing` (a gated socket's hello and catch-up)",
+    ),
+    (
         "app/sync.rs",
         "fan_out_reference",
         "the test-only reference fan-out (`#[cfg(test)]`), compared frame for frame with `fan_out` in `app::sync`'s own tests",
@@ -261,8 +266,23 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
     ),
     (
         "digests.rs",
+        "digest_at_for",
+        "a reader's stored digest, the version gate's filter beside the access answer (E2a): `incremental_digests::gated_and_capable_devices_of_one_account_interleave_with_appends`, `version_gate::a_device_below_its_sealed_accounts_gate_reads_no_envelope_and_writes_nothing`",
+    ),
+    (
+        "digests.rs",
+        "digest_for",
+        "a reader's stored digest (E2a): `incremental_digests::gated_and_capable_devices_of_one_account_interleave_with_appends`, `version_gate::measure_a_gated_hello_digest`",
+    ),
+    (
+        "digests.rs",
         "digest_in",
         "stored digests: `visibility_digest::batched_digest_matches_individual_visibility_across_pages`",
+    ),
+    (
+        "digests.rs",
+        "remember",
+        "a capable reader's remembered digest row (`Reader::capable`): `incremental_digests::gated_and_capable_devices_of_one_account_interleave_with_appends`",
     ),
     (
         "digests.rs",

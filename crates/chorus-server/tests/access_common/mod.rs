@@ -32,8 +32,69 @@ pub struct DriftEntry {
     pub suite: String,
     pub area: String,
     pub tracking: String,
+    /// The entry's `ACCESS.md` §6.3 class: `product_change`, `over_denial` or `changed_answer`
+    /// (a leak is never listed).
+    pub kind: String,
     pub rule: String,
     pub summary: String,
+}
+
+/// What each decision a drift entry may cite permits (1a review r3 medium 1): the §6.3 class, and
+/// a phrase its `docs/DECISIONS.md` row must say, so an entry cannot borrow a real decision number
+/// for a difference that decision does not accept. Add a row here only with the decision's text.
+const PERMITTED: &[(&str, &str, &str)] = &[
+    // Q48: own messages stop reaching an account that lost `view` only in slice 1c (§6.3 product change)
+    ("D-453", "product_change", "Losing view hides everything, your own messages included"),
+    // Q49/Q54: guest let-in and member join floors arrive in slice 1c (§6.3 product change)
+    ("D-454", "product_change", "A guest sees a channel from when they were let in"),
+    // §6.3 "Intended answer changes": reply/forward on an unarrived or hidden message, slice 1b
+    ("D-446", "changed_answer", "naming an unarrived or hidden message takes §2.3"),
+    // §6.3 over-denial: the gate order G0 before G1 arrives with slice 1b's `write::judge`
+    (
+        "D-446",
+        "over_denial",
+        "G0 Shape (validation, the op's subject, D-119 ownership of account entities, `blob_pending`",
+    ),
+];
+
+/// Check one entry against [`PERMITTED`] and the decision's row in `decisions` (the text of
+/// `docs/DECISIONS.md`): the id names a decision row that exists, and that decision permits the
+/// entry's class, in words its row says.
+pub fn check_drift_entry(e: &DriftEntry, decisions: &str) -> anyhow::Result<()> {
+    let t = e.tracking.as_bytes();
+    anyhow::ensure!(
+        t.len() == 5 && t.starts_with(b"D-") && t[2..].iter().all(u8::is_ascii_digit),
+        "drift `{}` must name its decision id (D-xxx) in `tracking`, not `{}`",
+        e.id,
+        e.tracking
+    );
+    let row = decisions.lines().find(|l| l.starts_with(&format!("| {} |", e.tracking))).ok_or_else(|| {
+        anyhow::anyhow!("drift `{}` cites {}, which has no row in docs/DECISIONS.md", e.id, e.tracking)
+    })?;
+    let permitted: Vec<&(&str, &str, &str)> =
+        PERMITTED.iter().filter(|(d, k, _)| *d == e.tracking && *k == e.kind).collect();
+    anyhow::ensure!(
+        !permitted.is_empty(),
+        "drift `{}`: {} does not permit a `{}` difference (allowed: {:?})",
+        e.id,
+        e.tracking,
+        e.kind,
+        PERMITTED.iter().filter(|(d, _, _)| *d == e.tracking).map(|(_, k, _)| *k).collect::<Vec<_>>()
+    );
+    for (_, _, phrase) in permitted {
+        anyhow::ensure!(
+            row.contains(phrase),
+            "drift `{}`: {}'s row no longer says \"{phrase}\"; recheck that it still permits a `{}` difference",
+            e.id,
+            e.tracking,
+            e.kind
+        );
+    }
+    Ok(())
+}
+
+pub fn decisions_text() -> anyhow::Result<String> {
+    Ok(std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/DECISIONS.md"))?)
 }
 
 #[derive(Debug)]
@@ -49,16 +110,11 @@ impl DriftTracker {
         let text = std::fs::read_to_string(&path)?;
         let entries: Vec<DriftEntry> = serde_json::from_str(&text)?;
         let mut by_id = BTreeMap::new();
+        let decisions = decisions_text()?;
         for e in &entries {
             // every listed difference names the decision that accepts it (`ACCESS.md` §6.3; review
-            // r2 finding 9), never a slice: a "D-" and three digits
-            let t = e.tracking.as_bytes();
-            anyhow::ensure!(
-                t.len() == 5 && t.starts_with(b"D-") && t[2..].iter().all(u8::is_ascii_digit),
-                "drift `{}` must name its decision id (D-xxx) in `tracking`, not `{}`",
-                e.id,
-                e.tracking
-            );
+            // r2 finding 9), and that decision permits its class (review r3 medium 1)
+            check_drift_entry(e, &decisions)?;
             anyhow::ensure!(
                 by_id.insert(e.id.clone(), e.clone()).is_none(),
                 "duplicate drift id `{}` in {}",
@@ -155,6 +211,7 @@ pub fn make_op(
 
 pub fn make_session(account_id: &str, device_id: &str, server_time: i64, offset_ms: i64) -> ingest::Session {
     ingest::Session {
+        caps: Vec::new(),
         account_id: account_id.into(),
         device_id: device_id.into(),
         sample: ClockSample { server_time, mono: None, boot_id: None, offset_ms },
@@ -340,6 +397,17 @@ pub struct RefLog {
     pub purged: BTreeMap<String, PurgeFact>,
     pub follower_front_views: Vec<FollowerFrontViewFact>,
     pub restore_windows: Vec<(i64, i64)>,
+    /// E2a: devices and their seal registrations, as the server's `device` table has them.
+    pub devices: BTreeMap<String, chorus_core::access::reference::DeviceFact>,
+    /// E2a r3: the server's key-record admission line ([`key_admission_line`]).
+    pub key_records_after_seq: Option<i64>,
+}
+
+/// The server's key-record admission line as the reference's `Facts` states it: what migration 0040
+/// wrote to `server_meta`, and `i64::MAX` (admits nothing) where it wrote nothing, as `keys::admitted`.
+pub fn key_admission_line(conn: &Connection) -> Option<i64> {
+    let line = db::meta(conn, chorus_server::keys::ADMITTED_AFTER).unwrap();
+    Some(line.map_or(i64::MAX, |l| l.parse().unwrap()))
 }
 
 impl RefLog {
@@ -351,6 +419,8 @@ impl RefLog {
             purged: self.purged.clone(),
             follower_front_views: self.follower_front_views.clone(),
             restore_windows: self.restore_windows.clone(),
+            devices: self.devices.clone(),
+            key_records_after_seq: self.key_records_after_seq,
         }
     }
 

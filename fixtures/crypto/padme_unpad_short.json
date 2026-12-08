@@ -1,0 +1,11 @@
+{
+  "args": [
+    "gA"
+  ],
+  "description": "a single 0x80 byte is shorter than the smallest padded length",
+  "expect": {
+    "error": true,
+    "message": "bad_padding"
+  },
+  "fn": "seal_unpad"
+}

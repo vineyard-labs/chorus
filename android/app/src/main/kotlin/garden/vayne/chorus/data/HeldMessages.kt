@@ -17,6 +17,10 @@ object HeldMessages {
         }.sortedWith(compareBy<HeldMessage> { it.until }.thenBy { it.opId })
     }
 
-    /** A held message does not keep a bounded background sync lease open for its full wait. */
-    fun caughtUp(pending: ULong, held: Int): Boolean = pending == held.toULong()
+    /**
+     * Whether a bounded background sync may release its socket: core is [settled] (no catch-up,
+     * check, repair or restore copy left, D-467) and every op still pending is a held message,
+     * which does not keep the lease open for its full wait.
+     */
+    fun caughtUp(settled: Boolean, pending: ULong, held: Int): Boolean = settled && pending == held.toULong()
 }

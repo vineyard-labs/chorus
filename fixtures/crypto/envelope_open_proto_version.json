@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"\",\"envelope\":{\"__proto__\":{\"$s\":2},\"c\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[]}"
+  ],
+  "description": "an envelope whose only $s is a __proto__ member is malformed, not newer_version",
+  "expect": {
+    "error": true,
+    "message": "bad_envelope"
+  },
+  "fn": "seal_open"
+}

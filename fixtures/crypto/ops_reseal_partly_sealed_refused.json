@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[{\"length\":7,\"offset\":0,\"type\":\"bold\"}],\"quote\":{\"entities\":[],\"length\":7,\"message_id\":\"msg_2\",\"offset\":0,\"text\":\"Morning\"},\"text\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"}},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "A partly sealed op handed to the reseal: the one envelope still there is refused as in ops_reseal_sealed_refused, never planned around (laneB E1 fix-r6 item 3).",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_reseal"
+}

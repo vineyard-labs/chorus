@@ -11,12 +11,15 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+bytes = { version = "=1.12.1" }
 aes-gcm = "0.10"
 aws-lc-rs = "1.18.1"
 anyhow = "1.0.104"
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
-chorus-core = { path = "../chorus-core" }
+# `seal` (E2a): the key records' P-256 point check (D-504) and `PUT /devices/seal-key`'s seal_sig
+# verification (`keys::device::SealSig::verifies`, which accepts either `s`), never a server copy
+chorus-core = { path = "../chorus-core", features = ["seal"] }
 clap = { version = "4.6.7", features = ["derive"] }
 futures-util = "0.3.34"
 hkdf = "0.12"
@@ -42,10 +45,13 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 include_dir = { version = "0.7", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.5", features = ["fs"] }
+rustix = { version = "1.1.5", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
+winapi-util = "=0.1.11"
 windows-service = "0.8"
+windows-permissions = "=0.2.4"
+winsafe = { version = "=0.0.29", features = ["advapi"] }
 
 [features]
 # Chorus Home's Windows download (D-071): the web app (web/dist) travels inside the program

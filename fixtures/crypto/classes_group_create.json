@@ -1,0 +1,49 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"grp_fronters\",\"kind\":\"group.create\",\"payload\":{\"avatar_blob\":\"av3\",\"avatar_key\":\"env3\",\"can_front\":true,\"color\":\"#3C6E71\",\"description\":\"Everyone who fronts.\",\"description_entities\":[],\"icon\":\"users\",\"kind\":\"group\",\"name\":\"The Fronters\",\"parent_id\":\"grp_0\",\"sort_key\":\"b0001\",\"visibility\":{\"mode\":\"friends\"}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic group.create op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "avatar_blob",
+      "can_front",
+      "color",
+      "kind",
+      "parent_id",
+      "visibility"
+    ],
+    "sealed": [
+      {
+        "field": "visibility",
+        "path": "avatar_key",
+        "rule": "audience"
+      },
+      {
+        "field": null,
+        "path": "description",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "description_entities",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "icon",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "name",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "sort_key",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

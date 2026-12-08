@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"poll\":{\"multiple\":false,\"options\":[{\"id\":\"opt_a\",\"text\":\"Soup\"},{\"id\":\"opt_a\",\"text\":\"ATTACKER PLAINTEXT\"}],\"question\":\"Lunch?\"},\"text\":\"hi\"},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "poll.options names its elements by id (ENCRYPTION 2.1): two elements with one id would give two values one name, so plan refuses the op (bad_input) rather than seal one element twice and leave the other plain",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_plan"
+}

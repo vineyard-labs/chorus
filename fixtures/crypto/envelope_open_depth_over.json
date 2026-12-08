@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBkZXB0aCB0ZXN0\",\"envelope\":{\"$s\":1,\"c\":\"TOiwym6QGhpo57XR8vVNfQ2dtEslXCCWwySXs0smMVi81Ra8kvTWF3nOFFb6A9hdGCmeLfZ-ME2aMtfU8esx44qsFSQDixbZbZh_UnRsBOzbcvfPZqJuKUf34FLK8aoJ0m2AeNJfumyyH6j-hHDWih4FltIyueEyPZXejlUOvSl87dLVCFO22WDwjxYPavmms1TSvsBwABsS1FsY5toChxnzqC4ots2fVsx3uGTOpjRnwkpdC7fKyjdXvz60oAXBI6P9pG9oNKOBeiy-pBI0XA1zd-YfiG1bTwptObJb7ZChRb63CeBQsfhCBWPUNACtwoSzDhS-2_LfKhQNzpwBZGPt5Fnu0GUDHzlltgoVMYIhC0m3nGElC6hGa-iA5_Vt\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "a value nested 129 containers is bad_input on open, on every reader",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_open"
+}

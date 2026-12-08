@@ -1,0 +1,15 @@
+{
+  "args": [
+    "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    2,
+    3,
+    "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoM"
+  ],
+  "description": "2 of 3 over bytes 00 to 1f with randomness 100 to 131",
+  "expect": [
+    "AWRkZGRsbGxsZGRkZHx8fHxkZGRkbGxsbGRkZGScnJyc",
+    "AsjLzs3U19LR0NPW1ezv6un4-_795Ofi4eDj5uUHBAEC",
+    "A6yuqKq8vri6vL64upyemJqMjoiKnJ6YmpyemJqHhYOB"
+  ],
+  "fn": "seal_shamir_split"
+}

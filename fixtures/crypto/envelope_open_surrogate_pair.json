@@ -1,0 +1,10 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"bJGdsw_pHTRXhN3u9dtyQ2b2zW3-B3vNmH_M6BB9agPXx-ER_R672Tf2yNpPTxRH\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "an escaped surrogate pair is one character and opens",
+  "expect": {
+    "v": "😀"
+  },
+  "fn": "seal_open"
+}

@@ -1,0 +1,8 @@
+{
+  "args": [
+    68
+  ],
+  "description": "68 is not a padded size",
+  "expect": false,
+  "fn": "seal_is_padded_len"
+}

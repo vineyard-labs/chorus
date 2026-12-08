@@ -1,0 +1,30 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":null,\"kind\":\"pref.set\",\"payload\":{\"device\":\"\",\"key\":\"member_status:mem_kai\",\"value\":{\"at\":1790000000000,\"audience\":{\"mode\":\"friends\"},\"clear_on_leave\":false,\"sealed\":{\"$s\":1,\"c\":\"iYr8_hBTkwxSxkSFxFfn6i1eUsApCrkdUAu3dqHZ35lo2hFAucgpE0k2K3f67Ru5\",\"k\":\"y22TCw55USrg-HOEqAm2-Q\",\"n\":\"AQEBAQEBAQEBAQEB\"}}},\"scope\":\"account:acc_vayne\"}",
+    "",
+    "{\"audience\":[\"ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY\"],\"audience:audience\":[\"ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY\"]}"
+  ],
+  "description": "a member's state, whose words are sealed with the state's audience — opened with the keys each rule names, giving the plain op back",
+  "expect": {
+    "ok": true,
+    "op": {
+      "account_id": "acc_vayne",
+      "entity_id": null,
+      "kind": "pref.set",
+      "payload": {
+        "device": "",
+        "key": "member_status:mem_kai",
+        "value": {
+          "at": 1790000000000,
+          "audience": {
+            "mode": "friends"
+          },
+          "clear_on_leave": false,
+          "sealed": "env9"
+        }
+      },
+      "scope": "account:acc_vayne"
+    }
+  },
+  "fn": "seal_op_open"
+}

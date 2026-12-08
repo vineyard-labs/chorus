@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"bound\":[[\"account\",\"a1\"],[\"authors\",[\"a1\"]],[\"attachments\",[\"b1\",\"b2\"]]],\"path\":\"text\",\"row\":\"p1\",\"scope\":\"account:a1\",\"table\":\"post\"}"
+  ],
+  "description": "a post text binds account, authors and attachments",
+  "expect": "Y2hvcnVzLXNlYWwvMQAACmFjY291bnQ6YTEABHBvc3QAAnAxAAR0ZXh0AAMAB2FjY291bnQABCJhMSIAB2F1dGhvcnMABlsiYTEiXQALYXR0YWNobWVudHMAC1siYjEiLCJiMiJd",
+  "fn": "seal_ad"
+}

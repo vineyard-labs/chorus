@@ -4,12 +4,21 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+/// The one warning an older `[offsite]` section gets (D-466): the uploads are parked and the
+/// section configures nothing. Fixed text: it never repeats a value from the file.
+pub const PARKED_OFFSITE: &str = "the [offsite] section is ignored: offsite backups are parked (D-466) and this build makes \
+                                 local backups only; copy the backup directory off the machine yourself until then (OPS §5)";
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub server: Server,
     pub push: Push,
     pub backup: Backup,
+    /// Offsite backups are parked (D-466): this field only recognises an older config's `[offsite]`
+    /// section so the server starts with a warning instead of refusing an unknown key. Nothing here
+    /// is read as a setting; see [`Config::load`].
+    pub offsite: Option<toml::Value>,
     pub limits: Limits,
     pub security: Security,
     /// The file this was read from (Chorus Home's settings page writes it back; D-071).
@@ -234,10 +243,34 @@ impl Config {
         if !path.exists() {
             return Ok(Config::default());
         }
-        let text = std::fs::read_to_string(path)?;
-        let mut cfg: Config = toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).map_err(|_| anyhow::anyhow!("could not read the configuration file"))?;
+        let mut cfg: Config = toml::from_str(&text).map_err(|error| match error.span() {
+            Some(span) => {
+                let (line, column) = toml_line_col(&text, span.start);
+                anyhow::anyhow!("invalid configuration TOML at line {line}, column {column}")
+            }
+            None => anyhow::anyhow!("invalid configuration TOML"),
+        })?;
         cfg.source = Some(path.to_path_buf());
+        if cfg.has_parked_offsite_section() {
+            // D-466: offsite uploads are parked. An older config must still start, and its local
+            // backups must run exactly as before; say plainly that the section is doing nothing.
+            // The service units set RUST_LOG=info, so the trace reaches the log there; a CLI run
+            // with no filter would drop it, so say it on stderr in that case too.
+            if tracing::enabled!(tracing::Level::WARN) {
+                tracing::warn!("{PARKED_OFFSITE}");
+            } else {
+                eprintln!("warning: {PARKED_OFFSITE}");
+            }
+        }
         Ok(cfg)
+    }
+
+    /// Does this config still carry an `[offsite]` section an older build wrote? It is ignored
+    /// (D-466); the warning above is the only effect.
+    pub fn has_parked_offsite_section(&self) -> bool {
+        self.offsite.as_ref().is_some_and(|section| !section.as_table().is_some_and(toml::Table::is_empty))
     }
 
     /// Development profile (docs/OPS.md §8): port 5251, data in ./data-dev.
@@ -260,6 +293,23 @@ impl Config {
     pub fn backup_dir(&self) -> PathBuf {
         self.backup.dir.clone().unwrap_or_else(|| self.server.data_dir.join("backups"))
     }
+}
+
+fn toml_line_col(text: &str, byte_offset: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut column = 1usize;
+    for (index, ch) in text.char_indices() {
+        if index >= byte_offset {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
 }
 
 #[cfg(test)]
@@ -288,6 +338,28 @@ mod tests {
         let limits = c.security.sync_limits();
         assert_eq!((limits.per_account, limits.per_address), (20, 30));
         assert_eq!((limits.frame_burst, limits.frames_per_second), (200.0, 50.0));
+    }
+
+    #[test]
+    fn config_load_errors_omit_source_lines_values_and_paths() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let path_marker = "synthetic-cfg-path-marker";
+        let value_marker = "synthetic-cfg-secret-value";
+        let root = crate::private_fs::Tree(target.join(format!("cfg-{path_marker}-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir(&root.0).unwrap();
+
+        let bad_type = root.0.join("bad-type.toml");
+        std::fs::write(&bad_type, format!("[server]\ndb_readers = \"{value_marker}\"\n")).unwrap();
+        let error = format!("{:#}", Config::load(Some(&bad_type)).unwrap_err());
+        assert!(!error.contains(value_marker), "config parse error echoed raw value: {error}");
+        assert!(!error.contains(path_marker), "config parse error echoed path: {error}");
+        assert!(error.contains("line 2"), "config parse error should report location: {error}");
+
+        let bad_syntax = root.0.join("bad-syntax.toml");
+        std::fs::write(&bad_syntax, format!("[offsite]\nrecipient = \"{value_marker}\n")).unwrap();
+        let error = format!("{:#}", Config::load(Some(&bad_syntax)).unwrap_err());
+        assert!(!error.contains(value_marker), "config syntax error echoed raw source line: {error}");
+        assert!(!error.contains(path_marker), "config syntax error echoed path: {error}");
     }
 
     /// SCALING §2: the notifier's push batch has bounds that suit one core, and values outside the
@@ -335,5 +407,22 @@ mod runtime_tests {
         assert!(server.runtime().is_err());
         server.worker_threads = Some(1);
         assert_eq!(server.runtime().unwrap().metrics().num_workers(), 1);
+    }
+
+    /// D-466: offsite uploads are parked, but an older config that still has an `[offsite]` section
+    /// must load, be ignored and let the local backups run unchanged.
+    #[test]
+    fn a_parked_offsite_section_is_recognised_and_ignored() {
+        let section: Config =
+            toml::from_str("[offsite]\nendpoint = \"https://s3.example.net\"\npart_bytes = 8388608\nregion = 1")
+                .unwrap();
+        assert!(section.has_parked_offsite_section());
+        assert!(section.offsite.is_some());
+        let empty: Config = toml::from_str("[offsite]").unwrap();
+        assert!(!empty.has_parked_offsite_section(), "an empty section has nothing to warn about");
+        let none: Config = toml::from_str("").unwrap();
+        assert!(!none.has_parked_offsite_section());
+        assert!(!Config::default().has_parked_offsite_section());
+        assert!(PARKED_OFFSITE.contains("parked") && PARKED_OFFSITE.contains("ignored"), "{PARKED_OFFSITE}");
     }
 }

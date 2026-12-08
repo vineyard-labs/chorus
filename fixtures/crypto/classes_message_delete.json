@@ -1,0 +1,13 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.delete\",\"payload\":{\"message_id\":\"msg_1\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic message.delete op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "message_id"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

@@ -2179,6 +2179,7 @@ fn a_suspension_changes_nothing_a_follower_can_see() {
             received_at: None,
         };
         let session = ingest::Session {
+            caps: Vec::new(),
             account_id: sys.clone(),
             device_id: "phone".into(),
             sample: chorus_core::time::ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"a\":\"AAAAAAAAAAAA\",\"account\":\"acc_vayne\",\"device_id\":\"dev_new\",\"seal_spki\":\"Am_wO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoW\",\"tag\":\"VK_2C5SG2uU4e3XwX03ttI6WzgkUOEBRtv0wK7EklcU\"}"
+  ],
+  "description": "a bad seal key beats a short code: the statement is built before the code is read",
+  "expect": {
+    "error": true,
+    "message": "bad_point"
+  },
+  "fn": "seal_approve_check"
+}

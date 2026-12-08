@@ -193,7 +193,9 @@ fn drain_notifier(conn: &rusqlite::Connection, now: i64, secs: &mut f64) {
 
 fn seed(p: &Params, cfg: &Config) -> Seeded {
     let t = Instant::now();
-    let mut conn = chorus_server::open_and_migrate(cfg).unwrap();
+    let lock = chorus_server::server_lock::ServerLock::hold(cfg).unwrap();
+    let mut conn = chorus_server::open_for_server(cfg, &lock).unwrap();
+    drop(lock);
     // setup happens 31 days ago and the history spreads over the 30 days after it, as a month of
     // use would; the notifier runs over it in virtual time (below), as the real one would have
     let setup = chorus_server::now_ms() - 31 * 86_400_000;
@@ -562,11 +564,22 @@ impl ClientStore for Lite {
         }
         self.confirmed.insert(scope.into(), set);
     }
+    fn digest_kept(&self, scope: &str, keep: &std::collections::BTreeSet<String>) -> Digest {
+        let Some(have) = self.confirmed.get(scope) else { return Digest::default() };
+        let mut set = IdSet::default();
+        for id in keep.iter().filter(|id| have.ids.contains(&short_hash(id))) {
+            set.add(id);
+        }
+        set.digest
+    }
     fn forget(&mut self, scope: &str) {
         self.confirmed.remove(scope);
     }
     fn trim(&mut self, _window: i64) {}
     fn trim_ids(&mut self, _window: i64, _ids: &[String]) {}
+    fn unaccepted(&self, id: &str) -> bool {
+        self.pending.contains_key(id) && !self.rejected.contains_key(id)
+    }
     fn parent_state(&self, id: &str) -> ParentState {
         // Lite keeps only the ids of confirmed ops, so it can tell a rejected or pending parent
         // from one it never had, not a confirmed one

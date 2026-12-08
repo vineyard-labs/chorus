@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"u9105TqGb_3b9jwa316nRt0zAB8FHersQ1F6acS4XE8YJyIeW3vRwK_7xivv2uQXUXnphLLJc0Yk0mm8ejozopxQ_Xw2lwU8iq6ikhIHEp4jmronsXaYdJAu1zEA3KF1ERjv-MMseylGj3P83hYSE5cdSAr3OxyKsDxtxwA6fjfhzyA6Y6vnA4XD_LV7Kre_G_nbjyQ0mapXjFcS2ithn8V0g0cUBdbqOBDA5xbYNQmzHsnKGhJspyCsvzWv5MoXzPHTct40noeJb9_7Q9x-M_ntTvRrk6fTCyM3rKhADJp3E6t2ZgV14NJDJfB9Xlg6XwpQrx5t56YxH7JAp0tnWiO71l-r1oo20WnOiMcFiosIbHd4OJ_DEaOMaaA7lCjXE4jkuLKAkqzf8bfE9hQodw\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"wsLCwsLCwsLCwsLC\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "a plaintext whose source nests 129 containers is bad_input even when that member would be overwritten",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_open"
+}

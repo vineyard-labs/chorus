@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"key\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\",\"nonce\":\"oqKioqKioqKioqKi\",\"secret\":\"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGhRANCAARrF9Hy4SxCR_i85uVjpEDydwN9gS3rM6D0oTlF2JjClk_jQuL-Gn-bjufrSnwPnhYrzjNXazFezsu2QGg3v1H1\",\"to\":\"ring:Ep8iwQW6TeWFmBzL2jsBVg\",\"what\":\"x:1\"}"
+  ],
+  "description": "the signing and exchange private halves wrapped under the keyring",
+  "expect": "oqKioqKioqKioqKi0p835pde_7BKCkrQgpW6E2_HDGEQrEpOBaL8Cui9eFg4lwCNxetQin7PgmyWk5bVC-5uDrQ0ondvuOgLjMdT7hyB0BfWiprJjQAZFR6BfawAF_QQFfv_Q_e2rto7r8ECk1DnuHqolIXNVSnCcDKWIdcHbut05w4eejEU8hyBydhcbO3dSqc5X4oNj5rxOhb5M7msS27_teKVdg",
+  "fn": "seal_wrap"
+}

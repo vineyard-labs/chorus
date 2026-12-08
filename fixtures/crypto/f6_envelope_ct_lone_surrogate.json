@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"\\ud800\\ud800\",\"k\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"n\":\"AAAAAAAAAAAAAAAA\"}"
+  ],
+  "description": "Lone surrogates in the ciphertext are no JSON text core can parse: bad_input, not bad_base64 for the alphabet (laneB F6, Opus 1)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_envelope_check"
+}

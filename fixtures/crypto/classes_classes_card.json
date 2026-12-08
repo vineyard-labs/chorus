@@ -1,0 +1,14 @@
+{
+  "args": [
+    "card.set"
+  ],
+  "description": "the one sealed path of card.set (a kind ENCRYPTION 2.2 has and the catalogue does not yet), sorted by path (ENCRYPTION 2.1, 4.5)",
+  "expect": [
+    {
+      "field": null,
+      "path": "card",
+      "rule": "card"
+    }
+  ],
+  "fn": "seal_classes"
+}

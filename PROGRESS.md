@@ -22,10 +22,56 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
-- **In progress:** ACCESS-1b
-- **Owner:** Claude Opus 5.5, 2026-11-28
-- **Next concrete step:** stage A step 1: access/chain.rs (ancestry moved whole)
-- **Notes:** ACCESS-1b stage A complete: all eight Astra stage-A findings fixed (A-5 `9529cc84`, A-6 `d414d333`); stage B (redact check, then blob) waits for the batch merge; what it starts with is in docs/handoff/access-1b-plan.md Status
+- **In progress:** ACCESS-1b (`t3/access-slice-1b`): stage A complete (all eight Astra findings fixed); integration `60da0ba6` merged in 2026-12-08 (its migration is now `0041_channel_root`, report F:/DunBuild/revisit-scratch/merge-access-1b-report.md); stage B (redact check, then blob) next, see docs/handoff/access-1b-plan.md Status. Integration: deploy 2 is live on ns2 (integration 7bdf9c32 + Android 0.1.2624, 2026-12-07); main now carries it. E2a (t3/e2a-root-devices, signed off r4) is merged into integration (2026-12-08); its migration is now 0040_key_root (ACCESS-1b moves to 0041). Open: the automatic one-time rebuild for other installs
+- **Owner:** Claude Opus 5.5, 2026-12-08 (ACCESS-1b); orchestrator on integration
+- **Next concrete step:** ACCESS-1b stage B step 1: verify `access::redact` (the WIP `bbd07fb9` moved author cards, avatars, names, reply links; the merge put `roster_for` and the withheld sender there too) against its callers, then `access/blob.rs`. Integration next step: E2a follow-ups: D-508's two marked TODOs in `keys::records` (the `friends` reason, `root_against`'s revoked-author check), each its own commit once the orchestrator confirms (e2a-report.md "D-508"). Then: on upgrade, data whose space rows were projected before ~cff36c05 makes the new backup check refuse every snapshot ("projection mismatch after rebuild: space", missing clocks.created_by_account_id) until a `chorus-server rebuild`; ns2 was rebuilt by hand at deploy 2; make it automatic (backfill or rebuild-on-upgrade) for the PC fallback and home installs. Orchestrator state: F:/DunBuild/revisit-scratch/STATE.md and ORCHESTRATOR-HANDOFF.md.
+- **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md. Current orchestrator state, every lane and the merge plan live in F:/DunBuild/revisit-scratch/STATE.md (read with ORCHESTRATOR-README.md; ORCHESTRATOR-HANDOFF.md is the log).
+- **D7 notes:** D-496 is retired by D-516. D7 is the simplified model (D-515..D-517): self-contained snapshots with hard-linked attachments, one lock, an auto-adopted marker; first-deploy checks, the ns2 audit and the rehearsals are in F:/DunBuild/revisit-scratch/ (d7-simple-report.md, ns2-audit-20261207.txt, deploy2-rehearsal-report.md, deploy2-android-check-report.md). Preserve `.d7-round7-split/`.
+- **E2a notes:** migration 0040_key_root (reserved as 0041; renamed to 0040 when E2a merged before ACCESS-1b, which now takes 0041; a database an E2a-branch build migrated is refused, NOTES). Digest option B (RULE_VERSION stays 3; gated hello 97 ms at 50k ops, 396 ms at 200k). D-503 recorded (standing gate). Merge report: F:/DunBuild/revisit-scratch/merge-e2a-report.md.
+- **E1 notes:** Round 9 reader/refill, payload preflight and copied attachment bindings verified with targeted Rust, Web and Android checks. Evidence is in F:/DunBuild/revisit-scratch/e1-r9-sol-report.md. E1 remains open pending independent review and the shared gate. Round 9 was approved by Astra for the shared gate (2026-12-03); lane E's gate --android -Perf passed at 83cfa301.
+
+D-488/D-489 Phase 1 specifies ML-DSA-65 as the first restore receipt signing suite. The pure
+codec in `chorus_core::server_auth` binds suite, purpose, lineage and key ID to every final op.
+The strict reader preserves numeric tokens and duplicate-key rejection without enabling new
+serde_json features for unsigned clients. See [RESTORE_AUTH.md](docs/RESTORE_AUTH.md) for
+the format, catalogue trust and Phases 2–5. Phase 2 owns lossless receipt relay. Later phases
+implement signing and verification, staged recovery, the catalogue, and replay enforcement.
+
+Phase 2B inspects raw Ops pages for receipts before the legacy Value decoder can overwrite keys.
+The current facade validates the full page and refuses receipt-bearing delivery before applying it.
+Once delivery is negotiated, a rejected page must terminate that socket's processing, including
+queued `caught` frames. Resume from the last durable cursor after reconnect, with no unsigned
+fallback for the rejected page.
+
+Phase 2C stages a single in-memory record per ID. Fully decoded typed pages and legacy unsigned
+frames share remote admission. The typed dirty packet and restore queue carry complete records, and
+demotion only clears `seq`. The current JSON facade still rejects receipt-bearing delivery. Its
+legacy push batches contain unsigned rows only. Compilation, focused tests and the changed-file
+gate passed on 2026-12-04; the `chaos` test now reads `Record::op()`.
+
+Saved-row admission and takeover take complete records (2026-12-04, Opus): `restore`, `add_ops`
+and `absorb` keep a receipt with its body, `settle_saved` checks the restore markers, and receipt
+rows never enter the local order or `adopt_local`. The legacy facade refuses receipt-bearing saved
+or handoff rows. Outbound batches freeze whole records (report item 2): the record-aware pump
+sends a receipt-bearing restore copy with its receipt and keeps the frozen batch in flight; the
+legacy pump leaves it parked. The protected ack (report item 3) is split from `Stamp::apply`: only
+the ack of the in-flight restore batch that carried exactly the stored record settles a protected
+copy (a receipt, or a server copy claiming server authority, legacy unsigned rows included); it takes
+only the `seq`, goes on the saved `awaiting_canonical` list and keeps the pre-ack read ceiling until an
+authoritative delivery or a validated removal. Same-ID replacements (report item 4) are classified
+by body and receipt separately and compared by representation (integer vs float, float bits, every
+envelope field): `take_copy`, both `Projector` sync paths, the ack's frozen-batch match and the
+projection snapshot digest see a new body under the same id and stamp (a canonical record, a purge),
+so the projection, its delta and search follow it; `PROJECTION_VERSION` 10 rebuilds every cached
+snapshot once. The JSON facade has an additive record-aware contract (report item 5,
+`JsonReplica::*_records`): a v2 change packet with opaque `json`/`meta_json` text and `local_ids`
+provenance, a saved-row reader for the web wrapper and bare records (old arrays open as before),
+frame lists as wire strings, and a stream that stops at the first refused frame until the next
+`connect`. It pumps with `Egress::Unsigned`, so no host sends a record push before negotiation.
+Host storage switches with their version fences, and the server's receipt-aware push decoding,
+still precede receipt-bearing delivery.
+
+E0d design lane in parallel with E1 · GPT-6.2-astra (r9, design sub-agent), 2026-12-06. D-495 and D-497 settle Q61 and Q62. See triage “E0d r8 Opus review” and F:/DunBuild/revisit-scratch/e0d-r9-report.md. Next: two independent reviews of revision 9 before E5.
 
 ### SEC1: what is done and what is left
 
@@ -93,16 +139,21 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 - [x] G1 `/metrics` and a many-devices load mode in the chaos harness; a baseline run recorded in NOTES (plan §2).
 - [x] G2 `Db` handle: one writer plus a pool of read-only WAL connections; `app.rs` split into sync, HTTP and jobs modules.
 - [~] G3 Incremental digests per (scope, account), fan-out indexed by scope, bounded socket queue with paged catch-up, streamed blob downloads, concurrent pushes with a timeout; G1's numbers recorded again.
-- [ ] G4 Offsite encrypted backups with a monthly restore check (D-165); per-account file quotas, disk alarm, `LimitNOFILE`, account suspension (D-167).
+- [~] G4 Offsite encrypted backups with a monthly restore check (D-165); per-account file quotas, disk alarm, `LimitNOFILE`, account suspension (D-167).
 - [ ] G5 Cold archive for superseded read marks and prefs (D-166): `scope.compact`, `archive/ops-<year>.db`, rebuild equality.
 - [ ] G6 Cold blob tier in S3-compatible storage (R2) for large and old files, served by signed redirects (D-168). After track E (E6): every blob is device-sealed by then.
 
 ### REVISIT — track E encryption (R10)
 
 - [x] E0 `docs/ENCRYPTION.md`: threat model, field table, key tree, the honest claim; D-170 to D-179. Its §0 lists sixteen places where plan §3 was wrong against the code; §13 lists eighteen open points with the default built for, all for the owner to confirm.
-- [ ] E0b `docs/ENCRYPTION.md` revised for its 2026-11-15 review (`docs/handoff/encryption-review-triage.md`): forged structure driving key grants, unverifiable key changes, uncertified recovery keys, grindable comparison codes, old files and freed pages left plain by the seal, spaces held plain; the revision reviewed again. Before E1.
-- [ ] E1 Core: envelope, key derivation, wrap and unwrap; test vectors through Rust, wasm, UniFFI and WebCrypto.
+- [~] E0b `docs/ENCRYPTION.md` revised for its 2026-11-15 review (`docs/handoff/encryption-review-triage.md`): forged structure driving key grants, unverifiable key changes, uncertified recovery keys, grindable comparison codes, old files and freed pages left plain by the seal, spaces held plain; the revision reviewed again. Before E1. **Narrowed 2026-11-16 to stage 1 (roots, devices, recovery with the code, account-private data), which is what E2 and E3 need; the later stages are E0c to E0e.**
+- [ ] E0c Stage 2 of the design (audiences and whose word counts in an account: §4.3, §4.5 to §4.7, §4.11's account half, §5.3, §5.4) rewritten on the direction in `docs/handoff/encryption-review-triage.md` and passed by two independent reviewers. Before E4.
+- [~] E0d Stage 3 of the design (the space key chain: §4.4, §4.11's space half, §5.5) rewritten on that direction and passed by two independent reviewers. Before E5. *Draft written 2026-11-29 by claude-opus-5.5 (all rules in ENCRYPTION §4.4; D-470 to D-478; §13 points 26 to 31; Q55 to Q57). Revision 2, 2026-11-30, answers a provisional review (e0d-kimi.md: 1 high, 3 medium, 1 low; D-470 to D-474 revised, §13 point 32, Q59; triage "Stage 3 revision 2"). Revision 3, 2026-12-01 (Hydrogen), answers `e0d-hydrogen.md` (1 blocker, 6 high, 4 medium, 1 low; D-470 to D-478 and D-327 amended in place, collided D-260 renumbered to D-486; triage "Stage 3 revision 3"), reviewed by Opus (`e0d-r3-opus.md`: 1 blocker, 2 high, 3 medium, 4 low, nits; not signed off). Revision 4, 2026-12-04 (claude-opus-5.5), answers it with the owner's answers D-490 (sign-out marks), D-491 (DMs) and D-492 (member roles), and revises D-470, D-472, D-473, D-474 and D-477 (triage "E0d r3 Opus review"); ready for re-review. Report: `F:\DunBuild\revisit-scratch\e0d-stage3-report.md`, r4: `F:\DunBuild\revisit-scratch\e0d-r4-report.md`; departures from the direction: triage file, "Stage 3 draft (E0d)". Stage 2 (E0c) text brought in at bc85e1a0 as signed off at f57633e3.* **Revision 5 was reviewed by Opus without sign-off. Revision 6 (GPT-6.2-astra, 2026-12-04) addresses that review, including E5 carry amendment D-493. Awaiting two independent reviews before E5. See triage “E0d r5 Opus review” and F:/DunBuild/revisit-scratch/e0d-r6-report.md.** **Revision 6 was reviewed by Opus without sign-off (`e0d-r6-opus.md`: 3 High, 3 Medium, 3 Low). Revision 7 (Claude Opus 5.5, 2026-12-05) answers it with D-494 (only positive evidence makes a key change due). Awaiting two independent reviews before E5. See triage “E0d r6 Opus review” and F:/DunBuild/revisit-scratch/e0d-r7-report.md.** **R7 reviewed without sign-off at 814f974e. Revision 8 (GPT-6.2-astra) addresses H1–H4 and M1–M2 in the r7 Astra review. Opus withheld r8 sign-off at efee36a6. Revision 9 records D-495/D-497 and addresses the r8 findings. Two independent reviews of r9 remain before E5.**
+- [ ] E0e Stage 4 of the design (sealing in place, friends, tokens: §9.3 to §9.5, §5.8, §6.9) re-reviewed by two independent reviewers. Before E6.
+- [~] E1 Core: envelope, key derivation, wrap and unwrap; test vectors through Rust, wasm, UniFFI and WebCrypto.
+  - Lane B (`t3/revisit-lane-e`): **open, E1d fixed through review round 3 and in fix round 4.** The page opens whole sealed ops: core's keyless pair (`seal_op_open_plan`, `seal_op_open_finish`) names each slot's envelope, rule, field and AD, WebCrypto fills them and `open_finish` puts the values back (`web/src/lib/seal/op.ts`); every `seal_op_open` vector runs on the web, with no pending list, and the Android runner dispatches the refill too. Round 4's findings (writer/file-key agreement, wire text at the split reader and the worker, default-feature fixtures, linear mismatch diagnostics) are in; the round-4 gate is the evidence. See `fixtures/crypto/README.md`.
 - [ ] E2 Root key, device wraps, Link a device, recovery phrase, the version gate.
+- [x] E2a Server contract, schema and the version gate (no UI): migration 0040 (key tables, device seal key, account sealed_at/needs), core `CAP_SEAL1`/`gates_met`/`hello.caps`/`keys::alg` (D-504), the four key kinds and their plain-field checks (`keys.rs`), seal-key/invite/redeem routes, the `seal1` gate on pushes, welcome and reads (D-487, D-503). Brief F:/DunBuild/revisit-scratch/reviews/briefs/e2a.txt; report F:/DunBuild/revisit-scratch/e2a-report.md.
 - [ ] E3 Account-private data sealed for new writes; device-side exports.
 - [ ] E4 Views on devices (SYNC §4.3) plus audience keys; notifications rendered on the device.
 - [ ] E5 Space keys: DMs and shared spaces, epochs on removal, files.
@@ -140,6 +191,11 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 - [ ] ACCESS-core-cap Pre-slice 3 blocker (closes I-D3f): `MAX_THREAD_DEPTH` (32) in core `chorus_core::identity::access::chat_at` and `exclusions`, conformance fixtures at 32 and 33, before slice 3 exports to clients.
 - [ ] ACCESS-3 Slice 3: scoped client exports (`access::can_channel`, `access::can_message`) through wasm/UniFFI, client fixtures, scan over `web/src` and `android/app/src`, replica adapter tests.
 - [ ] ACCESS-4 Slice 4: journal objects (`posts.rs`, `profiles.rs`, `feeds.rs`, `api_journal.rs`, `follows.rs`, `notifier.rs`, remaining blob paths) into `access::journal`.
+
+- [x] W11-FENCE Serialize socket push authorization with hello publication.
+- [x] W11-SNAPSHOT Tie the web fast-start snapshot to the save that produced it.
+- [x] W11-ROLE Use the core projection for the reference world's role assignments.
+- [~] W11-RESTORE-AUTH Authenticate server-authored restore records with an older-backup compatibility path (D-488). The [Phase 1 format](docs/RESTORE_AUTH.md) uses ML-DSA-65 (D-489). Reader and relay work comes next.
 
 ### REVISIT — track F federation (R11)
 
@@ -198,7 +254,7 @@ UI4, UI5, UI8, UI9, UI10, UI11a–c, UI12a–d, UI13.
 - [~] M8.1 Push plumbing — FCM is the default and live (D-096); UnifiedPush/ntfy works when picked; D-096 step 3 parked (above).
 - [~] M8.2 Rule resolution — core + server scheduler done; delivery via M8.1.
 - [~] M8.4 Chat notifications + inline reply — done; inline reply device-checked with a debug push; real-push device check pending.
-- [~] M12.2 Disclosure card, screenshots, README, publish — published at github.com/vaynealtapascine/Chorus; push main after each commit.
+- [~] M12.2 Disclosure card, screenshots, README, publish — published at github.com/vineyard-labs/chorus; push main after each commit.
 - [~] M12.3 In-app APK updates + silent OTA (D-060) — working on the owner's phone; first update after an `adb install` needs "Install unknown apps" (NOTES §Android).
 - [ ] M13.5 Chorus Home Android: pinned self-signed certificate from `#pin=` invites; mDNS rediscovery (paused until the owner's designs).
 - [~] M14.4 PluralSpec owner decisions — D10 (enums vs vocabularies) and D13 (chat scope) still proposed (`spec/DESIGN_NOTES.md`).
@@ -292,3 +348,39 @@ Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries befo
 - 2026-11-23 claude-opus-5.5 — ACCESS design round 3 (after the Opus re-review, 3 high): the thread root comes from structural ids a purge keeps (D-457 amended) with whole-subtree late fill; `fanout_identity_cache_gap` is a gating bench with `identity_cache` as its remedy in a new slice 0; hidden equals unknown across every write (world checks after view, account-scoped polls, accepted create-only oracle recorded); 1a runs through D3's entry points; Q49 written as the owner's literal rule. On merging D3, drop integration's OPEN_QUESTIONS Q47 row (D-452). Next: merge D3, slice 0, then slice 1a.
 - 2026-11-24 gemini-4-hydrogen — ACCESS design round 4 (after Opus round-3 re-review): exact slice-0 `identity_cache` spec (`config_seq`/`presence_seq` + `generation`, tx-snapshot checks, no rollback fill, IDENTITY §1.7 timed bounds, `Chats` per chain space after `SPACE_FOR_POLICY`, `DERIVED` + `data_locations`, `identity_cache_equals_cold_resolve_after_every_op`); 4a/4b reflected on D3 merge `f98d016b` and 4c moved into slice 0 with `excluded_on_chain`; wants moved after shortcut before resolve; §4.7 figures labelled measured vs estimated and load run gated on `1b ≤ 1a + 5%` with `access::*` timer; `ACCESS-core-deps` (`parent_state`/`pump`) board blocker before 1b ingest and `reply_to`/`forward_of_id` honesty in §6.3/D-446; A.5 wants split; Q54 filed for guest-who-joins; D-454 `history` override scoped to guest floor; A.4/1a step-budget & 1a entry-point visibility fixes; purged-parent `channel_id` from op row (D-463) + late thread cascade + pre-D-463 drift; `now` threaded in 1b; `refer` in G5 only; §2.11 targets fixed; all board rows added; nits resolved. Next: review findings 1–3, then slice 0 and slice 1a.
 - 2026-11-24 gemini-4-hydrogen — ACCESS design round 5 (after Neon round-4 review, all 5 findings): rollback-safe `identity_cache` LRU key (`generation` random 128-bit token + `(config_seq, config_op_id, presence_seq, presence_op_id)`) so `accept_op` and `Db::read()` fill cache safely (`no_cache_fill` guard only for A.3 dry runs); presence+config `[valid_from, valid_until)` bounds (`FRONT_LATER` incl. `'front.unretract'` / `front_interval`, historical configured calls bypass cache, `at1 < front_time < at2` test); `ACCESS-core-deps` `deps(op)` + `Rejected > Pending > Unknown > Confirmed` lattice + transitive `pump` closure + 3-op/multi-dep cases; `space.(chats_seq, chats_op_id)` storage, `backup::verify_rebuild` skip, `Db::read()` read-only `config`, `state.*`/`chat_exclude:` triggers, `0039`+ migration note, and `IDENTITY.md` §1.2/§3.3 reconciliation; exact 4c DM rules + `DmKept` bench shape + D-463 omitted-visibility `{"mode":"all"}` / `chorus-core` `TOMBSTONE_KEYS` + accurate `f98d016b` 4a wants-before-policy wording. Next: Neon sign-off, then slice 0 and slice 1a.
+- 2026-12-03 GPT-6-sol — W11-FENCE Serialize the tab generation check with the writer and verify the queued push and existing takeover integration.
+- 2026-12-03 GPT-6-sol — W11-SNAPSHOT Bind browser snapshots to a successful state commit. Web static checks and 80 sync tests passed.
+- 2026-12-03 GPT-6-sol — W11-ROLE Read the core role projection in the reference and verify equal-clock server and reference decisions in both arrival orders.
+
+- 2026-12-03 GPT-6-sol — W11-SNAPSHOT review follow-up: skip startup snapshots when Web Locks are unavailable and withdraw an opening snapshot synchronously on a newer commit notification. Both regressions passed with all 81 web sync tests and zero Svelte errors or warnings.
+- 2026-12-03 GPT-6-sol — ACCESS-1a scope-index guard: encapsulate the reference first-scope map and scan every raw field access; planted borrow and mutation cases fail the guard. The 5 guard, 53 access-damaged, and 6 differential tests passed.
+- 2026-12-03 GPT-6-sol — W11-RESTORE-AUTH Phase 1 defines the three evidence purposes, strict canonical bytes and golden vectors. Static source checks and an independent byte comparison with SQLite passed. D7 retains the build slot.
+
+- 2026-12-03 GPT-6-sol — W11-RESTORE-AUTH Phase 1 revised under D-489 and verified. ML-DSA-65 suite binding, strict JSON isolation, canonical vectors and SQLite parity passed the changed gate. The earlier Wave 11 snapshot guard now plants its bypass at the current startup call. Phase 2 starts with lossless read and relay.
+- 2026-12-04 GPT-6-sol — W11-RESTORE-AUTH Phase 2 core reader finished. Combined records retain one strict op and its receipt and preserve Phase 1 canonical bytes. Unsigned callers retain their existing decoders. Frame, store and client relay integration remain on the board.
+
+- 2026-12-04 GPT-6-sol — W11-RESTORE-AUTH Phase 2B decodes raw Ops pages before the legacy Value fallback. Whole-page validation, canonical bytes and unsigned parity passed 20 focused tests in each serde_json graph and the Rust, WASM, web and Android changed gate. Record-aware store and host relay follow.
+
+- 2026-12-03 GPT-6-sol — D7 local backup round 13 (D-466) records capture order, replaces pooled attachments atomically, recovers interrupted cleanup and binds configured destinations to a persistent pool identity. Synthetic Windows and Linux targeted tests passed. The combined gate belongs to the orchestrator.
+
+- 2026-12-04 GPT-6-sol — D7 round 14 test setup: the alternate-pool fixture uses the purge-owned live-file removal, and WebSocket setup rechecks the peer while the socket is idle. Both regressions and the data-location source guard passed in isolation.
+- 2026-12-04 GPT-6-sol — D7 round 14a binds pooled attachment reads, writes and cleanup to the held pool claim. Unix directory-switch regressions restore the replacement pool and prove purge debt stays pending until the original returns. Windows and native Linux targeted suites, Windows Clippy and format checks passed.
+- 2026-12-04 GPT-6-sol — D7 round 14b anchors retention to the locked pool and protects interrupted retirements from subsequent sweep, reclaim and purge. Windows passed 220 targeted checks and native Linux passed 236, including the Unix root, child and repair sibling cases. Windows Clippy and formatting passed. Merge remains held for the independent recheck, remaining durability work and combined gate.
+- 2026-12-05 GPT-6.2-sol — D7 round 16 adds the pool-switch refusal, records D-496 and moves the remaining durability and resource checks to before first deploy. The orchestrator owns native Linux verification and the combined merge gate.
+- 2026-12-06 claude-opus-5.5 — D7 (t3/offsite-backups r16, D-496) merged into integration after Wave 11: backup.rs keeps the D7 rewrite with the ACCESS-0 additions (SPACE_AUTHORITATIVE_COLS, identity_cache skip, the restore's rotate_generation, the schema guard test); data_locations, DECISIONS, NOTES, OPS and this file keep both sides. Gate next.
+- 2026-12-03 GPT-6-sol — E1 typed finish bounds a replacement envelope before cloning. All 125 all-feature seal unit tests passed, including the guard and direct typed regression.
+- **2026-12-04 · E0d r5 · GPT-6.2-astra.** Revised the stage 3 space design and proposed vectors for all eight r4 High findings, two Medium residuals and the catch-up reset warning. Next concrete step: two independent reviews of revision 5.
+- **2026-12-04 · E0d r6 · GPT-6.2-astra.** Closed the r5 Opus findings in the design and proposed E5 vectors. D-493 preserves root progress across a register race. No new owner question. Next: two independent design reviews.
+- **2026-12-05 · E0d r7 · Claude Opus 5.5.** Answered the r6 Opus review: bounded the own-device union by each device's cutoff, capped the Ask to positive knowledge, made missing evidence hold and ask instead of rotating (D-494), scoped cuts and made the storage caps consistent, per-branch fork union, amended-mechanics notes on D-490–D-492. No new owner question. Next: two independent design reviews of r7.
+- **2026-12-06 · E0d r9 · GPT-6.2-astra.** Addressed the r8 Opus findings in the design and proposed E5 vectors. D-495 and D-497 answer Q61 and Q62. Next: two independent reviews of r9 before E5.
+- 2026-12-06 claude-opus-5.5 — E1 (t3/revisit-lane-e 1441fbab: sealed-key core, web keyring, Android seal key store, signed-off ENCRYPTION stages 1-3) merged into integration on top of Wave 11 + D7. Room: integration keeps version 2 (D-488), the seal_keys table becomes version 3 (SealKeyMigration.MIGRATION_2_3). Report F:/DunBuild/revisit-scratch/merge-e1-report.md; the gate is next.
+- 2026-12-06 GPT-6.2-sol — D-457 binds scrub completion to a purge generation. The targeted regressions cover a second purge committing after VACUUM and a second finisher contending on the file lock. Report F:/DunBuild/revisit-scratch/purge-scrub-race-report.md.
+
+- 2026-12-07 GPT-6.2-sol — D7 first deploy: new purge tickets bind their origin and run at commit. Cleanup stays with the proved pool, and older unscoped keys remain recoverable.
+- 2026-12-07 GPT-6.2-sol — D7 first deploy: pool enrollment reserves the held directory before publication and recovers its versioned identity after interruption.
+- 2026-12-07 GPT-6.2-sol — D7 first deploy: rollback rotation reports unsafe moves, capture identifies its stage before SQLite writes and cleans up that stage on failure, and legacy evidence leaves the SQLite writer free.
+- 2026-12-07 GPT-6.2-sol — D7 first deploy: Windows resource fixture passed with 30,000 op rows and 48 MiB of attachments. NOTES records disk, handles, cleanup and lock spans. Native Linux verification and the ns2 directory audit remain with the orchestrator.
+- 2026-12-07 — Claude Opus 5.5: **deploy 2 live on ns2** (7bdf9c32 + Android 0.1.2624): pre-deploy backup pre-deploy2-20261207; first start adopted the backup folder, pre-migrate copy, 0034-0039 in ~0.1 s; one `chorus-server rebuild` (0.45 s) cleared the space projection mismatch, after which a verified backup was kept; site and API answer. main merged up to it and pushed.
+- 2026-12-08 claude-opus-5.5 (Fox) — Merged E2a (t3/e2a-root-devices, r4 signed off; SubQ's two wording Lows fixed first) into integration at 4ac6c40d: migration 0041_key_root renamed 0040_key_root (ACCESS-1b moves to 0041, NUMBERS.md); E2a's backup changes (derived-column comparison, restored Links expire) carried into D7's new backup.rs with their tests; lane E's signed D-504 corrections (483ed44e) applied to ENCRYPTION; projection golden pin re-pinned at version 1 (new empty key tables only). Report F:/DunBuild/revisit-scratch/merge-e2a-report.md.
+- 2026-12-08 — Claude Opus 5.5: **sync busy fix (D-519)**, t3/fix-sync-busy-retry: write transactions begin IMMEDIATE (`db::write_immediately`, `db::savepoint`), so the nightly backup's publish reservation no longer fails a push or hello at once; a database still busy after busy_timeout is the retryable `busy` (`app::failure`), never `internal`. `load_small` on Linux: main 15 of 26 failed, the fix 40 of 40 passed. Report: F:/DunBuild/revisit-scratch/sync-busy-report.md.
+- 2026-12-08 claude-opus-5.5 (Fox) — Merged the sync busy fix (t3/fix-sync-busy-retry 074d8e7a, signed off by sync-busy-hydrogen and sync-busy-subq; Hydrogen's Medium and scan Lows closed first: an `app::failure` source scan and a stricter IMMEDIATE scan) into integration: `digests::digest_for` keeps E2a's reader with `db::savepoint`; `db::open_existing` begins IMMEDIATE; `keys::register_seal` no longer answers a database error as `internal` (caught by the new scan). Report F:/DunBuild/revisit-scratch/merge-sync-busy-report.md.

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":18446744073709551616}"
+  ],
+  "description": "an integer version past u64 is newer_version too (serde keeps it as an f64)",
+  "expect": {
+    "error": true,
+    "message": "newer_version"
+  },
+  "fn": "seal_envelope_check"
+}

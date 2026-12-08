@@ -1,0 +1,13 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"fol_1\",\"kind\":\"follow.set_prefs\",\"payload\":{\"prefs\":{\"delivery\":\"each\",\"digest_time\":\"20:00\",\"enabled\":true,\"layers\":[],\"levels\":[\"front\"],\"quiet_behaviour\":\"hold\",\"subjects\":\"all\",\"switch_outs\":false}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic follow.set_prefs op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "prefs"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

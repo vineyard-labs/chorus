@@ -1,0 +1,32 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"fed_vents\",\"kind\":\"feed.set\",\"payload\":{\"description\":null,\"name\":\"Last month\",\"query\":\"until:2026-11-01\",\"query_ast\":{\"at\":{\"date\":\"2026-11-01\",\"type\":\"date\"},\"op\":\"until\"},\"visibility\":{\"mode\":\"friends\"}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic feed.set op (variant 2), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "query_ast.at.date",
+      "query_ast.at.type",
+      "query_ast.op",
+      "visibility"
+    ],
+    "sealed": [
+      {
+        "field": "visibility",
+        "path": "description",
+        "rule": "audience"
+      },
+      {
+        "field": "visibility",
+        "path": "name",
+        "rule": "audience"
+      },
+      {
+        "field": "visibility",
+        "path": "query",
+        "rule": "audience"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

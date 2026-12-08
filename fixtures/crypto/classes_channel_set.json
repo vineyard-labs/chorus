@@ -1,0 +1,47 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"chg_general\",\"kind\":\"channel.set\",\"payload\":{\"avatar_blob\":\"av5\",\"avatar_key\":\"env5\",\"category\":\"Rooms\",\"color\":\"#7A5C3E\",\"icon\":\"hash\",\"member_ids\":[\"mem_kai\",\"mem_june\"],\"name\":\"general\",\"settings\":{\"slow_mode_s\":60},\"sort_key\":\"e0002\",\"topic\":\"Anything at all\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic channel.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "avatar_blob",
+      "color",
+      "member_ids",
+      "settings"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "avatar_key",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "category",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "icon",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "name",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "sort_key",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "topic",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

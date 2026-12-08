@@ -1,5 +1,6 @@
 package garden.vayne.chorus.data
 
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -25,6 +26,14 @@ class EraseTest {
         assertEquals(listOf("store"), failed)
         // the marker stays: the next start erases again
         assertEquals(listOf("mark", "store", "failed store", "files"), log)
+    }
+
+    @Test fun deviceEraseRunsSealKeyStoreErase() {
+        // The platform step needs a real Android Keystore. Pin the device wiring here, with the
+        // repeatable file and wrapper cleanup covered by SealKeyProviderTest.
+        val path = "src/main/kotlin/garden/vayne/chorus/data/Erase.kt"
+        val source = File(path).takeIf { it.isFile } ?: File("app/$path")
+        assertTrue(source.readText().contains("""Step("seal key") { SealKeyStore.eraseAll(ctx) }"""))
     }
 
     @Test fun libraryPreferencesStayOursGo() {

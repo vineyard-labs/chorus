@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"kind\":\"field.set_value\",\"scope\":\"account:acc_vayne\",\"account_id\":\"acc_vayne\",\"entity_id\":null,\"payload\":{\"field_id\":\"fld_role\",\"value\":[\"host\"],\"member_id\":\"mem_kai\"}}",
+    "value"
+  ],
+  "description": "a field value row is <member>|<field> (ENCRYPTION 3.3)",
+  "expect": {
+    "path": "value",
+    "row": "mem_kai|fld_role",
+    "scope": "account:acc_vayne",
+    "table": "field_value"
+  },
+  "fn": "seal_coordinates"
+}

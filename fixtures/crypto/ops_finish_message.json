@@ -1,0 +1,53 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[{\"length\":7,\"offset\":0,\"type\":\"bold\"}],\"quote\":{\"entities\":[],\"length\":7,\"message_id\":\"msg_2\",\"offset\":0,\"text\":\"Morning\"},\"text\":\"Morning, all.\"},\"scope\":\"space:spc_lanterns\"}",
+    "",
+    "{\"input\":\"ndR9dQNsQ357BkKB9gigd0JMLHRU3AI-AqOxssRP628\",\"slots\":[{\"envelope\":{\"$s\":1,\"c\":\"JwqOUiviCrEreEr9DieQ_ldiEwVN_cQ-Zwy5dy7o3XvyCueSrNXbt829INjjQvT-8oUzPPNxCyQ\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"AQEBAQEBAQEBAQEB\"},\"path\":\"entities\"},{\"envelope\":{\"$s\":1,\"c\":\"2Ppzb5iPWRKmCHcpRbQsxsDdGU5LKbaqilSNyeTVAXNj3OzfHmm1AMtu_st_HJ_m\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"AgICAgICAgICAgIC\"},\"path\":\"quote.entities\"},{\"envelope\":{\"$s\":1,\"c\":\"cICeRaP8AjegGJE2Z6LoojA4Uj-V1gfIY4XRkCnPpV65ELcrVHIXqap9qSOfqkRA\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"AwMDAwMDAwMDAwMD\"},\"path\":\"quote.text\"},{\"envelope\":{\"$s\":1,\"c\":\"u36i1NlLgVl7chUQbL0n75PN3ppdV7B6Ut4tosVAhBymCKZaYnWlzwfNiXeWv5jC\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"BAQEBAQEBAQEBAQE\"},\"path\":\"text\"}]}"
+  ],
+  "description": "a message with text, entities, a quote and attachments — the envelopes put back, which must cover exactly the planned paths",
+  "expect": {
+    "account_id": "acc_vayne",
+    "entity_id": "msg_1",
+    "kind": "message.send",
+    "payload": {
+      "attachments": [
+        "att_1"
+      ],
+      "authors": [
+        "mem_kai"
+      ],
+      "channel_id": "chg_general",
+      "entities": {
+        "$s": 1,
+        "c": "JwqOUiviCrEreEr9DieQ_ldiEwVN_cQ-Zwy5dy7o3XvyCueSrNXbt829INjjQvT-8oUzPPNxCyQ",
+        "k": "Ep8iwQW6TeWFmBzL2jsBVg",
+        "n": "AQEBAQEBAQEBAQEB"
+      },
+      "quote": {
+        "entities": {
+          "$s": 1,
+          "c": "2Ppzb5iPWRKmCHcpRbQsxsDdGU5LKbaqilSNyeTVAXNj3OzfHmm1AMtu_st_HJ_m",
+          "k": "Ep8iwQW6TeWFmBzL2jsBVg",
+          "n": "AgICAgICAgICAgIC"
+        },
+        "length": 7,
+        "message_id": "msg_2",
+        "offset": 0,
+        "text": {
+          "$s": 1,
+          "c": "cICeRaP8AjegGJE2Z6LoojA4Uj-V1gfIY4XRkCnPpV65ELcrVHIXqap9qSOfqkRA",
+          "k": "Ep8iwQW6TeWFmBzL2jsBVg",
+          "n": "AwMDAwMDAwMDAwMD"
+        }
+      },
+      "text": {
+        "$s": 1,
+        "c": "u36i1NlLgVl7chUQbL0n75PN3ppdV7B6Ut4tosVAhBymCKZaYnWlzwfNiXeWv5jC",
+        "k": "Ep8iwQW6TeWFmBzL2jsBVg",
+        "n": "BAQEBAQEBAQEBAQE"
+      }
+    },
+    "scope": "space:spc_lanterns"
+  },
+  "fn": "seal_op_finish"
+}

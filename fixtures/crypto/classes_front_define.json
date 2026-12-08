@@ -1,0 +1,23 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"frt_body\",\"kind\":\"front.define\",\"payload\":{\"authorship_layers\":[\"quiet\"],\"deleted\":false,\"follow_source\":\"frt_1\",\"name\":\"Body\",\"notification_layers\":[],\"purpose_layers\":{\"mentions\":[\"quiet\"],\"reading\":[]}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic front.define op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "authorship_layers",
+      "deleted",
+      "follow_source",
+      "notification_layers",
+      "purpose_layers"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "name",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

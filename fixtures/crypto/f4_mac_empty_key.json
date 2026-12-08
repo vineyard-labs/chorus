@@ -1,0 +1,12 @@
+{
+  "args": [
+    "",
+    "AQID"
+  ],
+  "description": "An empty HMAC key is bad_length: Kmac is 32 bytes.",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_mac"
+}

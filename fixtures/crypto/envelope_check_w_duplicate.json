@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\",\"n\":\"oaGhoaGhoaGhoaGh\",\"w\":[[\"EREREREREREREREREREREQ\",\"RERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERE\"],[\"EREREREREREREREREREREQ\",\"VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV\"]]}"
+  ],
+  "description": "a w list that names a key twice is malformed",
+  "expect": {
+    "error": true,
+    "message": "bad_envelope"
+  },
+  "fn": "seal_envelope_check"
+}

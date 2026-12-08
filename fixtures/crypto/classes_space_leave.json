@@ -1,0 +1,13 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"spc_lanterns\",\"kind\":\"space.leave\",\"payload\":{\"account_id\":\"acc_june\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic space.leave op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "account_id"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"kind\":\"code\",\"kmac\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"private\":\"c2VhbGVkLXByaXZhdGUtaGFsZi0zMmJ5dGVzLWxvbmc\",\"public_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45g\",\"rid\":\"rid_1\"}"
+  ],
+  "description": "a key.recovery MAC for the code: threshold 0 and no holders (ENCRYPTION 4.9)",
+  "expect": "p0qh7NjHXQH0sDjiSyBwBIpBhKAPzgdB5N1soCLiuF8",
+  "fn": "seal_recovery_mac"
+}

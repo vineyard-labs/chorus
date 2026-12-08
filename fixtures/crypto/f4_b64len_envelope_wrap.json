@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"n\":\"AAAAAAAAAAAAAAAA\",\"w\":[[\"AQIDBAUGBwgJCgsMDQ4PEA\",\"!!\"]]}"
+  ],
+  "description": "A wrap's length is judged before its alphabet.",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_envelope_check"
+}

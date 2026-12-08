@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"Jp3boQX7cXEDjN66mZ4mFmb1bxB-B3vNmH_M6BB9agPIouA8psFkkU4zP8bGarcw\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "serde_json rounds the 17-digit significand 10000000000000003 to a double (…04) before dividing by 10^16, so the plaintext opens as 1.0000000000000004, where JavaScript's Number gives the nearest double, 1.0000000000000002",
+  "expect": 1.0000000000000004,
+  "fn": "seal_open"
+}

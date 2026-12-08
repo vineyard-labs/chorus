@@ -227,6 +227,111 @@ pub fn suspended_count(conn: &Connection) -> anyhow::Result<i64> {
     Ok(conn.query_row("SELECT count(*) FROM account_operator WHERE suspended_at IS NOT NULL", [], |r| r.get(0))?)
 }
 
+// ─── the account's sealed state (ENCRYPTION §9.1, E2a) ───────────────────────
+
+/// Every capability an account can need on this server ([`mark_sealed`]).
+const CAPS: [&str; 1] = [chorus_core::sync::CAP_SEAL1];
+
+/// What the server keeps of a hello's `caps`: the names it knows, once each. A hello may be as long as a
+/// frame, and its caps stay with the device's row, its session and its socket; a name no account can
+/// need here decides nothing. A newer core's other names are let go, never refused, and it states
+/// them again to a newer server, which it reaches by a new hello.
+pub fn known_caps(stated: &[String]) -> Vec<String> {
+    CAPS.iter().filter(|c| stated.iter().any(|s| s == *c)).map(|c| c.to_string()).collect()
+}
+
+/// What a device of `account` must state in `hello.caps` to write and to be sent envelopes
+/// (`account.needs`, §9.1): sorted capability names. The one reader of the column (D-443): the
+/// gate, the welcome and the read filter all ask it here.
+pub fn needs(conn: &Connection, account: &str) -> anyhow::Result<Vec<String>> {
+    let text: Option<String> = conn
+        .prepare_cached("SELECT needs FROM account WHERE id = ?1")?
+        .query_row([account], |r| r.get(0))
+        .optional()?;
+    // A value that is not a JSON array of strings is refused loudly, never read as "nothing needed":
+    // that would open the gate.
+    match text {
+        None => Ok(Vec::new()),
+        Some(t) => serde_json::from_str(&t)
+            .map_err(|_| anyhow::anyhow!("account {account}: needs is not a JSON array of names")),
+    }
+}
+
+/// When the account's first root was applied (`account.sealed_at`), `None` while it is plain.
+pub fn sealed_at(conn: &Connection, account: &str) -> anyhow::Result<Option<i64>> {
+    Ok(conn
+        .prepare_cached("SELECT sealed_at FROM account WHERE id = ?1")?
+        .query_row([account], |r| r.get::<_, Option<i64>>(0))
+        .optional()?
+        .flatten())
+}
+
+/// Whether a device of `account` stating `caps` is below its account's gate (§9.1, D-487): the
+/// account needs something the device does not state.
+pub fn below_gate(conn: &Connection, account: &str, caps: &[String]) -> anyhow::Result<bool> {
+    Ok(below(caps, &needs(conn, account)?))
+}
+
+/// [`below_gate`] with the account's needs already read (a fan-out reads them once per batch): the
+/// server's one comparison of caps with needs (core `sync::gates_met`).
+pub fn below(caps: &[String], needs: &[String]) -> bool {
+    !chorus_core::sync::gates_met(caps, needs)
+}
+
+/// The capabilities `device` stated in its latest hello (`device.caps`), which its REST writes
+/// meet the gate with: a device that never said hello on this build states nothing.
+pub fn device_caps(conn: &Connection, device: &str) -> anyhow::Result<Vec<String>> {
+    let text: Option<String> =
+        conn.prepare_cached("SELECT caps FROM device WHERE id = ?1")?.query_row([device], |r| r.get(0)).optional()?;
+    Ok(text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
+}
+
+/// Why an account may not write over HTTP right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar {
+    /// The operator suspended the account (D-167).
+    Suspended,
+    /// The calling device is below its sealed account's version gate (ENCRYPTION §9.1, D-487).
+    UpgradeRequired,
+}
+
+/// The one answer to "may this caller change stored state over HTTP" (D-443): the routes'
+/// `may_write` and the upload admission (`blobs`) both ask it, so a route that writes through the
+/// server's own device still meets the gate of the device that asked. `device` is the calling
+/// device, judged by the caps of its latest hello ([`device_caps`]); `None` for an API token, which is
+/// no device and has no core to update. A suspension answers first, as it does for a push.
+pub fn write_bar(conn: &Connection, account: &str, device: Option<&str>) -> anyhow::Result<Option<Bar>> {
+    if suspended(conn, account)? {
+        return Ok(Some(Bar::Suspended));
+    }
+    match device {
+        Some(device) if below_gate(conn, account, &device_caps(conn, device)?)? => Ok(Some(Bar::UpgradeRequired)),
+        _ => Ok(None),
+    }
+}
+
+/// The projection of an applied `key.root` (`keys::project`): `sealed_at` is set once (first
+/// wins) and `needs` gains `seal1`, which it never loses. Sorted with none twice.
+pub fn mark_sealed(conn: &Connection, account: &str, at: i64) -> anyhow::Result<()> {
+    let mut needs = needs(conn, account)?;
+    if !needs.iter().any(|n| n == chorus_core::sync::CAP_SEAL1) {
+        needs.push(chorus_core::sync::CAP_SEAL1.to_string());
+        needs.sort();
+    }
+    conn.prepare_cached("UPDATE account SET sealed_at = coalesce(sealed_at, ?2), needs = ?3 WHERE id = ?1")?
+        .execute(params![account, at, serde_json::to_string(&needs)?])?;
+    Ok(())
+}
+
+/// Before a rebuild replays the log (`project::rebuild_on`, which a rebuild, a purge's rebuild and a
+/// `rebuild_swap`'s fresh file all run): every account plain again, so only the roots the log still
+/// holds seal one. A database whose root op was purged ends unsealed. `needs` holds only what the
+/// replay derives (`seal1`); a later stage's capability that is not derived must be kept here.
+pub fn reset_sealed(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute("UPDATE account SET sealed_at = NULL, needs = '[]' WHERE sealed_at IS NOT NULL OR needs <> '[]'", [])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

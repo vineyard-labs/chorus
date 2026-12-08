@@ -24,7 +24,7 @@ pub fn me(conn: &Connection, p: &Principal) -> Result<Value, DataError> {
     )?;
     let devices = if p.is_device() {
         let mut st = conn.prepare(
-            "SELECT id, name, platform, created_at, last_seen_at FROM device
+            "SELECT id, name, platform, created_at, last_seen_at, seal_key, seal_alg, approve FROM device
              WHERE account_id = ?1 AND revoked_at IS NULL AND platform != 'token' ORDER BY created_at",
         )?;
         let rows = st.query_map([&p.account_id], |r| {
@@ -34,6 +34,11 @@ pub fn me(conn: &Connection, p: &Principal) -> Result<Value, DataError> {
                 "platform": r.get::<_, String>(2)?,
                 "created_at": r.get::<_, i64>(3)?,
                 "last_seen_at": r.get::<_, Option<i64>>(4)?,
+                // ENCRYPTION §4.1: the seal key, its algorithm and an approval tag, for the
+                // account's other devices (§5.1 step 7)
+                "seal_key": r.get::<_, Option<String>>(5)?,
+                "seal_alg": r.get::<_, Option<String>>(6)?,
+                "approve": r.get::<_, Option<String>>(7)?,
             }))
         })?;
         Some(rows.collect::<Result<Vec<_>, _>>()?)

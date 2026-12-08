@@ -1,0 +1,29 @@
+{
+  "args": [
+    "{\"kind\":\"message.send\",\"scope\":\"space:spc_lanterns\",\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"payload\":{\"text\":\"Morning.\",\"channel_id\":\"chg_general\",\"entities\":[],\"authors\":[\"mem_kai\"]}}",
+    "text",
+    ""
+  ],
+  "description": "a message with no attachments binds null for them (ENCRYPTION 3.3)",
+  "expect": [
+    [
+      "account",
+      "acc_vayne"
+    ],
+    [
+      "channel_id",
+      "chg_general"
+    ],
+    [
+      "authors",
+      [
+        "mem_kai"
+      ]
+    ],
+    [
+      "attachments",
+      null
+    ]
+  ],
+  "fn": "seal_bound"
+}

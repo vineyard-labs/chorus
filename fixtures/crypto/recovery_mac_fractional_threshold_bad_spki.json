@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"holders\":[\"acc_b\",\"acc_a\",\"acc_c\"],\"kind\":\"shares\",\"kmac\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"private\":\"c2VhbGVkLXByaXZhdGUtaGFsZi0zMmJ5dGVzLWxvbmc\",\"public_spki\":\"Am_wO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoW\",\"rid\":\"rid_2\",\"threshold\":2.5}"
+  ],
+  "description": "A non-integer threshold is refused before the recovery key is read.",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_recovery_mac"
+}

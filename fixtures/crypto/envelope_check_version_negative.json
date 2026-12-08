@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":-1}"
+  ],
+  "description": "a negative version is not a version",
+  "expect": {
+    "error": true,
+    "message": "bad_envelope"
+  },
+  "fn": "seal_envelope_check"
+}

@@ -1,0 +1,483 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_destination\",\"entity_id\":\"copy_destination\",\"kind\":\"message.forward\",\"payload\":{\"attachments\":[\"original-id\"],\"authors\":[\"writer\",\"other\"],\"channel_id\":\"ch1\",\"forward_of_id\":\"old\",\"forward_snapshot\":[{\"attachments\":[{\"account_id\":\"acc_e\",\"blob_hash\":\"he\",\"filename\":\"five.png\",\"id\":\"forwarded-a\",\"size\":11},{\"account_id\":\"acc_f\",\"blob_hash\":\"hf\",\"file_key\":\"c3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3M\",\"filename\":\"six.jpeg\",\"id\":\"0\",\"size\":12,\"thumb_blob_hash\":\"tf\"}],\"authors\":[\"source\"],\"message_id\":\"old\",\"occurred_at\":13},{\"authors\":[],\"message_id\":\"unused-f\",\"occurred_at\":15}],\"quote\":{\"attachments\":[{\"account_id\":\"acc_a\",\"blob_hash\":\"ha\",\"filename\":\"one.jpeg\",\"id\":\"quoted\",\"size\":7},{\"account_id\":\"acc_b\",\"blob_hash\":\"hb\",\"filename\":\"two.png\",\"id\":\"0\",\"size\":8,\"thumb_blob_hash\":\"tb\"}],\"items\":[{\"authors\":[\"unused\"],\"message_id\":\"unused-q\",\"occurred_at\":3},{\"attachments\":[{\"account_id\":\"acc_c\",\"blob_hash\":\"hc\",\"filename\":\"three.webp\",\"id\":\"0\",\"size\":9,\"thumb_blob_hash\":\"tc\"},{\"account_id\":\"acc_d\",\"blob_hash\":\"hd\",\"filename\":\"four.png\",\"id\":\"quoted-item\",\"size\":10}],\"authors\":[\"quote-author\"],\"message_id\":\"q-item\",\"occurred_at\":11}],\"message_id\":\"q-root\"}},\"scope\":\"space:s1\"}",
+    ""
+  ],
+  "description": "Signed 3.3 AD for copied attachment values under position-addressed rows. The bound sequence and bytes are made from the table independently of core.",
+  "expect": {
+    "input": "DIsdUiUpn6L2nrTOj-P1J3FvGxmFJwdUtSabZSZ4v04",
+    "slots": [
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAACHNwYWNlOnMxAAdtZXNzYWdlABBjb3B5X2Rlc3RpbmF0aW9uAClmb3J3YXJkX3NuYXBzaG90LjAuYXR0YWNobWVudHMuMC5maWxlbmFtZQAMAAdhY2NvdW50ABEiYWNjX2Rlc3RpbmF0aW9uIgAKY2hhbm5lbF9pZAAFImNoMSIAB2F1dGhvcnMAElsid3JpdGVyIiwib3RoZXIiXQALYXR0YWNobWVudHMAD1sib3JpZ2luYWwtaWQiXQAdZm9yd2FyZF9zbmFwc2hvdC4wLm1lc3NhZ2VfaWQABSJvbGQiABpmb3J3YXJkX3NuYXBzaG90LjAuYXV0aG9ycwAKWyJzb3VyY2UiXQAeZm9yd2FyZF9zbmFwc2hvdC4wLm9jY3VycmVkX2F0AAIxMwAjZm9yd2FyZF9zbmFwc2hvdC4wLmF0dGFjaG1lbnRzLjAuaWQADSJmb3J3YXJkZWQtYSIAK2ZvcndhcmRfc25hcHNob3QuMC5hdHRhY2htZW50cy4wLmFjY291bnRfaWQAByJhY2NfZSIAKmZvcndhcmRfc25hcHNob3QuMC5hdHRhY2htZW50cy4wLmJsb2JfaGFzaAAEImhlIgAwZm9yd2FyZF9zbmFwc2hvdC4wLmF0dGFjaG1lbnRzLjAudGh1bWJfYmxvYl9oYXNoAARudWxsACVmb3J3YXJkX3NuYXBzaG90LjAuYXR0YWNobWVudHMuMC5zaXplAAIxMQ",
+        "bound": [
+          [
+            "account",
+            "acc_destination"
+          ],
+          [
+            "channel_id",
+            "ch1"
+          ],
+          [
+            "authors",
+            [
+              "writer",
+              "other"
+            ]
+          ],
+          [
+            "attachments",
+            [
+              "original-id"
+            ]
+          ],
+          [
+            "forward_snapshot.0.message_id",
+            "old"
+          ],
+          [
+            "forward_snapshot.0.authors",
+            [
+              "source"
+            ]
+          ],
+          [
+            "forward_snapshot.0.occurred_at",
+            13
+          ],
+          [
+            "forward_snapshot.0.attachments.0.id",
+            "forwarded-a"
+          ],
+          [
+            "forward_snapshot.0.attachments.0.account_id",
+            "acc_e"
+          ],
+          [
+            "forward_snapshot.0.attachments.0.blob_hash",
+            "he"
+          ],
+          [
+            "forward_snapshot.0.attachments.0.thumb_blob_hash",
+            null
+          ],
+          [
+            "forward_snapshot.0.attachments.0.size",
+            11
+          ]
+        ],
+        "canonical": "ImZpdmUucG5nIg",
+        "coordinates": {
+          "scope": "space:s1",
+          "table": "message",
+          "row": "copy_destination",
+          "path": "forward_snapshot.0.attachments.0.filename"
+        },
+        "field": null,
+        "path": "forward_snapshot.0.attachments.0.filename",
+        "rule": "space"
+      },
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAACHNwYWNlOnMxAAdtZXNzYWdlABBjb3B5X2Rlc3RpbmF0aW9uAClmb3J3YXJkX3NuYXBzaG90LjAuYXR0YWNobWVudHMuMS5maWxlX2tleQAMAAdhY2NvdW50ABEiYWNjX2Rlc3RpbmF0aW9uIgAKY2hhbm5lbF9pZAAFImNoMSIAB2F1dGhvcnMAElsid3JpdGVyIiwib3RoZXIiXQALYXR0YWNobWVudHMAD1sib3JpZ2luYWwtaWQiXQAdZm9yd2FyZF9zbmFwc2hvdC4wLm1lc3NhZ2VfaWQABSJvbGQiABpmb3J3YXJkX3NuYXBzaG90LjAuYXV0aG9ycwAKWyJzb3VyY2UiXQAeZm9yd2FyZF9zbmFwc2hvdC4wLm9jY3VycmVkX2F0AAIxMwAjZm9yd2FyZF9zbmFwc2hvdC4wLmF0dGFjaG1lbnRzLjEuaWQAAyIwIgArZm9yd2FyZF9zbmFwc2hvdC4wLmF0dGFjaG1lbnRzLjEuYWNjb3VudF9pZAAHImFjY19mIgAqZm9yd2FyZF9zbmFwc2hvdC4wLmF0dGFjaG1lbnRzLjEuYmxvYl9oYXNoAAQiaGYiADBmb3J3YXJkX3NuYXBzaG90LjAuYXR0YWNobWVudHMuMS50aHVtYl9ibG9iX2hhc2gABCJ0ZiIAJWZvcndhcmRfc25hcHNob3QuMC5hdHRhY2htZW50cy4xLnNpemUAAjEy",
+        "bound": [
+          [
+            "account",
+            "acc_destination"
+          ],
+          [
+            "channel_id",
+            "ch1"
+          ],
+          [
+            "authors",
+            [
+              "writer",
+              "other"
+            ]
+          ],
+          [
+            "attachments",
+            [
+              "original-id"
+            ]
+          ],
+          [
+            "forward_snapshot.0.message_id",
+            "old"
+          ],
+          [
+            "forward_snapshot.0.authors",
+            [
+              "source"
+            ]
+          ],
+          [
+            "forward_snapshot.0.occurred_at",
+            13
+          ],
+          [
+            "forward_snapshot.0.attachments.1.id",
+            "0"
+          ],
+          [
+            "forward_snapshot.0.attachments.1.account_id",
+            "acc_f"
+          ],
+          [
+            "forward_snapshot.0.attachments.1.blob_hash",
+            "hf"
+          ],
+          [
+            "forward_snapshot.0.attachments.1.thumb_blob_hash",
+            "tf"
+          ],
+          [
+            "forward_snapshot.0.attachments.1.size",
+            12
+          ]
+        ],
+        "canonical": "ImMzTnpjM056YzNOemMzTnpjM056YzNOemMzTnpjM056YzNOemMzTnpjM00i",
+        "coordinates": {
+          "scope": "space:s1",
+          "table": "message",
+          "row": "copy_destination",
+          "path": "forward_snapshot.0.attachments.1.file_key"
+        },
+        "field": null,
+        "path": "forward_snapshot.0.attachments.1.file_key",
+        "rule": "space"
+      },
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAACHNwYWNlOnMxAAdtZXNzYWdlABBjb3B5X2Rlc3RpbmF0aW9uAClmb3J3YXJkX3NuYXBzaG90LjAuYXR0YWNobWVudHMuMS5maWxlbmFtZQAMAAdhY2NvdW50ABEiYWNjX2Rlc3RpbmF0aW9uIgAKY2hhbm5lbF9pZAAFImNoMSIAB2F1dGhvcnMAElsid3JpdGVyIiwib3RoZXIiXQALYXR0YWNobWVudHMAD1sib3JpZ2luYWwtaWQiXQAdZm9yd2FyZF9zbmFwc2hvdC4wLm1lc3NhZ2VfaWQABSJvbGQiABpmb3J3YXJkX3NuYXBzaG90LjAuYXV0aG9ycwAKWyJzb3VyY2UiXQAeZm9yd2FyZF9zbmFwc2hvdC4wLm9jY3VycmVkX2F0AAIxMwAjZm9yd2FyZF9zbmFwc2hvdC4wLmF0dGFjaG1lbnRzLjEuaWQAAyIwIgArZm9yd2FyZF9zbmFwc2hvdC4wLmF0dGFjaG1lbnRzLjEuYWNjb3VudF9pZAAHImFjY19mIgAqZm9yd2FyZF9zbmFwc2hvdC4wLmF0dGFjaG1lbnRzLjEuYmxvYl9oYXNoAAQiaGYiADBmb3J3YXJkX3NuYXBzaG90LjAuYXR0YWNobWVudHMuMS50aHVtYl9ibG9iX2hhc2gABCJ0ZiIAJWZvcndhcmRfc25hcHNob3QuMC5hdHRhY2htZW50cy4xLnNpemUAAjEy",
+        "bound": [
+          [
+            "account",
+            "acc_destination"
+          ],
+          [
+            "channel_id",
+            "ch1"
+          ],
+          [
+            "authors",
+            [
+              "writer",
+              "other"
+            ]
+          ],
+          [
+            "attachments",
+            [
+              "original-id"
+            ]
+          ],
+          [
+            "forward_snapshot.0.message_id",
+            "old"
+          ],
+          [
+            "forward_snapshot.0.authors",
+            [
+              "source"
+            ]
+          ],
+          [
+            "forward_snapshot.0.occurred_at",
+            13
+          ],
+          [
+            "forward_snapshot.0.attachments.1.id",
+            "0"
+          ],
+          [
+            "forward_snapshot.0.attachments.1.account_id",
+            "acc_f"
+          ],
+          [
+            "forward_snapshot.0.attachments.1.blob_hash",
+            "hf"
+          ],
+          [
+            "forward_snapshot.0.attachments.1.thumb_blob_hash",
+            "tf"
+          ],
+          [
+            "forward_snapshot.0.attachments.1.size",
+            12
+          ]
+        ],
+        "canonical": "InNpeC5qcGVnIg",
+        "coordinates": {
+          "scope": "space:s1",
+          "table": "message",
+          "row": "copy_destination",
+          "path": "forward_snapshot.0.attachments.1.filename"
+        },
+        "field": null,
+        "path": "forward_snapshot.0.attachments.1.filename",
+        "rule": "space"
+      },
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAACHNwYWNlOnMxAAdtZXNzYWdlABBjb3B5X2Rlc3RpbmF0aW9uABxxdW90ZS5hdHRhY2htZW50cy4wLmZpbGVuYW1lAAoAB2FjY291bnQAESJhY2NfZGVzdGluYXRpb24iAApjaGFubmVsX2lkAAUiY2gxIgAHYXV0aG9ycwASWyJ3cml0ZXIiLCJvdGhlciJdAAthdHRhY2htZW50cwAPWyJvcmlnaW5hbC1pZCJdABBxdW90ZS5tZXNzYWdlX2lkAAgicS1yb290IgAWcXVvdGUuYXR0YWNobWVudHMuMC5pZAAIInF1b3RlZCIAHnF1b3RlLmF0dGFjaG1lbnRzLjAuYWNjb3VudF9pZAAHImFjY19hIgAdcXVvdGUuYXR0YWNobWVudHMuMC5ibG9iX2hhc2gABCJoYSIAI3F1b3RlLmF0dGFjaG1lbnRzLjAudGh1bWJfYmxvYl9oYXNoAARudWxsABhxdW90ZS5hdHRhY2htZW50cy4wLnNpemUAATc",
+        "bound": [
+          [
+            "account",
+            "acc_destination"
+          ],
+          [
+            "channel_id",
+            "ch1"
+          ],
+          [
+            "authors",
+            [
+              "writer",
+              "other"
+            ]
+          ],
+          [
+            "attachments",
+            [
+              "original-id"
+            ]
+          ],
+          [
+            "quote.message_id",
+            "q-root"
+          ],
+          [
+            "quote.attachments.0.id",
+            "quoted"
+          ],
+          [
+            "quote.attachments.0.account_id",
+            "acc_a"
+          ],
+          [
+            "quote.attachments.0.blob_hash",
+            "ha"
+          ],
+          [
+            "quote.attachments.0.thumb_blob_hash",
+            null
+          ],
+          [
+            "quote.attachments.0.size",
+            7
+          ]
+        ],
+        "canonical": "Im9uZS5qcGVnIg",
+        "coordinates": {
+          "scope": "space:s1",
+          "table": "message",
+          "row": "copy_destination",
+          "path": "quote.attachments.0.filename"
+        },
+        "field": null,
+        "path": "quote.attachments.0.filename",
+        "rule": "space"
+      },
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAACHNwYWNlOnMxAAdtZXNzYWdlABBjb3B5X2Rlc3RpbmF0aW9uABxxdW90ZS5hdHRhY2htZW50cy4xLmZpbGVuYW1lAAoAB2FjY291bnQAESJhY2NfZGVzdGluYXRpb24iAApjaGFubmVsX2lkAAUiY2gxIgAHYXV0aG9ycwASWyJ3cml0ZXIiLCJvdGhlciJdAAthdHRhY2htZW50cwAPWyJvcmlnaW5hbC1pZCJdABBxdW90ZS5tZXNzYWdlX2lkAAgicS1yb290IgAWcXVvdGUuYXR0YWNobWVudHMuMS5pZAADIjAiAB5xdW90ZS5hdHRhY2htZW50cy4xLmFjY291bnRfaWQAByJhY2NfYiIAHXF1b3RlLmF0dGFjaG1lbnRzLjEuYmxvYl9oYXNoAAQiaGIiACNxdW90ZS5hdHRhY2htZW50cy4xLnRodW1iX2Jsb2JfaGFzaAAEInRiIgAYcXVvdGUuYXR0YWNobWVudHMuMS5zaXplAAE4",
+        "bound": [
+          [
+            "account",
+            "acc_destination"
+          ],
+          [
+            "channel_id",
+            "ch1"
+          ],
+          [
+            "authors",
+            [
+              "writer",
+              "other"
+            ]
+          ],
+          [
+            "attachments",
+            [
+              "original-id"
+            ]
+          ],
+          [
+            "quote.message_id",
+            "q-root"
+          ],
+          [
+            "quote.attachments.1.id",
+            "0"
+          ],
+          [
+            "quote.attachments.1.account_id",
+            "acc_b"
+          ],
+          [
+            "quote.attachments.1.blob_hash",
+            "hb"
+          ],
+          [
+            "quote.attachments.1.thumb_blob_hash",
+            "tb"
+          ],
+          [
+            "quote.attachments.1.size",
+            8
+          ]
+        ],
+        "canonical": "InR3by5wbmci",
+        "coordinates": {
+          "scope": "space:s1",
+          "table": "message",
+          "row": "copy_destination",
+          "path": "quote.attachments.1.filename"
+        },
+        "field": null,
+        "path": "quote.attachments.1.filename",
+        "rule": "space"
+      },
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAACHNwYWNlOnMxAAdtZXNzYWdlABBjb3B5X2Rlc3RpbmF0aW9uACRxdW90ZS5pdGVtcy4xLmF0dGFjaG1lbnRzLjAuZmlsZW5hbWUADAAHYWNjb3VudAARImFjY19kZXN0aW5hdGlvbiIACmNoYW5uZWxfaWQABSJjaDEiAAdhdXRob3JzABJbIndyaXRlciIsIm90aGVyIl0AC2F0dGFjaG1lbnRzAA9bIm9yaWdpbmFsLWlkIl0AGHF1b3RlLml0ZW1zLjEubWVzc2FnZV9pZAAIInEtaXRlbSIAFXF1b3RlLml0ZW1zLjEuYXV0aG9ycwAQWyJxdW90ZS1hdXRob3IiXQAZcXVvdGUuaXRlbXMuMS5vY2N1cnJlZF9hdAACMTEAHnF1b3RlLml0ZW1zLjEuYXR0YWNobWVudHMuMC5pZAADIjAiACZxdW90ZS5pdGVtcy4xLmF0dGFjaG1lbnRzLjAuYWNjb3VudF9pZAAHImFjY19jIgAlcXVvdGUuaXRlbXMuMS5hdHRhY2htZW50cy4wLmJsb2JfaGFzaAAEImhjIgArcXVvdGUuaXRlbXMuMS5hdHRhY2htZW50cy4wLnRodW1iX2Jsb2JfaGFzaAAEInRjIgAgcXVvdGUuaXRlbXMuMS5hdHRhY2htZW50cy4wLnNpemUAATk",
+        "bound": [
+          [
+            "account",
+            "acc_destination"
+          ],
+          [
+            "channel_id",
+            "ch1"
+          ],
+          [
+            "authors",
+            [
+              "writer",
+              "other"
+            ]
+          ],
+          [
+            "attachments",
+            [
+              "original-id"
+            ]
+          ],
+          [
+            "quote.items.1.message_id",
+            "q-item"
+          ],
+          [
+            "quote.items.1.authors",
+            [
+              "quote-author"
+            ]
+          ],
+          [
+            "quote.items.1.occurred_at",
+            11
+          ],
+          [
+            "quote.items.1.attachments.0.id",
+            "0"
+          ],
+          [
+            "quote.items.1.attachments.0.account_id",
+            "acc_c"
+          ],
+          [
+            "quote.items.1.attachments.0.blob_hash",
+            "hc"
+          ],
+          [
+            "quote.items.1.attachments.0.thumb_blob_hash",
+            "tc"
+          ],
+          [
+            "quote.items.1.attachments.0.size",
+            9
+          ]
+        ],
+        "canonical": "InRocmVlLndlYnAi",
+        "coordinates": {
+          "scope": "space:s1",
+          "table": "message",
+          "row": "copy_destination",
+          "path": "quote.items.1.attachments.0.filename"
+        },
+        "field": null,
+        "path": "quote.items.1.attachments.0.filename",
+        "rule": "space"
+      },
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAACHNwYWNlOnMxAAdtZXNzYWdlABBjb3B5X2Rlc3RpbmF0aW9uACRxdW90ZS5pdGVtcy4xLmF0dGFjaG1lbnRzLjEuZmlsZW5hbWUADAAHYWNjb3VudAARImFjY19kZXN0aW5hdGlvbiIACmNoYW5uZWxfaWQABSJjaDEiAAdhdXRob3JzABJbIndyaXRlciIsIm90aGVyIl0AC2F0dGFjaG1lbnRzAA9bIm9yaWdpbmFsLWlkIl0AGHF1b3RlLml0ZW1zLjEubWVzc2FnZV9pZAAIInEtaXRlbSIAFXF1b3RlLml0ZW1zLjEuYXV0aG9ycwAQWyJxdW90ZS1hdXRob3IiXQAZcXVvdGUuaXRlbXMuMS5vY2N1cnJlZF9hdAACMTEAHnF1b3RlLml0ZW1zLjEuYXR0YWNobWVudHMuMS5pZAANInF1b3RlZC1pdGVtIgAmcXVvdGUuaXRlbXMuMS5hdHRhY2htZW50cy4xLmFjY291bnRfaWQAByJhY2NfZCIAJXF1b3RlLml0ZW1zLjEuYXR0YWNobWVudHMuMS5ibG9iX2hhc2gABCJoZCIAK3F1b3RlLml0ZW1zLjEuYXR0YWNobWVudHMuMS50aHVtYl9ibG9iX2hhc2gABG51bGwAIHF1b3RlLml0ZW1zLjEuYXR0YWNobWVudHMuMS5zaXplAAIxMA",
+        "bound": [
+          [
+            "account",
+            "acc_destination"
+          ],
+          [
+            "channel_id",
+            "ch1"
+          ],
+          [
+            "authors",
+            [
+              "writer",
+              "other"
+            ]
+          ],
+          [
+            "attachments",
+            [
+              "original-id"
+            ]
+          ],
+          [
+            "quote.items.1.message_id",
+            "q-item"
+          ],
+          [
+            "quote.items.1.authors",
+            [
+              "quote-author"
+            ]
+          ],
+          [
+            "quote.items.1.occurred_at",
+            11
+          ],
+          [
+            "quote.items.1.attachments.1.id",
+            "quoted-item"
+          ],
+          [
+            "quote.items.1.attachments.1.account_id",
+            "acc_d"
+          ],
+          [
+            "quote.items.1.attachments.1.blob_hash",
+            "hd"
+          ],
+          [
+            "quote.items.1.attachments.1.thumb_blob_hash",
+            null
+          ],
+          [
+            "quote.items.1.attachments.1.size",
+            10
+          ]
+        ],
+        "canonical": "ImZvdXIucG5nIg",
+        "coordinates": {
+          "scope": "space:s1",
+          "table": "message",
+          "row": "copy_destination",
+          "path": "quote.items.1.attachments.1.filename"
+        },
+        "field": null,
+        "path": "quote.items.1.attachments.1.filename",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_op_plan"
+}

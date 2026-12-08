@@ -89,6 +89,9 @@ keep_daily = 14
 keep_weekly = 8
 keep_monthly = 12
 
+# An older [offsite] section is ignored with one warning and nothing else (D-466); offsite backups
+# are parked (§5). The local backups above are unaffected.
+
 [limits]
 max_blob_mb = 100
 snapshot_threshold = 20000
@@ -130,7 +133,11 @@ chorus-server export --account <id> --kind full|csv|sqlite
 chorus-server import-account --from <bundle.zip> [--handle NEW] [--check]   # one account from another
                                         # server's export bundle, server stopped (R27): ids, authors,
                                         # times and files kept; any clash or damage refuses it all;
-                                        # prints a one-time device invite. --check: report only
+                                        # key records the bundle doesn't say its server accepted
+                                        # are left out (its encryption setup starts over only if
+                                        # no accepted setup came with the rest);
+                                        # prints a one-time device invite. --check: every check,
+                                        # key records too, then report only
 chorus-server check                     # integrity_check, digests, orphan blobs, config
 chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--online]
                                         # the only true erase (D-053): asks to confirm; erases every
@@ -150,19 +157,24 @@ chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--onlin
                                         # --account removes a non-admin account (e.g. a test
                                         # account) with everything it wrote; admins are refused.
                                         # Every purge's file phase takes data/.upload-purge.lock,
-                                        # which the server creates (0664, owned by the service), and
+                                        # which the server creates (0664, owned by the service);
+                                        # finishing a purge's record takes data/.purge-finish.lock;
+                                        # and
                                         # the CLI refuses while a server holds data/.server.lock
                                         # unless --online. Run every
                                         # CLI subcommand on a service host as `sudo -u chorus
                                         # chorus-server ...` so files it creates stay the service's.
-                                        # What stays: devices that synced keep their copy; backup and
-                                        # pre-migration snapshots taken before the purge keep a copy
-                                        # until rotation removes them (the command lists how many);
-                                        # quotes and forwards of a purged message are other people's
-                                        # own messages (D-460); the webhook retry queue and socket
-                                        # buffers hold a copy for up to about 14 h; and a follower's
-                                        # front history about a purged member/state/front op goes
-                                        # (D-461).
+                                        # What stays: devices and old backups keep copies -
+                                        # devices that synced keep their own, and backup and
+                                        # pre-migration snapshots taken before the purge keep one
+                                        # until rotation removes them (the command lists how many).
+                                        # Quotes and forwards of a purged message are other
+                                        # people's own messages (D-460); the webhook retry queue
+                                        # and socket buffers hold a copy for up to about 14 h; and
+                                        # a follower's front history about a purged member/state/
+                                        # front op goes (D-461). Offsite copies uploaded by an older
+                                        # build are out of this machine's reach; offsite is parked
+                                        # (D-466), so delete any from the bucket by hand.
 chorus-server seed --to <new dir>       # test data for the SPEC §9 budgets
 chorus-server reconcile-status          # after a restore: is the restore window open, which devices are back
 chorus-server reconcile-close           # close it once they all are (it closes by itself 7 days after)
@@ -170,31 +182,179 @@ chorus-server reconcile-close           # close it once they all are (it closes 
 chorus-server migrate                   # run pending schema migrations (also automatic on serve)
 ```
 
-## 5. Backups (D-043)
+## 5. Backups (D-043, D-515)
 
-- Nightly at `backup.time`: a snapshot directory `backups/chorus-<stamp>-<rand>/` with
-  `chorus.db` (`VACUUM INTO`: rows and none of the source's free pages or WAL, D-457) and
-  `manifest.json` (database sha256, blob list); blobs are immutable and copied once into
-  `backups/blobs/` (D-064). A purge that commits while a snapshot is being taken bumps
-  `purge_generation`; the copy carries the value it was taken at, so the backup notices it is
-  stale and takes the snapshot once more instead of publishing one that keeps what the purge
-  erased. `chorus-server restore --from <snapshot> --into <new dir>` verifies checksums, integrity
-  and a projection rebuild, then bumps the epoch.
-- Rotation per `keep_*`. **Pre-migration snapshots** (`pre-migrate-<ms>.db`, taken before every
-  migration) are kept two-deep once a nightly snapshot on the current schema exists: they are a
-  rollback aid, not an archive. A purge never writes them, so a snapshot taken before it keeps a
-  copy of its target until rotation removes it; the purge command says how many predate it.
-- Before every migration: automatic backup, refuse to migrate if it fails. A database migrated by
-  another build (its `last_migration` name is not one of this binary's) is refused rather than
-  silently skipped.
-- `GET /admin/health` and Settings → Data show "Last backup: 04:00 today · 212 MB", and the purge
-  state (`purge.scrub_pending`, what work remains, the last failure).
+Each local backup is a **self-contained** directory under `[backup].dir` (default `<data_dir>/backups`):
+
+```text
+<backup_dir>/
+  .chorus-backups          JSON marker {"format":1,"pool_id":"<32 hex>"}
+  .chorus-backup.lock      the one exclusive advisory lock every change in the folder takes
+  chorus-<stamp>-<hex>/    chorus.db (VACUUM INTO), manifest.json (format 1), verified.json,
+                           blobs/<aa>/<bb>/<sha256> (hard-linked where the filesystem allows)
+  pre-migrate-<ms>.db      automatic copy taken before a schema migration (kept 2-deep per install)
+  .chorus-restores         append-only JSONL record of restores made from snapshots here
+  blobs/                   legacy shared pool from older builds (swept and removed as legacy snapshots age out;
+                           a legacy snapshot with a missing or unreadable manifest stops the sweep, and only
+                           blobs/<aa>/<bb>/<sha256> files are removed: anything else there stays, with the pool;
+                           snapshots in folders you made count too, see "Folders you made" below)
+  .staging-*, .deleting-*  in-progress writes or removals; swept immediately on the next lock acquisition
+```
+
+Three rules govern local backups (D-443, D-466, D-515):
+
+1. **One verification path and one marker (`verified.json`).** `backup::create`, `backup::rotate`, and
+   `backup::restore` all run the same `stage` verification path (`backup::check_restorable`): bounded
+   manifest parsing (64 MiB / 500,000 blobs), database SHA-256, attachment inventory match against
+   `blob WHERE is_complete = 1`, every attachment's SHA-256 and size, SQLite `PRAGMA integrity_check`,
+   migrating a private copy in scratch to the current schema, and verifying that `project::rebuild`
+   reproduces every authoritative projection. Only `check_snapshot` invokes the single `write_marker`
+   function, recording the SHA-256 of the exact `manifest.json` bytes checked. A snapshot that fails
+   verification is never published.
+2. **Never delete the last good backup (D-484).** Rotation considers only verified snapshots on the
+   live installation and history branch (`(instance_id, branch_id)`). `keep_daily.max(1)`,
+   `keep_weekly`, and `keep_monthly` select keepers; before deleting any older snapshot, `may_delete`
+   re-verifies a retained keeper *now* via `check_restorable` and requires strictly newer
+   `(purge_generation, last_op_seq)` (with a newer directory name), or equal counters in a later clock
+   second with `keeper.blobs ⊇ doomed.blobs` (same-second copies tie and both stay). A snapshot whose
+   data or database is damaged in place, or whose rebuilt projections differ from its own, loses
+   `verified.json` (while transient I/O or disk errors leave `verified.json` intact), so a damaged copy
+   never displaces a healthy one. Doomed snapshots are renamed to `.deleting-chorus-*` and removed
+   with `remove_dir_all`.
+3. **One source scan guards the choke points (`tests/choke_points.rs`).** It rejects any production
+   code outside the allow-listed `(file, function)` pairs that re-implements restore/verification
+   primitives, writes or reads `verified.json`, spells the snapshot layout or eligibility SQL, or
+   deletes a published snapshot without `may_delete`.
+
+- **Hard-linked blobs and standalone copies.** When staging a snapshot, each complete attachment is
+  hard-linked from the newest verified snapshot's `blobs/` (or from an older build's shared
+  `<backup_dir>/blobs/`) after verifying its SHA-256 and size. If no valid backup copy exists, or if
+  `hard_link` fails (`EXDEV`, `EMLINK`, or an unsupported filesystem), Chorus copies and stream-hashes
+  the attachment from live `data/blobs/` (also self-healing any bit-rotted backup copy). Copying a
+  single `chorus-<stamp>-<hex>/` folder elsewhere produces a standalone restorable backup.
+- **Directory adoption and ownership.** Opening `<backup_dir>` creates it (`0700` on Unix; protected
+  owner-only ACL on Windows) if missing, rejects symlinks/junctions and world-writable directories
+  (`chmod 700` to fix), and tightens permissions. If `.chorus-backups` is missing, Chorus
+  automatically adopts the folder and writes `.chorus-backups` when the folder is empty or clearly
+  holds Chorus backups (at least one parseable `chorus-<stamp>-<hex>/manifest.json` or valid SQLite
+  `pre-migrate-<digits>.db`). Unknown entries beside them (such as a hand-made `pre-deploy1-…/`) are
+  left untouched. A non-empty folder with no Chorus backups is refused untouched with a plain error
+  message. Plain-text `.chorus-backups` markers from older builds are upgraded to JSON (preserving
+  `.chorus-pool-id` if present), and obsolete integration-era protocol files (`.chorus-pool`,
+  `.chorus-capture`, `.chorus-reclaim-pending`, `.chorus-pool-id*`, `.unfinished-writer-*`,
+  `.unfinished-pre-migrate-*`) and `server_meta` keys (`backup_pool_*`, `purge_pool_owed*`) are swept
+  without blocking startup.
+- **Threat model (D-424, D-517).** Other OS accounts on the same machine are kept out by owner-only
+  permissions (`0700`/`0600` on Unix; owner-only protected ACL on Windows) and refusing world-writable
+  backup directories. A hostile process running as Chorus's own OS user is out of scope.
+- **Switching folders or moving disks (D-516).** Changing `[backup].dir` in `chorus.toml` works right
+  away; the old backup folder stays on disk until you remove it. Copying or moving `<backup_dir>` to a
+  new disk or machine (`rsync -aH`, `cp -a`) or remounting works with no manual SQL or rebinding.
+- **Nightly backups and manual `chorus-server backup` (D-484).** Both always take a new copy (rotation
+  bounds an idle server, not a skip). Before capturing, `backup::create` runs `purge::finish_pending`
+  so a backup never captures a post-purge generation while live purged files still exist. Every
+  database copy uses `VACUUM INTO` (zero free pages, zero WAL, D-457). If a purge commits while a
+  snapshot is being built, the `.staging-*` directory is discarded immediately and the backup retries
+  once. A manual `backup` refuses an unmigrated database ("start the server once, then back up").
+- **Purges and old snapshots (OPS §4, D-515).** Pre-purge snapshots keep their own `chorus.db` and
+  hard-linked `blobs/` until rotation removes them (the purge CLI lists how many predate the purge).
+  When rotation removes the last snapshot hard-linking a purged attachment, the OS frees the blocks
+  immediately. If an older build left a shared `<backup_dir>/blobs/` pool, rotation's legacy sweep
+  removes files no remaining legacy (no-local-`blobs/`) snapshot or parked `.retiring-*` /
+  `.unfinished-chorus-*` recovery copy names, nor a snapshot in a folder you made that lacks its own
+  copy (next bullet), and removes `<backup_dir>/blobs/` once empty.
+- **Folders you made in the backup folder** (such as ns2's `pre-deploy1-20261123/` and
+  `before-*/`, an older build's `backup --to <folder>`). Rotation and the sweep never change
+  them; they only read them. For the legacy sweep, any folder that is not Chorus-shaped counts as a
+  snapshot if it holds a `manifest.json`, and so does each folder one level down that holds one. A
+  blob such a snapshot names stays in the old shared pool unless the snapshot has its own copy where
+  a restore of it looks: `<snapshot>/blobs/`, else `<snapshot>/../blobs/` (an older build's
+  `backup --to` put it there). A manifest there that cannot be read stops the sweep (logged), and so
+  does a folder the server cannot list. To restore such a snapshot:
+  - With `<folder>/blobs/` beside it (every hand-made folder on ns2 as of the 2026-12-07 audit):
+    `chorus-server restore --from <folder>/chorus-<stamp>-<hex> --into <new dir>`, as is.
+  - Without it (a snapshot moved into the folder by hand), the restore stops with "the attachment
+    … is missing from the backup", because its attachments are still in `<backup_dir>/blobs/`. Link
+    them in beside it first, then restore: `sudo -u chorus cp -al <backup_dir>/blobs <folder>/blobs`
+    on the Linux server (hard links on the same disk; `cp -a` copies). The snapshot then holds its own copies and the next sweep may
+    empty the shared pool. Don't move the snapshot back to the top of `<backup_dir>`: rotation would
+    treat it as an ordinary snapshot and may delete it.
+- **Restores and history branches.** `chorus-server restore --from <snapshot> --into <new dir>`
+  resolves attachments from `<snapshot>/blobs/` first and falls back to `<snapshot>/../blobs/` for
+  legacy snapshots, verifies everything in a private `chorus-restore-<hex>/` scratch, migrates older
+  schemas on the copy (leaving the snapshot untouched), bumps `epoch`, rotates `db::generation`, starts
+  a new `branch_id`, opens the reconcile window, records one JSONL line in `.chorus-restores` if
+  writable, and atomically publishes `--into` (never overwriting an existing destination). Copies from
+  before a restore stay on disk until you delete them; `/admin/health` reports how many in
+  `backups_before_restore`.
+- **Pre-migration copies.** Before every schema migration or automatic projection rebuild
+  (`project::PROJECTION_VERSION`), Chorus takes a `VACUUM INTO` copy into
+  `.staging-pre-migrate-<ms>.db` and renames it to `pre-migrate-<ms>.db` (recording the live
+  file's state in `.chorus-pre-migrate` so repeated failed starts reuse the newest copy instead of
+  writing another full copy on every restart). If this copy fails, Chorus
+  refuses to migrate or rebuild. Once a current-schema backup runs, `rotate_pre_migration` keeps the newest 2
+  `pre-migrate-*.db` copies per `instance_id` (leaving other installations' copies alone). A database
+  migrated by another build (`last_migration` unknown to this binary) is refused.
+- **Interrupted-rebuild leftovers (`chorus.db.before-rebuild-<ms>`).** If a swapped rebuild
+  (`rebuild_swap`) is interrupted right after swapping the new `chorus.db` into place, the next
+  server start checks that `chorus.db` is a valid Chorus database with at least as many ops as
+  `chorus.db.before-rebuild` and moves the leftover aside to `chorus.db.before-rebuild-<ms>` in
+  `data_dir` (refusing startup with a plain message naming both files if `chorus.db` is empty,
+  invalid, or has fewer ops). Nothing rotates `chorus.db.before-rebuild-<ms>`, and `chorus-server
+  purge` reports them because they still hold pre-purge content; delete them once the server has
+  started and run fine.
+- **Going back to the previous program after a migration or projection rebuild.** With the service stopped, move the
+  migrated/rebuilt `chorus.db` aside **together with its `chorus.db-wal` and `chorus.db-shm`** (a `-wal` left
+  next to the copy you put back belongs to the newer database and damages it), copy the newest
+  `pre-migrate-<ms>.db` to `data/chorus.db` (owned by the service user), put the previous program back
+  (`app.old` on Linux) and start it. The deploy-2 rehearsal (2026-12-07) verified this on a 500k-op
+  copy. If you roll back without restoring `pre-migrate-<ms>.db` (e.g. when no migration ran and you
+  keep the live `chorus.db`), `server_meta.projection_version` keeps the newer stamp (such as `1`)
+  over any old-style rows the older build projects afterwards: on a later upgrade to a higher
+  `PROJECTION_VERSION` it rebuilds automatically anyway, whereas re-upgrading to the same
+  `PROJECTION_VERSION` skips the rebuild (which matters if the older build projected ops whose rules
+  changed, because nightly backups will refuse with `projection mismatch after rebuild`). Running
+  `rebuild` with the *older* binary does not fix this (it copies `projection_version` across under
+  old rules); to force a rebuild after upgrading again, stop the service and run the *new*
+  `chorus-server rebuild` (or delete `projection_version` from `server_meta` before starting the
+  newer server). The previous program cannot restore snapshots a newer build made with their own `blobs/`
+  (it only looks in the shared pool), and its own `backup` may rotate them; take what you need from
+  them before going back.
+- **Errors and health.** Server logs and CLI stderr show the plain reason and configured path so an
+  operator can act on them. HTTP `GET /admin/health` stays concise and path-free (`last_backup`,
+  `backups_before_restore`, `last_error: "local nightly backup failed"`, and `purge` state).
 - Phone replica: the owner's Android holds the full account scope; after a restore, it
   reconciles anything newer than the backup (SYNC.md §7.3). While the restore window is open, an
   admin's *Your data* page shows "Restore in progress — N of M devices back" with a Close button
   (`GET /admin/health` → `restore_window`, `POST /admin/reconcile/close`); close it once every
   device that matters is back.
 - Export on demand from any client (DATA_MODEL.md §7).
+
+**D-488 backup and recovery rollout.** The [restore evidence contract](RESTORE_AUTH.md#4-rollout-and-remaining-verification)
+specifies how an operator-trusted older snapshot keeps the records it contains, and how a newer
+snapshot will verify protected rows before allowing replay. D-489 keeps the latest signed public
+catalogue, its trusted revision and digest, and the pinned verification key in independent operator
+custody. The active receipt private key has separate custody. A device-only unsigned protected row beyond the trusted
+backup cannot restore authority under the future gate. Phase 1 defines the format. Current backup
+and restore commands continue to use format 1.
+
+**A Link in an older backup (E2a, ENCRYPTION §5.2).** A device invite that carried a Link keeps it
+in `device_link`: the account's root wrapped under a secret that only the invite URL's fragment ever
+held, which the server never sees. A backup taken while the Link was `pending` still holds it, also
+after a rotation expired it or an account purge deleted it from the live database. The file alone
+gives nobody the root, but someone who kept the whole URL or QR has the secret. So a **restore marks
+every pending Link `expired`**: since the snapshot one may have been used or rotated away, and the
+server can't tell. Someone holding an unused, still good link sees it refused as expired and the person
+makes a new one; someone holding an old one gets no root. (A rebuild is no restore: Links stay.)
+
+### Offsite backups are parked (D-466)
+
+Offsite backups are parked (D-466); copy the local backup directory off the machine yourself until
+then. The uploader, receipts, the monthly check and the restore drill were reviewed on
+`t3/offsite-parked` and come back after track E. An older `chorus.toml` that still has an
+`[offsite]` section starts normally, logs one warning that it is ignored, and makes local backups
+exactly as before; the `chorus-server offsite` commands no longer exist. A `chorus-offsite-<id>/`
+scratch left by an older build's check is owner-only and safe to delete by hand.
 
 ## 6. Deploy / update
 
@@ -534,11 +694,20 @@ updates). What differs from the PC:
   for the same sockets — check `systemctl show caddy -p LimitNOFILE`; the packaged unit wants
   `1048576`, and Caddy's default from systemd is whatever `DefaultLimitNOFILE` says, which on
   older systems is 1024. `deploy/linux/test/check.sh` asserts the server's limit after an install.
-- **Updates**: rerun `install.sh` from a newer bundle; it swaps `app/` and restarts. No binary
-  watcher (`CHORUS_RESTART_ON_CHANGE` is a Windows deploy trick). The server stops cleanly on SIGTERM.
+- **Updates**: rerun `install.sh` from a newer bundle; it swaps `app/` and restarts. It waits up to
+  10 minutes for `/api/v1/server` to answer while the service stays active (the first start after an
+  upgrade copies the database to `pre-migrate-<ms>.db` and migrates it before answering) and keeps
+  the previous program in `/opt/chorus/app.old` until then; if the restart fails or the service
+  stops, it prints the journal and how to go back. No binary watcher (`CHORUS_RESTART_ON_CHANGE` is a
+  Windows deploy trick). The server stops cleanly on SIGTERM.
 - **Moving data**: `install.sh --import [--replace-data]` goes through `chorus-server restore`
   (checksums, integrity, projection rebuild, epoch bump), so devices re-send anything newer.
   Keep the same domain and move its DNS record; devices remember the address.
+  `pack-linux.ps1 -WithData` leaves three plaintext copies of the database: the staging directory
+  beside the bundle (removed by the script once the bundle exists), the tar.gz itself, and
+  `import/` beside the unpacked bundle on the server. Keep the bundle where only you can read it,
+  delete it after the import, and delete the unpacked bundle's `import/` too: install.sh names it
+  but never deletes an operator's own file.
 - **Moving one account** (a home PC ↔ a VPS, or between friends' servers): export it in the
   app (Your data → Export, the full bundle), stop the target server, run
   `chorus-server import-account --from chorus-<handle>-<date>.zip` there (`--check` first to see

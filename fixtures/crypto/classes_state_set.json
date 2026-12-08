@@ -1,0 +1,34 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"st_blurry\",\"kind\":\"state.set\",\"payload\":{\"color\":\"#8877AA\",\"description\":\"A softer state.\",\"icon\":\"cloud\",\"name\":\"Blurry\",\"sort_key\":\"c0002\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic state.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "color"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "description",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "icon",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "name",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "sort_key",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

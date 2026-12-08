@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use chorus_core::{op::Op, sync::Digest};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::access::read::Reader;
 use crate::{metrics, oplog};
 
 #[allow(dead_code)] // no caller since cache reads dropped at_seq; kept for the other readers
@@ -36,6 +37,12 @@ const FULL: i64 = i64::MIN;
 /// then upgrading back to this binary without clearing `scope_digest` could observe rows written
 /// by the older binary; operators rolling back across visibility-rule versions should run a
 /// `scope_digest` clear (or `project::rebuild`) before serving traffic.
+///
+/// E2a's version gate (ENCRYPTION §9.1) changes no cached row's meaning, so the version stays "3"
+/// (option B of E2a's plan): a reader below its account's gate (`crate::access::read::Reader::gated`) never
+/// reads, stores, touches or extends a `scope_digest` row — its digest is always folded from the log
+/// with the gate's filter — and every row stays a capable reader's. Measured against SPEC §9 in
+/// docs/NOTES.md ("A gated device's hello").
 pub const RULE_VERSION: &str = "3";
 const RULE_VERSION_KEY: &str = "digest_rule_version";
 
@@ -77,6 +84,17 @@ pub fn cached_now(
 /// [`WINDOWS_PER_PAIR`] window cutoffs: a new cutoff is refolded and stored beside the others,
 /// and the least recently used one makes room for it. The full row is never evicted.
 pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i64>) -> anyhow::Result<Digest> {
+    digest_for(conn, Reader::capable(account), scope, window)
+}
+
+/// [`digest_in`] for this device's reader: a gated one (E2a) is folded from the log every time,
+/// never cached (option B, [`RULE_VERSION`]).
+pub fn digest_for(conn: &Connection, reader: Reader<'_>, scope: &str, window: Option<i64>) -> anyhow::Result<Digest> {
+    if reader.gated {
+        metrics::get().digests_recomputed.fetch_add(1, Relaxed);
+        return crate::access::read::visible_digest_for(conn, reader, scope, window);
+    }
+    let account = reader.account;
     let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
     if let Some(digest) = cached_in(conn, account, scope, cutoff)? {
         metrics::get().digests_cached.fetch_add(1, Relaxed);
@@ -90,25 +108,20 @@ pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i
     let readonly: bool =
         conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))?;
     if readonly {
-        return crate::access::read::visible_digest_in(conn, account, scope, window);
+        return crate::access::read::visible_digest_for(conn, reader, scope, window);
     }
     // The first fill may be at hello, outside a batch. Protect its whole refold and insertion
-    // with a snapshot, including when the caller already owns an ingest transaction.
-    conn.execute_batch("SAVEPOINT fill_scope_digest")?;
-    let result = (|| {
-        let digest = crate::access::read::visible_digest_in(conn, account, scope, window)?;
+    // with a snapshot, including when the caller already owns an ingest transaction. Outside one,
+    // `db::savepoint` takes the write lock before the refold reads (D-519).
+    crate::db::savepoint(conn, "fill_scope_digest", || {
+        let digest = crate::access::read::visible_digest_for(conn, reader, scope, window)?;
         store(conn, account, scope, cutoff, &digest, oplog::max_seq(conn, scope)?)?;
         if cutoff != FULL {
             touch(conn, account, scope, cutoff)?;
             evict(conn, account, scope)?;
         }
         Ok(digest)
-    })();
-    if result.is_err() {
-        conn.execute_batch("ROLLBACK TO fill_scope_digest")?;
-    }
-    conn.execute_batch("RELEASE fill_scope_digest")?;
-    result
+    })
 }
 
 /// The digest at the scope's current end, with that end, for a caller that must not refold under
@@ -116,16 +129,27 @@ pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i
 /// `oplog`-sized pages. Both read the end and the digest from the same snapshot, so the pair is
 /// consistent; the caller stores it with [`remember`] once it has proven the end is still current.
 pub fn digest_at(conn: &Connection, account: &str, scope: &str, window: Option<i64>) -> anyhow::Result<(i64, Digest)> {
+    digest_at_for(conn, Reader::capable(account), scope, window)
+}
+
+/// [`digest_at`] for this device's reader (a gated one is never served a row).
+pub fn digest_at_for(
+    conn: &Connection,
+    reader: Reader<'_>,
+    scope: &str,
+    window: Option<i64>,
+) -> anyhow::Result<(i64, Digest)> {
     let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
     let seq = oplog::max_seq(conn, scope)?;
-    match cached_in(conn, account, scope, cutoff)? {
+    let cached = if reader.gated { None } else { cached_in(conn, reader.account, scope, cutoff)? };
+    match cached {
         Some(digest) => {
             metrics::get().digests_cached.fetch_add(1, Relaxed);
             Ok((seq, digest))
         }
         None => {
             metrics::get().digests_recomputed.fetch_add(1, Relaxed);
-            Ok((seq, crate::access::read::visible_digest_in(conn, account, scope, window)?))
+            Ok((seq, crate::access::read::visible_digest_for(conn, reader, scope, window)?))
         }
     }
 }
@@ -135,11 +159,16 @@ pub fn digest_at(conn: &Connection, account: &str, scope: &str, window: Option<i
 /// current row, so it cannot make a warm cache colder or staler.
 pub fn remember(
     conn: &Connection,
-    account: &str,
+    reader: Reader<'_>,
     scope: &str,
     window: Option<i64>,
     digest: Digest,
 ) -> anyhow::Result<()> {
+    // a gated reader's digest is never a row (option B, [`RULE_VERSION`])
+    if reader.gated {
+        return Ok(());
+    }
+    let account = reader.account;
     let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
     if cached_in(conn, account, scope, cutoff)?.is_some() {
         // This device asked for this cutoff: it must outlive the pair's other windows.
@@ -295,9 +324,9 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> rusqlite::Result
                     )?
                     .query_row(params![id, seq], |r| r.get::<_, bool>(0))?)
         }
-        // An edit that changes the link set reaches an `attachment.create` in another space; a
-        // plain text edit moves no input.
-        "message.edit" => Ok(o.payload.get("attachments").is_some()),
+        // An edit moves no input: it can't change a message's link set (`attachments` is fixed at
+        // creation, D-227, ENCRYPTION §3.3; `model::REVISE_IMMUTABLE_FIELDS`), and its text is not read.
+        "message.edit" => Ok(false),
         // Any kind added later in a space: risky until proven.
         _ => Ok(true),
     }
@@ -473,11 +502,11 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
             // op accepted earlier while its target was unknown can name this message from another
             // space (`backfill_for_public_send`, `foreign_space`).
             "message.send" | "message.forward" => everywhere()?,
-            "message.edit" if o.payload.get("attachments").is_some() => everywhere()?,
             // Proved to change no visibility input: the structural fields `visibility.rs` reads —
-            // `visibility`, `channel_id`, `received_at`, `account_id`, a thread's parent — are
-            // create-only, the text is not read, and no predicate reads `deleted_at` or a poll's
-            // state. Listed one by one; anything new drops everywhere.
+            // `visibility`, `channel_id`, `received_at`, `account_id`, a thread's parent — and the
+            // link set (`attachments`, D-227) are create-only, the text is not read, and no
+            // predicate reads `deleted_at` or a poll's state. Listed one by one; anything new drops
+            // everywhere.
             "message.edit" | "message.delete" | "message.restore" | "message.poll_close" | "message.pin"
             | "message.unpin" | "message.poll_tally" => 0,
             _ => everywhere()?,
@@ -529,7 +558,7 @@ pub(crate) fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             continue;
         }
         if !chorus_core::sync::outside_window(o, (window != FULL).then_some(window))
-            && crate::access::read::op_visible_to(conn, &account, o)?
+            && crate::access::read::receives(conn, Reader::capable(&account), o)?
         {
             digest.add(&o.id);
         }

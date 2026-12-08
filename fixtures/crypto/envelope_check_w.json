@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\",\"n\":\"oaGhoaGhoaGhoaGh\",\"w\":[[\"EREREREREREREREREREREQ\",\"RERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERE\"],[\"IiIiIiIiIiIiIiIiIiIiIg\",\"VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV\"]]}"
+  ],
+  "description": "a w envelope: form and the key ids in list order",
+  "expect": {
+    "form": "w",
+    "kids": [
+      "EREREREREREREREREREREQ",
+      "IiIiIiIiIiIiIiIiIiIiIg"
+    ]
+  },
+  "fn": "seal_envelope_check"
+}

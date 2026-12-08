@@ -58,7 +58,7 @@ impl Shared {
         let writes = work.clone();
         let done =
             self.db_task(class, WorkLane::Write, move |state| writes(&state, true)).await.map_err(ApiError::from)??;
-        done.ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal", "writer did not answer".into()))
+        done.ok_or_else(|| super::failure::api(&anyhow::anyhow!("the writer lane answered nothing for a lazy write")))
     }
 
     pub(crate) async fn db_task<T: Send + 'static>(

@@ -273,6 +273,10 @@ custom order.
   aliases. Typing `:ka` autocompletes.
 - Deleting an emoji is a tombstone like everything else: old messages keep rendering it (greyed in
   the picker under "Retired"); restorable from Trash.
+- A `:name:` in a message, post or bio is resolved to the emoji's id when it is written, so it keeps
+  drawing that emoji after a rename. A server restore can bring back an emoji whose name a live one
+  took meanwhile: it is kept and renamed to the first free `name_2`, `name_3`, … (the one the server
+  received first keeps the name); an admin can rename either (D-485).
 - Offline: the emoji set syncs to every device (it's small), so rendering and the picker work
   offline; new uploads queue like attachments.
 
@@ -409,6 +413,7 @@ never an erase, and a device evicting old data locally to save space deletes not
 | Web initial JS | ≤ 300 KB gz (D-116), measured on the script that opens the app and what it imports statically; rarely opened screens are lazy-loaded (D-156); wasm core loaded async, ≤ 500 KB gz (D-108) |
 | Server op ingestion | ≥ 2 000 ops/s sustained on the owner's PC |
 | Reconnect after 7 days offline with 5 000 queued local ops | fully synced ≤ 10 s |
+| E5 space checkpoint/register update, one inserted or deleted evidence row in a device checkpoint and its pinned space register totaling 16,384 rows | ≤ 96 new nodes and ≤ 384 KiB of node payload per pointer. A cold space proof reads ≤ 32 MiB and ≤ 32,768 distinct objects before completion or the §4.4 Ask. The checkpoint writer measures its immutable pair, including referenced records and version evidence. A newer mandatory register can put another device's import over budget. Hold and offer Ask before exceeding the bound. Measure both clients with disjoint multi-device proofs, racing publication, a rebalancing deletion and a refused over-cap cut. |
 | Rebuild all projections from a 1M-op log | ≤ 60 s |
 
 ## 10. Customization

@@ -23,12 +23,20 @@ pub struct Principal {
     scopes: Option<Vec<String>>,
     /// The API token's id, when it is one (writes are attributed to `token:<id>`).
     pub token_id: Option<String>,
+    /// The calling device, when it is a device session: the version gate is the device's
+    /// (`accounts::write_bar`), and a REST write is stored as the server's, not as the device's.
+    pub device_id: Option<String>,
 }
 
 impl Principal {
     /// The account itself (server-internal use, e.g. building stream events).
     pub fn owner(account_id: &str) -> Principal {
-        Principal { account_id: account_id.into(), scopes: None, token_id: None }
+        Principal { account_id: account_id.into(), scopes: None, token_id: None, device_id: None }
+    }
+
+    /// A signed-in device of its account.
+    pub fn device(who: auth::Authed) -> Principal {
+        Principal { account_id: who.account_id, scopes: None, token_id: None, device_id: Some(who.device_id) }
     }
 
     pub fn allows(&self, scope: &str) -> bool {
@@ -72,7 +80,7 @@ pub fn principal(conn: &Connection, bearer: &str, now: i64, session_ttl: i64) ->
         return Ok(p);
     }
     let who = auth::authenticate(conn, bearer, now, session_ttl).map_err(|_| DataError::Unauthenticated)?;
-    Ok(Principal { account_id: who.account_id, scopes: None, token_id: None })
+    Ok(Principal::device(who))
 }
 
 /// Validate without bookkeeping so a fabricated token never acquires the writer.
@@ -85,7 +93,12 @@ pub(crate) fn check_token(conn: &Connection, bearer: &str) -> Result<Principal, 
         )
         .optional()?;
     let (account_id, scopes, id) = row.ok_or(DataError::Unauthenticated)?;
-    Ok(Principal { account_id, scopes: Some(serde_json::from_str(&scopes).unwrap_or_default()), token_id: Some(id) })
+    Ok(Principal {
+        account_id,
+        scopes: Some(serde_json::from_str(&scopes).unwrap_or_default()),
+        token_id: Some(id),
+        device_id: None,
+    })
 }
 
 fn random_token() -> String {

@@ -1,0 +1,30 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"grp_kai\",\"kind\":\"group.set\",\"payload\":{\"avatar_blob\":\"av\",\"avatar_key\":{\"$s\":1,\"c\":\"w6juiDuJOp1Ue3pX65Mlk_cbKTAXSoPyBc-oGM8_RH3RijWO6dRFkQ0v_fsNtduk\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"BAQEBAQEBAQEBAQE\"},\"name\":{\"$s\":1,\"c\":\"V4x1p3kdGSNmCO2ymvE0Rt15NeSz0pYHQEu73kQAmB3xtJLu-3P6vP-lmDVmh9fI\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"AwMDAwMDAwMDAwMD\"},\"visibility\":{\"mode\":\"friends\"}},\"scope\":\"account:acc_vayne\"}",
+    "",
+    "{}"
+  ],
+  "description": "a group avatar under a key the reader does not hold: the record opens with avatar_key and name locked and null, rather than failing as a file key of the wrong length (8.3; 3.6)",
+  "expect": {
+    "locked": [
+      "avatar_key",
+      "name"
+    ],
+    "ok": true,
+    "op": {
+      "account_id": "acc_vayne",
+      "entity_id": "grp_kai",
+      "kind": "group.set",
+      "payload": {
+        "avatar_blob": "av",
+        "avatar_key": null,
+        "name": null,
+        "visibility": {
+          "mode": "friends"
+        }
+      },
+      "scope": "account:acc_vayne"
+    }
+  },
+  "fn": "seal_op_open"
+}

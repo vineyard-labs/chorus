@@ -132,9 +132,8 @@ class Chorus private constructor(private val ctx: Context) {
     // before init: the store thread may start transitions while the constructor runs
     private val retry = Runnable { transition(SyncLink.Event.RetryDue) }
     private val rebuildPending = AtomicBoolean(false)
+    /** Core is settled and only held messages are left (D-467): what a background lease waits for. */
     private val syncReady = MutableStateFlow(false)
-    private val expectedScopes = mutableSetOf<String>() // store thread only
-    private val caughtScopes = mutableSetOf<String>() // store thread only
     private var foreground = false // main thread only
     private var workLeases = 0 // main thread only
 
@@ -191,7 +190,8 @@ class Chorus private constructor(private val ctx: Context) {
             transition(SyncLink.Event.Loaded(device = false, signedOut = false))
             return
         }
-        replica = CoreReplica.restore(dev.deviceId, dev.node, store.get("meta").orEmpty(), store.opsJson(), store.get("hlc").orEmpty())
+        // the record-aware contract (D-488 phase 2C): rows and metadata are the core's text, read as stored
+        replica = CoreReplica.restoreRecords(dev.deviceId, dev.node, store.get("meta").orEmpty(), store.opsJson(), store.get("hlc").orEmpty())
         refreshIssues(replica!!)
         refreshHeld(replica!!)
         val record = store.get(SIGNED_OUT)?.let(SignedOutRecord::fromJson)
@@ -251,9 +251,9 @@ class Chorus private constructor(private val ctx: Context) {
             val acting = memberId ?: Trash.actingMember(kind, _model.value)
             val n = JSONObject().put("kind", kind).put("scope", scope).put("entity_id", entityId ?: JSONObject.NULL)
                 .put("payload", payload).put("member_id", acting ?: JSONObject.NULL).put("user_time", userTime ?: JSONObject.NULL)
-            val out = JSONObject(r.create(n.toString(), deviceNow(), bytes()))
+            val out = JSONObject(r.createRecords(n.toString(), deviceNow(), bytes()))
             try {
-                store.save(r.takeChanges())
+                store.save(r.takeRecordChanges())
             } catch (e: Exception) {
                 storageFailed(e)
                 throw e
@@ -273,9 +273,9 @@ class Chorus private constructor(private val ctx: Context) {
         withContext(dispatcher) {
             check(_status.value != Status.StorageError) { "The local replica could not be saved." }
             val r = replica ?: error("not set up")
-            val out = JSONObject(r.importPluralkit(exportJson, accountScope, deviceNow()))
+            val out = JSONObject(r.importPluralkitRecords(exportJson, accountScope, deviceNow()))
             try {
-                store.save(r.takeChanges())
+                store.save(r.takeRecordChanges())
             } catch (e: Exception) {
                 storageFailed(e)
                 throw e
@@ -303,7 +303,7 @@ class Chorus private constructor(private val ctx: Context) {
     // ─── persistence + model ─────────────────────────────────────────────────
 
     private fun changed(r: CoreReplica) {
-        try { store.save(r.takeChanges()) } catch (e: Exception) { storageFailed(e); return }
+        try { store.save(r.takeRecordChanges()) } catch (e: Exception) { storageFailed(e); return }
         refreshIssues(r)
         refreshHeld(r)
         rebuild()
@@ -331,7 +331,7 @@ class Chorus private constructor(private val ctx: Context) {
             delay((next.until - System.currentTimeMillis()).coerceAtLeast(0L) + 50L)
             heldTimer = null
             if (_status.value == Status.Live) {
-                val frames = JSONArray(r.tick(System.currentTimeMillis()))
+                val frames = JSONArray(r.tickRecords(System.currentTimeMillis()))
                 changed(r) // keep the new queue state on disk before sending
                 if (_status.value != Status.StorageError) sendAll(frames)
                 syncReady.value = false
@@ -418,9 +418,11 @@ class Chorus private constructor(private val ctx: Context) {
         val held = _heldMessages.value[messageId] ?: return@withContext false
         val r = replica ?: return@withContext false
         if (!r.cancelHeld(held.opId)) return@withContext false
+        // the cancel may free what waited behind it, or close a restore window: pump now
+        val frames = JSONArray(r.tickRecords(System.currentTimeMillis()))
         changed(r)
-        setSyncReady(null, caughtScopes.containsAll(expectedScopes) &&
-            HeldMessages.caughtUp(r.pendingCount(), _heldMessages.value.size))
+        if (_status.value != Status.StorageError) sendAll(frames)
+        setSyncReady(null, HeldMessages.caughtUp(r.settled(), r.pendingCount(), _heldMessages.value.size))
         true
     }
 
@@ -428,7 +430,7 @@ class Chorus private constructor(private val ctx: Context) {
     suspend fun dismissIssue(id: String) = withContext(dispatcher) {
         val r = replica ?: return@withContext
         if (!r.dismissIssue(id)) return@withContext
-        try { store.save(r.takeChanges()) } catch (e: Exception) { storageFailed(e); throw e }
+        try { store.save(r.takeRecordChanges()) } catch (e: Exception) { storageFailed(e); throw e }
         refreshIssues(r)
         // a retry refused again and then discarded was never fixed
         if (_fixedIssues.value.any { it.opId == id }) {
@@ -572,9 +574,10 @@ class Chorus private constructor(private val ctx: Context) {
             check(_status.value == Status.Live && ws != null) { "Not connected to the server right now." }
             check(recheckWatch == null) { "A full sync is already running." }
             val r = replica ?: error("Not set up.")
-            val frames = JSONArray(r.recheck())
+            val frames = JSONArray(r.recheckRecords())
             val waiting = mutableSetOf<String>()
-            for (i in 0 until frames.length()) waiting.add(frames.getJSONObject(i).getString("scope"))
+            // a copy read for its scope; the frame goes out as the core wrote it
+            for (i in 0 until frames.length()) waiting.add(JSONObject(frames.getString(i)).getString("scope"))
             val total = waiting.size
             val callback: (String) -> Unit = { name ->
                 waiting.remove(name)
@@ -790,10 +793,11 @@ class Chorus private constructor(private val ctx: Context) {
 
     private fun wsUrl(base: String) = base.replaceFirst("http", "ws") + "/api/v1/sync"
 
+    /** The core's wire strings, sent unchanged and in order. */
     private fun sendAll(frames: JSONArray) {
         val s = ws ?: return
         if (_status.value != Status.Live) return
-        for (i in 0 until frames.length()) s.send(frames.get(i).toString())
+        for (i in 0 until frames.length()) s.send(frames.getString(i))
     }
 
     /** Socket [n] (under [linkLock], from [perform]); its listener reports back by number. */
@@ -804,7 +808,6 @@ class Chorus private constructor(private val ctx: Context) {
             main.post { transition(SyncLink.Event.Dropped(n)) }
             return
         }
-        scope.launch { expectedScopes.clear(); caughtScopes.clear() }
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 UploadWork.enqueue(ctx) // files queued while offline go up now
@@ -817,35 +820,45 @@ class Chorus private constructor(private val ctx: Context) {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                val frame = runCatching { JSONObject(text) }.getOrNull() ?: return
+                // routed by its kind as core reads it, never by the host's decoder (r16 finding 3): an envelope
+                // core can't read one way is refused before anything here changes
+                val kind = FrameRoute.kind(text) ?: run {
+                    Log.w(TAG, "frame refused by core before routing; connecting again")
+                    transition(SyncLink.Event.Refused(n))
+                    return
+                }
+                // its fields, read here only for what the host does with them (typing, reads, errors, the welcome)
+                val frame = runCatching { JSONObject(text) }.getOrNull()
                 // too many frames: the server closes the socket; say so once (F10.7)
-                if (frame.optString("t") == "error" && frame.optString("code") == "rate_limited") Notices.slowDown(null)
+                if (kind == "error" && frame?.optString("code") == "rate_limited") Notices.slowDown(null)
                 // an expired session, or this device signed out from another one: renew to tell which
-                if (frame.optString("t") == "error" && frame.optString("code") == "unauthenticated") {
+                if (kind == "error" && frame?.optString("code") == "unauthenticated") {
                     transition(SyncLink.Event.Unauthenticated(n))
                     return
                 }
                 scope.launch {
                     if (!current(n) || _status.value == Status.StorageError) return@launch
-                    val kind = frame.optString("t")
-                    if (kind == "typing") { receiveTyping(frame); return@launch }
-                    if (kind == "read") { _receipts.value = ReadReceipts.receive(_receipts.value, frame); return@launch }
-                    val out = runCatching { JSONArray(r.onFrame(text, System.currentTimeMillis())) }
-                        .onFailure { Log.w(TAG, "frame rejected by core", it) }
-                        .getOrNull() ?: return@launch
+                    if (kind == "typing" && frame != null) { receiveTyping(frame); return@launch }
+                    if (kind == "read" && frame != null) { _receipts.value = ReadReceipts.receive(_receipts.value, frame); return@launch }
+                    val out = try {
+                        JSONArray(r.onFrameRecords(text, System.currentTimeMillis()))
+                    } catch (e: Exception) {
+                        // nothing of it was applied, and core refuses every later frame of this socket: close it
+                        // and connect again after the backoff. The hello is made on this thread, after the saves of
+                        // the pages accepted before it, so it resumes from the saved cursor (D-488 phase 2C).
+                        Log.w(TAG, "frame refused by core; connecting again", e)
+                        transition(SyncLink.Event.Refused(n))
+                        return@launch
+                    }
+                    if (kind == "ops" || kind == "caught") transition(SyncLink.Event.Accepted(n))
                     changed(r) // durable before any dependent frame goes out
                     if (_status.value == Status.StorageError) return@launch
-                    if (kind == "welcome") {
+                    if (kind == "welcome" && frame != null) {
                         // a welcome from a socket closed meanwhile changes nothing
                         if (!transition(SyncLink.Event.Welcome(n)).liveOn(n)) return@launch
                         clearTyping()
                         typingOffset = frame.getLong("server_time") - System.currentTimeMillis()
                         refreshTypingNames()
-                        expectedScopes.clear()
-                        caughtScopes.clear()
-                        frame.optJSONArray("scopes")?.let { scopes ->
-                            for (i in 0 until scopes.length()) expectedScopes.add(scopes.getString(i))
-                        }
                         scheduleFileFill()
                         if (frame.optBoolean("reconcile")) {
                             val hashes = JSONArray(r.restoringBlobs())
@@ -858,23 +871,12 @@ class Chorus private constructor(private val ctx: Context) {
                             }
                         }
                     }
-                    if (kind == "scope") {
-                        refreshTypingNames()
-                        frame.optJSONArray("remove")?.let { a -> for (i in 0 until a.length()) { expectedScopes.remove(a.getString(i)); caughtScopes.remove(a.getString(i)) } }
-                        frame.optJSONArray("add")?.let { a -> for (i in 0 until a.length()) { expectedScopes.add(a.getString(i)); caughtScopes.remove(a.getString(i)) } }
-                    }
-                    for (i in 0 until out.length()) webSocket.send(out.get(i).toString())
-                    if (kind == "caught") {
-                        val scopeName = frame.optString("scope")
-                        val repairing = (0 until out.length()).any { i ->
-                            val reply = out.getJSONObject(i)
-                            reply.optString("t") == "pull" && reply.optString("scope") == scopeName
-                        }
-                        if (!repairing) caughtScopes.add(scopeName)
-                        recheckWatch?.invoke(scopeName)
-                    }
-                    setSyncReady(n, caughtScopes.containsAll(expectedScopes) &&
-                        HeldMessages.caughtUp(r.pendingCount(), _heldMessages.value.size))
+                    if (kind == "scope") refreshTypingNames()
+                    for (i in 0 until out.length()) webSocket.send(out.getString(i))
+                    if (kind == "caught") recheckWatch?.invoke(frame?.optString("scope").orEmpty())
+                    // core counts what it still waits for (catch-up, checks, repairs, restore copies):
+                    // a check the last restore ack asks for keeps the lease until its answer (D-467)
+                    setSyncReady(n, HeldMessages.caughtUp(r.settled(), r.pendingCount(), _heldMessages.value.size))
                 }
             }
 

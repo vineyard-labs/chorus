@@ -1,0 +1,21 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"op_1\",\"kind\":\"front.amend\",\"payload\":{\"entries\":[{\"is_primary\":false,\"level\":\"present\",\"subject_id\":\"mem_june\",\"subject_type\":\"member\"}],\"note\":\"Corrected.\",\"occurred_at\":1790000000000,\"target_op_id\":\"op_5\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic front.amend op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "entries",
+      "occurred_at",
+      "target_op_id"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "note",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

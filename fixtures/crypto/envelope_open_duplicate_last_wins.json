@@ -1,0 +1,10 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"bJGdsw_6bWNFntS61C4WJlbG7xB-B3vNmH_M6BB9agOFRlG6EAN9oyQllASsGoBW\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "the control: a duplicate member both parsers keep the last of, so this opens as {\"v\":0}, as serde_json and JSON.parse agree",
+  "expect": {
+    "v": 0
+  },
+  "fn": "seal_open"
+}

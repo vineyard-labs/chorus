@@ -126,6 +126,7 @@ mod tests {
                         account: account.into(),
                         scopes: ["space:sp".into()].into(),
                         window: None,
+                        caps: Vec::new(),
                         typing: super::super::typing::DeviceTyping::default(),
                         queue,
                     },

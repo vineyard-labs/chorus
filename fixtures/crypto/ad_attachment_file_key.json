@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"bound\":[[\"account\",\"a1\"],[\"blob_hash\",\"hh\"],[\"thumb_blob_hash\",null],[\"size\",1234]],\"path\":\"file_key\",\"row\":\"h1\",\"scope\":\"account:a1\",\"table\":\"attachment\"}"
+  ],
+  "description": "a file key binds account, blob hash, thumbnail hash and size",
+  "expect": "Y2hvcnVzLXNlYWwvMQAACmFjY291bnQ6YTEACmF0dGFjaG1lbnQAAmgxAAhmaWxlX2tleQAEAAdhY2NvdW50AAQiYTEiAAlibG9iX2hhc2gABCJoaCIAD3RodW1iX2Jsb2JfaGFzaAAEbnVsbAAEc2l6ZQAEMTIzNA",
+  "fn": "seal_ad"
+}

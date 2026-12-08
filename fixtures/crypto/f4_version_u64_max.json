@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":18446744073709551615,\"n\":\"!\"}"
+  ],
+  "description": "The largest u64 is a newer version on every reader (JS rounds it to 2^64).",
+  "expect": {
+    "error": true,
+    "message": "newer_version"
+  },
+  "fn": "seal_envelope_check"
+}

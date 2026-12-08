@@ -8,6 +8,10 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import garden.vayne.chorus.data.seal.SealKeyDao
+import garden.vayne.chorus.data.seal.StoredSealKey
 
 /** Durable input to the pure Rust replica. The projected UI model is rebuilt from these ops. */
 @Entity(tableName = "ops")
@@ -21,8 +25,9 @@ interface ReplicaDao {
     @Query("SELECT v FROM kv WHERE k = :key")
     fun get(key: String): String?
 
-    @Query("SELECT json FROM ops ORDER BY id")
-    fun opJson(): List<String>
+    /** Every stored row with the key it is stored under (core checks the record is that key's). */
+    @Query("SELECT id, json FROM ops ORDER BY id")
+    fun ops(): List<StoredOp>
 
     @Query("SELECT COUNT(*) FROM ops")
     fun opCount(): Int
@@ -58,7 +63,25 @@ interface ReplicaDao {
     fun valueChunk(key: String, start: Int, length: Int): ByteArray?
 }
 
-@Database(entities = [StoredOp::class, StoredValue::class], version = 1, exportSchema = true)
+/**
+ * Version 2 is the core's record-aware contract (D-488 phase 2C): `ops.json` is the record text Rust wrote and
+ * `kv["meta"]` its metadata text, both stored as given. The tables are the same as version 1's.
+ * Version 3 adds the sealing keyring's table `seal_keys` (ENCRYPTION.md §4.10); 2 → 3 is
+ * [garden.vayne.chorus.data.seal.SealKeyMigration.MIGRATION_2_3]. The ops and values are untouched.
+ */
+@Database(entities = [StoredOp::class, StoredValue::class, StoredSealKey::class], version = 3, exportSchema = true)
 abstract class ReplicaDatabase : RoomDatabase() {
     abstract fun replicaDao(): ReplicaDao
+    abstract fun sealKeyDao(): SealKeyDao
+}
+
+/**
+ * Room 1 → 2 changes nothing: same tables, and every row an older Chorus wrote (its `JSONObject` text of a
+ * record, its metadata object's text) is a bare record the core's record reader takes as it is, until a save
+ * rewrites it. The version is the fence: an older Chorus has no 2 → 1 step and no destructive fallback, so it
+ * refuses to open this file and leaves it as it is. Room runs the step inside the open helper's upgrade
+ * transaction, so a failure leaves version 1 and its rows. Never add a destructive fallback here.
+ */
+internal val MIGRATION_1_2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) = Unit
 }

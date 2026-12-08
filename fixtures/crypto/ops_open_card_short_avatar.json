@@ -1,0 +1,18 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"c1\",\"kind\":\"card.set\",\"payload\":{\"avatar_blob\":\"av\",\"card\":{\"$s\":1,\"c\":\"RQf5c2Q1sUJ684KUn740on2_WRd9FgWqA8BFoe91qk5YnRaxAedm48PakHr0gDEn-1zosTbDEsJNP0MM32CoMUpp2ljO5kvh\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"of_id\":\"m1\",\"of_type\":\"member\"},\"scope\":\"account:acc_vayne\"}",
+    "",
+    "{\"card\":[\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\"]}"
+  ],
+  "description": "a card whose own avatar_key opens to 4 bytes instead of 32: the record fails at the card's path (4.5, 3.6), as core's rule says, and the page asks core for that judgement instead of keeping its own copy (laneB E1 fix-r2 F6)",
+  "expect": {
+    "failures": [
+      [
+        "card",
+        "bad_input"
+      ]
+    ],
+    "ok": false
+  },
+  "fn": "seal_op_open"
+}
