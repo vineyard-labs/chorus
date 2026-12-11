@@ -809,6 +809,32 @@ fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
     out
 }
 
+/// One row stage 3 keeps at `at` (§5.3 steps 1–2: pref links folded in, conditions, lineage and
+/// exclusivity applied), with its ends expanded (step 3). What the remap preview compares before
+/// and after a remap (§4.6); it reads the same rows the resolver does, never its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowView {
+    pub id: String,
+    pub type_id: String,
+    pub ends: Vec<End>,
+    pub expanded: Vec<(EndRole, Vec<String>)>,
+}
+
+/// §5.3 steps 1–3 as rows: the rows kept, sorted by id, and the ids exclusivity set aside.
+pub fn row_views(cfg: &Config, at: i64) -> (Vec<RowView>, Vec<String>) {
+    let (rows, aside) = exclusivity(cfg, at, live_rows(cfg, at));
+    let views = rows
+        .iter()
+        .map(|row| RowView {
+            id: row.id.clone(),
+            type_id: row.type_id.clone(),
+            ends: row.ends.clone(),
+            expanded: expand_ends(cfg, row, at),
+        })
+        .collect();
+    (views, aside)
+}
+
 /// The member a row's `from` end names, when it has one.
 fn member_of(r: &Relation) -> Option<&str> {
     r.ends.iter().find(|e| e.role == EndRole::From && e.kind == EndKind::Member).map(|e| e.id.as_str())

@@ -24,6 +24,7 @@ pub mod access;
 pub mod expand;
 pub mod lineage;
 pub mod presence;
+pub mod remap;
 
 /// §1.2: `pref identity.limit`, 1..=32 (owner, R01/R02/R05). It bounds layer following only
 /// (§1.6), which is I6: the value is carried here from the start so no caller has to change.
