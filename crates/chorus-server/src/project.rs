@@ -52,8 +52,12 @@ pub const NEEDS_REBUILD_MESSAGE: &str =
 /// exactly. No bump: those tables are empty for every log an older build stored (migration
 /// `0040_key_root` writes the admission line, so a `key.*` op stored before it never projects), so an
 /// upgraded database already equals its rebuild and a bump would only cost every install a rebuild.
+///
+/// Re-pinned at version 1 for IDENTITY I3a (2026-12-11), for the same reason: `remap`, `remap_entry`
+/// and `remap_member` joined [`DERIVED`] empty. No build before migration `0042_identity_remap`
+/// wrote a `remap.*` op (no client offers one before I3b/I3c), so no stored log projects into them.
 #[cfg(test)]
-const PROJECTION_GOLDEN_PIN: (u32, &str) = (1, "7a9e3f88da5e91b089db016792531f4829258878feda6910f7dd043600ab452c");
+const PROJECTION_GOLDEN_PIN: (u32, &str) = (1, "e5939e75e501b6720110ea98382f24ea1b266d5288c3443d9adbee3163973360");
 
 /// Read the stored projection-rules version from `server_meta` (`0` when absent).
 pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -89,6 +93,11 @@ fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
         }
         return Ok(());
     };
+    // IDENTITY §3.3 (I3a): a remap's rows are its own shape, not its payload's columns
+    // (`remap::project`; its reversal is a `special` arm)
+    if o.kind == "remap.create" {
+        return crate::remap::project(conn, o);
+    }
     match spec.action {
         Action::Front => front_op(conn, o),
         Action::NamedFront => Ok(()), // current state below; bulk rebuild backfills once at the end
@@ -1411,6 +1420,8 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     match o.kind.as_str() {
         // ENCRYPTION §4.8 (E2a): one writer of the key tables, tolerant of rows stored unchecked
         "key.root" | "key.wrap" | "key.device" | "key.recovery" => crate::keys::project(conn, o),
+        // IDENTITY §4.7 (I3a): LWW by canonical (HLC, id) on the remap row
+        "remap.reverse" => crate::remap::project(conn, o),
         "message.pin" | "message.unpin" => entity(conn, "message", o.entity().unwrap_or("")),
         "follow.request" | "follow.accept" | "follow.end" | "follow.set_ceiling" | "follow.set_prefs" => {
             entity(conn, "follow", o.entity().unwrap_or(""))?;
@@ -1900,6 +1911,10 @@ pub(crate) const DERIVED: &[&str] = &[
     "key_wrap",
     "key_device",
     "key_recovery",
+    // IDENTITY §3.3 (I3a): `remap.create` / `remap.reverse` (`remap::project`)
+    "remap",
+    "remap_entry",
+    "remap_member",
 ];
 
 /// Secondary indexes on derived tables that projecting never reads through (only the read APIs
@@ -1934,7 +1949,8 @@ fn prepare_single(
     o: &Op,
 ) -> anyhow::Result<Option<Option<Prepared>>> {
     let Ok(Known::Yes(spec)) = op::validate(o) else { return Ok(None) };
-    if !op::creates(o) {
+    // a remap's rows are not its payload's columns (`remap::project`)
+    if !op::creates(o) || spec.table == "remap" {
         return Ok(None);
     }
     let Some(cols) = columns.get(spec.table) else { return Ok(None) };

@@ -26,7 +26,8 @@
 //! | `Config.prefs.hide_private` | `pref` key `chat.hide_private`: `false` turns it off, anything else leaves it on (§9.6) |
 //! | `Config.prefs.fronting_layers` | `pref` key `identity.fronting_layers`, device `''`: the layer ids (D-260); absent means Fronting and Co-conscious |
 //! | `Config.prefs.chat_exclude` | `pref` keys `chat_exclude:<channel>` (§5.7; I1 never applies them) |
-//! | `Config.lineage`, `.layer_follow`, `.locks`, `.held` | none today: empty (I2/I3/I6) |
+//! | `Config.lineage` | empty today. The rows exist from I3a (`remap`, `remap_entry`, `remap_member`, migration 0042; `remap::load` hands them to `lineage::from_rows`); this loader fills `Config.lineage` from `remap::load` in I3f, because reading it changes access |
+//! | `.layer_follow`, `.locks`, `.held` | none today: empty (I2/I6) |
 //! | `Moment.presence` | a configured account: `front_system_cache` through `fronts::current_readonly`, refolded up to `at` from the account's front ops when any came later; a legacy account: `front_interval` rows live at `at`, as `System::legacy` |
 //! | `Chats` | `channel` of the spaces in the account's `scope_access`: `kind`, `space.kind`, `member_ids` exactly as stored, `parent_message_id` resolved to the parent message's channel, `archived_at`, `deleted_at` |
 //!

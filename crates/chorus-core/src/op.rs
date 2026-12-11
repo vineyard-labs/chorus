@@ -1117,6 +1117,9 @@ pub const FIELD_RULES: &[(&str, &str, &[Rule])] = {
         ("message", "handover", &[Json]),
         ("post", "poll", &[Json]),
         ("relationship", "visibility", &[Json, NotNull]),
+        // IDENTITY §3.3 (I3a); the rest of a remap is checked by `lineage::create_problem`
+        ("remap", "scope", &[OneOf(&["full", "partial", "local"])]),
+        ("remap", "companion_ids", &[Json, NotNull]),
         ("relationship_type", "is_symmetric", &[Bool, NotNull]),
         ("space", "kind", &[OneOf(&["internal", "shared", "dm"])]),
         ("space", "settings", &[Json, NotNull]),

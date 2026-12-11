@@ -54,6 +54,9 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     // E2a (ENCRYPTION §4.8). Reserved as 0041 and renamed to 0040 when E2a merged before ACCESS-1b,
     // which now follows it (NUMBERS.md). Its columns: [`key_root_columns`].
     ("0040_key_root", include_str!("../migrations/0040_key_root.sql")),
+    // IDENTITY §3.3 step 1 (I3a, D-520): `remap`, `remap_entry`, `remap_member`. Reserved in
+    // NUMBERS.md; 0041 is ACCESS-1b's, merged separately.
+    ("0042_identity_remap", include_str!("../migrations/0042_identity_remap.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.
@@ -696,6 +699,54 @@ mod tests {
         let tx = c.transaction().unwrap();
         apply(&tx, name, sql).unwrap();
         tx.commit().unwrap();
+    }
+
+    /// IDENTITY I3a: `0042_identity_remap` on a database one migration behind (this line's previous
+    /// head is `0040_key_root`; ACCESS-1b's 0041 merges separately), its CHECKs, and the same SQL
+    /// run again on a rewound database leaving its rows alone.
+    #[test]
+    fn identity_remap_tables_arrive_once_and_replay() {
+        const REMAP: &str = "0042_identity_remap";
+        let mut c = open_memory().unwrap();
+        migrate_to(&mut c, "0040_key_root").unwrap();
+        set_meta(&c, "last_migration", "0040_key_root").unwrap();
+        let tables = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table'
+                 AND name IN ('remap', 'remap_entry', 'remap_member')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(tables(&c), 0);
+        assert!(migrate(&mut c).unwrap() >= 1);
+        assert_eq!(tables(&c), 3);
+        c.execute(
+            "INSERT INTO remap (id, account_id, effective_at, scope, op_id) VALUES ('r', 'a', 1, 'partial', 'o')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO remap_entry (remap_id, entry_id, position, mode, past, counts, handles)
+             VALUES ('r', 'e', 0, 'replaced', 'heirs', 'merged', 'keep')",
+            [],
+        )
+        .unwrap();
+        for bad in [
+            "INSERT INTO remap (id, account_id, scope) VALUES ('s', 'a', 'most')",
+            "INSERT INTO remap_entry (remap_id, entry_id, position, mode, past, counts, handles)
+             VALUES ('r', 'f', 1, 'merged', 'heirs', 'merged', 'keep')",
+            "INSERT INTO remap_member (remap_id, entry_id, side, member_id, position) VALUES ('r', 'e', 'up', 'm', 0)",
+        ] {
+            assert!(c.execute(bad, []).is_err(), "{bad}");
+        }
+        let (name, sql) = MIGRATIONS.iter().find(|(n, _)| *n == REMAP).unwrap();
+        let tx = c.transaction().unwrap();
+        apply(&tx, name, sql).unwrap();
+        tx.commit().unwrap();
+        let rows: i64 = c.query_row("SELECT count(*) FROM remap_entry", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "a replay keeps the rows");
     }
 
     #[test]

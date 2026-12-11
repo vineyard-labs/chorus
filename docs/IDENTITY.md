@@ -737,7 +737,9 @@ not the numbers.
 
 **Step 1's two (D-520, D-522).** Step 1 builds two of these first, reserved in the numbers ledger:
 `0042_identity_remap` (slice I3a: `remap`, `remap_entry`, `remap_member` only; the release journal,
-card variant keys and tally cache wait for I3g/I3x) and `0043_identity_relations` (slice D1a: the I1
+card variant keys and tally cache wait for I3g/I3x. As built: `remap_entry.position` keeps the
+payload's entry order, and the reversal's winner is `reversed_hlc`/`reversed_op` beside
+`reversed_at` instead of a `clocks` column, as migration 0028's pairs; DATA_MODEL §4.1c) and `0043_identity_relations` (slice D1a: the I1
 row's relation columns and `relation_end`; `identity_cache` is already 0039). A slice that merges
 second renames its file to follow the integration's highest, as the ledger says.
 

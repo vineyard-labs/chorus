@@ -704,6 +704,9 @@ pub(crate) fn foreign_reference(conn: &Connection, author: &str, o: &Op) -> anyh
             named.extend(p("from_member_id").map(|m| ("member", m)));
             named.extend(p("type_id").map(|t| ("relationship_type", t)));
         }
+        // IDENTITY §3.2 (I3a): own members and companions, a full scope naming every live member,
+        // one create per id (`remap::refusal`)
+        "remap.create" => return crate::remap::refusal(conn, author, o),
         "highlight.add" | "highlight.remove" | "highlight.reorder" => {
             named.extend(p("profile_member_id").map(|m| ("member", m)));
         }

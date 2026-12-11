@@ -271,6 +271,8 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | `highlight.add` / `highlight.remove` / `highlight.reorder` | `{profile_member_id, post_id, sort_key}` | SET + LWW-F |
 | `relationship.set` / `relationship.delete` | | LWW-F |
 | `reltype.set` / `reltype.delete` | | LWW-F |
+| `remap.create` | `{effective_at, until_at?, scope, root?, entries, maintainer?, visibility?, note?, companion_ids?}` (IDENTITY §3.2, §4.1; slice I3a): `scope` `full`/`partial`/`local` (`local` needs `root`), 1–500 `entries` of `{id, from, to, mode, past, counts?, handles?}`, `companion_ids` ≤ 5000 op ids. Rules in `identity::lineage::create_problem`; the server adds own members and companions, a full scope naming every live member, one create per id (`remap::refusal`). Step 1 (D-520, §4.11): `visibility` only `{"mode":"private"}`, no `note`. Projected into `remap`, `remap_entry`, `remap_member` (§4.1c) | APP |
+| `remap.reverse` | `{reversed}` (a bool; entity = the remap, its own account's) | LWW by (HLC, id) |
 | `list.set` / `list.delete` / `list.add` / `list.remove` | | LWW-F / SET |
 | `feed.set` / `feed.delete` | `{name, query, visibility}` | LWW-F |
 | `bucket.set` / `bucket.delete` / `bucket.assign` / `bucket.unassign` | | LWW-F / SET |
@@ -1004,6 +1006,28 @@ applied (E2a r4). `device_link` is operational state: an applied root expires th
 transaction (`keys::applied`), no replay does, and a **restore** expires every pending one (OPS §5). A
 restore's check also compares `account.sealed_at`/`needs` with what the log gives
 (`data_locations::DERIVED_COLUMNS`).
+
+### 4.1c Remap records (migration 0042, IDENTITY §3.3, slice I3a)
+
+Three projections of `remap.create` / `remap.reverse` (in `project::DERIVED`, rebuilt from the log;
+`remap::project` is the server's writer, `model::remap_rows` the devices'). Structure only: member
+ids, times, modes. Read only through `chorus_core::identity::lineage::from_rows` (D-443: the
+server's `remap::load` and a device's `lineage::from_projection` hand it the rows; a source scan in
+`tests/access_choke_point.rs` fails on any other reader).
+
+- `remap (id)`: `account_id`; the create's `effective_at`, `until_at`, `scope`, `root_id`,
+  `maintainer_id`, `visibility` (as written, NULL when not given: only us), `companion_ids` (JSON
+  array), `created_at`, `hlc`, `op_id` — NULL until the create arrives, since a reversal may come
+  first; the winning reversal's `reversed_at` (its time, NULL for `reversed: false`),
+  `reversed_hlc`, `reversed_op` (greatest HLC, smallest op id on an equal one, as 0028's pairs).
+- `remap_entry (remap_id, entry_id)`: `position` (its place in the payload), `mode`, `past`,
+  `counts`, `handles`.
+- `remap_member (remap_id, entry_id, side, position)`: `member_id`; `side` `from` or `to`. Index on
+  `member_id`.
+
+The first applied `remap.create` or `remap.reverse` adds `ident2` to `account.needs` (IDENTITY §11.1,
+`accounts::add_need`); a rebuild derives it again. A device that does not state `ident2` is then
+read-only for the account, so the remap screens (I3b, I3c) ship in one deploy with the hosts stating it.
 
 ### 4.2 Front entry JSON
 
