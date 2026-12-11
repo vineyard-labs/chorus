@@ -3,15 +3,15 @@
 //!
 //! `spaces::authors_reference` is the old SQL, untouched; `spaces::authors` (a space) and
 //! `spaces::message_author_cards` (one message, what the message card asks) are the rewrites.
-//! `search_view::CurrentView::card_reference` is the old card assembly (whole space, then filtered).
+//! `access::read::CurrentView::card_reference` is the old card assembly (whole space, then filtered).
 //! Every world below goes through the real ingest path.
 
 mod common;
 
 use std::time::Instant;
 
+use chorus_server::access::read::CurrentView;
 use chorus_server::api_data::Principal;
-use chorus_server::search_view::CurrentView;
 use chorus_server::spaces;
 use common::Rng;
 use common::identity::{World, dm};

@@ -14,7 +14,7 @@ use std::path::Path;
 
 use chorus_server::access::read;
 use chorus_server::api_data::Principal;
-use chorus_server::{app, messages, notifier, oplog, receipts};
+use chorus_server::{app, messages, notifier, oplog, receipts, search};
 use common::identity::{NOW, World};
 use common::source_scan::{block_end, collect_rs_files, is_ident, keyword_at, lex, starts_with_at, test_module_ranges};
 use serde_json::json;
@@ -41,6 +41,9 @@ fn world() -> Fixture {
     let dave = w.account("system", "dave");
     let a_member = w.member(&alice, "Ash");
     let b_member = w.member(&bob, "Birch");
+    // Ash fronts: `find` (search, its cards, blob reads) reads a `members` aside under the reader's
+    // current front (D-114), so with Ash in front it sees exactly what `fetch` sees.
+    w.legacy_switch(&alice, json!([World::entry("front", &a_member)]));
     let space = w.space(&alice, "shared", "Grove");
     let scope = format!("space:{space}");
     w.join(&alice, &space, &bob);
@@ -112,7 +115,7 @@ fn world() -> Fixture {
     }
 }
 
-/// One shared space owned by Alice. Bob is a member denied `view` on #closed; Carol is a guest let
+/// One shared space owned by Alice, with her member Ash in front. Bob is a member denied `view` on #closed; Carol is a guest let
 /// into #open by an account override; Dave is an account outside the space. #open has a public
 /// message with a thread under it and Alice's aside (her members only) with a thread under it.
 fn fixture() -> Fixture {
@@ -219,7 +222,22 @@ const MESSAGE_ROWS: &[(&str, &str, &str, Row)] = &[
         let send = send_of(&f.w.c, m);
         f.fanned.get(&device(v, "a")).is_some_and(|ids| ids.contains(&send.id))
     }),
+    ("search.rs", "messages_with", "GET /search/messages: the message is a hit for its own text", |f, v, m| {
+        search_hit(f, v, m)
+    }),
+    ("search.rs", "message_by_id", "GET /search/messages/{id}: the message's card", |f, v, m| {
+        search::message_by_id(&f.w.c, &Principal::owner(v), m).unwrap().is_some()
+    }),
 ];
+
+/// Whether searching for a message's own text finds it (`search::messages`: `CurrentView::selection`
+/// and `find_message_sql` filter before the page's `LIMIT`).
+fn search_hit(f: &Fixture, v: &str, m: &str) -> bool {
+    let text: String = f.w.c.query_row("SELECT text FROM message WHERE id = ?1", [m], |r| r.get(0)).unwrap();
+    let query = search::MessageQuery { q: text, ..Default::default() };
+    let page = search::messages(&f.w.c, &Principal::owner(v), &query).unwrap();
+    page["items"].as_array().unwrap().iter().any(|i| i["id"] == m)
+}
 
 /// `(file, fn)` call sites that ask `access::read` and are driven elsewhere, with the test that
 /// drives them.
@@ -288,6 +306,11 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "digests.rs",
         "verify",
         "the digest self-check: `incremental_digests::random_visibility_changes_always_equal_full_refolds`",
+    ),
+    (
+        "messages.rs",
+        "kept_chat_visible",
+        "the D-098 kept-chat check of the REST message reads (`one`; the fixture keeps no chat): `ancestry_invariants::rest_reads_reach_every_thread_depth_up_to_the_cap`, `identity_consumers_search`",
     ),
     (
         "messages.rs",

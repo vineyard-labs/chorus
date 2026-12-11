@@ -17,10 +17,9 @@ use chorus_core::access::reference::{
 };
 use chorus_core::op::Op;
 use chorus_server::{
+    access::read::CurrentView,
     api_data::{self, Principal as ServerPrincipal},
-    exports, ingest, messages, purge, receipts, reconcile,
-    search_view::CurrentView,
-    spaces,
+    exports, ingest, messages, purge, receipts, reconcile, spaces,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};

@@ -10,7 +10,7 @@
 //! | --- | --- |
 //! | stage 4 `Kept` | `perms::kept_answer` (switched to stage 4 at Batch 1 Site 1; the old `listed_in`/`with_parts` path is gone) |
 //! | stage 4 `may_speak` | `perms::private_chat`, reached through `perms::write_denied` |
-//! | stage 4 `ChatAccess.visible` | `search_view::CurrentView::channel` |
+//! | stage 4 `ChatAccess.visible` | `access::read::CurrentView::channel` |
 //! | stage 3 `present[authorship]` into the default speaker | `messages::default_author`, through `messages::send` with no authors |
 //! | stage 3 `present[purpose]` | `fronts::purpose_members` (its legacy fallback for an unconfigured account, through `api_data::current_front`) |
 //! | stage 3 `present[reading]` | the same pool the client readers read (there is no server readers function) |
@@ -54,8 +54,8 @@ use chorus_core::identity::expand::Counted;
 use chorus_core::identity::{self, Config, Moment};
 use chorus_core::op::Op;
 use chorus_core::time::TimeSource;
+use chorus_server::access::read::CurrentView;
 use chorus_server::api_data::Principal;
-use chorus_server::search_view::CurrentView;
 use chorus_server::{fronts, messages, perms};
 use common::identity::{World, dm, internal};
 use serde_json::{Value, json};

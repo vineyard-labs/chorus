@@ -23,7 +23,7 @@ use chorus_core::hlc::Hlc;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::api_data::Principal;
-use chorus_server::{app, digests, ingest, messages, perms, polls, receipts, search_view};
+use chorus_server::{access::read::CurrentView, app, digests, ingest, messages, perms, polls, receipts};
 use common::identity::World;
 use common::source_scan::{block_end, collect_rs_files, is_ident, keyword_at, lex, skip_ws, test_module_ranges};
 use serde_json::{Value, json};
@@ -812,8 +812,8 @@ fn per_site_ancestry_matrix() {
             "{case}: messages::one"
         );
 
-        // 5. search_view::CurrentView
-        let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+        // 5. access::read::CurrentView
+        let mut view = CurrentView::new(&w.c, &bob_p).unwrap();
         assert_eq!(view.channel_visible(&leaf_ch).unwrap(), expect_bob_visible, "{case}: search_view::channel_visible");
         assert_eq!(view.message(&leaf_msg_id).unwrap(), expect_bob_visible, "{case}: search_view::message");
 
@@ -910,7 +910,7 @@ fn per_site_ancestry_matrix() {
 }
 
 /// Opus 1 / Hydrogen 2: a 5,000-hop nested thread chain on a 2 MiB stack thread must NEVER
-/// overflow the stack in `search_view::CurrentView::message` or `selection`, and fails closed
+/// overflow the stack in `access::read::CurrentView::message` or `selection`, and fails closed
 /// cleanly under D-442.
 #[test]
 fn search_view_walk_survives_5000_deep_chain_on_2mib_stack() {
@@ -951,7 +951,7 @@ fn search_view_walk_survives_5000_deep_chain_on_2mib_stack() {
             tx.commit().unwrap();
 
             let p = Principal::owner(&alice);
-            let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+            let mut view = CurrentView::new(&w.c, &p).unwrap();
             assert!(!view.message(&prev_msg).unwrap(), "5000-deep chain exceeds D-442 cap and fails closed");
             let (allowed_json, _, _) = view.selection().unwrap();
             let allowed: Vec<String> = serde_json::from_str(&allowed_json).unwrap();
@@ -964,7 +964,7 @@ fn search_view_walk_survives_5000_deep_chain_on_2mib_stack() {
     handle.join().expect("2 MiB stack thread must not panic or overflow");
 }
 
-/// D3 merge (review finding 1): the REST kept-chat check (`search_view::CurrentView::kept_chat_visible`)
+/// D3 merge (review finding 1): the REST kept-chat check (`access::read::CurrentView::kept_chat_visible`)
 /// once walked thread parents in a loop of its own capped at 8, so a thread 8 or more levels deep
 /// vanished from `messages::list` / `messages::one` / receipts while sync still sent it. Every depth
 /// up to D-442's 32 must read, and 33 must not; all mismatches are reported together.
@@ -1033,9 +1033,9 @@ fn a_null_space_kind_keeps_the_internal_kept_chat_rule_in_search() {
     let kept = w.private_channel(&alice, &space, "Kept", &[&kai]);
     let answers = |w: &World, channel: &str| -> (bool, bool) {
         let p = Principal::owner(&bob);
-        let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+        let mut view = CurrentView::new(&w.c, &p).unwrap();
         let visible = view.channel_visible(channel).unwrap();
-        let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+        let mut view = CurrentView::new(&w.c, &p).unwrap();
         (visible, view.kept_chat_visible(channel).unwrap())
     };
     // bob reads the chat's non-kept channel first: the denials below are the kept-chat rule, not a
@@ -1044,7 +1044,7 @@ fn a_null_space_kind_keeps_the_internal_kept_chat_rule_in_search() {
     let kind: Option<String> = w.c.query_row("SELECT kind FROM space WHERE id = ?1", [&space], |r| r.get(0)).unwrap();
     assert!(kind.is_none(), "the space must have a NULL kind for this test");
     let bob_p = Principal::owner(&bob);
-    let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+    let mut view = CurrentView::new(&w.c, &bob_p).unwrap();
     assert!(view.channel_visible(&general).unwrap(), "bob must still reach the space's ordinary channel");
     let null = answers(&w, &kept);
     w.c.execute("UPDATE space SET kind = 'internal' WHERE id = ?1", [&space]).unwrap();
@@ -1183,7 +1183,7 @@ fn deleted_root_channel_closes_reads_and_live_while_preserving_sync() {
     assert!(messages::one(&w.c, &alice_p, &leaf_alice_id).unwrap().is_some());
     assert!(messages::one(&w.c, &alice_tok, &leaf_alice_id).unwrap().is_some());
     assert!(messages::one(&w.c, &bob_p, &leaf_alice_id).unwrap().is_some());
-    assert!(search_view::CurrentView::new(&w.c, &bob_p).unwrap().channel_visible(&t2).unwrap());
+    assert!(CurrentView::new(&w.c, &bob_p).unwrap().channel_visible(&t2).unwrap());
 
     // Deleting `root` leaves `t1`/`t2` rows non-deleted, yet closes all Fetch/Find/Live/Notify paths.
     w.op(&alice, "channel.delete", &scope, &root, json!({}));
@@ -1203,7 +1203,7 @@ fn deleted_root_channel_closes_reads_and_live_while_preserving_sync() {
             !chs["items"].as_array().unwrap().iter().any(|c| c["id"] == t1 || c["id"] == t2),
             "messages::channels must omit threads under deleted root for {acct}"
         );
-        let mut view = search_view::CurrentView::new(&w.c, p).unwrap();
+        let mut view = CurrentView::new(&w.c, p).unwrap();
         assert!(!view.channel_visible(&t2).unwrap(), "search_view channel_visible must deny {acct}");
         assert!(!view.message(&leaf_alice_id).unwrap(), "search_view message must deny {acct}");
     }

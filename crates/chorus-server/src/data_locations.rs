@@ -1983,7 +1983,7 @@ mod tests {
         // the poll target rule: a poll (or any message) the caller can read now (finding 4)
         ("polls.rs", "readable"),
         ("perms.rs", "special_denied"),
-        ("search_view.rs", "message"),
+        ("access/read.rs", "message"),
         ("access/redact.rs", "message_author_cards"),
     ];
 

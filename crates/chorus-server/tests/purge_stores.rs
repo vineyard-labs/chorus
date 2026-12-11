@@ -20,7 +20,8 @@ use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::data_locations::{self, FileErase, TargetKind};
 use chorus_server::{
-    api_data, backup, config::Config, db, export_job, exports, import, ingest, messages, purge, search_view,
+    access::read::CurrentView, api_data, backup, config::Config, db, export_job, exports, import, ingest, messages,
+    purge,
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -2348,7 +2349,7 @@ fn a_legacy_bare_tombstone_fails_closed_while_a_purged_public_parent_keeps_its_t
         "sync withheld the thread's channel.create although it served the replies"
     );
     let b_principal = api_data::Principal::owner(B);
-    let mut view = search_view::CurrentView::new(&w.c, &b_principal).unwrap();
+    let mut view = CurrentView::new(&w.c, &b_principal).unwrap();
     assert!(view.channel_visible(thread).unwrap(), "search hid a thread under a purged public parent");
     assert!(view.message(in_thread).unwrap(), "search hid a reply under a purged public parent");
 

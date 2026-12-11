@@ -227,7 +227,7 @@ impl ChatReader {
     /// Stage 4 for `channel`, whose `Root` walk the caller already has (`hops`). `None` when no
     /// `chat_exclude:` row of the account lies on the chain: then stage 4 reads nothing an
     /// exclusion changes, and the caller's own rules (liveness, and D-098's kept chats from the
-    /// recorded front in `search_view`) stand. Otherwise `Some(visible)`, after at most one load
+    /// recorded front in `read::CurrentView`) stand. Otherwise `Some(visible)`, after at most one load
     /// and resolve per reader, so search pays the resolve only for an excluded chat (SPEC §9).
     pub fn visible(
         &mut self,
@@ -1760,6 +1760,38 @@ pub(crate) fn with_parts(conn: &Connection, account: &str, mut ids: Vec<String>)
         i += 1;
     }
     Ok(ids)
+}
+
+/// D-097/D-098: a channel whose `member_ids` name the reader's own members is a kept chat; only a
+/// reader whose current front includes one of them may see it — in the system's own space or a DM
+/// (in a shared space `member_ids` has no such effect, D-155). Search always uses the recorded
+/// current front, regardless of the chat-list toggle.
+pub(crate) fn kept_chat_rule(
+    conn: &Connection,
+    account: &str,
+    kind: &str,
+    space_kind: &str,
+    listed: &[String],
+    front: &std::collections::HashSet<String>,
+) -> rusqlite::Result<bool> {
+    let internal_private = space_kind == "internal" && (kind == "member_dm" || !listed.is_empty());
+    let own: Vec<String> = listed
+        .iter()
+        .filter(|id| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM member WHERE id=?1 AND account_id=?2)",
+                params![id, account],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    if !(internal_private || (space_kind == "dm" && !own.is_empty())) {
+        return Ok(true);
+    }
+    let included = with_parts(conn, account, own)?;
+    Ok(included.iter().any(|m| front.contains(m)))
 }
 
 fn member_account(conn: &Connection, member: &str) -> rusqlite::Result<Option<String>> {

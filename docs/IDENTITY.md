@@ -29,7 +29,7 @@ Words used below:
   switched".
 - **Here**: in Body's `access` pool (§1.4): the layers whose members' private chats show. Today
   that is Fronting and Co-conscious, hard-coded (`chat-list.ts` `hereIn`, `ChatOrganize.here`,
-  `search_view::CurrentView::new`); with D-260 its default is the account's fronting layers.
+  `access::read::CurrentView::new`, formerly `search_view`); with D-260 its default is the account's fronting layers.
 - **Fronting layers** (D-260): the layers that count as "fronting", an account setting naming
   layers (pref `identity.fronting_layers`, §3.2), default Fronting and Co-conscious. Member
   counts, the fronting list and the default `chat_alerts` and `access` pools read it (§1.4).
@@ -48,7 +48,7 @@ Checked against the code; each is fixed in the section named.
 1. **"Default as today" for subsystems is not "display only".** D-110 (owner, 2026-11-02) already
    makes a chat that lists a subsystem member everyone's inside it, recursively and never upward:
    the server's D-098 speaker rule and DM pings (`perms::kept_to` → `perms::with_parts`), its
-   current-front search (`search_view::CurrentView::channel`), web `subsystems.ts chatMembers` and
+   current-front search (`access::read::CurrentView::channel_visible`), web `subsystems.ts chatMembers` and
    Android `Subsystems.including`. The plan's Contains template turned on only `side`. Today's
    defaults are `see` and `act` toward the subsystem on and `side` on; of the rest only R05's new
    profile listing is on (§5.6).
@@ -571,8 +571,8 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `perms::kept_answer` | who a D-098 chat is kept to, parts included | stage 4 `ChatPolicy.kept` (lineage-read list, reached back through `see`) | D-098; D-110 recursion, never upward; D-155 DM spaces only; active members only |
 | server `perms::private_chat` | who may speak in a D-098 chat; only an account changes its own listed members | stage 4 `ChatPolicy.speakers` (reached back through `act`, minus exclusions) | the `member_ids` editing rule; refusal text |
 | server `perms::write_denied` | calls `private_chat` outside internal spaces | D-098 restrictions and any applicable `chat_exclude:` rule (D-264, §5.7) | D-155: a shared-space chat still has no speaker list; other accounts unaffected |
-| server `search_view::CurrentView::channel` | current-front search, cards, blob reads | stage 4 `ChatAccess.visible`, using Body's resolved `present[access]`; exclusions hard in D-098 chats and D-264 space chats | never Read as (D-155); malformed membership never unrestricted (UI11b); internal chats' exclusions stay soft |
-| server `search_view::CurrentView::audience`, `selection`, `message_sql`; `search.rs` author filter | message `members` audiences and `from:` | lineage-read audience ids (Current), widened by `see_messages` edges (stage 4 `access::audience`, D-265), matched only against lineage-read recorded front/cocon; author ids use Record at message time; identical mapping before SQL LIMIT and in context/card guards | never `see` or `present` expansion; no cross-account asides; callers `search.rs`, `blobs.rs`, `webhooks.rs` keep the same guard |
+| server `access::read::CurrentView::channel_visible` (formerly `search_view`) | current-front search, cards, blob reads | stage 4 `ChatAccess.visible`, using Body's resolved `present[access]`; exclusions hard in D-098 chats and D-264 space chats | never Read as (D-155); malformed membership never unrestricted (UI11b); internal chats' exclusions stay soft |
+| server `CurrentView::audience` (`access::item`), `selection`, `find_message_sql` (`access::read`); `search.rs` author filter | message `members` audiences and `from:` | lineage-read audience ids (Current), widened by `see_messages` edges (stage 4 `access::audience`, D-265), matched only against lineage-read recorded front/cocon; author ids use Record at message time; identical mapping before SQL LIMIT and in context/card guards | never `see` or `present` expansion; no cross-account asides; callers `search.rs`, `blobs.rs`, `webhooks.rs` keep the same guard |
 | server `activity.rs` (`kept_answer`, `member_rule`, `fronting`) | `member_dm` pings | stage 4 `kept` + stage 3 `present[chat_alerts]` at the message's time, its default the fronting layers (D-260) | D-098 rule defaults; D-147 only what sync would send; D-085 configuration at message time |
 | server `activity.rs` notification queue | title "· for Kai", `reply_as` | first kept member for the title, first kept member who can speak for the reply | D-098 wording |
 | server `activity::mentioned`, `fronting_at` (`@front`) | who `@front` reaches | stage 3 `present[mentions]` at message time | mentions rule (R22.3) |
@@ -1315,11 +1315,11 @@ through stages 1–4, natively, from `identity_cache`:
 | `perms::private_chat` (D-098 speaking) | `ChatPolicy.speakers` (`act`, exclusions, lineage) |
 | `perms::write_denied` in a space chat with an explicit exclusion (D-264) | `ChatPolicy.speakers` (exclusions only: no speaker list) |
 | `activity.rs` `member_dm` pings, title, `reply_as` | `ChatPolicy.kept`, `present[chat_alerts]` at the message's time |
-| `search_view::CurrentView` (search, context, cards, blob reads) | `ChatAccess.visible` with resolved present[access] for inclusion, recorded here for exclusions (D-098 chats and D-264 space chats) |
+| `access::read::CurrentView` (search, context, cards, blob reads) | `ChatAccess.visible` with resolved present[access] for inclusion, recorded here for exclusions (D-098 chats and D-264 space chats) |
 | `activity.rs` notifications to our account for a D-264 space chat | none while an excluded member is here (recorded `here`, §5.7) |
 | `notifier` and `space_fronts` | `one_shown_external(r, Surface::Reveal)` per viewer, blend policies, `stuck` |
 | `profiles` (`Viewer`, `members`, `relationships`) | blend audiences, lead halves (`one_shown_external(r, Surface::Directory)`), relations only with every end visible |
-| `search_view::CurrentView::audience` (message `members` audiences) | `access::audience`: lineage, then `see_messages` (D-265); recorded front/cocon match unchanged |
+| `CurrentView::audience` (`access::item`; message `members` audiences) | `access::audience`: lineage, then `see_messages` (D-265); recorded front/cocon match unchanged |
 | `polls::recount` | merged groups |
 | `ingest::foreign_reference`, `fronts::write_denied` | ends, parts, remap members, exclusions, layer links are own |
 

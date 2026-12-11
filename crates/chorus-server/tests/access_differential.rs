@@ -22,10 +22,10 @@ use chorus_core::op::Op;
 use chorus_core::sync::AckResult;
 use chorus_server::{
     access,
+    access::read::CurrentView,
     api_data::{self, Principal as ServerPrincipal},
     app, exports, follows, ingest, messages, oplog, project, purge, receipts, reconcile,
     search::{self, MessageQuery},
-    search_view::CurrentView,
     spaces,
 };
 use proptest::prelude::*;

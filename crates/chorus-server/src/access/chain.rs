@@ -4,7 +4,7 @@
 //!
 //! Every server consumer that walks from a thread channel up to its root channel — permissions
 //! (`perms`), sync/digest/related-write visibility (`visibility`), REST reads (`messages`), scoped
-//! search and blob authorization (`search_view`), read receipts (`receipts`), live typing
+//! search and blob authorization (`read::CurrentView`), read receipts (`receipts`), live typing
 //! (`app::typing`), notification fan-out and delivery recheck (`activity`), identity loading
 //! (`identity_load`), polls (`polls`), and author cards (`spaces`) — routes through this module.
 //!

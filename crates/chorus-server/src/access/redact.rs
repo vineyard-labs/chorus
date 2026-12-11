@@ -2,8 +2,9 @@
 //! a row it may already read. Author cards name only members of accounts that share their names
 //! (D-133) and that wrote something the reader can see or keep a private chat the reader can see
 //! (D-098); an avatar is readable only through such a card; a reply links its original only for a
-//! reader who can read it (SPEC §5.3). Formerly `spaces::{names_hidden, message_author_cards,
-//! authors, author_avatar_visible}` and `messages::link_replies`.
+//! reader who can read it (SPEC §5.3); a search card names a reply's original only when the
+//! reader finds it. Formerly `spaces::{names_hidden, message_author_cards, authors,
+//! author_avatar_visible}`, `messages::link_replies` and `CurrentView::card`.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -267,7 +268,7 @@ pub(crate) fn link_replies(conn: &Connection, p: &Principal, items: &mut [Value]
     // One view for the page: the reader's front is computed once and a distinct original channel is
     // asked once. A visible original must also pass the D-098 kept-chat rule, as `one` has since
     // 9c1366a4 and `CurrentView::card` always did.
-    let mut view = crate::search_view::CurrentView::new(conn, p)?;
+    let mut view = crate::access::read::CurrentView::new(conn, p)?;
     for item in items {
         let Some(original) = item["reply_to"].as_str().map(str::to_string) else { continue };
         let channel: Option<String> =
@@ -287,4 +288,85 @@ pub(crate) fn link_replies(conn: &Connection, p: &Principal, items: &mut [Value]
         }
     }
     Ok(())
+}
+
+// ─── `find`'s message card (formerly `CurrentView::card` in `search_view.rs`) ───────────────────
+
+impl crate::access::read::CurrentView<'_> {
+    pub fn card(&mut self, id: &str) -> Result<Option<Value>, DataError> {
+        self.card_with(id, false)
+    }
+
+    /// The card built the way it was before D9 (`spaces::authors` for the whole space, filtered to
+    /// this message's authors). Kept as the reference `tests/authors_scale.rs` compares the route's
+    /// card against; no route calls it.
+    pub fn card_reference(&mut self, id: &str) -> Result<Option<Value>, DataError> {
+        self.card_with(id, true)
+    }
+
+    fn card_with(&mut self, id: &str, reference: bool) -> Result<Option<Value>, DataError> {
+        if let Some(card) = self.cards.get(id) {
+            return Ok(Some(card.clone()));
+        }
+        if !self.message(id)? {
+            return Ok(None);
+        }
+        let Some(mut m) = crate::messages::one_in_view(self.conn, self.p, id)? else { return Ok(None) };
+        let cards: Vec<Value> = if reference {
+            let space = m["space_id"].as_str().unwrap_or_default();
+            let whole = crate::access::redact::authors_reference(self.conn, &self.p.account_id, space)
+                .map_err(|_| DataError::Bad("author cards unavailable".into()))?;
+            whole["members"].as_array().cloned().unwrap_or_default()
+        } else {
+            // one message's authors, and only that message's rows (D9; spaces::message_author_cards)
+            crate::access::redact::message_author_cards(self.conn, &self.p.account_id, id)
+                .map_err(|_| DataError::Bad("author cards unavailable".into()))?
+        };
+        m["author_cards"] = json!(
+            cards
+                .iter()
+                .filter(|a| m["authors"].as_array().is_some_and(|ids| ids.contains(&a["id"])))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        let extras: (Option<String>, Option<String>, Option<String>) =
+            self.conn.query_row("SELECT quote,forward_snapshot,poll FROM message WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        for (key, value) in [("quote", extras.0), ("forward_snapshot", extras.1), ("poll", extras.2)] {
+            m[key] = value.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or(Value::Null);
+        }
+        m["poll_tally"] = self
+            .conn
+            .query_row(
+                "SELECT json_object('counts',json(counts),'voters',voters) FROM poll_tally WHERE poll_id=?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+            .unwrap_or(Value::Null);
+        // an early close (D-136), as on post rows
+        m["poll_closed_at"] = self
+            .conn
+            .query_row("SELECT closed_at FROM poll_close WHERE poll_id=?1", [id], |r| r.get::<_, i64>(0))
+            .optional()?
+            .map_or(Value::Null, Value::from);
+        if let Some(reply) = m["reply_to"].as_str().map(str::to_string)
+            && !self.message(&reply)?
+        {
+            m["reply_to"] = Value::Null;
+            m.as_object_mut().unwrap().remove("reply_to_channel_id");
+        }
+        let mut st = self.conn.prepare_cached("SELECT a.id,a.blob_hash,a.thumb_blob_hash,COALESCE(a.filename,'file'),COALESCE(a.mime,'application/octet-stream'),COALESCE(a.size,0),COALESCE(a.alt_text,''),a.is_spoiler
+            FROM item_attachment ia JOIN attachment a ON a.id=ia.attachment_id WHERE ia.owner_type='message' AND ia.owner_id=?1 AND a.blob_hash IS NOT NULL ORDER BY ia.position,a.id")?;
+        m["attachments"] = Value::Array(st.query_map([id], |r| Ok(json!({"id":r.get::<_,String>(0)?,"blob_hash":r.get::<_,Option<String>>(1)?,
+            "thumb_blob_hash":r.get::<_,Option<String>>(2)?,"filename":r.get::<_,Option<String>>(3)?,"mime":r.get::<_,Option<String>>(4)?,
+            "size":r.get::<_,Option<i64>>(5)?,"alt_text":r.get::<_,Option<String>>(6)?,"is_spoiler":r.get::<_,bool>(7)?})))?.collect::<Result<Vec<_>,_>>()?);
+        let mut st = self.conn.prepare_cached("SELECT ms.offset_u16,ms.length_u16,COALESCE((SELECT json_group_array(member_id) FROM
+            (SELECT member_id FROM message_segment_author WHERE message_id=ms.message_id AND idx=ms.idx ORDER BY position)),'[]') FROM message_segment ms WHERE message_id=?1 ORDER BY idx")?;
+        m["segments"] = Value::Array(st.query_map([id], |r| { let authors:String=r.get(2)?; Ok(json!({"offset":r.get::<_,i64>(0)?,"length":r.get::<_,i64>(1)?,"authors":serde_json::from_str::<Value>(&authors).unwrap_or(json!([]))})) })?.collect::<Result<Vec<_>,_>>()?);
+        self.cards.insert(id.to_string(), m.clone());
+        Ok(Some(m))
+    }
 }

@@ -1111,7 +1111,7 @@ account allowed to `invite` (the owner, an admin, or by override) grants the joi
 
 **History before joining** (`history`, D-133): `visibility::visible_message_sql` (and so sync
 fan-out, catch-up and the digest, REST message reads, polls, receipts and author cards) and the
-search view (`search_view`: search hits, context, blobs) also require `visibility::history_sql`: the
+search view (`access::read::CurrentView`, formerly `search_view`: search hits, context, blobs) also require `visibility::history_sql`: the
 message is the account's own, or the account isn't a present member (a guest's channel override
 decides alone), or the server received it (`message.received_at`) at or after the account's
 `space_member.joined_at` — the earliest join received after its latest leave, so a rejoin counts

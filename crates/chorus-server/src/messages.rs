@@ -37,7 +37,7 @@ const COLS: &str = "m.id, m.channel_id, c.space_id, m.account_id, m.occurred_at,
 /// cannot serve a chat the view hides; the channel's own permissions stay the `message_sql()` and
 /// `channel_space` checks they always were.
 fn kept_chat_visible(conn: &Connection, p: &Principal, channel: &str) -> Result<bool, DataError> {
-    crate::search_view::CurrentView::new(conn, p)?.kept_chat_visible(channel)
+    crate::access::read::CurrentView::new(conn, p)?.kept_chat_visible(channel)
 }
 
 fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
@@ -96,7 +96,7 @@ pub fn channels(conn: &Connection, p: &Principal, space: &str) -> Result<Option<
         })?
         .collect::<Result<Vec<_>, _>>()?;
     // a kept chat is not listed to a reader whose current front cannot read it (D-098)
-    let mut view = crate::search_view::CurrentView::new(conn, p)?;
+    let mut view = crate::access::read::CurrentView::new(conn, p)?;
     let mut items = Vec::with_capacity(rows.len());
     for (id, item) in rows {
         if view.kept_chat_visible(&id).unwrap_or(false) {

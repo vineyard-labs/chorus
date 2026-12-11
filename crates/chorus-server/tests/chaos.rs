@@ -1134,7 +1134,7 @@ impl World {
                     let kept_hidden = {
                         let conn = open_ro(&self.server.db(self.server.generation()));
                         let p = chorus_server::api_data::Principal::owner(account);
-                        chorus_server::search_view::CurrentView::new(&conn, &p)
+                        chorus_server::access::read::CurrentView::new(&conn, &p)
                             .ok()
                             .and_then(|mut v| v.kept_chat_visible(&channel).ok())
                             .map(|visible| !visible)

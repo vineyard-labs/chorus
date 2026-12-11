@@ -31,7 +31,7 @@ pub fn can_read(conn: &Connection, account: &str, hash: &str, uploader: &str) ->
     }
     // A retained hash is not a grant after a private-chat/front/permission change.
     let principal = Principal::owner(account);
-    let mut view = crate::search_view::CurrentView::new(conn, &principal)?;
+    let mut view = crate::access::read::CurrentView::new(conn, &principal)?;
     let mut st = conn.prepare_cached(
         "SELECT m.id FROM attachment a JOIN item_attachment ia ON ia.attachment_id=a.id
         AND ia.owner_type='message' JOIN message m ON m.id=ia.owner_id WHERE a.blob_hash=?1 OR a.thumb_blob_hash=?1",

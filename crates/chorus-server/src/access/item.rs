@@ -6,8 +6,10 @@
 //! The chain walk (`access::chain`) and the read compositions (`access::read`) ask these; nothing
 //! else may compare a message's `visibility` or its `received_at` with a join.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+
+use crate::api_data::DataError;
 
 use crate::access::chain::{message_account_sql, message_channel_sql, message_known_sql, message_meta_sql};
 
@@ -132,5 +134,54 @@ pub(crate) fn stored_public(visibility: Option<&str>, purged: bool) -> bool {
         None => !purged,
         Some(s) => serde_json::from_str::<serde_json::Value>(s)
             .is_ok_and(|v| v.get("mode").and_then(serde_json::Value::as_str) == Some("all")),
+    }
+}
+
+// ─── `find`'s item parts (formerly `CurrentView::{cutoff, audience}` in `search_view.rs`) ───────
+
+impl crate::access::read::CurrentView<'_> {
+    /// The chat's `chat_hidden:` cutoff for this reader (clear chat): a message at or before it is
+    /// not found.
+    pub(in crate::access) fn cutoff(&mut self, channel: &str) -> Result<Option<i64>, DataError> {
+        if let Some(cutoff) = self.cutoffs.get(channel) {
+            return Ok(*cutoff);
+        }
+        let cutoff = self.conn.query_row(
+            "SELECT CAST(value AS INTEGER) FROM pref WHERE account_id=?1 AND device_id='' AND key='chat_hidden:'||?2 AND json_type(value) IN ('integer','real')",
+            params![self.p.account_id,channel], |r| r.get(0)).optional()?;
+        self.cutoffs.insert(channel.to_string(), cutoff);
+        Ok(cutoff)
+    }
+    /// Every chat's `chat_hidden:` cutoff for this reader, by channel id: [`Self::cutoff`] for the
+    /// SQL form (`CurrentView::selection`, then `find_message_sql`'s `cutoffs`).
+    pub(in crate::access) fn every_cutoff(&self) -> Result<std::collections::HashMap<String, i64>, DataError> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT substr(key,13),CAST(value AS INTEGER) FROM pref WHERE account_id=?1 AND device_id='' AND substr(key,1,12)='chat_hidden:' AND json_type(value) IN ('integer','real')",
+        )?;
+        Ok(st
+            .query_map([&self.p.account_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<Result<_, _>>()?)
+    }
+    /// `find`'s aside rule on a message's stored audience (`members` against the current front,
+    /// not expanded by subsystems). The view is immutable for one request: parse each distinct
+    /// stored audience once, keeping public and own-account answers separate so identical JSON
+    /// cannot grant foreign asides.
+    pub(in crate::access) fn audience(&mut self, owner: &str, raw: Option<&str>) -> bool {
+        let Some(raw) = raw else { return true };
+        if let Some((public, own)) = self.audiences.get(raw) {
+            return *public || (owner == self.p.account_id && *own);
+        }
+        let v = serde_json::from_str::<Value>(raw).ok();
+        let public = v.as_ref().is_some_and(|v| v["mode"] == "all");
+        let own = match v.as_ref().and_then(|v| v["mode"].as_str()) {
+            Some("all" | "system_only") => true,
+            Some("members") => v
+                .as_ref()
+                .and_then(|v| v["member_ids"].as_array())
+                .is_some_and(|ids| ids.iter().filter_map(Value::as_str).any(|id| self.front.contains(id))),
+            _ => false,
+        };
+        self.audiences.insert(raw.to_string(), (public, own));
+        public || (owner == self.p.account_id && own)
     }
 }

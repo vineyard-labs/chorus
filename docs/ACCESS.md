@@ -538,7 +538,7 @@ stored now**, never by its payload's `channel_id` or `visibility` (r7 Opus 4).
 
 Object-level `can` is not enough where one row names another object. One function,
 `access::redact`, scrubs output rows: a `reply_to` / `forward_of_id` / `reply_to_channel_id` the
-reader may not `fetch` is removed (`messages.rs`, `search_view.rs` today); author cards and avatars
+reader may not `fetch` is removed (`access::redact`: `link_replies`, `CurrentView::card`); author cards and avatars
 for an account with `space.set_sharing.member_names = false` (D-133, `spaces::authors`,
 `author_avatar_visible`); poll voter identities except the reader's own (D-086); pronouns by the
 profile rule (D-147 point 3); on journal rows, `reply_to`/`repost_of` and reaction names (D-154,
@@ -1489,9 +1489,9 @@ shape, which an alias or a wrapper would get past:
 | Pattern | Allowed in |
 | --- | --- |
 | `channel_permission`, `space_permission` in a read; `space_member` with `is_present`/`joined_at`/`role` in a read | `access/`; `project.rs` (writes); `spaces.rs` membership writes; migrations |
-| message `visibility` / `'$.mode'`, `received_at` compared with a join or let-in | `access/item.rs` |
+| message `visibility` / `'$.mode'`, `received_at` compared with a join or let-in; `chat_hidden:` (`find`'s clear-chat cutoff, `CurrentView::cutoff`) | `access/item.rs` |
 | `parent_message_id` walks, `WITH RECURSIVE` over channels | `access/chain.rs`, the reference |
-| `server_chat_policy`, `may_speak`, `Kept::`, `Speakers::`, `chat_exclude:`, `chat_hidden:`, `excluded_on_chain`, `identity_cache` | `access/identity.rs` (formerly `identity_load.rs`), `identity/` (seq writes: `project.rs`; rebuild skip: `backup.rs`) |
+| `server_chat_policy`, `may_speak`, `Kept::`, `Speakers::`, `chat_exclude:`, `excluded_on_chain`, `identity_cache` | `access/identity.rs` (formerly `identity_load.rs`), `access/notify.rs` (a closed chat cancels, a kept chat names its members), `identity/` (seq writes: `project.rs`; rebuild skip: `backup.rs`) |
 | `scope_access` writes | `access/scope.rs` |
 | `restore::allowed`, `subject_mismatch`, `message_subject` | `access/write.rs`, `access/subject.rs`, core |
 | `audience_sql`, `bucket_assignment` in a read | `posts.rs`, `profiles.rs` until slice 4, then `access/journal.rs` |
@@ -1842,7 +1842,7 @@ those the round-2 re-review reopened, which the next table answers: Neon 3 and 4
 | `app/sync.rs` (fan-out, catch-up, `welcome`, `scope`), `visibility.rs`, `digests.rs` | `read::receives` | 1b |
 | `messages.rs`, `api_data.rs`, `api_reads.rs` | `read::message_sql(fetch)`, `channel_sql`, `redact` | 1b |
 | `spaces.rs` (`list`, `accounts_in`, `authors`) | `read::space_sql`, `redact` | 1b |
-| `search.rs`, `search_view.rs` | `read::message_sql(find)`, `redact` | 1b |
+| `search.rs`, `search_view.rs` (moved into `access::read`, stage B) | `read::message_sql(find)`, `redact` | 1b |
 | `blobs.rs` | `blob::can_read` (chat branch `find`; others moved as is) | 1b, 4 |
 | `receipts.rs`, `app/reads.rs`, `app/typing.rs` | `read::channel_sql(live)` | 1b |
 | `activity.rs`, `handover.rs`, `post_alerts.rs` | `notify::may(..., now)`, `notify::payload` | 1b |

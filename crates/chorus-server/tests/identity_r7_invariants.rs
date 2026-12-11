@@ -11,7 +11,8 @@ use chorus_core::op::Op;
 use chorus_core::sync::Digest;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::{
-    api_data::Principal, digests, ingest, messages, oplog, perms, push, receipts, reconcile, search_view, visibility,
+    access::read::CurrentView, api_data::Principal, digests, ingest, messages, oplog, perms, push, receipts, reconcile,
+    visibility,
 };
 use common::identity::{NOW, World};
 use serde_json::{Value, json};
@@ -511,7 +512,7 @@ fn group_b_ancestor_walk_matrix() {
         assert_eq!(reads.is_some(), expect, "{case}: GET /channels/{{T3}}/reads");
 
         // 8. Search CurrentView
-        let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+        let mut view = CurrentView::new(&w.c, &bob_p).unwrap();
         assert_eq!(view.channel_visible(&t3).unwrap(), expect, "{case}: search CurrentView channel_visible");
         assert_eq!(view.message(&m3_id).unwrap(), expect, "{case}: search CurrentView message");
     }
@@ -538,7 +539,7 @@ fn group_b_ancestor_walk_matrix() {
     assert!(chorus_server::access::rights::can(&w.c, &bob, &cur_ch, "view").unwrap(), "32-hop thread keeps view");
     assert!(chorus_server::access::rights::can(&w.c, &bob, &cur_ch, "send").unwrap(), "32-hop thread keeps send");
     assert!(messages::one(&w.c, &bob_p, &cur_msg).unwrap().is_some(), "32-hop message readable via REST");
-    let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+    let mut view = CurrentView::new(&w.c, &bob_p).unwrap();
     assert!(view.message(&cur_msg).unwrap(), "32-hop message readable via search");
     // Bob can send at depth 32
     let reply_id = w.id();
@@ -567,7 +568,7 @@ fn group_b_ancestor_walk_matrix() {
         "32-hop thread inherits root denial"
     );
     assert!(messages::one(&w.c, &bob_p, &cur_msg).unwrap().is_none(), "32-hop message hidden after root denial");
-    let mut view2 = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+    let mut view2 = CurrentView::new(&w.c, &bob_p).unwrap();
     assert!(!view2.message(&cur_msg).unwrap(), "32-hop search hidden after root denial");
 }
 
@@ -1853,7 +1854,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         // Search finds messages in T1 and T2 under soft-deleted M0, while M0 itself is hidden
         for acct in [&a, &b] {
             let p = Principal::owner(acct);
-            let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+            let mut view = CurrentView::new(&w.c, &p).unwrap();
             assert!(!view.message(&m0).unwrap(), "is_dm={is_dm}: soft-deleted M0 itself stays hidden in search");
             assert!(view.message(&m1).unwrap(), "is_dm={is_dm}: M1 in T1 under soft-deleted M0 must be searchable");
             assert!(view.message(&m2_b).unwrap(), "is_dm={is_dm}: M2 in T2 under soft-deleted M0 must be searchable");
@@ -1872,7 +1873,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
             );
             assert_eq!(ccode, "unknown_parent", "denied viewer still holds on open thread");
             let pc = Principal::owner(c);
-            let mut view_c = search_view::CurrentView::new(&w.c, &pc).unwrap();
+            let mut view_c = CurrentView::new(&w.c, &pc).unwrap();
             assert!(!view_c.message(&m2_b).unwrap(), "denied viewer cannot search T2 under soft-deleted M0");
         }
 
@@ -1966,7 +1967,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         }
         for acct in [&a, &b] {
             let p = Principal::owner(acct);
-            let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+            let mut view = CurrentView::new(&w.c, &p).unwrap();
             assert!(!view.message(&m1).unwrap(), "is_dm={is_dm}: erased M0 hides T1 in search");
             assert!(!view.message(&m2_b).unwrap(), "is_dm={is_dm}: erased M0 hides T2 in search");
         }

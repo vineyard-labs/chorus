@@ -812,7 +812,7 @@ fn a28_history_from_before_joining_stays_unreadable_by_every_path() {
     // D-133: with `history` denied, a member reads only messages the server received since its
     // latest join: not through REST, search, files, catch-up, the digest, reactions, threads, poll
     // tallies or read receipts, and it can't act on them either
-    use chorus_server::{api_data::Principal, messages, oplog, receipts, search, search_view};
+    use chorus_server::{access::read::CurrentView, api_data::Principal, messages, oplog, receipts, search};
     let w = World::new();
     let space = w.space(&w.alice);
     let scope = format!("space:{space}");
@@ -877,7 +877,7 @@ fn a28_history_from_before_joining_stays_unreadable_by_every_path() {
     let hits = search::messages(&w.c, &p, &q).unwrap().to_string();
     assert!(!hits.contains("secret") && !hits.contains("old thread") && hits.contains("hello after"), "{hits}");
     assert!(search::message_by_id(&w.c, &p, &old).unwrap().is_none());
-    let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+    let mut view = CurrentView::new(&w.c, &p).unwrap();
     assert!(!view.message(&old).unwrap(), "the old message's file would be readable");
     // catch-up and the digest
     let log = oplog::scope_after(&w.c, &scope, 0, 10_000).unwrap();

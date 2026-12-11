@@ -103,6 +103,8 @@ const RULES: &[Rule] = &[
             MatchKind::FnDef("can_sql"),
             MatchKind::FnDef("can_space_sql"),
             MatchKind::FnDef("is_member"),
+            MatchKind::FnDef("message_sql"),
+            MatchKind::FnDef("channel_visible"),
         ],
         allow: &[
             AllowEntry { file: "crates/chorus-server/src/access/read.rs", reason: "the read answers (§4.1 `read`)" },
@@ -114,32 +116,6 @@ const RULES: &[Rule] = &[
             AllowEntry {
                 file: "crates/chorus-server/src/access/rights.rs",
                 reason: "the permission evaluator (§4.1 `rights`)",
-            },
-        ],
-    },
-    // Each exception names one definition (Astra stage-A review, finding 6): a file excepted for one
-    // name must not define any other read answer, so the deferred search pieces get rules of their own.
-    Rule {
-        name: "message_sql defined outside access/ (one deferred exception: search's front-aware `find` query)",
-        fn_allow: &[],
-        patterns: &[MatchKind::FnDef("message_sql")],
-        allow: &[
-            AllowEntry { file: "crates/chorus-server/src/access/read.rs", reason: "the REST message read rule" },
-            AllowEntry {
-                file: "crates/chorus-server/src/search_view.rs",
-                reason: "`search_view::message_sql`, the front-aware `find` query, until slice 1b stage B moves `CurrentView`",
-            },
-        ],
-    },
-    Rule {
-        name: "channel_visible defined outside access/ (one deferred exception: `CurrentView::channel_visible`)",
-        fn_allow: &[],
-        patterns: &[MatchKind::FnDef("channel_visible")],
-        allow: &[
-            AllowEntry { file: "crates/chorus-server/src/access/read.rs", reason: "the `live` channel read rule" },
-            AllowEntry {
-                file: "crates/chorus-server/src/search_view.rs",
-                reason: "`CurrentView::channel_visible` (`find`), until slice 1b stage B moves `CurrentView`",
             },
         ],
     },
@@ -308,10 +284,6 @@ const RULES: &[Rule] = &[
                 reason: "the read compositions over the item rule (`shared_message_sql`, `message_sql`, the receive rule)",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/search_view.rs",
-                reason: "Slice 1a search message audience & history SQL until Slice 1b/Row 4 `access/`",
-            },
-            AllowEntry {
                 file: "crates/chorus-server/src/posts.rs",
                 reason: "journal `audience_sql` `'$.mode'` filter until Slice 4 `access/journal.rs`",
             },
@@ -416,8 +388,8 @@ const RULES: &[Rule] = &[
                 reason: "ACCESS-0: `DERIVED` lists `identity_cache` as a table the rebuild clears",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/search_view.rs",
-                reason: "clear-chat cutoff `chat_hidden:` pref reader until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/item.rs",
+                reason: "`find`'s clear-chat cutoff (`chat_hidden:`): the one reader, for `CurrentView::cutoff` and `selection`",
             },
             AllowEntry {
                 file: "crates/chorus-core/src/identity/access.rs",
@@ -486,10 +458,6 @@ const RULES: &[Rule] = &[
             AllowEntry {
                 file: "crates/chorus-server/src/search.rs",
                 reason: "message search scope filter until Slice 1b `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/search_view.rs",
-                reason: "`CurrentView` scope filter until Slice 1b `access/`",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/access/redact.rs",
@@ -1139,11 +1107,9 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
             "crates/chorus-server/src/api_rogue_read.rs",
             "pub(crate) fn op_visible_to(c: &C, a: &str, o: &Op) -> bool { true }",
         ),
-        // ... and inside a file excepted for one other definition only (Astra A-6)
-        (
-            "crates/chorus-server/src/search_view.rs",
-            "pub fn message_sql() -> String { String::new() }\npub fn op_visible_to(c: &C, a: &str, o: &Op) -> bool { true }",
-        ),
+        // ... and `find`'s query back in a module of its own (stage B moved `search_view.rs` into
+        // `access::read`, and Astra A-6's one-name exceptions went with it)
+        ("crates/chorus-server/src/search_view.rs", "pub fn message_sql() -> String { String::new() }"),
         // A fourth copy of "member of the space" inside files the wider `space_member` rule allows.
         (
             "crates/chorus-server/src/spaces.rs",
