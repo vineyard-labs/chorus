@@ -981,35 +981,31 @@ fn withheld_sender(conn: &Connection, author: &str) -> anyhow::Result<(Value, St
 
 type Sender = (Value, String, AuthorCard);
 
-/// The sender a notification for each recipient of `o` carries: [`sender_parts`], unless `shared`
-/// is a shared space whose author withholds its member names and the recipient is not that author,
-/// in which case [`withheld_sender`]. One rule for both clocks: `queue` asks at enqueue and
-/// `process_due` asks again at delivery, so a share withdrawn (or turned on) in between is honoured
-/// and a queued row never delivers a member's name or avatar after sharing ended (review r4 high 5).
+/// The sender a notification for each recipient of `o` carries: [`sender_parts`], unless D-133
+/// withholds the author's member names from that recipient (`access::redact::SenderNames`, the
+/// access rule), in which case [`withheld_sender`]. One rule for both clocks: `queue` asks at
+/// enqueue and `process_due` asks again at delivery, so a share withdrawn (or turned on) in between
+/// is honoured and a queued row never delivers a member's name or avatar after sharing ended (review
+/// r4 high 5). This type only renders.
 ///
 /// Each variant, and the sharing row, is read at most once per op: `queue` runs inside `ingest`, so
 /// a message to many recipients costs what one costs (1a review r4 low 1; SPEC §9).
 struct ShownSender<'o> {
     o: &'o Op,
-    shared: Option<&'o str>,
-    names_hidden: Option<bool>,
+    names: crate::access::redact::SenderNames<'o>,
     named: Option<Sender>,
     withheld: Option<Sender>,
 }
 
 impl<'o> ShownSender<'o> {
-    fn new(o: &'o Op, shared: Option<&'o str>) -> Self {
-        Self { o, shared, names_hidden: None, named: None, withheld: None }
+    /// `space` and its `kind` as they are now.
+    fn new(o: &'o Op, space: Option<&'o str>, kind: Option<&str>) -> Self {
+        let names = crate::access::redact::SenderNames::new(o.account_id.as_deref(), space, kind);
+        Self { o, names, named: None, withheld: None }
     }
 
     fn for_recipient(&mut self, conn: &Connection, recipient: &str) -> anyhow::Result<Sender> {
-        let withhold = match (self.shared, self.o.account_id.as_deref()) {
-            (Some(space), Some(author)) if author != recipient => match self.names_hidden {
-                Some(hidden) => hidden,
-                None => *self.names_hidden.insert(crate::access::redact::names_hidden(conn, author, space)?),
-            },
-            _ => false,
-        };
+        let withhold = self.names.withheld_from(conn, recipient)?;
         let slot = if withhold { &mut self.withheld } else { &mut self.named };
         if let Some(sender) = slot {
             return Ok(sender.clone());
@@ -1037,14 +1033,13 @@ fn queue(
     let p = &o.payload;
     let channel_id = p.get("channel_id").and_then(Value::as_str).unwrap_or_default();
     // D-133: an author account withholding its member names in this shared space is shown to
-    // other accounts as the system only: its name and avatar, never a member's
-    let shared = (meta.space_kind.as_deref() == Some("shared")).then_some(meta.space_id.as_deref()).flatten();
+    // other accounts as the system only: its name and avatar, never a member's (`ShownSender`)
     let own_text = p.get("text").and_then(Value::as_str).unwrap_or_default();
     // a forward says only what its forwarder wrote; the forwarded words (its snapshot) are the
     // original's, which the recipient may not be able to see
     let own_text = if o.kind == "message.forward" && own_text.trim().is_empty() { FORWARDED } else { own_text };
     let text: String = own_text.chars().take(280).collect();
-    let mut senders = ShownSender::new(o, shared);
+    let mut senders = ShownSender::new(o, meta.space_id.as_deref(), meta.space_kind.as_deref());
     for (recipient, kind) in why {
         let policy = policies.of(conn, chains, &recipient, channel_id)?;
         let kept = match &policy.kept {
@@ -1210,8 +1205,9 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
                     .optional()?,
                 None => None,
             };
-            let shared = space.as_deref().filter(|_| kind_now.flatten().as_deref() == Some("shared"));
-            let (sender, who, card) = ShownSender::new(&op, shared).for_recipient(conn, &recipient)?;
+            let kind_now = kind_now.flatten();
+            let (sender, who, card) =
+                ShownSender::new(&op, space.as_deref(), kind_now.as_deref()).for_recipient(conn, &recipient)?;
             let meta = load_channel_meta(conn, channel)?;
             let (title, chat) = chat_visual(conn, &meta, channel, &recipient, op.account_id.as_deref(), &who, &card)?;
             if p.get("sender") != Some(&sender) || p.get("title").and_then(Value::as_str) != Some(title.as_str()) {

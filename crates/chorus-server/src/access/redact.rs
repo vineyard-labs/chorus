@@ -35,6 +35,38 @@ pub fn names_hidden(conn: &Connection, account: &str, space: &str) -> rusqlite::
     .query_row([space, account], |r| r.get(0))
 }
 
+/// D-133 for the sender of one op's notifications: whether a recipient is shown the author's member
+/// names (and avatar), or only the account. Withheld from every account but the author's own when
+/// the op is in a **shared** space where the author withholds its member names ([`names_hidden`]).
+/// `activity::ShownSender` asks it once per recipient, at enqueue and again at delivery, and renders
+/// the sender it answers for; the sharing row is read at most once per op, so a message to many
+/// recipients costs what one costs (1a review r4 low 1; SPEC §9).
+pub(crate) struct SenderNames<'o> {
+    author: Option<&'o str>,
+    /// The op's space, when it is a shared one.
+    shared: Option<&'o str>,
+    hidden: Option<bool>,
+}
+
+impl<'o> SenderNames<'o> {
+    /// `space` and its `kind` as they are now (`kind` `None`: no such space).
+    pub(crate) fn new(author: Option<&'o str>, space: Option<&'o str>, kind: Option<&str>) -> Self {
+        Self { author, shared: space.filter(|_| kind == Some("shared")), hidden: None }
+    }
+
+    /// Whether `recipient` is shown only the account, not the author's members.
+    pub(crate) fn withheld_from(&mut self, conn: &Connection, recipient: &str) -> rusqlite::Result<bool> {
+        let (Some(space), Some(author)) = (self.shared, self.author) else { return Ok(false) };
+        if author == recipient {
+            return Ok(false);
+        }
+        match self.hidden {
+            Some(hidden) => Ok(hidden),
+            None => Ok(*self.hidden.insert(names_hidden(conn, author, space)?)),
+        }
+    }
+}
+
 /// Author cards for a space the reader (`?2`) is in: its accounts, and the members of *other*
 /// accounts who wrote a message the reader can see (public, in a channel it may view), or whom a
 /// private chat the reader may view is kept to (D-098: the chat is titled before anyone writes;
