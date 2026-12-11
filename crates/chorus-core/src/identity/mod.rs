@@ -35,6 +35,10 @@ pub const DEFAULT_LIMIT: u8 = 8;
 /// supplies the template's values and this name.
 pub const CONTAINS_RELTYPE: &str = "contains";
 
+/// `identity_cache.version` (§3.4): the shape of [`Config`] a cached copy follows, bumped whenever
+/// that shape changes. 1: D-521's three-valued `RelType.exclusive` (it was a bool).
+pub const CONFIG_VERSION: i64 = 1;
+
 // ─── §1.2 inputs ─────────────────────────────────────────────────────────────
 
 /// Everything the resolver reads about one account: structure only, all plain (ENCRYPTION §2).
@@ -592,9 +596,10 @@ pub struct RelType {
     /// Paths may use any number of this type's edges (§5.3 step 5).
     #[serde(default)]
     pub transitive: bool,
-    /// An unexpanded endpoint is claimed by at most one live row of this type (§5.3 step 2).
+    /// An unexpanded endpoint is claimed by at most one live row of this type (§5.3 step 2): every
+    /// end, or only the ends of one role (D-521).
     #[serde(default)]
-    pub exclusive: bool,
+    pub exclusive: Exclusive,
     #[serde(default)]
     pub priority: i32,
     #[serde(default)]
@@ -602,6 +607,15 @@ pub struct RelType {
 }
 
 impl RelType {
+    /// D-521: `exclusive` names a role only on a directional type, whose ends are `from`/`to`.
+    pub fn exclusive_valid(&self) -> bool {
+        match self.exclusive {
+            Exclusive::Off | Exclusive::All => true,
+            Exclusive::Role(EndRole::Peer) => false,
+            Exclusive::Role(_) => self.directional && !self.is_symmetric,
+        }
+    }
+
     /// The shipped `Contains` template (§5.4): what the `member_subsystem:` pref means before the
     /// migration writes the type row (§3.6). Values equal today's behaviour.
     pub fn contains() -> RelType {
@@ -612,7 +626,9 @@ impl RelType {
             directional: true,
             reciprocal: false,
             transitive: true,
-            exclusive: true,
+            // D-521: one subsystem group per subsystem member, while any number of members may
+            // contain the same group (a dual's halves share theirs, §5.4.1).
+            exclusive: Exclusive::Role(EndRole::From),
             priority: 0,
             effects: Effects {
                 see: Some(Directed::BACK),
@@ -636,6 +652,66 @@ pub enum EndRole {
     From,
     To,
     Peer,
+}
+
+/// §5.1/§5.3 step 2: which of a type's ends a live row claims. `false`/`true` on the wire are
+/// `Off`/`All` (today's meaning: every end); a role string (`"from"` or `"to"`) claims only that
+/// role's ends (D-521). `"all"` and null are accepted as `true` and `false`. A role belongs on a
+/// directional type ([`RelType::exclusive_valid`]); on any other type no end has that role, so it
+/// claims nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Exclusive {
+    #[default]
+    Off,
+    All,
+    Role(EndRole),
+}
+
+impl Exclusive {
+    /// Whether a row of this type claims (and is tested on) the ends of `role`.
+    pub fn claims(self, role: EndRole) -> bool {
+        match self {
+            Exclusive::Off => false,
+            Exclusive::All => true,
+            Exclusive::Role(r) => r == role,
+        }
+    }
+
+    pub fn is_on(self) -> bool {
+        self != Exclusive::Off
+    }
+}
+
+impl Serialize for Exclusive {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Exclusive::Off => s.serialize_bool(false),
+            Exclusive::All => s.serialize_bool(true),
+            Exclusive::Role(EndRole::From) => s.serialize_str("from"),
+            Exclusive::Role(EndRole::To) => s.serialize_str("to"),
+            Exclusive::Role(EndRole::Peer) => s.serialize_str("peer"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Exclusive {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::Null | Value::Bool(false) => Ok(Exclusive::Off),
+            Value::Bool(true) => Ok(Exclusive::All),
+            Value::String(s) => match s.as_str() {
+                "all" => Ok(Exclusive::All),
+                "from" => Ok(Exclusive::Role(EndRole::From)),
+                "to" => Ok(Exclusive::Role(EndRole::To)),
+                other => Err(serde::de::Error::custom(format!(
+                    "exclusive must be false, true, \"from\" or \"to\", not \"{other}\""
+                ))),
+            },
+            other => {
+                Err(serde::de::Error::custom(format!("exclusive must be false, true, \"from\" or \"to\", not {other}")))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
