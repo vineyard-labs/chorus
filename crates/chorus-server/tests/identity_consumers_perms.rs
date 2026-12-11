@@ -106,7 +106,7 @@ fn two_containers_of_one_group_each_include_its_parts_d521() {
     let wren = w.member(&a, "Wren");
     w.group_member(&a, &group, &ivy);
     w.group_member(&a, &group, &wren);
-    let mut inside = vec![ivy.clone(), wren.clone()];
+    let mut inside = [ivy.clone(), wren.clone()];
     inside.sort();
 
     for (container, other) in [(&foxglove, &san_tiago), (&san_tiago, &foxglove)] {
