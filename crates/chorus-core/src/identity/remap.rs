@@ -521,8 +521,7 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
     }
     // `notify_member:` rules fall back to the heir while it has none of its own (§4.4).
     for (member, count) in inputs.notify_rules.iter().filter(|(_, n)| **n > 0) {
-        let before: BTreeSet<String> =
-            sort::set(lineage::resolve(&cfg.lineage, member, 0, at, Reading::Current).ids);
+        let before: BTreeSet<String> = sort::set(lineage::resolve(&cfg.lineage, member, 0, at, Reading::Current).ids);
         for (heir, via) in reach(&after.lineage, &remap.id, std::slice::from_ref(member), at) {
             if heir == *member || before.contains(&heir) || inputs.notify_rules.get(&heir).is_some_and(|n| *n > 0) {
                 continue;
