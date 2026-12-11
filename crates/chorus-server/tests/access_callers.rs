@@ -1,7 +1,8 @@
-//! The caller matrix (`docs/ACCESS.md` §6.5, D-443), slice 1b stage A: every read surface that
-//! moved onto `access::read` is driven by one closure over one world, for an owner, a member, a
-//! guest and an outsider, and must give the answer the world's labels say — and the same answer as
-//! `access::read` itself. A row drives the production surface (the handler, the relay, the live
+//! The caller matrix (`docs/ACCESS.md` §6.5, D-443), slice 1b stages A and B: every read surface that
+//! moved onto `access::read`, and every notify, redact, blob, scope and space surface stage B moved
+//! into `access/`, is driven by one closure over one world, for an owner, a member, a guest and an
+//! outsider, and must give the answer the world's labels say — and, for channels, the same answer
+//! as `access::read` itself. An export holds what its account wrote, whatever it can read. A row drives the production surface (the handler, the relay, the live
 //! fan-out) and asserts what it returns or sends, so a caller that stops applying its check fails
 //! its own row (Astra stage-A review, finding 5). A source scan keys coverage to the production
 //! function: every `(file, fn)` outside `access/` that names something from `access::read` has a
@@ -12,9 +13,9 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use chorus_server::access::read;
+use chorus_server::access::{blob, export, notify, read, redact, scope};
 use chorus_server::api_data::Principal;
-use chorus_server::{app, messages, notifier, oplog, receipts, search};
+use chorus_server::{activity, app, ingest, messages, notifier, oplog, receipts, search, spaces};
 use common::identity::{NOW, World};
 use common::source_scan::{block_end, collect_rs_files, is_ident, keyword_at, lex, starts_with_at, test_module_ranges};
 use serde_json::json;
@@ -80,9 +81,27 @@ fn world() -> Fixture {
     let m_t_aside = w.say(&alice, &space, &t_aside, &[&a_member], "under the aside");
     let m_closed = w.say(&alice, &space, &closed, &[&a_member], "closed door");
     let m_bob = w.say(&bob, &space, &open, &[&b_member], "bob here");
+    // Each message carries a file its author uploaded (`blob::can_read`).
+    for m in [&m_open, &aside, &m_t_open, &m_t_aside, &m_closed, &m_bob] {
+        let author: String = w.c.query_row("SELECT account_id FROM message WHERE id = ?1", [m], |r| r.get(0)).unwrap();
+        w.c.execute(
+            "INSERT INTO attachment(id, account_id, blob_hash, created_at) VALUES ('att-' || ?1, ?2, 'hash-' || ?1, 0)",
+            [m, &author],
+        )
+        .unwrap();
+        w.c.execute(
+            "INSERT INTO item_attachment(owner_type, owner_id, attachment_id, position) VALUES ('message', ?1, 'att-' || ?1, 0)",
+            [m],
+        )
+        .unwrap();
+    }
     // Every viewer shares typing with other accounts and has two live devices, so the relay's
-    // own checks are what decide who a typing frame reaches.
+    // own checks are what decide who a typing frame reaches; and every viewer asks to hear every
+    // message of every channel, so the notification rule is what decides who is notified.
     for account in [&alice, &bob, &carol, &dave] {
+        for ch in [&open, &closed, &t_open, &t_aside] {
+            w.pref(account, &format!("notify_channel:{ch}"), json!("all"));
+        }
         w.pref(account, "share_typing", json!(true));
         for d in ["a", "b"] {
             w.c.execute(
@@ -174,6 +193,31 @@ fn notification_listed(f: &Fixture, v: &str, m: &str) -> bool {
     listed
 }
 
+/// Whether `activity::on_op` queues a notification of the message's send for the viewer (every
+/// viewer asks for every message). Its author is never notified of their own message, and reads it,
+/// so an author counts as notified. The queued rows are removed again.
+fn notified(f: &Fixture, v: &str, m: &str) -> bool {
+    let send = send_of(&f.w.c, m);
+    if send.account_id.as_deref() == Some(v) {
+        return true;
+    }
+    activity::on_op(&f.w.c, &send, NOW).unwrap();
+    let queued: bool =
+        f.w.c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM notification WHERE recipient_account_id = ?1 AND source_op_id = ?2)",
+                [v, send.id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+    f.w.c.execute("DELETE FROM notification WHERE source_op_id = ?1", [&send.id]).unwrap();
+    queued
+}
+
+fn author_of(f: &Fixture, m: &str) -> String {
+    f.w.c.query_row("SELECT account_id FROM message WHERE id = ?1", [m], |r| r.get(0)).unwrap()
+}
+
 type Row = fn(&Fixture, &str, &str) -> bool;
 
 /// One row per channel read surface: (caller file, caller fn, surface, closure(fixture, viewer,
@@ -228,6 +272,57 @@ const MESSAGE_ROWS: &[(&str, &str, &str, Row)] = &[
     ("search.rs", "message_by_id", "GET /search/messages/{id}: the message's card", |f, v, m| {
         search::message_by_id(&f.w.c, &Principal::owner(v), m).unwrap().is_some()
     }),
+    ("activity.rs", "on_op", "a message notification is queued for the viewer", notified),
+    ("activity.rs", "queue", "the same queue, over the fan-out's one chain cache", notified),
+    ("access/notify.rs", "may", "a due message notification is still delivered", |f, v, m| {
+        let p = json!({"message_id": m, "channel_id": channel_of(f, m)});
+        !matches!(notify::may(&f.w.c, v, "message", &p, NOW).unwrap(), notify::Delivery::Cancel)
+    }),
+    (
+        "access/redact.rs",
+        "message_author_cards",
+        "the cards of the message's authors (an author has its own)",
+        |f, v, m| author_of(f, m) == v || !redact::message_author_cards(&f.w.c, v, m).unwrap().is_empty(),
+    ),
+    ("access/blob.rs", "can_read", "GET /blobs/{hash}: the message's attachment", |f, v, m| {
+        blob::can_read(&f.w.c, v, &format!("hash-{m}"), &author_of(f, m)).unwrap()
+    }),
+];
+
+/// The space's own surfaces: (caller file, caller fn, surface, closure(fixture, viewer), the answer
+/// for the owner, the member, the guest and the outsider).
+type SpaceRow = fn(&Fixture, &str) -> bool;
+
+fn listed(f: &Fixture, v: &str) -> Option<serde_json::Value> {
+    spaces::list(&f.w.c, v).unwrap()["items"].as_array().unwrap().iter().find(|s| s["id"] == f.space.as_str()).cloned()
+}
+
+const SPACE_ROWS: &[(&str, &str, &str, SpaceRow, [bool; 4])] = &[
+    ("spaces.rs", "list", "GET /spaces: the space is listed", |f, v| listed(f, v).is_some(), [true, true, true, false]),
+    (
+        "spaces.rs",
+        "list",
+        "GET /spaces: its member list (a guest gets the name only)",
+        |f, v| listed(f, v).is_some_and(|s| s["guest"] == false && !s["accounts"].as_array().unwrap().is_empty()),
+        [true, true, false, false],
+    ),
+    (
+        "access/scope.rs",
+        "refresh",
+        "the space's scope, asked again",
+        |f, v| {
+            scope::refresh(&f.w.c, v, &f.space).unwrap();
+            ingest::can_access(&f.w.c, v, &format!("space:{}", f.space)).unwrap()
+        },
+        [true, true, true, false],
+    ),
+    (
+        "access/redact.rs",
+        "authors",
+        "GET /spaces/{id}/authors answers",
+        |f, v| redact::authors(&f.w.c, v, &f.space).is_ok(),
+        [true, true, true, false],
+    ),
 ];
 
 /// Whether searching for a message's own text finds it (`search::messages`: `CurrentView::selection`
@@ -242,16 +337,6 @@ fn search_hit(f: &Fixture, v: &str, m: &str) -> bool {
 /// `(file, fn)` call sites that ask `access::read` and are driven elsewhere, with the test that
 /// drives them.
 const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
-    (
-        "activity.rs",
-        "on_op",
-        "notification fan-out's chain cache: `fanout_agreement::fanout_recipients_equal_sync_recipients_over_generated_worlds` (stage B moves it to `access::notify`)",
-    ),
-    (
-        "activity.rs",
-        "queue",
-        "the same cache, threaded through: `fanout_agreement::on_op_resolves_at_most_once_per_recipient`",
-    ),
     (
         "app/paged.rs",
         "handoff",
@@ -328,11 +413,6 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "a receipt's message: `app::reads::tests::live_read_receipts_respect_ancestor_visibility`, `ancestry_invariants`",
     ),
     (
-        "spaces.rs",
-        "list",
-        "a guest gets the space's name, never its members: `authors_scale::guest_cannot_see_space_member_list_via_accounts_in`",
-    ),
-    (
         "visibility.rs",
         "referenced_message_accessible",
         "the write side (stage C, `access::write`): `access_differential`, `access_damaged::reg_o_hidden_vs_unknown_oracle`",
@@ -383,6 +463,36 @@ fn every_read_surface_gives_every_viewer_the_labelled_answer() {
     assert!(wrong.is_empty(), "read surfaces disagree with the world:\n{}", wrong.join("\n"));
 }
 
+#[test]
+fn every_space_surface_gives_every_viewer_the_labelled_answer() {
+    let f = world();
+    let mut wrong = Vec::new();
+    for (vi, viewer) in f.viewers.iter().enumerate() {
+        for (file, func, surface, row, want) in SPACE_ROWS {
+            let got = row(&f, viewer);
+            if got != want[vi] {
+                wrong.push(format!("viewer {vi}: {file}::{func} {surface} = {got}, label {}", want[vi]));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "space surfaces disagree with the world:\n{}", wrong.join("\n"));
+}
+
+/// `access::export::op_ids` (`export::set`): an account's export is the ops it wrote, never one it
+/// only reads, and every one it wrote, whatever it may read now.
+#[test]
+fn an_export_holds_what_its_account_wrote_and_nothing_else() {
+    let f = world();
+    for viewer in &f.viewers {
+        let ids: BTreeSet<String> = export::op_ids(&f.w.c, viewer).unwrap().into_iter().collect();
+        for (name, m, _) in &f.messages {
+            let send = send_of(&f.w.c, m);
+            let wrote = send.account_id.as_deref() == Some(viewer.as_str());
+            assert_eq!(ids.contains(&send.id), wrote, "{name}'s send in the export of {viewer}");
+        }
+    }
+}
+
 /// The matrix fails a caller that drops its check (Astra A-5): the same surfaces with the check
 /// taken out (a channel page of every row, typing to anyone holding the scope, a fan-out to every
 /// device) each give some viewer an answer the labels forbid, and the matrix names that row.
@@ -399,6 +509,9 @@ fn a_caller_that_drops_its_check_fails_its_row() {
             ids.contains(&m.to_owned())
         }),
         ("app/sync.rs", "fan_out", "a fan-out to every device holding the scope", |_, _, _| true),
+        ("activity.rs", "on_op", "a notification to every account holding the scope", |f, v, _| {
+            ingest::can_access(&f.w.c, v, &format!("space:{}", f.space)).unwrap()
+        }),
     ];
     let wrong = disagreements(&f, dropped_channel, dropped_message);
     for (file, func, ..) in dropped_channel.iter().chain(dropped_message) {
@@ -586,6 +699,9 @@ fn every_read_call_site_has_a_row() {
     let sites = read_call_sites();
     let mut known: BTreeSet<(&str, &str)> = BTreeSet::new();
     for (file, func, ..) in CHANNEL_ROWS.iter().chain(MESSAGE_ROWS) {
+        known.insert((file, func));
+    }
+    for (file, func, ..) in SPACE_ROWS {
         known.insert((file, func));
     }
     for (file, func, why) in COVERED_ELSEWHERE {

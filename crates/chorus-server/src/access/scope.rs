@@ -30,7 +30,7 @@ pub const ERASE_ACCOUNT_SQL: &str = "DELETE FROM scope_access WHERE account_id =
 /// Keep a guest's scope in step with its overrides: an account that isn't in the space has the
 /// space's scope exactly while some channel of it has an account override allowing it `view`
 /// (and not denying it). Members and the owner are left alone ([`grant`]/[`revoke`] from `project::space_access`).
-/// Formerly `access::scope::refresh`.
+/// Formerly `perms::refresh_guest`.
 pub fn refresh(conn: &Connection, account: &str, space: &str) -> rusqlite::Result<()> {
     if is_member(conn, account, space)? {
         return Ok(());
