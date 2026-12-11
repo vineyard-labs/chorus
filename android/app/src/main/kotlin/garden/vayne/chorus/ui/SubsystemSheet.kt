@@ -56,11 +56,13 @@ internal fun SubsystemSheet(chorus: Chorus, model: Model, member: Member, onDism
             } })
         }) else ({ DrawerButton("Done", onDismiss) })) {
         if (group == null) {
-            val existing = Subsystems.unlinkedGroups(model)
+            // every subsystem group; one someone already is reads "Shared with Foxglove" (D-521)
+            val existing = Subsystems.subsystemGroups(model)
             if (existing.isNotEmpty()) {
                 SectionLabel("Existing")
                 FormCard {
-                    existing.forEachIndexed { i, g ->
+                    existing.forEachIndexed { i, (g, holders) ->
+                        val others = holders.filter { it.id != member.id }
                         if (i > 0) FormDivider()
                         val count = model.membership[g.id].orEmpty().count { id -> id != member.id && model.member(id)?.archived == false }
                         Row(Modifier.fillMaxWidth().clickable(enabled = !busy) {
@@ -70,7 +72,8 @@ internal fun SubsystemSheet(chorus: Chorus, model: Model, member: Member, onDism
                             GroupTile(g, 36.dp)
                             Column(Modifier.weight(1f)) {
                                 Text(model.groupPath(g), color = p.ink, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("$count ${if (count == 1) "member" else "members"}", color = p.ink3, fontSize = 12.sp)
+                                val shared = if (others.isEmpty()) "" else " · Shared with ${Subsystems.nameList(others)}"
+                                Text("$count ${if (count == 1) "member" else "members"}$shared", color = p.ink3, fontSize = 12.sp)
                             }
                         }
                     }

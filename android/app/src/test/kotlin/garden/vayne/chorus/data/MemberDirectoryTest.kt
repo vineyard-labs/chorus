@@ -52,4 +52,20 @@ class MemberDirectoryTest {
         assertEquals("group.add_member", MemberDirectory.membershipOp(false))
         assertEquals("group.remove_member", MemberDirectory.membershipOp(true))
     }
+
+    @Test fun aSharedGroupKeepsOutEveryHolderAndRefusesALoopThroughAnyD521() {
+        // fox and san both contain d (ivy inside); ash contains a (juniper inside); juniper contains j
+        fun shared(j: Set<String>) = Model(listOf(member("fox"), member("san"), member("ivy"), member("ash"), member("juniper"), member("rue")),
+            listOf(Group("d", "Shared", "subsystem", null, null), Group("a", "Ash", "subsystem", null, null), Group("j", "Juniper", "subsystem", null, null)),
+            mapOf("d" to setOf("ivy"), "a" to setOf("juniper"), "j" to j), emptyList(), null, emptyList(),
+            accountPrefs = AccountPrefs(memberSubsystems = mapOf("fox" to "d", "san" to "d", "ash" to "a", "juniper" to "j")))
+        val free = shared(setOf("rue"))
+        val list = MemberDirectory.candidates(free, free.group("d")!!, "acc")
+        assertFalse(list.any { it.member.id == "fox" || it.member.id == "san" })
+        assertEquals("ivy", list.first().member.id)
+        assertTrue(list.none { it.loops })
+        // san is now inside juniper (inside ash): putting ash or juniper inside d would put san inside themselves
+        val looped = shared(setOf("rue", "san"))
+        assertEquals(listOf("ash", "juniper"), MemberDirectory.candidates(looped, looped.group("d")!!, "acc").filter { it.loops }.map { it.member.id }.sorted())
+    }
 }

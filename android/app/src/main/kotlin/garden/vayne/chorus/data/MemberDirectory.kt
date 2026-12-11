@@ -50,14 +50,16 @@ object MemberDirectory {
 
     /**
      * This account's active members who could be in [group], those already in it first. A
-     * subsystem's own member can't be inside it, nor can anyone the subsystem is already inside.
+     * subsystem's own members (every one that contains it, D-521) can't be inside it, nor can
+     * anyone any of them is already inside.
      */
     fun candidates(model: Model, group: Group, accountId: String?): List<Candidate> {
         val inside = model.membership[group.id].orEmpty()
-        val owner = Subsystems.memberOf(model, group.id)
+        val owners = Subsystems.holders(model, group.id)
+        val owner = owners.map { it.id }.toSet()
         return MemberOrdering.eligible(model.members, accountId, false)
-            .filter { it.id != owner?.id }
-            .map { m -> Candidate(m, m.id in inside, m.id !in inside && owner != null && Subsystems.wouldLoop(model, owner.id, m.id)) }
+            .filter { it.id !in owner }
+            .map { m -> Candidate(m, m.id in inside, m.id !in inside && owners.any { o -> Subsystems.wouldLoop(model, o.id, m.id) }) }
             .sortedBy { !it.inside }
     }
 

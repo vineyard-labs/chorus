@@ -233,7 +233,8 @@ internal fun switchSubjects(model: Model, query: String, accountId: String, pins
     val own = model.active.filter { it.createdByAccountId == null || it.createdByAccountId == accountId }
     val members = own.map { Subject("member", it.id, it.shownName, it.color, it.glyph, it.avatarBlob) to
         listOfNotNull(it.name, it.displayName, it.pronouns, *it.sigils.toTypedArray()).joinToString(" ") }
-    val groups = model.groups.filter { it.isSubsystem && Subsystems.memberOf(model, it.id) == null }
+    // a subsystem group is offered as a unit only while no live member contains it (D-521)
+    val groups = model.groups.filter { it.isSubsystem && Subsystems.holders(model, it.id).isEmpty() }
         .map { Subject("group", it.id, it.name, it.color ?: "#A09184", "◌") to it.name }
     val states = model.states.map { Subject("state", it.id, it.name, it.color ?: "#A39E92", it.icon ?: "?") to it.name }
     val rank = { s: Subject -> pins.indexOf(s.id).takeIf { it >= 0 } ?: (1_000 + recents.indexOf(s.id).let { if (it < 0) 10_000 else it }) }

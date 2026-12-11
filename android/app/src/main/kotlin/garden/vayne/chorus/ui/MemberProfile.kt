@@ -369,11 +369,12 @@ private fun ProfileDetails(member: Member, model: Model, spans: List<FrontSpan>,
         val audience = model.profileDetails.visibility[member.id] ?: "private"
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             for (group in groups) {
-                // a subsystem that is a member reads as being inside them, and opens their profile
-                val holder = Subsystems.memberOf(model, group.id)?.takeIf { it.id != member.id }
-                if (holder != null) ProfileChip("Part of ${holder.shownName}", R.drawable.ic_layers,
+                // a subsystem that is a member reads as being inside them, and opens their profile;
+                // a group several members contain gives one chip each (D-521)
+                val holders = Subsystems.holders(model, group.id).filter { it.id != member.id }
+                for (holder in holders) ProfileChip("Part of ${holder.shownName}", R.drawable.ic_layers,
                     onClick = onOpenProfile?.let { open -> { open(holder.id) } })
-                else ProfileChip(group.name, if (group.isSubsystem) R.drawable.ic_layers else R.drawable.ic_members)
+                if (holders.isEmpty()) ProfileChip(group.name, if (group.isSubsystem) R.drawable.ic_layers else R.drawable.ic_members)
             }
             ProfileChip(ProfilePresentation.audienceLine(audience, model.isPerson),
                 if (audience == "server") R.drawable.ic_globe else R.drawable.ic_lock)

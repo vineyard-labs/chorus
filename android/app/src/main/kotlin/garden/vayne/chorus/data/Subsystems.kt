@@ -25,14 +25,23 @@ object Subsystems {
     fun groupOf(model: Model, memberId: String): Group? =
         model.accountPrefs.memberSubsystems[memberId]?.let(model::group)?.takeIf { it.isSubsystem }
 
-    /** The member who is subsystem [groupId], if any. */
-    fun memberOf(model: Model, groupId: String): Member? = model.accountPrefs.memberSubsystems.entries
-        .firstOrNull { it.value == groupId }?.key?.let(model::member)?.takeIf { !it.archived && groupOf(model, it.id) != null }
+    /** Every live member who is subsystem [groupId], in the members' own order (D-521: any number of
+     * members may contain one subsystem group, e.g. a dual's halves sharing theirs). */
+    fun holders(model: Model, groupId: String): List<Member> {
+        if (model.group(groupId)?.isSubsystem != true) return emptyList()
+        val ids = model.accountPrefs.memberSubsystems.filterValues { it == groupId }.keys
+        return if (ids.isEmpty()) emptyList() else MemberOrdering.ordered(model.active.filter { it.id in ids })
+    }
 
-    /** Subsystem groups no member is yet, which [memberId] could become. */
-    fun unlinkedGroups(model: Model): List<Group> {
-        val linked = model.accountPrefs.memberSubsystems.filterKeys { model.member(it)?.archived == false }.values.toSet()
-        return model.groups.filter { it.isSubsystem && it.id !in linked }
+    /** Every subsystem group, each with the live members who already are it (D-521: linking one that
+     * is held shares it, "Shared with Foxglove"). */
+    fun subsystemGroups(model: Model): List<Pair<Group, List<Member>>> =
+        model.groups.filter { it.isSubsystem }.map { it to holders(model, it.id) }
+
+    /** "Foxglove", "Foxglove and San Tiago", "Ash, Foxglove and San Tiago": shown names, in order. */
+    fun nameList(members: List<Member>): String {
+        val n = members.map { it.shownName }
+        return if (n.size < 2) n.firstOrNull().orEmpty() else n.dropLast(1).joinToString(", ") + " and " + n.last()
     }
 
     /** Active members directly inside [memberId] (their group's members), never themselves. */
@@ -116,7 +125,8 @@ object Subsystems {
             ids += model.membership[id].orEmpty()
             model.groups.filter { it.parentId == id && it.isSubsystem }.forEach { queue.add(it.id) }
         }
-        val self = memberOf(model, groupId)?.id
-        return model.active.filter { it.id in ids && it.id != self }
+        // D-521: a group fronting as a unit leaves out every live member who contains it
+        val holders = holders(model, groupId).map { it.id }.toSet()
+        return model.active.filter { it.id in ids && it.id !in holders }
     }
 }
