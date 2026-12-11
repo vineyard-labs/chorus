@@ -1025,7 +1025,11 @@ fn classified(kind: &str) -> Option<Touch> {
 
         // everything else, kind by kind
         // (E2a: stage 1's key records change no identity configuration and no chat)
-        "key.root"
+        // (I3a: `Config.lineage` does not read the remap rows yet; I3f fills it from
+        // `remap::load` and moves these two to `Config`)
+        "remap.create"
+        | "remap.reverse"
+        | "key.root"
         | "key.wrap"
         | "key.device"
         | "key.recovery"
