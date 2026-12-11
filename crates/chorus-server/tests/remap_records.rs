@@ -120,7 +120,7 @@ fn a_remap_projects_its_rows_and_the_account_needs_ident2_once() {
     assert_eq!(server.remaps.len(), 2);
     assert!(!server.remaps[0].reversed, "the re-apply won");
     assert_eq!(server.remaps[0].companion_ids.len(), 1);
-    assert_eq!(lineage::resolve(&server, &wren, 50, 150, lineage::Reading::Record).ids, [fern.clone()]);
+    assert_eq!(lineage::resolve(&server, &wren, 50, 150, lineage::Reading::Record).ids, std::slice::from_ref(&fern));
 
     // A rebuild derives the same rows and the same needs from the log.
     let before = (
