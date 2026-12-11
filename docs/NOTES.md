@@ -353,14 +353,14 @@ resource costs and versioned enrollment remain open.
   internally tagged enums and `flatten` (use `tagged!`); with `#[serde(remote = "Self")]` call
   `<T as Deserialize>::deserialize`, not `T::deserialize`. `wasm-opt`, `opt-level = "s"` and fat
   LTO don't help gzip size. The core `editor` feature is enabled by `chorus-ffi` only.
-- **The identity resolver does not fit the web core's budget yet** (I3p, 2026-12-12). At 79ed89a1
-  the wasm is 472.5 KB gz of D-108's 500; the lineage readers add 7.6 KB, but anything that takes an
-  `identity::Config` from JSON adds ~25 KB for the parse alone and ~35 KB more for stages 2-3 and
-  the preview (540 KB gz with `remapPreview`). So `chorus-wasm` exports `remapPreview` only with its
-  `remap-preview` feature (off); the web test skips the preview cases without it. Turning it on (or
-  D1a's device `Config` builder and `identity_shown`, which pull the same code) needs the budget
-  decided first. Measure with `cargo build -p chorus-wasm --target wasm32-unknown-unknown --profile
-  wasm [--features remap-preview]`, `wasm-bindgen`, then gzip -9 of `chorus_wasm_bg.wasm`.
+- **The identity resolver costs the web core ~60 KB gz** (I3p, 2026-12-12). At 79ed89a1 the wasm
+  was 472.5 KB gz; the lineage readers add 7.6 KB, and anything that takes an `identity::Config`
+  from JSON adds ~25 KB for the parse alone and ~35 KB more for stages 2-3 and the preview: 540 KB
+  gz with `remapPreview`. That passed D-108's 500 KB, so the owner raised the budget to 560 KB
+  (D-524) and the preview ships in the one core. ~20 KB of headroom is left: D1a's device `Config`
+  builder shares this code, but a new large dependency needs measuring first. Measure with
+  `cargo build -p chorus-wasm --target wasm32-unknown-unknown --profile wasm`, `wasm-bindgen`, then
+  gzip -9 of `chorus_wasm_bg.wasm` (the gate's bundle line reads the same bytes after `npm run build`).
 - UniFFI: an error field named `message` clashes with `Throwable.message` (call it `reason`);
   `uniffi.toml` sets `disable_java_cleaner` for minSdk 29; `cargo ndk` needs `--lib`; the host
   bindgen must use the same profile as its DLL.

@@ -14,9 +14,3 @@ crate-type = ["cdylib", "rlib"]
 chorus-core = { path = "../chorus-core", features = ["editor"] }
 serde_json = "1"
 wasm-bindgen = "0.2.128"
-
-[features]
-# `remapPreview` (IDENTITY §4.6): the identity resolver and its `Config` input cost ~60 KB gz, which
-# takes the web core past D-108's 500 KB gz budget (472 KB at 79ed89a1, 540 KB with it). Off until
-# that budget is decided (I3p report); the core, UniFFI and the fixtures carry the preview already.
-remap-preview = []

@@ -119,14 +119,8 @@ export const core = {
   /** The same for a screen of records in one call, one answer per item. */
   lineageResolveMany: (rows: Json, items: { id: string; written_at?: number }[], at: number, reading: LineageReading): Heirs[] =>
     JSON.parse(wasm.lineageResolveMany(JSON.stringify(rows), JSON.stringify(items), at, reading)),
-  /** Whether this wasm build carries `remapPreview` (the `remap-preview` feature, D-108's budget). */
-  hasRemapPreview: (): boolean => typeof (wasm as unknown as Record<string, unknown>).remapPreview === 'function',
   /** What a remap would change, before anything is written (IDENTITY §4.6; core `remap::preview`). */
-  remapPreview: (input: Json): Json => {
-    const f = (wasm as unknown as Record<string, unknown>).remapPreview;
-    if (typeof f !== 'function') throw new Error('remapPreview is not in this core build (remap-preview feature)');
-    return JSON.parse((f as (json: string) => string)(JSON.stringify(input)));
-  },
+  remapPreview: (input: Json): Json => JSON.parse(wasm.remapPreview(JSON.stringify(input))),
   feedParse: (q: string): Json => JSON.parse(wasm.feedParse(q)),
   /** Who the speaker chip shows before anyone picks (SPEC §5.2, D-074). */
   defaultSpeaker: (context: SpeakerContext): string[] => JSON.parse(wasm.defaultSpeaker(JSON.stringify(context))),

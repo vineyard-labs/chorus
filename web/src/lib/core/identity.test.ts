@@ -46,10 +46,7 @@ describe('identity call cases through the actual wasm bridge', () => {
           throw new Error(`Unsupported identity call: ${c.call}`);
       }
     };
-    it(`${file}: ${c.name}`, (ctx) => {
-      // The preview is behind the wasm `remap-preview` feature until D-108's budget allows it
-      // (crates/chorus-wasm/Cargo.toml): a default build skips these cases, a feature build runs them.
-      if (c.call === 'remap_preview' && !core.hasRemapPreview()) ctx.skip();
+    it(`${file}: ${c.name}`, () => {
       expect(run()).toEqual(c.expect);
     });
   }
