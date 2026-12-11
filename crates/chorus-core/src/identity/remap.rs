@@ -30,6 +30,7 @@ use super::expand::{self, RowView};
 use super::lineage::{self, Counts, Handles, Lineage, Past, Reading, Remap, RemapMode, RemapScope};
 use super::{CONTAINS_RELTYPE, Config, EndKind, EndRole, Member, Moment, Reason, Settle};
 use crate::front::SubjectType;
+use crate::sort;
 
 /// What the preview needs that `Config` does not hold (§4.6). Every map is keyed by member id.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,8 +190,9 @@ pub struct HandleChoice {
     pub choice: Handles,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+/// Internally tagged by `kind`, through [`crate::tagged!`] (serde's own `tag` costs wasm, NOTES).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum Conflict {
     /// An applied remap of the account that touches the same members (§4.11: both apply, in order).
     Overlap { remap: String, members: Vec<String> },
@@ -203,6 +205,8 @@ pub enum Conflict {
     /// A local remap's member another container also holds (D-521): "Also inside San Tiago".
     AlsoInside { entry: String, member: String, container: String },
 }
+
+crate::tagged!(Conflict, "kind");
 
 /// D-270, only with `until_at`: what Record keeps and what Current gives back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -266,7 +270,7 @@ fn member_changes(cfg: &Config, remap: &Remap) -> Vec<MemberChange> {
     let mut created: BTreeSet<&str> = BTreeSet::new();
     // A `from` member that is also a heir of this remap (a swap, A → B with B → A) goes on as that
     // heir, so it is never archived.
-    let heirs: BTreeSet<&String> = remap.entries.iter().flat_map(|e| &e.to).collect();
+    let heirs: BTreeSet<&String> = sort::set(remap.entries.iter().flat_map(|e| &e.to));
     remap
         .entries
         .iter()
@@ -371,8 +375,8 @@ impl Diff<'_> {
         before: &[(String, String)],
         after: &[(String, String)],
     ) -> (Vec<String>, Vec<String>) {
-        let had: BTreeSet<&str> = before.iter().map(|(h, _)| h.as_str()).collect();
-        let has: BTreeSet<&str> = after.iter().map(|(h, _)| h.as_str()).collect();
+        let had: BTreeSet<&str> = sort::set(before.iter().map(|(h, _)| h.as_str()));
+        let has: BTreeSet<&str> = sort::set(after.iter().map(|(h, _)| h.as_str()));
         for (heir, via) in after.iter().filter(|(h, _)| !had.contains(h.as_str())) {
             self.gains.push(Gain { heir: heir.clone(), what, id: id.to_string(), via: via.clone(), count: None });
         }
@@ -456,8 +460,8 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
     // Relation rows, Contains first among them, through stage 3's own rows.
     let (rows_before, _) = expand::row_views(cfg, at);
     let (rows_after, aside_after) = expand::row_views(&after, at);
-    let after_by_id: BTreeMap<&str, &RowView> = rows_after.iter().map(|r| (r.id.as_str(), r)).collect();
-    let before_ids: BTreeSet<&str> = rows_before.iter().map(|r| r.id.as_str()).collect();
+    let after_by_id: BTreeMap<&str, &RowView> = sort::map(rows_after.iter().map(|r| (r.id.as_str(), r)));
+    let before_ids: BTreeSet<&str> = sort::set(rows_before.iter().map(|r| r.id.as_str()));
     for row in &rows_before {
         let what = if is_contains(cfg, &row.type_id) { What::Contains } else { What::Relation };
         let had = row_members(row, &cfg.lineage, &remap.id, at);
@@ -470,7 +474,7 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
             Some(now) => {
                 if ends_before_ok {
                     let has: BTreeSet<String> =
-                        row_members(now, &after.lineage, &remap.id, at).into_iter().map(|(h, _)| h).collect();
+                        sort::set(row_members(now, &after.lineage, &remap.id, at).into_iter().map(|(h, _)| h));
                     let gone = had.iter().map(|(h, _)| h.clone()).filter(|h| !has.contains(h)).collect();
                     dangling.push(Dangling { what, id: row.id.clone(), members: gone, fate: Fate::Inactive });
                 }
@@ -518,7 +522,7 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
     // `notify_member:` rules fall back to the heir while it has none of its own (§4.4).
     for (member, count) in inputs.notify_rules.iter().filter(|(_, n)| **n > 0) {
         let before: BTreeSet<String> =
-            lineage::resolve(&cfg.lineage, member, 0, at, Reading::Current).ids.into_iter().collect();
+            sort::set(lineage::resolve(&cfg.lineage, member, 0, at, Reading::Current).ids);
         for (heir, via) in reach(&after.lineage, &remap.id, std::slice::from_ref(member), at) {
             if heir == *member || before.contains(&heir) || inputs.notify_rules.get(&heir).is_some_and(|n| *n > 0) {
                 continue;
@@ -527,18 +531,18 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
         }
     }
     let Diff { mut gains, mut losses, .. } = diff;
-    gains.sort_by(|a, b| (a.what, &a.id, &a.heir, &a.via).cmp(&(b.what, &b.id, &b.heir, &b.via)));
-    losses.sort_by(|a, b| (a.what, &a.id, &a.member).cmp(&(b.what, &b.id, &b.member)));
-    dangling.sort_by(|a, b| (a.what, &a.id).cmp(&(b.what, &b.id)));
+    sort::by(&mut gains, |a, b| (a.what, &a.id, &a.heir, &a.via).cmp(&(b.what, &b.id, &b.heir, &b.via)));
+    sort::by(&mut losses, |a, b| (a.what, &a.id, &a.member).cmp(&(b.what, &b.id, &b.member)));
+    sort::by(&mut dangling, |a, b| (a.what, &a.id).cmp(&(b.what, &b.id)));
 
     // Conflicts: overlapping applied remaps, a full scope that misses members, rows (above), and
     // a local remap's members another container also holds.
-    let touched: BTreeSet<&String> = remap.entries.iter().flat_map(|e| e.from.iter().chain(&e.to)).collect();
+    let touched: BTreeSet<&String> = sort::set(remap.entries.iter().flat_map(|e| e.from.iter().chain(&e.to)));
     let mut overlaps: Vec<&Remap> = cfg.lineage.remaps.iter().filter(|r| !r.reversed && r.id != remap.id).collect();
-    overlaps.sort_by(|a, b| (a.effective_at, a.hlc, &a.id).cmp(&(b.effective_at, b.hlc, &b.id)));
+    sort::by(&mut overlaps, |a, b| (a.effective_at, a.hlc, &a.id).cmp(&(b.effective_at, b.hlc, &b.id)));
     let mut head: Vec<Conflict> = Vec::new();
     for r in overlaps {
-        let theirs: BTreeSet<&String> = r.entries.iter().flat_map(|e| e.from.iter().chain(&e.to)).collect();
+        let theirs: BTreeSet<&String> = sort::set(r.entries.iter().flat_map(|e| e.from.iter().chain(&e.to)));
         let members: Vec<String> = touched.intersection(&theirs).map(|x| (*x).clone()).collect();
         if !members.is_empty() {
             head.push(Conflict::Overlap { remap: r.id.clone(), members });
@@ -551,7 +555,7 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
             head.push(Conflict::Missing { members });
         }
     }
-    conflicts.sort_by(|a, b| relation_of(a).cmp(relation_of(b)));
+    sort::by(&mut conflicts, |a, b| relation_of(a).cmp(relation_of(b)));
     head.append(&mut conflicts);
     let mut conflicts = head;
     if remap.scope == RemapScope::Local
@@ -568,15 +572,15 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
 
     // From-members fronting now: followers see the change at their next reveal (§4.8).
     let now = super::resolve(cfg, m);
-    let present: BTreeSet<&str> = now
-        .presence
-        .value()
-        .access
-        .values()
-        .flatten()
-        .filter(|p| p.subject_type == SubjectType::Member)
-        .map(|p| p.subject_id.as_str())
-        .collect();
+    let present: BTreeSet<&str> = sort::set(
+        now.presence
+            .value()
+            .access
+            .values()
+            .flatten()
+            .filter(|p| p.subject_type == SubjectType::Member)
+            .map(|p| p.subject_id.as_str()),
+    );
     let mut fronting: Vec<String> = Vec::new();
     for x in remap.entries.iter().flat_map(|e| &e.from) {
         if present.contains(x.as_str()) && !fronting.contains(x) {
@@ -653,15 +657,11 @@ fn also_inside(cfg: &Config, rows: &[RowView], root: &str, remap: &Remap) -> Vec
 
 /// §4.9: the heirs this remap gives that several existing members now read as.
 fn converging(cfg: &Config, after: &Lineage, remap: &Remap, inputs: &Inputs, at: i64) -> Vec<Converging> {
-    let heirs: BTreeSet<&String> = remap
-        .entries
-        .iter()
-        .flat_map(|e| match e.mode {
-            RemapMode::Recreated | RemapMode::Replaced => e.to.iter().collect::<Vec<_>>(),
-            RemapMode::Shared => e.from.iter().chain(&e.to).collect(),
-            RemapMode::Dormant | RemapMode::Unknown | RemapMode::Ended => Vec::new(),
-        })
-        .collect();
+    let heirs: BTreeSet<&String> = sort::set(remap.entries.iter().flat_map(|e| match e.mode {
+        RemapMode::Recreated | RemapMode::Replaced => e.to.iter().collect::<Vec<_>>(),
+        RemapMode::Shared => e.from.iter().chain(&e.to).collect(),
+        RemapMode::Dormant | RemapMode::Unknown | RemapMode::Ended => Vec::new(),
+    }));
     let mut by_heir: BTreeMap<&String, BTreeSet<&String>> = BTreeMap::new();
     for id in cfg.members.keys() {
         for h in lineage::resolve(after, id, 0, at, Reading::Current).ids {

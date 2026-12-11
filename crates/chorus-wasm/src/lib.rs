@@ -177,7 +177,9 @@ pub fn lineage_resolve_many(rows_json: &str, items_json: &str, at: f64, reading:
 }
 
 /// IDENTITY §4.6: what a remap would change, before anything is written
-/// (see `chorus_core::api::remap_preview`).
+/// (see `chorus_core::api::remap_preview`). Behind the `remap-preview` feature until D-108's wasm
+/// budget allows it (Cargo.toml).
+#[cfg(feature = "remap-preview")]
 #[wasm_bindgen(js_name = remapPreview)]
 pub fn remap_preview(input_json: &str) -> Result<String, JsError> {
     wrap(api::remap_preview(input_json))
