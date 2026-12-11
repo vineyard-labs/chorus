@@ -70,6 +70,16 @@ export interface SpeakerContext {
   members: string[];
 }
 
+/** IDENTITY §4.2: `record` is whose a record is (honours `past`), `current` who this is now. */
+export type LineageReading = 'record' | 'current';
+/** IDENTITY §1.3/§4.2 (core `lineage::Heirs`). `recorded_as` is set when the id reads as anyone else. */
+export interface Heirs {
+  ids: string[];
+  recorded_as: string | null;
+  ended: boolean;
+  why: { lineage: { remap: string; entry: string; from: string } }[];
+}
+
 let ready: Promise<void> | null = null;
 
 /** Load the wasm module once. In Node tests pass the bytes. */
@@ -102,6 +112,21 @@ export const core = {
   /** The #tags of Notes messages and the chips over them, most used first (D-132, D-091). */
   noteTags: (messages: { text: string; entities: Entity[] }[]): { tags: string[][]; chips: { tag: string; count: number }[] } =>
     JSON.parse(wasm.noteTags(JSON.stringify(messages))),
+  /** What a recorded member id reads as (IDENTITY §4.2). `rows`: the account's remaps, `{remaps}`
+   *  until slice I3a's projected rows replace it. */
+  lineageResolve: (rows: Json, id: string, writtenAt: number, at: number, reading: LineageReading): Heirs =>
+    JSON.parse(wasm.lineageResolve(JSON.stringify(rows), id, writtenAt, at, reading)),
+  /** The same for a screen of records in one call, one answer per item. */
+  lineageResolveMany: (rows: Json, items: { id: string; written_at?: number }[], at: number, reading: LineageReading): Heirs[] =>
+    JSON.parse(wasm.lineageResolveMany(JSON.stringify(rows), JSON.stringify(items), at, reading)),
+  /** Whether this wasm build carries `remapPreview` (the `remap-preview` feature, D-108's budget). */
+  hasRemapPreview: (): boolean => typeof (wasm as unknown as Record<string, unknown>).remapPreview === 'function',
+  /** What a remap would change, before anything is written (IDENTITY §4.6; core `remap::preview`). */
+  remapPreview: (input: Json): Json => {
+    const f = (wasm as unknown as Record<string, unknown>).remapPreview;
+    if (typeof f !== 'function') throw new Error('remapPreview is not in this core build (remap-preview feature)');
+    return JSON.parse((f as (json: string) => string)(JSON.stringify(input)));
+  },
   feedParse: (q: string): Json => JSON.parse(wasm.feedParse(q)),
   /** Who the speaker chip shows before anyone picks (SPEC §5.2, D-074). */
   defaultSpeaker: (context: SpeakerContext): string[] => JSON.parse(wasm.defaultSpeaker(JSON.stringify(context))),
