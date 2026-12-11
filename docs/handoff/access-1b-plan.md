@@ -154,7 +154,9 @@ baseline + 5 %** measured the same way, not on the absolute budgets alone.
     (reverted). The paged catch-up (`app/paged.rs::visible`/`handoff`) stays covered by `sync_e2e`
     (named there), not driven by a row.
   Gate: `F:\DunBuild\revisit-scratch\access-1b-a-fix-gate.log`, report `F:\DunBuild\revisit-scratch\access-1b-a-fix-report.md`.
-- [~] **Stage B — PAUSED 2026-11-28 by the orchestrator** (tip `bbd07fb9`, no gate run for stage B yet).
+- [x] **Stage B — complete 2026-12-11** (Claude Opus 5.5; tip `3309136f` + docs; report
+  `F:\DunBuild\revisit-scratch\access-1b-b-report.md`). Its history: paused 2026-11-28 by the orchestrator at
+  `bbd07fb9`; Hydrogen landed blob (`233cd617`) on 2026-12-08 without a report; finished as below.
   Done, each with its targeted tests green (`access_differential` green, no drift added):
   - `a9e68bf2` **identity**: `identity_load.rs` moved whole to `access/identity.rs`; one entry
     `identity::policy(conn, account, channel, now)` (+ `policy_walked(.., walk, now)` for fan-out);
@@ -194,4 +196,35 @@ baseline + 5 %** measured the same way, not on the absolute budgets alone.
   `access/identity.rs` for the identity patterns; one gate to
   `F:\DunBuild\revisit-scratch\access-1b-b-gate.log` (holder `access-1b-b`), no benches; report
   `F:\DunBuild\revisit-scratch\access-1b-b-report.md`.
+  **Finished 2026-12-11:**
+  - `233cd617` **blob** (Hydrogen): `blobs::{can_read, holds}` moved verbatim to `access/blob.rs`. The
+    redact set above plus blob's tests ran on it green (the one parallel-run failure,
+    `a_page_of_uploads_in_flight_does_not_reset_the_sweep`, is on the timing list and passed alone);
+    no fix-forward was needed.
+  - `c2b3b03e` merge-review Low 1 (a stale `search_view.rs` comment).
+  - `6b08f474` **CurrentView**: `search_view.rs` is gone. `CurrentView` and `find_message_sql` (was
+    `search_view::message_sql`) are in `access::read`; `cutoff`, `audience`, `every_cutoff` (the one
+    `chat_hidden:` reader) in `access::item`; `card` in `access::redact`; `kept_chat_rule` in
+    `access::identity`. `message_sql`/`channel_visible` joined the definitions rule. `GET
+    /search/messages/{id}` goes through `search::message_by_id`.
+  - `bff065b6` merge-review Low 2: `ShownSender`'s D-133 question is `access::redact::SenderNames`;
+    the rendering stays in `activity.rs`.
+  - **handover**: nothing to move (no access question in `handover_waits`/`handovers_after_front`;
+    delivery is `notify::may`; `post_alerts::still_deliverable` is the journal rule, slice 4).
+  - `3309136f` **caller matrix**: rows for `on_op`/`queue`, `notify::may`, `message_author_cards`,
+    `blob::can_read`, `SPACE_ROWS` (`spaces::list` and its roster, `scope::refresh`, `authors`), an
+    export test; `COVERED_ELSEWHERE` lost `on_op`, `queue`, `spaces::list` and gained
+    `messages::kept_chat_visible`.
+  - ACCESS.md §6.5 already named `access/identity.rs`; `chat_hidden:` moved to the item row.
+  - Gate `access-1b-b-gate.log`: `✓ verify passed`, exit 0 (`-Changed fe684d4d`, 2271 tests, 0 failed;
+    an earlier run was cut off by the session ending, `access-1b-b-gate-interrupted.log`). Native
+    Linux (`access-1b-b-linux.log`): ALL LINUX CHECKS PASSED, chorus-server 1083 passed / 0 failed.
+  - **Benches, quiet (gate lock held), `access-1b-b-bench.log`:** every number within baseline + 5 %
+    and every budget assert passed: fan-out d32/d0 0.403–0.420 / 0.270–0.293 ms/op (baseline
+    0.394–0.456 / 0.271–0.313); sync 0.080–0.082 ms/op; REST page mean 3.90 ms (3.75, +4.0 %);
+    identity-cache gap shapes all at or under baseline ranges, 8 cache hits/op kept; ingest 2 465 ops/s,
+    slowest window 2 052 (2 072 / 1 574, the ≥ 2 000 assert now passes); rebuild 42.4 s (65.3);
+    load seed 31.7 s (39.7), cold p95 9 894 ms (11 262), a 530 ms (524, +1.1 %), b 307 ms (300,
+    +2.3 %), c 30 ms (35.4), e 3 228 ms (3 656), total 82 s (94). This also is the quiet re-measure
+    stage A asked for (its rebuild 80.9 s was the noisy machine).
 - [ ] Stage C (`write::judge`, finding-6 parity) after stage B.

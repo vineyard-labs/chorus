@@ -5036,8 +5036,9 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   `one`, `list`, `readable_by` and polls get it in one place; the roster release (`roster_for`) is in
   `access::redact`; the r4-high-1 absent-parent text is `access::state::Closed::ParentUnknown`, worded
   by `perms::closed_denial` (the sealed `WriteDenial` stays in `perms` until stage C). The notification
-  sender (`activity::ShownSender`) stays in `activity.rs`: it is payload rendering, and its one access
-  question, `access::redact::names_hidden`, is already the choke point.
+  sender (`activity::ShownSender`) stays in `activity.rs`: it is payload rendering. (Stage B moved its
+  whole access question, shared space + not the author + `names_hidden`, into
+  `access::redact::SenderNames`.)
 - **A poll's parent message reads by the REST device rule *and* r12 #4.** `polls::readable` asks
   `access::read::device_message_sql` (Astra A-4) and, for the author's own message, also
   `access::read::channel_visible` (ACCESS-1a r12 #4, Wave 11 Hydrogen F4). REST keeps D-453's own-row
@@ -5047,3 +5048,17 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   next rebuild fails on `account.sealed_at`. Use `db::apply_bare(conn, name, sql)` per migration
   (`db::migrate_to` does). And never assert that a named migration is `MIGRATIONS.last()`: find its
   position.
+
+## ACCESS-1b stage B: notify, export, redact, scope, blob and `find` in `access/` (2026-12-11)
+
+- **`find` is `access::read::CurrentView`.** `search_view.rs` is gone: the view and search's SQL filter
+  (`read::find_message_sql`) are in `access::read`, the clear-chat cutoff and the audience parse in
+  `access::item` (`every_cutoff` is the one `chat_hidden:` reader), the search card in
+  `access::redact`, the D-097/D-098 kept-chat predicate in `access::identity`. A struct defined in
+  `read.rs` with `impl` blocks in `item.rs` and `redact.rs`; its fields are `pub(in crate::access)`.
+- **`find` is not `fetch` for a `members` aside.** `find` (search, its cards, blob reads) shows a
+  `members` aside only while one of its listed members is in the reader's *current* front (D-114),
+  even to its own author; `fetch` (`messages::one`) shows an author its own aside always. A test world
+  with no front sees the two disagree; `tests/access_callers.rs` puts Ash in front for that reason.
+- **Rows for surfaces inside `access/`** are keyed to their `access/` file: the call-site scan only
+  tracks `access::read` callers outside `access/`, and its stale check exempts `access/` rows.
