@@ -39,7 +39,8 @@ A case with `call` is JSON in, JSON out through the `chorus_core::api` function 
   `rows` is `{"remaps": [...]}`, each remap with its entries nested (`identity::lineage::Lineage`);
   I3a's projected rows replace it when that slice merges (`api::lineage_rows`). `reading` is
   `record` or `current`.
-- `lineage_resolve_many`: `{rows, items: [{id, written_at}], at, reading}` → one answer per item.
+- `lineage_resolve_many`: `{rows, items: [{id, written_at?}], at, reading}` → one answer per item.
+  `written_at` is optional and defaults to 0, a record from before every remap (`Current` ignores it).
 - `remap_preview`: `{config, at, presence, chats, inputs, remap}` → the preview
   (`identity::remap::Preview`): `settled`, `rounds`, `members`, `gains`, `losses`, `dangling`,
   `converging`, `handles`, `conflicts`, `bounded`, `fronting`, `past_switches`, `export_first`.

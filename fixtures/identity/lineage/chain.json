@@ -230,7 +230,7 @@
     },
     {
       "name": "many records in one call",
-      "why": "the same fold per item, in order",
+      "why": "the same fold per item, in order; an item without written_at reads as written at 0, before every remap",
       "call": "lineage_resolve_many",
       "input": {
         "rows": {
@@ -292,6 +292,9 @@
           },
           {
             "id": "x"
+          },
+          {
+            "id": "a"
           }
         ],
         "at": 300,
@@ -352,6 +355,29 @@
           "recorded_as": null,
           "ended": false,
           "why": []
+        },
+        {
+          "ids": [
+            "c"
+          ],
+          "recorded_as": "a",
+          "ended": false,
+          "why": [
+            {
+              "lineage": {
+                "remap": "r1",
+                "entry": "e1",
+                "from": "a"
+              }
+            },
+            {
+              "lineage": {
+                "remap": "r2",
+                "entry": "e2",
+                "from": "b"
+              }
+            }
+          ]
         }
       ]
     },
