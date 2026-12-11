@@ -47,7 +47,14 @@ export function expandFront<T extends Entry>(p: Projection, accountId: string, e
   const subsystems = new Map(groups(p).filter((g) => g.kind === 'subsystem').map((g) => [g.id, g]));
   const inGroup = membership(p);
   const people = new Map(members(p).filter((m) => !m.deleted && !m.archived).map((m) => [m.id, m]));
-  const holderOf = new Map([...links].filter(([m, g]) => people.has(m) && subsystems.has(g)).map(([m, g]) => [g, m]));
+  // D-521: any number of members may contain one subsystem group; a group fronting as a unit
+  // leaves every live one of them out.
+  const holdersOf = new Map<string, Set<string>>();
+  for (const [m, g] of links) {
+    if (!people.has(m) || !subsystems.has(g)) continue;
+    if (!holdersOf.has(g)) holdersOf.set(g, new Set());
+    holdersOf.get(g)!.add(m);
+  }
   const groupMembers = (groupId: string): string[] => {
     const ids = new Set<string>();
     const seen = new Set<string>();
@@ -59,7 +66,7 @@ export function expandFront<T extends Entry>(p: Projection, accountId: string, e
       for (const m of inGroup.get(id) ?? []) ids.add(m);
       for (const g of subsystems.values()) if (g.parent_id === id) queue.push(g.id);
     }
-    return [...ids].filter((id) => people.has(id) && id !== holderOf.get(groupId));
+    return [...ids].filter((id) => people.has(id) && !holdersOf.get(groupId)?.has(id));
   };
   const out: Entry[] = [...entries];
   const present = new Set(entries.filter((e) => e.subject_type === 'member').map((e) => e.subject_id));

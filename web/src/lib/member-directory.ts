@@ -65,16 +65,18 @@ export function groupLine(count: number, visibility: unknown, bucketNames: Map<s
   return `${n} · ${isPrivate(a, new Set(bucketNames.keys())) ? 'only our system' : `${audienceLabel(a, bucketNames).toLowerCase()} can see it`}`;
 }
 
-/** The member who is subsystem [groupId], if any. */
-export function subsystemOwner(p: Projection, accountId: string, groupId: string): MemberRow | undefined {
-  const links = memberSubsystems(p, accountId);
-  const subsystems = new Set(groups(p).filter((g) => g.kind === 'subsystem').map((g) => g.id));
-  for (const [memberId, gid] of links) {
-    if (gid !== groupId || !subsystems.has(gid)) continue;
-    const m = members(p).find((x) => x.id === memberId);
-    if (m && !m.deleted && !m.archived) return m;
-  }
-  return undefined;
+/** Every live member who is subsystem [groupId], in the members' own order (D-521: any number of
+ *  members may contain one subsystem group, e.g. a dual's halves sharing theirs). */
+export function subsystemOwners(p: Projection, accountId: string, groupId: string): MemberRow[] {
+  if (!groups(p).some((g) => g.id === groupId && g.kind === 'subsystem')) return [];
+  const ids = new Set([...memberSubsystems(p, accountId)].filter(([, gid]) => gid === groupId).map(([memberId]) => memberId));
+  return ids.size ? orderedMembers(members(p).filter((m) => ids.has(m.id) && !m.deleted && !m.archived)) : [];
+}
+
+/** "Foxglove", "Foxglove and San Tiago", "Ash, Foxglove and San Tiago": shown names, in order. */
+export function nameList(list: MemberRow[]): string {
+  const n = list.map((m) => m.display_name ?? m.name);
+  return n.length < 2 ? (n[0] ?? '') : `${n.slice(0, -1).join(', ')} and ${n[n.length - 1]}`;
 }
 
 /** The live subsystem group [memberId] is, if any. */
@@ -109,13 +111,15 @@ export function wouldLoop(p: Projection, accountId: string, memberId: string, ca
 export interface Candidate { member: MemberRow; inside: boolean; loops: boolean }
 
 /** This account's active members who could be in [group], those already in it first. A subsystem's
- *  own member can't be inside it, nor can anyone the subsystem is already inside. */
+ *  own members (every one that contains it, D-521) can't be inside it, nor can anyone any of them
+ *  is already inside. */
 export function candidates(p: Projection, accountId: string, group: GroupRow): Candidate[] {
   const inside = membership(p).get(group.id) ?? new Set<string>();
-  const owner = subsystemOwner(p, accountId, group.id);
+  const owners = subsystemOwners(p, accountId, group.id);
+  const owner = new Set(owners.map((m) => m.id));
   return eligible(p, accountId, false)
-    .filter((m) => m.id !== owner?.id)
-    .map((member) => ({ member, inside: inside.has(member.id), loops: !inside.has(member.id) && !!owner && wouldLoop(p, accountId, owner.id, member.id) }))
+    .filter((m) => !owner.has(m.id))
+    .map((member) => ({ member, inside: inside.has(member.id), loops: !inside.has(member.id) && owners.some((o) => wouldLoop(p, accountId, o.id, member.id)) }))
     .sort((a, b) => Number(b.inside) - Number(a.inside));
 }
 
