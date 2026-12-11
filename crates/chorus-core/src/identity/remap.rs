@@ -656,16 +656,22 @@ fn also_inside(cfg: &Config, rows: &[RowView], root: &str, remap: &Remap) -> Vec
 
 /// §4.9: the heirs this remap gives that several existing members now read as.
 fn converging(cfg: &Config, after: &Lineage, remap: &Remap, inputs: &Inputs, at: i64) -> Vec<Converging> {
-    let heirs: BTreeSet<&String> = sort::set(remap.entries.iter().flat_map(|e| match e.mode {
-        RemapMode::Recreated | RemapMode::Replaced => e.to.iter().collect::<Vec<_>>(),
-        RemapMode::Shared => e.from.iter().chain(&e.to).collect(),
-        RemapMode::Dormant | RemapMode::Unknown | RemapMode::Ended => Vec::new(),
-    }));
+    // Every id this remap makes something read as, asked of lineage itself (D-443), so a dormant
+    // member another member already reads as is a heir here as it is in the fold.
+    // Each heir keeps the counts of the last entry that names it.
+    let mut heirs: BTreeMap<String, Counts> = BTreeMap::new();
+    for e in &remap.entries {
+        for x in &e.from {
+            for h in lineage::heirs(e, x) {
+                heirs.insert(h, e.counts);
+            }
+        }
+    }
     let mut by_heir: BTreeMap<&String, BTreeSet<&String>> = BTreeMap::new();
     for id in cfg.members.keys() {
         for h in lineage::resolve(after, id, 0, at, Reading::Current).ids {
-            if let Some(heir) = heirs.get(&h) {
-                by_heir.entry(*heir).or_default().insert(id);
+            if let Some((heir, _)) = heirs.get_key_value(&h) {
+                by_heir.entry(heir).or_default().insert(id);
             }
         }
     }
@@ -673,7 +679,7 @@ fn converging(cfg: &Config, after: &Lineage, remap: &Remap, inputs: &Inputs, at:
         .into_iter()
         .filter(|(_, from)| from.len() >= 2)
         .map(|(heir, from)| {
-            let counts = remap.entries.iter().rev().find(|e| e.to.contains(heir)).map_or(Counts::Split, |e| e.counts);
+            let counts = heirs[heir];
             Converging {
                 heir: heir.clone(),
                 polls: from.iter().map(|x| inputs.polls.get(*x).copied().unwrap_or(0)).sum(),

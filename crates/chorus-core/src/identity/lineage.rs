@@ -156,8 +156,9 @@ fn applicable(r: &Remap, written_at: i64, at: i64, reading: Reading) -> bool {
 
 /// §4.1's table: what the matched id `x` reads as now, by mode. Dormant and unknown keep **each
 /// member's own identity** — a grouped entry (two `from` ids, no `to`) must not make A read as B —
-/// so they return `x`, never the whole `from` group.
-fn heirs(e: &RemapEntry, x: &str) -> Vec<String> {
+/// so they return `x`, never the whole `from` group. The one place a mode becomes heirs (D-443):
+/// `remap::preview` asks this too, and `tests/choke_points.rs` fails if anything else in core does.
+pub(crate) fn heirs(e: &RemapEntry, x: &str) -> Vec<String> {
     match e.mode {
         RemapMode::Dormant | RemapMode::Unknown => vec![x.to_string()],
         RemapMode::Recreated | RemapMode::Replaced => e.to.clone(),
