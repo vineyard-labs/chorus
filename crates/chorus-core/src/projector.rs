@@ -42,7 +42,8 @@ use crate::sync::Digest;
 /// v10: the digest names each copy by its whole body ([`copy_hash`], D-488 phase 2C). A v9 digest
 /// names only ids and stamps, so it cannot tell whether its projection shows a body the store has
 /// since replaced under the same stamps (a purge, a canonical record): no v9 snapshot is trusted.
-pub const PROJECTION_VERSION: u32 = 10;
+/// v11: `remap`, `remap_entry` and `remap_member` rows (IDENTITY §3.3, I3a).
+pub const PROJECTION_VERSION: u32 = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

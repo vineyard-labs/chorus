@@ -386,6 +386,175 @@ pub fn reverse_problem(payload: &Value) -> Option<String> {
     (!ok).then(|| "a reversal is {reversed: true or false}".to_string())
 }
 
+// ─── Projected rows -> `Lineage` (§3.3, §4.2; D-443) ─────────────────────────────────────────
+
+/// One `remap` row (§3.3) as a device's projection or the server's table holds it. A row a
+/// reversal wrote before its create arrived has no create yet and is not passed in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemapRow {
+    pub id: String,
+    pub effective_at: i64,
+    pub until_at: Option<i64>,
+    /// `full`, `partial` or `local`.
+    pub scope: String,
+    pub root_id: Option<String>,
+    pub maintainer_id: Option<String>,
+    pub visibility: Option<Value>,
+    pub companion_ids: Vec<String>,
+    /// Set while the winning `remap.reverse` says `reversed: true` (§4.7).
+    pub reversed_at: Option<i64>,
+    /// The create's HLC: the second key of §4.2's total order.
+    pub hlc: Hlc,
+}
+
+/// One `remap_entry` row: an entry's mode and choices, at its place in the payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryRow {
+    pub remap_id: String,
+    pub entry_id: String,
+    pub position: i64,
+    pub mode: String,
+    pub past: String,
+    pub counts: String,
+    pub handles: String,
+}
+
+/// One `remap_member` row: a member id on one side (`from` or `to`) of an entry, in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberRow {
+    pub remap_id: String,
+    pub entry_id: String,
+    pub side: String,
+    pub member_id: String,
+    pub position: i64,
+}
+
+fn word<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
+    serde_json::from_value(Value::String(s.to_string())).ok()
+}
+
+/// The account's [`Lineage`] from its projected remap rows: the one reader of `remap_entry` and
+/// `remap_member` on devices ([`from_projection`]) and on the server (its loader hands the SQL rows
+/// here), so both read a remap the same way (D-443; a source scan guards it). Entries keep their
+/// payload order, ids their side's order; the remaps come in §4.2's total order (`effective_at`,
+/// `hlc`, `id`). A row a newer core wrote with a value this one does not know (a mode, a past) leaves
+/// its whole remap out rather than read part of it.
+pub fn from_rows(remaps: &[RemapRow], entries: &[EntryRow], members: &[MemberRow]) -> Lineage {
+    let mut by_remap: BTreeMap<&str, Vec<&EntryRow>> = BTreeMap::new();
+    for e in entries {
+        by_remap.entry(e.remap_id.as_str()).or_default().push(e);
+    }
+    let mut by_entry: BTreeMap<(&str, &str, &str), Vec<&MemberRow>> = BTreeMap::new();
+    for m in members {
+        by_entry.entry((m.remap_id.as_str(), m.entry_id.as_str(), m.side.as_str())).or_default().push(m);
+    }
+    let ids = |remap: &str, entry: &str, side: &str| -> Vec<String> {
+        let mut ms = by_entry.get(&(remap, entry, side)).cloned().unwrap_or_default();
+        ms.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.member_id.cmp(&b.member_id)));
+        ms.into_iter().map(|m| m.member_id.clone()).collect()
+    };
+    let mut out = Vec::with_capacity(remaps.len());
+    'remaps: for r in remaps {
+        let Some(scope) = word::<RemapScope>(&r.scope) else { continue };
+        let mut es = by_remap.get(r.id.as_str()).cloned().unwrap_or_default();
+        es.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.entry_id.cmp(&b.entry_id)));
+        let mut built = Vec::with_capacity(es.len());
+        for e in es {
+            let (Some(mode), Some(past), Some(counts), Some(handles)) =
+                (word(&e.mode), word(&e.past), word(&e.counts), word(&e.handles))
+            else {
+                continue 'remaps;
+            };
+            built.push(RemapEntry {
+                id: e.entry_id.clone(),
+                from: ids(&r.id, &e.entry_id, "from"),
+                to: ids(&r.id, &e.entry_id, "to"),
+                mode,
+                past,
+                counts,
+                handles,
+            });
+        }
+        out.push(Remap {
+            id: r.id.clone(),
+            effective_at: r.effective_at,
+            until_at: r.until_at,
+            scope,
+            root: r.root_id.clone(),
+            entries: built,
+            maintainer: r.maintainer_id.clone(),
+            visibility: r.visibility.clone().filter(|v| !v.is_null()),
+            companion_ids: r.companion_ids.clone(),
+            reversed: r.reversed_at.is_some(),
+            hlc: r.hlc,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.effective_at.cmp(&b.effective_at).then_with(|| a.hlc.cmp(&b.hlc)).then_with(|| a.id.cmp(&b.id))
+    });
+    Lineage { remaps: out }
+}
+
+/// [`from_rows`] over a device's projection (`model::project`, the incremental `Projector`): the
+/// account's remap rows whose create has arrived, as `model::remap_rows` wrote them.
+pub fn from_projection(p: &crate::model::Projection, account: &str) -> Lineage {
+    let table = |t: &str| p.rows.get(t).into_iter().flatten().filter(|(_, r)| r.exists);
+    let text = |f: &serde_json::Map<String, Value>, k: &str| f.get(k).and_then(Value::as_str).map(str::to_string);
+    let int = |f: &serde_json::Map<String, Value>, k: &str| f.get(k).and_then(Value::as_i64);
+    let remaps: Vec<RemapRow> = table("remap")
+        .filter(|(_, r)| r.fields.get("account_id").and_then(Value::as_str) == Some(account))
+        .map(|(id, r)| {
+            let f = &r.fields;
+            RemapRow {
+                id: id.clone(),
+                effective_at: int(f, "effective_at").unwrap_or_default(),
+                until_at: int(f, "until_at"),
+                scope: text(f, "scope").unwrap_or_default(),
+                root_id: text(f, "root_id"),
+                maintainer_id: text(f, "maintainer_id"),
+                visibility: f.get("visibility").cloned().filter(|v| !v.is_null()),
+                companion_ids: f
+                    .get("companion_ids")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
+                reversed_at: int(f, "reversed_at"),
+                hlc: f.get("hlc").and_then(|h| serde_json::from_value(h.clone()).ok()).unwrap_or_default(),
+            }
+        })
+        .collect();
+    let ours: BTreeSet<&str> = remaps.iter().map(|r| r.id.as_str()).collect();
+    let entries: Vec<EntryRow> = table("remap_entry")
+        .filter(|(_, r)| text(&r.fields, "remap_id").is_some_and(|id| ours.contains(id.as_str())))
+        .map(|(_, r)| {
+            let f = &r.fields;
+            EntryRow {
+                remap_id: text(f, "remap_id").unwrap_or_default(),
+                entry_id: text(f, "entry_id").unwrap_or_default(),
+                position: int(f, "position").unwrap_or_default(),
+                mode: text(f, "mode").unwrap_or_default(),
+                past: text(f, "past").unwrap_or_default(),
+                counts: text(f, "counts").unwrap_or_default(),
+                handles: text(f, "handles").unwrap_or_default(),
+            }
+        })
+        .collect();
+    let members: Vec<MemberRow> = table("remap_member")
+        .filter(|(_, r)| text(&r.fields, "remap_id").is_some_and(|id| ours.contains(id.as_str())))
+        .map(|(_, r)| {
+            let f = &r.fields;
+            MemberRow {
+                remap_id: text(f, "remap_id").unwrap_or_default(),
+                entry_id: text(f, "entry_id").unwrap_or_default(),
+                side: text(f, "side").unwrap_or_default(),
+                member_id: text(f, "member_id").unwrap_or_default(),
+                position: int(f, "position").unwrap_or_default(),
+            }
+        })
+        .collect();
+    from_rows(&remaps, &entries, &members)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,5 +705,170 @@ mod tests {
             assert_eq!(resolve(&l, "b", 50, 150, Reading::Record).ids, ["b"], "{mode:?}");
             assert_eq!(resolve(&l, "a", 150, 150, Reading::Record).ids, ["a"], "{mode:?}");
         }
+    }
+
+    // ─── records (I3a) ───────────────────────────────────────────────────────────────────────
+
+    use crate::id::new_id;
+    use crate::op::Op;
+    use serde_json::json;
+
+    fn account() -> String {
+        new_id(1, [3; 10])
+    }
+
+    fn record(n: u8, kind: &str, remap: &str, pt: u64, payload: Value) -> Op {
+        serde_json::from_value(json!({
+            "id": new_id(1_790_000_000_000 + u64::from(n), [n; 10]),
+            "kind": kind,
+            "scope": format!("account:{}", account()),
+            "entity_id": remap,
+            "hlc": Hlc::new(pt, 0, 1),
+            "device_at": pt,
+            "payload": payload,
+        }))
+        .expect("an op")
+    }
+
+    fn remap_tables(p: &crate::model::Projection) -> Value {
+        let pick = |t: &str| {
+            json!(
+                p.rows
+                    .get(t)
+                    .map(|rows| rows.iter().map(|(k, r)| (k.clone(), json!(r.fields))).collect::<BTreeMap<_, _>>())
+            )
+        };
+        json!({"remap": pick("remap"), "remap_entry": pick("remap_entry"), "remap_member": pick("remap_member")})
+    }
+
+    fn permutations(n: usize) -> Vec<Vec<usize>> {
+        if n == 0 {
+            return vec![Vec::new()];
+        }
+        let mut out = Vec::new();
+        for rest in permutations(n - 1) {
+            for i in 0..=rest.len() {
+                let mut p = rest.clone();
+                p.insert(i, n - 1);
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_remap_projects_its_rows_and_reads_back_as_its_payload() {
+        let rm = new_id(1_790_000_000_000, [9; 10]);
+        let payload = json!({
+            "effective_at": 100, "until_at": 300, "scope": "local", "root": "sys",
+            "entries": [
+                {"id": "e2", "from": ["c", "d"], "to": [], "mode": "dormant", "past": "keep"},
+                {"id": "e1", "from": ["a"], "to": ["b", "x"], "mode": "replaced", "past": "both", "counts": "split", "handles": "pass"},
+            ],
+            "maintainer": "m", "visibility": {"mode": "private"}, "companion_ids": ["op1", "op2"],
+        });
+        let create = record(1, "remap.create", &rm, 10, payload.clone());
+        crate::op::validate_new(&create).expect("a valid remap");
+        let p = crate::model::project([&create]);
+        let entries = p.rows.get("remap_entry").expect("entry rows");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[&format!("{rm}|e1")].fields["position"], json!(1), "payload order is kept");
+        assert_eq!(p.rows.get("remap_member").map(|m| m.len()), Some(5), "c, d; a; b, x");
+        let l = from_projection(&p, &account());
+        let mut want: Remap = serde_json::from_value(payload).expect("the payload is a Remap");
+        want.id = rm.clone();
+        want.hlc = create.hlc;
+        assert_eq!(l.remaps, [want], "the rows read back as the payload");
+        assert!(from_projection(&p, "someone-else").remaps.is_empty(), "only the account's own");
+    }
+
+    /// §3.2/§4.7: create, reverse and re-apply, replayed in every order and as every growing prefix
+    /// through the incremental projector, give one answer: the reversal with the greatest HLC wins.
+    #[test]
+    fn create_reverse_and_reapply_converge_in_any_order() {
+        let rm = new_id(1_790_000_000_000, [9; 10]);
+        let payload = json!({"effective_at": 100, "scope": "partial",
+            "entries": [{"id": "e1", "from": ["a"], "to": ["b"], "mode": "replaced", "past": "heirs"}]});
+        let ops = [
+            record(1, "remap.create", &rm, 10, payload),
+            record(2, "remap.reverse", &rm, 20, json!({"reversed": true})),
+            record(3, "remap.reverse", &rm, 30, json!({"reversed": false})),
+        ];
+        let reference = crate::model::project(ops.iter());
+        let tables = remap_tables(&reference);
+        let l = from_projection(&reference, &account());
+        assert_eq!(l.remaps.len(), 1);
+        assert!(!l.remaps[0].reversed, "the later re-apply wins");
+        assert_eq!(resolve(&l, "a", 150, 150, Reading::Current).ids, ["b"]);
+        for order in permutations(ops.len()) {
+            let shuffled: Vec<&Op> = order.iter().map(|&i| &ops[i]).collect();
+            assert_eq!(remap_tables(&crate::model::project(shuffled.iter().copied())), tables, "{order:?}");
+            let mut proj = crate::projector::Projector::new();
+            for k in 1..=shuffled.len() {
+                proj.sync(shuffled[..k].iter().copied());
+                let prefix = crate::model::project(shuffled[..k].iter().copied());
+                assert_eq!(remap_tables(proj.projection()), remap_tables(&prefix), "{order:?} prefix {k}");
+            }
+            assert_eq!(from_projection(proj.projection(), &account()), l, "{order:?}");
+        }
+        // Without the re-apply the remap is reversed, whatever arrived first; a reversal alone
+        // (its create still on its way) is no remap yet.
+        let reversed = crate::model::project([&ops[1], &ops[0]]);
+        let l = from_projection(&reversed, &account());
+        assert!(l.remaps[0].reversed);
+        assert_eq!(resolve(&l, "a", 150, 150, Reading::Current).ids, ["a"]);
+        assert!(from_projection(&crate::model::project([&ops[1]]), &account()).remaps.is_empty());
+    }
+
+    /// `from_rows` puts remaps in §4.2's total order and entries and ids in their stored order,
+    /// whatever order the rows come in; a row with a value this core does not know leaves its
+    /// remap out.
+    #[test]
+    fn from_rows_reads_in_the_total_order() {
+        let row = |id: &str, effective_at: i64, pt: u64| RemapRow {
+            id: id.into(),
+            effective_at,
+            scope: "partial".into(),
+            hlc: Hlc::new(pt, 0, 1),
+            ..RemapRow::default()
+        };
+        let entry = |remap: &str, id: &str, position: i64, mode: &str| EntryRow {
+            remap_id: remap.into(),
+            entry_id: id.into(),
+            position,
+            mode: mode.into(),
+            past: "heirs".into(),
+            counts: "merged".into(),
+            handles: "keep".into(),
+        };
+        let member = |remap: &str, entry: &str, side: &str, id: &str, position: i64| MemberRow {
+            remap_id: remap.into(),
+            entry_id: entry.into(),
+            side: side.into(),
+            member_id: id.into(),
+            position,
+        };
+        let remaps = [row("z", 200, 1), row("b", 100, 5), row("a", 100, 5), row("c", 100, 2), row("odd", 50, 1)];
+        let entries = [
+            entry("a", "e2", 1, "replaced"),
+            entry("a", "e1", 0, "replaced"),
+            entry("odd", "e1", 0, "merged-into-a-newer-mode"),
+        ];
+        let members = [
+            member("a", "e1", "to", "y", 1),
+            member("a", "e1", "to", "x", 0),
+            member("a", "e1", "from", "m", 0),
+            member("a", "e2", "from", "n", 0),
+            member("a", "e2", "to", "k", 0),
+            member("elsewhere", "e1", "from", "q", 0),
+        ];
+        let l = from_rows(&remaps, &entries, &members);
+        let order: Vec<&str> = l.remaps.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(order, ["c", "a", "b", "z"], "effective_at, then hlc, then id; the unknown mode is left out");
+        let a = &l.remaps[1];
+        assert_eq!(a.entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["e1", "e2"]);
+        assert_eq!(a.entries[0].from, ["m"]);
+        assert_eq!(a.entries[0].to, ["x", "y"]);
+        assert!(l.remaps[0].entries.is_empty(), "a remap whose entries have not arrived reads as none");
     }
 }
