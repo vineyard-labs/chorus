@@ -155,6 +155,40 @@ fn a_kept_subsystem_counts_through_its_parts() {
     assert!(with_view(&w, &a, |v| v.message(&fern_message)).unwrap());
 }
 
+/// D-521 inside the view (`perms::with_parts`, keyed by member): two members whose prefs name one
+/// subsystem group each count through its parts; a chat kept to a part counts for neither.
+#[test]
+fn two_containers_of_one_group_count_through_its_parts_d521() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let (foxglove, group) = w.subsystem_named(&a, "Foxglove");
+    let san_tiago = w.member(&a, "San Tiago");
+    w.subsystem(&a, &san_tiago, &group);
+    let ivy = w.member(&a, "Ivy");
+    w.group_member(&a, &group, &ivy);
+    let of_foxglove = w.private_channel(&a, &space, "Foxglove", &[&foxglove]);
+    let of_san_tiago = w.private_channel(&a, &space, "San Tiago", &[&san_tiago]);
+    let of_ivy = w.private_channel(&a, &space, "Ivy", &[&ivy]);
+
+    let sees = |w: &World| -> (bool, bool, bool) {
+        with_view(w, &a, |v| {
+            (
+                v.channel_visible(&of_foxglove).unwrap(),
+                v.channel_visible(&of_san_tiago).unwrap(),
+                v.channel_visible(&of_ivy).unwrap(),
+            )
+        })
+    };
+    w.legacy_switch(&a, json!([entry("front", &ivy)]));
+    assert_eq!(sees(&w), (true, true, true), "Ivy is inside both containers' group");
+    w.legacy_switch(&a, json!([entry("front", &foxglove)]));
+    assert_eq!(sees(&w), (true, false, false), "never sideways to San Tiago, never down to Ivy's chat");
+    w.legacy_switch(&a, json!([entry("front", &san_tiago)]));
+    assert_eq!(sees(&w), (false, true, false));
+}
+
 /// The internal space's `member_dm` (and any channel with a member list) is private to the
 /// account's own front; a shared space's member list is not. An internal `member_dm` with no
 /// listed member is invisible to search altogether, since the private rule is matched against the

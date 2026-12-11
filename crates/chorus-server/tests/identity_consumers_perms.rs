@@ -90,6 +90,43 @@ fn a_listed_subsystem_includes_its_parts_to_any_depth_but_never_upward() {
     say(&mut w, &a, &space, &only_fern, &june);
 }
 
+/// D-521: any number of members may contain one subsystem group (a dual's halves share theirs).
+/// A chat kept to either container includes everyone inside, never the other container; a chat
+/// kept to a part includes neither container.
+#[test]
+fn two_containers_of_one_group_each_include_its_parts_d521() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let (foxglove, group) = w.subsystem_named(&a, "Foxglove");
+    let san_tiago = w.member(&a, "San Tiago");
+    w.subsystem(&a, &san_tiago, &group);
+    let ivy = w.member(&a, "Ivy");
+    let wren = w.member(&a, "Wren");
+    w.group_member(&a, &group, &ivy);
+    w.group_member(&a, &group, &wren);
+    let mut inside = vec![ivy.clone(), wren.clone()];
+    inside.sort();
+
+    for (container, other) in [(&foxglove, &san_tiago), (&san_tiago, &foxglove)] {
+        let chat = w.private_channel(&a, &space, "kept", &[container]);
+        let mut want = vec![container.clone()];
+        want.extend(inside.iter().cloned());
+        assert_eq!(kept(&w, &a, &chat), want, "a chat kept to {container} includes the shared group's parts");
+        for who in [container, &ivy, &wren] {
+            say(&mut w, &a, &space, &chat, who);
+        }
+        assert!(refused_speaker(&mut w, &a, &space, &chat, other).contains(KEPT), "never sideways to {other}");
+    }
+
+    let only_ivy = w.private_channel(&a, &space, "Ivy", &[&ivy]);
+    assert_eq!(kept(&w, &a, &only_ivy), vec![ivy.clone()]);
+    for who in [&foxglove, &san_tiago] {
+        assert!(refused_speaker(&mut w, &a, &space, &only_ivy, who).contains(KEPT), "{who} reached up");
+    }
+}
+
 /// Parts count only while they are present in the subsystem's group and live: a part taken out of
 /// the group, an archived part and a deleted part are not kept.
 #[test]
