@@ -77,6 +77,7 @@ export interface Heirs {
   ids: string[];
   recorded_as: string | null;
   ended: boolean;
+  /** Only lineage steps: `lineage::resolve` gives no other `Reason` variant. Widen this when it does. */
   why: { lineage: { remap: string; entry: string; from: string } }[];
 }
 

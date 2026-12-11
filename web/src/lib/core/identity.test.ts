@@ -51,3 +51,21 @@ describe('identity call cases through the actual wasm bridge', () => {
     });
   }
 });
+
+// The wrappers let core's error throw, as every other wrapper in index.ts does: a malformed call is
+// a bug in the caller, never an empty answer.
+describe('identity calls with malformed input throw', () => {
+  const rows = { remaps: [] };
+  it('lineageResolve: rows that are not a lineage', () => {
+    expect(() => core.lineageResolve('not rows', 'a', 0, 0, 'current')).toThrow();
+  });
+  it('lineageResolve: an unknown reading', () => {
+    expect(() => core.lineageResolve(rows, 'a', 0, 0, 'sideways' as LineageReading)).toThrow();
+  });
+  it('lineageResolveMany: items that are not a list', () => {
+    expect(() => core.lineageResolveMany(rows, { id: 'a' } as unknown as { id: string }[], 0, 'record')).toThrow();
+  });
+  it('remapPreview: input without a config or a remap', () => {
+    expect(() => core.remapPreview({ at: 0 })).toThrow();
+  });
+});
