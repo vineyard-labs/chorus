@@ -436,9 +436,6 @@ impl<'a> CurrentView<'a> {
     }
 }
 
-/// Equivalent to CurrentView::message after channel/ancestor validation. CASE keeps malformed
-/// JSON fail-closed without evaluating json_extract on invalid input. Context seeks use the
-/// canonical guard above; tests compare both paths, including malformed stored audiences.
 /// D-097/D-098: a channel whose `member_ids` name the reader's own members is a kept chat; only a
 /// reader whose current front includes one of them may see it — in the system's own space or a DM
 /// (in a shared space `member_ids` has no such effect, D-155). Search always uses the recorded
@@ -471,10 +468,13 @@ fn kept_chat_rule(
     Ok(included.iter().any(|m| front.contains(m)))
 }
 
-/// Search's message filter. Whether a row is well formed (an author, a known mode) is asked of
-/// `visibility::message_row_shape_sql`, as every reader does (D-443; 1a review r4 high 2); the
-/// `CASE` below only answers who may see each known mode, so a damaged row is never found here
-/// while the rest of the server treats it as damaged.
+/// Search's message filter, equivalent to [`CurrentView::message`] after its channel and ancestor
+/// checks ([`CurrentView::selection`] supplies the channels). Whether a row is well formed (an
+/// author, a known mode) is asked of `access::item::message_row_shape_sql`, as every reader does
+/// (D-443; 1a review r4 high 2); the `CASE` below only answers who may see each known mode, keeping
+/// malformed JSON fail-closed without evaluating `json_extract` on it, so a damaged row is never
+/// found here while the rest of the server treats it as damaged. Context seeks use
+/// [`CurrentView::neighbor`]; tests compare both paths, malformed stored audiences included.
 pub fn message_sql(account: &str, channels: &str, front: &str, cutoffs: &str, token: &str) -> String {
     format!(
         r#"m.deleted_at IS NULL AND {shape} AND m.channel_id IN (SELECT value FROM json_each({channels}))
