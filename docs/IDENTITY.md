@@ -1415,7 +1415,10 @@ value, the words it comes from, and the step that makes it act (§13.1):
   `candidates`), `SubsystemSheet.svelte` (`existing`); Android `data/Subsystems.kt` (`memberOf`,
   `unlinkedGroups`, `groupMembers`), `data/MemberDirectory.kt` (`candidates`), `ui/MemberProfile.kt`
   ("Part of"), `ui/Members.kt` ("in X"), `ui/Switcher.kt` (units), `ui/SubsystemSheet.kt`
-  ("Existing"); core `RelType::contains()` and `expand::exclusivity`.
+  ("Existing"); core `RelType::contains()` and `expand::exclusivity`. Slice C1 made them plural:
+  web `subsystemOwners` and `nameList` ("Foxglove and San Tiago", the members' own order), Android
+  `Subsystems.holders`, `subsystemGroups` and `nameList` (the same words); core `Exclusive` with
+  `RelType::exclusive_valid` (a role only on a directional type) for the v2 type writer.
 
 ### 5.7 Chat exclusions
 
