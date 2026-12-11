@@ -1,0 +1,1877 @@
+{
+  "description": "§4.6's preview for one entry in each mode of §4.1, on one account: wren (friends can see her) is listed in an internal chat, a DM's private chat, a member list, a sticky speaker and a notify rule, holds a handle and a relation with moss, and fronts; sol contains g-sol (kai, moss).",
+  "cases": [
+    {
+      "name": "replaced, dated in the past: the heir reaches every Current reference and the switches after the date are listed",
+      "why": "§4.4 Current rows, §4.6 members/gains/losses/converging/handles, §4.11 past date (switches at 150 and 250 name wren after 100)",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai"
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": true,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false,
+              "effects": {
+                "see": "both"
+              }
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            }
+          ]
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-wren": {
+            "id": "c-wren",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "wren"
+            ]
+          },
+          "c-dm": {
+            "id": "c-dm",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "wren",
+              "kai"
+            ]
+          },
+          "c-moss": {
+            "id": "c-moss",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "moss"
+            ]
+          },
+          "c-open": {
+            "id": "c-open",
+            "kind": "text",
+            "space": "internal"
+          }
+        },
+        "inputs": {
+          "lists": {
+            "list-fav": [
+              "wren",
+              "moss"
+            ]
+          },
+          "sticky": {
+            "autoproxy:c-dm": [
+              "wren"
+            ]
+          },
+          "notify_rules": {
+            "wren": 2
+          },
+          "handles": {
+            "wren": [
+              "wren"
+            ]
+          },
+          "switches": {
+            "wren": [
+              50,
+              150,
+              250
+            ]
+          },
+          "polls": {
+            "wren": 1,
+            "ember": 2
+          },
+          "reactions": {
+            "wren": 3,
+            "ember": 1
+          }
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 100,
+          "scope": "partial",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "wren"
+              ],
+              "to": [
+                "ember"
+              ],
+              "mode": "replaced",
+              "past": "heirs",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "wren"
+            ],
+            "to": [
+              "ember"
+            ],
+            "mode": "replaced",
+            "past": "heirs",
+            "past_default": "heirs",
+            "archive": [
+              {
+                "member": "wren",
+                "ticked": false,
+                "beyond_us": true
+              }
+            ],
+            "create": []
+          }
+        ],
+        "gains": [
+          {
+            "heir": "ember",
+            "what": "chat",
+            "id": "c-wren",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "private_chat",
+            "id": "c-dm",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "relation",
+            "id": "r-pal",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "list",
+            "id": "list-fav",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "sticky",
+            "id": "autoproxy:c-dm",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "notify_rule",
+            "id": "wren",
+            "via": "wren",
+            "count": 2
+          }
+        ],
+        "losses": [
+          {
+            "member": "wren",
+            "what": "chat",
+            "id": "c-wren"
+          },
+          {
+            "member": "wren",
+            "what": "private_chat",
+            "id": "c-dm"
+          },
+          {
+            "member": "wren",
+            "what": "relation",
+            "id": "r-pal"
+          },
+          {
+            "member": "wren",
+            "what": "list",
+            "id": "list-fav"
+          },
+          {
+            "member": "wren",
+            "what": "sticky",
+            "id": "autoproxy:c-dm"
+          }
+        ],
+        "dangling": [],
+        "converging": [
+          {
+            "heir": "ember",
+            "from": [
+              "ember",
+              "wren"
+            ],
+            "polls": 3,
+            "reactions": 4,
+            "counts": "merged"
+          }
+        ],
+        "handles": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "handles": [
+              "wren"
+            ],
+            "choice": "keep"
+          }
+        ],
+        "conflicts": [],
+        "bounded": null,
+        "fronting": [
+          "wren"
+        ],
+        "past_switches": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "heirs": [
+              "ember"
+            ],
+            "count": 2,
+            "first": 150,
+            "last": 250
+          }
+        ],
+        "export_first": true
+      }
+    },
+    {
+      "name": "dormant: the member keeps every reference; archiving a member friends can see is unticked",
+      "why": "§4.1 dormant (heirs itself, past keep, member.archive); §4.11 an archive visible beyond only us is unticked by default",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai"
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": true,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false,
+              "effects": {
+                "see": "both"
+              }
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            }
+          ]
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-wren": {
+            "id": "c-wren",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "wren"
+            ]
+          },
+          "c-dm": {
+            "id": "c-dm",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "wren",
+              "kai"
+            ]
+          },
+          "c-moss": {
+            "id": "c-moss",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "moss"
+            ]
+          },
+          "c-open": {
+            "id": "c-open",
+            "kind": "text",
+            "space": "internal"
+          }
+        },
+        "inputs": {
+          "lists": {
+            "list-fav": [
+              "wren",
+              "moss"
+            ]
+          },
+          "sticky": {
+            "autoproxy:c-dm": [
+              "wren"
+            ]
+          },
+          "notify_rules": {
+            "wren": 2
+          },
+          "handles": {
+            "wren": [
+              "wren"
+            ]
+          },
+          "switches": {
+            "wren": [
+              50,
+              150,
+              250
+            ]
+          },
+          "polls": {
+            "wren": 1,
+            "ember": 2
+          },
+          "reactions": {
+            "wren": 3,
+            "ember": 1
+          }
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "partial",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "wren"
+              ],
+              "to": [],
+              "mode": "dormant",
+              "past": "keep",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "wren"
+            ],
+            "to": [],
+            "mode": "dormant",
+            "past": "keep",
+            "past_default": "keep",
+            "archive": [
+              {
+                "member": "wren",
+                "ticked": false,
+                "beyond_us": true
+              }
+            ],
+            "create": []
+          }
+        ],
+        "gains": [],
+        "losses": [],
+        "dangling": [],
+        "converging": [],
+        "handles": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "handles": [
+              "wren"
+            ],
+            "choice": "keep"
+          }
+        ],
+        "conflicts": [],
+        "bounded": null,
+        "fronting": [
+          "wren"
+        ],
+        "past_switches": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "heirs": [
+              "wren"
+            ],
+            "count": 1,
+            "first": 250,
+            "last": 250
+          }
+        ],
+        "export_first": true
+      }
+    },
+    {
+      "name": "recreated: the new member is created and takes over every reference",
+      "why": "§4.1 recreated (heirs to, past heirs, member.create); one existing member reads as the heir, so nothing converges",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai"
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": true,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false,
+              "effects": {
+                "see": "both"
+              }
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            }
+          ]
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-wren": {
+            "id": "c-wren",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "wren"
+            ]
+          },
+          "c-dm": {
+            "id": "c-dm",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "wren",
+              "kai"
+            ]
+          },
+          "c-moss": {
+            "id": "c-moss",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "moss"
+            ]
+          },
+          "c-open": {
+            "id": "c-open",
+            "kind": "text",
+            "space": "internal"
+          }
+        },
+        "inputs": {
+          "lists": {
+            "list-fav": [
+              "wren",
+              "moss"
+            ]
+          },
+          "sticky": {
+            "autoproxy:c-dm": [
+              "wren"
+            ]
+          },
+          "notify_rules": {
+            "wren": 2
+          },
+          "handles": {
+            "wren": [
+              "wren"
+            ]
+          },
+          "switches": {
+            "wren": [
+              50,
+              150,
+              250
+            ]
+          },
+          "polls": {
+            "wren": 1,
+            "ember": 2
+          },
+          "reactions": {
+            "wren": 3,
+            "ember": 1
+          }
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "partial",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "wren"
+              ],
+              "to": [
+                "wren2"
+              ],
+              "mode": "recreated",
+              "past": "heirs",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "wren"
+            ],
+            "to": [
+              "wren2"
+            ],
+            "mode": "recreated",
+            "past": "heirs",
+            "past_default": "heirs",
+            "archive": [],
+            "create": [
+              "wren2"
+            ]
+          }
+        ],
+        "gains": [
+          {
+            "heir": "wren2",
+            "what": "chat",
+            "id": "c-wren",
+            "via": "wren"
+          },
+          {
+            "heir": "wren2",
+            "what": "private_chat",
+            "id": "c-dm",
+            "via": "wren"
+          },
+          {
+            "heir": "wren2",
+            "what": "relation",
+            "id": "r-pal",
+            "via": "wren"
+          },
+          {
+            "heir": "wren2",
+            "what": "list",
+            "id": "list-fav",
+            "via": "wren"
+          },
+          {
+            "heir": "wren2",
+            "what": "sticky",
+            "id": "autoproxy:c-dm",
+            "via": "wren"
+          },
+          {
+            "heir": "wren2",
+            "what": "notify_rule",
+            "id": "wren",
+            "via": "wren",
+            "count": 2
+          }
+        ],
+        "losses": [
+          {
+            "member": "wren",
+            "what": "chat",
+            "id": "c-wren"
+          },
+          {
+            "member": "wren",
+            "what": "private_chat",
+            "id": "c-dm"
+          },
+          {
+            "member": "wren",
+            "what": "relation",
+            "id": "r-pal"
+          },
+          {
+            "member": "wren",
+            "what": "list",
+            "id": "list-fav"
+          },
+          {
+            "member": "wren",
+            "what": "sticky",
+            "id": "autoproxy:c-dm"
+          }
+        ],
+        "dangling": [],
+        "converging": [],
+        "handles": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "handles": [
+              "wren"
+            ],
+            "choice": "keep"
+          }
+        ],
+        "conflicts": [],
+        "bounded": null,
+        "fronting": [
+          "wren"
+        ],
+        "past_switches": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "heirs": [
+              "wren2"
+            ],
+            "count": 1,
+            "first": 250,
+            "last": 250
+          }
+        ],
+        "export_first": true
+      }
+    },
+    {
+      "name": "shared: both read as each other, so the heir gains and nobody loses",
+      "why": "§4.1 shared (heirs from and to, past both); the heir converges with the member it shares",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai"
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": true,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false,
+              "effects": {
+                "see": "both"
+              }
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            }
+          ]
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-wren": {
+            "id": "c-wren",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "wren"
+            ]
+          },
+          "c-dm": {
+            "id": "c-dm",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "wren",
+              "kai"
+            ]
+          },
+          "c-moss": {
+            "id": "c-moss",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "moss"
+            ]
+          },
+          "c-open": {
+            "id": "c-open",
+            "kind": "text",
+            "space": "internal"
+          }
+        },
+        "inputs": {
+          "lists": {
+            "list-fav": [
+              "wren",
+              "moss"
+            ]
+          },
+          "sticky": {
+            "autoproxy:c-dm": [
+              "wren"
+            ]
+          },
+          "notify_rules": {
+            "wren": 2
+          },
+          "handles": {
+            "wren": [
+              "wren"
+            ]
+          },
+          "switches": {
+            "wren": [
+              50,
+              150,
+              250
+            ]
+          },
+          "polls": {
+            "wren": 1,
+            "ember": 2
+          },
+          "reactions": {
+            "wren": 3,
+            "ember": 1
+          }
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "partial",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "wren"
+              ],
+              "to": [
+                "ember"
+              ],
+              "mode": "shared",
+              "past": "both",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "wren"
+            ],
+            "to": [
+              "ember"
+            ],
+            "mode": "shared",
+            "past": "both",
+            "past_default": "both",
+            "archive": [],
+            "create": []
+          }
+        ],
+        "gains": [
+          {
+            "heir": "ember",
+            "what": "chat",
+            "id": "c-wren",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "private_chat",
+            "id": "c-dm",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "relation",
+            "id": "r-pal",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "list",
+            "id": "list-fav",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "sticky",
+            "id": "autoproxy:c-dm",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "notify_rule",
+            "id": "wren",
+            "via": "wren",
+            "count": 2
+          }
+        ],
+        "losses": [],
+        "dangling": [],
+        "converging": [
+          {
+            "heir": "ember",
+            "from": [
+              "ember",
+              "wren"
+            ],
+            "polls": 3,
+            "reactions": 4,
+            "counts": "merged"
+          }
+        ],
+        "handles": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "handles": [
+              "wren"
+            ],
+            "choice": "keep"
+          }
+        ],
+        "conflicts": [],
+        "bounded": null,
+        "fronting": [
+          "wren"
+        ],
+        "past_switches": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "heirs": [
+              "wren",
+              "ember"
+            ],
+            "count": 1,
+            "first": 250,
+            "last": 250
+          }
+        ],
+        "export_first": true
+      }
+    },
+    {
+      "name": "unknown: nothing moves and nothing is archived",
+      "why": "§4.1 unknown (heirs itself, past keep, no companion)",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai"
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": true,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false,
+              "effects": {
+                "see": "both"
+              }
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            }
+          ]
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-wren": {
+            "id": "c-wren",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "wren"
+            ]
+          },
+          "c-dm": {
+            "id": "c-dm",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "wren",
+              "kai"
+            ]
+          },
+          "c-moss": {
+            "id": "c-moss",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "moss"
+            ]
+          },
+          "c-open": {
+            "id": "c-open",
+            "kind": "text",
+            "space": "internal"
+          }
+        },
+        "inputs": {
+          "lists": {
+            "list-fav": [
+              "wren",
+              "moss"
+            ]
+          },
+          "sticky": {
+            "autoproxy:c-dm": [
+              "wren"
+            ]
+          },
+          "notify_rules": {
+            "wren": 2
+          },
+          "handles": {
+            "wren": [
+              "wren"
+            ]
+          },
+          "switches": {
+            "wren": [
+              50,
+              150,
+              250
+            ]
+          },
+          "polls": {
+            "wren": 1,
+            "ember": 2
+          },
+          "reactions": {
+            "wren": 3,
+            "ember": 1
+          }
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "partial",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "wren"
+              ],
+              "to": [],
+              "mode": "unknown",
+              "past": "keep",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "wren"
+            ],
+            "to": [],
+            "mode": "unknown",
+            "past": "keep",
+            "past_default": "keep",
+            "archive": [],
+            "create": []
+          }
+        ],
+        "gains": [],
+        "losses": [],
+        "dangling": [],
+        "converging": [],
+        "handles": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "handles": [
+              "wren"
+            ],
+            "choice": "keep"
+          }
+        ],
+        "conflicts": [],
+        "bounded": null,
+        "fronting": [
+          "wren"
+        ],
+        "past_switches": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "heirs": [
+              "wren"
+            ],
+            "count": 1,
+            "first": 250,
+            "last": 250
+          }
+        ],
+        "export_first": true
+      }
+    },
+    {
+      "name": "ended: references drop, the chat only wren was listed in is no longer present, the relation row is inactive",
+      "why": "§4.1 ended (nobody, past keep, archive ticked: wren is only us), §4.5 without a maintainer, §4.4 relation ends",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "private"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai"
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": true,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false,
+              "effects": {
+                "see": "both"
+              }
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            }
+          ]
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-wren": {
+            "id": "c-wren",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "wren"
+            ]
+          },
+          "c-dm": {
+            "id": "c-dm",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "wren",
+              "kai"
+            ]
+          },
+          "c-moss": {
+            "id": "c-moss",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "moss"
+            ]
+          },
+          "c-open": {
+            "id": "c-open",
+            "kind": "text",
+            "space": "internal"
+          }
+        },
+        "inputs": {
+          "lists": {
+            "list-fav": [
+              "wren",
+              "moss"
+            ]
+          },
+          "sticky": {
+            "autoproxy:c-dm": [
+              "wren"
+            ]
+          },
+          "notify_rules": {
+            "wren": 2
+          },
+          "handles": {
+            "wren": [
+              "wren"
+            ]
+          },
+          "switches": {
+            "wren": [
+              50,
+              150,
+              250
+            ]
+          },
+          "polls": {
+            "wren": 1,
+            "ember": 2
+          },
+          "reactions": {
+            "wren": 3,
+            "ember": 1
+          }
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "partial",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "wren"
+              ],
+              "to": [],
+              "mode": "ended",
+              "past": "keep",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "wren"
+            ],
+            "to": [],
+            "mode": "ended",
+            "past": "keep",
+            "past_default": "keep",
+            "archive": [
+              {
+                "member": "wren",
+                "ticked": true,
+                "beyond_us": false
+              }
+            ],
+            "create": []
+          }
+        ],
+        "gains": [],
+        "losses": [
+          {
+            "member": "wren",
+            "what": "chat",
+            "id": "c-wren"
+          },
+          {
+            "member": "wren",
+            "what": "private_chat",
+            "id": "c-dm"
+          },
+          {
+            "member": "wren",
+            "what": "list",
+            "id": "list-fav"
+          },
+          {
+            "member": "wren",
+            "what": "sticky",
+            "id": "autoproxy:c-dm"
+          }
+        ],
+        "dangling": [
+          {
+            "what": "chat",
+            "id": "c-wren",
+            "members": [
+              "wren"
+            ],
+            "fate": "no_longer_present"
+          },
+          {
+            "what": "relation",
+            "id": "r-pal",
+            "members": [
+              "wren",
+              "moss"
+            ],
+            "fate": "inactive"
+          }
+        ],
+        "converging": [],
+        "handles": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "handles": [
+              "wren"
+            ],
+            "choice": "keep"
+          }
+        ],
+        "conflicts": [],
+        "bounded": null,
+        "fronting": [
+          "wren"
+        ],
+        "past_switches": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "heirs": [],
+            "count": 1,
+            "first": 250,
+            "last": 250
+          }
+        ],
+        "export_first": true
+      }
+    }
+  ]
+}

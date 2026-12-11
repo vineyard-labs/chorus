@@ -169,6 +169,37 @@ pub fn handover_view(input_json: String) -> Result<String, CoreError> {
     wrap(api::handover_view(&input_json))
 }
 
+/// IDENTITY §4.2: what a recorded member id reads as (`chorus_core::api::lineage_resolve`).
+/// `reading` is `record` or `current`; times are milliseconds.
+#[uniffi::export]
+pub fn lineage_resolve(
+    rows_json: String,
+    id: String,
+    written_at: i64,
+    at: i64,
+    reading: String,
+) -> Result<String, CoreError> {
+    wrap(api::lineage_resolve(&rows_json, &id, written_at, at, &reading))
+}
+
+/// IDENTITY §4.2 for a screen of records in one call: `[{id, written_at}]` → one answer each.
+#[uniffi::export]
+pub fn lineage_resolve_many(
+    rows_json: String,
+    items_json: String,
+    at: i64,
+    reading: String,
+) -> Result<String, CoreError> {
+    wrap(api::lineage_resolve_many(&rows_json, &items_json, at, &reading))
+}
+
+/// IDENTITY §4.6: what a remap would change, before anything is written
+/// (`chorus_core::api::remap_preview`).
+#[uniffi::export]
+pub fn remap_preview(input_json: String) -> Result<String, CoreError> {
+    wrap(api::remap_preview(&input_json))
+}
+
 /// D-132: Notes' `#tags`, per message and as chips (`chorus_core::api::note_tags`).
 #[uniffi::export]
 pub fn note_tags(messages_json: String) -> Result<String, CoreError> {

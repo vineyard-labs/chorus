@@ -1,0 +1,381 @@
+{
+  "description": "§4.2: A→B then B→C compose in the total order; recorded_as is the original input id, never an intermediate heir. `lineage_resolve_many` answers a screen of records in one call.",
+  "cases": [
+    {
+      "name": "a record from before both reads c, recorded as a",
+      "why": "§4.2 provenance: [C], recorded_as A",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "c"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 50,
+        "at": 300,
+        "reading": "record"
+      },
+      "expect": {
+        "ids": [
+          "c"
+        ],
+        "recorded_as": "a",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          },
+          {
+            "lineage": {
+              "remap": "r2",
+              "entry": "e2",
+              "from": "b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "by Current a reads c now",
+      "why": "§4.2: two steps, in order",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "c"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 0,
+        "at": 300,
+        "reading": "current"
+      },
+      "expect": {
+        "ids": [
+          "c"
+        ],
+        "recorded_as": "a",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          },
+          {
+            "lineage": {
+              "remap": "r2",
+              "entry": "e2",
+              "from": "b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "between the two remaps a reads b",
+      "why": "§4.2 epochs: a date resolves against the last remap before it",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "c"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 0,
+        "at": 150,
+        "reading": "current"
+      },
+      "expect": {
+        "ids": [
+          "b"
+        ],
+        "recorded_as": "a",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "many records in one call",
+      "why": "the same fold per item, in order",
+      "call": "lineage_resolve_many",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "c"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "items": [
+          {
+            "id": "a",
+            "written_at": 50
+          },
+          {
+            "id": "b",
+            "written_at": 150
+          },
+          {
+            "id": "c",
+            "written_at": 250
+          },
+          {
+            "id": "x"
+          }
+        ],
+        "at": 300,
+        "reading": "record"
+      },
+      "expect": [
+        {
+          "ids": [
+            "c"
+          ],
+          "recorded_as": "a",
+          "ended": false,
+          "why": [
+            {
+              "lineage": {
+                "remap": "r1",
+                "entry": "e1",
+                "from": "a"
+              }
+            },
+            {
+              "lineage": {
+                "remap": "r2",
+                "entry": "e2",
+                "from": "b"
+              }
+            }
+          ]
+        },
+        {
+          "ids": [
+            "c"
+          ],
+          "recorded_as": "b",
+          "ended": false,
+          "why": [
+            {
+              "lineage": {
+                "remap": "r2",
+                "entry": "e2",
+                "from": "b"
+              }
+            }
+          ]
+        },
+        {
+          "ids": [
+            "c"
+          ],
+          "recorded_as": null,
+          "ended": false,
+          "why": []
+        },
+        {
+          "ids": [
+            "x"
+          ],
+          "recorded_as": null,
+          "ended": false,
+          "why": []
+        }
+      ]
+    },
+    {
+      "name": "no remap is the identity",
+      "why": "an account with no remap answers every id as itself",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": []
+        },
+        "id": "moss",
+        "written_at": 10,
+        "at": 20,
+        "reading": "record"
+      },
+      "expect": {
+        "ids": [
+          "moss"
+        ],
+        "recorded_as": null,
+        "ended": false,
+        "why": []
+      }
+    }
+  ]
+}

@@ -1,0 +1,412 @@
+{
+  "description": "§4.6 conflicts: a full remap that misses members, overlaps an applied remap, and makes a relation degenerate.",
+  "cases": [
+    {
+      "name": "a full remap of wren onto moss and ember dormant",
+      "why": "§4.1 full names every live member; §4.11 an applied remap touching the same members; §5.3 step 1 degenerate rows",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai"
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": true,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false,
+              "effects": {
+                "see": "both"
+              }
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            }
+          ],
+          "lineage": {
+            "remaps": [
+              {
+                "id": "r0",
+                "effective_at": 50,
+                "scope": "partial",
+                "entries": [
+                  {
+                    "id": "e0",
+                    "from": [
+                      "moss"
+                    ],
+                    "to": [],
+                    "mode": "unknown",
+                    "past": "keep",
+                    "counts": "merged",
+                    "handles": "keep"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-wren": {
+            "id": "c-wren",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "wren"
+            ]
+          },
+          "c-dm": {
+            "id": "c-dm",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "wren",
+              "kai"
+            ]
+          },
+          "c-moss": {
+            "id": "c-moss",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "moss"
+            ]
+          },
+          "c-open": {
+            "id": "c-open",
+            "kind": "text",
+            "space": "internal"
+          }
+        },
+        "inputs": {
+          "lists": {
+            "list-fav": [
+              "wren",
+              "moss"
+            ]
+          },
+          "sticky": {
+            "autoproxy:c-dm": [
+              "wren"
+            ]
+          },
+          "notify_rules": {
+            "wren": 2
+          },
+          "handles": {
+            "wren": [
+              "wren"
+            ]
+          },
+          "switches": {
+            "wren": [
+              50,
+              150,
+              250
+            ]
+          },
+          "polls": {
+            "wren": 1,
+            "ember": 2
+          },
+          "reactions": {
+            "wren": 3,
+            "ember": 1
+          }
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "full",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "wren"
+              ],
+              "to": [
+                "moss"
+              ],
+              "mode": "replaced",
+              "past": "heirs",
+              "counts": "merged",
+              "handles": "keep"
+            },
+            {
+              "id": "e2",
+              "from": [
+                "ember"
+              ],
+              "to": [],
+              "mode": "dormant",
+              "past": "keep",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "wren"
+            ],
+            "to": [
+              "moss"
+            ],
+            "mode": "replaced",
+            "past": "heirs",
+            "past_default": "heirs",
+            "archive": [
+              {
+                "member": "wren",
+                "ticked": false,
+                "beyond_us": true
+              }
+            ],
+            "create": []
+          },
+          {
+            "entry": "e2",
+            "from": [
+              "ember"
+            ],
+            "to": [],
+            "mode": "dormant",
+            "past": "keep",
+            "past_default": "keep",
+            "archive": [
+              {
+                "member": "ember",
+                "ticked": true,
+                "beyond_us": false
+              }
+            ],
+            "create": []
+          }
+        ],
+        "gains": [
+          {
+            "heir": "moss",
+            "what": "chat",
+            "id": "c-wren",
+            "via": "wren"
+          },
+          {
+            "heir": "moss",
+            "what": "private_chat",
+            "id": "c-dm",
+            "via": "wren"
+          },
+          {
+            "heir": "moss",
+            "what": "sticky",
+            "id": "autoproxy:c-dm",
+            "via": "wren"
+          },
+          {
+            "heir": "moss",
+            "what": "notify_rule",
+            "id": "wren",
+            "via": "wren",
+            "count": 2
+          }
+        ],
+        "losses": [
+          {
+            "member": "wren",
+            "what": "chat",
+            "id": "c-wren"
+          },
+          {
+            "member": "wren",
+            "what": "private_chat",
+            "id": "c-dm"
+          },
+          {
+            "member": "wren",
+            "what": "list",
+            "id": "list-fav"
+          },
+          {
+            "member": "wren",
+            "what": "sticky",
+            "id": "autoproxy:c-dm"
+          }
+        ],
+        "dangling": [],
+        "converging": [
+          {
+            "heir": "moss",
+            "from": [
+              "moss",
+              "wren"
+            ],
+            "polls": 1,
+            "reactions": 3,
+            "counts": "merged"
+          }
+        ],
+        "handles": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "handles": [
+              "wren"
+            ],
+            "choice": "keep"
+          }
+        ],
+        "conflicts": [
+          {
+            "kind": "overlap",
+            "remap": "r0",
+            "members": [
+              "moss"
+            ]
+          },
+          {
+            "kind": "missing",
+            "members": [
+              "kai",
+              "sol"
+            ]
+          },
+          {
+            "kind": "degenerate",
+            "relation": "r-pal"
+          }
+        ],
+        "bounded": null,
+        "fronting": [
+          "wren"
+        ],
+        "past_switches": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "heirs": [
+              "moss"
+            ],
+            "count": 1,
+            "first": 250,
+            "last": 250
+          }
+        ],
+        "export_first": true
+      }
+    }
+  ]
+}

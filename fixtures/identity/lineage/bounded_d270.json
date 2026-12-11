@@ -1,0 +1,564 @@
+{
+  "description": "§4.2's D-270 example through `lineage_resolve`: A→B on [100,200) with past heirs, then B→C from 200. Current expires at until_at; Record keeps the mapping for records written within the epoch.",
+  "cases": [
+    {
+      "name": "before 200 a reads b by Current",
+      "why": "§4.2: the bounded remap is in force at 150",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "until_at": 200
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "c"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 0,
+        "at": 150,
+        "reading": "current"
+      },
+      "expect": {
+        "ids": [
+          "b"
+        ],
+        "recorded_as": "a",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "before 200 a record of a reads b",
+      "why": "§4.2: both readings agree before until_at",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "until_at": 200
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "c"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 100,
+        "at": 150,
+        "reading": "record"
+      },
+      "expect": {
+        "ids": [
+          "b"
+        ],
+        "recorded_as": "a",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "at 250 a stored a reads a by Current",
+      "why": "D-270: Current expires at until_at",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "until_at": 200
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "c"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 0,
+        "at": 250,
+        "reading": "current"
+      },
+      "expect": {
+        "ids": [
+          "a"
+        ],
+        "recorded_as": null,
+        "ended": false,
+        "why": []
+      }
+    },
+    {
+      "name": "at 250 a stored b reads c by Current",
+      "why": "§4.2: B→C applies from 200",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "until_at": 200
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "c"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "b",
+        "written_at": 0,
+        "at": 250,
+        "reading": "current"
+      },
+      "expect": {
+        "ids": [
+          "c"
+        ],
+        "recorded_as": "b",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r2",
+              "entry": "e2",
+              "from": "b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "at 250 a record of a written at 150 reads c, recorded as a",
+      "why": "D-270: Record keeps the epoch, then B→C (written before 200, past heirs)",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "until_at": 200
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "c"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 150,
+        "at": 250,
+        "reading": "record"
+      },
+      "expect": {
+        "ids": [
+          "c"
+        ],
+        "recorded_as": "a",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          },
+          {
+            "lineage": {
+              "remap": "r2",
+              "entry": "e2",
+              "from": "b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a record written before the epoch reads a",
+      "why": "D-270: written before effective_at, so the expired mapping does not apply",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "until_at": 200
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "c"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 50,
+        "at": 250,
+        "reading": "record"
+      },
+      "expect": {
+        "ids": [
+          "a"
+        ],
+        "recorded_as": null,
+        "ended": false,
+        "why": []
+      }
+    },
+    {
+      "name": "a record written from until_at on reads a",
+      "why": "D-270: written at 220, after the epoch",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "until_at": 200
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "c"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 220,
+        "at": 250,
+        "reading": "record"
+      },
+      "expect": {
+        "ids": [
+          "a"
+        ],
+        "recorded_as": null,
+        "ended": false,
+        "why": []
+      }
+    },
+    {
+      "name": "the heir's own record stays the heir's",
+      "why": "§4.2: a record of b written at 220 reads c through B→C",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "until_at": 200
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "c"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "b",
+        "written_at": 220,
+        "at": 250,
+        "reading": "record"
+      },
+      "expect": {
+        "ids": [
+          "c"
+        ],
+        "recorded_as": "b",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r2",
+              "entry": "e2",
+              "from": "b"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

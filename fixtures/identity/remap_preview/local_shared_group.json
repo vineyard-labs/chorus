@@ -1,0 +1,311 @@
+{
+  "description": "§4.11's partial remap of a subsystem: scope local with root sol; g-sol is also contained by tia (D-521), so the preview says \"Also inside tia\" for kai.",
+  "cases": [
+    {
+      "name": "kai is recreated inside sol, whose group tia also contains",
+      "why": "§4.11 local scope; D-521 shared group → AlsoInside; §4.4 group membership read Current (the screen offers to add the heir)",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai"
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            },
+            "tia": {
+              "id": "tia"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": false,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false,
+              "effects": {
+                "see": "both"
+              }
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            },
+            {
+              "id": "r-tia",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "tia"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 3,
+              "link_clock": "000000000003-0000-00000001"
+            }
+          ]
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-wren": {
+            "id": "c-wren",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "wren"
+            ]
+          },
+          "c-dm": {
+            "id": "c-dm",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "wren",
+              "kai"
+            ]
+          },
+          "c-moss": {
+            "id": "c-moss",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "moss"
+            ]
+          },
+          "c-open": {
+            "id": "c-open",
+            "kind": "text",
+            "space": "internal"
+          }
+        },
+        "inputs": {
+          "lists": {
+            "list-fav": [
+              "wren",
+              "moss"
+            ]
+          },
+          "sticky": {
+            "autoproxy:c-dm": [
+              "wren"
+            ]
+          },
+          "notify_rules": {
+            "wren": 2
+          },
+          "handles": {
+            "wren": [
+              "wren"
+            ]
+          },
+          "switches": {
+            "wren": [
+              50,
+              150,
+              250
+            ]
+          },
+          "polls": {
+            "wren": 1,
+            "ember": 2
+          },
+          "reactions": {
+            "wren": 3,
+            "ember": 1
+          }
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "local",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "kai"
+              ],
+              "to": [
+                "kai2"
+              ],
+              "mode": "recreated",
+              "past": "heirs",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ],
+          "root": "sol"
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "kai"
+            ],
+            "to": [
+              "kai2"
+            ],
+            "mode": "recreated",
+            "past": "heirs",
+            "past_default": "heirs",
+            "archive": [],
+            "create": [
+              "kai2"
+            ]
+          }
+        ],
+        "gains": [
+          {
+            "heir": "kai2",
+            "what": "private_chat",
+            "id": "c-dm",
+            "via": "kai"
+          },
+          {
+            "heir": "kai2",
+            "what": "group",
+            "id": "g-sol",
+            "via": "kai"
+          }
+        ],
+        "losses": [
+          {
+            "member": "kai",
+            "what": "private_chat",
+            "id": "c-dm"
+          },
+          {
+            "member": "kai",
+            "what": "group",
+            "id": "g-sol"
+          }
+        ],
+        "dangling": [],
+        "converging": [],
+        "handles": [],
+        "conflicts": [
+          {
+            "kind": "also_inside",
+            "entry": "e1",
+            "member": "kai",
+            "container": "tia"
+          }
+        ],
+        "bounded": null,
+        "fronting": [],
+        "past_switches": [],
+        "export_first": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,399 @@
+{
+  "description": "§4.2 swaps: all entries of one remap replace at once, so A→B with B→A is a permutation; a swap back later gives no badge. §4.1 ended: nobody.",
+  "cases": [
+    {
+      "name": "a swap reads a as b",
+      "why": "§4.2: one remap is applied once, all entries at once",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                },
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "a"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e3",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                },
+                {
+                  "id": "e4",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "a"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 0,
+        "at": 150,
+        "reading": "current"
+      },
+      "expect": {
+        "ids": [
+          "b"
+        ],
+        "recorded_as": "a",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "and b as a",
+      "why": "§4.2: nothing inside a remap is mapped twice",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                },
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "a"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e3",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                },
+                {
+                  "id": "e4",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "a"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "b",
+        "written_at": 0,
+        "at": 150,
+        "reading": "current"
+      },
+      "expect": {
+        "ids": [
+          "a"
+        ],
+        "recorded_as": "b",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e2",
+              "from": "b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a swap back to the original gives no badge",
+      "why": "§4.2 provenance: why keeps the path",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                },
+                {
+                  "id": "e2",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "a"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e3",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                },
+                {
+                  "id": "e4",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "a"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 0,
+        "at": 250,
+        "reading": "current"
+      },
+      "expect": {
+        "ids": [
+          "a"
+        ],
+        "recorded_as": null,
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          },
+          {
+            "lineage": {
+              "remap": "r2",
+              "entry": "e4",
+              "from": "b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "an ended member reads as nobody",
+      "why": "§4.1 ended: heirs are nobody",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [],
+                  "mode": "ended",
+                  "past": "keep",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 0,
+        "at": 150,
+        "reading": "current"
+      },
+      "expect": {
+        "ids": [],
+        "recorded_as": "a",
+        "ended": true,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a record of an ended member kept from before reads a",
+      "why": "§4.1 ended: default past keep",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [],
+                  "mode": "ended",
+                  "past": "keep",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 50,
+        "at": 150,
+        "reading": "record"
+      },
+      "expect": {
+        "ids": [
+          "a"
+        ],
+        "recorded_as": null,
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

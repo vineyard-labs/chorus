@@ -432,6 +432,71 @@ pub fn handover_view(input_json: &str) -> Result<String, String> {
     Ok(js(&crate::handover::view(&input)))
 }
 
+// ─── Identity: lineage and the remap preview (IDENTITY §4.2, §4.6, §11.5) ────────────────────
+
+/// The account's remap rows as a `Lineage`.
+///
+/// TODO(I3a): `rows` becomes the projected rows I3a defines (`{remaps, entries, members}` from
+/// `remap`, `remap_entry`, `remap_member`) read through `identity::lineage::from_rows`, the one
+/// reader of those tables (D-443). Until I3a merges this reads the `Lineage` shape itself
+/// (`{"remaps": [Remap]}`, each remap with its entries nested).
+fn lineage_rows(rows_json: &str) -> Result<crate::identity::lineage::Lineage, String> {
+    parse("remap rows", rows_json)
+}
+
+fn reading(s: &str) -> Result<crate::identity::lineage::Reading, String> {
+    serde_json::from_value(Value::String(s.to_string())).map_err(|_| format!("bad reading {s:?}: record or current"))
+}
+
+/// §4.2: what the member id `id`, recorded at `written_at`, reads as at `at` → `{ids, recorded_as,
+/// ended, why}`. `reading` is `record` (authorship, history, reactions, votes; honours `past`) or
+/// `current` (who is this now: access, presence).
+pub fn lineage_resolve(rows_json: &str, id: &str, written_at: i64, at: i64, reading_s: &str) -> Result<String, String> {
+    let l = lineage_rows(rows_json)?;
+    Ok(js(&crate::identity::lineage::resolve(&l, id, written_at, at, reading(reading_s)?)))
+}
+
+/// [`lineage_resolve`] for a screen of records in one call: `[{id, written_at}]` → one answer per
+/// item, in order.
+pub fn lineage_resolve_many(rows_json: &str, items_json: &str, at: i64, reading_s: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Item {
+        id: String,
+        #[serde(default)]
+        written_at: i64,
+    }
+    let l = lineage_rows(rows_json)?;
+    let items: Vec<Item> = parse("lineage items", items_json)?;
+    let r = reading(reading_s)?;
+    let out: Vec<_> = items.iter().map(|i| crate::identity::lineage::resolve(&l, &i.id, i.written_at, at, r)).collect();
+    Ok(js(&out))
+}
+
+/// §4.6: `{config, at, presence?, chats?, inputs?, remap}` → the preview (`identity::remap::Preview`).
+/// `config` is `identity::Config` with the account's applied remaps in `lineage`, `presence` the
+/// folded front system, `chats` the account's channels, `inputs` what `Config` does not hold
+/// (`identity::remap::Inputs`), `remap` the `remap.create` payload with its id.
+pub fn remap_preview(input_json: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct In {
+        config: crate::identity::Config,
+        #[serde(default)]
+        at: i64,
+        #[serde(default)]
+        presence: crate::front_system::System,
+        #[serde(default)]
+        chats: crate::identity::access::Chats,
+        #[serde(default)]
+        inputs: crate::identity::remap::Inputs,
+        remap: crate::identity::lineage::Remap,
+    }
+    let i: In = parse("remap preview", input_json)?;
+    let resolved = i.presence.resolve();
+    let presence = crate::front_projection::Current { system: i.presence, resolved };
+    let moment = crate::identity::Moment { at: i.at, presence: &presence, reader: None };
+    Ok(js(&crate::identity::remap::preview(&i.config, &moment, &i.chats, &i.inputs, &i.remap)))
+}
+
 /// Notes' tag chips (D-132, `text::hashtags`): `[{text, entities}]` → `{tags: [[tag]] per
 /// message, chips: [{tag, count}]}`, chips most used first, then by tag.
 pub fn note_tags(messages_json: &str) -> Result<String, String> {

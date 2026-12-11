@@ -1,0 +1,211 @@
+{
+  "description": "§4.1/§4.2: `past: both` reads a record written before the remap as the original and the heirs; records from the remap on, and every Current question, read the heirs.",
+  "cases": [
+    {
+      "name": "a record from before reads a and b",
+      "why": "§4.2: both → [x] ++ heirs(e)",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "both",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 50,
+        "at": 150,
+        "reading": "record"
+      },
+      "expect": {
+        "ids": [
+          "a",
+          "b"
+        ],
+        "recorded_as": "a",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a record from the remap on reads b",
+      "why": "§4.2: written_at ≥ effective_at reads the heirs",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "both",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 150,
+        "at": 150,
+        "reading": "record"
+      },
+      "expect": {
+        "ids": [
+          "b"
+        ],
+        "recorded_as": "a",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Current never honours past",
+      "why": "§4.2: Current reads the heirs",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "both",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 50,
+        "at": 150,
+        "reading": "current"
+      },
+      "expect": {
+        "ids": [
+          "b"
+        ],
+        "recorded_as": "a",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "shared: a reads a and b, kept once",
+      "why": "§4.1 shared: heirs are from and to; repeats keep their first position",
+      "call": "lineage_resolve",
+      "input": {
+        "rows": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "shared",
+                  "past": "both",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        },
+        "id": "a",
+        "written_at": 50,
+        "at": 150,
+        "reading": "record"
+      },
+      "expect": {
+        "ids": [
+          "a",
+          "b"
+        ],
+        "recorded_as": "a",
+        "ended": false,
+        "why": [
+          {
+            "lineage": {
+              "remap": "r1",
+              "entry": "e1",
+              "from": "a"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
