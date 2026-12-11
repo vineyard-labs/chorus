@@ -11,9 +11,10 @@
 //! force keeps reading through it; a record written before `effective_at` or from `until_at` on
 //! reads as if the mapping had expired.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::hlc::Hlc;
 
@@ -35,9 +36,12 @@ pub struct Lineage {
     pub remaps: Vec<Remap>,
 }
 
-/// §4.1/§3.2 `remap.create`.
+/// §4.1/§3.2 `remap.create`: the op's payload (the op's entity is `id`), and what
+/// [`from_rows`] reads back from the projected rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Remap {
+    /// The op's entity; never in the payload.
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub effective_at: i64,
@@ -49,13 +53,23 @@ pub struct Remap {
     pub root: Option<String>,
     #[serde(default)]
     pub entries: Vec<RemapEntry>,
-    /// §4.5: the member who agreed to the remap.
+    /// §4.5: a member (often a temporary one the remap creates) who stands in for references
+    /// that would otherwise dangle: chat lists, member lists, sticky speakers, notification rules.
+    /// Never a relation end or a composition part.
     #[serde(default)]
     pub maintainer: Option<String>,
-    /// `remap.reverse` (§4.7).
+    /// Who sees the record (§4.8). Step 1 keeps every remap private (D-520, §4.11): absent, null
+    /// or `{"mode":"private"}`, anything else refused by [`create_problem`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<Value>,
+    /// §3.2's companion manifest: the ops confirmation writes beside the remap (member
+    /// creations and archives, handles, group edits), at most [`MAX_COMPANIONS`], unique.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_ids: Vec<String>,
+    /// `remap.reverse` (§4.7). Never in a `remap.create` payload.
     #[serde(default)]
     pub reversed: bool,
-    /// The remap's own HLC: the second key of §4.2's total order.
+    /// The remap's own HLC: the second key of §4.2's total order. Never in the payload.
     #[serde(default)]
     pub hlc: Hlc,
 }
@@ -205,6 +219,171 @@ pub fn resolve(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Reading
     let ended = ids.is_empty();
     let recorded_as = (ids != [id.to_string()]).then(|| id.to_string());
     Heirs { ids, recorded_as, ended, why }
+}
+
+// ─── The records: `remap.create`, `remap.reverse` (§3.2, slice I3a) ───────────────────────────
+
+/// The keys a `remap.create` payload may carry (§3.2). `note` is listed so a device that writes one
+/// gets a plain refusal rather than "not a field": step 1 refuses it (§4.11, E3 seals it).
+pub const CREATE_FIELDS: &[&str] =
+    &["effective_at", "until_at", "scope", "root", "entries", "maintainer", "visibility", "note", "companion_ids"];
+const ENTRY_FIELDS: &[&str] = &["id", "from", "to", "mode", "past", "counts", "handles"];
+/// §3.2: at most this many entries in one remap.
+pub const MAX_ENTRIES: usize = 500;
+/// §3.2: at most this many companion op ids in one remap's manifest.
+pub const MAX_COMPANIONS: usize = 5000;
+
+/// Step 1 shares no remap with other accounts (D-520, §4.11): the refusal a non-private
+/// `visibility` gets, on every device and at ingest.
+pub const SHARING_LATER: &str = "Sharing a remap with friends comes in a later update.";
+/// The server's refusal of a `scope: full` remap that leaves out a live member it knows (§4.1).
+pub const FULL_NAMES_EVERY_MEMBER: &str = "A full remap must name every member.";
+/// The server's refusal of a remap naming another account's member (D-119, §3.2).
+pub const FOREIGN_MEMBER: &str = "This remap names a member of another account.";
+
+/// `visibility` as step 1 allows it: absent, null or exactly `{"mode":"private"}` (§4.11).
+fn private_only(v: &Value) -> bool {
+    v.is_null()
+        || v.as_object().is_some_and(|m| m.len() == 1 && m.get("mode").and_then(Value::as_str) == Some("private"))
+}
+
+/// A non-empty list of different non-empty ids, or `None` with what is wrong.
+fn id_list<'a>(v: Option<&'a Value>, key: &str, allow_empty: bool) -> Result<Vec<&'a str>, String> {
+    let bad = || format!("{key} must be a list of different member ids");
+    let list = match v {
+        None | Some(Value::Null) if allow_empty => return Ok(Vec::new()),
+        Some(Value::Array(a)) => a,
+        _ => return Err(bad()),
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(list.len());
+    for x in list {
+        match x.as_str() {
+            Some(s) if !s.is_empty() && seen.insert(s) => out.push(s),
+            _ => return Err(bad()),
+        }
+    }
+    if out.is_empty() && !allow_empty {
+        return Err(bad());
+    }
+    Ok(out)
+}
+
+fn named<T: serde::de::DeserializeOwned>(v: Option<&Value>, key: &str, allowed: &str) -> Result<Option<T>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|_| format!("{key} must be one of {allowed}")),
+    }
+}
+
+/// §3.2's `remap.create` rules, on every device and at ingest (`op::validate_new`): the first
+/// problem, or `None`. The server adds what needs its tables (`chorus-server` `remap::refusal`:
+/// own members, a full scope naming every live member, companions, a second create).
+pub fn create_problem(payload: &Value) -> Option<String> {
+    create_rules(payload).err()
+}
+
+fn create_rules(payload: &Value) -> Result<(), String> {
+    let Some(obj) = payload.as_object() else { return Err("a remap must be a JSON object".into()) };
+    if let Some(k) = obj.keys().find(|k| !CREATE_FIELDS.contains(&k.as_str())) {
+        return Err(format!("{k} is not a remap field"));
+    }
+    // Step 1 (D-520, §4.11): only us, and no note.
+    if obj.get("visibility").is_some_and(|v| !private_only(v)) {
+        return Err(SHARING_LATER.into());
+    }
+    if obj.get("note").is_some_and(|v| !v.is_null()) {
+        return Err("A remap's note comes in a later update.".into());
+    }
+    let Some(effective_at) = obj.get("effective_at").and_then(Value::as_i64) else {
+        return Err("effective_at must be a time in ms".into());
+    };
+    match obj.get("until_at") {
+        None | Some(Value::Null) => {}
+        Some(v) if v.as_i64().is_some_and(|u| u > effective_at) => {}
+        Some(_) => return Err("until_at must be a time after effective_at".into()),
+    }
+    let Some(scope) = named::<RemapScope>(obj.get("scope"), "scope", "full, partial, local")? else {
+        return Err("scope must be one of full, partial, local".into());
+    };
+    let one_id = |key: &str| -> Result<Option<&str>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.as_str())),
+            Some(_) => Err(format!("{key} must be a member id")),
+        }
+    };
+    let root = one_id("root")?;
+    one_id("maintainer")?;
+    if scope == RemapScope::Local && root.is_none() {
+        return Err("a local remap names the member it is inside (root)".into());
+    }
+    let companions = match obj.get("companion_ids") {
+        None | Some(Value::Null) => Vec::new(),
+        v => id_list(v, "companion_ids", true)
+            .map_err(|_| "companion_ids must be a list of different op ids".to_string())?,
+    };
+    if companions.len() > MAX_COMPANIONS {
+        return Err(format!("a remap names at most {MAX_COMPANIONS} companion ops"));
+    }
+    let Some(entries) = obj.get("entries").and_then(Value::as_array) else {
+        return Err("entries must be a list".into());
+    };
+    if entries.is_empty() || entries.len() > MAX_ENTRIES {
+        return Err(format!("a remap has 1 to {MAX_ENTRIES} entries"));
+    }
+    let mut entry_ids = BTreeSet::new();
+    let mut in_from = BTreeSet::new();
+    // §3.2: entries sharing an heir count it the same way (§4.9)
+    let mut heir_counts: BTreeMap<&str, Counts> = BTreeMap::new();
+    for e in entries {
+        let Some(e) = e.as_object() else { return Err("each entry must be a JSON object".into()) };
+        if let Some(k) = e.keys().find(|k| !ENTRY_FIELDS.contains(&k.as_str())) {
+            return Err(format!("{k} is not an entry field"));
+        }
+        match e.get("id").and_then(Value::as_str) {
+            Some(id) if !id.is_empty() && entry_ids.insert(id) => {}
+            _ => return Err("each entry needs its own id".into()),
+        }
+        let from = id_list(e.get("from"), "from", false)?;
+        for m in &from {
+            if !in_from.insert(*m) {
+                return Err("a member is in at most one entry's from".into());
+            }
+        }
+        let to = id_list(e.get("to"), "to", true)?;
+        let Some(mode) =
+            named::<RemapMode>(e.get("mode"), "mode", "dormant, recreated, replaced, shared, unknown, ended")?
+        else {
+            return Err("mode must be one of dormant, recreated, replaced, shared, unknown, ended".into());
+        };
+        let Some(past) = named::<Past>(e.get("past"), "past", "keep, heirs, both")? else {
+            return Err("past must be one of keep, heirs, both".into());
+        };
+        let counts = named::<Counts>(e.get("counts"), "counts", "merged, split")?.unwrap_or_default();
+        named::<Handles>(e.get("handles"), "handles", "keep, pass")?;
+        // §3.2: no separate heir exactly for these three, and an earlier record never reads as
+        // nobody, so their `past` is `keep`
+        let no_heir = matches!(mode, RemapMode::Dormant | RemapMode::Unknown | RemapMode::Ended);
+        if no_heir != to.is_empty() {
+            return Err("to is empty exactly for dormant, unknown and ended".into());
+        }
+        if no_heir && past != Past::Keep {
+            return Err("past is keep for dormant, unknown and ended".into());
+        }
+        for heir in to {
+            if heir_counts.insert(heir, counts).is_some_and(|c| c != counts) {
+                return Err("entries that share an heir count it the same way".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `remap.reverse`: exactly `{reversed: bool}` (§3.2, §4.7).
+pub fn reverse_problem(payload: &Value) -> Option<String> {
+    let ok = payload.as_object().is_some_and(|m| m.len() == 1 && m.get("reversed").is_some_and(Value::is_boolean));
+    (!ok).then(|| "a reversal is {reversed: true or false}".to_string())
 }
 
 #[cfg(test)]
