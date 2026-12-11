@@ -107,7 +107,7 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   took 180 ms on the 150 ms 50k-search first screen (2026-11-07). A new timing assert should read it.
 - Budgets checked by `verify.py`: the web JS that opens the app ≤ 300 KB gz (D-116; since D-156 the
   entry script and its static imports, not every chunk; over budget, move a screen into
-  `web/src/lib/lazy-screens.ts`), wasm ≤ 500 KB gz (D-108). Notes or handoffs quoting 200 KB JS / 300 KB wasm predate those decisions.
+  `web/src/lib/lazy-screens.ts`), wasm ≤ 560 KB gz (D-108, raised by D-524). Notes or handoffs quoting 200 KB JS / 300 KB wasm predate those decisions.
   Moving code behind `import()` can make the opening script *bigger*: rolldown (Vite 8) moves every
   module that both the opening script and the new lazy file import into a shared chunk of its own,
   and each extra chunk costs gzip overhead. Making AdvancedSharing lazy added 1.3 KB gz, and a

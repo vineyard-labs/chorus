@@ -3338,7 +3338,7 @@ design sets: a root carries its roster's wraps in one op, so the 256 KiB per-op 
 bites before the 500-op / 1 MB push frame (SYNC; triage "Stage 1 merged into lane E"); the
 3000-byte notification payload (§6.2) carries no root roster; the QR codes,
 which carry no public key today and should not start to, and the web budgets of §10 (WebCrypto
-may not offer ML-KEM, and a wasm implementation counts against the 500 KB gz wasm budget). None
+may not offer ML-KEM, and a wasm implementation counts against the wasm budget (560 KB gz, D-524)). None
 of that needs a change to a record's shape: the stage adds values, their rules and fixtures.
 
 Decoding is strict, so every byte string has exactly one text: base64url takes no padding and no
@@ -6117,7 +6117,7 @@ another.
 | Budget (SPEC §9) | Effect | Measure in E1 |
 | --- | --- | --- |
 | Web opening JS ≤ 300 KB gz (D-116, D-156; 291 KB on 2026-11-13) | The seal glue (WebCrypto calls, envelope handling, keyring store) is in the opening script, estimated 6–10 KB gz; setup, Link, recovery and friends screens load on demand (`lazy-screens.ts`). Ciphers are WebCrypto, so no cipher code ships. | gz size of the glue; `verify.py`'s count |
-| Wasm ≤ 500 KB gz (D-108) | Layouts only (classes, bound values, AD, padding, envelope parse, plan/finish, the MAC and signature statements, canonical payloads, keys::due and the chains, base32, codes, Shamir, file layout), no cipher crates (`seal` feature off for `chorus-wasm`), estimated 15–30 KB gz. | before/after |
+| Wasm ≤ 560 KB gz (D-108, D-524) | Layouts only (classes, bound values, AD, padding, envelope parse, plan/finish, the MAC and signature statements, canonical payloads, keys::due and the chains, base32, codes, Shamir, file layout), no cipher crates (`seal` feature off for `chorus-wasm`), estimated 15–30 KB gz. | before/after |
 | Android cold start ≤ 1 s | The front card renders from the projection (plaintext in SQLCipher); the keyring loads after the first frame. The `.so` grows by p256 (ECDH and ECDSA), aes-gcm, hkdf, hmac (estimated 150–250 KB per ABI). | cold start on the device; `.so` size |
 | Send → rendered ≤ 50 ms; widget → switch ≤ 150 ms | Sealing is off the render path (§3.7); a switch without a note seals nothing. | unchanged tests |
 | Reconnect with 5 000 queued ops ≤ 10 s | Outbox already sealed; incoming ops opened on arrival: native AES-GCM is fast, WebCrypto costs a call per field (estimated 0.05–0.2 ms). | opening 5 000 typical ops on web and Android |
