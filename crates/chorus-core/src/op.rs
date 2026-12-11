@@ -528,7 +528,9 @@ pub static CATALOGUE: &[KindSpec] = &[
     // IDENTITY §3.2 (I3a, D-520): a remap is made once, immutable like a message (a second create
     // for its id is refused at ingest); changing it is a reversal plus a new remap. The reversal is
     // LWW by canonical (HLC, id) on the remap row, keyed by the op's entity.
-    k!("remap.create", "remap", Account, Append, crate::identity::lineage::CREATE_FIELDS),
+    // Append kinds carry no allowlist here (the seal tables read one as leaf paths, and `entries`
+    // is a list); `lineage::create_problem` refuses a key outside `CREATE_FIELDS` instead.
+    k!("remap.create", "remap", Account, Append),
     k!("remap.reverse", "remap", Account, Special),
     k!("list.set", "member_list", Account, Set, LIST_FIELDS),
     k!("list.delete", "member_list", Account, Delete),
