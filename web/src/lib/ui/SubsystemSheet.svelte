@@ -43,7 +43,7 @@
         {#each existing as { g, owners } (g.id)}
           <button class="existing" onclick={() => link(g.id)}>
             <GroupTile group={g} size={36} />
-            <span><strong>{groupPath(g, gs)}</strong><span>{groupLine(groupMembers(projection, g.id).filter((m) => m.id !== member.id).length, undefined)}{#if owners.length} · Shared with {nameList(owners)}{/if}</span></span>
+            <span><strong>{groupPath(g, gs)}</strong><span>{groupLine(groupMembers(projection, g.id).filter((m) => m.id !== member.id).length, undefined)}{owners.length ? ` · Shared with ${nameList(owners)}` : ''}</span></span>
           </button>
         {/each}
       </FormCard>
