@@ -1563,7 +1563,7 @@
     },
     {
       "name": "ended: references drop, the chat only wren was listed in is no longer present, the relation row is inactive",
-      "why": "§4.1 ended (nobody, past keep, archive ticked: wren is only us), §4.5 without a maintainer, §4.4 relation ends",
+      "why": "§4.1 ended (nobody, past keep, archive ticked: wren is only us), §4.5 without a maintainer, §4.4 relation ends; the inactive row names the member the remap takes off it (wren), not moss who stays",
       "call": "remap_preview",
       "input": {
         "config": {
@@ -1838,8 +1838,7 @@
             "what": "relation",
             "id": "r-pal",
             "members": [
-              "wren",
-              "moss"
+              "wren"
             ],
             "fate": "inactive"
           }

@@ -161,7 +161,7 @@ pub enum Fate {
     Inactive,
 }
 
-/// A reference whose `Current` reading becomes nobody (§4.5), with the members it loses.
+/// A reference whose `Current` reading becomes nobody (§4.5), with the members the remap takes off it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Dangling {
     pub what: What,
@@ -491,7 +491,13 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
                     .map(|e| e.id.clone())
                     .collect();
                 if !ended.is_empty() {
-                    let gone = had.iter().map(|(h, _)| h.clone()).collect();
+                    // As in the branch above: the members the remap takes off the row, not the
+                    // ones still there (the row reaches none of them while it is inactive).
+                    let stays = |h: &String| {
+                        after.members.get(h).is_some_and(|mb| mb.active())
+                            && lineage::resolve(&after.lineage, h, 0, at, Reading::Current).ids.contains(h)
+                    };
+                    let gone = had.iter().map(|(h, _)| h.clone()).filter(|h| !stays(h)).collect();
                     dangling.push(Dangling { what, id: row.id.clone(), members: gone, fate: Fate::Inactive });
                 } else if aside_after.contains(&row.id) {
                     conflicts.push(Conflict::SetAside { relation: row.id.clone() });
