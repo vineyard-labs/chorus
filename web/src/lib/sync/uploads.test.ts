@@ -16,7 +16,7 @@ interface Upload {
 const uploaded: string[] = [];
 
 vi.mock('./persist', () => ({
-  pendingBlobs: async () => store.uploads,
+  pendingBlobs: async () => store.uploads.map((u) => ({ ...u })), // what a read of IndexedDB gives
   queueBlob: async () => {},
   uploadedBlob: async (hash: string) => {
     uploaded.push(hash);
@@ -26,6 +26,11 @@ vi.mock('./persist', () => ({
     const u = store.uploads.find((x) => x.hash === hash);
     if (u) u.blocked = { code, message, at };
   },
+  releaseUpgradedBlobs: vi.fn(async (account: string) => {
+    for (const u of store.uploads) {
+      if (u.account_id === account && u.blocked?.code === 'upgrade_required') delete u.blocked;
+    }
+  }),
   retryBlob: async (hash: string) => {
     const u = store.uploads.find((x) => x.hash === hash);
     if (u) delete u.blocked;
@@ -47,7 +52,7 @@ vi.mock('../http', () => ({
   RateLimitedError: class RateLimitedError extends Error {},
 }));
 
-const { flushUploads } = await import('./uploads');
+const { flushUploads, retryUpload } = await import('./uploads');
 const persist = await import('./persist');
 
 const file = (hash: string): Upload => ({ hash, blob: new Blob([new Uint8Array(4)]), mime: 'image/png', account_id: 'a' });
@@ -55,13 +60,73 @@ const device = { account_id: 'a', session: 'token' } as never;
 const refusal = (status: number, code: string, message: string) =>
   new Response(JSON.stringify({ error: { code, message, retry: false } }), { status });
 
-beforeEach(() => {
+beforeEach(async () => {
   store.uploads = [];
   answers.length = 0;
   uploaded.length = 0;
+  await flushUploads(device, true);
 });
 
 describe('uploads the server refuses for good', () => {
+  it('releases both files before the first network failure, with no second welcome', async () => {
+    vi.useFakeTimers();
+    try {
+      store.uploads = ['photo', 'thumb'].map(hash => ({
+        ...file(hash), blocked: { code: 'upgrade_required', message: 'update', at: 1 },
+      }));
+      answers.push(new Response(null, { status: 503 }), new Response(), new Response());
+      await flushUploads(device, true);
+      expect(store.uploads.map(u => u.blocked)).toEqual([undefined, undefined]);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(uploaded).toEqual(['photo', 'thumb']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('drains a welcome received while another flush is reading the queue', async () => {
+    store.uploads = [{ ...file('photo'), blocked: { code: 'upgrade_required', message: 'update', at: 1 } }];
+    answers.push(new Response());
+    await Promise.all([flushUploads(device), flushUploads(device, true)]);
+    expect(uploaded).toEqual(['photo']);
+  });
+
+  it('a file retried while another is on its way goes in the same flush', async () => {
+    store.uploads = [file('photo'), { ...file('big'), blocked: { code: 'quota', message: 'full', at: 1 } }];
+    answers.push(new Response(), new Response());
+    const first = flushUploads(device);
+    for (let i = 0; i < 4; i++) await Promise.resolve(); // it has read the queue
+    await retryUpload('big', device);
+    void flushUploads(device);
+    await first;
+    expect(uploaded).toEqual(['photo', 'big']);
+  });
+
+  it('stops ordinary flushes too after a read-only welcome', async () => {
+    store.uploads = [file('photo')];
+    answers.push(new Response());
+    await flushUploads(device, false);
+    await flushUploads(device);
+    expect(uploaded).toEqual([]);
+    await flushUploads(device, true);
+    expect(uploaded).toEqual(['photo']);
+  });
+
+  it('retries a failed release transaction before any send without another welcome', async () => {
+    vi.useFakeTimers();
+    try {
+      store.uploads = [{ ...file('photo'), blocked: { code: 'upgrade_required', message: 'update', at: 1 } }];
+      answers.push(new Response());
+      vi.mocked(persist.releaseUpgradedBlobs).mockRejectedValueOnce(new Error('aborted'));
+      await flushUploads(device, true);
+      expect(answers).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(uploaded).toEqual(['photo']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('are set aside with the reason and do not hold up the files behind them', async () => {
     const big = file('a'.repeat(64));
     const small = file('b'.repeat(64));

@@ -508,6 +508,15 @@ fn store_and_project(
     preserved: bool,
     now: i64,
 ) -> anyhow::Result<Vec<Op>> {
+    // D-531: who this op itself puts in front, against who was there already
+    let before = if !preserved
+        && o.kind.starts_with("front.")
+        && let Some(account) = o.scope.strip_prefix("account:")
+    {
+        Some(crate::notifier::Before::load(conn, account)?)
+    } else {
+        None
+    };
     let seq = oplog::insert(conn, o, suspect, preserved)?;
     o.seq = Some(seq);
     project::take_emoji_renames();
@@ -524,8 +533,9 @@ fn store_and_project(
     if !preserved
         && o.kind.starts_with("front.")
         && let Some(account) = o.scope.strip_prefix("account:")
+        && let Some(before) = &before
     {
-        crate::notifier::on_front_op(conn, account, o, now)?;
+        crate::notifier::on_front_op(conn, account, o, before, now)?;
         // handovers waiting for the next switch that this one delivers ring now (D-132)
         crate::activity::handovers_after_front(conn, account, o, now)?;
     }
@@ -577,7 +587,7 @@ fn store_and_project(
     {
         let subject_type = o.kind.split_once('.').map(|(kind, _)| kind).unwrap_or_default();
         if crate::fronts::has_current_reference(conn, account, subject_type, id)? {
-            crate::notifier::on_front_change(conn, account, now)?;
+            crate::notifier::on_late_parent(conn, account, id, now)?;
             crate::space_fronts::on_change(conn, account, false, now)?;
         }
     }

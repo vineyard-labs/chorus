@@ -78,6 +78,33 @@ struct Rule {
 }
 
 const RULES: &[Rule] = &[
+    Rule {
+        name: "D-531: no raw notification reads in exports, sync or other follower surfaces",
+        patterns: &[
+            MatchKind::StringSqlPhrase(&["FROM", "notification"]),
+            MatchKind::StringSqlPhrase(&["JOIN", "notification"]),
+        ],
+        allow: &[
+            AllowEntry { file: "crates/chorus-server/src/notifier.rs", reason: "queue and explicit follower DTOs" },
+            AllowEntry { file: "crates/chorus-server/src/activity.rs", reason: "non-switch deliveries" },
+            AllowEntry { file: "crates/chorus-server/src/health.rs", reason: "queue depth only" },
+            AllowEntry { file: "crates/chorus-server/src/data_locations.rs", reason: "purge" },
+        ],
+        fn_allow: &[],
+    },
+    Rule {
+        name: "D-531: what of a waiting reveal a follower may see now is answered in the notifier only",
+        patterns: &[
+            MatchKind::FnDef("seen_now"),
+            MatchKind::CodePath("notify::narrow"),
+            MatchKind::CodePath("notify::plan"),
+        ],
+        allow: &[AllowEntry {
+            file: "crates/chorus-server/src/notifier.rs",
+            reason: "Sharing::seen_now, the one judgement of a waiting row",
+        }],
+        fn_allow: &[],
+    },
     // Slice 1b stage A (ACCESS.md §4.1, §6.5): the read side's answers are defined in `access/` only.
     // A caller may name them (`access::read::op_visible_to`), never define a second one.
     Rule {

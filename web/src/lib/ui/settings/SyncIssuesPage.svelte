@@ -29,6 +29,7 @@
   });
   const retry = async (hash: string) => {
     await retryUpload(hash, sync.device);
+    sync.flushFiles();
     await load();
   };
   const copy = (issue: SyncIssue) => void navigator.clipboard?.writeText(issueText(issue));

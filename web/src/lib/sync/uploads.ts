@@ -9,6 +9,7 @@ import {
   onBehalf,
   pendingBlobs,
   queueBlob,
+  releaseUpgradedBlobs,
   retryBlob,
   uploadedBlob,
   type BlobUpload,
@@ -16,9 +17,16 @@ import {
 } from './persist';
 
 const CHUNK = 4 * 1024 * 1024;
-let running = false;
-let retry: ReturnType<typeof setTimeout> | null = null;
-let latestDevice: DeviceRecord | null = null;
+interface Queue {
+  device: DeviceRecord;
+  writable: boolean;
+  welcome: boolean;
+  /** asked again while it was sending: the queue is read once more */
+  again?: boolean;
+  running?: Promise<void>;
+  retry?: ReturnType<typeof setTimeout>;
+}
+const queues = new Map<string, Queue>();
 
 /** A refusal the uploader must not retry by itself: the server answered `retry: false` (a quota, a
  * suspension, a file too large). {@link flushUploads} sets the upload aside, keeps its bytes and
@@ -76,14 +84,14 @@ export async function stageBlob(blob: Blob, mime: string, accountId: string): Pr
   return upload;
 }
 
-async function send(upload: BlobUpload, dev: DeviceRecord): Promise<void> {
+async function send(upload: BlobUpload, dev: DeviceRecord, queue: Queue): Promise<boolean> {
   const url = `${apiBase()}/blobs/${upload.hash}`;
   const auth = { authorization: `Bearer ${dev.session}` };
   const head = await apiFetch(url, { method: 'HEAD', headers: auth });
   // 200: stored and readable - the caller uploaded it or holds it, including a re-send after a
   // restore (SYNC.md §7.3). A 403 is not an answer this endpoint gives any more; treating it as
   // done dropped a file the server had refused.
-  if (head.status === 200) return;
+  if (head.status === 200) return true;
   // A HEAD carries no body, so a refusal's reason cannot be read from it: a 507 is the quota (the
   // server has already dropped the refused upload), so set the file aside instead of stalling the
   // queue for ten seconds and sending a chunk that can only be refused again.
@@ -104,6 +112,7 @@ async function send(upload: BlobUpload, dev: DeviceRecord): Promise<void> {
   // done dropped the file from the queue with nothing stored.
   if (head.status === 206 && offset === upload.blob.size) offset = 0;
   while (offset < upload.blob.size) {
+    if (!queue.writable) return false;
     const end = Math.min(offset + CHUNK, upload.blob.size);
     const response = await apiFetch(url, {
       method: 'PUT',
@@ -121,54 +130,88 @@ async function send(upload: BlobUpload, dev: DeviceRecord): Promise<void> {
     }
     offset = end;
   }
+  return true;
 }
 
 /** Send what waits. `mayWrite`: the server has just welcomed this device without `read_only`, so a
  * file it refused only because this browser's Chorus was out of date goes by itself, as the core
  * sends again what was written then (IDENTITY §11.2). Other refusals wait for the person's Retry. */
-export async function flushUploads(dev: DeviceRecord | null, mayWrite = false): Promise<void> {
-  latestDevice = dev;
-  if (!dev || running) return;
-  if (retry) clearTimeout(retry);
-  running = true;
-  // what this flush writes is for `dev`'s account, in the copy this tab opened, whatever happens meanwhile
-  const fence = onBehalf('upload', { account: dev.account_id });
+export async function flushUploads(dev: DeviceRecord | null, mayWrite?: boolean): Promise<void> {
+  if (!dev) return;
+  const key = JSON.stringify([dev.account_id, dev.device_id]);
+  const queue: Queue = queues.get(key) ?? { device: dev, writable: false, welcome: false };
+  if (mayWrite === false) {
+    queue.writable = queue.welcome = false;
+    clearTimeout(queue.retry);
+    if (!queue.running) queues.delete(key);
+    return;
+  }
+  if (mayWrite === undefined && !queue.writable) return;
+  queues.set(key, queue);
+  queue.device = dev;
+  if (mayWrite !== undefined) {
+    queue.writable = mayWrite;
+    queue.welcome = mayWrite;
+  }
+  if (queue.running) {
+    queue.again = true;
+    return queue.running;
+  }
+  clearTimeout(queue.retry);
+  queue.running = drain(queue, key);
+  return queue.running;
+}
+
+async function drain(queue: Queue, key: string): Promise<void> {
   try {
-    for (const upload of await pendingBlobs()) {
-      if (upload.account_id !== dev.account_id) continue;
-      if (upload.blocked) {
-        if (!mayWrite || upload.blocked.code !== 'upgrade_required') continue;
-        await retryBlob(upload.hash, fence);
-      }
-      try {
-        await send(upload, dev);
-      } catch (error) {
-        if (error instanceof UploadRefused) {
-          // nothing waiting will help: set it aside with the reason, keep the bytes, and let the
-          // files behind it go (Sync issues offers Retry once the quota or the suspension changes)
-          await blockBlob(upload.hash, error.code, error.message, Date.now(), fence);
-          continue;
+    do {
+      queue.again = false;
+      const dev = queue.device;
+      const fence = onBehalf('upload', { account: dev.account_id, device: dev.device_id });
+      if (queue.welcome) {
+        queue.welcome = false;
+        try {
+          await releaseUpgradedBlobs(dev.account_id, fence);
+        } catch (error) {
+          queue.welcome = queue.writable;
+          throw error;
         }
-        throw error;
       }
-      // keep this browser's copy for offline viewing before the queued one goes (the offline cache
-      // is not IndexedDB: the fence is read right before, so an erased copy gets no file back)
-      if (!(await fenceHolds(fence))) break;
-      await keepBlob(upload.hash, upload.blob, upload.mime);
-      await uploadedBlob(upload.hash, fence);
-    }
+      if (!(await fenceHolds(fence))) return;
+      for (const upload of await pendingBlobs()) {
+        if (!queue.writable || queue.welcome) break;
+        if (upload.account_id !== dev.account_id || upload.blocked) continue;
+        try {
+          if (!(await send(upload, dev, queue))) break;
+        } catch (error) {
+          if (error instanceof UploadRefused) {
+            // nothing waiting will help: set it aside with the reason, keep the bytes, and let the
+            // files behind it go (Sync issues offers Retry once the quota or the suspension changes)
+            await blockBlob(upload.hash, error.code, error.message, Date.now(), fence);
+            continue;
+          }
+          throw error;
+        }
+        // keep this browser's copy for offline viewing before the queued one goes (the offline cache
+        // is not IndexedDB: the fence is read right before, so an erased copy gets no file back)
+        if (!(await fenceHolds(fence))) break;
+        await keepBlob(upload.hash, upload.blob, upload.mime);
+        await uploadedBlob(upload.hash, fence);
+      }
+    } while (queue.writable && (queue.welcome || queue.again));
   } catch (error) {
     console.warn('Blob upload paused; will retry', error);
     // a rate-limited chunk waits as long as the server asked, if that's longer
     const wait = error instanceof RateLimitedError ? Math.max(10_000, error.retryAfterMs) : 10_000;
-    retry = setTimeout(() => void flushUploads(latestDevice), wait);
+    if (queue.writable) queue.retry = setTimeout(() => void flushUploads(queue.device), wait);
   } finally {
-    running = false;
+    queue.running = undefined;
+    if (!queue.writable) queues.delete(key);
   }
 }
 
-/** Try a refused upload again (the person's Retry in Sync issues) and flush the queue. */
+/** Try a refused upload again (the person's Retry in Sync issues). Only the syncing tab sends:
+ * `sync.flushFiles` next. */
 export async function retryUpload(hash: string, dev: DeviceRecord | null): Promise<void> {
   await retryBlob(hash, onBehalf('upload', dev ? { account: dev.account_id } : {}));
-  await flushUploads(dev);
 }
