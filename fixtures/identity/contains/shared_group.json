@@ -1,0 +1,1184 @@
+{
+  "description": "Several members may contain one subsystem group (D-521, owner 2026-12-11 \"Any number may share\"): Contains is exclusive on its `from` end only, so each container's row acts, while a member still has one subsystem group of its own (§3.6, §5.3 step 2, §5.6).",
+  "cases": [
+    {
+      "name": "two members whose prefs name one group both contain it",
+      "why": "D-521, §3.6 'Several members, one group': Contains is exclusive on `from` only (§5.4), so both pref-sourced rows act; a chat listing either container includes the group's parts, side and profile posts are per container, a chat with a part includes no container, and nothing is set aside",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "foxglove": {
+            "id": "foxglove"
+          },
+          "santiago": {
+            "id": "santiago"
+          },
+          "ivy": {
+            "id": "ivy"
+          },
+          "wren": {
+            "id": "wren"
+          }
+        },
+        "groups": {
+          "gS": {
+            "id": "gS",
+            "kind": "subsystem",
+            "members": [
+              "ivy",
+              "wren"
+            ]
+          }
+        },
+        "prefs": {
+          "member_subsystem": {
+            "foxglove": [
+              "gS",
+              "000000000001-0000-00000001"
+            ],
+            "santiago": [
+              "gS",
+              "000000000002-0000-00000001"
+            ]
+          }
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {
+        "cf": {
+          "id": "cf",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "foxglove"
+          ]
+        },
+        "cs": {
+          "id": "cs",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "santiago"
+          ]
+        },
+        "ci": {
+          "id": "ci",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "ivy"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "edges": {
+            "act": [
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "041e85a8-5e70-82f0-b521-a5d5b324e11c",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "wren",
+                "kind": "direct",
+                "relation": "041e85a8-5e70-82f0-b521-a5d5b324e11c",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "2715b4ba-1383-8760-9630-969f1a290ad8",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              },
+              {
+                "from": "wren",
+                "kind": "direct",
+                "relation": "2715b4ba-1383-8760-9630-969f1a290ad8",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              }
+            ],
+            "posts": [
+              {
+                "from": "foxglove",
+                "kind": "direct",
+                "relation": "041e85a8-5e70-82f0-b521-a5d5b324e11c",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "ivy",
+                "transitive": true
+              },
+              {
+                "from": "santiago",
+                "kind": "direct",
+                "relation": "2715b4ba-1383-8760-9630-969f1a290ad8",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "ivy",
+                "transitive": true
+              },
+              {
+                "from": "foxglove",
+                "kind": "direct",
+                "relation": "041e85a8-5e70-82f0-b521-a5d5b324e11c",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "wren",
+                "transitive": true
+              },
+              {
+                "from": "santiago",
+                "kind": "direct",
+                "relation": "2715b4ba-1383-8760-9630-969f1a290ad8",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "wren",
+                "transitive": true
+              }
+            ],
+            "see": [
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "041e85a8-5e70-82f0-b521-a5d5b324e11c",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "wren",
+                "kind": "direct",
+                "relation": "041e85a8-5e70-82f0-b521-a5d5b324e11c",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "2715b4ba-1383-8760-9630-969f1a290ad8",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              },
+              {
+                "from": "wren",
+                "kind": "direct",
+                "relation": "2715b4ba-1383-8760-9630-969f1a290ad8",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              }
+            ],
+            "side": [
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "041e85a8-5e70-82f0-b521-a5d5b324e11c",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "wren",
+                "kind": "direct",
+                "relation": "041e85a8-5e70-82f0-b521-a5d5b324e11c",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "2715b4ba-1383-8760-9630-969f1a290ad8",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              },
+              {
+                "from": "wren",
+                "kind": "direct",
+                "relation": "2715b4ba-1383-8760-9630-969f1a290ad8",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              }
+            ]
+          },
+          "here": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          },
+          "shown": []
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "cf",
+            "expect": {
+              "closed_for_us": false,
+              "kept": [
+                "foxglove",
+                "ivy",
+                "wren"
+              ],
+              "speakers": [
+                "foxglove",
+                "ivy",
+                "wren"
+              ],
+              "visible": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "cf",
+                    "member": "foxglove"
+                  }
+                },
+                {
+                  "edge": {
+                    "effect": "see",
+                    "from": "ivy",
+                    "relation": "041e85a8-5e70-82f0-b521-a5d5b324e11c",
+                    "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                    "to": "foxglove"
+                  }
+                },
+                {
+                  "edge": {
+                    "effect": "see",
+                    "from": "wren",
+                    "relation": "041e85a8-5e70-82f0-b521-a5d5b324e11c",
+                    "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                    "to": "foxglove"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "cs",
+            "expect": {
+              "closed_for_us": false,
+              "kept": [
+                "santiago",
+                "ivy",
+                "wren"
+              ],
+              "speakers": [
+                "santiago",
+                "ivy",
+                "wren"
+              ],
+              "visible": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "cs",
+                    "member": "santiago"
+                  }
+                },
+                {
+                  "edge": {
+                    "effect": "see",
+                    "from": "ivy",
+                    "relation": "2715b4ba-1383-8760-9630-969f1a290ad8",
+                    "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                    "to": "santiago"
+                  }
+                },
+                {
+                  "edge": {
+                    "effect": "see",
+                    "from": "wren",
+                    "relation": "2715b4ba-1383-8760-9630-969f1a290ad8",
+                    "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                    "to": "santiago"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "ci",
+            "expect": {
+              "closed_for_us": false,
+              "kept": [
+                "ivy"
+              ],
+              "speakers": [
+                "ivy"
+              ],
+              "visible": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "ci",
+                    "member": "ivy"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "side",
+            "expect": [
+              "foxglove",
+              "ivy",
+              "wren"
+            ],
+            "speakers": [
+              "foxglove"
+            ]
+          },
+          {
+            "call": "side",
+            "expect": [
+              "ivy",
+              "santiago",
+              "wren"
+            ],
+            "speakers": [
+              "santiago"
+            ]
+          },
+          {
+            "call": "profile_posts",
+            "expect": [
+              "foxglove",
+              "ivy",
+              "wren"
+            ],
+            "member": "foxglove"
+          },
+          {
+            "call": "profile_posts",
+            "expect": [
+              "santiago",
+              "ivy",
+              "wren"
+            ],
+            "member": "santiago"
+          },
+          {
+            "call": "profile_posts",
+            "expect": [
+              "ivy"
+            ],
+            "member": "ivy"
+          }
+        ]
+      }
+    },
+    {
+      "name": "two migrated rows of the account's Contains type naming one group both act",
+      "why": "D-521, §5.3 step 2: a type whose `exclusive` is \"from\" claims and tests only its `from` ends, so the second row naming gS is not set aside",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "foxglove": {
+            "id": "foxglove"
+          },
+          "santiago": {
+            "id": "santiago"
+          },
+          "ivy": {
+            "id": "ivy"
+          },
+          "wren": {
+            "id": "wren"
+          }
+        },
+        "groups": {
+          "gS": {
+            "id": "gS",
+            "kind": "subsystem",
+            "members": [
+              "ivy",
+              "wren"
+            ]
+          }
+        },
+        "types": {
+          "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8": {
+            "id": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+            "directional": true,
+            "transitive": true,
+            "exclusive": "from",
+            "priority": 0,
+            "effects": {
+              "see": "back",
+              "act": "back",
+              "one_shown": "off",
+              "side": "back",
+              "posts": "forward"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-fox",
+            "type_id": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+            "ends": [
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "foxglove"
+              },
+              {
+                "role": "to",
+                "kind": "group",
+                "id": "gS"
+              }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r-san",
+            "type_id": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+            "ends": [
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "santiago"
+              },
+              {
+                "role": "to",
+                "kind": "group",
+                "id": "gS"
+              }
+            ],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {
+        "cf": {
+          "id": "cf",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "foxglove"
+          ]
+        },
+        "cs": {
+          "id": "cs",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "santiago"
+          ]
+        },
+        "ci": {
+          "id": "ci",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "ivy"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "edges": {
+            "act": [
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "r-fox",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "wren",
+                "kind": "direct",
+                "relation": "r-fox",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "r-san",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              },
+              {
+                "from": "wren",
+                "kind": "direct",
+                "relation": "r-san",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              }
+            ],
+            "posts": [
+              {
+                "from": "foxglove",
+                "kind": "direct",
+                "relation": "r-fox",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "ivy",
+                "transitive": true
+              },
+              {
+                "from": "santiago",
+                "kind": "direct",
+                "relation": "r-san",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "ivy",
+                "transitive": true
+              },
+              {
+                "from": "foxglove",
+                "kind": "direct",
+                "relation": "r-fox",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "wren",
+                "transitive": true
+              },
+              {
+                "from": "santiago",
+                "kind": "direct",
+                "relation": "r-san",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "wren",
+                "transitive": true
+              }
+            ],
+            "see": [
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "r-fox",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "wren",
+                "kind": "direct",
+                "relation": "r-fox",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "r-san",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              },
+              {
+                "from": "wren",
+                "kind": "direct",
+                "relation": "r-san",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              }
+            ],
+            "side": [
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "r-fox",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "wren",
+                "kind": "direct",
+                "relation": "r-fox",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "r-san",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              },
+              {
+                "from": "wren",
+                "kind": "direct",
+                "relation": "r-san",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              }
+            ]
+          },
+          "here": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          },
+          "shown": []
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "cf",
+            "expect": {
+              "closed_for_us": false,
+              "kept": [
+                "foxglove",
+                "ivy",
+                "wren"
+              ],
+              "speakers": [
+                "foxglove",
+                "ivy",
+                "wren"
+              ],
+              "visible": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "cf",
+                    "member": "foxglove"
+                  }
+                },
+                {
+                  "edge": {
+                    "effect": "see",
+                    "from": "ivy",
+                    "relation": "r-fox",
+                    "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                    "to": "foxglove"
+                  }
+                },
+                {
+                  "edge": {
+                    "effect": "see",
+                    "from": "wren",
+                    "relation": "r-fox",
+                    "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                    "to": "foxglove"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "cs",
+            "expect": {
+              "closed_for_us": false,
+              "kept": [
+                "santiago",
+                "ivy",
+                "wren"
+              ],
+              "speakers": [
+                "santiago",
+                "ivy",
+                "wren"
+              ],
+              "visible": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "cs",
+                    "member": "santiago"
+                  }
+                },
+                {
+                  "edge": {
+                    "effect": "see",
+                    "from": "ivy",
+                    "relation": "r-san",
+                    "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                    "to": "santiago"
+                  }
+                },
+                {
+                  "edge": {
+                    "effect": "see",
+                    "from": "wren",
+                    "relation": "r-san",
+                    "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                    "to": "santiago"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "ci",
+            "expect": {
+              "closed_for_us": false,
+              "kept": [
+                "ivy"
+              ],
+              "speakers": [
+                "ivy"
+              ],
+              "visible": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "ci",
+                    "member": "ivy"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "side",
+            "expect": [
+              "foxglove",
+              "ivy",
+              "wren"
+            ],
+            "speakers": [
+              "foxglove"
+            ]
+          },
+          {
+            "call": "side",
+            "expect": [
+              "ivy",
+              "santiago",
+              "wren"
+            ],
+            "speakers": [
+              "santiago"
+            ]
+          },
+          {
+            "call": "profile_posts",
+            "expect": [
+              "foxglove",
+              "ivy",
+              "wren"
+            ],
+            "member": "foxglove"
+          },
+          {
+            "call": "profile_posts",
+            "expect": [
+              "santiago",
+              "ivy",
+              "wren"
+            ],
+            "member": "santiago"
+          },
+          {
+            "call": "profile_posts",
+            "expect": [
+              "ivy"
+            ],
+            "member": "ivy"
+          }
+        ]
+      }
+    },
+    {
+      "name": "one member with two Contains rows keeps the first group only",
+      "why": "D-521, §5.3 step 2: the `from` claim still holds, so a subsystem member has one subsystem group; the later row is set aside (never deleted) while another member's row naming the same group acts",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "foxglove": {
+            "id": "foxglove"
+          },
+          "santiago": {
+            "id": "santiago"
+          },
+          "ivy": {
+            "id": "ivy"
+          },
+          "wren": {
+            "id": "wren"
+          }
+        },
+        "groups": {
+          "gS": {
+            "id": "gS",
+            "kind": "subsystem",
+            "members": [
+              "ivy"
+            ]
+          },
+          "gT": {
+            "id": "gT",
+            "kind": "subsystem",
+            "members": [
+              "wren"
+            ]
+          }
+        },
+        "types": {
+          "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8": {
+            "id": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+            "directional": true,
+            "transitive": true,
+            "exclusive": "from",
+            "priority": 0,
+            "effects": {
+              "see": "back",
+              "act": "back",
+              "one_shown": "off",
+              "side": "back",
+              "posts": "forward"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-fox",
+            "type_id": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+            "ends": [
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "foxglove"
+              },
+              {
+                "role": "to",
+                "kind": "group",
+                "id": "gS"
+              }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r-fox-2",
+            "type_id": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+            "ends": [
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "foxglove"
+              },
+              {
+                "role": "to",
+                "kind": "group",
+                "id": "gT"
+              }
+            ],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          },
+          {
+            "id": "r-san",
+            "type_id": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+            "ends": [
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "santiago"
+              },
+              {
+                "role": "to",
+                "kind": "group",
+                "id": "gS"
+              }
+            ],
+            "created_seq": 3,
+            "link_clock": "000000000003-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {
+        "cf": {
+          "id": "cf",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "foxglove"
+          ]
+        },
+        "cs": {
+          "id": "cs",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "santiago"
+          ]
+        },
+        "ci": {
+          "id": "ci",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "ivy"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "edges": {
+            "act": [
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "r-fox",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "r-san",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              }
+            ],
+            "posts": [
+              {
+                "from": "foxglove",
+                "kind": "direct",
+                "relation": "r-fox",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "ivy",
+                "transitive": true
+              },
+              {
+                "from": "santiago",
+                "kind": "direct",
+                "relation": "r-san",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "ivy",
+                "transitive": true
+              }
+            ],
+            "see": [
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "r-fox",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "r-san",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              }
+            ],
+            "side": [
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "r-fox",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "foxglove",
+                "transitive": true
+              },
+              {
+                "from": "ivy",
+                "kind": "direct",
+                "relation": "r-san",
+                "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                "to": "santiago",
+                "transitive": true
+              }
+            ]
+          },
+          "exclusive_set_aside": [
+            "r-fox-2"
+          ],
+          "here": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          },
+          "shown": []
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "cf",
+            "expect": {
+              "closed_for_us": false,
+              "kept": [
+                "foxglove",
+                "ivy"
+              ],
+              "speakers": [
+                "foxglove",
+                "ivy"
+              ],
+              "visible": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "cf",
+                    "member": "foxglove"
+                  }
+                },
+                {
+                  "edge": {
+                    "effect": "see",
+                    "from": "ivy",
+                    "relation": "r-fox",
+                    "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                    "to": "foxglove"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "cs",
+            "expect": {
+              "closed_for_us": false,
+              "kept": [
+                "santiago",
+                "ivy"
+              ],
+              "speakers": [
+                "santiago",
+                "ivy"
+              ],
+              "visible": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "cs",
+                    "member": "santiago"
+                  }
+                },
+                {
+                  "edge": {
+                    "effect": "see",
+                    "from": "ivy",
+                    "relation": "r-san",
+                    "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8",
+                    "to": "santiago"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "ci",
+            "expect": {
+              "closed_for_us": false,
+              "kept": [
+                "ivy"
+              ],
+              "speakers": [
+                "ivy"
+              ],
+              "visible": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "ci",
+                    "member": "ivy"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "side",
+            "expect": [
+              "foxglove",
+              "ivy"
+            ],
+            "speakers": [
+              "foxglove"
+            ]
+          },
+          {
+            "call": "side",
+            "expect": [
+              "ivy",
+              "santiago"
+            ],
+            "speakers": [
+              "santiago"
+            ]
+          },
+          {
+            "call": "profile_posts",
+            "expect": [
+              "foxglove",
+              "ivy"
+            ],
+            "member": "foxglove"
+          },
+          {
+            "call": "profile_posts",
+            "expect": [
+              "santiago",
+              "ivy"
+            ],
+            "member": "santiago"
+          },
+          {
+            "call": "profile_posts",
+            "expect": [
+              "ivy"
+            ],
+            "member": "ivy"
+          }
+        ]
+      }
+    }
+  ]
+}

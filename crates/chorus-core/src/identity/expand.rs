@@ -22,8 +22,8 @@ use crate::sort;
 use super::lineage::{self, Reading};
 use super::presence::Fronts;
 use super::{
-    Config, Directed, Effect, Effects, End, EndKind, EndRole, GroupKind, PresentValue, Reason, RelType, Relation,
-    Settle,
+    Config, Directed, Effect, Effects, End, EndKind, EndRole, Exclusive, GroupKind, PresentValue, Reason, RelType,
+    Relation, Settle,
 };
 
 /// §1.3's pool entry: the member, the front layer(s) it is recorded in (none for an inferred
@@ -415,7 +415,7 @@ struct Row {
     ends: Vec<End>,
     effects: Effects,
     priority: i32,
-    exclusive: bool,
+    exclusive: Exclusive,
     symmetric: bool,
     directional: bool,
     transitive: bool,
@@ -427,10 +427,15 @@ struct Row {
 /// last by (creation HLC, row id). An accepted row's clock does not take part, and a pending one
 /// has no seq.
 impl Row {
-    /// This row's unexpanded endpoint keys, member ends read through lineage (§5.3 step 2).
+    /// The unexpanded endpoint keys this row claims and is tested on (§5.3 step 2): the ends of
+    /// the roles its type's `exclusive` names (every end for `true`, one role's for `"from"` or
+    /// `"to"`, D-521), member ends read through lineage.
     fn keys(&self, cfg: &Config, at: i64) -> Vec<(EndKind, String)> {
         let mut out = Vec::new();
-        for (kind, ids) in end_keys(cfg, &self.ends, at) {
+        for (end, (kind, ids)) in self.ends.iter().zip(end_keys(cfg, &self.ends, at)) {
+            if !self.exclusive.claims(end.role) {
+                continue;
+            }
             for id in ids {
                 out.push((kind, id));
             }
@@ -922,8 +927,9 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
     out
 }
 
-/// §5.3 step 2: an exclusive type's unexpanded endpoints are claimed by at most one live row.
-/// Groups claim their own keys, never their parts, so adding or removing a group member never
+/// §5.3 step 2: an exclusive type's unexpanded endpoints in a claimed role are claimed by at most
+/// one live row. Contains claims its `from` only (D-521): one group per subsystem member, while
+/// any number of members may contain one group. Groups claim their own keys, never their parts, so adding or removing a group member never
 /// changes which row holds an endpoint. Member ends are read through lineage (stage 1), so a remap
 /// that makes two rows collide is decided here and needs no change in I3.
 fn exclusivity(cfg: &Config, at: i64, rows: Vec<Row>) -> (Vec<Row>, Vec<String>) {
@@ -935,7 +941,7 @@ fn exclusivity(cfg: &Config, at: i64, rows: Vec<Row>) -> (Vec<Row>, Vec<String>)
     let mut aside = Vec::new();
     for (_, mut group) in by_type {
         sort::by(&mut group, |a, b| a.order.cmp(&b.order));
-        if !group.iter().any(|r| r.exclusive) {
+        if !group.iter().any(|r| r.exclusive.is_on()) {
             keep.extend(group);
             continue;
         }

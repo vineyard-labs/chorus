@@ -600,7 +600,7 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `app/http.rs` front routes, `app/sync.rs` live front SSE; `webhooks.rs` front events; `app/jobs.rs` due jobs | current/front event delivery and scheduled reveals | owner current through `api_data`; jobs release §10.2 snapshots | follower events never contain owner current or unreleased identity revisions |
 | server `activity.rs` `poll_nudge`, `named_front_text`, `own_switch_text`, inline `notify_chat.reply_as_mentioned` branch | poll reminders, own switch text, reply member | lineage/count grouping; held-filtered stage 2 (own display may use `shown`); unique active mapped reply member only if `may_speak`, else no suggested reply | external text uses released cards; server still validates inline replies; `reply_as_mentioned` is a pref branch, not a function |
 | Android `data/Subsystems.kt` `including` | D-110 chat membership | stage 4 through UniFFI | recursion, never upward, active only |
-| Android `data/Subsystems.kt` `groupOf`, `memberOf`, `parts`, `containers`, `wouldLoop`, `groupPayload`, `unlinkedGroups` (D7) | a member's subsystem link, its parts and containers, the Basic loop refusal, the link payload, unlinked groups; `MemberDirectory` and `SubsystemSheet` depend on them | Contains rows (§5.6) with the pref as fallback; `wouldLoop` asks the resolver's composition and Contains graph | D-092 refusal of loops in Basic; the pref fallback and dual write of §3.6 |
+| Android `data/Subsystems.kt` `groupOf`, `holders`, `parts`, `containers`, `wouldLoop`, `linkLoops`, `groupPayload`, `subsystemGroups` (D7, D-521) | a member's subsystem link, its parts and containers, the Basic loop refusal, the link payload, the groups that can be linked; `MemberDirectory` and `SubsystemSheet` depend on them | Contains rows (§5.6) with the pref as fallback; `wouldLoop` asks the resolver's composition and Contains graph | D-092 refusal of loops in Basic; the pref fallback and dual write of §3.6 |
 | Android `data/Subsystems.kt` `expand` (via `ChatPresentation.aligned`) | bubble side | stage 4 `side` | D-102/D-103: anyone inside a speaker that is a subsystem |
 | Android `data/ChatOrganize.kt` `privateVisible`, `shown` | which chats show | stage 4 + the built-in view rule (§9.6) | D-097 Read as; D-098 never by Read as, ignores `hide_private` |
 | Android `data/SearchVisibility.kt` `visible`, `context` (D7) | local search results and context | stage 4 `ChatAccess.visible`; message audiences as `ChatVisibility.memberVisible` with the **space's own kind** | today it applies `memberVisible(…, "internal", …)` in every space; owner default: search matches the chat, so a D-098 or shared-space chat is judged by its kind (a deliberate fix, fixture `contains/` search cases) |
@@ -1415,7 +1415,10 @@ value, the words it comes from, and the step that makes it act (§13.1):
   `candidates`), `SubsystemSheet.svelte` (`existing`); Android `data/Subsystems.kt` (`memberOf`,
   `unlinkedGroups`, `groupMembers`), `data/MemberDirectory.kt` (`candidates`), `ui/MemberProfile.kt`
   ("Part of"), `ui/Members.kt` ("in X"), `ui/Switcher.kt` (units), `ui/SubsystemSheet.kt`
-  ("Existing"); core `RelType::contains()` and `expand::exclusivity`.
+  ("Existing"); core `RelType::contains()` and `expand::exclusivity`. Slice C1 made them plural:
+  web `subsystemOwners` and `nameList` ("Foxglove and San Tiago", the members' own order), Android
+  `Subsystems.holders`, `subsystemGroups` and `nameList` (the same words); core `Exclusive` with
+  `RelType::exclusive_valid` (a role only on a directional type) for the v2 type writer.
 
 ### 5.7 Chat exclusions
 

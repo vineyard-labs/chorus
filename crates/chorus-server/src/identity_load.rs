@@ -1223,13 +1223,13 @@ fn stored_rev(conn: &Connection, sql: &str, key: &str) -> anyhow::Result<String>
 
 fn bump_presence(conn: &Connection, account: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
     let rev = chained_rev(&stored_rev(conn, PRESENCE_REV, account)?, o);
-    conn.prepare_cached(BUMP_PRESENCE)?.execute(params![account, seq, rev])?;
+    conn.prepare_cached(BUMP_PRESENCE)?.execute(params![account, seq, rev, chorus_core::identity::CONFIG_VERSION])?;
     Ok(())
 }
 
 fn bump_config(conn: &Connection, account: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
     let rev = chained_rev(&stored_rev(conn, CONFIG_REV, account)?, o);
-    conn.prepare_cached(BUMP_CONFIG)?.execute(params![account, seq, rev])?;
+    conn.prepare_cached(BUMP_CONFIG)?.execute(params![account, seq, rev, chorus_core::identity::CONFIG_VERSION])?;
     Ok(())
 }
 
@@ -1646,11 +1646,16 @@ const CONFIG_REV: &str = "SELECT coalesce(config_op_id, '') FROM identity_cache 
 
 const PRESENCE_REV: &str = "SELECT coalesce(presence_op_id, '') FROM identity_cache WHERE account_id = ?1";
 
-const BUMP_CONFIG: &str = "INSERT INTO identity_cache(account_id, config_seq, config_op_id) VALUES (?1, ?2, ?3)
-        ON CONFLICT(account_id) DO UPDATE SET config_seq = excluded.config_seq, config_op_id = excluded.config_op_id";
+/// Each bump also stamps `version`, the `Config` shape a stored `config` follows
+/// (`identity::CONFIG_VERSION`, IDENTITY §3.4); `config` itself stays NULL (ACCESS §4.3).
+const BUMP_CONFIG: &str =
+    "INSERT INTO identity_cache(account_id, config_seq, config_op_id, version) VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT(account_id) DO UPDATE SET config_seq = excluded.config_seq, config_op_id = excluded.config_op_id,
+            version = excluded.version";
 
-const BUMP_PRESENCE: &str = "INSERT INTO identity_cache(account_id, presence_seq, presence_op_id) VALUES (?1, ?2, ?3)
-        ON CONFLICT(account_id) DO UPDATE SET presence_seq = excluded.presence_seq, presence_op_id = excluded.presence_op_id";
+const BUMP_PRESENCE: &str = "INSERT INTO identity_cache(account_id, presence_seq, presence_op_id, version) VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT(account_id) DO UPDATE SET presence_seq = excluded.presence_seq, presence_op_id = excluded.presence_op_id,
+            version = excluded.version";
 
 /// A `channel.*` op's space: through the channel row it just projected (primary key). Stage 4 is the
 /// only reader of the revision.
@@ -2014,7 +2019,7 @@ mod tests {
         assert!(config.is_none(), "the row's `config` is the writer's alone (NULL in slice 0)");
         let version: i64 =
             c.query_row("SELECT version FROM identity_cache WHERE account_id = 'a'", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 0);
+        assert_eq!(version, chorus_core::identity::CONFIG_VERSION, "a bump stamps the Config shape (IDENTITY §3.4)");
     }
 
     /// ACCESS-0 (Opus r4 M1′): the chain names the op **as stored**. An op id does not determine a
