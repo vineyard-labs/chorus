@@ -21,6 +21,7 @@ import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.PostReactions
 import garden.vayne.chorus.data.Reply
 import garden.vayne.chorus.data.SharedPost
+import garden.vayne.chorus.data.authorNames
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 
 /** A post another account shared with us, as Friends, Journal and profiles show it. */
@@ -47,7 +48,7 @@ internal fun SharedPostPreview(post: SharedPost, accountName: String, chorus: Ch
         // a reply says what it answers: the post itself when we may read it, else only that it replies
         post.replyTo?.let { parentId ->
             val to = post.parent?.authorNames?.joinToString(" & ")?.takeIf { it.isNotBlank() }
-                ?: model.posts.find { it.id == parentId }?.authors?.mapNotNull { model.member(it)?.shownName }?.joinToString(" & ")?.takeIf { it.isNotBlank() }
+                ?: model.posts.find { it.id == parentId }?.let { model.authorNames(it) }
             Text(if (to != null) "Replying to $to" else "Replying to a post", color = p.ink3, style = MaterialTheme.typography.bodySmall,
                 maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 modifier = if (onOpenPost == null) Modifier else Modifier.clickable(onClickLabel = "Open the post this replies to") { onOpenPost(parentId) })

@@ -50,6 +50,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import garden.vayne.chorus.data.Byline
 import garden.vayne.chorus.data.Chorus
 import garden.vayne.chorus.data.Entry
 import garden.vayne.chorus.data.Front
@@ -62,6 +63,7 @@ import garden.vayne.chorus.data.NamedHistory
 import garden.vayne.chorus.data.SceneLayer
 import garden.vayne.chorus.data.StoryLine
 import garden.vayne.chorus.data.SwitchRow
+import garden.vayne.chorus.data.subjectName
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
 import java.text.DateFormat
@@ -114,19 +116,30 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
     val scene = FrontScene.build(model, front, emptyList(), account)
     val order = scene.all.filter { !it.separate }.map { it.id } + scene.all.filter { it.separate }.map { it.id }
     val layerOf = { id: String -> scene.all.firstOrNull { it.id == id } }
-    val name = { t: String, id: String -> model.subject(t, id)?.name ?: "Someone" }
+    // entries keep who was switched; each is read as whoever it belongs to at its own time (IDENTITY §4.2)
+    val lineage = model.lineage
+    val name = { t: String, id: String, at: Long, but: Set<Pair<String, String>> -> model.subjectName(t, id, at, but) ?: "Someone" }
+    // only a line that brings someone in can come from a device the remap had not reached
+    fun noteOf(line: StoryLine): Byline? = lineage?.subject(line.subjectType, line.subjectId, line.at)?.let { if (line.came) it else it.copy(late = false) }
+    fun noteOf(row: SwitchRow): Byline? {
+        val shownEntries = (if (row.retracted) row.entries else row.resultingFront).filter { it.subjectType == "member" }
+        val by = lineage?.byline(account, shownEntries.map { it.subjectId }, row.occurredAt) ?: return null
+        return by.copy(late = by.late && by.recorded.all { id -> row.entries.any { it.subjectId == id } })
+    }
     val states = remember(model.switches, history, configured) {
         if (configured) history?.changes.orEmpty().filter { !it.deleted && it.state != "unavailable" }
             .map { FrontState(it.id, it.occurredAt, it.entries.map { e -> e.displayEntry() }) }
         else model.switches.filter { !it.retracted }.map { FrontState(it.id, it.occurredAt, it.resultingFront) }
     }
-    val spans = remember(model.frontIntervals, history, configured) {
-        if (configured) history?.intervals.orEmpty().map { Span(it.presence.subjectType, it.presence.subjectId, it.presence.layerId, it.startAt, it.endAt) }
-        else model.frontIntervals.map { Span(it.subjectType, it.subjectId, it.level, it.startAt, it.endAt) }
+    val spans = remember(model.frontIntervals, history, configured, lineage) {
+        if (configured) history?.intervals.orEmpty().let { lineage?.named(it) ?: it }.map { Span(it.presence.subjectType, it.presence.subjectId, it.presence.layerId, it.startAt, it.endAt) }
+        else model.readIntervals.map { Span(it.subjectType, it.subjectId, it.level, it.startAt, it.endAt) }
     }
     val saved: List<SwitchRow> = if (configured) history?.saved.orEmpty() else model.switches
-    val lines = remember(states, order) {
-        FrontStory.lines(states, order, scene.all.lastOrNull { !it.separate }?.id, { layerOf(it)?.name ?: it }, name)
+    val lines = remember(states, order, lineage) {
+        FrontStory.lines(states, order, scene.all.lastOrNull { !it.separate }?.id, { layerOf(it)?.name ?: it }, name) { t, id, at ->
+            lineage?.subject(t, id, at)?.ids ?: listOf(id)
+        }
     }
     val now = System.currentTimeMillis()
     val dayStart = Calendar.getInstance().apply {
@@ -166,6 +179,7 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
         val at = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(line.at))
         MenuDrawer(true, { acting = null }, line.text, listOfNotNull(at, row?.note,
             if (row == null && configured) "Comes from ${frontName(named?.fronts?.get(front))}" else null).joinToString(" · ")) {
+            noteOf(line)?.let { RecordedAs(it, model, Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) }
             MenuRow("Edit time", R.drawable.ic_clock, enabled = row != null) { acting = null; row?.let(::editTime) }
             MenuRow("Undo this switch", R.drawable.ic_history, enabled = row != null) {
                 acting = null; row?.let { r -> act(r.id) { Front.retract(chorus, r.id, frontId = front.takeIf { configured }) } }
@@ -233,13 +247,18 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.surface)) {
                     inRange.take(shown).forEachIndexed { i, line ->
                         if (i > 0) Spacer(Modifier.fillMaxWidth().height(1.dp).background(p.line))
-                        val s = model.subject(line.subjectType, line.subjectId)
+                        val by = noteOf(line)
+                        val s = model.subject(line.subjectType, by?.ids?.first() ?: line.subjectId)
                         val layer = line.layerId?.let(layerOf)
                         Row(Modifier.fillMaxWidth().clickable { acting = line }.padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(fmt.format(Date(line.at)), color = p.ink3, fontSize = 13.sp, maxLines = 1, modifier = Modifier.width(if (zoom == Zoom.Day) 64.dp else 76.dp))
                             Avatar(s?.glyph ?: "·", s?.color ?: "#A09184", 34.dp, avatarBlob = s?.avatarBlob, ring = false)
-                            Text(line.text, color = p.ink, fontSize = 15.sp, lineHeight = 20.sp, modifier = Modifier.weight(1f))
+                            Column(Modifier.weight(1f)) {
+                                Text(line.text, color = p.ink, fontSize = 15.sp, lineHeight = 20.sp)
+                                // the whole row opens its drawer, where the recorded member can be opened
+                                by?.let { RecordedAs(it, model, open = null) }
+                            }
                             if (layer != null) LayerTag(layer.name, layerInk(layer.style, parseHex(layer.color), p), fontSize = 11)
                         }
                     }
@@ -265,15 +284,16 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
                     saved.asReversed().take(shown).forEachIndexed { i, row ->
                         if (i > 0) FormDivider()
                         val lead = (row.resultingFront.firstOrNull { it.isPrimary } ?: row.resultingFront.firstOrNull() ?: row.entries.firstOrNull())
-                            ?.let { model.subject(it.subjectType, it.subjectId) }
+                            ?.let { model.subject(it.subjectType, lineage?.subject(it.subjectType, it.subjectId, row.occurredAt)?.ids?.first() ?: it.subjectId) }
                         Row(Modifier.fillMaxWidth().clickable(enabled = pending != row.id, onClickLabel = "Options") { entry = row }
                             .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Avatar(lead?.glyph ?: "·", lead?.color ?: "#A09184", 32.dp, avatarBlob = lead?.avatarBlob, ring = false)
                             Column(Modifier.weight(1f)) {
-                                val who = (if (row.retracted) row.entries else row.resultingFront).joinToString(" & ") { e -> "${name(e.subjectType, e.subjectId)} (${layerOf(e.level)?.name ?: e.level})" }
+                                val who = (if (row.retracted) row.entries else row.resultingFront).joinToString(" & ") { e -> "${name(e.subjectType, e.subjectId, row.occurredAt, emptySet())} (${layerOf(e.level)?.name ?: e.level})" }
                                 Text(who.ifEmpty { "No one recorded" }, color = if (row.retracted) p.ink3 else p.ink, fontWeight = FontWeight.Medium,
                                     textDecoration = if (row.retracted) TextDecoration.LineThrough else null)
+                                noteOf(row)?.let { RecordedAs(it, model) }
                                 row.note?.let { Text(it, color = p.ink2, fontSize = 12.sp) }
                                 Text(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(row.occurredAt)) + if (row.retracted) " · undone" else "",
                                     color = p.ink3, fontSize = 12.sp)

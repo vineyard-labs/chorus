@@ -2,7 +2,9 @@ package garden.vayne.chorus.data
 
 import org.json.JSONArray
 
-data class BodySpan(val start: Int, val end: Int, val type: String, val url: String?, val level: Int = 0, val emojiId: String? = null)
+data class BodySpan(val start: Int, val end: Int, val type: String, val url: String?, val level: Int = 0, val emojiId: String? = null,
+    /** The member a mention names. */
+    val memberId: String? = null)
 data class PreparedBody(val text: String, val spans: List<BodySpan>, val hidden: Set<Int>)
 
 object RichTextPresentation {
@@ -16,7 +18,8 @@ object RichTextPresentation {
             val length = e.optInt("length")
             if (start < 0 || length <= 0 || start > text.length - length) return@mapNotNull null
             BodySpan(start, start + length, e.optString("type"), e.optString("url"), e.optInt("level"),
-                e.optString("emoji_id").takeIf { it.isNotEmpty() })
+                e.optString("emoji_id").takeIf { it.isNotEmpty() },
+                e.optString("target_id").takeIf { it.isNotEmpty() && e.optString("target_type") == "member" })
         }
         val hidden = ranges.filter { it.type == "spoiler" && it.start !in revealed }
         val safe = text.toCharArray()

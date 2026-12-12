@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 pub const KEY_PREFIX: &str = "member_status:";
 pub const MAX_TAGS: usize = 8;
 pub const MAX_TAG_CHARS: usize = 40;
+/// A `state:<id>` tag names one of the system's own states: its id is 36 characters, never cut to 40.
+pub const MAX_STATE_TAG_CHARS: usize = 64;
 pub const MAX_NOTE_CHARS: usize = 200;
 /// A leave up to this long after the state was set doesn't clear it (the clock of the device that
 /// set it may be a little off).
@@ -53,6 +55,10 @@ pub fn member_of(key: &str) -> Option<&str> {
     key.strip_prefix(KEY_PREFIX).filter(|m| !m.is_empty())
 }
 
+fn tag_limit(tag: &str) -> usize {
+    if tag.starts_with("state:") { MAX_STATE_TAG_CHARS } else { MAX_TAG_CHARS }
+}
+
 fn clip(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
@@ -80,7 +86,7 @@ pub fn parse(value: &Value) -> Option<State> {
     let mut tags: Vec<String> = Vec::new();
     for t in o.get("tags").and_then(Value::as_array).into_iter().flatten() {
         let t = match t {
-            Value::String(s) if !s.trim().is_empty() => clip(s, MAX_TAG_CHARS),
+            Value::String(s) if !s.trim().is_empty() => clip(s, tag_limit(s)),
             _ => continue,
         };
         if !tags.contains(&t) && tags.len() < MAX_TAGS {
@@ -151,7 +157,7 @@ pub fn shape_problem(value: &Value) -> Option<&'static str> {
                 Some(Value::Array(a)) => {
                     a.len() <= MAX_TAGS
                         && a.iter().all(|t| {
-                            t.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= MAX_TAG_CHARS)
+                            t.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= tag_limit(s))
                         })
                 }
                 _ => false,
@@ -169,4 +175,19 @@ pub fn shape_problem(value: &Value) -> Option<&'static str> {
         _ => false,
     };
     (!ok).then_some(RULE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_custom_states_tag_is_accepted_whole_and_own_words_stay_short() {
+        let tag = "state:0192f8c2-0000-7000-8000-0000000000b1";
+        let value = |t: &str| json!({"tags": [t], "at": 1});
+        assert_eq!(shape_problem(&value(tag)), None);
+        assert_eq!(parse(&value(tag)).unwrap().tags, [tag]);
+        assert_eq!(shape_problem(&value(&"x".repeat(41))), Some(RULE));
+        assert_eq!(shape_problem(&value(&format!("state:{}", "x".repeat(59)))), Some(RULE));
+    }
 }

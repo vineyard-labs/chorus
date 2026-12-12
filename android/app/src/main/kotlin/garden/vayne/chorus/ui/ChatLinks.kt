@@ -19,6 +19,7 @@ import garden.vayne.chorus.data.ChorusLinks
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.PostThreads
 import garden.vayne.chorus.data.ThreadReply
+import garden.vayne.chorus.data.authorText
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import java.text.DateFormat
 import java.util.Date
@@ -74,7 +75,7 @@ private fun LinkedMessage(message: ChatMessage?, model: Model, nameOf: (String) 
                 channel != null -> "#${channel.name}"
                 else -> null
             }
-            Text(listOfNotNull(message.authors.joinToString(" & ") { nameOf(it) }.ifBlank { "Someone" }, where,
+            Text(listOfNotNull(model.authorText(message, nameOf).ifBlank { "Someone" }, where,
                 DateFormat.getDateInstance(DateFormat.SHORT).format(Date(message.occurredAt))).joinToString(" · "),
                 color = p.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold,
                 style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp, lineHeight = 18.sp))

@@ -1302,7 +1302,11 @@ fn shortcut() -> &'static str { \"SELECT mode FROM remap_entry\" }",
 /// `Replica::remaps` answers nothing while the app opens from its snapshot.
 #[test]
 fn clients_never_read_the_remap_rows_themselves() {
-    const LOADERS: &[&str] = &["web/src/lib/lineage.ts"];
+    const LOADERS: &[&str] = &[
+        "web/src/lib/lineage.ts",
+        // Android's (I3e): it only hands the rows to core, once per change of them
+        "android/app/src/main/kotlin/garden/vayne/chorus/data/Lineage.kt",
+    ];
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for e in entries.flatten() {
