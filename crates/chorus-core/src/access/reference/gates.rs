@@ -475,16 +475,14 @@ fn g1_write_standing(
     {
         return record_write_fail(trace, Gate::G1Standing, "key_author", r.code, r.message);
     }
-    if !preserved {
-        if w.accounts.get(author).is_some_and(|a| a.suspended) {
-            return record_write_fail(
-                trace,
-                Gate::G1Standing,
-                "suspended",
-                "suspended",
-                "this account is suspended".into(),
-            );
-        }
+    if !preserved && w.accounts.get(author).is_some_and(|a| a.suspended) {
+        return record_write_fail(
+            trace,
+            Gate::G1Standing,
+            "suspended",
+            "suspended",
+            "this account is suspended".into(),
+        );
     }
     let server_authored =
         matches!(s.principal, Principal::ServerDevice) || (preserved && op.device_id.as_deref() == Some(SERVER_DEVICE));
