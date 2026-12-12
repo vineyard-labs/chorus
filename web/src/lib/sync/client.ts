@@ -1198,7 +1198,7 @@ export class SyncClient {
   /** Ops that stand or fall together, with ids made here (IDENTITY §4.11: a remap names its
    * companions). One save and one send: if the core refuses any of them this throws and none is
    * added, on this device or anywhere. */
-  createBatch(ops: { id: string; kind: string; scope: string; entity_id: string; payload: unknown }[]): void {
+  createBatch(ops: { id: string; kind: string; scope: string; entity_id: string | null; payload: unknown }[]): void {
     if (!this.replica) throw new Error('not set up');
     this.writable();
     const now = { now: Date.now(), tz_offset_min: -new Date().getTimezoneOffset() };

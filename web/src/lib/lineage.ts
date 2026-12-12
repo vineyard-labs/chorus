@@ -216,7 +216,7 @@ export class Lineage {
 }
 
 /** Calls `update` once at `until`: a timer holds 24 days at most, and may fire a moment early. */
-const wakeAt = (until: number) => (update: () => void) => {
+export const wakeAt = (until: number) => (update: () => void) => {
   const wait = () => setTimeout(() => { if (Date.now() >= until) update(); else timer = wait(); }, Math.min(Math.max(until - Date.now(), 0), 2 ** 31 - 1));
   let timer = wait();
   return () => clearTimeout(timer);

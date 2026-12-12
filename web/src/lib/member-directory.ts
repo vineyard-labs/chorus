@@ -3,6 +3,7 @@
 // (`group.add_member` / `group.remove_member`, DATA_MODEL §5), so plain groups fill offline too.
 // Mirrors Android's MemberDirectory.kt.
 import { groups, members, membership, type GroupRow, type MemberRow } from './data';
+import { dualsOf } from './duals';
 import { bodyPresence, frontLayers } from './front-view';
 import { orderedMembers } from './member-order';
 import { audienceLabel, audienceOf, isPrivate } from './profile-audience';
@@ -26,10 +27,11 @@ export function frontingIds(p: Projection, accountId: string): Set<string> {
   return new Set(bodyPresence(p, accountId).filter((e) => e.subject_type === 'member').map((e) => e.subject_id));
 }
 
+/** What each chip's list holds: a dual is one row, so it counts once (IDENTITY §5.4.1). */
 export function counts(p: Projection, accountId: string): { all: number; fronting: number; archived: number } {
   const active = eligible(p, accountId, false);
   const fronting = frontingIds(p, accountId);
-  return { all: active.length, fronting: active.filter((m) => fronting.has(m.id)).length, archived: eligible(p, accountId, true).length };
+  return { all: listed(p, accountId, active).length, fronting: listed(p, accountId, active.filter((m) => fronting.has(m.id))).length, archived: eligible(p, accountId, true).length };
 }
 
 /** The layer a member is fronting at, by its own name ("Steering"), innermost first; null when not in the front. */
@@ -44,6 +46,9 @@ export function layerName(p: Projection, accountId: string, memberId: string): s
   }
   return best ? best.name.charAt(0).toUpperCase() + best.name.slice(1) : null;
 }
+
+/** A list of ours as it shows: one of each dual. Search and pickers keep everyone. */
+export const listed = (p: Projection, accountId: string, list: MemberRow[]): MemberRow[] => dualsOf(p, accountId)?.list(list) ?? list;
 
 /** A group's active members, in the members' own order (D-090). */
 export function groupMembers(p: Projection, groupId: string): MemberRow[] {

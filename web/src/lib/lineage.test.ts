@@ -212,6 +212,7 @@ it('500 records in one call to core, under a frame with the reader warm', () => 
 // remap rows. The remap screen itself shows and writes remaps, so it reads them by name.
 const REMAP_READERS: Record<string, string> = {
   'lineage.ts': 'the choke point',
+  'duals.ts': "hands the rows to core's `identityShown`, unread",
   'sync/client.ts': 'remaps(): the recorded remaps, through core, for the remap screen',
   'remap-input.ts': "hands the recorded remaps to core's preview",
   'ui/RemapList.svelte': 'the remap list itself',

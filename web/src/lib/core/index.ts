@@ -72,6 +72,9 @@ export interface SpeakerContext {
 
 /** IDENTITY §4.2: `record` is whose a record is (honours `past`), `current` who this is now. */
 export type LineageReading = 'record' | 'current';
+/** Core `expand::Hidden`: member ids as they read now, but `hidden_fronts` as the front stores them. */
+export interface Shown { groups: { rows: string[]; members: string[] }[]; hidden_lists: string[]; hidden_fronts: Record<string, string[]> }
+
 /** IDENTITY §1.3/§4.2 (core `lineage::Heirs`). `recorded_as` is set when the id reads as anyone else. */
 export interface Heirs {
   ids: string[];
@@ -124,6 +127,12 @@ export const core = {
   remapPreview: (input: Json): Json => JSON.parse(wasm.remapPreview(JSON.stringify(input))),
   /** The id a preview's `contains` lines give a member's own subsystem link (IDENTITY §3.6). */
   containsRowId: (accountId: string, memberId: string): string => wasm.containsRowId(accountId, memberId),
+  /** The shipped Dual type (IDENTITY §5.4.1): its stable id, and the `reltype.set` payloads that
+   *  write it, in order, when the account has none yet. */
+  dualTemplate: (accountId: string): { id: string; patches: Record<string, unknown>[] } => JSON.parse(wasm.dualTemplate(accountId)),
+  /** Which of our alternates rest in lists and on each front, and the groups they form (IDENTITY
+   *  §5.4.1). Only `lib/duals.ts` asks (D-443). */
+  identityShown: (projection: Json, accountId: string, at: number): Shown => JSON.parse(wasm.identityShown(JSON.stringify(projection), accountId, at)),
   feedParse: (q: string): Json => JSON.parse(wasm.feedParse(q)),
   /** Who the speaker chip shows before anyone picks (SPEC §5.2, D-074). */
   defaultSpeaker: (context: SpeakerContext): string[] => JSON.parse(wasm.defaultSpeaker(JSON.stringify(context))),
