@@ -47,7 +47,7 @@ fn parent(conn: &Connection, id: &str, kind: PollParentKind) -> anyhow::Result<O
                 "SELECT m.poll, m.account_id, m.channel_id, c.space_id FROM message m JOIN channel c ON c.id = m.channel_id
                  WHERE m.id = ?1 AND m.poll IS NOT NULL AND c.space_id IS NOT NULL AND c.space_id <> ''
                    AND {}",
-                crate::visibility::message_row_shape_sql("m")
+                crate::access::item::message_row_shape_sql("m")
             ))?
             .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .optional()?;
@@ -94,21 +94,20 @@ fn can_read(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyh
 /// Wave 11 Hydrogen Finding 4): a member who lost `view` on the channel cannot read it here either.
 fn readable(conn: &Connection, account: &str, id: &str, is_message: bool) -> anyhow::Result<bool> {
     if is_message {
+        // the REST device rule itself (`access::read`), never a copy of it (Astra A-4); on top of it,
+        // an author's own message needs root `view` and the chain too (ACCESS-1a r12 #4, Wave 11
+        // Hydrogen F4), where REST still keeps D-453's own-row reading until slice 1c
         let row: Option<(String, Option<String>)> = conn
             .prepare_cached(&format!(
                 "SELECT m.channel_id, m.account_id FROM message m JOIN channel c ON c.id = m.channel_id
-                   WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND {}
-                     AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:'||c.space_id)
-                     AND ((m.account_id = ?2 AND {}) OR {})",
-                crate::visibility::message_row_shape_sql("m"),
-                crate::visibility::live_channel_sql("m.channel_id"),
-                crate::visibility::visible_message_sql("?2")
+                   WHERE m.id = ?1 AND {}",
+                crate::access::read::device_message_sql("?2")
             ))?
             .query_row(params![id, account], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         return match row {
             Some((channel, Some(owner))) if owner == account => {
-                Ok(crate::visibility::channel_visible(conn, account, &channel)?)
+                Ok(crate::access::read::channel_visible(conn, account, &channel)?)
             }
             Some(_) => Ok(true),
             None => Ok(false),
@@ -171,14 +170,14 @@ fn missing_parent_reason(
                  UNION ALL
                  SELECT 0, p.account_id FROM post p WHERE p.id = ?1
                  LIMIT 1",
-                crate::visibility::message_row_shape_sql("m")
+                crate::access::item::message_row_shape_sql("m")
             ))?
             .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?,
         PollParentKind::Message => conn
             .prepare_cached(&format!(
                 "SELECT 1, m.account_id FROM message m WHERE m.id = ?1 AND {} LIMIT 1",
-                crate::visibility::message_row_shape_sql("m")
+                crate::access::item::message_row_shape_sql("m")
             ))?
             .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?,
@@ -196,12 +195,12 @@ fn missing_parent_reason(
             // unknown via the D-443 channel/space choke points; a healthy channel the author can no
             // longer view answers with G2's `view` refusal before G8's `"no such poll"`.
             let channel: Option<String> = conn
-                .prepare_cached(&format!("SELECT {}", crate::visibility::message_channel_sql("?1")))?
+                .prepare_cached(&format!("SELECT {}", crate::access::chain::message_channel_sql("?1")))?
                 .query_row([id], |r| r.get(0))
                 .optional()?
                 .flatten();
             if let Some(cid) = channel.filter(|s| !s.is_empty())
-                && crate::ancestry::channel_space(conn, &cid)?.is_some()
+                && crate::access::chain::channel_space(conn, &cid)?.is_some()
             {
                 return Ok(("you don't have the view permission in this channel", false));
             }

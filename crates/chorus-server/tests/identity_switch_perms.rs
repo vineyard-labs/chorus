@@ -225,9 +225,9 @@ fn a_dm_thread_whose_parent_is_gone_refuses_speakers() {
 
 /// What `write_denied` answers for `member`'s send, and how many cold resolves it paid.
 fn denied_loads(w: &World, viewer: &str, space: &str, channel: &str, member: &str) -> (Option<String>, u64) {
-    let before = chorus_server::identity_load::loads_on_this_thread();
+    let before = chorus_server::access::identity::loads_on_this_thread();
     let why = denied(w, viewer, space, channel, member);
-    (why, chorus_server::identity_load::loads_on_this_thread() - before)
+    (why, chorus_server::access::identity::loads_on_this_thread() - before)
 }
 
 /// D3 r3 finding 2, r10 finding 4b: outside a DM the speaker rule is only D-264's, which needs a
@@ -387,7 +387,6 @@ fn a_null_space_kind_uses_the_internal_write_rules() {
 #[test]
 fn closed_nested_chats_refuse_each_access_consumer() {
     use chorus_core::identity::{self, Moment, access};
-    use chorus_server::identity_load;
 
     for damage in ["archived", "deleted", "malformed", "cycle", "missing parent", "deleted space", "other space"] {
         let mut w = World::new();
@@ -406,7 +405,7 @@ fn closed_nested_chats_refuse_each_access_consumer() {
         w.pref(&a, &format!("notify_member:{kai}"), json!({"dms": "always"}));
         w.pref(&a, "notify_chat", json!({"reply_as_mentioned": true}));
         let at = w.at();
-        let baseline = identity_load::chat_policy(&w.c, &a, at, &nested).unwrap();
+        let baseline = chorus_server::access::identity::policy(&w.c, &a, &nested, at).unwrap();
         assert!(matches!(baseline.kept, perms::Kept::Members(_)));
         assert!(baseline.speakers.allows(Some(&kai)));
         assert!(!baseline.speakers.allows(None));
@@ -443,7 +442,7 @@ fn closed_nested_chats_refuse_each_access_consumer() {
         }
 
         let at = w.at();
-        let loaded = identity_load::load(&w.c, &a, at).unwrap();
+        let loaded = chorus_server::access::identity::load(&w.c, &a, at).unwrap();
         let moment = Moment { at, presence: &loaded.presence, reader: None };
         let resolution = identity::resolve(&loaded.config, &moment);
         let counted = resolution.counted.value();
@@ -451,8 +450,12 @@ fn closed_nested_chats_refuse_each_access_consumer() {
         assert!(!display.visible, "{damage}: closed chat is hidden");
         assert!(!access::may_speak(&loaded.config, counted, &loaded.chats, &nested, &kai), "{damage}");
         for account in [&a, &b] {
-            assert_eq!(perms::kept_answer(&w.c, account, &nested).unwrap(), perms::Kept::Closed, "{damage}");
-            let policy = identity_load::chat_policy(&w.c, account, at, &nested).unwrap();
+            assert_eq!(
+                chorus_server::access::identity::kept(&w.c, account, &nested, chorus_server::now_ms()).unwrap(),
+                perms::Kept::Closed,
+                "{damage}"
+            );
+            let policy = chorus_server::access::identity::policy(&w.c, account, &nested, at).unwrap();
             assert_eq!(policy.speakers, access::Speakers::Closed, "{damage}");
             assert!(!policy.speakers.allows(None), "{damage}: closed chat refuses unattributed speech");
         }
@@ -681,8 +684,14 @@ fn a_nested_shared_thread_keeps_its_root_channels_denial() {
     let nested = w.channel(&owner, &space, "thread", "second", json!({"parent_message_id": second}));
     for channel in [&root, &thread, &nested] {
         for perm in ["view", "send"] {
-            assert!(!perms::can(&w.c, &denied_account, channel, perm).unwrap(), "{perm} in {channel}: root deny");
-            assert!(perms::can(&w.c, &allowed_account, channel, perm).unwrap(), "{perm} in {channel}: control");
+            assert!(
+                !chorus_server::access::rights::can(&w.c, &denied_account, channel, perm).unwrap(),
+                "{perm} in {channel}: root deny"
+            );
+            assert!(
+                chorus_server::access::rights::can(&w.c, &allowed_account, channel, perm).unwrap(),
+                "{perm} in {channel}: control"
+            );
         }
     }
     let why = denied(&w, &denied_account, &space, &nested, &dee);
@@ -846,8 +855,6 @@ fn a_body_edit_cannot_put_words_under_a_refused_member() {
 /// narrower rule for an account an exclusion applies to.
 #[test]
 fn closed_nested_shared_chats_refuse_each_access_consumer() {
-    use chorus_server::identity_load;
-
     for damage in [
         "archived",
         "deleted",
@@ -904,12 +911,20 @@ fn closed_nested_shared_chats_refuse_each_access_consumer() {
         let at = w.at();
         // the policy consumers
         for account in [&a, &b] {
-            let policy = identity_load::chat_policy(&w.c, account, at, &nested).unwrap();
+            let policy = chorus_server::access::identity::policy(&w.c, account, &nested, at).unwrap();
             if read_only {
-                assert_eq!(perms::kept_answer(&w.c, account, &nested).unwrap(), perms::Kept::Closed, "{damage}");
+                assert_eq!(
+                    chorus_server::access::identity::kept(&w.c, account, &nested, chorus_server::now_ms()).unwrap(),
+                    perms::Kept::Closed,
+                    "{damage}"
+                );
                 assert_eq!(policy.speakers, chorus_core::identity::access::Speakers::Closed, "{damage}");
             } else {
-                assert_ne!(perms::kept_answer(&w.c, account, &nested).unwrap(), perms::Kept::Closed, "{damage}");
+                assert_ne!(
+                    chorus_server::access::identity::kept(&w.c, account, &nested, chorus_server::now_ms()).unwrap(),
+                    perms::Kept::Closed,
+                    "{damage}"
+                );
             }
         }
         // the write consumers, through ingest: (writer, its member, a message of its own)

@@ -915,7 +915,7 @@ user action
   in `hello.window` (epoch ms). The digest problem — an evicted op mustn't look missing — is
   solved by both sides leaving the same ops out, so nothing evicted is remembered: for that
   connection the server skips those ops in catch-up, live fan-out and repair pulls, and
-  computes `caught` digests without them (`visibility::visible_digest_in`); the device drops
+  computes `caught` digests without them (`crate::access::read::visible_digest_in`); the device drops
   them at connect (`ClientStore::trim`, before the hello's digests are taken) and when an ack
   confirms one (`trim_ids`), reporting them in `Changes.removed`. It's by **received** time, not
   written time: a message written offline months ago that arrived today is newer than any
@@ -1145,7 +1145,7 @@ What a run does depends only on its seed; the timing is real. At quiescence (eve
 for 600 ms), per device against the final database:
 
 - its scopes are the account's (`ingest::scopes_of`); for each scope it holds exactly the ops
-  `visibility::op_visible_to` allows the account, with the server's stamps, and the same
+  `crate::access::read::op_visible_to` allows the account, with the server's stamps, and the same
   digest as `visible_digest`; nothing in scopes it doesn't have;
 - its outbox is empty; every rejected op has a code and a message;
 - a final `recheck` of every scope repairs nothing, and repairs stayed bounded (a repair per

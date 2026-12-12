@@ -549,9 +549,18 @@ CREATE TABLE channel (
   sort_key TEXT,
   special TEXT CHECK (special IS NULL OR special IN ('handover','notes')),  -- D-132 (0025): the channel's role, set at creation
   created_at INTEGER NOT NULL, archived_at INTEGER, deleted_at INTEGER,
-  clocks TEXT NOT NULL DEFAULT '{}'
+  clocks TEXT NOT NULL DEFAULT '{}',
+  -- 0041 (ACCESS.md §4.6): the recorded root of the thread chain and the depth below it (a root channel
+  -- is its own root at 0; NULL = not placed: a parent not arrived, another space, a cycle, deeper than
+  -- 32). Derived from structural ids only (`parent_message_id`, the parent's `channel_id`, kept by a
+  -- purge on the op row, D-463); `access::chain` places it, never a payload
+  root_channel_id TEXT,
+  depth INTEGER
 );
 CREATE INDEX channel_special ON channel(space_id, special) WHERE special IS NOT NULL;
+CREATE INDEX channel_root ON channel(root_channel_id);
+CREATE INDEX op_purged_send_channel ON op(json_extract(payload, '$.channel_id'))  -- 0041: purged sends' kept channel (late fill)
+  WHERE kind IN ('message.send', 'message.forward') AND (json_valid(payload) AND coalesce(json_extract(payload, '$.purged'), 0) = 1);
 
 -- D-132 (0025): who took a handover (`handover.ack`, LWW per (message, member)) and the ticks on
 -- its checklist (`checklist.set`, LWW per (message, item)); derived, rebuilt from the log.
@@ -1070,7 +1079,7 @@ the other keys.
 One rule, `chorus-server/src/perms.rs::can_sql` (and `can_space_sql` for the whole-space
 permissions), is spliced into every server path that decides
 what an account may see or do in a space: writes (`perms::write_denied`, from `ingest::accept`),
-sync fan-out and catch-up (`visibility::op_visible_to` and the batched `visible_digest`), the REST
+sync fan-out and catch-up (`crate::access::read::op_visible_to` and the batched `visible_digest`), the REST
 message reads, search, blobs, author cards and notification recipients. Before any of it, a
 write must stay in its own space (`perms::foreign_space`, for everyone including the owner): the
 channel, message or thread parent an op names, and a `channel.create`'s `space_id`, belong to the
@@ -1126,7 +1135,7 @@ account allowed to `invite` (the owner, an admin, or by override) grants the joi
 
 **History before joining** (`history`, D-133): `visibility::visible_message_sql` (and so sync
 fan-out, catch-up and the digest, REST message reads, polls, receipts and author cards) and the
-search view (`search_view`: search hits, context, blobs) also require `visibility::history_sql`: the
+search view (`access::read::CurrentView`, formerly `search_view`: search hits, context, blobs) also require `visibility::history_sql`: the
 message is the account's own, or the account isn't a present member (a guest's channel override
 decides alone), or the server received it (`message.received_at`) at or after the account's
 `space_member.joined_at` — the earliest join received after its latest leave, so a rejoin counts

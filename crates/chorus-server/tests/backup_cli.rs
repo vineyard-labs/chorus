@@ -31,8 +31,8 @@ impl Fixture {
             chorus_server::open_for_server(&cfg, &lock).unwrap()
         } else {
             let conn = db::open(&data.join("chorus.db")).unwrap();
-            for (_, sql) in &db::MIGRATIONS[..version] {
-                conn.execute_batch(sql).unwrap();
+            for (name, sql) in &db::MIGRATIONS[..version] {
+                db::apply_bare(&conn, name, sql).unwrap();
             }
             db::set_meta(&conn, "schema_version", &version.to_string()).unwrap();
             conn
@@ -262,8 +262,8 @@ fn restore_accepts_time_dependent_and_pre_0004_projections() {
         let sys = "0192f8c2-0000-7000-8000-0000000000a1";
         let (acct, home) = (format!("account:{sys}"), "space:0192f8c2-0000-7000-8000-0000000000d1".to_string());
         conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','sys',0)", [sys]).unwrap();
-        chorus_server::ingest::grant(&conn, sys, &acct).unwrap();
-        chorus_server::ingest::grant(&conn, sys, &home).unwrap();
+        chorus_server::access::scope::grant(&conn, sys, &acct).unwrap();
+        chorus_server::access::scope::grant(&conn, sys, &home).unwrap();
         let t = chorus_server::now_ms() - 3 * 86_400_000;
         let kai = "0192f8c2-0000-7000-8000-00000000000a";
         chorus_server::ingest::server_op(
@@ -1026,8 +1026,8 @@ fn cli_commands_refuse_old_projection_version_and_rebuild_takes_lock_and_runs_on
     let scope = format!("space:{space}");
     {
         let conn = db::open(&cfg.db_path()).unwrap();
-        chorus_server::ingest::grant(&conn, "alice", "account:alice").unwrap();
-        chorus_server::ingest::grant(&conn, "alice", &scope).unwrap();
+        chorus_server::access::scope::grant(&conn, "alice", "account:alice").unwrap();
+        chorus_server::access::scope::grant(&conn, "alice", &scope).unwrap();
         chorus_server::ingest::server_op(
             &conn,
             "alice",

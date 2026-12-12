@@ -54,13 +54,19 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     // E2a (ENCRYPTION §4.8). Reserved as 0041 and renamed to 0040 when E2a merged before ACCESS-1b,
     // which now follows it (NUMBERS.md). Its columns: [`key_root_columns`].
     ("0040_key_root", include_str!("../migrations/0040_key_root.sql")),
+    // ACCESS-1b (ACCESS.md §4.6): every channel's recorded root and depth. Reserved as 0040, moved to
+    // 0041 because E2a merged first. Its late fill: [`crate::access::chain::fill_roots`].
+    ("0041_channel_root", include_str!("../migrations/0041_channel_root.sql")),
     // IDENTITY §3.3 step 1 (I3a, D-520): `remap`, `remap_entry`, `remap_member`. Reserved in
-    // NUMBERS.md; 0041 is ACCESS-1b's, merged separately.
+    // NUMBERS.md.
     ("0042_identity_remap", include_str!("../migrations/0042_identity_remap.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.
 const KEY_ROOT: &str = "0040_key_root";
+
+/// The migration whose recorded roots [`crate::access::chain::fill_roots`] fills by the walk.
+const CHANNEL_ROOT: &str = "0041_channel_root";
 
 /// Run one migration's SQL and the steps it needs in Rust, in the caller's transaction.
 fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
@@ -73,6 +79,9 @@ fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
     }
     if name == KEY_ROOT {
         key_root_columns(tx)?;
+    }
+    if name == CHANNEL_ROOT {
+        crate::access::chain::fill_roots(tx)?;
     }
     Ok(())
 }
@@ -326,6 +335,23 @@ fn migrate_logged(conn: &mut Connection, quiet: bool) -> anyhow::Result<usize> {
     Ok(MIGRATIONS.len() - from)
 }
 
+/// One migration's SQL and the schema steps it takes in Rust (`0040`'s [`key_root_columns`], `0041`'s
+/// root fill), without 0013's and 0018's data repairs, recording nothing: how a test builds a
+/// database "N migrations behind" (`for (name, sql) in &MIGRATIONS[..n]`). A bare `execute_batch`
+/// of the SQL is not enough since 0040 added columns in Rust: a later rebuild then fails on a
+/// missing `account.sealed_at` (the ACCESS-1b merge found five such loops).
+#[doc(hidden)]
+pub fn apply_bare(conn: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
+    conn.execute_batch(sql).with_context(|| format!("migration {name}"))?;
+    if name == KEY_ROOT {
+        key_root_columns(conn)?;
+    }
+    if name == CHANNEL_ROOT {
+        crate::access::chain::fill_roots(conn)?;
+    }
+    Ok(())
+}
+
 /// Apply migrations up to and including `name`, recording the schema version as `migrate` does
 /// (tests that must start from a pre-upgrade schema).
 #[cfg(test)]
@@ -334,11 +360,7 @@ pub(crate) fn migrate_to(conn: &mut Connection, name: &str) -> anyhow::Result<()
         MIGRATIONS.iter().position(|(n, _)| *n == name).ok_or_else(|| anyhow::anyhow!("no migration named {name}"))?;
     for (i, (migration, sql)) in MIGRATIONS.iter().enumerate().take(upto + 1) {
         let tx = conn.transaction()?;
-        // the SQL and the columns a migration adds in Rust, without 0013's and 0018's data repairs
-        tx.execute_batch(sql)?;
-        if *migration == KEY_ROOT {
-            key_root_columns(&tx)?;
-        }
+        apply_bare(&tx, migration, sql)?;
         tx.execute(
             "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -702,7 +724,7 @@ mod tests {
     }
 
     /// IDENTITY I3a: `0042_identity_remap` on a database one migration behind (this line's previous
-    /// head is `0040_key_root`; ACCESS-1b's 0041 merges separately), its CHECKs, and the same SQL
+    /// head is `0040_key_root`), its CHECKs, and the same SQL
     /// run again on a rewound database leaving its rows alone.
     #[test]
     fn identity_remap_tables_arrive_once_and_replay() {

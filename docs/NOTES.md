@@ -1853,7 +1853,7 @@ window cutoffs beside it (a phone and a browser of one account usually ask with 
 Migration 0026 creates the disposable table and three narrow
 indexes (`op_target_ref`, `op_parent_ref`, `channel_parent_message`) used to detect late sends;
 migration 0027 adds `used_at`, the per-pair counter that orders those cutoffs. A miss refolds
-with the unchanged `visibility::visible_digest_in` reference, inside a savepoint on the writer.
+with the unchanged `crate::access::read::visible_digest_in` reference, inside a savepoint on the writer.
 A read-only snapshot can read or refold but never fill. Every row carries the scope's max seq:
 a stale watermark is a miss, never an answer. The SQLite integer count is checked when written
 and converted back to the core's u64 on read; the schema enforces a nonnegative count and a
@@ -2961,7 +2961,7 @@ catch-up lane.
 **The handoff is bounded (N1-3).** Under the writer: a tail of at most `HANDOFF_OPS` (2 048 ops,
 one 256 KiB page per scope); a `caught` digest per scope built from a **base computed outside the
 writer** (`paged::prepare` → `digests::digest_at`, a cached row or a refold in 1 000-op pages) plus
-a delta of at most `HANDOFF_OPS` (`visibility::digest_between`); a `scope` frame for a scope gained
+a delta of at most `HANDOFF_OPS` (`crate::access::read::digest_between`); a `scope` frame for a scope gained
 or lost since `welcome`; then the enqueue and `register`/unpause in the same hold. A tail that does
 not fit is **another segment** — the writer-held drain is gone (H-1). `digests::remember` stores the
 computed digest at the current end when the row is cold (and touches the window LRU, as the old
@@ -4884,7 +4884,7 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
 ## E2a: the version gate, the key records, and a shared target dir (2026-12-06, Claude Opus 5.5)
 
 - **A gated device's hello (digest option B).** A device below its sealed account's gate
-  (`visibility::Reader::gated`) never reads, stores, touches or extends a `scope_digest` row: its
+  (`crate::access::read::Reader::gated`) never reads, stores, touches or extends a `scope_digest` row: its
   digest is refolded from the log with the gate's filter at every hello, handoff and recheck
   (`digests::digest_for`), and it never takes `visible_digest_in`'s two `oplog::digest` shortcuts.
   So `digests::RULE_VERSION` stays `"3"` and no migration was needed. Measured
@@ -4897,7 +4897,7 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
 - **One choke point each.** "Does this op hold an envelope" is `chorus_core::seal::op::holds_envelope`
   (sealed paths of `seal::classes`, `looks_sealed`; a `$s` object in a payload it can't classify
   counts, so an old core is never sent what might be sealed). The device filter is
-  `visibility::receives(conn, Reader, op)`; the gate is `accounts::below_gate` over `accounts::needs`
+  `crate::access::read::receives(conn, Reader, op)`; the gate is `accounts::below_gate` over `accounts::needs`
   (the one reader of `account.needs`). Key-record checks are `chorus_core::keys::records`, asked by
   both the server (`keys::Sql`) and the access reference (`World::keys`), so the replay differential
   holds for every new refusal site.
@@ -5003,3 +5003,66 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   `anyhow::Result<Result<(), Refused>>` like `keys::device_invite`, so the error keeps its source
   and goes through `failure::api`. D7's new `db::open_existing` (a writable `open_with_flags`) runs
   the same pragmas as `db::open`, so it begins IMMEDIATE too.
+
+## ACCESS-1b stage A: the access module's read side and the recorded root (2026-11-28)
+
+- **Where things went** (`docs/handoff/access-1b-plan.md` has the table): `ancestry.rs` is now
+  `access/chain.rs` whole, with the message-structure SQL (`message_meta_sql` family, erased vs never
+  seen) and `message_channel`; the permission evaluator is `access/rights.rs`; the item rule (asides,
+  the history window, `stored_public`) is `access/item.rs`; every read composition and the receive
+  rule (`op_recipients`, `op_visible_to`, the digest pages, `backfill_for_public_send`, the REST
+  `message_sql`, `readable_by`, `live_channel`) is `access/read.rs`; `subject::of` replaces
+  `perms::message_target`; `state::of` replaces `perms::read_only`. `visibility.rs` keeps only the
+  write half and `perms.rs` the write decisions until stage C. `CurrentView` (search's `find`) waits
+  for stage B with `access::identity`.
+- **Name-based guards follow file names.** `data_locations.rs`'s parent-channel scan keys on the
+  file name (`chain.rs`, `read.rs`; since Astra A-6 the path under `src/`, `access/chain.rs`), `ancestry_invariants` on `access/chain.rs` and on the list
+  of public items there (a new public fn in `chain.rs` must be classified one-hop or whole-chain), and
+  `access_choke_point` fails on a stale allow entry, so a move shows up as both a leak and a stale
+  entry until the lists are edited in the same commit.
+- **The recorded root is a fixpoint, not a walk.** `channel.root_channel_id`/`depth` place a root
+  channel at `(id, 0)` and a thread at its parent channel's root one deeper (same non-empty space,
+  ≤ 32); nothing else is placed. The projector re-places a channel after every `channel.*` op (a
+  `channel.set` payload may name the columns: the generic `.set` writes any payload key that is a
+  column) and settles the space's unplaced threads when a channel is placed or a waited-on message
+  arrives; a rebuild and the 0041 migration (reserved as 0040; E2a merged first) run `fill_roots` once. `tests/channel_root.rs` pins it
+  equal to `walk` after every op in 40 arrival orders, across a purge (the tombstone's `channel_id`),
+  a late root, the depth cap and a replayed migration. Readers still walk in stage A.
+- **Trap: Python on Windows writes CRLF** in text mode. Scripts that rewrite sources must open with
+  `newline=''` (`cargo fmt` turns most files back, not all).
+
+## ACCESS-1b: integration merged in (60da0ba6, 2026-12-08)
+
+- **Every rule integration changed in a function 1b had moved now lives in `access/`.** E2a's
+  version gate (`Reader`, `gate_passes`, `receives`, `visible_digest_for`, `Reader` on the digest
+  pages) is in `access::read`; Wave 11's G0 row shape (`message_row_shape_sql`) is in `access::item`
+  and `access::read`'s REST rules (`live_message_sql`, `message_in_verified_channel_sql`) apply it, so
+  `one`, `list`, `readable_by` and polls get it in one place; the roster release (`roster_for`) is in
+  `access::redact`; the r4-high-1 absent-parent text is `access::state::Closed::ParentUnknown`, worded
+  by `perms::closed_denial` (the sealed `WriteDenial` stays in `perms` until stage C). The notification
+  sender (`activity::ShownSender`) stays in `activity.rs`: it is payload rendering. (Stage B moved its
+  whole access question, shared space + not the author + `names_hidden`, into
+  `access::redact::SenderNames`.)
+- **A poll's parent message reads by the REST device rule *and* r12 #4.** `polls::readable` asks
+  `access::read::device_message_sql` (Astra A-4) and, for the author's own message, also
+  `access::read::channel_visible` (ACCESS-1a r12 #4, Wave 11 Hydrogen F4). REST keeps D-453's own-row
+  reading until slice 1c; the two answers differ there on purpose.
+- **Trap: building a database "one migration behind" with a bare `execute_batch`.** Since 0040 adds
+  columns in Rust (`db::key_root_columns`), a hand-run `MIGRATIONS[..n]` loop leaves them out and the
+  next rebuild fails on `account.sealed_at`. Use `db::apply_bare(conn, name, sql)` per migration
+  (`db::migrate_to` does). And never assert that a named migration is `MIGRATIONS.last()`: find its
+  position.
+
+## ACCESS-1b stage B: notify, export, redact, scope, blob and `find` in `access/` (2026-12-11)
+
+- **`find` is `access::read::CurrentView`.** `search_view.rs` is gone: the view and search's SQL filter
+  (`read::find_message_sql`) are in `access::read`, the clear-chat cutoff and the audience parse in
+  `access::item` (`every_cutoff` is the one `chat_hidden:` reader), the search card in
+  `access::redact`, the D-097/D-098 kept-chat predicate in `access::identity`. A struct defined in
+  `read.rs` with `impl` blocks in `item.rs` and `redact.rs`; its fields are `pub(in crate::access)`.
+- **`find` is not `fetch` for a `members` aside.** `find` (search, its cards, blob reads) shows a
+  `members` aside only while one of its listed members is in the reader's *current* front (D-114),
+  even to its own author; `fetch` (`messages::one`) shows an author its own aside always. A test world
+  with no front sees the two disagree; `tests/access_callers.rs` puts Ash in front for that reason.
+- **Rows for surfaces inside `access/`** are keyed to their `access/` file: the call-site scan only
+  tracks `access::read` callers outside `access/`, and its stale check exempts `access/` rows.

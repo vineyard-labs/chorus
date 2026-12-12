@@ -1,4 +1,4 @@
-//! `docs/IDENTITY.md` §2's server row for `search_view::CurrentView` (and the readers built on
+//! `docs/IDENTITY.md` §2's server row for `access::read::CurrentView` (and the readers built on
 //! it: search, message cards, and `blobs.rs`'s file reads), pinned as it is today.
 //!
 //! | call site | what it decides today, and from which inputs |
@@ -15,9 +15,9 @@
 
 mod common;
 
+use chorus_server::access::read::{CurrentView, find_message_sql as message_sql};
 use chorus_server::api_data::Principal;
 use chorus_server::search::{self, MessageQuery};
-use chorus_server::search_view::{CurrentView, message_sql};
 use chorus_server::{config, messages, purge};
 use common::identity::{World, dm};
 use rusqlite::params;

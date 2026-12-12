@@ -142,7 +142,7 @@ is reloaded; they do not subscribe to the foreign account's private op scope.
    readable by the voter's account, choices valid for the poll; a parent not yet on the server is
    held with a 30 s `unknown_parent` retry) and `after_op`/`publish`, which recomputes totals after
    a vote, parent delete/restore or `post.set_visibility` and appends a tally op only when they
-   changed (through a private derived append, attributed to the parent's author). Exports use `exports::AUTHORED_OPS`, which
+   changed (through a private derived append, attributed to the parent's author). Exports use `access::export::AUTHORED_OPS`, which
    leaves tallies out. Post REST rows carry `poll` and `poll_tally`. `tests/polls.rs` covers
    counting, edits/withdrawal, refusals, held votes, audience changes, exports and that no voter
    member/account reaches another account's scopes or views. Known limits: a channel permission

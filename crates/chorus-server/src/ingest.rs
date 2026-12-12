@@ -67,11 +67,6 @@ pub fn scopes_of(conn: &Connection, account: &str) -> anyhow::Result<Vec<String>
     Ok(v)
 }
 
-pub fn grant(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<()> {
-    conn.execute("INSERT OR IGNORE INTO scope_access(account_id, scope) VALUES (?1, ?2)", params![account, scope])?;
-    Ok(())
-}
-
 /// Whether restore pushes keep their original authorship (reconcile.rs).
 pub fn restore_open(conn: &Connection, now: i64) -> anyhow::Result<bool> {
     crate::reconcile::open(conn, now)
@@ -668,7 +663,7 @@ pub(crate) fn foreign_scope(conn: &Connection, author: &str, o: &Op, replay: boo
         // the log never saw, through the later `view` rule. Only a channel it can see is named as
         // being elsewhere; otherwise "in another space" tells it that channel exists
         // (`ACCESS.md` §2.3). A restore replay asks it raw (review r9 high 1).
-        let Some(home) = crate::ancestry::channel_space(conn, id)? else { return Ok(None) };
+        let Some(home) = crate::access::chain::channel_space(conn, id)? else { return Ok(None) };
         if home != o.scope.strip_prefix("space:").unwrap_or("")
             && !replay
             && crate::perms::channel_lacks_view(conn, author, &home, id)?

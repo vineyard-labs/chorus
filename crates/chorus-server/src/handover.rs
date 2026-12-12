@@ -50,7 +50,7 @@ fn make(conn: &Connection, account: &str, kind: &str, now: i64) -> anyhow::Resul
         None => {
             let space = chorus_core::id::new_id(now as u64, rand::random());
             let scope = format!("space:{space}");
-            ingest::grant(conn, account, &scope)?;
+            crate::access::scope::grant(conn, account, &scope)?;
             ingest::server_op(
                 conn,
                 account,

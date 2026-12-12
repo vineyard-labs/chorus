@@ -2,8 +2,8 @@
 //!
 //! `docs/ACCESS.md` §4.3 and §6.6 R3-1: the identity cache may answer only with the answer a cold
 //! load and resolve give, after every op kind that can change one, after a rebuild and a purge, and
-//! across a `SAVEPOINT` that rolls back. The comparison is `identity_load::chat_policy` (shortcut,
-//! then cache) against `identity_load::resolved` (always cold) for every account and every channel
+//! across a `SAVEPOINT` that rolls back. The comparison is `chorus_server::access::identity::chat_policy` (shortcut,
+//! then cache) against `chorus_server::access::identity::resolved` (always cold) for every account and every channel
 //! of a small world that holds what each classification arm needs: a configured account with named
 //! fronts and a legacy one, a shared space with a thread, an internal space, a DM with a kept chat,
 //! a guest, an exclusion, `chat.hide_private`, `identity.*`, `state.*`, `member_subsystem:`,
@@ -20,7 +20,7 @@ use chorus_core::id::new_id;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_core::{identity::access, op};
-use chorus_server::identity_load::{self, CacheStats};
+use chorus_server::access::identity::CacheStats;
 use chorus_server::{config, db, fronts, ingest, project, purge};
 use common::identity::{World, dm, internal};
 use rusqlite::Connection;
@@ -91,11 +91,14 @@ impl Paid {
 
 /// One answer through the cache beside the cold resolve's, at `at`.
 fn answer_at(w: &World, account: &str, channel: &str, at: i64, stage: &str) -> (access::ChatPolicy, Paid) {
-    let loads = identity_load::loads_on_this_thread();
-    identity_load::reset_cache_stats();
-    let fast = identity_load::chat_policy(&w.c, account, at, channel).unwrap();
-    let paid = Paid { loads: identity_load::loads_on_this_thread() - loads, stats: identity_load::cache_stats() };
-    let full = identity_load::resolved(&w.c, account, at, channel).unwrap();
+    let loads = chorus_server::access::identity::loads_on_this_thread();
+    chorus_server::access::identity::reset_cache_stats();
+    let fast = chorus_server::access::identity::policy(&w.c, account, channel, at).unwrap();
+    let paid = Paid {
+        loads: chorus_server::access::identity::loads_on_this_thread() - loads,
+        stats: chorus_server::access::identity::cache_stats(),
+    };
+    let full = chorus_server::access::identity::resolved(&w.c, account, at, channel).unwrap();
     assert_eq!(fast, full, "{stage}: {account} in {channel} at {at}");
     (fast, paid)
 }
@@ -160,7 +163,7 @@ fn rollback_then_retry(w: &mut World, who: &str, y: Op, x: Op, b: Op, accounts: 
     let seq = accept(&t, who, x.clone(), x_at).seq.expect("an accepted op has its seq");
     for a in accounts {
         for ch in &channels(w) {
-            identity_load::chat_policy(&t, a, LIVE, ch).unwrap();
+            chorus_server::access::identity::policy(&t, a, ch, LIVE).unwrap();
         }
     }
     drop(t); // the whole batch never happened
@@ -416,7 +419,7 @@ fn identity_cache_equals_cold_resolve_after_every_op() {
     // ── NoCacheFillGuard: a synthetic dry run adds nothing ──────────────────
     w.op(&alice, "member.set", &acct, &am2, json!({"name": "Guarded"}));
     {
-        let _guard = identity_load::NoCacheFillGuard::new();
+        let _guard = chorus_server::access::identity::NoCacheFillGuard::new();
         let (_, first) = answer_at(&w, &alice, &kept, LIVE, "under the guard");
         let (_, second) = answer_at(&w, &alice, &kept, LIVE, "under the guard again");
         assert_eq!((first.stats.misses, second.stats.misses), (1, 1), "the guard filled the cache: {second:?}");
@@ -457,15 +460,19 @@ fn identity_cache_equals_cold_resolve_after_every_op() {
     // ── hits inside ingest::accept ──────────────────────────────────────────
     compare(&w, &accounts, "warm for the fan-out");
     let at = common::identity::NOW + 64_000_000;
-    let loads = identity_load::loads_on_this_thread();
-    identity_load::reset_cache_stats();
+    let loads = chorus_server::access::identity::loads_on_this_thread();
+    chorus_server::access::identity::reset_cache_stats();
     let id = w.id();
     send_message(&mut w, &alice, &dm_space, &kept, &am, &id, at);
-    assert_eq!(identity_load::loads_on_this_thread() - loads, 0, "an accepted op loaded identity data");
+    assert_eq!(
+        chorus_server::access::identity::loads_on_this_thread() - loads,
+        0,
+        "an accepted op loaded identity data"
+    );
     assert!(
-        identity_load::cache_stats().hits >= 1,
+        chorus_server::access::identity::cache_stats().hits >= 1,
         "the write path's policy must come from the cache inside accept: {:?}",
-        identity_load::cache_stats()
+        chorus_server::access::identity::cache_stats()
     );
     compare(&w, &accounts, "after an accepted message");
 
@@ -556,7 +563,7 @@ fn chat_policy_and_load_never_write_under_query_only() {
         "an ordinary account"
     );
 
-    let expected = identity_load::resolved(&w.c, &alice, LIVE, &kept).unwrap();
+    let expected = chorus_server::access::identity::resolved(&w.c, &alice, LIVE, &kept).unwrap();
 
     // (a) a stale/missing cache row: the repair would rebuild it from the log
     w.c.execute("DELETE FROM front_system_cache WHERE account_id = ?1", [&alice]).unwrap();
@@ -582,7 +589,7 @@ fn chat_policy_and_load_never_write_under_query_only() {
         )
         .unwrap();
     assert_eq!(named, 1, "the op keeps its kind and status, so `has_named_ops` stays true");
-    let expected = identity_load::resolved(&w.c, &alice, LIVE, &kept).unwrap();
+    let expected = chorus_server::access::identity::resolved(&w.c, &alice, LIVE, &kept).unwrap();
     assert_reads_without_writing(&w.c, &alice, &kept, &expected, "purged front.define");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -599,8 +606,8 @@ fn assert_reads_without_writing(
     stage: &str,
 ) {
     conn.execute_batch("PRAGMA query_only = ON").unwrap();
-    let fast = identity_load::chat_policy(conn, account, LIVE, channel);
-    let loaded = identity_load::load(conn, account, LIVE);
+    let fast = chorus_server::access::identity::policy(conn, account, channel, LIVE);
+    let loaded = chorus_server::access::identity::load(conn, account, LIVE);
     let loaded = match loaded {
         Ok(loaded) => {
             let moment = chorus_core::identity::Moment { at: LIVE, presence: &loaded.presence, reader: None };
@@ -714,7 +721,7 @@ fn batch_rollback_then_reordered_retry_cannot_reuse_a_key() {
     // alice's DM chat `kept` lists her own member `am`: the D-098 kept set and speaker list
     let (dm_space, _general) = dm(&mut w, &alice, &bob);
     let kept = w.private_channel(&alice, &dm_space, "kept", &[am.as_str()]);
-    let baseline = identity_load::resolved(&w.c, &alice, LIVE, &kept).unwrap();
+    let baseline = chorus_server::access::identity::resolved(&w.c, &alice, LIVE, &kept).unwrap();
 
     // the ids and times first: the transaction below borrows `w.c`
     let y_at = w.at();
@@ -726,10 +733,10 @@ fn batch_rollback_then_reordered_retry_cannot_reuse_a_key() {
     accept(&t, &alice, y, y_at);
     let seq = accept(&t, &alice, x.clone(), x_at).seq.expect("an accepted op has its seq");
     // the speaker check of a message in `kept` reads the policy: warm it inside the batch
-    identity_load::reset_cache_stats();
-    let inside = identity_load::chat_policy(&t, &alice, LIVE, &kept).unwrap();
-    assert_eq!(inside, identity_load::resolved(&t, &alice, LIVE, &kept).unwrap(), "inside the batch");
-    assert_eq!(identity_load::cache_stats().misses, 1, "the batch fills the cache at its own key");
+    chorus_server::access::identity::reset_cache_stats();
+    let inside = chorus_server::access::identity::policy(&t, &alice, &kept, LIVE).unwrap();
+    assert_eq!(inside, chorus_server::access::identity::resolved(&t, &alice, LIVE, &kept).unwrap(), "inside the batch");
+    assert_eq!(chorus_server::access::identity::cache_stats().misses, 1, "the batch fills the cache at its own key");
     drop(t); // rollback: nothing in the batch happened
 
     // device B commits a `chat_exclude:` at the seq the rolled-back `Y` held ...
@@ -738,10 +745,10 @@ fn batch_rollback_then_reordered_retry_cannot_reuse_a_key() {
     let again = accept(&w.c, &alice, x, x_at);
     assert_eq!(again.seq, Some(seq), "the retry reuses the rolled-back seq");
 
-    identity_load::reset_cache_stats();
-    let fast = identity_load::chat_policy(&w.c, &alice, LIVE, &kept).unwrap();
-    let paid = identity_load::cache_stats();
-    let cold = identity_load::resolved(&w.c, &alice, LIVE, &kept).unwrap();
+    chorus_server::access::identity::reset_cache_stats();
+    let fast = chorus_server::access::identity::policy(&w.c, &alice, &kept, LIVE).unwrap();
+    let paid = chorus_server::access::identity::cache_stats();
+    let cold = chorus_server::access::identity::resolved(&w.c, &alice, LIVE, &kept).unwrap();
     assert_eq!(fast, cold, "the retry must not be answered from the rolled-back batch: {paid:?}");
     assert_eq!((paid.hits, paid.misses), (0, 1), "the retry's key is a different history: {paid:?}");
     assert_ne!(cold, baseline, "the committed exclusion changes the answer, so the test is not vacuous");
@@ -778,11 +785,11 @@ fn a_retry_restamped_by_the_server_cannot_reuse_a_presence_key() {
     let first = accept(&t, &alice, f.clone(), d);
     assert_eq!(first.occurred_at, Some(d), "the first attempt is stored at the receive time");
     // the message in the batch reads the presence: the fill lands at this key
-    identity_load::reset_cache_stats();
-    let filled = identity_load::chat_policy(&t, &alice, LIVE, &kept).unwrap();
-    assert_eq!(filled, identity_load::resolved(&t, &alice, LIVE, &kept).unwrap(), "inside the batch");
+    chorus_server::access::identity::reset_cache_stats();
+    let filled = chorus_server::access::identity::policy(&t, &alice, &kept, LIVE).unwrap();
+    assert_eq!(filled, chorus_server::access::identity::resolved(&t, &alice, LIVE, &kept).unwrap(), "inside the batch");
     assert_eq!(filled, CLOSED, "with `am` here and excluded, the chat is hidden");
-    assert!(identity_load::cache_stats().misses >= 1, "the batch fills the cache at its own key");
+    assert!(chorus_server::access::identity::cache_stats().misses >= 1, "the batch fills the cache at its own key");
     drop(t); // the whole batch never happened
 
     // 3 s later the same op is resent: the same id is stored 1 s after the first stamp
@@ -792,17 +799,17 @@ fn a_retry_restamped_by_the_server_cannot_reuse_a_presence_key() {
 
     // a question between the two stamps: the retry says `am2` was still fronting then
     let between = d + 500;
-    identity_load::reset_cache_stats();
-    let fast = identity_load::chat_policy(&w.c, &alice, between, &kept).unwrap();
-    let paid = identity_load::cache_stats();
-    let cold = identity_load::resolved(&w.c, &alice, between, &kept).unwrap();
+    chorus_server::access::identity::reset_cache_stats();
+    let fast = chorus_server::access::identity::policy(&w.c, &alice, &kept, between).unwrap();
+    let paid = chorus_server::access::identity::cache_stats();
+    let cold = chorus_server::access::identity::resolved(&w.c, &alice, between, &kept).unwrap();
     assert_eq!(fast, cold, "the retry must not be answered from the rolled-back batch: {paid:?}");
     assert_eq!(paid.hits, 0, "the retry's stored row is a different revision, so nothing hits: {paid:?}");
     assert!(paid.misses + paid.bypasses >= 1, "the question was answered through the cache path: {paid:?}");
 
-    identity_load::reset_cache_stats();
-    let live = identity_load::chat_policy(&w.c, &alice, LIVE, &kept).unwrap();
-    assert_eq!(live, identity_load::resolved(&w.c, &alice, LIVE, &kept).unwrap());
+    chorus_server::access::identity::reset_cache_stats();
+    let live = chorus_server::access::identity::policy(&w.c, &alice, &kept, LIVE).unwrap();
+    assert_eq!(live, chorus_server::access::identity::resolved(&w.c, &alice, LIVE, &kept).unwrap());
     assert_ne!(cold, live, "the switch really changes the answer, so the test is not vacuous");
 }
 
@@ -826,10 +833,10 @@ fn a_retry_with_a_changed_payload_cannot_reuse_a_config_key() {
     let queued = op_of("pref.set", &acct, &w.id(), json!({"device": "", "key": exclude, "value": [am]}), pref_at);
     let t = w.c.unchecked_transaction().unwrap();
     accept(&t, &alice, queued.clone(), pref_at);
-    identity_load::reset_cache_stats();
-    let inside = identity_load::chat_policy(&t, &alice, LIVE, &kept).unwrap();
-    assert_eq!(inside, identity_load::resolved(&t, &alice, LIVE, &kept).unwrap(), "inside the batch");
-    assert!(identity_load::cache_stats().misses >= 1, "the batch fills the cache at its own key");
+    chorus_server::access::identity::reset_cache_stats();
+    let inside = chorus_server::access::identity::policy(&t, &alice, &kept, LIVE).unwrap();
+    assert_eq!(inside, chorus_server::access::identity::resolved(&t, &alice, LIVE, &kept).unwrap(), "inside the batch");
+    assert!(chorus_server::access::identity::cache_stats().misses >= 1, "the batch fills the cache at its own key");
     drop(t); // the batch never happened
 
     // the outbox coalesced the edit: the same id goes out with another value
@@ -838,10 +845,10 @@ fn a_retry_with_a_changed_payload_cannot_reuse_a_config_key() {
     let stored = accept(&w.c, &alice, edited, pref_at);
     assert_eq!(stored.payload.get("value"), Some(&json!([])), "the edit is the stored row");
 
-    identity_load::reset_cache_stats();
-    let fast = identity_load::chat_policy(&w.c, &alice, LIVE, &kept).unwrap();
-    let paid = identity_load::cache_stats();
-    let cold = identity_load::resolved(&w.c, &alice, LIVE, &kept).unwrap();
+    chorus_server::access::identity::reset_cache_stats();
+    let fast = chorus_server::access::identity::policy(&w.c, &alice, &kept, LIVE).unwrap();
+    let paid = chorus_server::access::identity::cache_stats();
+    let cold = chorus_server::access::identity::resolved(&w.c, &alice, LIVE, &kept).unwrap();
     assert_eq!(fast, cold, "the edited op must not be answered from the rolled-back fill: {paid:?}");
     assert!(paid.misses >= 1, "the edited payload is a different revision: {paid:?}");
     assert_ne!(cold, inside, "the exclusion really changes the answer, so the test is not vacuous");

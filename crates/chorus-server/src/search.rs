@@ -151,14 +151,14 @@ fn messages_with(
     let channels = named(conn, &principal.account_id, "channel", &parsed.channels)?;
     let cursor = decode_cursor(query)?;
     let limit = query.limit.unwrap_or(100).clamp(1, 100);
-    let mut view = crate::search_view::CurrentView::new(conn, principal)?;
+    let mut view = crate::access::read::CurrentView::new(conn, principal)?;
     if let Some(c) = &cursor
         && (c.score != 0.0 || !view.message(&c.id)?)
     {
         return Err(DataError::Bad("search view changed; restart search".into()));
     }
     let (allowed_channels, front, cutoffs) = view.selection()?;
-    let visible = crate::search_view::message_sql("?2", "?14", "?15", "?16", "?8");
+    let visible = crate::access::read::find_message_sql("?2", "?14", "?15", "?16", "?8");
     let fts = parsed.fts();
     // words go through the FTS index; filters alone scan the readable messages, newest first
     let (source, matching) = if fts.is_some() {
@@ -429,7 +429,7 @@ fn fast_page(
 
 /// One history message for a jump target that is no longer in the device's local replica.
 pub fn message_by_id(conn: &Connection, principal: &Principal, id: &str) -> Result<Option<Value>, DataError> {
-    crate::search_view::CurrentView::new(conn, principal)?.card(id)
+    crate::access::read::CurrentView::new(conn, principal)?.card(id)
 }
 
 #[cfg(test)]

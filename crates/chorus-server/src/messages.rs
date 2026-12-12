@@ -2,7 +2,7 @@
 //!
 //! Reads use the same rule as search (`search.rs`): the channel's space must be one the account
 //! is in (`scope_access`), the channel one it may view (`perms.rs`), and a message must be the
-//! account's own or visible (`visibility::visible_message_sql`: public, in a channel the account
+//! account's own or visible (`crate::access::read::shared_message_sql`: public, in a channel the account
 //! may view; it also hides threads under private asides). An API
 //! token only ever reaches its own account's messages (API.md §2.3); device sessions see
 //! everything their account can read. Writes become ordinary `message.send` ops made on the
@@ -13,9 +13,11 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::access::read::{
+    message_in_verified_channel_sql, message_sql, readable_channel_space, visible_channel_expr_sql,
+};
 use crate::api_data::{DataError, Principal};
 use crate::ingest;
-use crate::visibility::{PUBLIC_MESSAGE_SQL, history_sql, visible_channel_expr_sql, visible_message_sql};
 
 /// `authors` keeps their order (D-007, D-082: the first is the primary speaker): the message's
 /// authors by `position`, then authors found only in segments, in segment then position order;
@@ -30,54 +32,12 @@ const COLS: &str = "m.id, m.channel_id, c.space_id, m.account_id, m.occurred_at,
         WHERE nth = 1 ORDER BY src, k1, k2)), '[]'),
     m.entities, m.reply_to_id, m.thread_channel_id, m.edited_at, m.pinned_at";
 
-/// `?2` = the account, `?3` = 1 for an API token (own messages and own-only ancestors, requiring `view`).
-fn readable() -> String {
-    format!(
-        "m.deleted_at IS NULL AND c.deleted_at IS NULL AND {shape}
-         AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id=?2 AND sa.scope='space:'||c.space_id)
-         AND ((?3 = 0 AND ((m.account_id=?2 AND {live_ch}) OR {vis_msg}))
-              OR (?3 <> 0 AND m.account_id=?2 AND {tok_chan}))",
-        shape = crate::visibility::message_row_shape_sql("m"),
-        live_ch = crate::visibility::live_channel_sql("m.channel_id"),
-        vis_msg = visible_message_sql("?2"),
-        tok_chan = visible_channel_expr_sql("?2", "m.channel_id", Some("?3")),
-    )
-}
-
 /// The D-098 kept-chat rule as `CurrentView` applies it: a chat kept to some of the reader's
 /// members is readable only while one of them fronts. REST reads of messages call this so they
-/// cannot serve a chat the view hides; the channel's own permissions stay the `readable()` and
+/// cannot serve a chat the view hides; the channel's own permissions stay the `message_sql()` and
 /// `channel_space` checks they always were.
 fn kept_chat_visible(conn: &Connection, p: &Principal, channel: &str) -> Result<bool, DataError> {
-    crate::search_view::CurrentView::new(conn, p)?.kept_chat_visible(channel)
-}
-
-/// Whether `account` (a device session, not a token) may read message `id` here: the rule of
-/// every read in this module. Notifications use it to drop items whose message is gone (D-149)
-/// and, in a DM space, one whose chat is kept to members none of whom front (D-098): the item
-/// quotes the message and names the chat, so it has to follow the same rule as `list`/`one`.
-pub(crate) fn readable_by(conn: &Connection, account: &str, id: &str) -> Result<bool, DataError> {
-    let sql = format!(
-        "SELECT c.id, s.kind FROM message m JOIN channel c ON c.id=m.channel_id
-         JOIN space s ON s.id=c.space_id WHERE m.id=?1 AND {}",
-        readable()
-    );
-    let Some((channel, kind)) = conn
-        .prepare_cached(&sql)?
-        .query_row(params![id, account, false], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .optional()?
-    else {
-        return Ok(false);
-    };
-    // D-098 acts on a private chat in a DM space (and on an internal space's member DM, whose
-    // notification already follows each member's own notify pref, so the REST rule is scoped to
-    // the spaces it was added for).
-    if kind == "dm" {
-        let p = Principal::owner(account);
-        let mut view = crate::search_view::CurrentView::new(conn, &p)?;
-        return view.kept_chat_visible(&channel);
-    }
-    Ok(true)
+    crate::access::read::CurrentView::new(conn, p)?.kept_chat_visible(channel)
 }
 
 fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
@@ -109,18 +69,6 @@ fn in_space(conn: &Connection, p: &Principal, space: &str) -> Result<bool, DataE
     )?)
 }
 
-/// A channel the caller may read: in one of its spaces, not deleted, and whose entire thread
-/// ancestry is visible to the caller (`visibility::visible_channel_expr_sql`). `None` = 404.
-fn channel_space(conn: &Connection, p: &Principal, channel: &str) -> Result<Option<String>, DataError> {
-    let sql = format!(
-        "SELECT c.space_id FROM channel c WHERE c.id=?1 AND c.deleted_at IS NULL
-           AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id=?2 AND sa.scope='space:'||c.space_id)
-           AND {visible}",
-        visible = visible_channel_expr_sql("?2", "c.id", Some("?3")),
-    );
-    Ok(conn.query_row(&sql, params![channel, p.account_id, !p.is_device()], |r| r.get(0)).optional()?)
-}
-
 /// `GET /spaces/{id}/channels`: the space's channels, threads the caller can see included.
 pub fn channels(conn: &Connection, p: &Principal, space: &str) -> Result<Option<Value>, DataError> {
     need_read(p)?;
@@ -148,7 +96,7 @@ pub fn channels(conn: &Connection, p: &Principal, space: &str) -> Result<Option<
         })?
         .collect::<Result<Vec<_>, _>>()?;
     // a kept chat is not listed to a reader whose current front cannot read it (D-098)
-    let mut view = crate::search_view::CurrentView::new(conn, p)?;
+    let mut view = crate::access::read::CurrentView::new(conn, p)?;
     let mut items = Vec::with_capacity(rows.len());
     for (id, item) in rows {
         if view.kept_chat_visible(&id).unwrap_or(false) {
@@ -169,19 +117,6 @@ pub struct Page {
     pub limit: Option<usize>,
 }
 
-/// Row-level visibility inside a channel already verified by [`channel_space`] (Hydrogen 6):
-/// avoids re-walking thread ancestry CTEs for every scanned message row in `page()`. G0's row shape
-/// applies before the author shortcut, exactly as in [`one`] (1a review r4 high 6: a page must not
-/// return a row the single-message endpoint hides).
-fn readable_in_verified_channel() -> String {
-    format!(
-        "m.deleted_at IS NULL AND {shape}
-         AND (m.account_id=?2 OR ({PUBLIC_MESSAGE_SQL} AND {} AND ?3 = 0))",
-        history_sql("?2", "m"),
-        shape = crate::visibility::message_row_shape_sql("m"),
-    )
-}
-
 fn page(
     conn: &Connection,
     p: &Principal,
@@ -190,7 +125,7 @@ fn page(
     newer_than: Option<(i64, &str)>,
     limit: i64,
 ) -> Result<Vec<Value>, DataError> {
-    let readable = readable_in_verified_channel();
+    let readable = message_in_verified_channel_sql();
     let (cmp, order) = if newer_than.is_some() {
         ("(m.occurred_at, m.id) > (?4, ?5)", "ASC")
     } else {
@@ -215,7 +150,7 @@ fn page(
 /// `GET /channels/{id}/messages`: oldest first, 1–100 per page (default 50). `None` = 404.
 pub fn list(conn: &Connection, p: &Principal, channel: &str, q: &Page) -> Result<Option<Value>, DataError> {
     need_read(p)?;
-    if channel_space(conn, p, channel)?.is_none() || !kept_chat_visible(conn, p, channel)? {
+    if readable_channel_space(conn, p, channel)?.is_none() || !kept_chat_visible(conn, p, channel)? {
         return Ok(None);
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 100) as i64;
@@ -232,42 +167,8 @@ pub fn list(conn: &Connection, p: &Principal, channel: &str, q: &Page) -> Result
         page(conn, p, channel, q.before.map(|b| (b, "")), None, limit)?
     };
     let mut items = items;
-    link_replies(conn, p, &mut items)?;
+    crate::access::redact::link_replies(conn, p, &mut items)?;
     Ok(Some(json!({"items": items})))
-}
-
-/// Replies elsewhere (SPEC §5.3): a reply names its original (`reply_to`) and, for the reference
-/// card linking back, the original's channel (`reply_to_channel_id`) — only for a reader who can
-/// read the original. Anyone else sees a plain message: not even that the original exists.
-fn link_replies(conn: &Connection, p: &Principal, items: &mut [Value]) -> Result<(), DataError> {
-    let sql = format!(
-        "SELECT m.channel_id FROM message m JOIN channel c ON c.id=m.channel_id WHERE m.id=?1 AND {}",
-        readable()
-    );
-    let mut st = conn.prepare_cached(&sql)?;
-    // One view for the page: the reader's front is computed once and a distinct original channel is
-    // asked once. A visible original must also pass the D-098 kept-chat rule, as `one` has since
-    // 9c1366a4 and `CurrentView::card` always did.
-    let mut view = crate::search_view::CurrentView::new(conn, p)?;
-    for item in items {
-        let Some(original) = item["reply_to"].as_str().map(str::to_string) else { continue };
-        let channel: Option<String> =
-            st.query_row(params![original, p.account_id, !p.is_device()], |r| r.get(0)).optional()?;
-        let channel = match channel {
-            Some(c) if view.kept_chat_visible(&c)? => Some(c),
-            _ => None,
-        };
-        match channel {
-            Some(c) => item["reply_to_channel_id"] = json!(c),
-            None => {
-                item["reply_to"] = Value::Null;
-                if let Some(o) = item.as_object_mut() {
-                    o.remove("reply_to_channel_id");
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// One message the caller can read.
@@ -285,7 +186,7 @@ pub(crate) fn one_in_view(conn: &Connection, p: &Principal, id: &str) -> Result<
 fn one_impl(conn: &Connection, p: &Principal, id: &str, check_channel: bool) -> Result<Option<Value>, DataError> {
     need_read(p)?;
     let sql =
-        format!("SELECT {COLS} FROM message m JOIN channel c ON c.id=m.channel_id WHERE m.id=?1 AND {}", readable());
+        format!("SELECT {COLS} FROM message m JOIN channel c ON c.id=m.channel_id WHERE m.id=?1 AND {}", message_sql());
     let Some(item) = conn.query_row(&sql, params![id, p.account_id, !p.is_device()], row).optional()? else {
         return Ok(None);
     };
@@ -297,7 +198,7 @@ fn one_impl(conn: &Connection, p: &Principal, id: &str, check_channel: bool) -> 
         }
     }
     let mut items = [item];
-    link_replies(conn, p, &mut items)?;
+    crate::access::redact::link_replies(conn, p, &mut items)?;
     let [item] = items;
     Ok(Some(item))
 }
@@ -457,7 +358,7 @@ pub fn send(
     if !p.allows("write:messages") {
         return Err(DataError::Scope("write:messages"));
     }
-    let Some(space) = channel_space(conn, p, channel)? else { return Ok(None) };
+    let Some(space) = readable_channel_space(conn, p, channel)? else { return Ok(None) };
     // D-098: a chat kept to members none of whom front is not there for this reader. Saying why
     // (400, "kept to some of your members") would name it, and a send-as a listed member used to
     // write into it: both are a 404 with nothing written.

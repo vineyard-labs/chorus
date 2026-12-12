@@ -1,8 +1,10 @@
-//! Single choke point for thread ancestry walks and bounded recursive CTEs (D-442, D-273, D-443).
+//! `access::chain` (`docs/ACCESS.md` §4.1, formerly `ancestry.rs`): the single choke point for thread
+//! ancestry walks and bounded recursive CTEs (D-442, D-273, D-443), and for a message's structure
+//! (its row or its D-463 tombstone: erased and never seen told apart).
 //!
 //! Every server consumer that walks from a thread channel up to its root channel — permissions
 //! (`perms`), sync/digest/related-write visibility (`visibility`), REST reads (`messages`), scoped
-//! search and blob authorization (`search_view`), read receipts (`receipts`), live typing
+//! search and blob authorization (`read::CurrentView`), read receipts (`receipts`), live typing
 //! (`app::typing`), notification fan-out and delivery recheck (`activity`), identity loading
 //! (`identity_load`), polls (`polls`), and author cards (`spaces`) — routes through this module.
 //!
@@ -370,14 +372,14 @@ pub fn walk(conn: &Connection, channel_id: &str) -> rusqlite::Result<WalkOutcome
 
 /// THE per-account rule over a walked chain for sync (D-133, D-442, D-443): may `account` see the
 /// channel `outcome` was walked from? Only a chain that reached its root counts; the account needs
-/// `view` on the root channel (`perms::can`, which resolves every channel to its root), and every
+/// `view` on the root channel (`access::rights::can`, which resolves every channel to its root), and every
 /// ancestor message the chain passes through must be its own or both public (not an aside) and
 /// not hidden from it by join history. The SQL twin is [`visible_channel_sql`] (the batched digest
 /// path); `fanout_agreement` pins that the two agree.
 pub fn chain_admits(conn: &Connection, account: &str, outcome: &WalkOutcome) -> rusqlite::Result<bool> {
     let WalkOutcome::Root { space_id, hops } = outcome else { return Ok(false) };
     let Some(root) = hops.last() else { return Ok(false) };
-    if !crate::perms::can(conn, account, &root.channel.id, "view")? {
+    if !crate::access::rights::can(conn, account, &root.channel.id, "view")? {
         return Ok(false);
     }
     let mut cutoff: Option<Option<i64>> = None;
@@ -385,29 +387,18 @@ pub fn chain_admits(conn: &Connection, account: &str, outcome: &WalkOutcome) -> 
         if parent.account_id.as_deref() == Some(account) {
             continue;
         }
-        if !stored_public(parent.visibility.as_deref(), parent.purged) {
+        if !crate::access::item::stored_public(parent.visibility.as_deref(), parent.purged) {
             return Ok(false);
         }
         let floor = match cutoff {
             Some(floor) => floor,
-            None => *cutoff.insert(crate::visibility::history_cutoff(conn, account, space_id)?),
+            None => *cutoff.insert(crate::access::item::history_cutoff(conn, account, space_id)?),
         };
         if !floor.is_some_and(|c| parent.received_at.unwrap_or(0) >= c) {
             return Ok(false);
         }
     }
     Ok(true)
-}
-
-/// A stored `message.visibility` that is public, read exactly as [`visible_channel_sql`] reads it:
-/// SQL `NULL`, or JSON whose `mode` is `"all"`. A purged tombstone's `NULL` means the legacy bare
-/// `{"purged":true}`, which says nothing about who saw the message, so it is not public.
-pub(crate) fn stored_public(visibility: Option<&str>, purged: bool) -> bool {
-    match visibility {
-        None => !purged,
-        Some(s) => serde_json::from_str::<serde_json::Value>(s)
-            .is_ok_and(|v| v.get("mode").and_then(serde_json::Value::as_str) == Some("all")),
-    }
 }
 
 /// Why creating a thread under `parent_message_id` is refused (D-271, D-442).
@@ -427,11 +418,11 @@ pub fn check_new_thread_depth(
     conn: &Connection,
     parent_message_id: &str,
 ) -> rusqlite::Result<Result<(), NewThreadRefusal>> {
-    if crate::visibility::message_erased(conn, parent_message_id)? {
+    if message_erased(conn, parent_message_id)? {
         return Ok(Err(NewThreadRefusal::ParentErased));
     }
     let parent_channel: Option<String> = conn
-        .prepare_cached(&format!("SELECT {}", crate::visibility::message_channel_sql("?1")))?
+        .prepare_cached(&format!("SELECT {}", message_channel_sql("?1")))?
         .query_row([parent_message_id], |r| r.get(0))
         .optional()?
         .flatten();
@@ -462,7 +453,7 @@ pub fn channel_space(conn: &Connection, channel_id: &str) -> rusqlite::Result<Op
                 && let Some(parent_msg) = first.channel.parent_message_id.as_deref()
             {
                 let parent_ch: Option<String> = conn
-                    .prepare_cached(&format!("SELECT {}", crate::visibility::message_channel_sql("?1")))?
+                    .prepare_cached(&format!("SELECT {}", message_channel_sql("?1")))?
                     .query_row([parent_msg], |r| r.get(0))
                     .optional()?
                     .flatten();
@@ -498,7 +489,7 @@ pub fn account_chats() -> String {
         WHERE s.deleted_at IS NULL
           AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?1 AND sa.scope = 'space:' || s.id)
         ORDER BY c.id",
-        parent = crate::visibility::message_channel_sql("c.parent_message_id"),
+        parent = message_channel_sql("c.parent_message_id"),
     )
 }
 
@@ -522,7 +513,7 @@ pub fn account_chats_in_space() -> String {
         WHERE c.space_id = ?2 AND s.deleted_at IS NULL
           AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?1 AND sa.scope = 'space:' || s.id)
         ORDER BY c.id",
-        parent = crate::visibility::message_channel_sql("c.parent_message_id"),
+        parent = message_channel_sql("c.parent_message_id"),
     )
 }
 
@@ -532,14 +523,14 @@ pub type ParentMeta = (Option<String>, Option<String>, Option<String>, Option<St
 /// Display metadata fallback (name, icon, color, avatar_blob) from the immediate parent channel of
 /// the thread `thread_id`, for notification titles (`activity::load_channel_meta`). `None` for a
 /// channel that is not a thread or whose parent message is gone. The parent's channel comes from
-/// [`crate::visibility::message_channel_sql`], so a thread under a purged public parent keeps the
+/// [`message_channel_sql`], so a thread under a purged public parent keeps the
 /// fallback (D-463): the tombstone keeps the channel id.
 pub fn thread_parent_meta(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<ParentMeta>> {
     conn.prepare_cached(&format!(
         "SELECT ch.name, ch.icon, ch.color, ch.avatar_blob
          FROM channel th JOIN channel ch ON ch.id = {}
          WHERE th.id = ?1 AND th.kind = 'thread'",
-        crate::visibility::message_channel_sql("th.parent_message_id")
+        message_channel_sql("th.parent_message_id")
     ))?
     .query_row([thread_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
     .optional()
@@ -566,7 +557,7 @@ pub fn channel_structure(conn: &Connection, channel_id: &str) -> rusqlite::Resul
         .optional()
 }
 
-/// Downward iterative traversal for `visibility::backfill_for_public_send`: collects descendant
+/// Downward iterative traversal for `crate::access::read::backfill_for_public_send`: collects descendant
 /// threads (and messages in them) started under `message_id` in `space`, bounded to
 /// [`MAX_THREAD_DEPTH`] levels.
 pub fn descendant_threads_and_messages(
@@ -605,6 +596,75 @@ pub fn descendant_threads_and_messages(
         }
     }
     Ok((out_threads, out_msgs))
+}
+
+// ─── a message's structure: erased and never seen told apart (D-463, §4.1) ─────
+
+/// The one answer to "what are this message's structural details" (D-443, round 3 finding 2): the
+/// value of `column` for the message `id` (an SQL expression) - its projected row, or, when a purge
+/// erased the row, its `message.send`/`message.forward` tombstone, which keeps exactly these fields
+/// (`data_locations::TOMBSTONE_KEYS`). `column` is one of `channel_id`, `visibility`, `received_at`,
+/// `account_id`; a tombstone's `visibility` is rebuilt as `{"mode": ...}` alone (the purge keeps no
+/// member ids or other keys), so `NULL` here means "no row and no tombstone" or a legacy bare
+/// tombstone - and every reader below treats those as hidden, never public (fail closed).
+pub fn message_meta_sql(id: &str, column: &str) -> String {
+    let from_tombstone = match column {
+        "channel_id" => "json_extract(vm_t.payload, '$.channel_id')".to_string(),
+        "visibility" => "CASE WHEN json_type(vm_t.payload, '$.visibility.mode') = 'text'
+                           THEN json_object('mode', json_extract(vm_t.payload, '$.visibility.mode')) END"
+            .to_string(),
+        "received_at" => "vm_t.received_at".to_string(),
+        "account_id" => "vm_t.account_id".to_string(),
+        _ => panic!("not a message structural column: {column}"),
+    };
+    format!(
+        "coalesce((SELECT vm_m.{column} FROM message vm_m WHERE vm_m.id = {id}),
+                  (SELECT {from_tombstone} FROM op vm_t
+                    WHERE vm_t.entity_id = {id} AND vm_t.kind IN ('message.send', 'message.forward')
+                      AND NOT EXISTS (SELECT 1 FROM message vm_m2 WHERE vm_m2.id = {id})
+                      AND {}
+                    ORDER BY vm_t.hlc LIMIT 1))",
+        crate::data_locations::is_purged_sql("vm_t")
+    )
+}
+
+/// SQL boolean: does `id` name a message at all - a projected row, or a send/forward tombstone?
+/// An unknown id is an early reference (left alone); a tombstone is a message that is known and
+/// erased, which fails closed rather than passing.
+pub fn message_known_sql(id: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM message vm_m WHERE vm_m.id = {id})
+          OR EXISTS (SELECT 1 FROM op vm_k WHERE vm_k.entity_id = {id}
+                       AND vm_k.kind IN ('message.send', 'message.forward') AND {}))",
+        crate::data_locations::is_purged_sql("vm_k")
+    )
+}
+
+/// The channel a message (an SQL expression) is in, from its row or its tombstone.
+pub fn message_channel_sql(id: &str) -> String {
+    message_meta_sql(id, "channel_id")
+}
+
+/// SQL boolean: `id` names a message that was physically erased by a purge (no projected row, but
+/// a purged `message.send`/`message.forward` tombstone). The structure survives (D-463); the
+/// message itself is gone.
+pub fn message_erased_sql(id: &str) -> String {
+    format!(
+        "(NOT EXISTS (SELECT 1 FROM message vm_m WHERE vm_m.id = {id})
+          AND EXISTS (SELECT 1 FROM op vm_e WHERE vm_e.entity_id = {id}
+                        AND vm_e.kind IN ('message.send', 'message.forward') AND {}))",
+        crate::data_locations::is_purged_sql("vm_e")
+    )
+}
+
+/// [`message_erased_sql`] from the database.
+pub fn message_erased(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(&format!("SELECT {}", message_erased_sql("?1")))?.query_row([id], |r| r.get(0))
+}
+
+/// The account a message was sent by, from its row or its tombstone.
+pub fn message_account_sql(id: &str) -> String {
+    message_meta_sql(id, "account_id")
 }
 
 // ─── THE ONE SQL fragment generator for bounded recursive thread ancestry ─────
@@ -761,4 +821,210 @@ pub fn live_channel_sql(channel: &str) -> String {
 /// SQL expression returning a channel's `space_id` (`NULL` fails closed in callers).
 pub fn channel_space_sql(channel: &str) -> String {
     format!("(SELECT hc.space_id FROM channel hc WHERE hc.id = {channel})")
+}
+
+/// The one answer to "which channel is this message in, and who sent it" for permission checks
+/// (D-443, round 4 finding 4): the projected row or the purged tombstone that keeps both fields
+/// (D-463). An unknown id is `None` (an early reference).
+pub(crate) fn message_channel(conn: &Connection, message: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
+    let sql = format!(
+        "SELECT coalesce({}, ''), {} WHERE {}",
+        crate::access::chain::message_channel_sql("?1"),
+        crate::access::chain::message_account_sql("?1"),
+        crate::access::chain::message_known_sql("?1"),
+    );
+    conn.prepare_cached(&sql)?.query_row([message], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).optional()
+}
+
+// ─── the recorded root (migration 0041, `docs/ACCESS.md` §4.6) ─────────────────────────────────
+
+thread_local! {
+    static PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn probe() {
+    PROBES.with(|p| p.set(p.get() + 1));
+}
+
+/// How many placement statements the projector ran on this thread (tests pin that an op which
+/// cannot change a chain's structure runs none, and that a late fill visits only the channels it
+/// places; Astra stage-A review, finding 7). Nothing else reads it.
+#[doc(hidden)]
+pub fn placement_probes_on_this_thread() -> u64 {
+    PROBES.with(std::cell::Cell::get)
+}
+
+/// SQL: the `(root_channel_id, depth)` a channel row `t` (an alias) is placed at, from structural
+/// ids only (D-123, D-463): a root channel (not a `thread`, a non-empty space) is its own root at
+/// depth 0; a thread takes its parent message's channel's recorded root, one level deeper, when that
+/// channel (from the message row or its purged tombstone, [`message_channel_sql`]) is placed, in the
+/// thread's own non-empty space, and the thread stays within [`MAX_THREAD_DEPTH`]. Anything else is
+/// unplaced (`NULL`, failing closed). By induction this is [`walk`]'s `root_channel_id()` and
+/// `depth()` for every chain that reaches a root (`tests/channel_root.rs`); a cycle is never placed.
+fn placement_sql(t: &str) -> String {
+    format!(
+        "CASE WHEN coalesce({t}.space_id, '') = '' THEN NULL
+              WHEN coalesce({t}.kind, 'text') <> 'thread' THEN {t}.id
+              ELSE (SELECT rp.root_channel_id FROM channel rp
+                     WHERE rp.id = {parent} AND rp.space_id = {t}.space_id
+                       AND rp.root_channel_id IS NOT NULL AND rp.depth < {cap})
+         END,
+         CASE WHEN coalesce({t}.space_id, '') = '' THEN NULL
+              WHEN coalesce({t}.kind, 'text') <> 'thread' THEN 0
+              ELSE (SELECT rp.depth + 1 FROM channel rp
+                     WHERE rp.id = {parent} AND rp.space_id = {t}.space_id
+                       AND rp.root_channel_id IS NOT NULL AND rp.depth < {cap})
+         END",
+        parent = message_channel_sql(&format!("nullif({t}.parent_message_id, '')")),
+        cap = MAX_THREAD_DEPTH,
+    )
+}
+
+/// Place one channel from its structure ([`placement_sql`]); whether it is placed now.
+fn place_one(conn: &Connection, channel_id: &str) -> rusqlite::Result<bool> {
+    probe();
+    conn.prepare_cached(&format!(
+        "UPDATE channel AS t SET (root_channel_id, depth) = (SELECT {}) WHERE t.id = ?1
+         RETURNING root_channel_id IS NOT NULL",
+        placement_sql("t")
+    ))?
+    .query_row([channel_id], |r| r.get(0))
+    .optional()
+    .map(|placed| placed == Some(true))
+}
+
+/// The unplaced threads whose parent message is in `channel` (ACCESS.md §4.6: the cascade starts
+/// from the changed parent): a projected parent through `message(channel_id)` and
+/// `channel(parent_message_id)`, a purged one through its tombstone's `channel_id`
+/// (`op_purged_send_channel`, a partial index over purged sends only).
+fn waiting_under(conn: &Connection, channel: &str) -> rusqlite::Result<Vec<String>> {
+    probe();
+    conn.prepare_cached(&format!(
+        "SELECT t.id FROM message m JOIN channel t ON t.parent_message_id = m.id
+          WHERE m.channel_id = ?1 AND t.root_channel_id IS NULL AND t.kind = 'thread'
+         UNION
+         SELECT t.id FROM op o JOIN channel t ON t.parent_message_id = o.entity_id
+          WHERE o.kind IN ('message.send', 'message.forward') AND {purged}
+            AND json_extract(o.payload, '$.channel_id') = ?1
+            AND t.root_channel_id IS NULL AND t.kind = 'thread'
+            AND NOT EXISTS (SELECT 1 FROM message mm WHERE mm.id = o.entity_id)",
+        purged = crate::data_locations::is_purged_sql("o"),
+    ))?
+    .query_map([channel], |r| r.get(0))?
+    .collect()
+}
+
+/// Late fill, the whole subtree (§4.6): from channels just placed, place the threads waiting under
+/// them, breadth first, advancing only from what each level placed (at most `MAX_THREAD_DEPTH`
+/// levels). A backlog of threads waiting for parents that never arrive is never visited.
+fn cascade(conn: &Connection, mut frontier: Vec<String>) -> rusqlite::Result<()> {
+    for _ in 0..MAX_THREAD_DEPTH {
+        let mut next = Vec::new();
+        for channel in &frontier {
+            for thread in waiting_under(conn, channel)? {
+                if place_one(conn, &thread)? {
+                    next.push(thread);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Ok(())
+}
+
+/// A channel the projector has just created: place it from its structure and, when it is placed,
+/// the threads already waiting below it. An op that does not create a channel or move its structure
+/// (a permission, a rename, an archive) never calls this (Astra stage-A review, finding 7).
+pub(crate) fn place_channel(conn: &Connection, channel_id: &str) -> rusqlite::Result<()> {
+    if place_one(conn, channel_id)? {
+        cascade(conn, vec![channel_id.to_string()])?;
+    }
+    Ok(())
+}
+
+/// A late `message.send`/`forward` (`message_id`), as a row or as a purged tombstone: every thread
+/// waiting on it as its parent (the `channel(parent_message_id)` index, an empty probe for nearly
+/// every message) is placed now if it can be, with its whole subtree. Each waiter is placed on its
+/// own: threads in several spaces can name one parent, and only the one in the parent's own space
+/// is placed (Astra stage-A review, finding 3).
+pub(crate) fn place_waiting_on(conn: &Connection, message_id: &str) -> rusqlite::Result<()> {
+    probe();
+    let waiting: Vec<String> = conn
+        .prepare_cached("SELECT id FROM channel WHERE parent_message_id = ?1 AND root_channel_id IS NULL")?
+        .query_map([message_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut placed = Vec::new();
+    for thread in waiting {
+        if place_one(conn, &thread)? {
+            placed.push(thread);
+        }
+    }
+    if !placed.is_empty() {
+        cascade(conn, placed)?;
+    }
+    Ok(())
+}
+
+/// The structural links of the entity an op stores, as projected now: a channel's
+/// `(space_id, kind, parent_message_id)`, a message's `channel_id` (row only; a purged tombstone never
+/// changes). `None` when the op is not a channel or message write, or its row does not exist yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Structure {
+    Channel(Option<String>, Option<String>, Option<String>),
+    Message(Option<String>),
+}
+
+/// [`Structure`] of `o`'s entity.
+pub(crate) fn structure_of(conn: &Connection, o: &chorus_core::op::Op) -> rusqlite::Result<Option<Structure>> {
+    let Some(id) = o.entity() else { return Ok(None) };
+    if o.kind.starts_with("channel.") {
+        return conn
+            .prepare_cached("SELECT space_id, kind, parent_message_id FROM channel WHERE id = ?1")?
+            .query_row([id], |r| Ok(Structure::Channel(r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional();
+    }
+    if matches!(o.kind.as_str(), "message.send" | "message.forward") {
+        return conn
+            .prepare_cached("SELECT channel_id FROM message WHERE id = ?1")?
+            .query_row([id], |r| Ok(Structure::Message(r.get(0)?)))
+            .optional();
+    }
+    Ok(None)
+}
+
+/// Record every channel's root from scratch (the 0041 migration and the end of a rebuild): roots
+/// first, then one thread level per statement, so the result is the same fixpoint the projector's
+/// incremental placement reaches in any arrival order.
+pub fn fill_roots(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("UPDATE channel SET root_channel_id = NULL, depth = NULL", [])?;
+    conn.execute(
+        "UPDATE channel SET root_channel_id = id, depth = 0
+          WHERE coalesce(kind, 'text') <> 'thread' AND coalesce(space_id, '') <> ''",
+        [],
+    )?;
+    let mut st = conn.prepare(&format!(
+        "UPDATE channel AS t SET (root_channel_id, depth) = (SELECT {})
+          WHERE t.root_channel_id IS NULL AND t.kind = 'thread' AND coalesce(t.space_id, '') <> ''
+            AND (SELECT rp.root_channel_id FROM channel rp
+                  WHERE rp.id = {} AND rp.space_id = t.space_id AND rp.depth = ?1 - 1)
+                IS NOT NULL",
+        placement_sql("t"),
+        message_channel_sql("nullif(t.parent_message_id, '')"),
+    ))?;
+    for level in 1..=MAX_THREAD_DEPTH as i64 {
+        if st.execute([level])? == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The recorded `(root_channel_id, depth)` of a channel (`None` when unknown or unplaced).
+pub fn recorded_root(conn: &Connection, channel_id: &str) -> rusqlite::Result<Option<(String, usize)>> {
+    conn.prepare_cached("SELECT root_channel_id, depth FROM channel WHERE id = ?1 AND root_channel_id IS NOT NULL")?
+        .query_row([channel_id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)))
+        .optional()
 }

@@ -94,7 +94,7 @@ mod tests {
             conn.execute("INSERT INTO channel(id,space_id,kind,created_at) VALUES ('ch','sp','text',0)", []).unwrap();
             for account in ["a", "b", "c"] {
                 conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [account]).unwrap();
-                crate::ingest::grant(&conn, account, "space:sp").unwrap();
+                crate::access::scope::grant(&conn, account, "space:sp").unwrap();
                 conn.execute(
                     "INSERT INTO space_member(space_id,account_id,joined_hlc) VALUES ('sp',?1,'a')",
                     [account],

@@ -185,7 +185,7 @@ pub fn admitted_records(conn: &Connection, account: &str) -> anyhow::Result<Vec<
     let after: i64 = after.parse().context("server_meta key_records_after_seq")?;
     let mut st = conn.prepare(&format!(
         "SELECT id, kind FROM op WHERE {} AND seq > ?2 AND kind LIKE 'key.%' AND NOT {} ORDER BY seq",
-        crate::exports::AUTHORED_OPS,
+        crate::access::export::AUTHORED_OPS,
         crate::data_locations::is_purged_sql("op")
     ))?;
     let rows = st.query_map(params![account, after], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;

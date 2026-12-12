@@ -26,7 +26,6 @@ use std::time::{Duration, Instant};
 
 use chorus_core::identity::access;
 use chorus_core::identity::{self, Moment};
-use chorus_server::identity_load;
 use common::identity::{World, internal};
 use serde_json::json;
 
@@ -127,7 +126,7 @@ fn the_identity_bench_meets_its_budgets() {
         // A fresh time and the loader plus a full resolve: what a cold server call pays.
         let now = w.at();
         let started = Instant::now();
-        let loaded = identity_load::load(&w.c, &a, now).expect("load");
+        let loaded = chorus_server::access::identity::load(&w.c, &a, now).expect("load");
         let load = started.elapsed();
         let started = Instant::now();
         let moment = Moment { at: now, presence: &loaded.presence, reader: None };
@@ -156,7 +155,7 @@ fn the_identity_bench_meets_its_budgets() {
         }));
         w.named_switch(&a, &a, json!(entries));
         let now = w.at();
-        let loaded = identity_load::load(&w.c, &a, now).expect("load after switch");
+        let loaded = chorus_server::access::identity::load(&w.c, &a, now).expect("load after switch");
         let started = Instant::now();
         let moment = Moment { at: now, presence: &loaded.presence, reader: None };
         let resolved = identity::resolve(&loaded.config, &moment);

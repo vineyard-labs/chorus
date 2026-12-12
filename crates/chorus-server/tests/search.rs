@@ -396,8 +396,8 @@ fn sql_search_agrees_with_core() {
 fn current_search_filters_before_paging_and_context_and_rechecks_front_permissions() {
     let _shared = shared();
     use chorus_server::{
+        access::read::CurrentView,
         search::{self, MessageQuery},
-        search_view::CurrentView,
     };
     let conn = seed();
     let alice = api_data::Principal::owner(ALICE);
@@ -561,7 +561,7 @@ fn sparse_current_view_50k_first_screen_stays_within_budget() {
 #[test]
 fn sql_current_selection_agrees_with_guard_for_malformed_audiences_and_cutoffs() {
     let _shared = shared();
-    use chorus_server::search_view::{CurrentView, message_sql};
+    use chorus_server::access::read::{CurrentView, find_message_sql as message_sql};
     let conn = seed();
     for (i, visibility) in [
         "null",
@@ -664,8 +664,8 @@ fn sql_current_selection_agrees_with_guard_for_malformed_audiences_and_cutoffs()
 fn malformed_channel_membership_never_becomes_unrestricted() {
     let _shared = shared();
     use chorus_server::{
+        access::read::{CurrentView, find_message_sql as message_sql},
         search::{self, MessageQuery},
-        search_view::{CurrentView, message_sql},
     };
     let conn = seed();
     conn.execute("UPDATE space SET kind='internal' WHERE id=?1", [SPACE]).unwrap();
@@ -707,8 +707,8 @@ fn malformed_channel_membership_never_becomes_unrestricted() {
 #[test]
 fn subsystem_search_fixture_matches_canonical_sql_and_context() {
     let _shared = shared();
+    use chorus_server::access::read::{CurrentView, find_message_sql as message_sql};
     use chorus_server::search::{self, MessageQuery};
-    use chorus_server::search_view::{CurrentView, message_sql};
     let f: Value = serde_json::from_str(include_str!("../../../fixtures/ui_search_subsystems.json")).unwrap();
     for case in f["cases"].as_array().unwrap() {
         let mut projection = f["projection"].clone();

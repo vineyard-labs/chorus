@@ -16,7 +16,7 @@ use chorus_core::text::{self, Entity};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as Sql};
 use serde_json::Value;
 
-use crate::{ingest, oplog};
+use crate::oplog;
 
 /// Server projection-rules version stamped in `server_meta` (`projection_version`).
 ///
@@ -53,11 +53,19 @@ pub const NEEDS_REBUILD_MESSAGE: &str =
 /// `0040_key_root` writes the admission line, so a `key.*` op stored before it never projects), so an
 /// upgraded database already equals its rebuild and a bump would only cost every install a rebuild.
 ///
-/// Re-pinned at version 1 for IDENTITY I3a (2026-12-11), for the same reason: `remap`, `remap_entry`
+/// Re-pinned at version 1 again when integration merged into ACCESS-1b (2026-12-08): the digest moved
+/// only because `channel` gained 0041's derived `root_channel_id` and `depth`; hashed without those two
+/// columns it is the E2a pin exactly (checked by a temporary probe at the merge). No bump: migration
+/// `0041_channel_root` fills both columns by the walk in its own transaction (`access::chain::fill_roots`,
+/// the same call a rebuild ends with), so an upgraded database already equals its rebuild.
+///
+/// Re-pinned at version 1 for IDENTITY I3a (2026-12-11), for the same reason as E2a's: `remap`, `remap_entry`
 /// and `remap_member` joined [`DERIVED`] empty. No build before migration `0042_identity_remap`
 /// wrote a `remap.*` op (no client offers one before I3b/I3c), so no stored log projects into them.
+/// Checked at the merge with ACCESS-1b (2026-12-12): hashed without those three tables it is the
+/// ACCESS-1b pin (`6cda22f7`) exactly.
 #[cfg(test)]
-const PROJECTION_GOLDEN_PIN: (u32, &str) = (1, "e5939e75e501b6720110ea98382f24ea1b266d5288c3443d9adbee3163973360");
+const PROJECTION_GOLDEN_PIN: (u32, &str) = (1, "725eb9c1562860eaa2eed10f4f4c441a8dd61c454f0bc7e5e737a1e5550534a5");
 
 /// Read the stored projection-rules version from `server_meta` (`0` when absent).
 pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -72,16 +80,48 @@ pub fn record_projection_version(conn: &Connection) -> anyhow::Result<()> {
 /// Re-project everything `o` touches. Runs inside the ingest transaction.
 pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let rebuilding = REBUILDING.with(|r| r.get());
+    let structure = if rebuilding { None } else { crate::access::chain::structure_of(conn, o)? };
     if !rebuilding {
         crate::digests::before_project(conn, o)?;
     }
     project_insert(conn, o)?;
     if !rebuilding {
+        record_roots(conn, o, structure)?;
         // ACCESS-0 (D-448): bump the identity cache's invalidation counters for this op, in its own
         // transaction, right after its rows land. A rebuild replays the counters from the log
         // instead (they are derived, and the generation token changes at its end).
-        crate::identity_load::after_project(conn, o)?;
+        crate::access::identity::after_project(conn, o)?;
         crate::digests::after_project(conn, o)?;
+    }
+    Ok(())
+}
+
+/// ACCESS-1b (ACCESS.md §4.6): the recorded root, after the op's rows land. A channel op re-places
+/// its channel, a message some thread waits on places that thread's whole subtree. It runs for
+/// every stored op, projected or not: a restore replay can deliver a waited-on parent as a purged
+/// tombstone, which projects no row but which the walk (and so a rebuild) follows to its channel
+/// (Astra stage-A review, finding 1). A rebuild records every root once at its end instead
+/// (`access::chain::fill_roots`).
+///
+/// A restore replay can also store a second op for an entity already placed that moves its
+/// structure (a later clock wins): a parent message to another channel, a thread under another
+/// parent. Then every root below it may change, so all of them are recorded again (Astra stage-A
+/// review, finding 2); that refill is the rare path, a fresh write never moves a structural link.
+fn record_roots(conn: &Connection, o: &Op, before: Option<crate::access::chain::Structure>) -> anyhow::Result<()> {
+    let Some(id) = o.entity() else { return Ok(()) };
+    if let Some(before) = &before
+        && crate::access::chain::structure_of(conn, o)?.is_some_and(|after| after != *before)
+    {
+        crate::access::chain::fill_roots(conn)?;
+        return Ok(());
+    }
+    if o.kind.starts_with("channel.") {
+        // a channel op that changes no structural link changes no root (Astra A-7)
+        if before.is_none() {
+            crate::access::chain::place_channel(conn, id)?;
+        }
+    } else if matches!(o.kind.as_str(), "message.send" | "message.forward") {
+        crate::access::chain::place_waiting_on(conn, id)?;
     }
     Ok(())
 }
@@ -117,7 +157,7 @@ fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
         crate::fronts::after_op(conn, o)?;
     }
     // A channel can arrive after an account override named it (an offline device's order): the
-    // override granted nothing while the channel was unknown (`refresh_guest` needs the row), so
+    // override granted nothing while the channel was unknown (`access::scope::refresh` needs the row), so
     // ask each account it names again now.
     if o.kind == "channel.create" {
         refresh_channel_guests(conn, o.entity().unwrap_or(""))?;
@@ -580,7 +620,7 @@ fn write_revisions(
 
 /// One hop through the single ancestry module (D-443): the parent message id of a thread channel.
 fn thread_parent(conn: &Connection, channel_id: &str) -> anyhow::Result<Option<String>> {
-    Ok(crate::ancestry::thread_parent_id(conn, channel_id)?)
+    Ok(crate::access::chain::thread_parent_id(conn, channel_id)?)
 }
 
 /// A thread is a channel, and its parent message keeps a reverse pointer for read APIs. Refresh
@@ -989,7 +1029,7 @@ fn element_set(conn: &Connection, table: &str, o: &Op) -> anyhow::Result<()> {
 }
 
 /// After a channel is created, every account-target override on it is asked whether it now makes
-/// that account a guest: `perms::refresh_guest` joins `channel_permission` to `channel`, so an
+/// that account a guest: `access::scope::refresh` joins `channel_permission` to `channel`, so an
 /// override that arrived while the channel was unknown could grant nothing, and nothing else asked
 /// again.
 fn refresh_channel_guests(conn: &Connection, channel: &str) -> anyhow::Result<()> {
@@ -1001,7 +1041,7 @@ fn refresh_channel_guests(conn: &Connection, channel: &str) -> anyhow::Result<()
         .query_map([channel], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     for account in accounts {
-        crate::perms::refresh_guest(conn, &account, &space)?;
+        crate::access::scope::refresh(conn, &account, &space)?;
     }
     Ok(())
 }
@@ -1024,7 +1064,8 @@ fn space_access(conn: &Connection, o: &Op, account: &str, present: bool) -> anyh
     let manages = match &owner {
         Some(ow) => {
             *ow == author
-                || (kind.as_deref() == Some("shared") && crate::perms::can_space(conn, &author, space, "invite")?)
+                || (kind.as_deref() == Some("shared")
+                    && crate::access::rights::can_space(conn, &author, space, "invite")?)
         }
         None => author == account,
     };
@@ -1036,11 +1077,11 @@ fn space_access(conn: &Connection, o: &Op, account: &str, present: bool) -> anyh
             _ => false,
         };
     if present && manages {
-        ingest::grant(conn, account, &o.scope)?;
+        crate::access::scope::grant(conn, account, &o.scope)?;
     } else if !present && ((manages && account != author) || self_leave) {
-        exec(conn, "DELETE FROM scope_access WHERE account_id = ?1 AND scope = ?2", params![account, o.scope])?;
+        crate::access::scope::revoke(conn, account, &o.scope)?;
         // still a guest of one of its channels?
-        crate::perms::refresh_guest(conn, account, space)?;
+        crate::access::scope::refresh(conn, account, space)?;
     }
     Ok(())
 }
@@ -1552,7 +1593,7 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
                     .optional()?
                     .flatten()
                 {
-                    crate::perms::refresh_guest(conn, &p("target_id"), &space)?;
+                    crate::access::scope::refresh(conn, &p("target_id"), &space)?;
                 }
             }
             Ok(())
@@ -2655,6 +2696,9 @@ fn rebuild_on(
     )?;
     time("(thread links)", t.elapsed());
     let t = std::time::Instant::now();
+    crate::access::chain::fill_roots(tx)?;
+    time("(channel roots)", t.elapsed());
+    let t = std::time::Instant::now();
     rebuild_daily(tx)?;
     time("(daily totals)", t.elapsed());
     let t = std::time::Instant::now();
@@ -2800,8 +2844,8 @@ mod tests {
         let space_scope = format!("space:{space}");
         c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'golden', 0)", [&acct])
             .unwrap();
-        ingest::grant(&c, &acct, &acct_scope).unwrap();
-        ingest::grant(&c, &acct, &space_scope).unwrap();
+        crate::access::scope::grant(&c, &acct, &acct_scope).unwrap();
+        crate::access::scope::grant(&c, &acct, &space_scope).unwrap();
 
         let mut step = 0i64;
         let mut add = |kind: &str, scope: &str, id: Option<&str>, payload: Value| {
@@ -2828,13 +2872,13 @@ mod tests {
                 occurred_at: None,
                 received_at: None,
             };
-            let s = ingest::Session {
+            let s = crate::ingest::Session {
                 account_id: acct.clone(),
-                device_id: ingest::SERVER_DEVICE.into(),
+                device_id: crate::ingest::SERVER_DEVICE.into(),
                 sample: chorus_core::time::ClockSample { server_time: ts, mono: None, boot_id: None, offset_ms: 0 },
                 caps: Vec::new(),
             };
-            let (ack, accepted) = ingest::accept(&c, &s, op, ts, false).unwrap();
+            let (ack, accepted) = crate::ingest::accept(&c, &s, op, ts, false).unwrap();
             assert!(accepted.is_some(), "golden op {kind} rejected: {:?}", ack.error);
         };
         add("system.set", &acct_scope, Some(&acct), serde_json::json!({"name": "Golden System"}));
@@ -3108,10 +3152,10 @@ mod tests {
         let scope = format!("space:{space}");
         c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'test', 0)", [&acct])
             .unwrap();
-        ingest::grant(&c, &acct, &scope).unwrap();
+        crate::access::scope::grant(&c, &acct, &scope).unwrap();
         for i in 0..ops {
             let id = chorus_core::id::new_id((now + i as i64) as u64, [((i % 250) + 3) as u8; 10]);
-            ingest::server_op(
+            crate::ingest::server_op(
                 &c,
                 &acct,
                 "space.create",

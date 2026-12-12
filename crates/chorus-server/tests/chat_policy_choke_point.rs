@@ -1,16 +1,18 @@
 //! D-443 choke-point guard for "may this account read / speak in this chat" (D3 r10 review finding 2).
 //!
-//! `identity_load::chat_policy` / `chat_policy_after` are THE answer for writes, fan-out and delivery:
+//! `chorus_server::access::identity::chat_policy` / `chat_policy_after` are THE answer for writes, fan-out and delivery:
 //! they hold the shared-space shortcut and the full resolve behind it. No other file under
 //! `crates/chorus-server/src/` may answer the question its own way.
 //!
-//! Outside `identity_load.rs` (the whole allow-list) the source scan finds none of:
+//! Outside `access/identity.rs` (the whole allow-list; the module was `identity_load.rs` until
+//! ACCESS-1b) the source scan finds none of:
 //!
 //! - **banned identifiers** that only the policy module may name: `server_chat_policy`, `may_speak`,
-//!   `chat_at`, `has_exclusions`, `HAS_EXCLUSIONS`, `excluded_on_chain`, `EXCLUDED_CHANNELS`,
-//!   `resolve_policy`;
+//!   `chat_at`, `has_exclusions`, `HAS_EXCLUSIONS`, `excluded_on_chain`, `exclusion_on_chain`,
+//!   `EXCLUDED_CHANNELS`, `resolve_policy`;
 //! - **banned paths and use-tree items**: `access::{chat, chat_at, may_speak, server_chat_policy,
-//!   exclusions, self, *}`, `identity::{resolve, self, *}`, `identity_load::{load, resolved,
+//!   exclusions, self, *}`, `identity::{resolve, load, resolved, has_exclusions, exclusion_on_chain, resolve_policy, self, *}`
+//!   (core's `identity` and the server's `access::identity`), `identity_load::{load, resolved,
 //!   has_exclusions, excluded_on_chain, resolve_policy, *}`. Items are read by name, so a raw
 //!   identifier is the item it spells (`access::{r#chat}` is `access::chat`), and a group with no path
 //!   of its own is the same list as the one around it;
@@ -21,8 +23,8 @@
 //!   doubled braces, nesting, an attribute carrying a `;`) does not matter. The statement is the
 //!   range; `identity as &dyn age::Identity` is not in one, and neither is a precise-capture bound
 //!   (`impl Sized + use<'a>`), which is not a statement;
-//! - **the loader's name**: every occurrence of the token `identity_load` that does not start a `::`
-//!   path (the `pub mod identity_load;` in `lib.rs` is the exception), and any `::{…}` group under it
+//! - **the loader's old name**: every occurrence of the token `identity_load` that does not start a `::`
+//!   path (a `pub mod identity_load;` in `lib.rs` would be the exception; ACCESS-1b removed it), and any `::{…}` group under it
 //!   naming `self` or `*`. This is what catches a macro pasting the name (`import!(identity_load)`)
 //!   and a `#[path = "identity_load.rs"]` remount, neither of which looks like an alias;
 //! - **a macro paste**: inside a `macro_rules!` body, `$x` glued to `::` where the path names
@@ -55,13 +57,13 @@ mod common;
 
 use std::path::Path;
 
-use chorus_server::ancestry;
+use chorus_server::access::chain as ancestry;
 use common::identity::World;
 use common::source_scan::{collect_rs_files, is_ident, keyword_at, lex, skip_ws, starts_with_at, test_module_ranges};
 use serde_json::json;
 
 /// The one module allowed to answer the chat-policy question.
-const ALLOWED: &str = "identity_load.rs";
+const ALLOWED: &str = "access/identity.rs";
 
 /// Identifiers that only the chat-policy module may name.
 const BANNED_IDENTS: &[&str] = &[
@@ -71,6 +73,7 @@ const BANNED_IDENTS: &[&str] = &[
     "has_exclusions",
     "HAS_EXCLUSIONS",
     "excluded_on_chain",
+    "exclusion_on_chain",
     "EXCLUDED_CHANNELS",
     "resolve_policy",
 ];
@@ -80,7 +83,11 @@ const BANNED_IDENTS: &[&str] = &[
 /// `resolve`, and the loader.
 const BANNED_PATHS: &[(&str, &[&str])] = &[
     ("access", &["chat", "chat_at", "may_speak", "server_chat_policy", "exclusions", "self", "*"]),
-    ("identity", &["resolve", "self", "*"]),
+    // core's `identity::resolve`, and (slice 1b) the server's `access::identity` loader and reference path
+    (
+        "identity",
+        &["resolve", "load", "resolved", "has_exclusions", "exclusion_on_chain", "resolve_policy", "self", "*"],
+    ),
     ("identity_load", &["load", "resolved", "has_exclusions", "excluded_on_chain", "resolve_policy", "*"]),
 ];
 
@@ -605,14 +612,14 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
     out
 }
 
-/// Review r4 medium: the fan-out shortcut (`chat_policy_after`) and search (`ChatReader::visible`)
+/// Review r4 medium: the fan-out shortcut (`policy_walked`) and search (`ChatReader::visible`)
 /// ask one question — does this account have an exclusion on this chain — through one function, so
 /// which ancestors count cannot drift between the two callers. A root exclusion closes a nested
 /// thread and hides it from search; an exclusion on a channel off the chain does neither.
 #[test]
 fn one_exclusion_answer_serves_the_fanout_and_search() {
     use chorus_core::identity::access::Kept;
-    use chorus_server::identity_load::{ChatReader, chat_policy_after};
+    use chorus_server::access::identity::{ChatReader, policy_walked};
 
     let mut w = World::new();
     let a = w.account("system", "a");
@@ -628,7 +635,7 @@ fn one_exclusion_answer_serves_the_fanout_and_search() {
     w.legacy_switch(&a, json!([{"subject_type": "member", "subject_id": kai, "level": "front"}]));
     let now = w.at();
     let policy_kept =
-        |w: &World, ch: &str| chat_policy_after(&w.c, &a, now, ch, &ancestry::walk(&w.c, ch).unwrap()).unwrap().kept;
+        |w: &World, ch: &str| policy_walked(&w.c, &a, ch, &ancestry::walk(&w.c, ch).unwrap(), now).unwrap().kept;
     let visible = |w: &World, ch: &str| {
         let walk = ancestry::walk(&w.c, ch).unwrap();
         ChatReader::new(&a, now).visible(&w.c, ch, walk.hops()).unwrap()
@@ -667,7 +674,7 @@ fn chat_policy_is_answered_only_by_identity_load() {
     assert!(found, "crates/chorus-server/src/{ALLOWED} must exist as the one chat-policy module");
     assert!(
         violations.is_empty(),
-        "the chat-policy question is answered outside identity_load (D-443):\n{}",
+        "the chat-policy question is answered outside access::identity (D-443):\n{}",
         violations.join("\n")
     );
 }
@@ -677,19 +684,19 @@ fn chat_policy_is_answered_only_by_identity_load() {
 const PLANTED_R9_PERMS: &str = r##"
     let Some(channel) = chat_target(conn, o)? else { return Ok(None) };
     let dm = kind == Some("dm");
-    if !dm && !crate::identity_load::has_exclusions(conn, author)? {
+    if !dm && !crate::access::identity::has_exclusions(conn, author)? {
         // D-155/D-264: an available shared chat without exclusions has no speaker rule.
-        let available = crate::identity_load::shared_write_target_available(conn, author, space, &channel)?;
+        let available = crate::access::identity::shared_write_target_available(conn, author, space, &channel)?;
         return Ok((!available).then(|| GONE.to_string()));
     }
-    let policy = crate::identity_load::chat_policy(conn, author, crate::now_ms(), &channel)?;
+    let policy = crate::access::identity::policy(conn, author, &channel, crate::now_ms())?;
 "##;
 
 #[test]
 fn guard_catches_round_nines_perms_shortcut() {
     let found = scan_source("perms.rs", PLANTED_R9_PERMS);
     assert!(found.iter().any(|v| v.contains("`has_exclusions`")), "{found:?}");
-    assert!(found.iter().any(|v| v.contains("`identity_load::has_exclusions`")), "{found:?}");
+    assert!(found.iter().any(|v| v.contains("`identity::has_exclusions`")), "{found:?}");
     // the same text inside the choke point is the rule itself
     assert!(scan_source(ALLOWED, PLANTED_R9_PERMS).is_empty());
 }
@@ -703,9 +710,9 @@ fn guard_catches_core_calls_loads_aliases_and_exclusion_reads() {
         ("core chat by alias", "use chorus_core::identity::access::{chat as answer};\nfn f() { answer(); }"),
         ("core glob import", "use chorus_core::identity::access::*;\n"),
         ("may_speak", "fn f() { if speakers.may_speak(m) {} }"),
-        ("loader by path", "fn f() { let l = crate::identity_load::load(conn, a, at)?; }"),
-        ("loader by alias", "use crate::identity_load::{chat_policy, load as fresh};\n"),
-        ("reference resolve", "fn f() { identity_load::resolved(conn, a, at, ch)?; }"),
+        ("loader by path", "fn f() { let l = crate::access::identity::load(conn, a, at)?; }"),
+        ("loader by alias", "use crate::access::identity::{chat_policy, load as fresh};\n"),
+        ("reference resolve", "fn f() { chorus_server::access::identity::resolved(conn, a, at, ch)?; }"),
         ("core exclusions by path", "fn f() { let e = chorus_core::identity::access::exclusions(&c, m); }"),
         ("core resolve by path", "fn f() { let u = chorus_core::identity::resolve(&c, &m); }"),
         ("module alias by use", "use chorus_core::identity::access as acc;\nfn f() { acc::chat(); }"),
@@ -883,13 +890,13 @@ use chorus_core::identity::{model::{self as m}};
 use chorus_core::{db::{self as store, Conn}};
 // a comment may name server_chat_policy, may_speak and 'chat_exclude:' freely
 fn f() {
-    let a = crate::identity_load::chat_policy(conn, account, now, channel)?;
-    let b = crate::identity_load::chat_policy_after(conn, account, now, channel, &walk)?;
-    let n = crate::identity_load::loads_on_this_thread();
+    let a = crate::access::identity::policy(conn, account, channel, now)?;
+    let b = crate::access::identity::policy_walked(conn, account, channel, &walk, now)?;
+    let n = crate::access::identity::loads_on_this_thread();
 }
 #[cfg(test)]
 mod tests {
-    fn t() { let _ = crate::identity_load::load(conn, "a", 0); let _ = "chat_exclude:x"; }
+    fn t() { let _ = crate::access::identity::load(conn, "a", 0); let _ = "chat_exclude:x"; }
 }
 /// A cast of a value named `identity` is not an import alias.
 fn cast(p: &dyn core::any::Any) {

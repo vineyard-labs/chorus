@@ -71,7 +71,7 @@ fn world_on(c: Connection) -> World {
     let (good, good2) = keys();
     for a in [A, B] {
         c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'system', 0)", [a]).unwrap();
-        ingest::grant(&c, a, &format!("account:{a}")).unwrap();
+        chorus_server::access::scope::grant(&c, a, &format!("account:{a}")).unwrap();
     }
     for (id, account, seal, revoked) in [
         ("dev_alpha", A, Some(good.as_str()), None),

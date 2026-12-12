@@ -291,35 +291,10 @@ pub fn finish(conn: &Connection, id: &str, outcome: Result<(String, u64), String
 
 // ─── building the bundle ─────────────────────────────────────────────────────
 
-/// Payload keys that name a blob (attachments, avatars, banners, custom emoji).
-const BLOB_KEYS: &[&str] = crate::ingest::BLOB_KEYS;
-
 struct BlobInfo {
     size: u64,
     mime: String,
     filenames: BTreeSet<String>,
-}
-
-/// Every blob the account's own applied ops point at, with the names it was sent under.
-fn own_blobs(conn: &Connection, account: &str) -> rusqlite::Result<BTreeMap<String, BTreeSet<String>>> {
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut st =
-        conn.prepare(&format!("SELECT payload FROM op WHERE {} ORDER BY seq", crate::exports::AUTHORED_OPS))?;
-    let rows = st.query_map([account], |r| r.get::<_, String>(0))?;
-    for payload in rows {
-        let Ok(v) = serde_json::from_str::<Value>(&payload?) else { continue };
-        for key in BLOB_KEYS {
-            if let Some(h) = v.get(*key).and_then(Value::as_str).filter(|h| crate::blobs::valid_hash(h)) {
-                let names = out.entry(h.to_string()).or_default();
-                if *key == "blob_hash"
-                    && let Some(name) = v.get("filename").and_then(Value::as_str).filter(|n| !n.is_empty())
-                {
-                    names.insert(name.to_string());
-                }
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Free bytes where `path` lives, if the platform says ([`crate::disk::free_space`]).
@@ -363,20 +338,8 @@ pub fn build(
         reader
             .query_row("SELECT handle, kind FROM account WHERE id = ?1", [account], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let name = format!("chorus-{}-{}.zip", handle.as_deref().unwrap_or("account"), ymd(now));
-    let op_count: u64 = reader.query_row(
-        &format!("SELECT count(*) FROM op WHERE {}", crate::exports::AUTHORED_OPS),
-        [account],
-        |r| r.get::<_, i64>(0),
-    )? as u64;
-    let op_bytes: u64 = reader.query_row(
-        &format!(
-            "SELECT coalesce(sum(length(payload)), 0) + count(*) * 400 FROM op WHERE {}",
-            crate::exports::AUTHORED_OPS
-        ),
-        [account],
-        |r| r.get::<_, i64>(0),
-    )? as u64;
-    let names = own_blobs(reader, account)?;
+    let (op_count, op_bytes) = crate::access::export::op_totals(reader, account)?;
+    let names = crate::access::export::blobs(reader, account)?;
     let mut blobs: BTreeMap<String, BlobInfo> = BTreeMap::new();
     let mut missing: Vec<String> = Vec::new();
     for (hash, filenames) in names {

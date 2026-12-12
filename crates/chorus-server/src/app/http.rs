@@ -1502,8 +1502,7 @@ async fn search_message(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
         lazy_repair(s, &headers, writer, |conn, p| {
-            let message = crate::search_view::CurrentView::new(conn, p)?
-                .card(&id)?
+            let message = crate::search::message_by_id(conn, p, &id)?
                 .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "message unavailable".into()))?;
             Ok(Json(message))
         })
@@ -1933,7 +1932,9 @@ async fn spaces_authors(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
-        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::spaces::authors(conn, &me.account_id, &id)?)))
+        session_repair(s, &headers, writer, |conn, me| {
+            Ok(Json(crate::access::redact::authors(conn, &me.account_id, &id)?))
+        })
     })
     .await
 }

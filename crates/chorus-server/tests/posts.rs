@@ -27,7 +27,7 @@ fn compact_post_history_migrates_and_rebuilds_without_rewriting_ops() {
     db::migrate(&mut conn).unwrap();
     for account in [ALICE, BOB] {
         conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'person',0)", [account]).unwrap();
-        ingest::grant(&conn, account, &format!("account:{account}")).unwrap();
+        chorus_server::access::scope::grant(&conn, account, &format!("account:{account}")).unwrap();
     }
     let scope = format!("account:{ALICE}");
     let id = new_id(1, [42; 10]);
@@ -109,7 +109,7 @@ fn incomplete_legacy_history_survives_migration_reads_edits_and_rebuild() {
         db::migrate(&mut conn).unwrap();
         conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'person',0)", [ALICE]).unwrap();
         let scope = format!("account:{ALICE}");
-        ingest::grant(&conn, ALICE, &scope).unwrap();
+        chorus_server::access::scope::grant(&conn, ALICE, &scope).unwrap();
         let id = new_id(1, [43; 10]);
         for (n, text) in ["first", "middle", "third"].iter().enumerate() {
             ingest::server_op(
@@ -438,7 +438,7 @@ async fn http_posts_enforce_audience_and_hide_front_snapshot() {
 fn post_reactions_require_an_owned_member_and_a_readable_existing_post() {
     let conn = seed();
     let scope = format!("account:{BOB}");
-    ingest::grant(&conn, BOB, &scope).unwrap();
+    chorus_server::access::scope::grant(&conn, BOB, &scope).unwrap();
     let now = chorus_server::now_ms();
     let session = ingest::Session {
         caps: Vec::new(),
@@ -488,7 +488,7 @@ fn post_reactions_require_an_owned_member_and_a_readable_existing_post() {
 async fn cross_account_replies_require_a_readable_parent_and_reach_its_author() {
     let conn = seed();
     let scope = format!("account:{BOB}");
-    ingest::grant(&conn, BOB, &scope).unwrap();
+    chorus_server::access::scope::grant(&conn, BOB, &scope).unwrap();
     let now = chorus_server::now_ms();
     let session = ingest::Session {
         caps: Vec::new(),
@@ -583,7 +583,7 @@ fn post_search_matches_only_readable_posts_and_survives_a_rebuild() {
     db::migrate(&mut c).unwrap();
     for id in [ALICE, BOB] {
         c.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'person',0)", [id]).unwrap();
-        ingest::grant(&c, id, &format!("account:{id}")).unwrap();
+        chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
     }
     let scope = format!("account:{ALICE}");
     let t0 = 1_790_000_000_000;
@@ -661,7 +661,7 @@ fn shared_feeds_evaluate_over_what_the_reader_can_read() {
     db::migrate(&mut c).unwrap();
     for id in [ALICE, BOB, CAROL] {
         c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,0)", [id]).unwrap();
-        ingest::grant(&c, id, &format!("account:{id}")).unwrap();
+        chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
     }
     c.execute(
         "INSERT INTO follow(id,follower_account_id,target_account_id,status,created_at) VALUES ('f',?1,?2,'active',0)",
@@ -753,7 +753,7 @@ fn shared_feeds_evaluate_over_what_the_reader_can_read() {
 fn an_owners_fronting_feed_reads_named_body_history() {
     let c = seed();
     let scope = format!("account:{ALICE}");
-    ingest::grant(&c, ALICE, &scope).unwrap();
+    chorus_server::access::scope::grant(&c, ALICE, &scope).unwrap();
     let t0 = 1_790_000_000_000;
     let kai = new_id(1, [40; 10]);
     let rin = new_id(1, [41; 10]);
@@ -811,7 +811,7 @@ fn profiles_and_lists_read_through_the_api() {
     db::migrate(&mut c).unwrap();
     for id in [ALICE, BOB] {
         c.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'person',0)", [id]).unwrap();
-        ingest::grant(&c, id, &format!("account:{id}")).unwrap();
+        chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
     }
     let scope = format!("account:{ALICE}");
     let t0 = 1_790_000_000_000;
@@ -876,7 +876,7 @@ fn profile_customization_round_trips_privately_through_reads_export_and_rebuild(
     db::migrate(&mut c).unwrap();
     for id in [ALICE, BOB] {
         c.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [id]).unwrap();
-        ingest::grant(&c, id, &format!("account:{id}")).unwrap();
+        chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
     }
     let scope = format!("account:{ALICE}");
     let member = new_id(1, [60; 10]);
@@ -936,7 +936,7 @@ fn legacy_post(conn: &mut Connection, corruption: &str) -> (String, Value) {
     db::migrate(conn).unwrap();
     conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'person',0)", [ALICE]).unwrap();
     let scope = format!("account:{ALICE}");
-    ingest::grant(conn, ALICE, &scope).unwrap();
+    chorus_server::access::scope::grant(conn, ALICE, &scope).unwrap();
     let id = new_id(1, [44; 10]);
     for (n, text) in ["first", "middle", "third"].iter().enumerate() {
         let payload = if n == 0 {
