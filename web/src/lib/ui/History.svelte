@@ -44,9 +44,9 @@
   // entries keep who was switched; each is read as whoever it belongs to at its own time (IDENTITY §4.2)
   const lineage = $derived(lineageOf(projection));
   const memberName = (id: string) => who.get(whoKey('member', id))?.name ?? 'Someone';
-  const name = (type: string, id: string, at: number) => {
+  const name = (type: string, id: string, at: number, but?: ReadonlySet<string>) => {
     const by = subjectLine(lineage, type, id, at);
-    return by ? andNames(by.ids.map(memberName)) : who.get(whoKey(type, id))?.name ?? 'Someone';
+    return by ? andNames(by.ids.filter((x) => !but?.has(`${type}:${x}`)).map(memberName)) : who.get(whoKey(type, id))?.name ?? 'Someone';
   };
   /** Only an entry that brings someone in can come from a device the remap had not reached. */
   const lineNote = (l: fd.StoryLine): Byline | null => {

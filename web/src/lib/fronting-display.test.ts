@@ -134,6 +134,20 @@ describe('fronting display (D-122, F3)', () => {
       ['Ember took over from Fox', true], ['Kit took over from Fox', true]]);
   });
 
+  it('names only who came or went when a shared lineage reads as two (D-530)', () => {
+    // Wren and Ember share a lineage, past both: what Wren did before it reads as both of them
+    const reads = (_: string, id: string) => (id === 'wren' ? ['wren', 'ember'] : [id]);
+    const name = (t: string, id: string, _at: number, but?: ReadonlySet<string>) =>
+      reads(t, id).filter((x) => !but?.has(`${t}:${x}`)).map((x) => x[0].toUpperCase() + x.slice(1)).join(' and ');
+    const told = (...fronts: string[][]) => story(fronts.map((ids, i) => ({ id: `${i}`, at: i, entries: ids.map((id) => p(id, 'front')) })),
+      ['front'], 'front', (id) => id, name, reads).map((l) => l.text);
+    expect(told(['wren'], ['ember'])).toEqual(['Wren and Ember started fronting', 'Ember took over from Wren']);
+    expect(told(['wren'], ['wren', 'ember'])).toEqual(['Wren and Ember started fronting', 'Ember joined Wren']);
+    expect(told(['ember'], ['ember', 'wren'])).toEqual(['Ember started fronting', 'Wren joined Ember']);
+    expect(told(['wren', 'ember'], ['ember'])).toEqual(['Wren and Ember started fronting', 'Ember started fronting', 'Wren left']);
+    expect(told(['wren'], ['fox'])).toEqual(['Wren and Ember started fronting', 'Fox took over from Wren and Ember']);
+  });
+
   it('gives up primary when leaving the front, and gives it to the first into an empty one', () => {
     const current = [p('fox', 'front', true), p('nai', 'cocon')];
     type Move = { type: string; id: string; layer: string | null; primary?: boolean };
