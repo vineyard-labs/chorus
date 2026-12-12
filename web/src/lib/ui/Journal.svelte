@@ -17,7 +17,7 @@
   import TimelineEvent from './journal/TimelineEvent.svelte';
   import { MediaQuery } from 'svelte/reactivity';
   import { quoteView } from '../post-threads';
-  import { authorText, lineageOf } from '../lineage';
+  import { authorText, lineageOf, subjectLine } from '../lineage';
   import { repostOriginal, savedList, savedPosts, socialIndex } from '../journal-social';
   import JournalFriends from './JournalFriends.svelte';
   import { router } from '../router.svelte';
@@ -93,6 +93,12 @@
     post.quote_post_id && !postById.has(post.quote_post_id) ? remotePost(post.quote_post_id) : null);
   const memberName = name;
   const lineage = $derived(lineageOf(projection));
+  /** Who a switch shows, each person once. */
+  const frontNames = (list: { subject_type: string; subject_id: string }[], at: number) => {
+    const seen = new Set<string>();
+    return list.flatMap((e) => (subjectLine(lineage, e.subject_type, e.subject_id, at)?.ids ?? [e.subject_id])
+      .filter((id) => !seen.has(id) && seen.add(id)).map((subject_id) => frontName({ subject_id })));
+  };
   const writers = (id: string | undefined) => { const post = id ? byId.get(id) : undefined; return post && authorText(lineage, post, name); };
   const frontName = (e: { subject_id: string }) => subjectNames.get(e.subject_id) ?? 'Someone';
   function react(post: PostRow, emoji: string, add: boolean, as = speaker) {
@@ -158,7 +164,7 @@
         </div>
         {/if}
       {:else if item.kind === 'switch'}
-        <TimelineEvent marker={switchMarker({ retracted: item.sw.retracted, names: item.sw.fronting.map(frontName), at: item.at })} />
+        <TimelineEvent marker={switchMarker({ retracted: item.sw.retracted, names: frontNames(item.sw.fronting, item.at), at: item.at })} />
       {:else}
         <TimelineEvent marker={pinMarker({ channel: channelById.get(item.pin.channelId) ?? null, text: item.pin.text.slice(0, 160), at: item.at })} />
       {/if}

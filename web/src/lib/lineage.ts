@@ -148,12 +148,16 @@ export class Lineage {
     for (const s of stretches) {
       if (s.subject_type !== 'member' || !this.named.has(s.subject_id)) { out.push(s); continue; }
       const end = s.end_at ?? this.at;
-      const cuts = [s.start_at, ...this.edges.filter((t) => t > s.start_at && t < end)];
-      cuts.forEach((start, i) => {
+      const cuts: { start: number; read: Read }[] = [];
+      for (const start of [s.start_at, ...this.edges.filter((t) => t > s.start_at && t < end)]) {
         const read = this.record(s.subject_id, start);
+        // another member's remap is no cut in this one's time
+        if (cuts.at(-1)?.read.ids.join() !== read.ids.join()) cuts.push({ start, read });
+      }
+      cuts.forEach(({ start, read }, i) => {
         const ids = single && read.ids.length > 1 ? [s.subject_id] : read.ids;
         for (const id of ids) {
-          const part = { ...s, subject_id: id, start_at: start, end_at: cuts[i + 1] ?? s.end_at };
+          const part = { ...s, subject_id: id, start_at: start, end_at: cuts[i + 1]?.start ?? s.end_at };
           if (read.changed) moved.add(key(part));
           out.push(part);
         }

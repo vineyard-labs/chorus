@@ -139,7 +139,7 @@ describe('front time', () => {
   it('is cut where the remap starts; `past` decides the part before it', () => {
     const past = (p: string) => short(bind([{ changes: [{ from: ['wren'], to: ['ember'], mode: 'replaced', past: p }] }]).spans(across));
     expect(past('keep')).toEqual([['Wren', -2, 0], ['Ember', 0, 3]]);
-    expect(past('heirs')).toEqual([['Ember', -2, 0], ['Ember', 0, 3]]);
+    expect(past('heirs')).toEqual([['Ember', -2, 3]]); // one person all along: no cut
     expect(past('both')).toEqual([['Wren', -2, 0], ['Ember', -2, 0], ['Ember', 0, 3]]);
   });
 

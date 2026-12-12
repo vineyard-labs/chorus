@@ -70,7 +70,7 @@
     : (fold?.intervals ?? []).map((i) => ({ ...i, layer_id: i.level })));
   const spans = $derived(lineage ? lineage.spans<(typeof stretches)[number]>(stretches) : stretches);
   const lines = $derived(fd.story(states, order, scene.all.filter((l) => !l.separate).at(-1)?.id ?? null, (id) => layerOf(id)?.name ?? id, name,
-    (type, id, at) => (subjectLine(lineage, type, id, at)?.ids.length ?? 1) > 1));
+    (type, id, at) => (subjectLine(lineage, type, id, at)?.ids ?? [id])));
   const dayStart = $derived.by(() => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - dayOffset); return d.getTime(); });
   const rangeEnd = $derived(dayStart + DAY);
   const rangeStart = $derived(rangeEnd - zoom.days * DAY);
