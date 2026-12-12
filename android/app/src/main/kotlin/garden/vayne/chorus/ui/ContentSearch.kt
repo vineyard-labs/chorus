@@ -59,6 +59,8 @@ import garden.vayne.chorus.data.PostSearchApi
 import garden.vayne.chorus.data.Model
 import androidx.compose.runtime.collectAsState
 import garden.vayne.chorus.data.SearchDocument
+import garden.vayne.chorus.data.byline
+import garden.vayne.chorus.data.memberName
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
 import java.text.DateFormat
@@ -379,7 +381,7 @@ private fun SearchCard(doc: SearchDocument, model: Model,
     var revealed by rememberSaveable(doc.id) { mutableStateOf(false) }
     val label = when (doc.kind) {
         "Messages" -> model.channels.find { it.id == doc.channelId }?.name?.let { "#$it" } ?: "Message"
-        "Posts" -> (doc.authorNames.ifEmpty { doc.authors.mapNotNull { model.member(it)?.shownName } })
+        "Posts" -> model.posts.find { it.id == doc.id }?.let { model.byline(it) }?.names(model::memberName) ?: (doc.authorNames.ifEmpty { doc.authors.mapNotNull { model.member(it)?.shownName } })
             .joinToString(" & ").ifBlank { "Post" }
         else -> "Switch"
     }

@@ -19,6 +19,16 @@ it('counts changes against the span before, finds the busiest hour, the longest 
   expect(s.together).toBe(3600); // moon and kai overlap for an hour
 });
 
+it('the longest stretch goes to whoever the chart credits, the time together to who was recorded', () => {
+  const now = Date.parse('2026-10-26T12:00:00Z');
+  const recorded = [iv('wren', now - 6 * H, now - 2 * H), iv('ember', now - 2 * H, now)];
+  // wren read as ember and ash: ember's own time joins the inherited stretch
+  const read = [iv('ember', now - 6 * H, now - 2 * H), iv('ash', now - 6 * H, now - 2 * H), iv('ember', now - 2 * H, now)];
+  const s = insightStats([], recorded, windowStart(now, 7, 'UTC'), now, 7, 'front', 'UTC', read);
+  expect(s.longest).toEqual({ id: 'ember', start: now - 6 * H, seconds: 6 * 3600 });
+  expect(s.together).toBe(0);
+});
+
 it('writes durations, shares, and stacks columns by day and month', () => {
   expect([duration(11 * 3600, true), duration(6 * 3600 + 1200), duration(2400)]).toEqual(['11 h', '6 h 20 m', '40 m']);
   const daily = [['2026-10-25', 'kai', 3600], ['2026-10-26', 'kai', 1800], ['2026-10-26', 'moon', 7200]].map(([day, id, seconds]) =>

@@ -548,14 +548,28 @@ class Chorus private constructor(private val ctx: Context) {
                 cached.also { Model.applyDelta(it, d) }
             }
             projectionCache = p
-            val next = Model.parse(p, dev.accountId, typingNames)
+            val next = Model.parse(p, dev.accountId, typingNames, _model.value.lineage)
             _model.value = next
+            wakeForLineage(next.lineage)
             if (cached == null || d.optBoolean("full") ||
                 d.optJSONObject("front_systems")?.has(dev.accountId) == true ||
                 d.optJSONObject("fronts")?.has(dev.accountId) == true) {
                 _frontHistoryRevision.value += 1
             }
             onModel?.invoke(next)
+        }
+    }
+
+    private var lineageTimer: Job? = null // store thread only
+
+    /** A remap dated later starts, or one ends, with no op to say so: read everyone again then. */
+    private fun wakeForLineage(lineage: Lineage?) {
+        lineageTimer?.cancel()
+        val at = lineage?.until?.takeIf { it != Long.MAX_VALUE }
+        lineageTimer = if (at == null) null else scope.launch {
+            // in short steps: a delay stands still while the phone sleeps
+            while (true) delay((at - System.currentTimeMillis()).takeIf { it > 0 }?.coerceAtMost(10 * 60_000L) ?: break)
+            rebuild()
         }
     }
 
@@ -767,6 +781,7 @@ class Chorus private constructor(private val ctx: Context) {
     fun setForeground(active: Boolean) {
         main.post {
             foreground = active
+            if (active) _model.value.lineage?.let { if (it.until <= System.currentTimeMillis()) rebuild() }
             transition(SyncLink.Event.Wanted(foreground || workLeases > 0))
         }
     }

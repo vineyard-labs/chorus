@@ -75,7 +75,7 @@ describe('whose a record is (§4.2 Record)', () => {
   });
 
   it('a private reply goes to whoever it reads as, never to yourself', () => {
-    const to = (l: Lineage | null, self: string, authors = [wren], at = BEFORE) => privateWith(l, { authors, occurred_at: at }, self);
+    const to = (l: Lineage | null, self: string, authors = [wren], at = BEFORE, gone = '') => privateWith(l, { authors, occurred_at: at }, self, (id) => id !== gone);
     const change = (mode: string, past = 'heirs') => bind([{ changes: [{ from: ['wren'], to: ['ember'], mode, past }] }]);
     expect([to(null, moss), to(null, wren), to(null, moss, [])]).toEqual([wren, null, null]);
     expect([to(change('recreated'), moss), to(change('recreated'), ember)]).toEqual([ember, null]);
@@ -85,6 +85,9 @@ describe('whose a record is (§4.2 Record)', () => {
     expect([to(change('recreated', 'keep'), moss), to(change('recreated', 'keep'), ember)]).toEqual([wren, null]);
     // partly replaced: two people, who can write to each other
     expect([to(change('shared', 'both'), ember, [wren], AFTER), to(change('shared', 'both'), wren, [wren], AFTER)]).toEqual([wren, null]);
+    // the first heir was deleted: the next one, if that is not you
+    const split = bind([{ changes: [{ from: ['wren'], to: ['ember', 'ash'], mode: 'recreated' }] }]);
+    expect([to(split, kai), to(split, kai, [wren], BEFORE, ember), to(split, ash, [wren], BEFORE, ember), to(null, moss, [wren], BEFORE, wren)]).toEqual([ember, ash, null, null]);
   });
 
   it('several heirs, several authors, and someone who reads as a co-author', () => {

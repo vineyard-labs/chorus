@@ -583,7 +583,7 @@
   async function replyPrivately(m: MessageRow) {
     if (!current || !space) return;
     if (space.kind === 'internal') {
-      const author = privateWith(lineage, m, speaker);
+      const author = privateWith(lineage, m, speaker, (id) => ownIds.has(id));
       if (!speaker || !author) return;
       const pair = [speaker, author];
       let dm = allChannels.find((c) => c.space_id === space.id && c.kind === 'member_dm' && !c.archived
@@ -1596,7 +1596,7 @@
           onreplyin={() => (replyIn = m)}
           unseen={unseenBy(m).map((id) => people.get(id)?.name ?? '?')}
           tick={ticks.get(m.id)}
-          onreplyprivately={(space?.kind === 'internal' ? !homeHidden && !!privateWith(lineage, m, speaker) : m.account_id !== sync.accountId) ? () => void replyPrivately(m) : undefined}
+          onreplyprivately={(space?.kind === 'internal' ? !homeHidden && !!privateWith(lineage, m, speaker, (id) => ownIds.has(id)) : m.account_id !== sync.accountId) ? () => void replyPrivately(m) : undefined}
           onquote={(q) => { quoting = q; forwarding = null; quoteSourceSpaceId = current?.space_id ?? ''; quoteSourceChannelId = current?.id ?? ''; quoteSensitive = !!privacyRoot?.member_ids?.length || !!m.visibility && m.visibility.mode !== 'all'; replyTo = m; editing = null; editingParts = null; box?.focus(); }}
           onedit={() => startEdit(m)}
           ondelete={() => sync.create('message.delete', scope, m.id, {}, { memberId: speaker ?? undefined })}

@@ -116,10 +116,10 @@ object Handover {
     }
 
     /** The Home card (F0.1): the newest unread handover and how many others wait. */
-    fun card(view: HandoverView?, list: List<ChatMessage>, nameOf: (String) -> String): HandoverCard? {
+    fun card(view: HandoverView?, list: List<ChatMessage>, lineage: Lineage? = null, nameOf: (String) -> String): HandoverCard? {
         val id = view?.unread?.lastOrNull() ?: return null
         val m = list.firstOrNull { it.id == id } ?: return null
-        val who = m.authors.map(nameOf).filter { it.isNotEmpty() }.joinToString(" & ")
+        val who = lineage?.byline(m.accountId, m.authors, m.occurredAt)?.names(nameOf) ?: m.authors.map(nameOf).filter { it.isNotEmpty() }.joinToString(" & ")
         return HandoverCard(m.id, m.channelId, if (who.isEmpty()) "Handover" else "Handover from $who", firstLine(m), view.unread.size - 1)
     }
 
