@@ -78,6 +78,12 @@ import garden.vayne.chorus.data.PostThreads
 import garden.vayne.chorus.data.Reply
 import garden.vayne.chorus.SharedDraft
 import garden.vayne.chorus.data.ThreadReply
+import garden.vayne.chorus.data.authorIds
+import garden.vayne.chorus.data.authorNames
+import garden.vayne.chorus.data.byline
+import garden.vayne.chorus.data.memberName
+import garden.vayne.chorus.data.mentionReads
+import garden.vayne.chorus.data.readFront
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import java.text.DateFormat
 import java.util.Date
@@ -589,12 +595,12 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
     val named by produceState<NamedHistory?>(null, frontRevision, model.namedFronts != null) {
         value = if (model.namedFronts != null) runCatching { chorus.frontHistory() }.getOrNull() else null
     }
-    fun fronting(entries: List<Entry>) = entries.filter { e -> e.level == "front" }
+    fun fronting(entries: List<Entry>, at: Long) = model.readFront(entries.filter { e -> e.level == "front" }, at)
         .mapNotNull { e -> model.subject(e.subjectType, e.subjectId)?.name }.joinToString(" & ")
         .let { if (it.isBlank()) "No one fronting" else "$it fronting" }
     val switchEvents = if (model.namedFronts != null)
-        named?.changes.orEmpty().map { JournalEvent(it.id, it.occurredAt, null, fronting(it.entries.map { e -> e.displayEntry() })) }
-    else model.switches.map { JournalEvent(it.id, it.occurredAt, null, if (it.retracted) "Undone switch" else fronting(it.resultingFront)) }
+        named?.changes.orEmpty().map { JournalEvent(it.id, it.occurredAt, null, fronting(it.entries.map { e -> e.displayEntry() }, it.occurredAt)) }
+    else model.switches.map { JournalEvent(it.id, it.occurredAt, null, if (it.retracted) "Undone switch" else fronting(it.resultingFront, it.occurredAt)) }
     val events = (model.posts.map { JournalEvent(it.id, it.occurredAt, it, null) } + switchEvents)
         .sortedWith(compareByDescending<JournalEvent> { it.at }.thenByDescending { it.id })
     val shownEvents = events.filter { journalTab != "entries" || it.post?.kind == "entry" }
@@ -752,7 +758,7 @@ private fun JournalPostCardBody(post: JournalPost, model: Model, chorus: Chorus,
     val p = LocalChorusPalette.current
     // A repost has no text: show the original (one level only) under "X reposted", or say it's gone.
     if (post.repostOf != null && repostedBy == null) {
-        val by = post.authors.mapNotNull { model.member(it)?.shownName }.joinToString(" & ").ifBlank { "Someone" }
+        val by = model.authorNames(post) ?: "Someone"
         val original = model.posts.find { it.id == post.repostOf }?.takeIf { it.repostOf == null }
         if (original == null) RepostUnavailable(by)
         else JournalPostCardBody(original, model, chorus, onReply, onThread, onProfile, full, showActions, by, onQuote, onOpenPost, extraMenu,
@@ -768,18 +774,22 @@ private fun JournalPostCardBody(post: JournalPost, model: Model, chorus: Chorus,
     var historyOpen by remember(post.id) { mutableStateOf(false) }
     val preview = remember(post.text, post.entities) { garden.vayne.chorus.data.PostPreviews.of(post.text, post.entities) }
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
-    val names = post.authors.mapNotNull { model.member(it)?.shownName }.joinToString(" & ").ifBlank { "Someone" }
+    // whose it is (IDENTITY §4.2): the heirs' names and face, with who was recorded under them
+    val recorded = model.byline(post)
+    val authors = recorded?.ids ?: post.authors
+    val mentionReads = remember(model, post.accountId, post.occurredAt) { model.mentionReads(post.accountId, post.occurredAt) }
+    val names = model.authorNames(post) ?: "Someone"
     val open = onThread?.takeIf { !full }?.let { { it(post) } }
     JournalPostFrame(names, compactAgo(post.occurredAt), post.visibility, full, endsWithActions = showActions && !full,
-        handle = post.authors.singleOrNull()?.let(model::handle), lineAbove = lineAbove, lineBelow = lineBelow, wide = wide, avatar = {
+        handle = authors.singleOrNull()?.let(model::handle), lineAbove = lineAbove, lineBelow = lineBelow, wide = wide, avatar = {
         Box {
             Box(Modifier.size(if (full) 48.dp else 40.dp).clip(CircleShape).clickable(enabled = onProfile != null) {
-                if (post.authors.size > 1) authorsOpen = true else post.authors.firstOrNull()?.let { onProfile?.invoke(it) }
+                if (authors.size > 1) authorsOpen = true else authors.firstOrNull()?.let { onProfile?.invoke(it) }
             }, contentAlignment = Alignment.TopCenter) {
-                post.authors.firstNotNullOfOrNull(model::member)?.let { ChatAvatar(it, 40.dp) }
+                authors.firstNotNullOfOrNull(model::member)?.let { ChatAvatar(it, 40.dp) }
             }
-            MenuDrawer(authorsOpen, { authorsOpen = false }, "Written together", "Open a profile") {
-                for (id in post.authors) model.member(id)?.let { member -> MenuRow(member.shownName, subtitle = member.pronouns,
+            MenuDrawer(authorsOpen, { authorsOpen = false }, if (post.authors.size > 1) "Written together" else "Open a profile", "Open a profile".takeIf { post.authors.size > 1 }) {
+                for (id in authors) model.member(id)?.let { member -> MenuRow(member.shownName, subtitle = member.pronouns,
                     leading = { ChatAvatar(member, 36.dp) }) { authorsOpen = false; onProfile?.invoke(id) } }
             }
         }
@@ -794,10 +804,11 @@ private fun JournalPostCardBody(post: JournalPost, model: Model, chorus: Chorus,
             ("Change audience" to { audienceOpen = true }).takeIf { JournalSocial.canEditAudience(post, model, chorus.device?.accountId) },
             LocalStagePost.current?.takeIf { post.repostOf == null }?.let { stage -> "Stage…" to { stage(post.id) } }) + extraMenu)
     }, onClick = open) {
+        recorded?.let { RecordedAs(it, model, open = onProfile ?: LocalOpenProfile.current) }
         // in a feed, a reply says whom it answers (tap to read that); a thread already shows it above
         if (post.replyTo != null && !full && !inThread) {
             val parent = model.posts.find { it.id == post.replyTo }
-            val to = parent?.authors?.mapNotNull { model.member(it)?.shownName }?.joinToString(" & ")?.takeIf { it.isNotBlank() }
+            val to = parent?.let { model.authorNames(it) }
             Text(if (to != null) "Replying to $to" else "Replying to a post", color = p.ink3, style = MaterialTheme.typography.bodySmall,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = if (onOpenPost == null) Modifier
                     else Modifier.clickable(onClickLabel = "Open the post this replies to") { onOpenPost(post.replyTo) })
@@ -813,7 +824,7 @@ private fun JournalPostCardBody(post: JournalPost, model: Model, chorus: Chorus,
             post.title?.let { Text(it, color = p.ink, style = MaterialTheme.typography.titleSmall.copy(
                 fontSize = if (full) 24.sp else 16.sp, lineHeight = if (full) 30.sp else 22.sp), fontWeight = FontWeight.Bold) }
             RichBody(if (expanded || full) post.text else preview.text + if (preview.truncated) "…" else "",
-                if (expanded || full) post.entities else preview.entities,
+                if (expanded || full) post.entities else preview.entities, reads = mentionReads,
                 onPlainClick = { open?.invoke() }, style = MaterialTheme.typography.bodyMedium.copy(
                     fontSize = if (full) 16.sp else 15.sp, lineHeight = if (full) 24.sp else 21.sp))
             if (!full && preview.truncated) Text(if (expanded) "Show less" else "Show more", color = p.accent,
@@ -823,7 +834,7 @@ private fun JournalPostCardBody(post: JournalPost, model: Model, chorus: Chorus,
             if (post.kind == "entry") {
                 if (full) EntryChips(JournalPresentation.audience(post.visibility, model.isPerson).takeIf { post.visibility == "private" || post.visibility == "friends" || post.visibility == "followers" || post.visibility == "following" },
                     JournalPresentation.readTime(post.text),
-                    post.takeIf { model.namedFronts == null }?.let { JournalPresentation.frontContext(model.frontIntervals, it.occurredAt) { id -> model.member(id)?.shownName } })
+                    post.takeIf { model.namedFronts == null }?.let { JournalPresentation.frontContext(model.lineage?.fronts(model.frontIntervals) ?: model.frontIntervals, it.occurredAt) { id -> model.member(id)?.shownName } })
                 else Text(JournalPresentation.entryMeta(post.text, emptyList()), color = p.ink3, style = MaterialTheme.typography.bodySmall)
             }
             post.mood?.let { Text(it, color = p.ink2, style = MaterialTheme.typography.bodySmall) }
@@ -951,7 +962,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
                         JournalPresentation.audience(focused.visibility, model.isPerson).takeIf { rootPost != null && rootPost.kind != "entry" },
                         // own posts only: who was here when it was written (Body; not for configured layers)
                         rootPost?.takeIf { model.namedFronts == null && it.kind != "entry" }?.let { post ->
-                            JournalPresentation.frontContext(model.frontIntervals, post.occurredAt) { model.member(it)?.shownName }
+                            JournalPresentation.frontContext(model.lineage?.fronts(model.frontIntervals) ?: model.frontIntervals, post.occurredAt) { model.member(it)?.shownName }
                         }).joinToString(" · "),
                         color = p.ink3, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 12.dp))
                     if (hearts > 0 || reposts > 0 || replies.isNotEmpty() || quotes.isNotEmpty()) {
@@ -1014,7 +1025,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
 @Composable
 private fun ReplyContext(parent: JournalPost?, model: Model) {
     val p = LocalChorusPalette.current
-    val names = parent?.authors?.mapNotNull { model.member(it)?.shownName }?.joinToString(" & ")?.takeIf { it.isNotBlank() }
+    val names = parent?.let { model.authorNames(it) }
     if (parent == null || names == null) {
         Text("Replying to a post", color = p.ink3, style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(vertical = 6.dp))
@@ -1032,7 +1043,7 @@ private fun ReplyContext(parent: JournalPost?, model: Model) {
         drawLine(p.line, androidx.compose.ui.geometry.Offset(x, 44.dp.toPx()), androidx.compose.ui.geometry.Offset(x, size.height),
             2.dp.toPx())
     }, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Box(Modifier.width(40.dp)) { parent.authors.firstNotNullOfOrNull(model::member)?.let { ChatAvatar(it, 40.dp) } }
+        Box(Modifier.width(40.dp)) { model.authorIds(parent).firstNotNullOfOrNull(model::member)?.let { ChatAvatar(it, 40.dp) } }
         Column(Modifier.weight(1f).padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text("$names · ${compactAgo(parent.occurredAt)}", color = p.ink2, style = MaterialTheme.typography.labelLarge,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1103,10 +1114,14 @@ private fun ThreadReplyCard(reply: ThreadReply, chorus: Chorus, model: Model, me
     var historyOpen by remember(reply.id) { mutableStateOf(false) }
     // the server's hearts; ours answer at once, before the next read
     var reactions by remember(reply.id, reply.reactions) { mutableStateOf(reply.reactions) }
-    val names = reply.authorNames.joinToString(" & ").ifBlank { "Someone" }
+    // one of our own replies reads as whoever it belongs to now, also when the server sent it
+    val recorded = model.lineage?.byline(reply.accountId, reply.authorIds, reply.occurredAt)
+    val authorIds = recorded?.ids ?: reply.authorIds
+    val mentionReads = remember(model, reply.accountId, reply.occurredAt) { model.mentionReads(reply.accountId, reply.occurredAt) }
+    val names = recorded?.names(model::memberName) ?: reply.authorNames.joinToString(" & ").ifBlank { "Someone" }
     val shown = reply.cw == null || revealed
     JournalPostFrame(names, compactAgo(reply.occurredAt), null, full, onClick = onOpen, lineAbove = lineAbove,
-        handle = reply.authorIds.singleOrNull()?.let(model::handle) ?: reply.handle.takeIf { reply.authorNames.size == 1 },
+        handle = authorIds.singleOrNull()?.let(model::handle) ?: reply.handle.takeIf { recorded == null && reply.authorNames.size == 1 },
         lineBelow = lineBelow, wide = wide, endsWithActions = !full, overflow = {
         JournalOverflow("More options for this post", listOfNotNull(
             onOpen?.let { "Open post" to it },
@@ -1115,13 +1130,14 @@ private fun ThreadReplyCard(reply: ThreadReply, chorus: Chorus, model: Model, me
             },
             ("Edit history" to { historyOpen = true }).takeIf { !full }))
     }, avatar = {
-        val own = reply.authorIds.firstNotNullOfOrNull(model::member)
+        val own = authorIds.firstNotNullOfOrNull(model::member)
         val profile = reply.profiles.firstOrNull()?.takeIf { onProfile != null && reply.accountId != null }
         if (own != null) ChatAvatar(own, 40.dp)
         else Avatar(names.take(1).uppercase(), reply.color ?: "#42A397", 40.dp, avatarBlob = reply.avatarBlob, ring = false,
             modifier = if (profile == null) Modifier else Modifier.clip(CircleShape)
                 .clickable(onClickLabel = "Open their profile") { onProfile?.invoke(reply.accountId.orEmpty(), profile) })
     }) {
+        recorded?.let { RecordedAs(it, model) }
         if (reply.cw != null) Surface(color = p.surface2, shape = RoundedCornerShape(10.dp)) {
             Row(Modifier.fillMaxWidth().clickable { revealed = !revealed }.heightIn(min = 48.dp).padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1132,7 +1148,7 @@ private fun ThreadReplyCard(reply: ThreadReply, chorus: Chorus, model: Model, me
         if (shown) {
             if (reply.title != null) Text(reply.title, color = p.ink, fontWeight = FontWeight.Bold,
                 style = MaterialTheme.typography.titleSmall.copy(fontSize = if (full) 24.sp else 16.sp, lineHeight = if (full) 30.sp else 22.sp))
-            RichBody(reply.text, reply.entities, maxLines = if (full || onOpen == null) Int.MAX_VALUE else 8,
+            RichBody(reply.text, reply.entities, reads = mentionReads, maxLines = if (full || onOpen == null) Int.MAX_VALUE else 8,
                 onPlainClick = { onOpen?.invoke() }, style = MaterialTheme.typography.bodyMedium.copy(
                 fontSize = if (full) 16.sp else 15.sp, lineHeight = if (full) 24.sp else 21.sp))
             JournalMedia(reply.attachments, chorus, names, reply.occurredAt, full = full)

@@ -47,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import garden.vayne.chorus.data.*
+import garden.vayne.chorus.data.authorIds
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
 
@@ -271,7 +272,7 @@ internal fun ChatInfoPane(chorus: Chorus, channel: ChatChannel, space: ChatSpace
         for (m in pinned) Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
             .clickable(onClickLabel = "Show in chat") { pinsOpen = false; onShowMessage(m.id) }.heightIn(min = 56.dp).padding(vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            m.authors.firstOrNull()?.let(model::member)?.let { ChatAvatar(it, 36.dp) }
+            model.authorIds(m).firstOrNull()?.let(model::member)?.let { ChatAvatar(it, 36.dp) }
                 ?: Box(Modifier.size(36.dp).background(p.surface2, CircleShape), contentAlignment = Alignment.Center) { ChatIcon(R.drawable.ic_pin) }
             Column(Modifier.weight(1f)) {
                 Text(ChatLibrary.who(m, model) + " · " + ChatPresentation.dateLabel(m.occurredAt), color = p.ink3, fontSize = 12.sp)

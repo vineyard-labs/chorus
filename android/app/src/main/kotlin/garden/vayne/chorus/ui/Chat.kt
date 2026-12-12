@@ -164,6 +164,13 @@ import garden.vayne.chorus.data.ChatOrganize
 import garden.vayne.chorus.data.ChatManage
 import garden.vayne.chorus.data.ChatThreads
 import garden.vayne.chorus.data.ThreadSummary
+import garden.vayne.chorus.data.asRead
+import garden.vayne.chorus.data.authorIds
+import garden.vayne.chorus.data.authorText
+import garden.vayne.chorus.data.byline
+import garden.vayne.chorus.data.marksRead
+import garden.vayne.chorus.data.mentionReads
+import garden.vayne.chorus.data.subjectName
 import androidx.compose.material3.Checkbox
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -539,12 +546,14 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         } catch (e: CancellationException) { throw e
         } catch (e: Exception) { error = e.message ?: "Could not mark this channel read." }
     }
-    val unseenByMessage by produceState<Map<String, List<String>>>(emptyMap(), messages, readMarks,
+    // who has seen what, for showing: an heir has read as far as their lineage has (what we mark read stays each one's own)
+    val marksRead = remember(readMarks, model.lineage) { model.marksRead(channel?.id) }
+    val unseenByMessage by produceState<Map<String, List<String>>>(emptyMap(), messages, marksRead,
         model.accountPrefs.readPerMember) {
         value = emptyMap()
-        if (model.accountPrefs.readPerMember && readMarks.any { it.member.isNotEmpty() }) {
+        if (model.accountPrefs.readPerMember && marksRead.any { it.member.isNotEmpty() }) {
             value = withContext(Dispatchers.Default) { messages.associate { message ->
-                message.id to ReadTracking.unseen(message.occurredAt, message.id, readMarks)
+                message.id to ReadTracking.unseen(message.occurredAt, message.id, marksRead)
             } }
         }
     }
@@ -555,12 +564,12 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         val id = channel?.id ?: return@LaunchedEffect
         if (receiptsOn && syncStatus == Status.Live) chorus.fetchReceipts(id)
     }
-    val ticksByMessage by produceState<Map<String, String>>(emptyMap(), messages, readMarks, receipts, receiptsOn,
+    val ticksByMessage by produceState<Map<String, String>>(emptyMap(), messages, marksRead, receipts, receiptsOn,
         model.accountPrefs.readPerMember) {
         val account = chorus.device?.accountId.orEmpty()
-        val readers = if (model.accountPrefs.readPerMember) readMarks.filter { it.member.isNotEmpty() } else emptyList()
+        val readers = if (model.accountPrefs.readPerMember) marksRead.filter { it.member.isNotEmpty() } else emptyList()
         val friends = if (receiptsOn) receipts[channel?.id].orEmpty() else emptyList()
-        value = withContext(Dispatchers.Default) { Ticks.of(messages, account, readers, friends) }
+        value = withContext(Dispatchers.Default) { Ticks.of(model.asRead(messages), account, readers, friends) }
     }
     var previousChannel by rememberSaveable { mutableStateOf(channel?.id) }
     LaunchedEffect(channel?.id, chorus.device?.accountId) {
@@ -1041,7 +1050,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             val listed = listRows.find { it.channel.id == channel?.id }?.takeIf { !inThread }
             if (listed != null) ChatRowDisc(listed, 36.dp, listed.peer(model, readerId))
             else channel?.let { ChannelDisc(if (dmName != null) it.copy(name = dmName) else it,
-                member = threadParent?.authors?.firstOrNull()?.let(model::member).takeIf { inThread }, size = 36.dp) }
+                member = threadParent?.let { model.authorIds(it).firstOrNull() }?.let(model::member).takeIf { inThread }, size = 36.dp) }
             // tapping the title opens the chat's info (F5.2)
             Column(Modifier.weight(1f).then(if (channel != null && !expanded && !paneLocked) Modifier.clickable(onClickLabel = "Chat info") { infoOpen = true }
                 else Modifier).padding(horizontal = 8.dp, vertical = 10.dp)) {
@@ -1143,7 +1152,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             } }
         val switchLines = remember(model, timelineIntervals, messages.firstOrNull()?.occurredAt, space.kind) { if (space.kind != "internal" || model.isPerson || messages.isEmpty()) emptyList() else
             ChatPresentation.frontEvents(timelineIntervals, messages.first().occurredAt, System.currentTimeMillis(),
-                { type, id -> model.subject(type, id)?.name },
+                { type, id, at -> model.subjectName(type, id, at) },
                 { level -> ChatPresentation.layer(model, Entry("member", "", level, false)) }) }
         // "<name> acknowledged the handover" and "Since <name> last fronted", between messages and not messages (D-003)
         val frontLines = remember(switchLines, handover, messages.lastOrNull()?.occurredAt, replySpeakerId) { if (!handoverMode || handover == null) switchLines else
@@ -1206,8 +1215,8 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 val newer = messages.getOrNull(messages.lastIndex - index + 1)
                 // who came to the front since the message before (our own chats; after the newest, until now)
                 val timelinePlan = ChatPresentation.timelinePlan(older?.occurredAt, message.occurredAt, newer == null, frontLines)
-                val groupStart = !ChatPresentation.grouped(older, message) || message.id == firstUnread
-                val groupEnd = !ChatPresentation.grouped(message, newer) || newer?.id == firstUnread
+                val groupStart = !ChatPresentation.grouped(older, message, lineage = model.lineage) || message.id == firstUnread
+                val groupEnd = !ChatPresentation.grouped(message, newer, lineage = model.lineage) || newer?.id == firstUnread
                 // a new message fades in and the others make room (not on opening the chat)
                 Column(Modifier.animateItem(fadeInSpec = if (listMotion) ChorusMotion.tween(true) else null,
                     placementSpec = if (listMotion) ChorusMotion.settle() else null,
@@ -1403,7 +1412,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ChatIcon(R.drawable.ic_format_quote, tint = p.accent)
                 Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                    Text(if (quoted.size == 1) "Quote " + quoted[0].authors.joinToString(" & ", transform = ::nameOf) else "Quote ${quoted.size} messages",
+                    Text(if (quoted.size == 1) "Quote " + model.authorText(quoted[0], ::nameOf) else "Quote ${quoted.size} messages",
                         color = p.accent, fontSize = 13.sp, lineHeight = 18.sp)
                     Text(spoilerPreview(quotePart?.let { r -> quoted.singleOrNull()?.text?.let { t -> "“" + t.substring(r.first.coerceAtMost(t.length), (r.last + 1).coerceAtMost(t.length)) + "”" } }
                         ?: quoted.joinToString(" · ") { ChatPresentation.preview(it) }), color = p.ink3, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2)
@@ -1417,7 +1426,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChatIcon(R.drawable.ic_reply, tint = p.accent)
                     Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                        val name = target.authors.joinToString(" & ") { model.member(it)?.shownName ?: shownAuthors[it]?.name ?: "Someone" }
+                        val name = model.authorText(target) { model.member(it)?.shownName ?: shownAuthors[it]?.name ?: "Someone" }
                         Text(if (carriedReply?.id == replyTo) "Reply to $name · from another chat" else "Reply to $name", color = p.accent, fontSize = 13.sp, lineHeight = 18.sp)
                         Text(spoilerPreview(ChatPresentation.preview(target)), color = p.ink3, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2)
                     }
@@ -1514,7 +1523,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                             moreOpen = false; attachPage = ""
                         }.heightIn(min = 56.dp).padding(horizontal = 4.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        post.authors.firstOrNull()?.let(model::member)?.let { ChatAvatar(it, 36.dp) }
+                        model.authorIds(post).firstOrNull()?.let(model::member)?.let { ChatAvatar(it, 36.dp) }
                         Column(Modifier.weight(1f)) {
                             Text(post.title?.takeIf { it.isNotBlank() } ?: spoilerPreview(post.text.replace('\n', ' ')).text,
                                 color = p.ink, fontSize = 15.sp, lineHeight = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -1937,13 +1946,17 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
     LaunchedEffect(held?.until) {
         while (held != null) { delay(1_000); now = System.currentTimeMillis() }
     }
-    val authors = message.authors.map { model.member(it)?.shownName ?: foreignAuthors[it]?.name ?: message.authorCards[it]?.name ?: "Someone" }
-        .joinToString(" & ").ifEmpty { "Someone" }
+    fun nameIn(id: String) = model.member(id)?.shownName ?: foreignAuthors[id]?.name ?: message.authorCards[id]?.name ?: "Someone"
+    // whose this is (IDENTITY §4.2): the heirs' names and face, with who was recorded under them
+    val by = model.byline(message)
+    val read = model.asRead(message)
+    val authors = model.authorText(message, ::nameIn).ifEmpty { "Someone" }
+    val mentionReads = remember(model, message.accountId, message.occurredAt) { model.mentionReads(message.accountId, message.occurredAt) }
     // another account's members come from the space's author cards (their picture, colour and sigil)
     fun author(id: String) = model.member(id) ?: foreignAuthors[id]?.member ?: message.authorCards[id]?.member
-    val own = if (aligned != null) ChatPresentation.own(message, chorus.device?.accountId.orEmpty(), aligned)
-        else ChatPresentation.own(message, chorus.device?.accountId.orEmpty(), actingMemberId)
-    val member = message.authors.firstOrNull()?.let(::author)
+    val own = if (aligned != null) ChatPresentation.own(read, chorus.device?.accountId.orEmpty(), aligned)
+        else ChatPresentation.own(read, chorus.device?.accountId.orEmpty(), actingMemberId)
+    val member = read.authors.firstOrNull()?.let(::author)
     // Appearance › Member colours in chat (F10.2): off, names are plain ink
     val tone = member?.let { tonesOf(it.color) }?.takeIf { garden.vayne.chorus.designsystem.LocalChorusAppearance.current.memberColours }
     val presence = ChatPresentation.presence(model, message.channelId).firstOrNull { it.subjectId == member?.id && it.subjectType == "member" }
@@ -2010,14 +2023,15 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
             if (aside) Text(ChatAside.tag(own, model.systemName), color = p.accent, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1)
             else if (layer != null) Text(layer, color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp)
         }
+        if (showSender && by != null) RecordedAs(by, model, open = LocalOpenProfile.current.takeIf { interactive && !selecting })
         if (message.replyTo != null) {
-            val quoted = quote?.authors?.firstOrNull()?.let(::author)
+            val quoted = quote?.let { model.authorIds(it).firstOrNull() }?.let(::author)
             val quoteColor = quoted?.let { tonesOf(it.color).name } ?: p.accent
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(quoteColor.copy(alpha = .10f))
                 .then(if (quote != null && onJump != null && interactive) Modifier.clickable(onClickLabel = "Show the message this replies to") { onJump(quote.id) } else Modifier)) {
                 Box(Modifier.width(2.dp).heightIn(min = 38.dp).background(quoteColor))
                 Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
-                    Text((quote?.authors?.joinToString(" & ") { model.member(it)?.shownName ?: foreignAuthors[it]?.name ?: message.authorCards[it]?.name ?: "Someone" }
+                    Text((quote?.let { model.authorText(it, ::nameIn) }
                         ?: "Reply") + (quoteElsewhere?.let { " · in $it" } ?: ""), color = quoteColor, fontSize = 12.sp, lineHeight = 16.sp)
                     Text(spoilerPreview(if (quote != null) ChatPresentation.preview(quote) else "Message unavailable in this view"),
                         color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 2)
@@ -2025,15 +2039,15 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
             }
         }
         for (item in message.forward) {
-            val source = item.authors.firstOrNull()?.let(::author)
+            val from = model.byline(message, item)
+            val source = (from?.ids ?: item.authors).firstOrNull()?.let(::author)
             val sourceColor = source?.let { tonesOf(it.color).name } ?: p.accent
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(sourceColor.copy(alpha = .10f))
                 .then(if (onJump != null && interactive) Modifier.clickable(onClickLabel = "Show the original message") { onJump(item.messageId) } else Modifier)) {
                 Box(Modifier.width(2.dp).heightIn(min = 38.dp).background(sourceColor))
                 Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
                     // the forwarder may have left out who wrote it (F5.20)
-                    Text(if (item.authors.isEmpty()) "Forwarded" else "Forwarded from " + item.authors.joinToString(" & ") {
-                        model.member(it)?.shownName ?: foreignAuthors[it]?.name ?: message.authorCards[it]?.name ?: "Someone" },
+                    Text(if (item.authors.isEmpty()) "Forwarded" else "Forwarded from " + (from?.names(::nameIn) ?: item.authors.joinToString(" & ", transform = ::nameIn)),
                         color = sourceColor, fontSize = 12.sp, lineHeight = 16.sp)
                     Text(listOfNotNull(item.channelName, ChatPresentation.dateLabel(item.occurredAt)).joinToString(" · "),
                         color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp)
@@ -2046,13 +2060,14 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
         }
         // what it quotes: part of one message or a bundle (SPEC §5.3), shown as the snapshot it carries
         if (message.cw == null || revealed) for (item in message.quote) {
-            val source = item.authors.firstOrNull()?.let(::author)
+            val from = model.byline(message, item)
+            val source = (from?.ids ?: item.authors).firstOrNull()?.let(::author)
             val tint = source?.let { tonesOf(it.color).name } ?: p.ink3
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(tint.copy(alpha = .08f))
                 .then(if (onJump != null && interactive) Modifier.clickable(onClickLabel = "Show the quoted message") { onJump(item.messageId) } else Modifier)) {
                 Box(Modifier.width(2.dp).heightIn(min = 24.dp).background(tint))
                 Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
-                    if (item.authors.isNotEmpty()) Text(item.authors.joinToString(" & ") { model.member(it)?.shownName ?: foreignAuthors[it]?.name ?: message.authorCards[it]?.name ?: "Someone" } +
+                    if (item.authors.isNotEmpty()) Text((from?.names(::nameIn) ?: item.authors.joinToString(" & ", transform = ::nameIn)) +
                         (item.channelName?.let { " · #$it" } ?: ""), color = tint, fontSize = 12.sp, lineHeight = 16.sp)
                     Text(item.text, color = p.ink2, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 8, overflow = TextOverflow.Ellipsis)
                 }
@@ -2088,9 +2103,9 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
             if (message.text.isNotBlank() && message.text != message.forward.joinToString("\n") { it.text })
                 RichBody(message.text, message.entities, style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 20.sp),
                     onPlainClick = { if (interactive) { if (selecting && onSelect != null) onSelect() else menuOpen = true } },
-                    onLongClick = if (settled) openActions else null, onDoubleClick = heart)
+                    onLongClick = if (settled) openActions else null, onDoubleClick = heart, reads = mentionReads)
             if (linked != null) ChatLinkEmbeds(message.text, message.entities, chorus, model, linked,
-                { model.member(it)?.shownName ?: foreignAuthors[it]?.name ?: message.authorCards[it]?.name ?: "Someone" }, onJump.takeIf { interactive })
+                ::nameIn, onJump.takeIf { interactive })
             for (attachment in message.attachments) {
                 ChatAttachmentView(attachment, chorus, authors, message.occurredAt)
             }
@@ -2217,7 +2232,7 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
                 }
             } }
             Column(Modifier.fillMaxWidth()) {
-                val seen = model.readMarks[message.channelId].orEmpty().filter { mark ->
+                val seen = model.marksRead(message.channelId).filter { mark ->
                     mark.member.isNotEmpty() && !ReadTracking.needsMark(message.occurredAt, message.id, listOf(mark), mark.member)
                 }.mapNotNull { model.member(it.member) }
                 if (held == null && seen.isNotEmpty()) {

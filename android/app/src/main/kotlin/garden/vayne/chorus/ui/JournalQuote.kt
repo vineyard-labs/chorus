@@ -17,6 +17,9 @@ import androidx.compose.ui.unit.sp
 import garden.vayne.chorus.data.JournalPost
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.ThreadReply
+import garden.vayne.chorus.data.authorNames
+import garden.vayne.chorus.data.byline
+import garden.vayne.chorus.data.memberName
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 
 /** A quoted post inside another: a bordered mini card (20 dp avatar, name, three lines of text)
@@ -33,9 +36,10 @@ internal fun QuoteEmbed(quoted: JournalPost?, model: Model, modifier: Modifier =
         if (quoted == null) Text(gone, color = p.ink3, style = MaterialTheme.typography.bodySmall)
         else {
             // another account's post names its authors from the server's author cards ([names])
-            val names = names ?: quoted.authors.mapNotNull { model.member(it)?.shownName }.joinToString(" & ").ifBlank { "Someone" }
+            val read = model.byline(quoted)
+            val names = read?.names(model::memberName) ?: names ?: model.authorNames(quoted) ?: "Someone"
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                quoted.authors.firstNotNullOfOrNull(model::member)?.let { ChatAvatar(it, 20.dp) }
+                (read?.ids ?: quoted.authors).firstNotNullOfOrNull(model::member)?.let { ChatAvatar(it, 20.dp) }
                 Text(names, color = p.ink, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelLarge.copy(fontSize = 13.sp, lineHeight = 18.sp), modifier = Modifier.weight(1f, fill = false))
                 Text("· ${compactAgo(quoted.occurredAt)}", color = p.ink3, style = MaterialTheme.typography.bodySmall, maxLines = 1, softWrap = false)

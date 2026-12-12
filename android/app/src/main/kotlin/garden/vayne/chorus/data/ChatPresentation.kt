@@ -69,13 +69,13 @@ object ChatPresentation {
      * "Foxglove started fronting" lines for our own chats (web's chat-list.ts frontEvents): switches
      * that began after [from] and by [to]. Starts in the same minute and layer read as one line.
      */
-    fun frontEvents(intervals: List<FrontInterval>, from: Long, to: Long, nameOf: (String, String) -> String?,
+    fun frontEvents(intervals: List<FrontInterval>, from: Long, to: Long, nameOf: (String, String, Long) -> String?,
         layerName: (String) -> String?): List<FrontEvent> {
         data class G(val at: Long, val level: String, val names: MutableList<String>)
         val groups = LinkedHashMap<String, G>()
         for (iv in intervals.sortedBy { it.startAt }) {
             if (iv.startAt <= from || iv.startAt > to) continue
-            val name = nameOf(iv.subjectType, iv.subjectId) ?: continue
+            val name = nameOf(iv.subjectType, iv.subjectId, iv.startAt) ?: continue
             val g = groups.getOrPut("${iv.startAt / 60_000}|${iv.level}") { G(iv.startAt, iv.level, mutableListOf()) }
             if (name !in g.names) g.names.add(name)
         }
@@ -137,10 +137,11 @@ object ChatPresentation {
         Subsystems.expand(model, ids.distinct().map { Entry("member", it, "front", false) }).entries
             .filter { it.subjectType == "member" }.mapTo(HashSet()) { it.subjectId }
 
-    /** Never join across an audience, warning, reply, segment, sender, account or date boundary. */
-    fun grouped(older: ChatMessage?, newer: ChatMessage?, zone: ZoneId = ZoneId.systemDefault()): Boolean {
+    /** Never join across an audience, warning, reply, segment, sender, account or date boundary, nor where [lineage] reads the sender or the note differently. */
+    fun grouped(older: ChatMessage?, newer: ChatMessage?, zone: ZoneId = ZoneId.systemDefault(), lineage: Lineage? = null): Boolean {
         if (older == null || newer == null) return false
-        return older.channelId == newer.channelId && older.authors == newer.authors && older.authors.isNotEmpty() &&
+        fun line(m: ChatMessage) = lineage?.byline(m.accountId, m.authors, m.occurredAt)
+        return line(older) == line(newer) && older.channelId == newer.channelId && older.authors == newer.authors && older.authors.isNotEmpty() &&
             older.accountId == newer.accountId && older.visibilityMode == newer.visibilityMode &&
             older.visibleMemberIds == newer.visibleMemberIds && older.cw == null && newer.cw == null &&
             older.replyTo == null && newer.replyTo == null &&

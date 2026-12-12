@@ -45,14 +45,20 @@ object InsightsData {
             .getOrElse { ZoneId.systemDefault() }
         val from = Instant.ofEpochMilli(now).atZone(zone).toLocalDate().minusDays(days.toLong() - 1)
             .atStartOfDay(zone).toInstant().toEpochMilli()
-        val named = history?.let { h -> (if (own) h.ownIntervals else h.intervals)
+        // time counts for whoever it reads as (IDENTITY §4.2): before a remap by its entry's `past`, from
+        // it on the heirs'. Who was here together: time that reads as several stays with who was
+        // recorded, so nobody is counted as fronting beside their own lineage
+        val lineage = model.lineage
+        fun named(single: Boolean) = history?.let { h -> (if (own) h.ownIntervals else h.intervals).let { lineage?.named(it, single) ?: it }
             .filter { it.frontId == h.frontId && (it.endAt ?: now) > from && it.startAt < now } }
-        val candidates = named?.map { i -> FrontInterval(i.id, i.presence.subjectType, i.presence.subjectId,
+        fun legacy(single: Boolean) = model.frontIntervals.let { lineage?.fronts(it, single) ?: it }.filter { (it.endAt ?: now) > from && it.startAt < now }
+        val named = named(false)
+        val candidates = named(true)?.map { i -> FrontInterval(i.id, i.presence.subjectType, i.presence.subjectId,
             i.presence.layerId, i.presence.isPrimary, i.startAt, i.endAt) }
-            ?: model.frontIntervals.filter { (it.endAt ?: now) > from && it.startAt < now }
+            ?: legacy(true)
         val intervals = if (named != null) JSONArray().apply { for (row in named) put(row.toJson()
             .put("start_at", maxOf(row.startAt, from)).put("end_at", minOf(row.endAt ?: now, now))) }
-            else JSONArray().apply { for (row in candidates) put(JSONObject()
+            else JSONArray().apply { for (row in legacy(false)) put(JSONObject()
             .put("id", row.id).put("subject_type", row.subjectType).put("subject_id", row.subjectId)
             .put("level", row.level).put("is_primary", row.isPrimary)
             .put("start_at", maxOf(row.startAt, from)).put("end_at", minOf(row.endAt ?: now, now))) }

@@ -90,11 +90,11 @@ class HandoverTest {
     @Test fun makesTheHomeCardFromTheNewestUnreadAndCountsTheRest() {
         val m = D132Ops.model(base())
         val v = Handover.view(m, ME, HANDOVER, after, FOX)!!
-        val card = Handover.card(v, m.handoverMessages, ::name)!!
+        val card = Handover.card(v, m.handoverMessages, nameOf = ::name)!!
         assertEquals(v.unread.last(), card.id)
         assertEquals("Handover from Amarynthe", card.title)
         assertEquals(1, card.more)
-        assertNull(Handover.card(HandoverView(emptyList(), emptyList(), null), m.handoverMessages, ::name))
+        assertNull(Handover.card(HandoverView(emptyList(), emptyList(), null), m.handoverMessages, nameOf = ::name))
         assertEquals("Checklist · 1 item", Handover.firstLine(m.handoverMessages[1]))
         assertEquals("Handover for whoever is next", Handover.firstLine(m.handoverMessages[0]))
     }
