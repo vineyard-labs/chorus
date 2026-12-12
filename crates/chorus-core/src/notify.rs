@@ -408,13 +408,28 @@ pub struct Audience<'a> {
 }
 
 impl Audience<'_> {
-    fn member_visible(&self, id: &str) -> bool {
-        match self.policies.get(id).map(|p| &p.announce) {
+    /// The announcement rules that actually apply to this follower. Edits to another
+    /// bucket in the announce list need not disturb this follower's waiting switches.
+    pub fn member_rules(&self, id: &str) -> MemberRules {
+        let policy = self.policies.get(id);
+        let visible = match policy.map(|p| &p.announce) {
             None | Some(Announce::Everyone) => true,
             Some(Announce::Nobody) => false,
             Some(Announce::Buckets(b)) => b.iter().any(|x| self.follower_buckets.contains(x)),
+        };
+        MemberRules {
+            visible,
+            leaving: policy.is_none_or(|p| p.announce_leaving || p.announce == Announce::Everyone),
+            extra: policy.and_then(|p| p.extra_delay_range),
         }
     }
+}
+
+#[derive(Serialize)]
+pub struct MemberRules {
+    pub visible: bool,
+    pub leaving: bool,
+    pub extra: Option<DelayRange>,
 }
 
 /// What a follower may know is in front (the reveal, independent of their own prefs).
@@ -443,7 +458,7 @@ pub fn view_layers(front: &[crate::front_system::Presence], a: &Audience) -> Vec
         if !c.allows_layer(&e.layer_id) {
             continue;
         }
-        let visible = e.subject_type != SubjectType::Member || a.member_visible(&e.subject_id);
+        let visible = e.subject_type != SubjectType::Member || a.member_rules(&e.subject_id).visible;
         if visible {
             out.push(Seen::Subject {
                 subject_type: e.subject_type,
@@ -460,6 +475,37 @@ pub fn view_layers(front: &[crate::front_system::Presence], a: &Audience) -> Vec
     }
     crate::sort::ord(&mut out);
     out
+}
+
+/// D-531. A policy edit may remove or blur a pending fact, never supply a new one.
+/// Match the whole entry (including kind, layer and primary status). Someone is a single
+/// anonymous presence per layer, never a count or a way to recover a name.
+pub fn narrow_pending(old: &[Seen], front: &[crate::front_system::Presence], a: &Audience) -> Vec<Seen> {
+    let current = view_layers(front, a);
+    let mut kept = Vec::new();
+    for entry in &current {
+        if old.contains(entry) {
+            kept.push(entry.clone());
+            continue;
+        }
+        let level = entry.level();
+        let generic = Seen::Someone { level: level.into() };
+        let blur = match entry {
+            Seen::Subject { subject_type: SubjectType::Member, .. } => old.contains(&generic),
+            Seen::Someone { .. } => old.iter().any(|was| {
+                matches!(was, Seen::Subject { subject_type: SubjectType::Member, subject_id, level: l, .. }
+                    if l == level && !a.member_rules(subject_id).visible && front.iter().any(|e|
+                        e.subject_type == SubjectType::Member && e.subject_id == *subject_id && e.layer_id == level))
+            }),
+            _ => false,
+        };
+        if blur && !kept.contains(&generic) {
+            kept.push(generic);
+        }
+    }
+    crate::sort::ord(&mut kept);
+    kept.dedup();
+    kept
 }
 
 /// §7.1 (D-267): one front as a follower sees it, layer by layer, stored beside the flat list. Each
@@ -500,7 +546,7 @@ pub fn view_layered(pool: &[crate::front_system::Presence], layer_order: &[Strin
         // §7.1: a layer appears only with at least one entry, so the layer is created when an entry
         // is pushed — never before the visibility test (an `omit` layer whose every member is hidden
         // must not surface as an empty SeenLayer).
-        let visible = e.subject_type != SubjectType::Member || a.member_visible(&e.subject_id);
+        let visible = e.subject_type != SubjectType::Member || a.member_rules(&e.subject_id).visible;
         if visible {
             let entries = by_layer.entry(e.layer_id.as_str()).or_default();
             // One entry per subject per layer (§10.1 invariant 14).
@@ -595,9 +641,7 @@ pub fn diff(
         .iter()
         .filter(|s| !has.contains(&key(s)) && leaving_ok && wanted(s, prefs, groups))
         .filter(|s| match s {
-            Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => {
-                a.policies.get(subject_id).is_none_or(|p| p.announce_leaving || p.announce == Announce::Everyone)
-            }
+            Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => a.member_rules(subject_id).leaving,
             _ => true,
         })
         .cloned()
@@ -955,6 +999,49 @@ mod tests {
         let off = Ceiling { switch_notifications: false, share_current_front: false, ..Ceiling::default() };
         let a = Audience { ceiling: &off, follower_buckets: &buckets, policies: &policies };
         assert!(view(&[e("kai", Level::Front)], &a).is_empty());
+    }
+
+    #[test]
+    fn pending_views_only_lose_detail() {
+        use crate::front_system::Presence;
+        use SubjectType::{Group, Member, State};
+        let ceiling =
+            Ceiling { hidden_subjects: HiddenSubjects::Someone, layers: vec!["custom".into()], ..Ceiling::default() };
+        let policies =
+            BTreeMap::from([("hidden".into(), MemberPolicy { announce: Announce::Nobody, ..Default::default() })]);
+        let a = Audience { ceiling: &ceiling, follower_buckets: &BTreeSet::new(), policies: &policies };
+        let person = |kind, id: &str, layer: &str| Presence {
+            subject_type: kind,
+            subject_id: id.into(),
+            layer_id: layer.into(),
+            is_primary: false,
+        };
+        let named = |e: &Presence| Seen::Subject {
+            subject_type: e.subject_type,
+            subject_id: e.subject_id.clone(),
+            level: e.layer_id.clone(),
+            is_primary: e.is_primary,
+        };
+        let kai = person(Member, "kai", "front");
+        let june = person(Member, "june", "front");
+        let hidden = person(Member, "hidden", "front");
+        let someone = Seen::Someone { level: "front".into() };
+        for (old, front, expected) in [
+            (vec![], vec![june.clone()], vec![]),
+            (vec![named(&kai)], vec![kai.clone(), june.clone()], vec![named(&kai)]),
+            (vec![named(&kai)], vec![kai.clone(), hidden.clone()], vec![named(&kai)]),
+            (vec![named(&hidden)], vec![hidden.clone()], vec![someone.clone()]),
+            (vec![someone.clone()], vec![kai.clone(), june, hidden], vec![someone]),
+            (vec![named(&kai)], vec![person(Member, "kai", "custom")], vec![]),
+            (vec![named(&kai)], vec![Presence { is_primary: true, ..kai.clone() }], vec![]),
+        ] {
+            assert_eq!(narrow_pending(&old, &front, &a), expected);
+        }
+        for kind in [Member, Group, State] {
+            let e = person(kind, "kai", "custom");
+            assert_eq!(narrow_pending(&[named(&e)], std::slice::from_ref(&e), &a), [named(&e)]);
+            assert!(narrow_pending(&[], &[e], &a).is_empty());
+        }
     }
 
     #[test]

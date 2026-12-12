@@ -78,6 +78,38 @@ struct Rule {
 }
 
 const RULES: &[Rule] = &[
+    Rule {
+        name: "D-531: no raw notification reads in exports, sync or other follower surfaces",
+        patterns: &[
+            MatchKind::StringSqlPhrase(&["FROM", "notification"]),
+            MatchKind::StringSqlPhrase(&["JOIN", "notification"]),
+        ],
+        allow: &[
+            AllowEntry { file: "crates/chorus-server/src/notifier.rs", reason: "queue and explicit follower DTOs" },
+            AllowEntry { file: "crates/chorus-server/src/activity.rs", reason: "non-switch deliveries" },
+            AllowEntry { file: "crates/chorus-server/src/health.rs", reason: "queue depth only" },
+            AllowEntry { file: "crates/chorus-server/src/data_locations.rs", reason: "purge" },
+        ],
+        fn_allow: &[],
+    },
+    Rule {
+        name: "D-531: pending policy comparisons stay inside the notifier",
+        patterns: &[MatchKind::CodeWord("policy_fingerprint"), MatchKind::CodePath("notify::narrow_pending")],
+        allow: &[AllowEntry {
+            file: "crates/chorus-server/src/notifier.rs",
+            reason: "private switch queue payload and policy replan",
+        }],
+        fn_allow: &[],
+    },
+    Rule {
+        name: "D-531: only core narrows a pending view",
+        patterns: &[MatchKind::FnDef("narrow_pending")],
+        allow: &[AllowEntry {
+            file: "crates/chorus-core/src/notify.rs",
+            reason: "the intersection of old and permitted entries",
+        }],
+        fn_allow: &[],
+    },
     // Slice 1b stage A (ACCESS.md §4.1, §6.5): the read side's answers are defined in `access/` only.
     // A caller may name them (`access::read::op_visible_to`), never define a second one.
     Rule {

@@ -448,6 +448,14 @@ fn delivery_pushes_the_inbox_text_encrypted_to_the_followers_devices() {
     push::register(&w.c, "phone", &reg).unwrap();
 
     w.switch(&[&kai], NOW);
+    let row: Value = serde_json::from_str(&pending_for(&w, &w.friend)[0].2).unwrap();
+    let fingerprint = row["policy_fingerprint"].as_str().unwrap();
+    assert_eq!(fingerprint.len(), 64);
+    // SQLite and bundle exports follow the registry. Sync has only the op log, even
+    // before access filtering. Exercise both boundaries while the row is still pending.
+    assert!(chorus_server::data_locations::TABLES.iter().find(|t| t.name == "notification").unwrap().export.is_none());
+    let log = serde_json::to_string(&chorus_server::oplog::applied_after(&w.c, 0, 100).unwrap()).unwrap();
+    assert!(!log.contains(fingerprint) && !log.contains("policy_fingerprint"));
     let early = notifier::process_due(&w.c, NOW + SETTLE + DELAY - 1).unwrap();
     assert!(early.pushes.is_empty(), "nothing may be pushed before the reveal");
     let out = notifier::process_due(&w.c, NOW + SETTLE + DELAY).unwrap();
@@ -457,6 +465,15 @@ fn delivery_pushes_the_inbox_text_encrypted_to_the_followers_devices() {
     let v: Value = serde_json::from_slice(&plain).unwrap();
     assert_eq!(v["text"], "Kai is fronting");
     assert_eq!(v["title"], "stars");
+    for surface in [
+        v.to_string(),
+        notifier::list(&w.c, &w.friend, 10).unwrap().to_string(),
+        notifier::follower_view(&w.c, &w.friend, &w.sys).unwrap().unwrap().to_string(),
+        String::from_utf8(chorus_server::exports::ops_jsonl(&w.c, &w.friend).unwrap()).unwrap(),
+        String::from_utf8(chorus_server::exports::ops_jsonl(&w.c, &w.sys).unwrap()).unwrap(),
+    ] {
+        assert!(!surface.contains("policy_fingerprint") && !surface.contains(fingerprint));
+    }
     // a gone endpoint is forgotten
     push::record(&w.c, "phone", &push::Sent::Gone).unwrap();
     let left: Option<String> =
@@ -1343,4 +1360,183 @@ fn a_state_that_clears_on_leave_clears_for_friends_too() {
     w.switch(&[&kai], m + 7_200_000);
     notifier::process_due(&w.c, m + 7_200_000 + 3_600_000).unwrap();
     assert_eq!(w.states(), kai_with(Value::Null), "the state came back with Kai");
+}
+
+#[test]
+fn replan_never_adds_a_later_hidden_arrival_to_an_older_switch() {
+    for stacking in ["sequence", "collapse"] {
+        let (mut w, kai, june, _) = world();
+        let follow: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+        let delay = 1_800_000;
+        let ceiling = json!({"delay":{"min_s":1800,"max_s":1800},"stacking":stacking,
+                             "hidden_subjects":"omit","time":{"mode":"exact"}});
+        w.push("follow.set_ceiling", &follow, json!({"ceiling":ceiling}), NOW - 2000);
+        w.push("member.set", &june, json!({"notify_policy":{"announce":"nobody"}}), NOW - 1000);
+        w.switch(&[&kai], NOW);
+        let original = pending_reveals(&w);
+        w.push(
+            "front.add",
+            &new_id(NOW as u64, [77; 10]),
+            json!({"entry":{"subject_type":"member","subject_id":june,"level":"front"},"notify":"silent"}),
+            NOW + 25 * 60_000,
+        );
+        assert_eq!(pending_reveals(&w), original);
+        w.push("member.set", &june, json!({"notify_policy":{"announce":"everyone"}}), NOW + 26 * 60_000);
+        notifier::process_due(&w.c, NOW + delay + SETTLE).unwrap();
+        assert_eq!(w.view(), ["Kai"]);
+        assert_eq!(w.inbox().len(), 1);
+        assert!(w.inbox()[0].contains("Kai") && !w.inbox()[0].contains("June"));
+        let next = NOW + 32 * 60_000;
+        w.switch(&[&kai, &june], next);
+        notifier::process_due(&w.c, next + delay + SETTLE - 1).unwrap();
+        assert_eq!(w.view(), ["Kai"]);
+        notifier::process_due(&w.c, next + delay + SETTLE).unwrap();
+        assert_eq!(w.view(), ["Kai", "June"]);
+        assert_eq!(notifier::follower_view(&w.c, &w.friend, &w.sys).unwrap().unwrap()["since"], next);
+    }
+}
+
+fn pending_for(w: &World, who: &str) -> Vec<(String, i64, String)> {
+    w.c.prepare(
+        "SELECT id,due_at,payload FROM notification WHERE recipient_account_id=?1 AND kind='switch'
+        AND delivered_at IS NULL AND cancelled_at IS NULL ORDER BY id",
+    )
+    .unwrap()
+    .query_map([who], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+#[test]
+fn replan_leaves_another_friends_draw_and_ping_alone_even_at_due() {
+    let (mut w, kai, _) = named_world(&[WORK], &["front"]);
+    let alex: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+    let sam = new_id(1, [9; 10]);
+    w.c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person','sam',0)", [&sam]).unwrap();
+    let (follow, _) = follows::request(&w.c, &sam, "@stars", NOW - 2700).unwrap();
+    w.push("follow.accept", &follow, json!({}), NOW - 2600);
+    for id in [&alex, &follow] {
+        w.push("follow.set_ceiling", id, json!({"ceiling":{"fronts":[WORK]}}), NOW - 2000);
+    }
+    w.change(&w.sys.clone(), &[(&kai, "front")], NOW);
+    w.change(WORK, &[(&kai, "front")], NOW + 1000);
+    // Fix the Gentle draws at 19 minutes for Body and 20 for Work, avoiding a random tie.
+    w.c.execute("UPDATE notification SET due_at=?2+CASE WHEN json_extract(payload,'$.front_id')='' THEN 0 ELSE 61000 END,
+        payload=json_set(payload,'$.draws.delay',CASE WHEN json_extract(payload,'$.front_id')='' THEN 840000 ELSE 900000 END)
+        WHERE recipient_account_id=?1 AND kind='switch'", rusqlite::params![w.friend,NOW+SETTLE+19*60_000]).unwrap();
+    let before = pending_for(&w, &w.friend);
+    assert_eq!(before.len(), 2);
+    let due = before.iter().map(|r| r.1).min().unwrap();
+    for (i, at) in [NOW + 60_000, due - 1, due].into_iter().enumerate() {
+        let sec = 2000 + i;
+        w.push(
+            "follow.set_ceiling",
+            &follow,
+            json!({"ceiling":{"fronts":[WORK],"delay":{"min_s":sec,"max_s":sec}}}),
+            at,
+        );
+        assert_eq!(pending_for(&w, &w.friend), before);
+        let changed = pending_for(&w, &sam);
+        assert_eq!(changed.len(), 2);
+        assert!(changed.iter().all(|r| r.1 >= NOW + SETTLE + sec as i64 * 1000));
+    }
+    notifier::process_due(&w.c, due).unwrap();
+    notifier::process_due(&w.c, due).unwrap();
+    assert_eq!(w.logged(), 1);
+    assert_eq!(w.inbox().len(), 1);
+}
+
+#[test]
+fn replan_does_not_activate_a_widening_on_a_state_or_a_private_front() {
+    let (mut w, kai, june) = named_world(&[], &["front"]);
+    let body = w.sys.clone();
+    w.push("member.set", &june, json!({"notify_policy":{"announce":"nobody"}}), NOW - 1);
+    w.change(&body, &[(&kai, "front"), (&june, "front")], NOW);
+    w.push("member.set", &june, json!({"notify_policy":{"announce":"everyone"}}), NOW + 1000);
+    w.set_state(&june, state_value("Hi", NOW + 2000, false, json!({"mode":"followers"})), NOW + 2000);
+    w.change(HIDDEN, &[(&june, "front")], NOW + 3000);
+    notifier::process_due(&w.c, NOW + 100_000).unwrap();
+    assert_eq!(w.view(), ["Kai"]);
+    w.change(HIDDEN, &[], NOW + 110_000);
+    assert!(pending_reveals(&w).is_empty());
+    let next = NOW + 120_000;
+    w.change(&body, &[(&kai, "front"), (&june, "front")], next);
+    notifier::process_due(&w.c, next + SETTLE + DELAY).unwrap();
+    assert_eq!(w.states()[1].1["note"], "Hi");
+    assert_eq!(notifier::follower_view(&w.c, &w.friend, &body).unwrap().unwrap()["since"], next);
+}
+
+#[test]
+fn replan_folds_changed_sequences_without_borrowing_a_silent_ping() {
+    let (mut w, kai, june, _) = world();
+    let id: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+    let ceiling = json!({"stacking":"sequence","delay":{"min_s":60,"max_s":60}});
+    w.push("follow.set_ceiling", &id, json!({"ceiling":ceiling}), NOW - 1);
+    w.push(
+        "front.switch",
+        &new_id(NOW as u64, [77; 10]),
+        json!({"entries":[{"subject_type":"member","subject_id":kai,"level":"front"}],"notify":"silent"}),
+        NOW,
+    );
+    w.switch(&[&kai, &june], NOW + 1000);
+    let both = pending_for(&w, &w.friend);
+    assert_eq!(both.len(), 2);
+    notifier::on_policy_change(&w.c, &w.sys, NOW + 2000).unwrap();
+    assert_eq!(pending_for(&w, &w.friend), both);
+    w.push(
+        "member.set",
+        &kai,
+        json!({"notify_policy":{"announce":"everyone","extra_delay_range":{"min_s":120,"max_s":120}}}),
+        NOW + 2500,
+    );
+    assert!(pending_reveals(&w)[0].1 >= NOW + SETTLE + 180_000);
+    w.push("member.set", &june, json!({"notify_policy":{"announce":"nobody"}}), NOW + 3000);
+    let single = pending_for(&w, &w.friend);
+    assert_eq!(single.len(), 1);
+    assert!(single[0].1 >= both.iter().map(|r| r.1).max().unwrap());
+    notifier::process_due(&w.c, single[0].1).unwrap();
+    assert_eq!(w.view(), ["Kai"]);
+    assert!(w.inbox().is_empty());
+}
+
+#[test]
+fn replan_upgrades_old_rows_once_and_keeps_a_restrictions_floor() {
+    let (mut w, kai, june, _) = world();
+    w.switch(&[&kai, &june], NOW);
+    w.c.execute("UPDATE notification SET payload=json_remove(payload,'$.policy_fingerprint','$.accepted_at')", [])
+        .unwrap();
+    let old = pending_for(&w, &w.friend);
+    notifier::on_policy_change(&w.c, &w.sys, NOW + 1000).unwrap();
+    let new = pending_for(&w, &w.friend);
+    assert_ne!(old[0].0, new[0].0);
+    notifier::on_policy_change(&w.c, &w.sys, NOW + 2000).unwrap();
+    assert_eq!(new, pending_for(&w, &w.friend));
+    let id: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+    w.push("member.set", &june, json!({"notify_policy":{"announce":"nobody"}}), NOW + 3000);
+    w.push(
+        "follow.set_ceiling",
+        &id,
+        json!({"ceiling":{"delay":{"min_s":0,"max_s":0},"hidden_subjects":"someone"}}),
+        NOW + 4000,
+    );
+    assert!(pending_reveals(&w)[0].1 >= old[0].1);
+    notifier::process_due(&w.c, old[0].1).unwrap();
+    assert_eq!(w.view(), ["Kai"]);
+}
+
+#[test]
+fn replan_keeps_the_states_own_acceptance_when_delay_grows() {
+    let (mut w, kai, _, _) = world();
+    let follow: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+    w.switch(&[&kai], NOW);
+    let at = NOW + 10_000;
+    w.set_state(&kai, state_value("Hi", at, false, json!({"mode":"followers"})), at);
+    w.push("follow.set_ceiling", &follow, json!({"ceiling":{"delay":{"min_s":120,"max_s":120}}}), at + 5000);
+    let due = at + SETTLE + 120_000;
+    notifier::process_due(&w.c, due - 1).unwrap();
+    assert!(w.view().is_empty());
+    notifier::process_due(&w.c, due).unwrap();
+    assert_eq!(w.states(), kai_with(json!({"tags":["tired"],"note":"Hi"})));
+    assert_eq!(w.inbox(), ["Kai is fronting"]);
 }

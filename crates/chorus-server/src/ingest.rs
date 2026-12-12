@@ -508,6 +508,15 @@ fn store_and_project(
     preserved: bool,
     now: i64,
 ) -> anyhow::Result<Vec<Op>> {
+    // D-531: distinguish a switch on a followed source from an unrelated front's clock.
+    let before = if !preserved
+        && o.kind.starts_with("front.")
+        && let Some(account) = o.scope.strip_prefix("account:")
+    {
+        crate::fronts::current(conn, account)?
+    } else {
+        None
+    };
     let seq = oplog::insert(conn, o, suspect, preserved)?;
     o.seq = Some(seq);
     project::take_emoji_renames();
@@ -525,7 +534,7 @@ fn store_and_project(
         && o.kind.starts_with("front.")
         && let Some(account) = o.scope.strip_prefix("account:")
     {
-        crate::notifier::on_front_op(conn, account, o, now)?;
+        crate::notifier::on_front_op(conn, account, o, before.as_ref(), now)?;
         // handovers waiting for the next switch that this one delivers ring now (D-132)
         crate::activity::handovers_after_front(conn, account, o, now)?;
     }
