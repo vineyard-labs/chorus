@@ -60,44 +60,49 @@ it('clears when they leave, not when they come in (D-527)', () => {
 });
 
 const HOUR = 3_600_000;
-type Stay = [member: string, start: number, end: number | null, layer?: string];
-/** An account with named fronts whose effective histories are these, and `states` (member -> set at). */
-function named(fronts: Record<string, Stay[]>, states: Record<string, number>) {
+/** An account with six named fronts where core says these members last left then, and `states` (member -> set at). */
+function named(left: Record<string, number>, states: Record<string, number>) {
   const pref = Object.fromEntries(Object.entries(states).map(([id, at]) => [`${ACCOUNT}||member_status:${id}`, { exists: true, fields: { value: { tags: ['busy'], at, clear_on_leave: true } }, clocks: {} }]));
   const projection = { rows: { pref }, sets: {}, fronts: {}, opaque: 0,
-    front_systems: { [ACCOUNT]: { system: { layers: {}, fronts: Object.fromEntries(Object.keys(fronts).map((id) => [id, { id }])) }, resolved: {} } } } as unknown as Projection;
-  const read = vi.spyOn(sync, 'frontHistory').mockImplementation((id = ACCOUNT) => ({ effective: { intervals: (fronts[id] ?? []).map(([subject_id, start_at, end_at, layer_id = 'front']) =>
-    ({ subject_type: 'member', subject_id, layer_id, start_at, end_at })) } }) as never);
-  return { projection, read };
+    front_systems: { [ACCOUNT]: { system: { layers: {}, fronts: Object.fromEntries([ACCOUNT, 'a', 'b', 'c', 'd', 'e'].map((id) => [id, { id }])) }, resolved: {} } } } as unknown as Projection;
+  const ask = vi.spyOn(sync, 'lastLeaves').mockImplementation(() => new Map(Object.entries(left)));
+  const history = vi.spyOn(sync, 'frontHistory');
+  return { projection, ask, history };
 }
 
-it('looks at all of our fronts together: leaving one while in another is not a leave', () => {
+it("takes core's answer over all of our fronts", () => {
   const at = NOON;
-  const { projection } = named({
-    [ACCOUNT]: [['kai', at - HOUR, at + HOUR], ['rin', at - HOUR, at + HOUR], ['sol', at - HOUR, at + HOUR], ['sol', at + HOUR, null, 'cocon']],
-    work: [['kai', at - 2 * HOUR, null], ['rin', at - HOUR, at + 2 * HOUR]],
-  }, { kai: at, rin: at, sol: at, ash: at });
-  expect([...lastLeaves(projection)!]).toEqual([['rin', at + 2 * HOUR]]);
-  expect([...statusLines(projection).keys()].sort()).toEqual(['ash', 'kai', 'sol']);
+  const { projection } = named({ rin: at + 2 * HOUR, sol: at - HOUR }, { kai: at, rin: at, sol: at });
+  expect([...statusLines(projection).keys()].sort()).toEqual(['kai', 'sol']);
 });
 
-it('reads each front once per front change, however many members and renders', () => {
+it('asks core once per front change, however many fronts, members and renders, and folds no front for it', () => {
   const many = Array.from({ length: 500 }, (_, i) => `m${i}`);
-  const { projection, read } = named({ [ACCOUNT]: many.map((m) => [m, NOON, null]), work: [], home: [] }, Object.fromEntries(many.map((m) => [m, NOON])));
+  const { projection, ask, history } = named({}, Object.fromEntries(many.map((m) => [m, NOON])));
   for (let i = 0; i < 20; i++) expect(statusLines({ ...projection }).size).toBe(500); // typing and chat traffic bring new projections too
-  expect(read).toHaveBeenCalledTimes(3);
+  expect(ask).toHaveBeenCalledTimes(1);
   const system = projection.front_systems![ACCOUNT];
   statusLines({ ...projection, front_systems: { [ACCOUNT]: { ...system } } }); // a front delta
-  expect(read).toHaveBeenCalledTimes(6);
+  expect(ask).toHaveBeenCalledTimes(2);
+  expect(history).not.toHaveBeenCalled();
 });
 
-it('holds back a state that may have cleared until the history can be read, and reads none when nothing could clear', () => {
-  const { projection, read } = named({ [ACCOUNT]: [] }, { kai: NOON });
-  read.mockImplementation(() => null);
+it('holds back a state that may have cleared until the history can be read, and asks nothing when nothing could clear', () => {
+  const { projection, ask } = named({}, { kai: NOON });
+  ask.mockImplementation(() => null);
   expect(statusLines(projection).size).toBe(0);
-  read.mockImplementation(() => ({ effective: { intervals: [] } }) as never);
+  ask.mockImplementation(() => new Map());
   expect(statusLines(projection).get('kai')).toBe('Busy'); // not remembered as unreadable
-  read.mockClear();
-  expect(statusLines(named({ [ACCOUNT]: [] }, {}).projection).size).toBe(0);
-  expect(read).not.toHaveBeenCalled();
+  ask.mockClear();
+  expect(statusLines(named({}, {}).projection).size).toBe(0);
+  expect(ask).not.toHaveBeenCalled();
+});
+
+it('holds back a state that may have cleared while no front has arrived at all, and shows one that never clears', () => {
+  const kai = { tags: ['tired'], at: NOON, clear_on_leave: true };
+  const p = accountProjection({ kai });
+  p.fronts = {};
+  expect(lastLeaves(p)).toBeNull();
+  expect(statusLines(p).has(ids.kai)).toBe(false);
+  expect(statusLines(p).get(ids.sol)).toBe('Blurry · back soon');
 });

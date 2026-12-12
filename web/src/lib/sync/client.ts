@@ -1132,6 +1132,13 @@ export class SyncClient {
     return this.frontHistories.read(this.replica, p, this.accountId, frontId);
   }
 
+  /** When each of our members last stopped fronting, over all of our fronts (D-527); null while the
+   * replica can't answer. One pass in core, with no history built: ask once per front change. */
+  lastLeaves(): Map<string, number> | null {
+    if (!this.replica || this.opening) return null;
+    return new Map(Object.entries(JSON.parse(this.replica.lastLeaves(this.accountId)) as Record<string, number>));
+  }
+
   projection(): Projection | null {
     if (!this.replica) return null;
     if (!this.cached) {

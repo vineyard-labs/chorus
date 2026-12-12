@@ -28,32 +28,35 @@ export function stretchStarts(projection: Projection, frontId: string): Map<stri
 const leaves = new WeakMap<object, Map<string, number>>();
 
 /** When each of our members last stopped fronting, over all of our fronts (a deleted one too: its
- * history still says when they left it); no entry for someone who never left. Null while the front
- * history can't be read. Worked out once per front change, never per row or render. */
+ * history still says when they left it); no entry for someone who never left. Null while that isn't
+ * known: the front history can't be read yet, or no front has arrived at all. One core pass over all
+ * the fronts per front change, never a history read per front, row or render. */
 export function lastLeaves(projection: Projection): Map<string, number> | null {
   const system = projection.front_systems?.[sync.accountId];
   const legacy = projection.fronts[sync.accountId];
   const key = system ?? legacy;
-  if (!key) return new Map();
+  if (!key) return null;
   const known = leaves.get(key);
   if (known) return known;
+  const out = system ? sync.lastLeaves() : legacyLeaves(legacy!.intervals);
+  if (out) leaves.set(key, out);
+  return out;
+}
+
+// an account with no named fronts: the one timeline is in the projection already
+function legacyLeaves(intervals: Projection['fronts'][string]['intervals']): Map<string, number> {
   const spans = new Map<string, [number, number | null][]>();
-  for (const front of system ? Object.keys(system.system.fronts) : [null]) {
-    const intervals = front === null ? legacy?.intervals ?? [] : sync.frontHistory(front)?.effective.intervals;
-    if (!intervals) return null;
-    for (const i of intervals) {
-      if (i.subject_type !== 'member') continue;
-      const own = spans.get(i.subject_id);
-      if (own) own.push([i.start_at, i.end_at]);
-      else spans.set(i.subject_id, [[i.start_at, i.end_at]]);
-    }
+  for (const i of intervals) {
+    if (i.subject_type !== 'member') continue;
+    const own = spans.get(i.subject_id);
+    if (own) own.push([i.start_at, i.end_at]);
+    else spans.set(i.subject_id, [[i.start_at, i.end_at]]);
   }
   const out = new Map<string, number>();
   for (const [id, own] of spans) {
     const left = fd.lastLeave(own);
     if (left !== null) out.set(id, left);
   }
-  leaves.set(key, out);
   return out;
 }
 
