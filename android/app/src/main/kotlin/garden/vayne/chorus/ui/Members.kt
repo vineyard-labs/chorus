@@ -379,10 +379,11 @@ private fun MemberRow(chorus: Chorus, model: Model, m: Member, layer: String?, s
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(m.shownName, color = p.ink, fontSize = 16.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
                         overflow = TextOverflow.Ellipsis, style = shadow)
-                    // inside a member who is a subsystem: "in Foxglove" rather than the group's name
+                    // inside a member who is a subsystem: "in Foxglove" rather than the group's name, and
+                    // every one of them when several contain it (D-521): "in Foxglove and Ash"
                     val inside = Subsystems.parts(model, m.id).size.takeIf { Subsystems.groupOf(model, m.id) != null }
-                    val within = model.membership.filter { m.id in it.value }.keys.firstNotNullOfOrNull { id ->
-                        Subsystems.memberOf(model, id)?.takeIf { it.id != m.id }?.let { "in ${it.shownName}" } }
+                    val within = Subsystems.containers(model, m.id).takeIf { it.isNotEmpty() }
+                        ?.let { "in ${Subsystems.nameList(MemberOrdering.ordered(it))}" }
                     // "first only" reads as F4.1's grey "pronouns · role"; "all" keeps the coloured pills (D-100)
                     val role = settings.pills(m.id).takeIf { view.pills == "first" }?.firstOrNull()
                     val sub = listOfNotNull(m.pronouns, role, inside?.let { "$it inside" }, within).joinToString(" · ")

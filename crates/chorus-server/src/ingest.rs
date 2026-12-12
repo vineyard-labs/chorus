@@ -67,11 +67,6 @@ pub fn scopes_of(conn: &Connection, account: &str) -> anyhow::Result<Vec<String>
     Ok(v)
 }
 
-pub fn grant(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<()> {
-    conn.execute("INSERT OR IGNORE INTO scope_access(account_id, scope) VALUES (?1, ?2)", params![account, scope])?;
-    Ok(())
-}
-
 /// Whether restore pushes keep their original authorship (reconcile.rs).
 pub fn restore_open(conn: &Connection, now: i64) -> anyhow::Result<bool> {
     crate::reconcile::open(conn, now)
@@ -668,7 +663,7 @@ pub(crate) fn foreign_scope(conn: &Connection, author: &str, o: &Op, replay: boo
         // the log never saw, through the later `view` rule. Only a channel it can see is named as
         // being elsewhere; otherwise "in another space" tells it that channel exists
         // (`ACCESS.md` §2.3). A restore replay asks it raw (review r9 high 1).
-        let Some(home) = crate::ancestry::channel_space(conn, id)? else { return Ok(None) };
+        let Some(home) = crate::access::chain::channel_space(conn, id)? else { return Ok(None) };
         if home != o.scope.strip_prefix("space:").unwrap_or("")
             && !replay
             && crate::perms::channel_lacks_view(conn, author, &home, id)?
@@ -778,6 +773,9 @@ pub(crate) fn foreign_reference(conn: &Connection, author: &str, o: &Op) -> anyh
             named.extend(p("from_member_id").map(|m| ("member", m)));
             named.extend(p("type_id").map(|t| ("relationship_type", t)));
         }
+        // IDENTITY §3.2 (I3a): own members and companions, a full scope naming every live member,
+        // one create per id (`remap::refusal`)
+        "remap.create" => return crate::remap::refusal(conn, author, o),
         "highlight.add" | "highlight.remove" | "highlight.reorder" => {
             named.extend(p("profile_member_id").map(|m| ("member", m)));
         }
@@ -1049,7 +1047,7 @@ mod relation_tests {
             let acct = id(1);
             let scope = format!("account:{acct}");
             c.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [&acct]).unwrap();
-            grant(&c, &acct, &scope).unwrap();
+            crate::access::scope::grant(&c, &acct, &scope).unwrap();
             let ty = id(2);
             let row = id(3);
             let put = |k: &str, r: &str, p, t| server_op(&c, &acct, k, &scope, Some(r), p, now + t).unwrap();

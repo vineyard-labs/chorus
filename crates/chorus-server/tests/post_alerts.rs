@@ -29,7 +29,7 @@ impl W {
                 [id, handle],
             )
             .unwrap();
-            ingest::grant(&c, id, &format!("account:{id}")).unwrap();
+            chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
         }
         W { c, n: 0, written: None }
     }

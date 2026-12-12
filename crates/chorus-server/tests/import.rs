@@ -68,14 +68,14 @@ fn source() -> (Server, String, String) {
                 params![who, handle, who == ALICE],
             )
             .unwrap();
-        ingest::grant(&s.conn, who, &format!("account:{who}")).unwrap();
+        chorus_server::access::scope::grant(&s.conn, who, &format!("account:{who}")).unwrap();
     }
     let avatar = store(&s, ALICE, &[9u8; 3000], "image/png");
     let photo = store(&s, ALICE, b"a photo of tomatoes", "image/jpeg");
     let acct = format!("account:{ALICE}");
     let (home, general) = (id(1), id(2));
     let home_scope = format!("space:{home}");
-    ingest::grant(&s.conn, ALICE, &home_scope).unwrap();
+    chorus_server::access::scope::grant(&s.conn, ALICE, &home_scope).unwrap();
     op(ALICE, "space.create", &home_scope, Some(&home), json!({"kind": "internal", "name": "Home"}));
     op(ALICE, "space.join", &home_scope, Some(&home), json!({"account_id": ALICE}));
     op(
@@ -131,7 +131,7 @@ fn source() -> (Server, String, String) {
     // Bob's shared space, with Alice in it
     let (shared, lounge) = (id(10), id(11));
     let shared_scope = format!("space:{shared}");
-    ingest::grant(&s.conn, BOB, &shared_scope).unwrap();
+    chorus_server::access::scope::grant(&s.conn, BOB, &shared_scope).unwrap();
     op(BOB, "space.create", &shared_scope, Some(&shared), json!({"kind": "shared", "name": "Garden"}));
     op(BOB, "space.join", &shared_scope, Some(&shared), json!({"account_id": BOB}));
     op(BOB, "space.join", &shared_scope, Some(&shared), json!({"account_id": ALICE}));
@@ -371,7 +371,7 @@ fn an_import_admits_only_the_key_records_the_old_server_admitted() {
     let account = "0190a1b2-c3d4-7e5f-8a9b-00000000000a"; // the fixture's
     let a = server("import-keys-source");
     a.conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','keys',0)", [account]).unwrap();
-    ingest::grant(&a.conn, account, &format!("account:{account}")).unwrap();
+    chorus_server::access::scope::grant(&a.conn, account, &format!("account:{account}")).unwrap();
     let now = chorus_server::now_ms();
     let root = |n: u8, kid: &str| key_root(&fx, account, n, kid, now);
     // stored unchecked by a build before the checks (at or below the line), then the real setup root
@@ -474,7 +474,7 @@ fn a_purged_key_record_exports_and_imports_as_a_tombstone() {
     let account = "0190a1b2-c3d4-7e5f-8a9b-00000000000a"; // the fixture's
     let mut a = server("import-purged-key-source");
     a.conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','keys',0)", [account]).unwrap();
-    ingest::grant(&a.conn, account, &format!("account:{account}")).unwrap();
+    chorus_server::access::scope::grant(&a.conn, account, &format!("account:{account}")).unwrap();
     db::set_meta(&a.conn, keys::ADMITTED_AFTER, "0").unwrap();
     let now = chorus_server::now_ms();
     let mut root = key_root(&fx, account, 1, fx["bases"]["key.root"]["kid"].as_str().unwrap(), now);

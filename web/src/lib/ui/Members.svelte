@@ -20,6 +20,8 @@
   import CustomFields from './CustomFields.svelte';
   import MemberReorder from './MemberReorder.svelte';
   import GroupTile from './GroupTile.svelte';
+  import Lazy from './Lazy.svelte';
+  import { screens } from '../lazy-screens';
   import EmptyState from './kit/EmptyState.svelte';
   import MenuRow from './kit/MenuRow.svelte';
   import MenuSheet from './kit/MenuSheet.svelte';
@@ -36,6 +38,7 @@
   let searching = $state(false);
   let filter = $state<'all' | 'fronting' | 'archived'>('all');
   let menu = $state(false);
+  let advanced = $state(false);
   let customizing = $state(false);
   let importing = $state(false);
   let creatingGroup = $state(false);
@@ -160,6 +163,8 @@
 
 {#if tab === 'reorder'}
   <MemberReorder {projection} {dark} />
+{:else if tab === 'remap'}
+  <Lazy load={screens.remap} {projection} {dark} />
 {:else}
 <section class="page">
   <header class="title">
@@ -294,6 +299,12 @@
     <MenuRow label="Customize" icon="sliders" onclick={() => { menu = false; customizing = true; }} />
     <MenuRow label="Reorder" icon="grip" href="#/members/reorder" onclick={() => (menu = false)} />
     <MenuRow label="Import from PluralKit" icon="user-plus" onclick={() => { menu = false; importing = true; }} />
+    <MenuRow label="Advanced" icon="sliders" onclick={() => { menu = false; advanced = true; }} />
+  </MenuSheet>
+{/if}
+{#if advanced}
+  <MenuSheet title="Advanced" onclose={() => (advanced = false)}>
+    <MenuRow label="Remap" icon="swap" sub="When members change, or become someone else" href="#/members/remap" onclick={() => (advanced = false)} />
   </MenuSheet>
 {/if}
 {#if customizing}<MembersViewSheet {projection} onclose={() => (customizing = false)} />{/if}

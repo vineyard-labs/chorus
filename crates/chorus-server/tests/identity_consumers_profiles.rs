@@ -18,7 +18,7 @@
 
 mod common;
 
-use chorus_server::{posts, profiles, spaces};
+use chorus_server::{posts, profiles};
 use common::identity::{World, dm};
 use serde_json::{Value, json};
 
@@ -312,9 +312,9 @@ fn shared_space_author_cards_follow_the_messages_and_the_sharing_setting() {
     w.join(&a, &space, &b);
     let general = w.channel(&a, &space, "text", "general", json!({}));
     let kai = w.member(&a, "Kai");
-    assert_eq!(spaces::authors(&w.c, &b, &space).unwrap()["members"], json!([]), "nothing yet");
+    assert_eq!(chorus_server::access::redact::authors(&w.c, &b, &space).unwrap()["members"], json!([]), "nothing yet");
     w.say(&a, &space, &general, &[&kai], "hello");
-    let cards = spaces::authors(&w.c, &b, &space).unwrap();
+    let cards = chorus_server::access::redact::authors(&w.c, &b, &space).unwrap();
     assert_eq!(cards["members"][0]["id"], json!(kai));
     assert_eq!(cards["members"][0]["name"], json!("Kai"));
     let account_scope = format!("account:{a}");
@@ -323,7 +323,7 @@ fn shared_space_author_cards_follow_the_messages_and_the_sharing_setting() {
     let (dm_space, _) = dm(&mut w, &a, &b);
     let june = w.member(&a, "June");
     w.private_channel(&a, &dm_space, "June", &[&june]);
-    let cards = spaces::authors(&w.c, &b, &dm_space).unwrap();
+    let cards = chorus_server::access::redact::authors(&w.c, &b, &dm_space).unwrap();
     assert_eq!(cards["members"][0]["id"], json!(june));
 
     // Pronouns on an author card are a profile part with their own audience (D-147): a closed
@@ -331,13 +331,13 @@ fn shared_space_author_cards_follow_the_messages_and_the_sharing_setting() {
     w.op(&a, "member.set", &account_scope, &kai, json!({"pronouns": "they"}));
     w.visible(&a, &kai, json!({"mode": "private"}), json!({"pronouns": {"mode": "server"}}));
     w.say(&a, &space, &general, &[&kai], "again");
-    let cards = spaces::authors(&w.c, &b, &space).unwrap();
+    let cards = chorus_server::access::redact::authors(&w.c, &b, &space).unwrap();
     assert!(cards["members"][0]["pronouns"].is_null(), "a closed profile hides its parts");
     w.visible(&a, &kai, json!({"mode": "server"}), json!({"pronouns": {"mode": "private"}}));
-    let cards = spaces::authors(&w.c, &b, &space).unwrap();
+    let cards = chorus_server::access::redact::authors(&w.c, &b, &space).unwrap();
     assert!(cards["members"][0]["pronouns"].is_null(), "the pronouns part is private");
     w.visible(&a, &kai, json!({"mode": "server"}), json!({"pronouns": {"mode": "server"}}));
-    let cards = spaces::authors(&w.c, &b, &space).unwrap();
+    let cards = chorus_server::access::redact::authors(&w.c, &b, &space).unwrap();
     assert_eq!(cards["members"][0]["pronouns"], "they");
 
     // Withholding member names removes every card of that account in that space.
@@ -345,7 +345,7 @@ fn shared_space_author_cards_follow_the_messages_and_the_sharing_setting() {
     let id = w.id();
     w.op(&a, "space.set_sharing", &scope, &space, json!({"member_names": false}));
     let _ = id;
-    assert_eq!(spaces::authors(&w.c, &b, &space).unwrap()["members"], json!([]));
+    assert_eq!(chorus_server::access::redact::authors(&w.c, &b, &space).unwrap()["members"], json!([]));
 }
 
 /// `targets` lists every account's members the viewer may open, each with its `account_id`.

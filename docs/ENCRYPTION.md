@@ -324,7 +324,7 @@ Kinds with no payload fields (`*.archive`, `*.unarchive`, `*.delete`, `*.restore
 | `bucket.set` | `color`, `ceiling` | *`name`, `icon`, `sort_key` (Private)* | Ceilings read `ceiling`. |
 | `bucket.assign`/`unassign`, `follow.*` | all, including `since`, the request or assignment name `at` and an acceptance's `sig` (§4.11) | — | Additions carry `auth`; a named end or unassignment needs none. |
 | `stage.save` | — | *`name`, `definition` (Private)* | — |
-| `pref.set` | `device`, `key`; `value` for the keys the server reads: `notify_channel:*`, `notify_chat`, `notify_member:*`, `share_typing`, `share_reads`, `follow_ceiling`, `member_subsystem:*`, `authorship_front:*` (core `front_system` keys), `members.view` | *`value` of every other key (Private)*; `member_status:*` keeps `at`, `clear_on_leave`, `audience` plain and moves `{tags, note, text}` into one sealed `value.sealed` (Audience `audience`) | `bookmark:*` (server Saved search, `posts.rs`) and `chat_hidden:*` (`search_view.rs`) were server-read only for search, which moves to devices. Custom state names in a state: the writing device resolves `state:<id>` tags into the sealed part (amends D-159). |
+| `pref.set` | `device`, `key`; `value` for the keys the server reads: `notify_channel:*`, `notify_chat`, `notify_member:*`, `share_typing`, `share_reads`, `follow_ceiling`, `member_subsystem:*`, `authorship_front:*` (core `front_system` keys), `members.view` | *`value` of every other key (Private)*; `member_status:*` keeps `at`, `clear_on_leave`, `audience` plain and moves `{tags, note, text}` into one sealed `value.sealed` (Audience `audience`) | `bookmark:*` (server Saved search, `posts.rs`) and `chat_hidden:*` (`search_view.rs`, since ACCESS-1b `access/item.rs`) were server-read only for search, which moves to devices. Custom state names in a state: the writing device resolves `state:<id>` tags into the sealed part (amends D-159). |
 | `emoji.*` | all (the `server` scope) | — | — |
 | `admin.*` | server-only, plain | — | — |
 | new key records (§4.8) | all structure, MACs and signatures | *private keys and wrapped secrets inside, already ciphertext* | Validated from plain fields only. |
@@ -422,7 +422,7 @@ Devices compute local days and statistics by local day; the server stores and se
 | Author cards and their pronouns (`spaces::authors`, D-147) | names, sigils, pronouns | Space cards; pronouns only through the profile view, as D-147 says. |
 | Default handles on cards (`handles::Book`) | names | Owning devices (§6.5). |
 | Profiles and role pills (`profiles.rs`) | parts, field values | Views with sealed parts (§6.3). |
-| Saved and scoped search (`search.rs`, `search_view.rs`, `posts.rs` FTS) | text, `bookmark:*`, `chat_hidden:*` | Devices (§6.1). |
+| Saved and scoped search (`search.rs`, `access::read::CurrentView` (formerly `search_view.rs`), `posts.rs` FTS) | text, `bookmark:*`, `chat_hidden:*` | Devices (§6.1). |
 | Feeds' text filters (`feeds.rs` via `chorus_core::feed`) | free text, tags, mood | Unknown on the server; devices finish (§6.7). |
 | Local-day statistics (`front_daily`, D8) | system time zone | Devices cut UTC intervals at local midnight; the server stores and serves UTC intervals only. |
 | Post-history diffs (`post_history.rs`) | text | Devices. |
@@ -3338,7 +3338,7 @@ design sets: a root carries its roster's wraps in one op, so the 256 KiB per-op 
 bites before the 500-op / 1 MB push frame (SYNC; triage "Stage 1 merged into lane E"); the
 3000-byte notification payload (§6.2) carries no root roster; the QR codes,
 which carry no public key today and should not start to, and the web budgets of §10 (WebCrypto
-may not offer ML-KEM, and a wasm implementation counts against the 500 KB gz wasm budget). None
+may not offer ML-KEM, and a wasm implementation counts against the wasm budget (560 KB gz, D-524)). None
 of that needs a change to a record's shape: the stage adds values, their rules and fixtures.
 
 Decoding is strict, so every byte string has exactly one text: base64url takes no padding and no
@@ -5747,7 +5747,7 @@ membership and key-id checks against an adversarial server.
   stage 3 (draft) adds `seal3` to a space's needs from its first `key.space_epoch`, and to an
   account's from its first checkpoint or boundary register (§4.4, D-476).
 - A device without the capability, of a sealed account or in a sealed space: gets no op holding
-  an envelope; its digests leave them out (the D-075 mechanism, `visibility::visible_digest_in`
+  an envelope; its digests leave them out (the D-075 mechanism, `crate::access::read::visible_digest_in`
   with one more rule), so no repair loop. Its pushes are refused `upgrade_required` (`retry:
   false`), which today's clients show in Sync issues with the message "Update Chorus to keep
   syncing this chat": if its account is sealed, every push, into a plain space as much as a sealed
@@ -6117,7 +6117,7 @@ another.
 | Budget (SPEC §9) | Effect | Measure in E1 |
 | --- | --- | --- |
 | Web opening JS ≤ 300 KB gz (D-116, D-156; 291 KB on 2026-11-13) | The seal glue (WebCrypto calls, envelope handling, keyring store) is in the opening script, estimated 6–10 KB gz; setup, Link, recovery and friends screens load on demand (`lazy-screens.ts`). Ciphers are WebCrypto, so no cipher code ships. | gz size of the glue; `verify.py`'s count |
-| Wasm ≤ 500 KB gz (D-108) | Layouts only (classes, bound values, AD, padding, envelope parse, plan/finish, the MAC and signature statements, canonical payloads, keys::due and the chains, base32, codes, Shamir, file layout), no cipher crates (`seal` feature off for `chorus-wasm`), estimated 15–30 KB gz. | before/after |
+| Wasm ≤ 560 KB gz (D-108, D-524) | Layouts only (classes, bound values, AD, padding, envelope parse, plan/finish, the MAC and signature statements, canonical payloads, keys::due and the chains, base32, codes, Shamir, file layout), no cipher crates (`seal` feature off for `chorus-wasm`), estimated 15–30 KB gz. | before/after |
 | Android cold start ≤ 1 s | The front card renders from the projection (plaintext in SQLCipher); the keyring loads after the first frame. The `.so` grows by p256 (ECDH and ECDSA), aes-gcm, hkdf, hmac (estimated 150–250 KB per ABI). | cold start on the device; `.so` size |
 | Send → rendered ≤ 50 ms; widget → switch ≤ 150 ms | Sealing is off the render path (§3.7); a switch without a note seals nothing. | unchanged tests |
 | Reconnect with 5 000 queued ops ≤ 10 s | Outbox already sealed; incoming ops opened on arrival: native AES-GCM is fast, WebCrypto costs a call per field (estimated 0.05–0.2 ms). | opening 5 000 typical ops on web and Android |

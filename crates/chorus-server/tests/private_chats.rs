@@ -7,7 +7,7 @@ use chorus_core::hlc::Hlc;
 use chorus_core::id::new_id;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
-use chorus_server::{db, ingest, notifier, spaces};
+use chorus_server::{db, ingest, notifier};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -40,9 +40,9 @@ impl W {
                 [id.as_str(), kind, h],
             )
             .unwrap();
-            ingest::grant(&c, id, &format!("account:{id}")).unwrap();
+            chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
         }
-        ingest::grant(&c, &lanterns, &format!("space:{dm}")).unwrap();
+        chorus_server::access::scope::grant(&c, &lanterns, &format!("space:{dm}")).unwrap();
         let mut w = W {
             c,
             lanterns: lanterns.clone(),
@@ -233,7 +233,7 @@ fn the_other_side_can_name_the_member_before_they_write() {
     let _june = w.member(&l, "June");
     let robin_self = w.member(&r, "Robin");
     let names = |w: &W, who: &str| -> Vec<String> {
-        let mut v: Vec<String> = spaces::authors(&w.c, who, &dm).unwrap()["members"]
+        let mut v: Vec<String> = chorus_server::access::redact::authors(&w.c, who, &dm).unwrap()["members"]
             .as_array()
             .unwrap()
             .iter()
@@ -430,7 +430,7 @@ fn early_channel_fields_and_matching_creates_still_converge_without_moving_scope
     );
     let other_space = w.id();
     let other_scope = format!("space:{other_space}");
-    ingest::grant(&w.c, &l, &other_scope).unwrap();
+    chorus_server::access::scope::grant(&w.c, &l, &other_scope).unwrap();
     w.ok(&l, "space.create", &other_scope, &other_space, json!({"kind": "internal"}));
     // Even an internal space's owner cannot reuse an existing DM id to move its channel.
     w.refused(

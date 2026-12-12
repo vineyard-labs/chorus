@@ -310,6 +310,11 @@ pub(crate) fn apply_op<'a>(
     };
     let entity = o.entity().unwrap_or("");
     let payload = o.payload_obj().cloned().unwrap_or_default();
+    // IDENTITY §3.3 (I3a): a remap's rows are its own shape, not the payload's keys
+    if spec.table == "remap" {
+        remap_rows(p, o, &payload);
+        return;
+    }
     let trash_item = matches!(spec.table, "message" | "post" | "member" | "member_group" | "channel");
     match spec.action {
         Action::Create | Action::Append => {
@@ -401,6 +406,63 @@ pub(crate) fn apply_op<'a>(
         }
         Action::Special => special(p, o, &payload, reads),
         Action::Admin => p.opaque += 1,
+    }
+}
+
+/// IDENTITY §3.2/§3.3 (I3a). A `remap.create` writes its `remap` row, one `remap_entry` row per
+/// entry (`<remap>|<entry>`) and one `remap_member` row per id on each side
+/// (`<remap>|<entry>|<from or to>|<position>`), every field LWW like a message's (the server refuses
+/// a second create, so the fold never meets one). A `remap.reverse` sets the remap row's
+/// `reversed_at` (its time, or null for `reversed: false`), LWW by canonical (HLC, id): each row
+/// depends only on the ops that write it, as the incremental projector needs. The one reader is
+/// `identity::lineage::from_projection` (D-443).
+fn remap_rows(p: &mut Projection, o: &Op, payload: &Map<String, Value>) {
+    let id = o.entity().unwrap_or("");
+    if o.kind == "remap.reverse" {
+        let reversed = payload.get("reversed").and_then(Value::as_bool).unwrap_or(false);
+        let at = if reversed { json!(o.time()) } else { Value::Null };
+        set_fields(p, "remap", id, o.hlc, &one("reversed_at", at));
+        return;
+    }
+    let Ok(r) = serde_json::from_value::<crate::identity::lineage::Remap>(Value::Object(payload.clone())) else {
+        p.opaque += 1;
+        return;
+    };
+    let mut f = Map::new();
+    f.insert("account_id".into(), json!(scope_account(o)));
+    f.insert("effective_at".into(), json!(r.effective_at));
+    f.insert("until_at".into(), json!(r.until_at));
+    f.insert("scope".into(), json!(r.scope));
+    f.insert("root_id".into(), json!(r.root));
+    f.insert("maintainer_id".into(), json!(r.maintainer));
+    f.insert("visibility".into(), r.visibility.clone().unwrap_or(Value::Null));
+    f.insert("companion_ids".into(), json!(r.companion_ids));
+    f.insert("created_at".into(), json!(o.time()));
+    f.insert("hlc".into(), json!(o.hlc));
+    f.insert("op_id".into(), json!(o.id));
+    set_fields(p, "remap", id, o.hlc, &f).exists = true;
+    for (position, e) in r.entries.iter().enumerate() {
+        let mut f = Map::new();
+        f.insert("remap_id".into(), json!(id));
+        f.insert("entry_id".into(), json!(e.id));
+        f.insert("position".into(), json!(position));
+        f.insert("mode".into(), json!(e.mode));
+        f.insert("past".into(), json!(e.past));
+        f.insert("counts".into(), json!(e.counts));
+        f.insert("handles".into(), json!(e.handles));
+        set_fields(p, "remap_entry", &format!("{id}|{}", e.id), o.hlc, &f).exists = true;
+        for (side, ids) in [("from", &e.from), ("to", &e.to)] {
+            for (position, member) in ids.iter().enumerate() {
+                let mut f = Map::new();
+                f.insert("remap_id".into(), json!(id));
+                f.insert("entry_id".into(), json!(e.id));
+                f.insert("side".into(), json!(side));
+                f.insert("member_id".into(), json!(member));
+                f.insert("position".into(), json!(position));
+                let key = format!("{id}|{}|{side}|{position}", e.id);
+                set_fields(p, "remap_member", &key, o.hlc, &f).exists = true;
+            }
+        }
     }
 }
 

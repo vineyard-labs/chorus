@@ -351,7 +351,7 @@ never imply eligibility. Raw front/purpose metadata remains private to the ownin
   internal space hears about mentions there like any other account.
 - **Only what sync would send (D-147).** Another account is notified of a message (any kind
   above: `dm`, `mention`, `reply`, `message`, `member_dm`) only if sync would send it that
-  message (`visibility::op_visible_to`): public, in a channel it may view, and not in a thread
+  message (`crate::access::read::op_visible_to`): public, in a channel it may view, and not in a thread
   under a message it can't see. A thread is as private as its parent, so a thread under a
   system-only aside notifies nobody outside the account, whatever is said in it.
 - **Forwards (D-151).** A `message.forward` notifies exactly like a `message.send` (every rule

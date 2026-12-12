@@ -1,8 +1,8 @@
 //! Chorus server: op log, projections, sync, API (docs/SYNC.md, docs/API.md).
 
+pub mod access;
 pub mod accounts;
 pub mod activity;
-pub mod ancestry;
 pub mod api_data;
 pub mod api_fronts;
 pub mod api_journal;
@@ -29,7 +29,7 @@ pub mod handover;
 pub mod health;
 pub mod home;
 pub mod home_install;
-pub mod identity_load;
+
 pub mod import;
 pub mod ingest;
 pub mod keys;
@@ -52,6 +52,7 @@ pub mod qr;
 pub mod ratelimit;
 pub mod receipts;
 pub mod reconcile;
+pub mod remap;
 pub mod search;
 pub mod seed;
 pub mod spaces;
@@ -217,7 +218,6 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub mod search_view;
 pub mod server_lock;
 pub mod space_fronts;
 
@@ -246,8 +246,8 @@ mod tests {
         // A database one migration behind: what any upgrade from an older build finds.
         {
             let conn = db::open(&cfg.db_path()).unwrap();
-            for (index, (_, sql)) in db::MIGRATIONS.iter().enumerate().take(db::MIGRATIONS.len() - 1) {
-                conn.execute_batch(sql).unwrap();
+            for (index, (name, sql)) in db::MIGRATIONS.iter().enumerate().take(db::MIGRATIONS.len() - 1) {
+                db::apply_bare(&conn, name, sql).unwrap();
                 conn.execute(
                     "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -325,8 +325,8 @@ mod tests {
         cfg.server.data_dir = root.0.join("data");
         {
             let conn = db::open(&cfg.db_path()).unwrap();
-            for (index, (_, sql)) in db::MIGRATIONS.iter().enumerate().take(db::MIGRATIONS.len() - 1) {
-                conn.execute_batch(sql).unwrap();
+            for (index, (name, sql)) in db::MIGRATIONS.iter().enumerate().take(db::MIGRATIONS.len() - 1) {
+                db::apply_bare(&conn, name, sql).unwrap();
                 conn.execute(
                     "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -388,8 +388,8 @@ mod tests {
             [&account],
         )
         .unwrap();
-        ingest::grant(conn, &account, &format!("account:{account}")).unwrap();
-        ingest::grant(conn, &account, &scope).unwrap();
+        crate::access::scope::grant(conn, &account, &format!("account:{account}")).unwrap();
+        crate::access::scope::grant(conn, &account, &scope).unwrap();
         ingest::server_op(
             conn,
             &account,
@@ -496,8 +496,8 @@ mod tests {
         let old_ver = db::MIGRATIONS.len() - 1;
         {
             let conn = db::open(&cfg.db_path()).unwrap();
-            for (_, sql) in &db::MIGRATIONS[..old_ver] {
-                conn.execute_batch(sql).unwrap();
+            for (name, sql) in &db::MIGRATIONS[..old_ver] {
+                db::apply_bare(&conn, name, sql).unwrap();
             }
             db::set_meta(&conn, "schema_version", &old_ver.to_string()).unwrap();
             db::set_meta(&conn, "last_migration", db::MIGRATIONS[old_ver - 1].0).unwrap();

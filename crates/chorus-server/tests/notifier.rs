@@ -32,7 +32,7 @@ impl World {
         c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'person', 'alex', 0)", [&friend])
             .unwrap();
         for a in [&sys, &friend] {
-            ingest::grant(&c, a, &format!("account:{a}")).unwrap();
+            chorus_server::access::scope::grant(&c, a, &format!("account:{a}")).unwrap();
         }
         World { c, sys, friend, n: 0 }
     }
@@ -1029,7 +1029,7 @@ fn a_state_reaches_only_the_followers_in_its_audience() {
     let (mut w, kai, _, _) = world();
     let sam = new_id(1, [3; 10]);
     w.c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'person', 'sam', 0)", [&sam]).unwrap();
-    ingest::grant(&w.c, &sam, &format!("account:{sam}")).unwrap();
+    chorus_server::access::scope::grant(&w.c, &sam, &format!("account:{sam}")).unwrap();
     let (follow, _) = follows::request(&w.c, &sam, "@stars", NOW - 5_000).unwrap();
     w.push("follow.accept", &follow, json!({}), NOW - 4_000);
     let ceiling = json!({"delay": {"min_s": 60, "max_s": 60}, "time": {"mode": "exact"}, "levels": ["front"]});

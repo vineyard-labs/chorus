@@ -12,8 +12,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use chorus_core::{op::Op, sync::Digest};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::visibility::Reader;
-use crate::{metrics, oplog, visibility};
+use crate::access::read::Reader;
+use crate::{metrics, oplog};
 
 #[allow(dead_code)] // no caller since cache reads dropped at_seq; kept for the other readers
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Digest, i64)> {
@@ -39,7 +39,7 @@ const FULL: i64 = i64::MIN;
 /// `scope_digest` clear (or `project::rebuild`) before serving traffic.
 ///
 /// E2a's version gate (ENCRYPTION §9.1) changes no cached row's meaning, so the version stays "3"
-/// (option B of E2a's plan): a reader below its account's gate (`visibility::Reader::gated`) never
+/// (option B of E2a's plan): a reader below its account's gate (`crate::access::read::Reader::gated`) never
 /// reads, stores, touches or extends a `scope_digest` row — its digest is always folded from the log
 /// with the gate's filter — and every row stays a capable reader's. Measured against SPEC §9 in
 /// docs/NOTES.md ("A gated device's hello").
@@ -92,7 +92,7 @@ pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i
 pub fn digest_for(conn: &Connection, reader: Reader<'_>, scope: &str, window: Option<i64>) -> anyhow::Result<Digest> {
     if reader.gated {
         metrics::get().digests_recomputed.fetch_add(1, Relaxed);
-        return visibility::visible_digest_for(conn, reader, scope, window);
+        return crate::access::read::visible_digest_for(conn, reader, scope, window);
     }
     let account = reader.account;
     let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
@@ -108,13 +108,13 @@ pub fn digest_for(conn: &Connection, reader: Reader<'_>, scope: &str, window: Op
     let readonly: bool =
         conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))?;
     if readonly {
-        return visibility::visible_digest_for(conn, reader, scope, window);
+        return crate::access::read::visible_digest_for(conn, reader, scope, window);
     }
     // The first fill may be at hello, outside a batch. Protect its whole refold and insertion
     // with a snapshot, including when the caller already owns an ingest transaction. Outside one,
     // `db::savepoint` takes the write lock before the refold reads (D-519).
     crate::db::savepoint(conn, "fill_scope_digest", || {
-        let digest = visibility::visible_digest_for(conn, reader, scope, window)?;
+        let digest = crate::access::read::visible_digest_for(conn, reader, scope, window)?;
         store(conn, account, scope, cutoff, &digest, oplog::max_seq(conn, scope)?)?;
         if cutoff != FULL {
             touch(conn, account, scope, cutoff)?;
@@ -149,7 +149,7 @@ pub fn digest_at_for(
         }
         None => {
             metrics::get().digests_recomputed.fetch_add(1, Relaxed);
-            Ok((seq, visibility::visible_digest_for(conn, reader, scope, window)?))
+            Ok((seq, crate::access::read::visible_digest_for(conn, reader, scope, window)?))
         }
     }
 }
@@ -371,7 +371,7 @@ pub(crate) fn rechecking(o: &Op) -> bool {
 pub(crate) fn scope_changing(o: &Op) -> bool {
     // A channel create can complete an account override that named the channel before it existed
     // (an offline device's order): the override granted nothing while the channel was unknown
-    // (`perms::refresh_guest` joins `channel_permission` to `channel`), so a connected guest's
+    // (`access::scope::refresh` joins `channel_permission` to `channel`), so a connected guest's
     // scope list has to be recomputed once the channel arrives.
     o.scope.starts_with("space:")
         && (o.kind.starts_with("space.") || matches!(o.kind.as_str(), "channel.set_permission" | "channel.create"))
@@ -429,7 +429,7 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
         everywhere()?
     } else if kind.starts_with("space.") {
         match kind {
-            // Membership: `perms::is_member`, `can_sql`'s role join and the history rule's
+            // Membership: `access::rights::is_member`, `can_sql`'s role join and the history rule's
             // `joined_at` answer for that account only, in this space's items.
             "space.join" | "space.leave" => match named {
                 Some(account) => for_account(account)?,
@@ -558,7 +558,7 @@ pub(crate) fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             continue;
         }
         if !chorus_core::sync::outside_window(o, (window != FULL).then_some(window))
-            && visibility::receives(conn, Reader::capable(&account), o)?
+            && crate::access::read::receives(conn, Reader::capable(&account), o)?
         {
             digest.add(&o.id);
         }
@@ -584,7 +584,7 @@ pub fn verify(conn: &Connection) -> anyhow::Result<usize> {
         .collect::<Result<Vec<_>, _>>()?;
     for (scope, account, actual, at, window) in &rows {
         anyhow::ensure!(*at == oplog::max_seq(conn, scope)?, "stale digest row for {scope}/{account}");
-        let full = visibility::visible_digest_in(conn, account, scope, (*window != FULL).then_some(*window))?;
+        let full = crate::access::read::visible_digest_in(conn, account, scope, (*window != FULL).then_some(*window))?;
         anyhow::ensure!(*actual == full, "cached digest differs for {scope}/{account}: {actual:?} != {full:?}");
     }
     Ok(rows.len())

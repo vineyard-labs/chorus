@@ -273,6 +273,8 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | `relationship.delete` | | LWW-F |
 | `reltype.set` | `{arity, directional, reciprocal, transitive, exclusive, template, priority, ends, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present}` (v2 sparse, IDENTITY §3.2, v1 unchanged) | LWW-F |
 | `reltype.delete` | | LWW-F |
+| `remap.create` | `{effective_at, until_at?, scope, root?, entries, maintainer?, visibility?, note?, companion_ids?}` (IDENTITY §3.2, §4.1; slice I3a): `scope` `full`/`partial`/`local` (`local` needs `root`), 1–500 `entries` of `{id, from, to, mode, past, counts?, handles?}`, `companion_ids` ≤ 5000 op ids. Rules in `identity::lineage::create_problem`; the server adds own members and companions, a full scope naming every live member, one create per id (`remap::refusal`). Step 1 (D-520, §4.11): `visibility` only `{"mode":"private"}`, no `note`. Projected into `remap`, `remap_entry`, `remap_member` (§4.1c) | APP |
+| `remap.reverse` | `{reversed}` (a bool; entity = the remap, its own account's) | LWW by (HLC, id) |
 | `list.set` / `list.delete` / `list.add` / `list.remove` | | LWW-F / SET |
 | `feed.set` / `feed.delete` | `{name, query, visibility}` | LWW-F |
 | `bucket.set` / `bucket.delete` / `bucket.assign` / `bucket.unassign` | | LWW-F / SET |
@@ -549,9 +551,18 @@ CREATE TABLE channel (
   sort_key TEXT,
   special TEXT CHECK (special IS NULL OR special IN ('handover','notes')),  -- D-132 (0025): the channel's role, set at creation
   created_at INTEGER NOT NULL, archived_at INTEGER, deleted_at INTEGER,
-  clocks TEXT NOT NULL DEFAULT '{}'
+  clocks TEXT NOT NULL DEFAULT '{}',
+  -- 0041 (ACCESS.md §4.6): the recorded root of the thread chain and the depth below it (a root channel
+  -- is its own root at 0; NULL = not placed: a parent not arrived, another space, a cycle, deeper than
+  -- 32). Derived from structural ids only (`parent_message_id`, the parent's `channel_id`, kept by a
+  -- purge on the op row, D-463); `access::chain` places it, never a payload
+  root_channel_id TEXT,
+  depth INTEGER
 );
 CREATE INDEX channel_special ON channel(space_id, special) WHERE special IS NOT NULL;
+CREATE INDEX channel_root ON channel(root_channel_id);
+CREATE INDEX op_purged_send_channel ON op(json_extract(payload, '$.channel_id'))  -- 0041: purged sends' kept channel (late fill)
+  WHERE kind IN ('message.send', 'message.forward') AND (json_valid(payload) AND coalesce(json_extract(payload, '$.purged'), 0) = 1);
 
 -- D-132 (0025): who took a handover (`handover.ack`, LWW per (message, member)) and the ticks on
 -- its checklist (`checklist.set`, LWW per (message, item)); derived, rebuilt from the log.
@@ -1009,6 +1020,28 @@ transaction (`keys::applied`), no replay does, and a **restore** expires every p
 restore's check also compares `account.sealed_at`/`needs` with what the log gives
 (`data_locations::DERIVED_COLUMNS`).
 
+### 4.1c Remap records (migration 0042, IDENTITY §3.3, slice I3a)
+
+Three projections of `remap.create` / `remap.reverse` (in `project::DERIVED`, rebuilt from the log;
+`remap::project` is the server's writer, `model::remap_rows` the devices'). Structure only: member
+ids, times, modes. Read only through `chorus_core::identity::lineage::from_rows` (D-443: the
+server's `remap::load` and a device's `lineage::from_projection` hand it the rows; a source scan in
+`tests/access_choke_point.rs` fails on any other reader).
+
+- `remap (id)`: `account_id`; the create's `effective_at`, `until_at`, `scope`, `root_id`,
+  `maintainer_id`, `visibility` (as written, NULL when not given: only us), `companion_ids` (JSON
+  array), `created_at`, `hlc`, `op_id` — NULL until the create arrives, since a reversal may come
+  first; the winning reversal's `reversed_at` (its time, NULL for `reversed: false`),
+  `reversed_hlc`, `reversed_op` (greatest HLC, smallest op id on an equal one, as 0028's pairs).
+- `remap_entry (remap_id, entry_id)`: `position` (its place in the payload), `mode`, `past`,
+  `counts`, `handles`.
+- `remap_member (remap_id, entry_id, side, position)`: `member_id`; `side` `from` or `to`. Index on
+  `member_id`.
+
+The first applied `remap.create` or `remap.reverse` adds `ident2` to `account.needs` (IDENTITY §11.1,
+`accounts::add_need`); a rebuild derives it again. A device that does not state `ident2` is then
+read-only for the account, so the remap screens (I3b, I3c) ship in one deploy with the hosts stating it.
+
 ### 4.2 Front entry JSON
 
 The following is the legacy front shape. D-080's named-front model is under implementation;
@@ -1050,7 +1083,7 @@ the other keys.
 One rule, `chorus-server/src/perms.rs::can_sql` (and `can_space_sql` for the whole-space
 permissions), is spliced into every server path that decides
 what an account may see or do in a space: writes (`perms::write_denied`, from `ingest::accept`),
-sync fan-out and catch-up (`visibility::op_visible_to` and the batched `visible_digest`), the REST
+sync fan-out and catch-up (`crate::access::read::op_visible_to` and the batched `visible_digest`), the REST
 message reads, search, blobs, author cards and notification recipients. Before any of it, a
 write must stay in its own space (`perms::foreign_space`, for everyone including the owner): the
 channel, message or thread parent an op names, and a `channel.create`'s `space_id`, belong to the
@@ -1106,7 +1139,7 @@ account allowed to `invite` (the owner, an admin, or by override) grants the joi
 
 **History before joining** (`history`, D-133): `visibility::visible_message_sql` (and so sync
 fan-out, catch-up and the digest, REST message reads, polls, receipts and author cards) and the
-search view (`search_view`: search hits, context, blobs) also require `visibility::history_sql`: the
+search view (`access::read::CurrentView`, formerly `search_view`: search hits, context, blobs) also require `visibility::history_sql`: the
 message is the account's own, or the account isn't a present member (a guest's channel override
 decides alone), or the server received it (`message.received_at`) at or after the account's
 `space_member.joined_at` — the earliest join received after its latest leave, so a rejoin counts

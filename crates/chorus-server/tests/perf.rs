@@ -186,8 +186,8 @@ fn ingest_and_rebuild_budgets() {
     let acct = new_id(1, [9; 10]);
     let space = new_id(1, [8; 10]);
     c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'perf', 0)", [&acct]).unwrap();
-    ingest::grant(&c, &acct, &format!("account:{acct}")).unwrap();
-    ingest::grant(&c, &acct, &format!("space:{space}")).unwrap();
+    chorus_server::access::scope::grant(&c, &acct, &format!("account:{acct}")).unwrap();
+    chorus_server::access::scope::grant(&c, &acct, &format!("space:{space}")).unwrap();
     let ops = history(total, &acct, &space);
     let s = ingest::Session {
         caps: Vec::new(),
@@ -291,14 +291,14 @@ fn remove_db(path: &std::path::Path) {
     }
 }
 
-/// D-133's history rule joins every visibility check (`visibility::history_sql`): a late joiner's
+/// D-133's history rule joins every visibility check (`chorus_server::access::item::history_sql`): a late joiner's
 /// catch-up digest over a busy shared space must stay inside the reconnect budget (SPEC §9: a
 /// week offline fully synced ≤ 10 s), and a page of messages from before joining must stay quick.
 /// `CHORUS_PERF_MSGS` sets the number of messages (default 100 000).
 #[test]
 #[ignore]
 fn history_rule_budget() {
-    use chorus_server::{api_data::Principal, messages, visibility};
+    use chorus_server::{api_data::Principal, messages};
     let total: i64 = std::env::var("CHORUS_PERF_MSGS").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let mut c = db::open_memory().unwrap();
     db::migrate(&mut c).unwrap();
@@ -336,7 +336,7 @@ fn history_rule_budget() {
         )
         .unwrap();
         let t = Instant::now();
-        let d = visibility::visible_digest(&c, "b", "space:s").unwrap();
+        let d = chorus_server::access::read::visible_digest(&c, "b", "space:s").unwrap();
         let digest = t.elapsed().as_secs_f64();
         let t = Instant::now();
         let page = messages::Page { before: Some(total / 2), ..Default::default() };
@@ -351,7 +351,7 @@ fn history_rule_budget() {
     }
 }
 
-/// Which chat policy path a fan-out world's recipients take (`identity_load::chat_policy_after`).
+/// Which chat policy path a fan-out world's recipients take (`chorus_server::access::identity::chat_policy_after`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Shape {
     /// A shared space, nobody with a `chat_exclude:` pref: every policy is answered from the walk.
@@ -522,7 +522,7 @@ const INGEST_MS_PER_OP: f64 = 1000.0 / 2000.0;
 /// control so the cost depth adds is visible apart from the per-recipient work.
 ///
 /// This is the shared-space case: no recipient has a `chat_exclude:` pref, so every chat policy is
-/// answered from the op's one walk without a resolve (`identity_load::chat_policy_after`, D3 r10).
+/// answered from the op's one walk without a resolve (`chorus_server::access::identity::chat_policy_after`, D3 r10).
 /// A DM and recipients with exclusions still pay one cold resolve each: that is
 /// [`fanout_identity_cache_gap`], the named `identity_cache` gap.
 ///
@@ -531,7 +531,7 @@ const INGEST_MS_PER_OP: f64 = 1000.0 / 2000.0;
 #[test]
 #[ignore]
 fn deep_thread_chain_32_budgets() {
-    use chorus_server::{api_data::Principal, digests, messages, visibility};
+    use chorus_server::{api_data::Principal, digests, messages};
 
     let msgs_at_depth: i64 = std::env::var("CHORUS_PERF_DEEP_MSGS").ok().and_then(|s| s.parse().ok()).unwrap_or(5_000);
     let (c, leaf, sample_ops) = chain_world(32, msgs_at_depth);
@@ -541,7 +541,7 @@ fn deep_thread_chain_32_budgets() {
     let t = Instant::now();
     let mut vis_ok = 0usize;
     for o in &sample_ops {
-        if visibility::op_visible_to(&c, "a1", o).unwrap() {
+        if chorus_server::access::read::op_visible_to(&c, "a1", o).unwrap() {
             vis_ok += 1;
         }
     }
@@ -811,7 +811,6 @@ fn identity_world(shape: Shape) -> common::identity::World {
 /// also contains the op's own work — in this 32-level chain that is 0.6-0.7 ms/op with no identity
 /// data at all (`tests/identity_cache.rs`'s measurement), so it is reported, not gated.
 fn ingest_ms_per_op(w: &mut common::identity::World) -> (f64, f64, f64, f64, u64) {
-    use chorus_server::identity_load;
     let space = w.memo["space"].clone();
     let channel = w.memo["channel"].clone();
     let author = w.memo["author"].clone();
@@ -845,22 +844,22 @@ fn ingest_ms_per_op(w: &mut common::identity::World) -> (f64, f64, f64, f64, u64
         accept(w, 10_000 + n);
     }
     let before = queued(w);
-    let loads = identity_load::loads_on_this_thread();
-    identity_load::reset_cache_stats();
+    let loads = chorus_server::access::identity::loads_on_this_thread();
+    chorus_server::access::identity::reset_cache_stats();
     let t = Instant::now();
     let mut ops = Vec::with_capacity(200);
     for n in 0..200 {
         ops.push(accept(w, 100_000 + n));
     }
     let ingest = t.elapsed().as_secs_f64() * 1000.0 / 200.0;
-    let stats = identity_load::cache_stats();
-    let cold = identity_load::loads_on_this_thread() - loads;
+    let stats = chorus_server::access::identity::cache_stats();
+    let cold = chorus_server::access::identity::loads_on_this_thread() - loads;
     let rings = (queued(w) - before) as f64 / 200.0;
     // the fan-out alone; the accepted ops queued their notifications already, so clear those
     for o in &ops {
         w.c.execute("DELETE FROM notification WHERE source_op_id = ?1", [&o.id]).unwrap();
     }
-    identity_load::reset_cache_stats();
+    chorus_server::access::identity::reset_cache_stats();
     let t = Instant::now();
     for o in &ops {
         chorus_server::activity::on_op(&w.c, o, o.time()).unwrap();

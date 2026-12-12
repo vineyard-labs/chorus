@@ -33,7 +33,7 @@ impl World {
                 params![id, handle],
             )
             .unwrap();
-            ingest::grant(&c, id, &format!("account:{id}")).unwrap();
+            chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
         }
         World { c, alice, mallory, bob, n: Cell::new(10) }
     }
@@ -299,7 +299,7 @@ impl World {
     /// A space owned by `owner`, writable by them.
     fn space(&self, owner: &str) -> String {
         let id = self.id();
-        ingest::grant(&self.c, owner, &format!("space:{id}")).unwrap();
+        chorus_server::access::scope::grant(&self.c, owner, &format!("space:{id}")).unwrap();
         let err =
             self.push_in(owner, &format!("space:{id}"), "space.create", &id, json!({"kind": "shared", "name": "S"}));
         assert_eq!(err, None, "setup: space");
@@ -453,7 +453,7 @@ fn a19_an_edit_or_send_cannot_inject_managed_columns_or_move_a_message() {
     let w = World::new();
     let space = w.space(&w.alice);
     let scope = format!("space:{space}");
-    ingest::grant(&w.c, &w.mallory, &scope).unwrap();
+    chorus_server::access::scope::grant(&w.c, &w.mallory, &scope).unwrap();
     assert_eq!(w.push_in(&w.alice, &scope, "space.join", &space, json!({"account_id": w.mallory})), None);
     let (ch1, ch2) = (w.id(), w.id());
     for ch in [&ch1, &ch2] {
@@ -539,7 +539,7 @@ fn a21_private_asides_and_threads_refuse_foreign_reactions_threads_and_forwards(
     let w = World::new();
     let space = w.space(&w.alice);
     let scope = format!("space:{space}");
-    ingest::grant(&w.c, &w.mallory, &scope).unwrap();
+    chorus_server::access::scope::grant(&w.c, &w.mallory, &scope).unwrap();
     assert_eq!(w.push_in(&w.alice, &scope, "space.join", &space, json!({"account_id": w.mallory})), None);
     let ch = w.id();
     assert_eq!(
@@ -712,7 +712,7 @@ fn a25_a_stranger_who_opts_in_still_gets_no_read_receipts_from_a_space_they_are_
     w.c.execute("INSERT INTO space(id,kind,owner_account_id,created_at) VALUES ('sp','shared',?1,0)", [&w.alice])
         .unwrap();
     w.c.execute("INSERT INTO channel(id,space_id,kind,created_at) VALUES ('ch','sp','text',0)", []).unwrap();
-    ingest::grant(&w.c, &w.alice, "space:sp").unwrap();
+    chorus_server::access::scope::grant(&w.c, &w.alice, "space:sp").unwrap();
     for who in [&w.alice, &w.mallory] {
         let id = w.id();
         assert_eq!(w.push(who, "pref.set", &id, json!({"device": "", "key": "share_reads", "value": true})), None);
@@ -803,7 +803,7 @@ fn a27_a_member_without_invite_brings_no_one_in_and_permissions_gate_sends() {
     assert_eq!(w.push_in(&w.mallory, &scope, "space.set_sharing", &space, json!({"member_names": false})), None);
     let elsewhere = w.space(&w.alice);
     let theirs = format!("space:{elsewhere}");
-    ingest::grant(&w.c, &w.mallory, &theirs).unwrap();
+    chorus_server::access::scope::grant(&w.c, &w.mallory, &theirs).unwrap();
     assert!(w.refused(w.push_in(&w.mallory, &theirs, "space.set_sharing", &elsewhere, json!({"fronts": true}))));
 }
 
@@ -812,7 +812,7 @@ fn a28_history_from_before_joining_stays_unreadable_by_every_path() {
     // D-133: with `history` denied, a member reads only messages the server received since its
     // latest join: not through REST, search, files, catch-up, the digest, reactions, threads, poll
     // tallies or read receipts, and it can't act on them either
-    use chorus_server::{api_data::Principal, messages, oplog, receipts, search, search_view, visibility};
+    use chorus_server::{access::read::CurrentView, api_data::Principal, messages, oplog, receipts, search};
     let w = World::new();
     let space = w.space(&w.alice);
     let scope = format!("space:{space}");
@@ -877,13 +877,13 @@ fn a28_history_from_before_joining_stays_unreadable_by_every_path() {
     let hits = search::messages(&w.c, &p, &q).unwrap().to_string();
     assert!(!hits.contains("secret") && !hits.contains("old thread") && hits.contains("hello after"), "{hits}");
     assert!(search::message_by_id(&w.c, &p, &old).unwrap().is_none());
-    let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+    let mut view = CurrentView::new(&w.c, &p).unwrap();
     assert!(!view.message(&old).unwrap(), "the old message's file would be readable");
     // catch-up and the digest
     let log = oplog::scope_after(&w.c, &scope, 0, 10_000).unwrap();
     let mut digest = chorus_core::sync::Digest::default();
     for o in &log {
-        let shown = visibility::op_visible_to(&w.c, &w.mallory, o).unwrap();
+        let shown = chorus_server::access::read::op_visible_to(&w.c, &w.mallory, o).unwrap();
         if shown {
             digest.add(&o.id);
         }
@@ -891,7 +891,11 @@ fn a28_history_from_before_joining_stays_unreadable_by_every_path() {
         assert!(!(shown && about_old), "catch-up sent {} about the old message", o.kind);
     }
     assert!(log.iter().any(|o| o.kind == "message.poll_tally"), "setup: tallies were published");
-    assert_eq!(visibility::visible_digest(&w.c, &w.mallory, &scope).unwrap(), digest, "the digest disagrees");
+    assert_eq!(
+        chorus_server::access::read::visible_digest(&w.c, &w.mallory, &scope).unwrap(),
+        digest,
+        "the digest disagrees"
+    );
     // acting on it: no reaction, reply, thread or vote
     let rin = w.member(&w.mallory, "Rin", json!({"mode": "server"}));
     let tries = [
@@ -943,7 +947,7 @@ fn a28_history_from_before_joining_stays_unreadable_by_every_path() {
 fn a29_member_names_withheld_in_a_space_reach_no_other_account() {
     // D-133: with "member names on each message" off, other accounts in the space get no name,
     // avatar or card for our members: not in author cards, search, files, notifications or typing
-    use chorus_server::{api_data::Principal, search, spaces};
+    use chorus_server::{api_data::Principal, search};
     let w = World::new();
     let (space, scope, ch) = shared_with_mallory(&w);
     let avatar = "cd".repeat(32);
@@ -961,7 +965,7 @@ fn a29_member_names_withheld_in_a_space_reach_no_other_account() {
     assert_eq!(w.push_in(&w.mallory, &scope, "message.send", &theirs, m), None);
     let ours = w.id();
     let send = json!({"channel_id": ch, "authors": [kai], "text": "violet answer", "entities": [], "reply_to": theirs});
-    let cards = |who: &str| spaces::authors(&w.c, who, &space).unwrap()["members"].to_string();
+    let cards = |who: &str| chorus_server::access::redact::authors(&w.c, who, &space).unwrap()["members"].to_string();
     // on (the default): Mallory sees Kairos
     assert_eq!(w.push_in(&w.alice, &scope, "message.send", &ours, send), None);
     assert!(cards(&w.mallory).contains("Kairos"), "setup: names show by default");
@@ -971,7 +975,10 @@ fn a29_member_names_withheld_in_a_space_reach_no_other_account() {
     assert!(w.push_in(&w.mallory, &scope, "space.set_sharing", &space, bad).is_some(), "a malformed setting went in");
     assert_eq!(w.push_in(&w.alice, &scope, "space.set_sharing", &space, off), None);
     assert!(!cards(&w.mallory).contains("Kairos"), "an author card named a withheld member");
-    assert!(!spaces::author_avatar_visible(&w.c, &w.mallory, &avatar).unwrap(), "the member's avatar stayed readable");
+    assert!(
+        !chorus_server::access::redact::author_avatar_visible(&w.c, &w.mallory, &avatar).unwrap(),
+        "the member's avatar stayed readable"
+    );
     let p = Principal::owner(&w.mallory);
     let q = search::MessageQuery { q: "violet".into(), limit: Some(50), ..Default::default() };
     let hits = search::messages(&w.c, &p, &q).unwrap().to_string();
@@ -1071,7 +1078,7 @@ fn a31_another_account_cannot_take_tick_see_or_be_given_our_handover() {
     let w = World::new();
     let home = w.id();
     let scope = format!("space:{home}");
-    ingest::grant(&w.c, &w.alice, &scope).unwrap();
+    chorus_server::access::scope::grant(&w.c, &w.alice, &scope).unwrap();
     for (kind, entity, p) in [
         ("space.create", home.clone(), json!({"kind": "internal", "name": "Home"})),
         ("space.join", home.clone(), json!({"account_id": w.alice})),
@@ -1117,7 +1124,11 @@ fn a31_another_account_cannot_take_tick_see_or_be_given_our_handover() {
     // name and kind go to anyone with the scope, as for any guest)
     let ops = chorus_server::oplog::scope_after(&w.c, &scope, 0, 1000).unwrap();
     for o in ops.iter().filter(|o| !o.kind.starts_with("space.")) {
-        assert!(!chorus_server::visibility::op_visible_to(&w.c, &w.mallory, o).unwrap(), "{} reached Mallory", o.kind);
+        assert!(
+            !chorus_server::access::read::op_visible_to(&w.c, &w.mallory, o).unwrap(),
+            "{} reached Mallory",
+            o.kind
+        );
     }
 }
 
@@ -1235,7 +1246,7 @@ fn a32_no_root_or_private_key_is_readable_from_the_servers_data() {
 /// holding an envelope (per op, page and digest) and can't push, its own scope or any other.
 #[test]
 fn a37_a_device_without_seal1_receives_no_envelope_and_pushes_nothing() {
-    use chorus_server::visibility::{self, Reader};
+    use chorus_server::access::read::Reader;
     let w = World::new();
     chorus_server::accounts::mark_sealed(&w.c, &w.alice, 1).unwrap();
     let alice = w.alice.clone();
@@ -1264,17 +1275,20 @@ fn a37_a_device_without_seal1_receives_no_envelope_and_pushes_nothing() {
     };
     o.seq = Some(chorus_server::oplog::insert(&w.c, &o, false, true).unwrap());
     let gated = Reader { account: &alice, gated: true };
-    assert!(visibility::receives(&w.c, Reader::capable(&alice), &o).unwrap(), "the capable device gets it");
-    assert!(!visibility::receives(&w.c, gated, &o).unwrap(), "the gated device does not");
+    assert!(
+        chorus_server::access::read::receives(&w.c, Reader::capable(&alice), &o).unwrap(),
+        "the capable device gets it"
+    );
+    assert!(!chorus_server::access::read::receives(&w.c, gated, &o).unwrap(), "the gated device does not");
     let scope = format!("account:{alice}");
-    let full = visibility::visible_digest_in(&w.c, &alice, &scope, None).unwrap();
-    let filtered = visibility::visible_digest_for(&w.c, gated, &scope, None).unwrap();
+    let full = chorus_server::access::read::visible_digest_in(&w.c, &alice, &scope, None).unwrap();
+    let filtered = chorus_server::access::read::visible_digest_for(&w.c, gated, &scope, None).unwrap();
     assert_eq!(full.count, filtered.count + 1, "its digest leaves the envelope out");
     // the World's sessions state no caps: every push is refused, its own scope and a space alike
     let refused = w.push(&alice, "member.create", &w.id(), json!({"name": "plain"})).unwrap();
     assert!(refused.starts_with("upgrade_required"), "{refused}");
     let space = w.id();
-    ingest::grant(&w.c, &alice, &format!("space:{space}")).unwrap();
+    chorus_server::access::scope::grant(&w.c, &alice, &format!("space:{space}")).unwrap();
     let refused = w
         .push_in(&alice, &format!("space:{space}"), "space.create", &space, json!({"kind": "shared", "name": "s"}))
         .unwrap();

@@ -1219,7 +1219,7 @@ pub fn list_for(
 }
 
 /// Whether a delivered notification's source can still be read by its recipient (D-149): the
-/// message (REST read rule, `messages::readable_by`) for chat kinds and a chat poll's nudge, the
+/// message (REST read rule, `access::read::readable_by`) for chat kinds and a chat poll's nudge, the
 /// post (`post_alerts::post_readable`) for post alerts, reply pings and a post poll's nudge.
 /// Kinds without a source (alert requests, export and own-switch notices) always are.
 fn source_available(conn: &Connection, recipient: &str, kind: &str, p: &Value) -> anyhow::Result<bool> {
@@ -1230,7 +1230,7 @@ fn source_available(conn: &Connection, recipient: &str, kind: &str, p: &Value) -
         return Ok(true);
     }
     if let Some(message) = p["message_id"].as_str() {
-        return Ok(crate::messages::readable_by(conn, recipient, message)?);
+        return Ok(crate::access::read::readable_by(conn, recipient, message)?);
     }
     if let Some(post) = p["post_id"].as_str() {
         return crate::post_alerts::post_readable(conn, recipient, post);

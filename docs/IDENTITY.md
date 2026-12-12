@@ -37,7 +37,7 @@ Words used below:
   switched".
 - **Here**: in Body's `access` pool (§1.4): the layers whose members' private chats show. Today
   that is Fronting and Co-conscious, hard-coded (`chat-list.ts` `hereIn`, `ChatOrganize.here`,
-  `search_view::CurrentView::new`); with D-260 its default is the account's fronting layers.
+  `access::read::CurrentView::new`, formerly `search_view`); with D-260 its default is the account's fronting layers.
 - **Fronting layers** (D-260): the layers that count as "fronting", an account setting naming
   layers (pref `identity.fronting_layers`, §3.2), default Fronting and Co-conscious. Member
   counts, the fronting list and the default `chat_alerts` and `access` pools read it (§1.4).
@@ -56,7 +56,7 @@ Checked against the code; each is fixed in the section named.
 1. **"Default as today" for subsystems is not "display only".** D-110 (owner, 2026-11-02) already
    makes a chat that lists a subsystem member everyone's inside it, recursively and never upward:
    the server's D-098 speaker rule and DM pings (`perms::kept_to` → `perms::with_parts`), its
-   current-front search (`search_view::CurrentView::channel`), web `subsystems.ts chatMembers` and
+   current-front search (`access::read::CurrentView::channel_visible`), web `subsystems.ts chatMembers` and
    Android `Subsystems.including`. The plan's Contains template turned on only `side`. Today's
    defaults are `see` and `act` toward the subsystem on and `side` on; of the rest only R05's new
    profile listing is on (§5.6).
@@ -217,7 +217,7 @@ pub struct Moment<'a> {
 
 **Which account state.** The account's own ops, folded. A device builds `Config` from its replica
 projection (`identity::Config::from_projection(&model::Projection, account)`); the server builds
-it from SQL rows (`chorus-server/src/identity_load.rs`) and caches it with `identity_cache`
+it from SQL rows (`chorus-server/src/access/identity.rs`) and caches it with `identity_cache`
 (§3.3; `ACCESS.md` §4.3), keyed by config and presence `(seq, op_id)` watermarks plus the DB-wide
 random 128-bit `server_meta.generation`, as `fronts.rs` caches `front_system_cache`.
 Only structure is read: ids, kinds, flags, layers, times, audiences, shares. No name, note or
@@ -578,8 +578,8 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `perms::kept_answer` | who a D-098 chat is kept to, parts included | stage 4 `ChatPolicy.kept` (lineage-read list, reached back through `see`) | D-098; D-110 recursion, never upward; D-155 DM spaces only; active members only |
 | server `perms::private_chat` | who may speak in a D-098 chat; only an account changes its own listed members | stage 4 `ChatPolicy.speakers` (reached back through `act`, minus exclusions) | the `member_ids` editing rule; refusal text |
 | server `perms::write_denied` | calls `private_chat` outside internal spaces | D-098 restrictions and any applicable `chat_exclude:` rule (D-264, §5.7) | D-155: a shared-space chat still has no speaker list; other accounts unaffected |
-| server `search_view::CurrentView::channel` | current-front search, cards, blob reads | stage 4 `ChatAccess.visible`, using Body's resolved `present[access]`; exclusions hard in D-098 chats and D-264 space chats | never Read as (D-155); malformed membership never unrestricted (UI11b); internal chats' exclusions stay soft |
-| server `search_view::CurrentView::audience`, `selection`, `message_sql`; `search.rs` author filter | message `members` audiences and `from:` | lineage-read audience ids (Current), widened by `see_messages` edges (stage 4 `access::audience`, D-265), matched only against lineage-read recorded front/cocon; author ids use Record at message time; identical mapping before SQL LIMIT and in context/card guards | never `see` or `present` expansion; no cross-account asides; callers `search.rs`, `blobs.rs`, `webhooks.rs` keep the same guard |
+| server `access::read::CurrentView::channel_visible` (formerly `search_view`) | current-front search, cards, blob reads | stage 4 `ChatAccess.visible`, using Body's resolved `present[access]`; exclusions hard in D-098 chats and D-264 space chats | never Read as (D-155); malformed membership never unrestricted (UI11b); internal chats' exclusions stay soft |
+| server `CurrentView::audience` (`access::item`), `selection`, `find_message_sql` (`access::read`); `search.rs` author filter | message `members` audiences and `from:` | lineage-read audience ids (Current), widened by `see_messages` edges (stage 4 `access::audience`, D-265), matched only against lineage-read recorded front/cocon; author ids use Record at message time; identical mapping before SQL LIMIT and in context/card guards | never `see` or `present` expansion; no cross-account asides; callers `search.rs`, `blobs.rs`, `webhooks.rs` keep the same guard |
 | server `activity.rs` (`kept_answer`, `member_rule`, `fronting`) | `member_dm` pings | stage 4 `kept` + stage 3 `present[chat_alerts]` at the message's time, its default the fronting layers (D-260) | D-098 rule defaults; D-147 only what sync would send; D-085 configuration at message time |
 | server `activity.rs` notification queue | title "· for Kai", `reply_as` | first kept member for the title, first kept member who can speak for the reply | D-098 wording |
 | server `activity::mentioned`, `fronting_at` (`@front`) | who `@front` reaches | stage 3 `present[mentions]` at message time | mentions rule (R22.3) |
@@ -599,7 +599,7 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `app/http.rs` front routes, `app/sync.rs` live front SSE; `webhooks.rs` front events; `app/jobs.rs` due jobs | current/front event delivery and scheduled reveals | owner current through `api_data`; jobs release §10.2 snapshots | follower events never contain owner current or unreleased identity revisions |
 | server `activity.rs` `poll_nudge`, `named_front_text`, `own_switch_text`, inline `notify_chat.reply_as_mentioned` branch | poll reminders, own switch text, reply member | lineage/count grouping; held-filtered stage 2 (own display may use `shown`); unique active mapped reply member only if `may_speak`, else no suggested reply | external text uses released cards; server still validates inline replies; `reply_as_mentioned` is a pref branch, not a function |
 | Android `data/Subsystems.kt` `including` | D-110 chat membership | stage 4 through UniFFI | recursion, never upward, active only |
-| Android `data/Subsystems.kt` `groupOf`, `memberOf`, `parts`, `containers`, `wouldLoop`, `groupPayload`, `unlinkedGroups` (D7) | a member's subsystem link, its parts and containers, the Basic loop refusal, the link payload, unlinked groups; `MemberDirectory` and `SubsystemSheet` depend on them | Contains rows (§5.6) with the pref as fallback; `wouldLoop` asks the resolver's composition and Contains graph | D-092 refusal of loops in Basic; the pref fallback and dual write of §3.6 |
+| Android `data/Subsystems.kt` `groupOf`, `holders`, `parts`, `containers`, `wouldLoop`, `linkLoops`, `groupPayload`, `subsystemGroups` (D7, D-521) | a member's subsystem link, its parts and containers, the Basic loop refusal, the link payload, the groups that can be linked; `MemberDirectory` and `SubsystemSheet` depend on them | Contains rows (§5.6) with the pref as fallback; `wouldLoop` asks the resolver's composition and Contains graph | D-092 refusal of loops in Basic; the pref fallback and dual write of §3.6 |
 | Android `data/Subsystems.kt` `expand` (via `ChatPresentation.aligned`) | bubble side | stage 4 `side` | D-102/D-103: anyone inside a speaker that is a subsystem |
 | Android `data/ChatOrganize.kt` `privateVisible`, `shown` | which chats show | stage 4 + the built-in view rule (§9.6) | D-097 Read as; D-098 never by Read as, ignores `hide_private` |
 | Android `data/SearchVisibility.kt` `visible`, `context` (D7) | local search results and context | stage 4 `ChatAccess.visible`; message audiences as `ChatVisibility.memberVisible` with the **space's own kind** | today it applies `memberVisible(…, "internal", …)` in every space; owner default: search matches the chat, so a D-098 or shared-space chat is judged by its kind (a deliberate fix, fixture `contains/` search cases) |
@@ -736,7 +736,9 @@ not the numbers.
 
 **Step 1's two (D-520, D-522).** Step 1 builds two of these first, reserved in the numbers ledger:
 `0042_identity_remap` (slice I3a: `remap`, `remap_entry`, `remap_member` only; the release journal,
-card variant keys and tally cache wait for I3g/I3x) and `0043_identity_relations` (slice D1a: the I1
+card variant keys and tally cache wait for I3g/I3x. As built: `remap_entry.position` keeps the
+payload's entry order, and the reversal's winner is `reversed_hlc`/`reversed_op` beside
+`reversed_at` instead of a `clocks` column, as migration 0028's pairs; DATA_MODEL §4.1c) and `0043_identity_relations` (slice D1a: the I1
 row's relation columns and `relation_end`; `identity_cache` is already 0039). A slice that merges
 second renames its file to follow the integration's highest, as the ledger says.
 
@@ -816,6 +818,12 @@ entry maps a group of members (`from`) onto others (`to`) in one **mode**:
 | `unknown` | in an unknown state, keeping lineage | itself | `keep` | — (shown "unknown since 1 Dec") |
 | `ended` | lineage ended, nobody mapped | nobody | `keep` | `member.archive` (ticked) |
 
+**Swapped members** (D-525, owner: "Ask each time"): a `from` member that is also a `to` of the
+same remap (replaced A→B with B→A) goes on as the other's heir, so the table's `member.archive` does
+not apply by default. The sheet asks "Archive the swapped members?" (default no) whenever the
+preview's `swapped` is not empty; the answer goes back as `Inputs.archive_swapped`, and then they
+are archive companions like any other (§4.11's tick rule).
+
 `past` (per entry, the user's choice in the preview): what records written **before** the remap
 read as. `keep`: their original member. `heirs`: the heirs. `both`: the original and the heirs.
 `counts` (`merged`/`split`) is chosen per converging group (§4.9); `handles` (`keep`/`pass`) per
@@ -883,7 +891,7 @@ rewritten: every reference keeps the id it was written with and is read through 
 | Message-level `members` audiences | yes, the list only | Current | still matched against recorded presence; widened only by `see_messages` edges toward a listed member (D-265), never by `see` or `present`; a list whose members all ended reads as nobody (`Readers::Only([])`), never as unrestricted |
 | Relation ends | yes | Current | an end resolving to nobody makes the row inactive (listed in the preview); never the maintainer |
 | Composition parts | for time and overlap only | Current | attribution and the overlap prompt read heirs (§6.5); a blend's audience and announce operands are its recorded parts, never heirs, as `visibility` and `notify_policy` never move (§6.4); never the maintainer |
-| Group membership (effects: `@group`, Contains parts, chats listing a subsystem) | yes | Current | the preview offers to add heirs to the groups for display and D-126 handle paths (real ops) |
+| Group membership (effects: `@group`, Contains parts, chats listing a subsystem) | yes | Current | for every effect a group's members are its stored members read through lineage, active ones only (§5.3 step 3), so an heir is inside the subsystem without being written into it. The stored membership itself never changes: the preview offers to add heirs to the groups as real ops, for display and D-126 handle paths only |
 | Member lists (`list.*`) and feeds' `from:` | yes | Current | |
 | Sticky speakers (`autoproxy:` `member`/`members`), room speakers | yes | Current | |
 | `notify_member:<id>` rules | yes, as fallback | Current | the heir's own rule wins when set |
@@ -906,8 +914,8 @@ A reference is **dangling** when its Current reading is nobody (an `ended` entry
   instead (`Reason::Maintainer`). Relation ends and composition parts never do: a maintainer must
   not become someone's duality.
 - **Without one:**
-  - an internal members' chat (D-097) with no live listed member stays hidden for us, and Chat info
-    says "Kai is no longer present";
+  - an internal members' chat (D-097) that nobody of ours can see any more, listed or inside a
+    listed subsystem, stays hidden for us, and Chat info says "Kai is no longer present";
   - a D-098 chat whose kept set on our side becomes empty is **closed for us**: hidden, nobody of
     ours may speak (the server refuses), no pings. Its `member_ids` are never edited, because an
     empty list would make it an ordinary DM that the whole system sees (§0.12). Our timeline
@@ -927,8 +935,11 @@ pub struct Preview {
     pub settled: bool,
     pub rounds: Vec<Round>,                 // the whole resolver re-run with the remap, round by round (≤ limit)
     pub members: Vec<MemberChange>,         // per entry: from, to, mode, past (default), will archive / create
+    pub swapped: Vec<String>,               // D-525: from-members that are also a to of this remap, sorted;
+                                            // kept unless the sheet's answer (Inputs.archive_swapped) archives them
     pub gains: Vec<Gain>,                   // heir, what (chat, private chat, relation, list, group effect,
-                                            // notify rule, post-alert subscribers: a count), via which from-id
+                                            // notify rule, post-alert subscribers: a count), via which from-id;
+                                            // for chats, everyone who can see them, through subsystems too (D-110)
     pub losses: Vec<Loss>,                  // what dormant, ended or replaced members stop reaching now
     pub dangling: Vec<Dangling>,            // reference, fate: Maintainer(id) | NoLongerPresent | Inactive (relations)
     pub converging: Vec<Converging>,        // heir, from-ids, open polls: tallies merged vs split; reactions:
@@ -948,6 +959,10 @@ history after `until_at` (messages, reactions, votes, switches: counts per kind 
 what returns to the original member for access then (chats, speakers, relations, groups). The
 screen says it in one line ("After 1 Mar, history written between 1 Dec and 1 Mar still reads
 as Kb; access goes back to Kit") beside the date field (D-270).
+
+The sheet's own answers go back in and it previews again: `Inputs.archive_swapped` (D-525) and
+`Inputs.archive`, the person's archive ticks (member id → bool, each over the default tick), so
+what it shows is what confirming would write (I3b).
 
 The remap screen is built from it and writes nothing until confirmed. If `settled` is false the
 remap is refused with the rounds shown as sentences (owner: "reject, roll back, and inform user,
@@ -1116,7 +1131,9 @@ judged again.
   `id`), which composes (§4.2). The remap list shows every remap in that order, each with Reverse.
 - **A date in the past** is allowed. The preview lists the switches recorded after `effective_at`
   that name a `from` member (a count per member, first and last time) with two choices: **Read
-  them as <heirs>** (default; the fold, §4.2) or **Move them to Trash** (a `front.change {action:
+  them as <heirs>** (default; the fold, §4.2: each switch as `Record` at its own time, seen now, so
+  when another remap also applies a member's switches are listed per set of heirs) or **Move them
+  to Trash** (a `front.change {action:
   retract}` per switch in the remap's batch; restorable with unretract, as §4.10's "apply up to").
   Messages, reactions and votes are never moved: they read through lineage (§4.10).
 - **A device that had not seen the remap** and writes with an old id after it: the op is stored
@@ -1124,11 +1141,19 @@ judged again.
   Wren before the remap reached this device"; several heirs: all of them, marked the same; an
   `ended` member: nobody, and history keeps it as recorded. I2 later holds such front ops
   (`lineage`, §4.10) from its watermark on.
+- **The batch** (I3b; `fixtures/remap_batch/`, the words in `docs/REMAP_SHEET.md`): creates,
+  archives, handle removals, handle additions, group additions, the `remap.create` naming them all
+  in `companion_ids`, then the retractions of switches moved to Trash (not companions). The device
+  checks every op before it adds the first (`Replica::create_batch`), so a refusal there leaves
+  nothing behind; the switches moved are exactly those the preview counted. An account without
+  named fronts writes the legacy `front.retract`. The server judges each op on its own: a remap it
+  refuses afterwards leaves the companions it already took, and *Sync issues* says so.
 - **Companions** are the ordinary ops they are, with today's timing. A `recreated` heir is created
   with audience only us ("Same people can see them" is not offered in step 1: R08, nothing new
   reaches a friend at the remap's real time). Archiving a `from` member who is visible beyond only
   us is unticked by default, with the line "Friends who can see Wren will see Wren archived as soon
-  as you confirm." Passed handles are ordinary `member.set` ops (§4.4).
+  as you confirm." Passed handles are ordinary `member.set` ops (§4.4). A swap's members
+  (`Preview.swapped`) are kept by default and the sheet asks whether to archive them (D-525, §4.1).
 - **A partial remap of a subsystem** is scope `local` with `root` the subsystem member; its entries
   name members inside. When the group is shared (D-521), the preview adds "Also inside San Tiago"
   for each entry whose member another container holds.
@@ -1223,7 +1248,8 @@ At time `at`:
    reserves M alone. M has one subsystem group, while any number of members may contain G (a dual's
    halves share one, §5.4.1); a part may be in many subsystems and a subsystem may itself be a part. Unknown creation seq is tentative until the complete prefix arrives.
    Now expand surviving ends in stored end order, members sorted by id within each group/state,
-   retaining first occurrences; groups use active direct memberships, Contains excludes its own
+   retaining first occurrences; a group gives its direct members read through lineage (Current,
+   §4.4), then the active ones of those; Contains excludes its own
    `from`. Empty expanded ends make the row inactive but do not restart exclusivity selection:
    claims depend on rows, never on group contents, so adding or removing a group member never
    changes which row holds an endpoint (the set-aside row shows in Advanced, and a remap that
@@ -1422,7 +1448,10 @@ value, the words it comes from, and the step that makes it act (§13.1):
   `candidates`), `SubsystemSheet.svelte` (`existing`); Android `data/Subsystems.kt` (`memberOf`,
   `unlinkedGroups`, `groupMembers`), `data/MemberDirectory.kt` (`candidates`), `ui/MemberProfile.kt`
   ("Part of"), `ui/Members.kt` ("in X"), `ui/Switcher.kt` (units), `ui/SubsystemSheet.kt`
-  ("Existing"); core `RelType::contains()` and `expand::exclusivity`.
+  ("Existing"); core `RelType::contains()` and `expand::exclusivity`. Slice C1 made them plural:
+  web `subsystemOwners` and `nameList` ("Foxglove and San Tiago", the members' own order), Android
+  `Subsystems.holders`, `subsystemGroups` and `nameList` (the same words); core `Exclusive` with
+  `RelType::exclusive_valid` (a role only on a directional type) for the v2 type writer.
 
 ### 5.7 Chat exclusions
 
@@ -1471,11 +1500,11 @@ through stages 1–4, natively, from `identity_cache`:
 | `perms::private_chat` (D-098 speaking) | `ChatPolicy.speakers` (`act`, exclusions, lineage) |
 | `perms::write_denied` in a space chat with an explicit exclusion (D-264) | `ChatPolicy.speakers` (exclusions only: no speaker list) |
 | `activity.rs` `member_dm` pings, title, `reply_as` | `ChatPolicy.kept`, `present[chat_alerts]` at the message's time |
-| `search_view::CurrentView` (search, context, cards, blob reads) | `ChatAccess.visible` with resolved present[access] for inclusion, recorded here for exclusions (D-098 chats and D-264 space chats) |
+| `access::read::CurrentView` (search, context, cards, blob reads) | `ChatAccess.visible` with resolved present[access] for inclusion, recorded here for exclusions (D-098 chats and D-264 space chats) |
 | `activity.rs` notifications to our account for a D-264 space chat | none while an excluded member is here (recorded `here`, §5.7) |
 | `notifier` and `space_fronts` | `one_shown_external(r, Surface::Reveal)` per viewer, blend policies, `stuck` |
 | `profiles` (`Viewer`, `members`, `relationships`) | blend audiences, lead halves (`one_shown_external(r, Surface::Directory)`), relations only with every end visible |
-| `search_view::CurrentView::audience` (message `members` audiences) | `access::audience`: lineage, then `see_messages` (D-265); recorded front/cocon match unchanged |
+| `CurrentView::audience` (`access::item`; message `members` audiences) | `access::audience`: lineage, then `see_messages` (D-265); recorded front/cocon match unchanged |
 | `polls::recount` | merged groups |
 | `ingest::foreign_reference`, `fronts::write_denied` | ends, parts, remap members, exclusions, layer links are own |
 
@@ -2748,7 +2777,7 @@ presence, locks, mixed following and batch-clash cases to that same bench. Measu
 queries after a switch, not 400 account resolves. Full cold resolve ≤ 10 ms, warm presence-only
 resolve ≤ 2 ms, warm may_speak ≤ 0.2 ms, wasm ≤ 3× native. These targets do not replace SPEC §9:
 server ingestion ≥ 2000 ops/s, local send ≤ 50 ms, cross-device switch ≤ 1 s p95, widget ≤ 150 ms,
-member search ≤ 16 ms, opening script ≤ 300 KB gz and async wasm ≤ 500 KB gz. Include ledger and
+member search ≤ 16 ms, opening script ≤ 300 KB gz and async wasm ≤ 560 KB gz (D-524). Include ledger and
 release-journal updates in the end-to-end measurements. Prefix replay uses checkpoints indexed
 by seq and per-device high watermarks; history corrections may rebuild affected suffixes, while
 normal hot paths may not refold the account per channel. If a required budget fails, optimize
@@ -2810,7 +2839,7 @@ type's effects act in this build. `expand::live_rows` is its only caller, and a 
 fails if other code filters relation rows by type for effects. Step 1: Contains acts with every
 effect (I1's behaviour); every other type acts only with `one_shown` in the `fronts` and `lists`
 scopes, on devices. Step 2 widens it slice by slice. The server's loader keeps loading no
-non-Contains row until step 2 (`identity_load.rs`'s source table says so).
+non-Contains row until step 2 (`access/identity.rs`'s source table says so).
 
 **Left for step 2:** immediate heir access through lineage (I3f, Q73), the Dual's `see`, `act`, `side`, `present` and `others` scope; exclusions
 (§5.7); per-subsystem switches and Contains rows beyond the legacy link (I1's `ident1` work); held

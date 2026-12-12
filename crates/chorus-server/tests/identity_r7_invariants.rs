@@ -11,8 +11,8 @@ use chorus_core::op::Op;
 use chorus_core::sync::Digest;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::{
-    api_data::Principal, digests, identity_load, ingest, messages, oplog, perms, push, receipts, reconcile,
-    search_view, visibility,
+    access::read::CurrentView, api_data::Principal, digests, ingest, messages, oplog, perms, push, receipts, reconcile,
+    visibility,
 };
 use common::identity::{NOW, World};
 use serde_json::{Value, json};
@@ -199,7 +199,7 @@ fn group_a_op_subject_matrix() {
     //    with `entity_id` pointing at a hidden message (secret channel OR private aside) and
     //    `payload.message_id = pub_msg` must NOT leak to Bob via `op_visible_to`, backfill,
     //    reference digest, or cached/incremental digest.
-    let baseline_ref = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
+    let baseline_ref = chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap();
     let baseline_cached = digests::digest_in(&w.c, &bob, &scope, None).unwrap();
     assert_eq!(baseline_cached, baseline_ref);
 
@@ -225,18 +225,18 @@ fn group_a_op_subject_matrix() {
             chorus_server::project::after_insert(&w.c, &op).unwrap();
 
             assert!(
-                !visibility::op_visible_to(&w.c, &bob, &op).unwrap(),
+                !chorus_server::access::read::op_visible_to(&w.c, &bob, &op).unwrap(),
                 "historical {kind} on {label} with payload.message_id=pub_msg must stay hidden from Bob"
             );
             assert!(
-                visibility::op_visible_to(&w.c, &alice, &op).unwrap(),
+                chorus_server::access::read::op_visible_to(&w.c, &alice, &op).unwrap(),
                 "control: Alice still sees her own historical {kind}"
             );
         }
     }
 
     // Both digest paths for Bob must stay identical to the baseline (zero contribution from hidden ops).
-    let after_ref = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
+    let after_ref = chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap();
     let after_cached = digests::digest_in(&w.c, &bob, &scope, None).unwrap();
     assert_eq!(
         after_ref, baseline_ref,
@@ -248,10 +248,14 @@ fn group_a_op_subject_matrix() {
     let late_id = w.id();
     let late_send =
         w.op(&alice, "message.send", &scope, &late_id, json!({"channel_id": open, "authors": [kai], "text": "hi"}));
-    let backfilled = visibility::backfill_for_public_send(&w.c, &late_send).unwrap();
+    let backfilled = chorus_server::access::read::backfill_for_public_send(&w.c, &late_send).unwrap();
     for b in backfilled {
         if b.entity() == Some(secret_msg.as_str()) || b.entity() == Some(aside_poll.as_str()) {
-            assert!(!visibility::op_visible_to(&w.c, &bob, &b).unwrap(), "backfill leaked hidden op {}", b.kind);
+            assert!(
+                !chorus_server::access::read::op_visible_to(&w.c, &bob, &b).unwrap(),
+                "backfill leaked hidden op {}",
+                b.kind
+            );
         }
     }
 
@@ -263,15 +267,18 @@ fn group_a_op_subject_matrix() {
         &pub_msg,
         json!({"message_id": pub_msg, "text": "public edited", "entities": []}),
     );
-    assert!(visibility::op_visible_to(&w.c, &bob, &control_edit).unwrap(), "control: matching edit on pub_msg visible");
+    assert!(
+        chorus_server::access::read::op_visible_to(&w.c, &bob, &control_edit).unwrap(),
+        "control: matching edit on pub_msg visible"
+    );
     let mut expected_control = Digest::default();
     let all_ops = oplog::scope_after(&w.c, &scope, 0, 1000).unwrap();
     for o in &all_ops {
-        if visibility::op_visible_to(&w.c, &bob, o).unwrap() {
+        if chorus_server::access::read::op_visible_to(&w.c, &bob, o).unwrap() {
             expected_control.add(&o.id);
         }
     }
-    assert_eq!(visibility::visible_digest(&w.c, &bob, &scope).unwrap(), expected_control);
+    assert_eq!(chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap(), expected_control);
     assert_eq!(digests::digest_in(&w.c, &bob, &scope, None).unwrap(), expected_control);
     let _ = (NOW, pat, new_id);
 }
@@ -390,23 +397,23 @@ fn group_b_ancestor_walk_matrix() {
 
         // 1. Sync visibility
         assert_eq!(
-            visibility::op_visible_to(&w.c, &bob, &m3_op).unwrap(),
+            chorus_server::access::read::op_visible_to(&w.c, &bob, &m3_op).unwrap(),
             expect,
             "{case}: sync visibility of M3 send"
         );
         assert_eq!(
-            visibility::op_visible_to(&w.c, &bob, &m3_edit).unwrap(),
+            chorus_server::access::read::op_visible_to(&w.c, &bob, &m3_edit).unwrap(),
             expect,
             "{case}: sync visibility of M3 edit"
         );
         assert_eq!(
-            visibility::op_visible_to(&w.c, &bob, &t3_op).unwrap(),
+            chorus_server::access::read::op_visible_to(&w.c, &bob, &t3_op).unwrap(),
             expect,
             "{case}: sync visibility of T3 channel.create"
         );
 
         // 2. Both digest paths agree and match visibility
-        let ref_digest = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
+        let ref_digest = chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap();
         let cached_digest = digests::digest_in(&w.c, &bob, &scope, None).unwrap();
         assert_eq!(cached_digest, ref_digest, "{case}: cached digest matches reference");
 
@@ -505,7 +512,7 @@ fn group_b_ancestor_walk_matrix() {
         assert_eq!(reads.is_some(), expect, "{case}: GET /channels/{{T3}}/reads");
 
         // 8. Search CurrentView
-        let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+        let mut view = CurrentView::new(&w.c, &bob_p).unwrap();
         assert_eq!(view.channel_visible(&t3).unwrap(), expect, "{case}: search CurrentView channel_visible");
         assert_eq!(view.message(&m3_id).unwrap(), expect, "{case}: search CurrentView message");
     }
@@ -529,10 +536,10 @@ fn group_b_ancestor_walk_matrix() {
         cur_msg = w.say(&alice, &space, &cur_ch, &[&kai], &format!("hop {depth}"));
     }
     let bob_p = Principal::owner(&bob);
-    assert!(perms::can(&w.c, &bob, &cur_ch, "view").unwrap(), "32-hop thread keeps view");
-    assert!(perms::can(&w.c, &bob, &cur_ch, "send").unwrap(), "32-hop thread keeps send");
+    assert!(chorus_server::access::rights::can(&w.c, &bob, &cur_ch, "view").unwrap(), "32-hop thread keeps view");
+    assert!(chorus_server::access::rights::can(&w.c, &bob, &cur_ch, "send").unwrap(), "32-hop thread keeps send");
     assert!(messages::one(&w.c, &bob_p, &cur_msg).unwrap().is_some(), "32-hop message readable via REST");
-    let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+    let mut view = CurrentView::new(&w.c, &bob_p).unwrap();
     assert!(view.message(&cur_msg).unwrap(), "32-hop message readable via search");
     // Bob can send at depth 32
     let reply_id = w.id();
@@ -556,9 +563,12 @@ fn group_b_ancestor_walk_matrix() {
         &root,
         json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
     );
-    assert!(!perms::can(&w.c, &bob, &cur_ch, "view").unwrap(), "32-hop thread inherits root denial");
+    assert!(
+        !chorus_server::access::rights::can(&w.c, &bob, &cur_ch, "view").unwrap(),
+        "32-hop thread inherits root denial"
+    );
     assert!(messages::one(&w.c, &bob_p, &cur_msg).unwrap().is_none(), "32-hop message hidden after root denial");
-    let mut view2 = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+    let mut view2 = CurrentView::new(&w.c, &bob_p).unwrap();
     assert!(!view2.message(&cur_msg).unwrap(), "32-hop search hidden after root denial");
 }
 
@@ -970,7 +980,7 @@ fn a_distinct_repeat_send_cannot_change_an_existing_message() {
     assert_eq!(notifs_bob, 0, "repeat send on aside must queue 0 notifications for Bob");
     assert_eq!(
         digests::digest_in(&w.c, &bob, &scope, None).unwrap(),
-        visibility::visible_digest(&w.c, &bob, &scope).unwrap()
+        chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap()
     );
 }
 
@@ -1674,7 +1684,7 @@ fn an_early_pin_or_delete_does_not_make_a_held_message_look_erased() {
 
 /// Hydrogen 5: an owner's out-of-order `reaction.add` carrying `entity_id: None` and only
 /// `payload.target_id = M1` (`target_type: "message"`) must be returned by
-/// `visibility::backfill_for_public_send` when `M1`'s public `message.send` arrives.
+/// `chorus_server::access::read::backfill_for_public_send` when `M1`'s public `message.send` arrives.
 #[test]
 fn backfill_includes_earlier_owner_reaction_keyed_only_by_target_id() {
     let mut w = World::new();
@@ -1699,7 +1709,7 @@ fn backfill_includes_earlier_owner_reaction_keyed_only_by_target_id() {
     );
     // a live early reaction is held (ACCESS.md §2.3); a restore replays one ahead of its message
     let react_op = replay(&w.c, &alice, react, t1).op;
-    assert!(!visibility::op_visible_to(&w.c, &bob, &react_op).unwrap(), "hidden before M1 arrives");
+    assert!(!chorus_server::access::read::op_visible_to(&w.c, &bob, &react_op).unwrap(), "hidden before M1 arrives");
 
     let t2 = w.at();
     let send = make_op(
@@ -1713,8 +1723,8 @@ fn backfill_includes_earlier_owner_reaction_keyed_only_by_target_id() {
     );
     let send_op = ingest::accept(&w.c, &session(&alice, t2), send, t2, false).unwrap().1.unwrap().op;
 
-    assert!(visibility::op_visible_to(&w.c, &bob, &react_op).unwrap(), "visible once M1 arrives");
-    let backfilled = visibility::backfill_for_public_send(&w.c, &send_op).unwrap();
+    assert!(chorus_server::access::read::op_visible_to(&w.c, &bob, &react_op).unwrap(), "visible once M1 arrives");
+    let backfilled = chorus_server::access::read::backfill_for_public_send(&w.c, &send_op).unwrap();
     assert!(
         backfilled.iter().any(|op| op.id == react_op.id),
         "backfill_for_public_send must include earlier owner reaction keyed only by target_id"
@@ -1824,7 +1834,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         let at = w.at();
         for ch in [&t1, &t2] {
             for acct in [&a, &b] {
-                let pol = identity_load::chat_policy(&w.c, acct, at, ch).unwrap();
+                let pol = chorus_server::access::identity::policy(&w.c, acct, ch, at).unwrap();
                 assert_ne!(pol.kept, perms::Kept::Closed, "is_dm={is_dm}: kept stays open on soft-deleted parent");
                 assert_ne!(
                     pol.speakers,
@@ -1834,8 +1844,8 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
             }
             if !is_dm {
                 assert_eq!(
-                    identity_load::chat_policy(&w.c, &b, at, ch).unwrap(),
-                    identity_load::resolved(&w.c, &b, at, ch).unwrap(),
+                    chorus_server::access::identity::policy(&w.c, &b, ch, at).unwrap(),
+                    chorus_server::access::identity::resolved(&w.c, &b, at, ch).unwrap(),
                     "the shortcut must treat a soft-deleted parent as the full resolve does (open)"
                 );
             }
@@ -1844,7 +1854,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         // Search finds messages in T1 and T2 under soft-deleted M0, while M0 itself is hidden
         for acct in [&a, &b] {
             let p = Principal::owner(acct);
-            let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+            let mut view = CurrentView::new(&w.c, &p).unwrap();
             assert!(!view.message(&m0).unwrap(), "is_dm={is_dm}: soft-deleted M0 itself stays hidden in search");
             assert!(view.message(&m1).unwrap(), "is_dm={is_dm}: M1 in T1 under soft-deleted M0 must be searchable");
             assert!(view.message(&m2_b).unwrap(), "is_dm={is_dm}: M2 in T2 under soft-deleted M0 must be searchable");
@@ -1863,7 +1873,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
             );
             assert_eq!(ccode, "unknown_parent", "denied viewer still holds on open thread");
             let pc = Principal::owner(c);
-            let mut view_c = search_view::CurrentView::new(&w.c, &pc).unwrap();
+            let mut view_c = CurrentView::new(&w.c, &pc).unwrap();
             assert!(!view_c.message(&m2_b).unwrap(), "denied viewer cannot search T2 under soft-deleted M0");
         }
 
@@ -1939,7 +1949,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         let at2 = w.at();
         for ch in [&t1, &t2] {
             for acct in [&a, &b] {
-                let pol = identity_load::chat_policy(&w.c, acct, at2, ch).unwrap();
+                let pol = chorus_server::access::identity::policy(&w.c, acct, ch, at2).unwrap();
                 assert_eq!(pol.kept, perms::Kept::Closed, "is_dm={is_dm}: kept closed on erased parent");
                 assert_eq!(
                     pol.speakers,
@@ -1949,15 +1959,15 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
             }
             if !is_dm {
                 assert_eq!(
-                    identity_load::chat_policy(&w.c, &b, at2, ch).unwrap(),
-                    identity_load::resolved(&w.c, &b, at2, ch).unwrap(),
+                    chorus_server::access::identity::policy(&w.c, &b, ch, at2).unwrap(),
+                    chorus_server::access::identity::resolved(&w.c, &b, at2, ch).unwrap(),
                     "the shortcut must treat an erased parent as the full resolve does (closed)"
                 );
             }
         }
         for acct in [&a, &b] {
             let p = Principal::owner(acct);
-            let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+            let mut view = CurrentView::new(&w.c, &p).unwrap();
             assert!(!view.message(&m1).unwrap(), "is_dm={is_dm}: erased M0 hides T1 in search");
             assert!(!view.message(&m2_b).unwrap(), "is_dm={is_dm}: erased M0 hides T2 in search");
         }
@@ -1995,7 +2005,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         let t2 = w.channel(&alice, &space, "thread", "t2", json!({"parent_message_id": m1}));
         let _m2 = w.say(&alice, &space, &t2, &[&kai], "m2 nested under aside");
 
-        let fresh = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
+        let fresh = chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap();
         let max_seq = oplog::max_seq(&w.c, &scope).unwrap();
 
         // Simulate a pre-upgrade DB: stale `scope_digest` row at current `max_seq` + missing/old rule version

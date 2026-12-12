@@ -1,0 +1,92 @@
+{
+  "description": "A remap inside one subsystem (IDENTITY §4.7, D-521).",
+  "cases": [
+    {
+      "name": "inside a subsystem two members share",
+      "why": "D-521: the root is the one picked; the other holder is the preview's note, not the payload's",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "local", "root": "fox", "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["kai"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "kai", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {},
+        "inside": ["kai", "moss"]
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.archive", "scope": "account:acct", "entity_id": "kai", "payload": {}},
+          {"id": "op-2", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "local", "entries": [{"id": "e1", "from": ["kai"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": ["op-1"], "root": "fox"}}
+        ]
+      }
+    },
+    {
+      "name": "inside a subsystem, created again and dated",
+      "why": "local with a new member, an end, and two changes",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "local", "root": "fox", "effective_at": 1764547200000, "until_at": 1764547200500, "entries": [{"id": "e1", "from": ["kai"], "to": ["kai2"], "mode": "recreated", "past": "heirs", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["moss"], "to": [], "mode": "dormant", "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": [{"id": "kai2", "name": "Kai"}]},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [], "create": ["kai2"]}, {"entry": "e2", "archive": [{"member": "moss", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {},
+        "inside": ["kai", "moss"]
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.create", "scope": "account:acct", "entity_id": "kai2", "payload": {"name": "Kai", "color": "#C0694E", "visibility": {"mode": "private"}}},
+          {"id": "op-2", "kind": "member.archive", "scope": "account:acct", "entity_id": "moss", "payload": {}},
+          {"id": "op-3", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "local", "entries": [{"id": "e1", "from": ["kai"], "to": ["kai2"], "mode": "recreated", "past": "heirs", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["moss"], "to": [], "mode": "dormant", "past": "keep", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": ["op-1", "op-2"], "until_at": 1764547200500, "root": "fox"}}
+        ]
+      }
+    },
+    {
+      "name": "someone who is not inside",
+      "why": "§4.7: a local remap changes members inside the root",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "local", "root": "fox", "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {},
+        "inside": ["kai", "moss"]
+      },
+      "expect": {
+        "error": "Wren isn't inside Foxglove."
+      }
+    },
+    {
+      "name": "no subsystem picked",
+      "why": "a local remap names its root",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "local", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["kai"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {},
+        "inside": []
+      },
+      "expect": {
+        "error": "Pick a subsystem."
+      }
+    }
+  ]
+}

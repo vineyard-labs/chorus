@@ -255,7 +255,7 @@ pub fn redeem(
             params![id, kind, (!handle.is_empty()).then_some(&handle), a.display_name, first, now],
         )?;
         let acct_scope = format!("account:{id}");
-        ingest::grant(&tx, &id, &acct_scope)?;
+        crate::access::scope::grant(&tx, &id, &acct_scope)?;
         if !handle.is_empty() {
             // so its devices know it offline: it ends every member's default handle (D-126)
             ingest::server_op(&tx, &id, "account.set", &acct_scope, Some(&id), json!({"handle": handle}), now)?;
@@ -265,7 +265,7 @@ pub fn redeem(
             // devices receive it through sync.
             let space = id::new_id(now as u64, rand::random());
             let space_scope = format!("space:{space}");
-            ingest::grant(&tx, &id, &space_scope)?;
+            crate::access::scope::grant(&tx, &id, &space_scope)?;
             ingest::server_op(
                 &tx,
                 &id,
@@ -564,7 +564,7 @@ pub(crate) mod tests {
         let old = id::new_id(now as u64, [4; 10]);
         c.execute("INSERT INTO account (id, kind, handle, created_at) VALUES (?1, 'person', 'sam', 0)", [&old])
             .unwrap();
-        ingest::grant(&c, &old, &format!("account:{old}")).unwrap();
+        crate::access::scope::grant(&c, &old, &format!("account:{old}")).unwrap();
         assert_eq!(backfill_self_members(&c, now).unwrap(), 1);
         assert_eq!(backfill_self_members(&c, now).unwrap(), 0);
         let name: String =

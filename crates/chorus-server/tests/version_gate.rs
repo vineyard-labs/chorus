@@ -17,7 +17,7 @@ use chorus_core::id::new_id;
 use chorus_core::op::Op;
 use chorus_core::sync::{AckResult, ClientEngine, ClockReading, Frame, MemStore, read_only_value};
 use chorus_core::time::TimeSource;
-use chorus_server::visibility::{self, Reader};
+use chorus_server::access::read::Reader;
 use chorus_server::{accounts, app, auth, config::Config, db, digests, metrics::Class, oplog};
 use futures_util::{SinkExt, StreamExt};
 use p256::pkcs8::EncodePublicKey;
@@ -262,7 +262,7 @@ async fn a_device_below_its_sealed_accounts_gate_reads_no_envelope_and_writes_no
     {
         // as `POST /spaces` does before the device's create arrives
         let conn = s.state.db.write(Class::Other);
-        chorus_server::ingest::grant(&conn, &account, &space_scope).unwrap();
+        chorus_server::access::scope::grant(&conn, &account, &space_scope).unwrap();
     }
     let r = push(
         &mut capable,
@@ -310,11 +310,16 @@ async fn a_device_below_its_sealed_accounts_gate_reads_no_envelope_and_writes_no
     {
         let conn = s.state.db.read(Class::Other);
         for (scope, digest) in &old.caught {
-            let gated =
-                visibility::visible_digest_for(&conn, Reader { account: &account, gated: true }, scope, None).unwrap();
+            let gated = chorus_server::access::read::visible_digest_for(
+                &conn,
+                Reader { account: &account, gated: true },
+                scope,
+                None,
+            )
+            .unwrap();
             assert_eq!(*digest, gated, "{scope}: the gated digest is its own filtered view (no repair loop)");
             if *scope == acct_scope || *scope == space_scope {
-                let full = visibility::visible_digest_in(&conn, &account, scope, None).unwrap();
+                let full = chorus_server::access::read::visible_digest_in(&conn, &account, scope, None).unwrap();
                 assert_ne!(*digest, full, "{scope}: the envelope is left out");
             }
         }
@@ -338,9 +343,13 @@ async fn a_device_below_its_sealed_accounts_gate_reads_no_envelope_and_writes_no
     };
     {
         let conn = s.state.db.read(Class::Other);
-        let gated =
-            visibility::visible_digest_for(&conn, Reader { account: &account, gated: true }, &space_scope, None)
-                .unwrap();
+        let gated = chorus_server::access::read::visible_digest_for(
+            &conn,
+            Reader { account: &account, gated: true },
+            &space_scope,
+            None,
+        )
+        .unwrap();
         assert_eq!(rechecked, gated, "the recheck's digest is the gated view");
     }
 
@@ -484,8 +493,13 @@ fn measure_a_gated_hello_digest() {
         let plain = oplog::digest(&conn, &scope).unwrap();
         let capable_ms = t.elapsed().as_secs_f64() * 1e3;
         let t = std::time::Instant::now();
-        let gated =
-            visibility::visible_digest_for(&conn, Reader { account: &account, gated: true }, &scope, None).unwrap();
+        let gated = chorus_server::access::read::visible_digest_for(
+            &conn,
+            Reader { account: &account, gated: true },
+            &scope,
+            None,
+        )
+        .unwrap();
         let gated_ms = t.elapsed().as_secs_f64() * 1e3;
         assert_eq!(plain.count - gated.count, n.div_ceil(100) as u64);
         println!(

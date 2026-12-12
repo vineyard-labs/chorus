@@ -154,7 +154,7 @@ fn seed(conn: &Connection, now: i64) -> World {
             params![auth::hash(&format!("{handle}-session")), format!("dev-{handle}"), now, now + 86_400_000],
         )
         .unwrap();
-        ingest::grant(conn, who, &format!("account:{who}")).unwrap();
+        chorus_server::access::scope::grant(conn, who, &format!("account:{who}")).unwrap();
     }
     for scope in SCOPES {
         conn.execute(
@@ -187,7 +187,7 @@ fn seed(conn: &Connection, now: i64) -> World {
         let (space, chan, member, group, msg, post) =
             (id(base), id(base + 1), id(base + 2), id(base + 3), id(base + 4), id(base + 5));
         let scope = format!("space:{space}");
-        ingest::grant(conn, who, &scope).unwrap();
+        chorus_server::access::scope::grant(conn, who, &scope).unwrap();
         op(who, "space.create", &scope, &space, json!({"kind": "internal", "name": format!("{tag}-space")}));
         op(who, "space.join", &scope, &space, json!({"account_id": who}));
         op(

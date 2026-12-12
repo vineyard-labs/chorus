@@ -8,8 +8,12 @@ pub enum Acting {
     Display,
 }
 
+pub(super) fn is_contains(id: &str, account: &str) -> bool {
+    id == CONTAINS_RELTYPE || id == contains_type_id(account)
+}
+
 pub fn acting(ty: &RelType, account: &str) -> Acting {
-    if ty.id == CONTAINS_RELTYPE || ty.id == contains_type_id(account) { Acting::All } else { Acting::Display }
+    if is_contains(&ty.id, account) { Acting::All } else { Acting::Display }
 }
 
 pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
@@ -91,7 +95,8 @@ pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
             let role = |r| ends.iter().any(|e| e.role == r);
             if !(2..=32).contains(&ends.len())
                 || ends.iter().any(|e| e.id.is_empty() || e.kind == EndKind::State)
-                || ends.iter().map(|e| (e.kind, &e.id)).collect::<BTreeSet<_>>().len() != ends.len()
+                || // At most 32 ends. Compare in place without allocating an index.
+                ends.iter().enumerate().any(|(i,e)|ends[..i].iter().any(|p|p.kind==e.kind && p.id==e.id))
                 || if role(EndRole::Peer) {
                     role(EndRole::From) || role(EndRole::To)
                 } else {
@@ -112,10 +117,14 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
     let rows = |table: &str| {
         projection["rows"][table].as_object().into_iter().flatten().filter_map(|(id, row)| {
             let f = &row["fields"];
-            (row["exists"] == true && f["created_by_account_id"].as_str().is_none_or(|a| a == account))
-                .then_some((id, f))
+            (row["exists"] == true
+                && ["account_id", "created_by_account_id"]
+                    .iter()
+                    .all(|k| f[k].as_str().is_none_or(|a| a.is_empty() || a == account)))
+            .then_some((id, f))
         })
     };
+    cfg.lineage = lineage::from_device(projection, account);
     for (id, f) in rows("member") {
         cfg.members.insert(
             id.clone(),
@@ -123,7 +132,7 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
                 id: id.clone(),
                 archived: !f["archived_at"].is_null(),
                 deleted: !f["deleted_at"].is_null(),
-                is_self: f["is_self"] == true,
+                is_self: f["is_self"] == true || f["is_self"] == 1,
                 visibility: f["visibility"].clone(),
                 notify_policy: serde_json::from_value(f["notify_policy"].clone()).unwrap_or_default(),
                 ..Member::default()
@@ -135,8 +144,8 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
             id.clone(),
             Group {
                 id: id.clone(),
-                kind: if f["kind"] == "subsystem" { GroupKind::Subsystem } else { GroupKind::Group },
-                parent: f["effective_parent_id"].as_str().map(str::to_owned),
+                kind: if f["kind"] == "group" { GroupKind::Group } else { GroupKind::Subsystem },
+                parent: f["effective_parent_id"].as_str().or_else(|| f["parent_id"].as_str()).map(str::to_owned),
                 deleted: !f["deleted_at"].is_null(),
                 visibility: f["visibility"].clone(),
                 members: Vec::new(),
@@ -154,22 +163,25 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
         }
     }
     let prefix = format!("{account}||");
-    for (id, f) in rows("pref") {
-        let Some(key) = id.strip_prefix(&prefix) else { continue };
-        let v = &f["value"];
-        match key {
-            "identity.limit" => cfg.limit = v.as_u64().map_or(DEFAULT_LIMIT, |n| n.clamp(1, 32) as u8),
-            "identity.fronting_layers" => {
-                cfg.prefs.fronting_layers = serde_json::from_value(v.clone()).unwrap_or_default()
-            }
-            "chat.hide_private" => cfg.prefs.hide_private = v != false,
-            _ => {
-                if let Some(m) = key.strip_prefix("member_subsystem:") {
-                    cfg.prefs
-                        .member_subsystem
-                        .insert(m.into(), (v.as_str().map(str::to_owned), Hlc::default(), String::new()));
-                } else if let Some(c) = key.strip_prefix("chat_exclude:") {
-                    cfg.prefs.chat_exclude.insert(c.into(), serde_json::from_value(v.clone()).unwrap_or_default());
+    // Unacknowledged account prefs (empty author) override stamped values.
+    for prefix in [prefix.as_str(), "||"] {
+        for (id, f) in rows("pref") {
+            let Some(key) = id.strip_prefix(prefix) else { continue };
+            let v = &f["value"];
+            match key {
+                "identity.limit" => cfg.limit = v.as_u64().map_or(DEFAULT_LIMIT, |n| n.clamp(1, 32) as u8),
+                "identity.fronting_layers" => {
+                    cfg.prefs.fronting_layers = serde_json::from_value(v.clone()).unwrap_or_default()
+                }
+                "chat.hide_private" => cfg.prefs.hide_private = v != false,
+                _ => {
+                    if let Some(m) = key.strip_prefix("member_subsystem:") {
+                        cfg.prefs
+                            .member_subsystem
+                            .insert(m.into(), (v.as_str().map(str::to_owned), Hlc::default(), String::new()));
+                    } else if let Some(c) = key.strip_prefix("chat_exclude:") {
+                        cfg.prefs.chat_exclude.insert(c.into(), serde_json::from_value(v.clone()).unwrap_or_default());
+                    }
                 }
             }
         }
@@ -181,10 +193,29 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
             data["deleted"] = Value::from(!f["deleted_at"].is_null());
             data["effects"] = f.clone();
             if table == "relationship_type" {
+                let symmetric = f["is_symmetric"] == true || f["is_symmetric"] == 1;
+                data["is_symmetric"] = Value::Bool(symmetric);
+                if f["directional"].is_null() {
+                    data["directional"] = Value::Bool(!symmetric);
+                }
                 if let Ok(ty) = serde_json::from_value(data) {
                     cfg.types.insert(id.clone(), ty);
                 }
-            } else if let Ok(row) = serde_json::from_value(data) {
+            } else if let Ok(mut row) = serde_json::from_value::<Relation>(data) {
+                if row.ends.is_empty() {
+                    let (Some(from), Some(to)) = (f["from_member_id"].as_str(), f["to_id"].as_str()) else { continue };
+                    if f["to_kind"] != "member" || !cfg.members.contains_key(from) || !cfg.members.contains_key(to) {
+                        continue;
+                    }
+                    let same = cfg.types.get(&row.type_id).is_some_and(|t| t.is_symmetric);
+                    for (id, role) in [(from, EndRole::From), (to, EndRole::To)] {
+                        row.ends.push(End {
+                            id: id.into(),
+                            kind: EndKind::Member,
+                            role: if same { EndRole::Peer } else { role },
+                        });
+                    }
+                }
                 cfg.relations.push(row);
             }
         }
@@ -195,13 +226,20 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
 pub fn identity_shown(projection: &Value, account: &str, at: i64) -> expand::Hidden {
     let cfg = device_config(projection, account);
     let resolved = &projection["front_systems"][account]["resolved"];
-    let fronts = if resolved.is_object() {
-        serde_json::from_value(resolved.clone()).unwrap_or_default()
+    let mut fronts = Vec::new();
+    if let Some(named) = resolved.as_object() {
+        for (id, front) in named {
+            if front["deleted"] != true {
+                let entries: Vec<crate::front_system::Presence> =
+                    serde_json::from_value(front["effective"].clone()).unwrap_or_default();
+                fronts.push((id.as_str(), entries));
+            }
+        }
     } else {
         let entries: Vec<crate::front::Entry> =
             serde_json::from_value(projection["fronts"][account]["current"].clone()).unwrap_or_default();
-        crate::front_system::System::legacy(account, entries.iter().map(crate::front_history::presence).collect())
-            .resolve()
-    };
-    expand::shown(&cfg, &fronts, at)
+        fronts.push((account, entries.iter().map(crate::front_history::presence).collect()));
+    }
+    let active: Vec<_> = fronts.iter().map(|(id, e)| (*id, e.as_slice())).collect();
+    expand::shown(&cfg, &active, at)
 }

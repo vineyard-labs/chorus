@@ -1,0 +1,833 @@
+{
+  "description": "IDENTITY §3.2/§3.3 (I3a): remap.create and remap.reverse as records. Each case's ops, projected in the order given and reversed, read back through lineage::from_rows as `expect.lineage` (the Remap payload shape: remaps in §4.2's total order), and `expect.queries` resolve ids through it (lineage::resolve). `refused` lists remap.create payloads validate_new refuses, with a piece of the message.",
+  "cases": [
+    {
+      "name": "a remap reads back as written",
+      "why": "§3.3: the rows a remap.create projects read back through lineage::from_rows as its payload",
+      "account": "0190a000-0000-7000-8000-00000000acc1",
+      "ops": [
+        {
+          "id": "0190a000-0000-7000-8000-000000000101",
+          "kind": "remap.create",
+          "scope": "account:0190a000-0000-7000-8000-00000000acc1",
+          "entity_id": "0190a000-0000-7000-8000-000000000001",
+          "hlc": "00000000000a-0000-00000001",
+          "device_at": 10,
+          "payload": {
+            "effective_at": 100,
+            "scope": "partial",
+            "entries": [
+              {
+                "id": "e1",
+                "from": [
+                  "wren"
+                ],
+                "to": [
+                  "ember"
+                ],
+                "mode": "replaced",
+                "past": "heirs"
+              }
+            ],
+            "companion_ids": [
+              "0190a000-0000-7000-8000-000000000900"
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "lineage": {
+          "remaps": [
+            {
+              "id": "0190a000-0000-7000-8000-000000000001",
+              "effective_at": 100,
+              "until_at": null,
+              "scope": "partial",
+              "root": null,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "wren"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "maintainer": null,
+              "reversed": false,
+              "hlc": "00000000000a-0000-00000001",
+              "companion_ids": [
+                "0190a000-0000-7000-8000-000000000900"
+              ]
+            }
+          ]
+        },
+        "queries": [
+          {
+            "id": "wren",
+            "written_at": 50,
+            "at": 150,
+            "reading": "record",
+            "expect": {
+              "ids": [
+                "ember"
+              ],
+              "recorded_as": "wren",
+              "ended": false
+            }
+          },
+          {
+            "id": "wren",
+            "written_at": 50,
+            "at": 50,
+            "reading": "current",
+            "expect": {
+              "ids": [
+                "wren"
+              ],
+              "recorded_as": null,
+              "ended": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a reversal arriving first still reverses",
+      "why": "§4.7: remap.reverse is LWW on the remap row; its arrival before the create changes nothing",
+      "account": "0190a000-0000-7000-8000-00000000acc1",
+      "ops": [
+        {
+          "id": "0190a000-0000-7000-8000-000000000102",
+          "kind": "remap.reverse",
+          "scope": "account:0190a000-0000-7000-8000-00000000acc1",
+          "entity_id": "0190a000-0000-7000-8000-000000000001",
+          "hlc": "000000000014-0000-00000001",
+          "device_at": 20,
+          "payload": {
+            "reversed": true
+          }
+        },
+        {
+          "id": "0190a000-0000-7000-8000-000000000101",
+          "kind": "remap.create",
+          "scope": "account:0190a000-0000-7000-8000-00000000acc1",
+          "entity_id": "0190a000-0000-7000-8000-000000000001",
+          "hlc": "00000000000a-0000-00000001",
+          "device_at": 10,
+          "payload": {
+            "effective_at": 100,
+            "scope": "partial",
+            "entries": [
+              {
+                "id": "e1",
+                "from": [
+                  "wren"
+                ],
+                "to": [
+                  "ember"
+                ],
+                "mode": "replaced",
+                "past": "heirs"
+              }
+            ],
+            "companion_ids": [
+              "0190a000-0000-7000-8000-000000000900"
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "lineage": {
+          "remaps": [
+            {
+              "id": "0190a000-0000-7000-8000-000000000001",
+              "effective_at": 100,
+              "until_at": null,
+              "scope": "partial",
+              "root": null,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "wren"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "maintainer": null,
+              "reversed": true,
+              "hlc": "00000000000a-0000-00000001",
+              "companion_ids": [
+                "0190a000-0000-7000-8000-000000000900"
+              ]
+            }
+          ]
+        },
+        "queries": [
+          {
+            "id": "wren",
+            "written_at": 150,
+            "at": 150,
+            "reading": "current",
+            "expect": {
+              "ids": [
+                "wren"
+              ],
+              "recorded_as": null,
+              "ended": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "re-applied after a reversal",
+      "why": "§4.7: reversed: false re-applies; the reversal with the greatest (HLC, id) wins",
+      "account": "0190a000-0000-7000-8000-00000000acc1",
+      "ops": [
+        {
+          "id": "0190a000-0000-7000-8000-000000000103",
+          "kind": "remap.reverse",
+          "scope": "account:0190a000-0000-7000-8000-00000000acc1",
+          "entity_id": "0190a000-0000-7000-8000-000000000001",
+          "hlc": "00000000001e-0000-00000001",
+          "device_at": 30,
+          "payload": {
+            "reversed": false
+          }
+        },
+        {
+          "id": "0190a000-0000-7000-8000-000000000101",
+          "kind": "remap.create",
+          "scope": "account:0190a000-0000-7000-8000-00000000acc1",
+          "entity_id": "0190a000-0000-7000-8000-000000000001",
+          "hlc": "00000000000a-0000-00000001",
+          "device_at": 10,
+          "payload": {
+            "effective_at": 100,
+            "scope": "partial",
+            "entries": [
+              {
+                "id": "e1",
+                "from": [
+                  "wren"
+                ],
+                "to": [
+                  "ember"
+                ],
+                "mode": "replaced",
+                "past": "heirs"
+              }
+            ],
+            "companion_ids": [
+              "0190a000-0000-7000-8000-000000000900"
+            ]
+          }
+        },
+        {
+          "id": "0190a000-0000-7000-8000-000000000102",
+          "kind": "remap.reverse",
+          "scope": "account:0190a000-0000-7000-8000-00000000acc1",
+          "entity_id": "0190a000-0000-7000-8000-000000000001",
+          "hlc": "000000000014-0000-00000001",
+          "device_at": 20,
+          "payload": {
+            "reversed": true
+          }
+        }
+      ],
+      "expect": {
+        "lineage": {
+          "remaps": [
+            {
+              "id": "0190a000-0000-7000-8000-000000000001",
+              "effective_at": 100,
+              "until_at": null,
+              "scope": "partial",
+              "root": null,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "wren"
+                  ],
+                  "to": [
+                    "ember"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "maintainer": null,
+              "reversed": false,
+              "hlc": "00000000000a-0000-00000001",
+              "companion_ids": [
+                "0190a000-0000-7000-8000-000000000900"
+              ]
+            }
+          ]
+        },
+        "queries": [
+          {
+            "id": "wren",
+            "written_at": 150,
+            "at": 150,
+            "reading": "current",
+            "expect": {
+              "ids": [
+                "ember"
+              ],
+              "recorded_as": "wren",
+              "ended": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "two remaps in the total order",
+      "why": "§4.2: remaps fold by (effective_at, hlc, id), whatever order they arrive in; A→B then B→C",
+      "account": "0190a000-0000-7000-8000-00000000acc1",
+      "ops": [
+        {
+          "id": "0190a000-0000-7000-8000-000000000105",
+          "kind": "remap.create",
+          "scope": "account:0190a000-0000-7000-8000-00000000acc1",
+          "entity_id": "0190a000-0000-7000-8000-000000000003",
+          "hlc": "000000000028-0000-00000001",
+          "device_at": 40,
+          "payload": {
+            "effective_at": 200,
+            "scope": "partial",
+            "entries": [
+              {
+                "id": "e1",
+                "from": [
+                  "b"
+                ],
+                "to": [
+                  "c"
+                ],
+                "mode": "replaced",
+                "past": "heirs"
+              }
+            ]
+          }
+        },
+        {
+          "id": "0190a000-0000-7000-8000-000000000104",
+          "kind": "remap.create",
+          "scope": "account:0190a000-0000-7000-8000-00000000acc1",
+          "entity_id": "0190a000-0000-7000-8000-000000000002",
+          "hlc": "00000000001e-0000-00000001",
+          "device_at": 30,
+          "payload": {
+            "effective_at": 100,
+            "scope": "partial",
+            "entries": [
+              {
+                "id": "e1",
+                "from": [
+                  "a"
+                ],
+                "to": [
+                  "b"
+                ],
+                "mode": "replaced",
+                "past": "heirs"
+              }
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "lineage": {
+          "remaps": [
+            {
+              "id": "0190a000-0000-7000-8000-000000000002",
+              "effective_at": 100,
+              "until_at": null,
+              "scope": "partial",
+              "root": null,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "maintainer": null,
+              "reversed": false,
+              "hlc": "00000000001e-0000-00000001"
+            },
+            {
+              "id": "0190a000-0000-7000-8000-000000000003",
+              "effective_at": 200,
+              "until_at": null,
+              "scope": "partial",
+              "root": null,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "b"
+                  ],
+                  "to": [
+                    "c"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "maintainer": null,
+              "reversed": false,
+              "hlc": "000000000028-0000-00000001"
+            }
+          ]
+        },
+        "queries": [
+          {
+            "id": "a",
+            "written_at": 50,
+            "at": 250,
+            "reading": "record",
+            "expect": {
+              "ids": [
+                "c"
+              ],
+              "recorded_as": "a",
+              "ended": false
+            }
+          },
+          {
+            "id": "a",
+            "written_at": 150,
+            "at": 150,
+            "reading": "current",
+            "expect": {
+              "ids": [
+                "b"
+              ],
+              "recorded_as": "a",
+              "ended": false
+            }
+          },
+          {
+            "id": "b",
+            "written_at": 150,
+            "at": 250,
+            "reading": "current",
+            "expect": {
+              "ids": [
+                "c"
+              ],
+              "recorded_as": "b",
+              "ended": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a bounded local remap inside a subsystem",
+      "why": "§4.11/D-270: a partial remap of a subsystem is local with its root; until_at bounds Current, Record keeps the epoch",
+      "account": "0190a000-0000-7000-8000-00000000acc1",
+      "ops": [
+        {
+          "id": "0190a000-0000-7000-8000-000000000106",
+          "kind": "remap.create",
+          "scope": "account:0190a000-0000-7000-8000-00000000acc1",
+          "entity_id": "0190a000-0000-7000-8000-000000000001",
+          "hlc": "00000000000a-0000-00000001",
+          "device_at": 10,
+          "payload": {
+            "effective_at": 100,
+            "until_at": 200,
+            "scope": "local",
+            "root": "san",
+            "entries": [
+              {
+                "id": "e1",
+                "from": [
+                  "kit"
+                ],
+                "to": [
+                  "kb"
+                ],
+                "mode": "recreated",
+                "past": "heirs",
+                "counts": "split"
+              },
+              {
+                "id": "e2",
+                "from": [
+                  "fern",
+                  "moss"
+                ],
+                "to": [],
+                "mode": "unknown",
+                "past": "keep"
+              }
+            ],
+            "visibility": {
+              "mode": "private"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "lineage": {
+          "remaps": [
+            {
+              "id": "0190a000-0000-7000-8000-000000000001",
+              "effective_at": 100,
+              "until_at": 200,
+              "scope": "local",
+              "root": "san",
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "kit"
+                  ],
+                  "to": [
+                    "kb"
+                  ],
+                  "mode": "recreated",
+                  "past": "heirs",
+                  "counts": "split",
+                  "handles": "keep"
+                },
+                {
+                  "id": "e2",
+                  "from": [
+                    "fern",
+                    "moss"
+                  ],
+                  "to": [],
+                  "mode": "unknown",
+                  "past": "keep",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ],
+              "maintainer": null,
+              "reversed": false,
+              "hlc": "00000000000a-0000-00000001",
+              "visibility": {
+                "mode": "private"
+              }
+            }
+          ]
+        },
+        "queries": [
+          {
+            "id": "kit",
+            "written_at": 150,
+            "at": 150,
+            "reading": "current",
+            "expect": {
+              "ids": [
+                "kb"
+              ],
+              "recorded_as": "kit",
+              "ended": false
+            }
+          },
+          {
+            "id": "kit",
+            "written_at": 150,
+            "at": 250,
+            "reading": "current",
+            "expect": {
+              "ids": [
+                "kit"
+              ],
+              "recorded_as": null,
+              "ended": false
+            }
+          },
+          {
+            "id": "kit",
+            "written_at": 150,
+            "at": 250,
+            "reading": "record",
+            "expect": {
+              "ids": [
+                "kb"
+              ],
+              "recorded_as": "kit",
+              "ended": false
+            }
+          },
+          {
+            "id": "fern",
+            "written_at": 50,
+            "at": 150,
+            "reading": "record",
+            "expect": {
+              "ids": [
+                "fern"
+              ],
+              "recorded_as": null,
+              "ended": false
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "refused": [
+    {
+      "name": "shared with friends",
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ],
+        "visibility": {
+          "mode": "friends"
+        }
+      },
+      "contains": "Sharing a remap with friends comes in a later update."
+    },
+    {
+      "name": "a note",
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ],
+        "note": "for us"
+      },
+      "contains": "note comes in a later update"
+    },
+    {
+      "name": "a member in two froms",
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          },
+          {
+            "id": "e2",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "c"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ]
+      },
+      "contains": "at most one entry's from"
+    },
+    {
+      "name": "an heir for an ended member",
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "ended",
+            "past": "keep"
+          }
+        ]
+      },
+      "contains": "to is empty exactly for dormant, unknown and ended"
+    },
+    {
+      "name": "a dormant member read as its heirs",
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [],
+            "mode": "dormant",
+            "past": "heirs"
+          }
+        ]
+      },
+      "contains": "past is keep"
+    },
+    {
+      "name": "one heir counted two ways",
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs",
+            "counts": "split"
+          },
+          {
+            "id": "e2",
+            "from": [
+              "c"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ]
+      },
+      "contains": "share an heir"
+    },
+    {
+      "name": "until before effective",
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ],
+        "until_at": 90
+      },
+      "contains": "until_at must be a time after effective_at"
+    },
+    {
+      "name": "local without a root",
+      "payload": {
+        "effective_at": 100,
+        "scope": "local",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ]
+      },
+      "contains": "a local remap names the member it is inside"
+    },
+    {
+      "name": "two entries, one id",
+      "payload": {
+        "effective_at": 100,
+        "scope": "partial",
+        "entries": [
+          {
+            "id": "e1",
+            "from": [
+              "a"
+            ],
+            "to": [
+              "b"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          },
+          {
+            "id": "e1",
+            "from": [
+              "c"
+            ],
+            "to": [
+              "d"
+            ],
+            "mode": "replaced",
+            "past": "heirs"
+          }
+        ]
+      },
+      "contains": "each entry needs its own id"
+    }
+  ]
+}

@@ -1339,6 +1339,8 @@ pub fn reader_id_fields(kind: &str) -> &'static [&'static str] {
         "group.add_member" | "group.remove_member" => &["entity", "member_id"],
         "relationship.set" => &["entity", "from_member_id", "to_id", "type_id"],
         "field.set_value" => &["member_id", "field_id"],
+        // IDENTITY §3.2 (I3a): `ingest::foreign_reference` -> `remap::refusal`
+        "remap.create" => &["entity", "root", "maintainer", "entries[].from[]", "entries[].to[]", "companion_ids[]"],
         _ => &[],
     }
 }
@@ -2609,6 +2611,21 @@ fn check_account_entity_refs(w: &World, author: &str, op: &Op) -> Option<String>
                 && w.relationship_types.get(t).is_some_and(|owner| owner != author)
             {
                 return Some("that relationship type belongs to another account".into());
+            }
+        }
+        // IDENTITY §3.2 (I3a): every member a remap names is the author's own (the server's
+        // `remap::refusal`, its first rule; its companions, full scope and second create need the
+        // op log and stay server-side until the reference models remaps, I3f)
+        "remap.create" => {
+            let Ok(r) = serde_json::from_value::<crate::identity::lineage::Remap>(op.payload.clone()) else {
+                return None;
+            };
+            let named = r.entries.iter().flat_map(|e| e.from.iter().chain(e.to.iter())).chain(r.root.iter());
+            if named
+                .chain(r.maintainer.iter())
+                .any(|m| w.members.get(m.as_str()).is_some_and(|x| x.account_id != author))
+            {
+                return Some(crate::identity::lineage::FOREIGN_MEMBER.into());
             }
         }
         "message.send" | "message.edit" | "message.forward" | "post.create" | "post.edit" => {

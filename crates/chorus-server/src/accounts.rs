@@ -229,8 +229,9 @@ pub fn suspended_count(conn: &Connection) -> anyhow::Result<i64> {
 
 // ─── the account's sealed state (ENCRYPTION §9.1, E2a) ───────────────────────
 
-/// Every capability an account can need on this server ([`mark_sealed`]).
-const CAPS: [&str; 1] = [chorus_core::sync::CAP_SEAL1];
+/// Every capability an account can need on this server ([`mark_sealed`]; `ident2` from its first
+/// remap, IDENTITY §11.1, [`add_need`]).
+const CAPS: [&str; 2] = [chorus_core::sync::CAP_SEAL1, chorus_core::sync::CAP_IDENT2];
 
 /// What the server keeps of a hello's `caps`: the names it knows, once each. A hello may be as long as a
 /// frame, and its caps stay with the device's row, its session and its socket; a name no account can
@@ -313,20 +314,34 @@ pub fn write_bar(conn: &Connection, account: &str, device: Option<&str>) -> anyh
 /// The projection of an applied `key.root` (`keys::project`): `sealed_at` is set once (first
 /// wins) and `needs` gains `seal1`, which it never loses. Sorted with none twice.
 pub fn mark_sealed(conn: &Connection, account: &str, at: i64) -> anyhow::Result<()> {
+    add_need(conn, account, chorus_core::sync::CAP_SEAL1)?;
+    conn.prepare_cached("UPDATE account SET sealed_at = coalesce(sealed_at, ?2) WHERE id = ?1")?
+        .execute(params![account, at])?;
+    Ok(())
+}
+
+/// `needs` gains `cap`, which it never loses: the one writer of the column's growth (the gate
+/// compares it with each device's caps, [`below`]). `seal1` from the first applied root
+/// ([`mark_sealed`]); `ident2` from the first applied `remap.create` or `remap.reverse` (IDENTITY
+/// §11.1, `remap::project`). Derived from applied ops, so a rebuild ([`reset_sealed`]) derives it
+/// again. Sorted with none twice; an account with no row is left alone.
+pub fn add_need(conn: &Connection, account: &str, cap: &str) -> anyhow::Result<()> {
     let mut needs = needs(conn, account)?;
-    if !needs.iter().any(|n| n == chorus_core::sync::CAP_SEAL1) {
-        needs.push(chorus_core::sync::CAP_SEAL1.to_string());
-        needs.sort();
+    if needs.iter().any(|n| n == cap) {
+        return Ok(());
     }
-    conn.prepare_cached("UPDATE account SET sealed_at = coalesce(sealed_at, ?2), needs = ?3 WHERE id = ?1")?
-        .execute(params![account, at, serde_json::to_string(&needs)?])?;
+    needs.push(cap.to_string());
+    needs.sort();
+    conn.prepare_cached("UPDATE account SET needs = ?2 WHERE id = ?1")?
+        .execute(params![account, serde_json::to_string(&needs)?])?;
     Ok(())
 }
 
 /// Before a rebuild replays the log (`project::rebuild_on`, which a rebuild, a purge's rebuild and a
 /// `rebuild_swap`'s fresh file all run): every account plain again, so only the roots the log still
 /// holds seal one. A database whose root op was purged ends unsealed. `needs` holds only what the
-/// replay derives (`seal1`); a later stage's capability that is not derived must be kept here.
+/// replay derives (`seal1`, `ident2`); a later stage's capability that is not derived must be kept
+/// here.
 pub fn reset_sealed(conn: &Connection) -> anyhow::Result<()> {
     conn.execute("UPDATE account SET sealed_at = NULL, needs = '[]' WHERE sealed_at IS NOT NULL OR needs <> '[]'", [])?;
     Ok(())

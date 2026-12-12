@@ -21,11 +21,12 @@ use chorus_core::access::reference::{
 use chorus_core::op::Op;
 use chorus_core::sync::AckResult;
 use chorus_server::{
+    access,
+    access::read::CurrentView,
     api_data::{self, Principal as ServerPrincipal},
     app, exports, follows, ingest, messages, oplog, project, purge, receipts, reconcile,
     search::{self, MessageQuery},
-    search_view::CurrentView,
-    spaces, visibility,
+    spaces,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{
@@ -173,7 +174,7 @@ fn planted_ack(conn: &rusqlite::Connection, op: &Op, mut ack: AckResult) -> AckR
         Plant::ErasedTextForAll => {
             let mut targets = reference_ids(op);
             targets.extend(chorus_core::op::message_subject(op));
-            if targets.iter().any(|t| visibility::message_erased(conn, t).unwrap())
+            if targets.iter().any(|t| access::chain::message_erased(conn, t).unwrap())
                 && (err.message == "no such message" || err.code == "unknown_parent")
             {
                 err.code = "forbidden".into();
@@ -1011,7 +1012,7 @@ impl WorldHarness {
         // Grant account scopes
         db_op(&self.env, |conn| {
             for id in [&a_id, &b_id, &c_id, &d_id] {
-                ingest::grant(conn, id, &format!("account:{id}")).unwrap();
+                chorus_server::access::scope::grant(conn, id, &format!("account:{id}")).unwrap();
             }
             for (id, name) in [(&b_id, "bravo"), (&d_id, "delta")] {
                 chorus_server::auth::ensure_self_member(conn, id, name, BASE_TIME_MS).unwrap();
@@ -1072,7 +1073,7 @@ impl WorldHarness {
         // Internal space for Alpha
         let sp_int = self.next_id(30);
         let sc_int = format!("space:{sp_int}");
-        db_op(&self.env, |c| ingest::grant(c, &a_id, &sc_int).unwrap());
+        db_op(&self.env, |c| chorus_server::access::scope::grant(c, &a_id, &sc_int).unwrap());
         self.apply_seed_op(0, "space.create", &sc_int, Some(&sp_int), json!({"kind": "internal", "name": "Internal"}));
         let ch_int = self.next_id(31);
         self.apply_seed_op(
@@ -1099,10 +1100,10 @@ impl WorldHarness {
         let sp_shared = self.next_id(30);
         let sc_shared = format!("space:{sp_shared}");
         db_op(&self.env, |c| {
-            ingest::grant(c, &a_id, &sc_shared).unwrap();
-            ingest::grant(c, &b_id, &sc_shared).unwrap();
+            chorus_server::access::scope::grant(c, &a_id, &sc_shared).unwrap();
+            chorus_server::access::scope::grant(c, &b_id, &sc_shared).unwrap();
             if init.has_guest_c {
-                ingest::grant(c, &c_id, &sc_shared).unwrap();
+                chorus_server::access::scope::grant(c, &c_id, &sc_shared).unwrap();
             }
         });
         self.apply_seed_op(0, "space.create", &sc_shared, Some(&sp_shared), json!({"kind": "shared", "name": "Club"}));
@@ -1166,8 +1167,8 @@ impl WorldHarness {
         let sp_dm = self.next_id(30);
         let sc_dm = format!("space:{sp_dm}");
         db_op(&self.env, |c| {
-            ingest::grant(c, &a_id, &sc_dm).unwrap();
-            ingest::grant(c, &b_id, &sc_dm).unwrap();
+            chorus_server::access::scope::grant(c, &a_id, &sc_dm).unwrap();
+            chorus_server::access::scope::grant(c, &b_id, &sc_dm).unwrap();
         });
         self.apply_seed_op(0, "space.create", &sc_dm, Some(&sp_dm), json!({"kind": "dm", "name": "DM"}));
         self.apply_seed_op(0, "space.join", &sc_dm, Some(&sp_dm), json!({"account_id": a_id}));
@@ -1187,7 +1188,7 @@ impl WorldHarness {
         // owner naming a target outside the space it owns (review r4 Opus high 1).
         let sp_d_int = self.next_id(30);
         let sc_d_int = format!("space:{sp_d_int}");
-        db_op(&self.env, |c| ingest::grant(c, &d_id, &sc_d_int).unwrap());
+        db_op(&self.env, |c| chorus_server::access::scope::grant(c, &d_id, &sc_d_int).unwrap());
         self.apply_seed_op(
             3,
             "space.create",
@@ -3686,7 +3687,7 @@ ref={ref_ans:#?}",
                             }
                         }
                     }
-                    if let Ok(authors_val) = spaces::authors(c, acct, &self.sp_shared) {
+                    if let Ok(authors_val) = chorus_server::access::redact::authors(c, acct, &self.sp_shared) {
                         let is_member = w
                             .spaces
                             .get(&self.sp_shared)
@@ -3870,7 +3871,7 @@ ref={ref_ans:#?}",
                 })?;
             }
             4 => {
-                // visibility::op_visible_to + scope_access vs reference receives() for sample ops
+                // chorus_server::access::read::op_visible_to + scope_access vs reference receives() for sample ops
                 db_op(&self.env, |c| -> Result<(), TestCaseError> {
                     // every op in the log, not a sample (1a review r3 high 7)
                     for op in self.reflog.ops.iter() {
@@ -3942,7 +3943,7 @@ ref={ref_ans:#?}",
                 db_op(&self.env, |c| -> Result<(), TestCaseError> {
                     let scopes = ingest::scopes_of(c, acct).unwrap();
                     let sc_shared = format!("space:{}", self.sp_shared);
-                    let _ = visibility::visible_digest_in(c, acct, &sc_shared, None).unwrap();
+                    let _ = chorus_server::access::read::visible_digest_in(c, acct, &sc_shared, None).unwrap();
                     for sc in scopes {
                         if let Some(sid) = sc.strip_prefix("space:")
                             && !can(&w, &subj, Action::Exist, &Object::Space(sid.into()), self.now).is_allowed()
@@ -4044,7 +4045,7 @@ ref={ref_ans:#?}",
             for a in &self.accounts {
                 let p = ServerPrincipal::owner(&a.id);
                 out.push(spaces::list(c, &a.id).unwrap());
-                out.push(spaces::authors(c, &a.id, &self.sp_shared).unwrap_or(Value::Null));
+                out.push(chorus_server::access::redact::authors(c, &a.id, &self.sp_shared).unwrap_or(Value::Null));
                 out.push(messages::channels(c, &p, &self.sp_shared).unwrap().unwrap_or(Value::Null));
                 for (cid, _) in &self.channels {
                     out.push(
@@ -4190,6 +4191,15 @@ fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
         ("*", "space_id", "the place a channel is made in, judged by the same-space rule"),
         ("*", "member_ids", "own members put in one's own channel (D-119)"),
         ("*", "type_id", "the account's own relationship type (D-119)"),
+        // IDENTITY §3.2 (I3a): a remap names only the author's own members and ops (D-119, first
+        // scope; `remap::refusal`), never a G2–G4 target
+        ("remap.create", "entity", "the remap row is the author's own (D-119, first scope)"),
+        ("remap.create", "root", "the author's own member (D-119)"),
+        ("remap.create", "maintainer", "the author's own member (D-119)"),
+        ("remap.create", "entries[].from[]", "the author's own members (D-119)"),
+        ("remap.create", "entries[].to[]", "the author's own members (D-119)"),
+        ("remap.create", "companion_ids[]", "the author's own ops, §3.2's manifest (D-119)"),
+        ("remap.create", "companion_ids", "the author's own ops, §3.2's manifest (D-119)"),
         // Round 8's reader-driven rule: ids the readers read that are not separate objects.
         ("handover.ack", "message_id", "the message a handover keys on: its entity (`op::message_subject`, D-132)"),
         (
@@ -4587,7 +4597,7 @@ fn server_receives(c: &rusqlite::Connection, w: &World, acct: &str, op: &Op) -> 
     if plant() == Plant::SyncErasedToAll && subject_id(op).is_some_and(|id| w.erased.contains_key(&id)) {
         return true;
     }
-    visibility::op_visible_to(c, acct, op).unwrap()
+    chorus_server::access::read::op_visible_to(c, acct, op).unwrap()
 }
 
 /// D-454 (Q49/Q54): the earliest applicable history floor (guest let-in, or member join) hides

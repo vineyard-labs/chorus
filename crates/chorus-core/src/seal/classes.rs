@@ -392,6 +392,9 @@ pub const SEALED: &[(&str, &str, KeyRule)] = {
         ("reltype.set", "icon", Private),
         ("relationship.set", "to_label", Audience("visibility")),
         ("relationship.set", "note", Audience("visibility")),
+        // IDENTITY §3.2 remap.create: the note is the one sealed field (Private); step 1 refuses
+        // it (§4.11) until E3 seals it
+        ("remap.create", "note", Private),
         ("list.set", "name", Audience("visibility")),
         ("list.set", "description", Audience("visibility")),
         // §2.2 feed.set; query_ast is a tree, so its patterns match at any depth (§6.7). An `in:`
@@ -763,6 +766,22 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("relationship.set", "to_id"),
     ("relationship.set", "type_id"),
     ("relationship.set", "visibility"),
+    // IDENTITY §3.2 remap.create / remap.reverse: every field the server's stages read is plain
+    ("remap.create", "effective_at"),
+    ("remap.create", "until_at"),
+    ("remap.create", "scope"),
+    ("remap.create", "root"),
+    ("remap.create", "entries.*.id"),
+    ("remap.create", "entries.*.from"),
+    ("remap.create", "entries.*.to"),
+    ("remap.create", "entries.*.mode"),
+    ("remap.create", "entries.*.past"),
+    ("remap.create", "entries.*.counts"),
+    ("remap.create", "entries.*.handles"),
+    ("remap.create", "maintainer"),
+    ("remap.create", "visibility"),
+    ("remap.create", "companion_ids"),
+    ("remap.reverse", "reversed"),
     ("list.set", "visibility"),
     ("list.add", "member_id"),
     ("list.remove", "member_id"),
@@ -2346,6 +2365,14 @@ mod tests {
             ),
             ("relationship.delete", json!({})),
             (
+                "remap.create",
+                json!({"effective_at":100,"until_at":200,"scope":"local","root":"mem_kai",
+                "entries":[{"id":"ent_1","from":["mem_june"],"to":["mem_wren"],"mode":"replaced",
+                "past":"heirs","counts":"merged","handles":"keep"}],"maintainer":"mem_kai",
+                "visibility":{"mode":"private"},"note":"env9","companion_ids":["op_1"]}),
+            ),
+            ("remap.reverse", json!({"reversed":true})),
+            (
                 "list.set",
                 json!({"name":"Close friends","description":"People we trust.","visibility":{"mode":"private"}}),
             ),
@@ -3168,6 +3195,7 @@ mod tests {
     /// limit of the derivation: a shape `payload_shape` accepts and this list misses is not
     /// caught, so a change to `op.rs`'s kind-specific arms must update it in the same commit.
     const SHAPE_FIELDS: &[(&str, &[&str])] = &[
+        ("remap.reverse", &["reversed"]),
         (
             "attachment.create",
             &[

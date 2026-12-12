@@ -1,0 +1,248 @@
+{
+  "description": "One ordinary case per mode, and the order of creates, archives and group offers (IDENTITY §4.1, §4.11).",
+  "cases": [
+    {
+      "name": "goes dormant, archived as ticked",
+      "why": "§4.1: dormant has no heirs and its past is keep; the archive is a companion",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "dormant", "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.archive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-2", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "dormant", "past": "keep", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": ["op-1"]}}
+        ]
+      }
+    },
+    {
+      "name": "goes dormant, the archive unticked",
+      "why": "the person's own answer wins over the preview's tick; no companions is an empty list",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "dormant", "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {"wren": false}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "dormant", "past": "keep", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": []}}
+        ]
+      }
+    },
+    {
+      "name": "created again: the new member first, only us",
+      "why": "§4.11: an heir that does not exist yet is created in the same batch, visible to only us; nobody is archived",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["wren2"], "mode": "recreated", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": [{"id": "wren2", "name": "Wren"}]},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [], "create": ["wren2"]}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.create", "scope": "account:acct", "entity_id": "wren2", "payload": {"name": "Wren", "color": "#C0694E", "visibility": {"mode": "private"}}},
+          {"id": "op-2", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": ["wren2"], "mode": "recreated", "past": "heirs", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": ["op-1"]}}
+        ]
+      }
+    },
+    {
+      "name": "replaced by an existing member, the archive ticked by hand",
+      "why": "§4.11: a member friends can see starts unticked; ticking it writes the archive",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {"wren": true}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": false, "beyond_us": true}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.archive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-2", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": ["op-1"]}}
+        ]
+      }
+    },
+    {
+      "name": "partly replaced: both carry on",
+      "why": "§4.1: shared archives nobody; its past is both",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "shared", "past": "both", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "shared", "past": "both", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": []}}
+        ]
+      }
+    },
+    {
+      "name": "unknown for now",
+      "why": "§4.1: no heirs, past keep, nothing archived",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "unknown", "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "unknown", "past": "keep", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": []}}
+        ]
+      }
+    },
+    {
+      "name": "lineage ended",
+      "why": "§4.1: no heirs, past keep, archived as ticked",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.archive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-2", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": ["op-1"]}}
+        ]
+      }
+    },
+    {
+      "name": "two changes sharing a new member: creates in order, once, then the archives",
+      "why": "batch order: every member.create, then every member.archive, then the remap; a shared heir is created once and both changes count alike",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren", "kai"], "to": ["ember2", "ash2"], "mode": "replaced", "past": "both", "counts": "split", "handles": "keep"}, {"id": "e2", "from": ["moss"], "to": ["ember2"], "mode": "recreated", "past": "heirs", "counts": "split", "handles": "keep"}], "new_members": [{"id": "ash2", "name": "Ash II"}, {"id": "ember2", "name": "Ember II"}]},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}, {"member": "kai", "ticked": false, "beyond_us": true}], "create": ["ember2", "ash2"]}, {"entry": "e2", "archive": [], "create": ["ember2"]}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.create", "scope": "account:acct", "entity_id": "ember2", "payload": {"name": "Ember II", "color": "#C0694E", "visibility": {"mode": "private"}}},
+          {"id": "op-2", "kind": "member.create", "scope": "account:acct", "entity_id": "ash2", "payload": {"name": "Ash II", "color": "#C0694E", "visibility": {"mode": "private"}}},
+          {"id": "op-3", "kind": "member.archive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-4", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren", "kai"], "to": ["ember2", "ash2"], "mode": "replaced", "past": "both", "counts": "split", "handles": "keep"}, {"id": "e2", "from": ["moss"], "to": ["ember2"], "mode": "recreated", "past": "heirs", "counts": "split", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": ["op-1", "op-2", "op-3"]}}
+        ]
+      }
+    },
+    {
+      "name": "everyone: every active member is named",
+      "why": "§4.1: a full remap names every live member on either side; an archived one may be left out",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "full", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren", "kai"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["moss", "ash", "fox", "tiago"], "to": [], "mode": "unknown", "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}, {"member": "kai", "ticked": true, "beyond_us": false}], "create": []}, {"entry": "e2", "archive": [], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.archive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-2", "kind": "member.archive", "scope": "account:acct", "entity_id": "kai", "payload": {}},
+          {"id": "op-3", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "full", "entries": [{"id": "e1", "from": ["wren", "kai"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["moss", "ash", "fox", "tiago"], "to": [], "mode": "unknown", "past": "keep", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": ["op-1", "op-2"]}}
+        ]
+      }
+    },
+    {
+      "name": "the heir is added to a group too",
+      "why": "§4.4: a ticked offer is a real group.add_member, after the archives and before the remap",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [{"group": "g-crew", "member": "ember"}], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.archive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-2", "kind": "group.add_member", "scope": "account:acct", "entity_id": "g-crew", "payload": {"member_id": "ember"}},
+          {"id": "op-3", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": ["op-1", "op-2"]}}
+        ]
+      }
+    },
+    {
+      "name": "a new member's name is trimmed",
+      "why": "the name as typed, without the spaces around it",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["ember2"], "mode": "recreated", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": [{"id": "ember2", "name": "  Ember  "}]},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [], "create": ["ember2"]}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.create", "scope": "account:acct", "entity_id": "ember2", "payload": {"name": "Ember", "color": "#C0694E", "visibility": {"mode": "private"}}},
+          {"id": "op-2", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": ["ember2"], "mode": "recreated", "past": "heirs", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": ["op-1"]}}
+        ]
+      }
+    }
+  ]
+}

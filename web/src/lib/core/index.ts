@@ -70,6 +70,17 @@ export interface SpeakerContext {
   members: string[];
 }
 
+/** IDENTITY §4.2: `record` is whose a record is (honours `past`), `current` who this is now. */
+export type LineageReading = 'record' | 'current';
+/** IDENTITY §1.3/§4.2 (core `lineage::Heirs`). `recorded_as` is set when the id reads as anyone else. */
+export interface Heirs {
+  ids: string[];
+  recorded_as: string | null;
+  ended: boolean;
+  /** Only lineage steps: `lineage::resolve` gives no other `Reason` variant. Widen this when it does. */
+  why: { lineage: { remap: string; entry: string; from: string } }[];
+}
+
 let ready: Promise<void> | null = null;
 
 /** Load the wasm module once. In Node tests pass the bytes. */
@@ -102,6 +113,17 @@ export const core = {
   /** The #tags of Notes messages and the chips over them, most used first (D-132, D-091). */
   noteTags: (messages: { text: string; entities: Entity[] }[]): { tags: string[][]; chips: { tag: string; count: number }[] } =>
     JSON.parse(wasm.noteTags(JSON.stringify(messages))),
+  /** What a recorded member id reads as (IDENTITY §4.2). `rows`: the account's projected
+   *  remap rows, `{remaps, entries, members}` (§3.3). */
+  lineageResolve: (rows: Json, id: string, writtenAt: number, at: number, reading: LineageReading): Heirs =>
+    JSON.parse(wasm.lineageResolve(JSON.stringify(rows), id, writtenAt, at, reading)),
+  /** The same for a screen of records in one call, one answer per item. */
+  lineageResolveMany: (rows: Json, items: { id: string; written_at?: number }[], at: number, reading: LineageReading): Heirs[] =>
+    JSON.parse(wasm.lineageResolveMany(JSON.stringify(rows), JSON.stringify(items), at, reading)),
+  /** What a remap would change, before anything is written (IDENTITY §4.6; core `remap::preview`). */
+  remapPreview: (input: Json): Json => JSON.parse(wasm.remapPreview(JSON.stringify(input))),
+  /** The id a preview's `contains` lines give a member's own subsystem link (IDENTITY §3.6). */
+  containsRowId: (accountId: string, memberId: string): string => wasm.containsRowId(accountId, memberId),
   feedParse: (q: string): Json => JSON.parse(wasm.feedParse(q)),
   /** Who the speaker chip shows before anyone picks (SPEC §5.2, D-074). */
   defaultSpeaker: (context: SpeakerContext): string[] => JSON.parse(wasm.defaultSpeaker(JSON.stringify(context))),

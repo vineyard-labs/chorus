@@ -40,7 +40,7 @@ impl World {
         c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'person', 'alex', 0)", [&friend])
             .unwrap();
         for a in [&sys, &friend] {
-            ingest::grant(&c, a, &format!("account:{a}")).unwrap();
+            chorus_server::access::scope::grant(&c, a, &format!("account:{a}")).unwrap();
         }
         World { c, sys, friend, n: 0 }
     }

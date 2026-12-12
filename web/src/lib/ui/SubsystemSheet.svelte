@@ -1,13 +1,13 @@
 <script lang="ts">
   // "Make X a subsystem" and "Inside X" (D-092): a member linked to a subsystem group, whose members
   // are inside them. The link is the account pref `member_subsystem:<member>`; the parts are ordinary
-  // group membership. Nobody can be put inside themselves, or inside someone they hold.
+  // group membership. Nobody can be put inside themselves, or inside someone they hold. Any number of
+  // members may share one subsystem group (D-521): "Existing" lists every one, naming who has it.
   import TextField from './kit/TextField.svelte';
   import Button from './kit/Button.svelte';
   import { fuzzy, groupPath, groups, membership, type MemberRow } from '../data';
   import { sync, type Projection } from '../sync/client';
-  import { candidates, groupLine, groupMembers, membershipOp, partsOf, subsystemOf } from '../member-directory';
-  import { memberSubsystems } from '../subsystems';
+  import { candidates, groupLine, groupMembers, linkLoops, membershipOp, nameList, partsOf, subsystemOf, subsystemOwners } from '../member-directory';
   import GroupTile from './GroupTile.svelte';
   import Icon from './Icon.svelte';
   import MemberPickRow from './MemberPickRow.svelte';
@@ -22,10 +22,8 @@
   const gs = $derived(groups(projection));
   const link = (groupId: string | null) => sync.create('pref.set', sync.accountScope, null, { device: '', key: `member_subsystem:${member.id}`, value: groupId });
 
-  const existing = $derived.by(() => {
-    const linked = new Set([...memberSubsystems(projection, account)].filter(([id]) => id !== member.id).map(([, g]) => g));
-    return gs.filter((g) => g.kind === 'subsystem' && !linked.has(g.id));
-  });
+  const loops = $derived(linkLoops(projection, account, member.id));
+  const existing = $derived(gs.filter((g) => g.kind === 'subsystem').map((g) => ({ g, owners: subsystemOwners(projection, account, g.id).filter((m) => m.id !== member.id), blocked: loops(g.id) })));
   function make() {
     const id = sync.newId();
     const inside = gs.filter((g) => g.kind === 'subsystem' && membership(projection).get(g.id)?.has(member.id));
@@ -43,10 +41,10 @@
     {#if existing.length}
       <SectionLabel label="Existing" />
       <FormCard>
-        {#each existing as g (g.id)}
-          <button class="existing" onclick={() => link(g.id)}>
+        {#each existing as { g, owners, blocked } (g.id)}
+          <button class="existing" disabled={blocked} onclick={() => link(g.id)}>
             <GroupTile group={g} size={36} />
-            <span><strong>{groupPath(g, gs)}</strong><span>{groupLine(groupMembers(projection, g.id).filter((m) => m.id !== member.id).length, undefined)}</span></span>
+            <span><strong>{groupPath(g, gs)}</strong><span>{blocked ? `${name} is inside someone in it` : `${groupLine(groupMembers(projection, g.id).filter((m) => m.id !== member.id).length, undefined)}${owners.length ? ` · Shared with ${nameList(owners)}` : ''}`}</span></span>
           </button>
         {/each}
       </FormCard>
@@ -68,6 +66,7 @@
 
 <style>
   .existing { display: flex; align-items: center; gap: var(--s-3); min-height: 56px; padding: var(--s-2) 14px; border: 0; background: none; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+  .existing:disabled { cursor: default; color: var(--ink-3); }
   .existing span { display: grid; }
   .existing span span { color: var(--ink-3); font-size: var(--fs-xs); }
   .stop { display: flex; align-items: center; gap: var(--s-3); min-height: 48px; border: 0; background: none; color: var(--danger); font: inherit; cursor: pointer; padding: 0 var(--s-1); }

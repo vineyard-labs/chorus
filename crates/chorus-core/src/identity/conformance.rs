@@ -9,6 +9,11 @@
 //!
 //! The same files are the cross-language contract: a Kotlin or TypeScript reimplementation must
 //! pass them too, so they name no Rust type.
+//!
+//! A case with a `call` (`lineage_resolve`, `lineage_resolve_many`, `remap_preview`) is a JSON-in /
+//! JSON-out case instead: its `input` goes through the `chorus_core::api` function the wasm and
+//! UniFFI bindings wrap, and the answer must equal `expect`. The web (`web/src/lib/core/identity.test.ts`)
+//! and Android (`IdentityConformanceTest`) runners run exactly these cases through their bridges.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +32,10 @@ fn root() -> PathBuf {
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
         let path = entry.expect("entry").path();
+        // `lineage/records/` holds op-level record fixtures with their own runner (`remap_records.rs`)
+        if path.is_dir() && path.file_name().is_some_and(|n| n == "records") {
+            continue;
+        }
         if path.ends_with("dual_groups.json") {
             continue;
         }
@@ -42,7 +51,17 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
 struct File {
     #[allow(dead_code)]
     description: String,
-    cases: Vec<Case>,
+    cases: Vec<Value>,
+}
+
+/// A JSON-in / JSON-out case (IDENTITY §11.5): one `chorus_core::api` call.
+#[derive(Deserialize)]
+struct Call {
+    name: String,
+    why: String,
+    call: String,
+    input: Value,
+    expect: Value,
 }
 
 #[derive(Deserialize)]
@@ -103,7 +122,16 @@ fn identity_fixtures_pass() {
         let text = std::fs::read_to_string(path).expect("read");
         let file: File = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         for case in &file.cases {
-            if let Err(why) = run(case) {
+            if case.get("call").is_some() {
+                let c: Call =
+                    serde_json::from_value(case.clone()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                if let Err(why) = run_call(&c) {
+                    failures.push(format!("{}: {}\n  pins: {}\n{why}", path.display(), c.name, c.why));
+                }
+                continue;
+            }
+            let case: Case = serde_json::from_value(case.clone()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            if let Err(why) = run(&case) {
                 failures.push(format!("{}: {}\n  pins: {}\n{why}", path.display(), case.name, case.why));
             }
         }
@@ -170,6 +198,31 @@ fn run(case: &Case) -> Result<(), String> {
                 pretty(&got)
             ));
         }
+    }
+    Ok(())
+}
+
+fn text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn run_call(c: &Call) -> Result<(), String> {
+    use crate::api;
+    let i = &c.input;
+    let int = |k: &str| i.get(k).and_then(Value::as_i64).unwrap_or(0);
+    let s = |k: &str| i.get(k).map(text).unwrap_or_default();
+    let got = match c.call.as_str() {
+        "lineage_resolve" => api::lineage_resolve(&s("rows"), &s("id"), int("written_at"), int("at"), &s("reading")),
+        "lineage_resolve_many" => api::lineage_resolve_many(&s("rows"), &s("items"), int("at"), &s("reading")),
+        "remap_preview" => api::remap_preview(&i.to_string()),
+        other => return Err(format!("unknown call {other:?}")),
+    }?;
+    let got: Value = serde_json::from_str(&got).map_err(|e| e.to_string())?;
+    if got != c.expect {
+        return Err(format!("{}: expected\n{}\n got\n{}", c.call, pretty(&c.expect), pretty(&got)));
     }
     Ok(())
 }

@@ -775,7 +775,7 @@ mod tests {
                 params![account, handle],
             )
             .unwrap();
-            crate::ingest::grant(&conn, account, &format!("account:{account}")).unwrap();
+            crate::access::scope::grant(&conn, account, &format!("account:{account}")).unwrap();
         }
         let own = chorus_core::id::new_id(T, [51; 10]);
         let foreign = chorus_core::id::new_id(T, [52; 10]);
@@ -836,7 +836,7 @@ mod tests {
         assert_eq!(current(&conn, BODY).unwrap(), expected);
         assert_eq!(conn.query_row("SELECT count(*) FROM op", [], |r| r.get::<_, i64>(0)).unwrap(), before);
         // Even an accidental scope-access grant is not authority to change another account's front.
-        crate::ingest::grant(&conn, OTHER, &scope).unwrap();
+        crate::access::scope::grant(&conn, OTHER, &scope).unwrap();
         let (rejected, new) = crate::ingest::op_as(
             &conn,
             OTHER,

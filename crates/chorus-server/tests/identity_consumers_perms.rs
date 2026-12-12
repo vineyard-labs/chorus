@@ -3,7 +3,7 @@
 //! | call site | what it decides today, and from which inputs |
 //! | --- | --- |
 //! | `perms::listed_in` | the members of the **speaking** account named in a channel's `member_ids`, in list order, and only when the channel's space is a `dm` space (a thread uses its parent message's channel). A listed id whose member row belongs to another account, or does not exist, is dropped; archived and deleted members are **not** dropped here. Stored JSON that is not valid reads as an empty list, i.e. no restriction at all. |
-//! | `perms::with_parts` (`pub(crate)`, now reached only from `search_view`) | every listed member who is a subsystem (pref `member_subsystem:<id>` → a live `subsystem` group) includes that group's present, live, non-archived members, to any depth, in member-id order, each once. Never upward: a listed part does not include its subsystem. |
+//! | `perms::with_parts` (`pub(crate)`, now `access::identity::with_parts`, reached only from `access::identity::kept_chat_rule`) | every listed member who is a subsystem (pref `member_subsystem:<id>` → a live `subsystem` group) includes that group's present, live, non-archived members, to any depth, in member-id order, each once. Never upward: a listed part does not include its subsystem. |
 //! | `perms::kept_answer` | (Batch 1 Site 1) stage 4's explicit open, members, or closed notification policy. |
 //! | `perms::private_chat` | (Batch 1 Site 2) stage 4's `ChatPolicy.speakers` for each attribution the op's projector stores (a message's authors and each segment's, after an edit's fold over the stored rows; a reaction's `member_id`) in a DM chat or a chat with an exclusion (D-264); the `member_ids` editing rule stays, only in a `dm` space (D-155). |
 //! | `perms::write_denied` | answers `read_only` first (D-271: an archived or deleted chain, a deleted space, an erased thread parent), then calls `private_chat` for every non-internal space (D-264); `member_ids` in a shared space is still an ordinary channel. |
@@ -22,7 +22,7 @@ use serde_json::json;
 const KEPT: &str = "this private chat is kept to some of your members";
 
 fn kept(w: &World, account: &str, channel: &str) -> Vec<String> {
-    match perms::kept_answer(&w.c, account, channel).unwrap() {
+    match chorus_server::access::identity::kept(&w.c, account, channel, chorus_server::now_ms()).unwrap() {
         perms::Kept::Open => Vec::new(),
         perms::Kept::Members(members) => members.as_slice().to_vec(),
         perms::Kept::Closed => panic!("expected a live chat"),
@@ -88,6 +88,43 @@ fn a_listed_subsystem_includes_its_parts_to_any_depth_but_never_upward() {
     }
     say(&mut w, &a, &space, &only_fern, &fern);
     say(&mut w, &a, &space, &only_fern, &june);
+}
+
+/// D-521: any number of members may contain one subsystem group (a dual's halves share theirs).
+/// A chat kept to either container includes everyone inside, never the other container; a chat
+/// kept to a part includes neither container.
+#[test]
+fn two_containers_of_one_group_each_include_its_parts_d521() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let (foxglove, group) = w.subsystem_named(&a, "Foxglove");
+    let san_tiago = w.member(&a, "San Tiago");
+    w.subsystem(&a, &san_tiago, &group);
+    let ivy = w.member(&a, "Ivy");
+    let wren = w.member(&a, "Wren");
+    w.group_member(&a, &group, &ivy);
+    w.group_member(&a, &group, &wren);
+    let mut inside = [ivy.clone(), wren.clone()];
+    inside.sort();
+
+    for (container, other) in [(&foxglove, &san_tiago), (&san_tiago, &foxglove)] {
+        let chat = w.private_channel(&a, &space, "kept", &[container]);
+        let mut want = vec![container.clone()];
+        want.extend(inside.iter().cloned());
+        assert_eq!(kept(&w, &a, &chat), want, "a chat kept to {container} includes the shared group's parts");
+        for who in [container, &ivy, &wren] {
+            say(&mut w, &a, &space, &chat, who);
+        }
+        assert!(refused_speaker(&mut w, &a, &space, &chat, other).contains(KEPT), "never sideways to {other}");
+    }
+
+    let only_ivy = w.private_channel(&a, &space, "Ivy", &[&ivy]);
+    assert_eq!(kept(&w, &a, &only_ivy), vec![ivy.clone()]);
+    for who in [&foxglove, &san_tiago] {
+        assert!(refused_speaker(&mut w, &a, &space, &only_ivy, who).contains(KEPT), "{who} reached up");
+    }
 }
 
 /// Parts count only while they are present in the subsystem's group and live: a part taken out of
@@ -325,7 +362,10 @@ fn malformed_stored_membership_refuses_speakers() {
     let (space, general) = dm(&mut w, &a, &b);
     let kai = w.member(&a, "Kai");
     w.c.execute("UPDATE channel SET member_ids = ?2 WHERE id = ?1", rusqlite::params![general, r#"{"a": 1}"#]).unwrap();
-    assert_eq!(perms::kept_answer(&w.c, &a, &general).unwrap(), perms::Kept::Closed);
+    assert_eq!(
+        chorus_server::access::identity::kept(&w.c, &a, &general, chorus_server::now_ms()).unwrap(),
+        perms::Kept::Closed
+    );
     let why = refused_speaker(&mut w, &a, &space, &general, &kai);
     assert!(why.contains(KEPT), "UI11b: {why}");
 }

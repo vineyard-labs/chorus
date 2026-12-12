@@ -1460,79 +1460,12 @@ fn row(conn: &rusqlite::Connection, hash: &str) -> Result<Option<Row>, BlobError
 /// The owner sees their own references; readers see attachments of readable messages or posts.
 /// Follower avatars are restricted to entries already revealed by the notifier.
 fn can_read(conn: &rusqlite::Connection, account: &str, hash: &str, uploader: &str) -> Result<bool, BlobError> {
-    if account == uploader || holds(conn, hash, account)? {
-        return Ok(true);
-    }
-    if crate::spaces::author_avatar_visible(conn, account, hash).map_err(internal)? {
-        return Ok(true);
-    }
-    if crate::profiles::blob_visible(conn, account, hash).map_err(internal)? {
-        return Ok(true);
-    }
-    // A retained hash is not a grant after a private-chat/front/permission change.
-    let principal = crate::api_data::Principal::owner(account);
-    let mut view = crate::search_view::CurrentView::new(conn, &principal).map_err(internal)?;
-    let mut st = conn
-        .prepare_cached(
-            "SELECT m.id FROM attachment a JOIN item_attachment ia ON ia.attachment_id=a.id
-        AND ia.owner_type='message' JOIN message m ON m.id=ia.owner_id WHERE a.blob_hash=?1 OR a.thumb_blob_hash=?1",
-        )
-        .map_err(internal)?;
-    let ids = st.query_map([hash], |r| r.get::<_, String>(0)).map_err(internal)?;
-    for id in ids {
-        if view.message(&id.map_err(internal)?).map_err(internal)? {
-            return Ok(true);
-        }
-    }
-    let mut st = conn.prepare_cached("SELECT id FROM channel WHERE avatar_blob=?1").map_err(internal)?;
-    let ids = st.query_map([hash], |r| r.get::<_, String>(0)).map_err(internal)?;
-    for id in ids {
-        if view.channel_visible(&id.map_err(internal)?).map_err(internal)? {
-            return Ok(true);
-        }
-    }
-    conn.query_row(
-        &format!("SELECT EXISTS (
-           SELECT 1 FROM custom_emoji e WHERE e.blob_hash = ?1
-           UNION ALL SELECT 1 FROM account a WHERE a.avatar_blob = ?1 AND a.id = ?2
-           UNION ALL SELECT 1 FROM account a JOIN follow f ON
-             ((f.target_account_id = a.id AND f.follower_account_id = ?2 AND f.status = 'active')
-              OR (f.follower_account_id = a.id AND f.target_account_id = ?2 AND f.status IN ('requested','active')))
-             WHERE a.avatar_blob = ?1
-           UNION ALL SELECT 1 FROM account a
-             JOIN space_member sm1 ON sm1.account_id = a.id AND sm1.is_present
-             JOIN space_member sm2 ON sm2.space_id = sm1.space_id AND sm2.account_id = ?2 AND sm2.is_present
-             WHERE a.avatar_blob = ?1
-           UNION ALL SELECT 1 FROM member m WHERE (m.avatar_blob = ?1 OR m.banner_blob = ?1)
-              AND m.account_id = ?2 AND m.deleted_at IS NULL
-           UNION ALL SELECT 1 FROM member_group g WHERE g.avatar_blob = ?1 AND g.account_id = ?2 AND g.deleted_at IS NULL
-           UNION ALL SELECT 1 FROM attachment a WHERE (a.blob_hash = ?1 OR a.thumb_blob_hash = ?1)
-              AND a.account_id = ?2
-           UNION ALL SELECT 1 FROM attachment a
-              JOIN item_attachment ia ON ia.attachment_id = a.id AND ia.owner_type = 'post'
-              JOIN post p ON p.id = ia.owner_id AND p.deleted_at IS NULL
-              WHERE (a.blob_hash = ?1 OR a.thumb_blob_hash = ?1)
-                AND {}
-           UNION ALL SELECT 1 FROM member m
-              -- Body's view or a granted front's (D-084; a revoked grant's row is deleted)
-              JOIN follower_front_view fv ON fv.target_account_id = m.account_id AND fv.follower_account_id = ?2
-              JOIN follow f ON f.target_account_id = m.account_id AND f.follower_account_id = ?2 AND f.status = 'active'
-              WHERE m.avatar_blob = ?1 AND m.deleted_at IS NULL
-                AND EXISTS (SELECT 1 FROM json_each(fv.entries) je
-                    WHERE json_extract(je.value, '$.subject_type') = 'member'
-                      AND json_extract(je.value, '$.subject_id') = m.id)
-         )", crate::posts::readable_sql("?2")),
-        params![hash, account],
-        |r| r.get(0),
-    )
-    .map_err(internal)
+    crate::access::blob::can_read(conn, account, hash, uploader).map_err(internal)
 }
 
 /// Whether `account` sent all of a stored file's bytes after someone else uploaded it.
 fn holds(conn: &rusqlite::Connection, hash: &str, account: &str) -> Result<bool, BlobError> {
-    conn.prepare_cached("SELECT 1 FROM blob_holder WHERE hash = ?1 AND account_id = ?2 AND is_complete")
-        .and_then(|mut st| st.exists(params![hash, account]))
-        .map_err(internal)
+    crate::access::blob::holds(conn, hash, account).map_err(internal)
 }
 
 /// Whether an op by `account` may name this file (ingest `unproven_blob`): one the server doesn't
@@ -3690,8 +3623,8 @@ mod tests {
         let space = "0192f8c2-0000-7000-8000-0000000000d1";
         let channel = "0192f8c2-0000-7000-8000-0000000000c1";
         let message = "0192f8c2-0000-7000-8000-000000000101";
-        crate::ingest::grant(&conn, SYS, &acct).unwrap();
-        crate::ingest::grant(&conn, SYS, &format!("space:{space}")).unwrap();
+        crate::access::scope::grant(&conn, SYS, &acct).unwrap();
+        crate::access::scope::grant(&conn, SYS, &format!("space:{space}")).unwrap();
         let op = |kind: &str, scope: &str, id: &str, payload: serde_json::Value| {
             crate::ingest::server_op(&conn, SYS, kind, scope, Some(id), payload, now).unwrap();
         };
@@ -3813,7 +3746,7 @@ mod tests {
                 rusqlite::params![who, handle],
             )
             .unwrap();
-            crate::ingest::grant(&conn, who, &format!("account:{who}")).unwrap();
+            crate::access::scope::grant(&conn, who, &format!("account:{who}")).unwrap();
         }
         // B uploaded it; its op that names the file is still in its outbox
         conn.execute(
@@ -3832,7 +3765,7 @@ mod tests {
         let channel = "0192f8c2-0000-7000-8000-0000000000c2";
         let message = "0192f8c2-0000-7000-8000-000000000102";
         let photo = "0192f8c2-0000-7000-8000-000000000202";
-        crate::ingest::grant(&conn, A, &format!("space:{space}")).unwrap();
+        crate::access::scope::grant(&conn, A, &format!("space:{space}")).unwrap();
         let op = |kind: &str, scope: &str, id: &str, payload: serde_json::Value| {
             crate::ingest::server_op(&conn, A, kind, scope, Some(id), payload, now).unwrap();
         };
@@ -3956,7 +3889,7 @@ mod tests {
                 rusqlite::params![who, handle],
             )
             .unwrap();
-            crate::ingest::grant(&conn, who, &format!("account:{who}")).unwrap();
+            crate::access::scope::grant(&conn, who, &format!("account:{who}")).unwrap();
         }
         let (uploader, holder) = if b_holds { (a, b) } else { (b, a) };
         conn.execute(
@@ -3973,7 +3906,7 @@ mod tests {
         let space = "0192f8c2-0000-7000-8000-0000000000d4";
         let channel = "0192f8c2-0000-7000-8000-0000000000c4";
         let photo = "0192f8c2-0000-7000-8000-000000000203";
-        crate::ingest::grant(&conn, a, &format!("space:{space}")).unwrap();
+        crate::access::scope::grant(&conn, a, &format!("space:{space}")).unwrap();
         let op = |kind: &str, scope: &str, id: &str, payload: serde_json::Value| {
             crate::ingest::server_op(&conn, a, kind, scope, Some(id), payload, now).unwrap();
         };

@@ -26,6 +26,7 @@ mod relations;
 pub use relations::*;
 pub mod lineage;
 pub mod presence;
+pub mod remap;
 
 /// §1.2: `pref identity.limit`, 1..=32 (owner, R01/R02/R05). It bounds layer following only
 /// (§1.6), which is I6: the value is carried here from the start so no caller has to change.
@@ -583,8 +584,9 @@ pub struct RelType {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arity: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub ends: BTreeMap<String, Vec<EndKind>>,
+    /// Template metadata. validate_patch checks roles and kinds on write.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub ends: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     #[serde(default)]
@@ -620,7 +622,7 @@ impl RelType {
         Self {
             id: stable_id(account, "reltype:dual"),
             arity: Some("group".into()),
-            ends: BTreeMap::from([("peer".into(), vec![EndKind::Member])]),
+            ends: serde_json::json!({"peer":["member"]}),
             template: Some("dual".into()),
             deleted: false,
             is_symmetric: true,
@@ -664,7 +666,7 @@ impl RelType {
         RelType {
             id: CONTAINS_RELTYPE.into(),
             arity: Some("pair".into()),
-            ends: BTreeMap::from([("from".into(), vec![EndKind::Member]), ("to".into(), vec![EndKind::Group])]),
+            ends: serde_json::json!({"from":["member"],"to":["group"]}),
             template: Some("contains".into()),
             deleted: false,
             is_symmetric: false,
