@@ -844,6 +844,7 @@ lineage::resolve(l, id, written_at, at, reading) -> Heirs:
   for each remap R applicable for (at, written_at, reading) (above), in order:
       ids := ids with every x named in some entry e of R replaced, all at once, by:
           reading = Record and written_at < R.effective_at:  keep → [x], heirs → heirs(e), both → [x] ++ heirs(e)
+          reading = Record, mode = shared, written_at ≥ R.effective_at:  [x]   (D-530)
           otherwise:                                         heirs(e)
   dedupe ids keeping first positions; ended := ids is empty
   recorded_as := if ids = [id] then None else Some(id)
@@ -851,6 +852,9 @@ lineage::resolve(l, id, written_at, at, reading) -> Heirs:
 
 - **Epochs.** Between two applicable remaps that touch an id, its reading doesn't change: a date
   resolves against the last remap before it and holds until the next (owner).
+- **Shared lineages carry on separately** (D-530, owner). After a `shared` change both sides are
+  still here, so a record written from the remap on reads as whoever wrote it, with no "recorded
+  as". Only records from before it follow `past`; Current still reads as both.
 - **Swaps.** All entries of one remap replace at once, so A → B with B → A swaps them: a
   permutation, applied once. Nothing inside a remap is mapped twice.
 - **Across remaps** the steps compose in the total order: a finite fold, so no fixed point and no

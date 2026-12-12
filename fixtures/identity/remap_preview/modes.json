@@ -1273,8 +1273,7 @@
             "entry": "e1",
             "member": "wren",
             "heirs": [
-              "wren",
-              "ember"
+              "wren"
             ],
             "count": 1,
             "first": 250,
