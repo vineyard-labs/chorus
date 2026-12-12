@@ -4,7 +4,8 @@
 //! presence intervals and the current front. It depends only on the set of ops, never on the
 //! order they arrived in.
 
-use std::collections::{BTreeMap, HashMap};
+use crate::map::Map as BTreeMap;
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

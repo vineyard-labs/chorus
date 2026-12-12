@@ -24,7 +24,8 @@
 //! *partial*, holding only keys recomputed since, which is all [`Projector::take_delta`] reads.
 //! A mismatch (ops saved after the snapshot was) projects everything, as before.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -142,7 +143,7 @@ fn copy_hash(o: &Op) -> [u8; 32] {
                     }
                 } else {
                     let mut sorted: Vec<_> = members.iter().collect();
-                    sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                    crate::sort::by(&mut sorted, |a, b| a.0.cmp(b.0));
                     for (k, v) in sorted {
                         text(h, k);
                         value(h, v);

@@ -20,6 +20,7 @@ pub mod identity;
 pub mod import;
 pub mod keys;
 pub mod lww;
+pub mod map;
 pub mod member_state;
 pub mod mentions;
 pub mod model;

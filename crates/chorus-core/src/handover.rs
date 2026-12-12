@@ -8,7 +8,7 @@
 //! Body front's folded history, when each handover was delivered, which are still unread, how the
 //! checklist stands, and when a member last fronted. Pure: no IO, no clocks.
 
-use std::collections::BTreeSet;
+use crate::map::Set as BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

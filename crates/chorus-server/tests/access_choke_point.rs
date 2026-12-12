@@ -1297,9 +1297,12 @@ fn shortcut() -> &'static str { \"SELECT mode FROM remap_entry\" }",
 
 /// IDENTITY §3.3 (I3a, D-443): the web and Android clients read a remap only through core
 /// (`lineage::from_rows`, through the bridges), never from the projection's `remap_entry` or
-/// `remap_member` rows themselves.
+/// `remap_member` rows themselves. One module per client may hand those rows to core's
+/// `lineage_resolve_many` (I3d's brief), as the server's loader hands its SQL rows to `from_rows`:
+/// `Replica::remaps` answers nothing while the app opens from its snapshot.
 #[test]
 fn clients_never_read_the_remap_rows_themselves() {
+    const LOADERS: &[&str] = &["web/src/lib/lineage.ts"];
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for e in entries.flatten() {
@@ -1319,13 +1322,23 @@ fn clients_never_read_the_remap_rows_themselves() {
     walk(&root.join("web/src"), &mut files);
     walk(&root.join("android/app/src/main"), &mut files);
     assert!(!files.is_empty(), "no client sources found under web/src or android/app/src/main");
-    let hits: Vec<String> = files
+    let readers: Vec<(String, String)> = files
         .iter()
-        .filter(|p| {
-            let text = std::fs::read_to_string(p).unwrap_or_default();
-            text.contains("remap_entry") || text.contains("remap_member")
+        .map(|p| {
+            let name = p.strip_prefix(&root).unwrap_or(p).display().to_string().replace('\\', "/");
+            (name, std::fs::read_to_string(p).unwrap_or_default())
         })
-        .map(|p| p.strip_prefix(&root).unwrap_or(p).display().to_string())
+        .filter(|(name, text)| {
+            !name.ends_with(".test.ts") && (text.contains("remap_entry") || text.contains("remap_member"))
+        })
         .collect();
+    for loader in LOADERS {
+        let text = readers.iter().find(|(name, _)| name == loader).map(|(_, text)| text);
+        assert!(
+            text.is_some_and(|t| t.contains("lineageResolveMany")),
+            "{loader} no longer hands remap rows to core: take it off the list"
+        );
+    }
+    let hits: Vec<&String> = readers.iter().map(|(name, _)| name).filter(|n| !LOADERS.contains(&n.as_str())).collect();
     assert!(hits.is_empty(), "read a remap through core's lineage, not its rows: {hits:?}");
 }

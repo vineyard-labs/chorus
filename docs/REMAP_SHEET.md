@@ -270,3 +270,68 @@ without heirs: "Wren · Goes dormant". The label is §2b's, always.
 - Export while it runs: the export card's own words, as Settings has them. The sheet adds under it: "You can go on when the export is saved."
 - Export failed: the card's own error, and the sheet's "The export didn't finish. Nothing was changed." with **Try again** (primary) / **Continue without**.
 - While the remap is written: the button reads "Recording…" and cannot be pressed twice.
+
+## After a remap: how records, lists and profiles read (I3d web, I3e Android)
+
+Web and Android say exactly this. Nothing recorded is rewritten; only what is shown changes. On web
+the one module that asks is `web/src/lib/lineage.ts` (`lineage.test.ts` scans for another). Names
+are examples: a name is the display name, else the name. Dates are the sheet's date words in the
+device's own locale and zone.
+
+### Which reading
+- Authorship of messages, posts, switches and front time: core `lineage_resolve_many`, `record`,
+  `written_at` = the record's own time (`occurred_at`), `at` = now.
+- Only our own records (our account, or one still waiting to sync). Never another account's.
+- `ended` with nobody left: the record stays as recorded, no note.
+- An account with no remaps does nothing at all.
+
+### Author line (messages, posts)
+- One heir: the heir's name, face and colour; under the name, small and quiet: `recorded as Wren`
+- Several (`past: both`, or several heirs): the first one's face, all names: `Wren and Ember`, `Ember, Ash and Kit`.
+  The same note under it. (Two people who wrote together keep today's ` & `.)
+- Written with the old id after the remap: `recorded as Wren before the remap reached this device`
+  Rule: the record's time is at or after the start of a remap whose change names the recorded member and is
+  *recreated* or *replaced*.
+- After *shared* both carry on (D-530): a record written from the remap on shows only its writer, with no note.
+  Core answers this; the apps add no rule. Records from before it still follow `past`.
+- Several recorded names changed: `recorded as Wren and Kai`.
+- The recorded name in the note opens that member's profile (heir's name opens the heir's).
+- Grouped messages: a new author line starts when the names or the note differ from the message above.
+
+### Mentions
+- `@Wren` stays as written. Its tooltip: `Reads as Ember` / `Reads as Wren and Ember`. Nothing when it reads as itself.
+  Not only on hover: a screen reader says it after the name, and it shows while the keyboard is in that message or post.
+  No extra tab stop per mention.
+
+### Reply privately (in our own chats)
+- Writes to whoever the message reads as; of several, the first who is still here.
+- Not offered when that is the person speaking now, or someone who has become them.
+- The person who pressed it stays the speaker in the chat it opens. The line over the composer says who the message reads as: `Replying to Ember`.
+
+### Switch history
+- A line's subject reads the same way at that switch's time: `Ember started fronting`, face Ember, under it `recorded as Wren`.
+- The long note ("before the remap…") only on a line where they came in; plain when they moved or left.
+- Several heirs: `Wren and Ember are present` (plural).
+- A switch from Wren to Ember when both read as Ember: `Ember started fronting`, never "Ember took over from Ember".
+  Compare the ids read, not names: nobody takes over from, joins or "left" while someone who reads as them is still there.
+- When a shared lineage makes two entries read as some of the same people, name only who came or went (Wren's older switches read as both):
+  `Ember took over from Wren`, `Ember joined Wren`, `Wren joined Ember`, `Wren left`.
+- The Journal's "Violet fronting · 3h" rows read the same way, each person once.
+- Saved entries: names read the same way, one note line under the entry.
+- The lanes and Insights: a stretch is cut where a remap changes who it reads as (another member's remap is no cut); each part counts for whoever it reads as.
+  The same person is never counted twice for the same time.
+- Log a past switch: a person added for a time after the remap shows as the heir, with the note.
+
+### Member list and profile (one quiet line under the status line; both can show)
+- `dormant since 1 Dec 2026` · `unknown since 1 Dec 2026` · `lineage ended 1 Dec 2026`
+- From the newest remap in force that names them. Nothing for the other kinds.
+- Front hours, last fronted and the message count on a profile all count for whoever each record reads as.
+
+### Profile, under **More** (folded): **Lineage**
+Only when a remap in force (or one that has ended) touches them. Oldest first. Each line opens the Remap list at that remap, with the keyboard and screen reader on it.
+- `Became Ember on 1 Dec 2026` (several: `Became Ember and Ash on 1 Dec 2026`)
+- `Was Wren until 1 Dec 2026` (on the heir, one became one)
+- `Wren and Ash became Kit on 1 Dec 2026` (several became one, or one became several, on an heir; several-to-one on each of them too)
+- shared, on both sides: `Shares a lineage with Ember since 1 Dec 2026`
+- `Dormant since 1 Dec 2026` · `Unknown since 1 Dec 2026` · `Lineage ended 1 Dec 2026`
+- A remap with an end adds: `, until 1 Mar 2027`

@@ -5,7 +5,7 @@
 //! The pipeline for one switch and one follower:
 //! `effective ceiling → view (reveal) → diff vs. previous view → prefs → schedule → fuzz time`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

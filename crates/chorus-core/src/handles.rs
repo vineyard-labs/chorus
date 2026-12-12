@@ -20,7 +20,8 @@
 //! member they know, archived and deleted included, so a handle doesn't move when someone else
 //! is archived.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -194,7 +195,7 @@ pub fn member_handles(input: &Input) -> BTreeMap<String, Handles> {
         }
     }
     let mut ordered: Vec<&Member> = input.members.iter().collect();
-    ordered.sort_by(|a, b| a.id.cmp(&b.id));
+    crate::sort::by(&mut ordered, |a, b| a.id.cmp(&b.id));
     let mut taken: BTreeSet<String> = BTreeSet::new();
     let mut out = BTreeMap::new();
     for m in ordered {

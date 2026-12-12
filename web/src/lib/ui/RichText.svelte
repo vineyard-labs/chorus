@@ -64,7 +64,13 @@
 <script lang="ts">
   import type { EmojiRow } from '../data';
   import EmojiImage from './EmojiImage.svelte';
-  let { text, entities = [], emoji = new Map() }: { text: string; entities?: Entity[]; emoji?: Map<string, EmojiRow> } = $props();
+  let { text, entities = [], emoji = new Map(), reads }: { text: string; entities?: Entity[]; emoji?: Map<string, EmojiRow>;
+    /** A mentioned member's tooltip, when they read as someone else now (lineage.ts `mentionReads`). */
+    reads?: (memberId: string) => string | undefined } = $props();
+  const mentioned = (marks: Entity[]): string | undefined => {
+    const m = reads && marks.find((e) => e.type === 'mention' && e.target_type === 'member');
+    return m && typeof m.target_id === 'string' ? reads!(m.target_id) : undefined;
+  };
   const parts = $derived(pieces(text, entities));
   let revealed = $state(new Set<number>());
 </script>
@@ -82,7 +88,7 @@
       <span class="emoji-token">{p.text}</span>
       <EmojiImage hash={custom.blob_hash} name={custom.name} />
     {:else if cls}
-      <span class={cls}>{p.text}</span>
+      {@const now = mentioned(p.marks)}<span class={cls} title={now} data-reads={now}>{p.text}</span>
     {:else}
       {p.text}
     {/if}
@@ -100,6 +106,11 @@
 </span>
 
 <style>
+  /* "Reads as Ember" without a pointer: a screen reader says it after the name, and it shows while
+     the keyboard is anywhere in that message or post. Generated, so the text people select and
+     quote from keeps its offsets. */
+  [data-reads]::after { content: ' (' attr(data-reads) ')'; position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  :global(:is(.msg, .post):has(:focus-visible)) [data-reads]::after { position: static; width: auto; height: auto; clip-path: none; white-space: normal; }
   .rich {
     white-space: pre-wrap;
     overflow-wrap: anywhere;

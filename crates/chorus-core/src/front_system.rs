@@ -4,7 +4,7 @@
 //! winning configuration and sticky override state. Following never overwrites that own state.
 //! Layer display levels do not imply authorship, notification or legacy presence semantics.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
