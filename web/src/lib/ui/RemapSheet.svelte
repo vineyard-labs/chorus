@@ -326,7 +326,7 @@
         </div>
       </div>
     {/each}
-    {#if left.length}<p class="quiet">Still to name: {names(left.map(nameOf))}.</p>{/if}
+    {#if left.length && !error}<p class="quiet">Still to name: {names(left.map(nameOf))}.</p>{/if}
     <Button variant="soft" onclick={add}>Add a change</Button>
   {:else if step === 'pick' && editing}
     <p class="quiet">Pick several only if the same thing happened to all of them.</p>
