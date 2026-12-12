@@ -2017,18 +2017,14 @@ fn a_deleted_or_archived_member_is_not_revealed() {
             }
         }
         let (mut w, kai, _) = slow_world(named);
-        // a short id: `state:` and a UUID are 42 characters, over the 40 a tag may have
-        w.c.execute(
-            "INSERT INTO custom_state(id, account_id, name, created_at) VALUES ('foggy', ?1, 'Foggy', 0)",
-            [&w.sys],
-        )
-        .unwrap();
-        let status = json!({"tags":["tired", "state:foggy"],"note":"Hi","at":NOW - 1000,
+        let tag = new_id(1, [61; 10]);
+        w.push("state.create", &tag, json!({"name":"Foggy"}), NOW - 1200);
+        let status = json!({"tags":["tired", format!("state:{tag}")],"note":"Hi","at":NOW - 1000,
                             "clear_on_leave":false,"audience":{"mode":"followers"}});
         w.set_state(&kai, status, NOW - 1000);
         w.put(named, &[&kai], NOW);
         assert!(pending_for(&w, &w.friend)[0].2.contains("Foggy"));
-        w.c.execute("UPDATE custom_state SET deleted_at = ?1 WHERE id = 'foggy'", [NOW + 5 * MINUTE]).unwrap();
+        w.push("state.delete", &tag, json!({}), NOW + 5 * MINUTE);
         notifier::process_due(&w.c, FIRST).unwrap();
         assert_eq!(w.states(), kai_with(json!({"tags":["tired"],"note":"Hi"})), "named {named}");
     }
