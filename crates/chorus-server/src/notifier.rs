@@ -416,18 +416,15 @@ fn front_stays(
 }
 
 /// What the account's member states show, for the follower front views of one change.
-struct StateCtx<'a> {
+struct StateCtx {
     states: BTreeMap<String, member_state::State>,
     /// front id → member → stays; filled per front only when a state clears on leave
     stays: BTreeMap<String, BTreeMap<String, Vec<Stay>>>,
-    account: &'a str,
-    /// the account's named fronts; `None` = the legacy Body timeline
-    current: Option<&'a Current>,
 }
 
-impl<'a> StateCtx<'a> {
-    fn load(conn: &Connection, account: &'a str, current: Option<&'a Current>) -> anyhow::Result<Self> {
-        Ok(StateCtx { states: member_states(conn, account)?, stays: BTreeMap::new(), account, current })
+impl StateCtx {
+    fn load(conn: &Connection, account: &str) -> anyhow::Result<Self> {
+        Ok(StateCtx { states: member_states(conn, account)?, stays: BTreeMap::new() })
     }
 
     /// Every member state `viewer` may see on `front`: in its audience, and still showing. One
@@ -440,23 +437,24 @@ impl<'a> StateCtx<'a> {
     fn visible(
         &mut self,
         conn: &Connection,
+        s: &Sharing,
         front: &str,
         viewer: &crate::profiles::Viewer,
         ceiling: &Ceiling,
     ) -> anyhow::Result<States> {
-        let id = if front.is_empty() { self.account } else { front };
-        let layers = self.current.and_then(|c| c.system.fronts.get(id)).and_then(|f| f.notification_layers.as_ref());
+        let id = if front.is_empty() { &s.account } else { front };
+        let (account, layers) = (&s.account, s.layers(front));
         let shares = |layer: &String| layers.is_none_or(|l| l.contains(layer)) && ceiling.allows_layer(layer);
         let mut out = States::new();
-        for (member, s) in &self.states {
-            if !viewer.allows(&s.audience) {
+        for (member, state) in &self.states {
+            if !viewer.allows(&state.audience) {
                 continue;
             }
-            if s.clear_on_leave {
+            if state.clear_on_leave {
                 if !self.stays.contains_key(front) {
                     let clears = self.states.iter().filter(|(_, s)| s.clear_on_leave);
                     let wanted = clears.map(|(m, s)| (m.as_str(), s.at)).collect();
-                    let stays = front_stays(conn, self.account, id, self.current.is_some(), &wanted)?;
+                    let stays = front_stays(conn, account, id, s.current.is_some(), &wanted)?;
                     self.stays.insert(front.to_string(), stays);
                 }
                 let shown: Vec<(i64, Option<i64>)> = self.stays[front]
@@ -467,15 +465,15 @@ impl<'a> StateCtx<'a> {
                     .map(|(_, start, end)| (*start, *end))
                     .collect();
                 let here = shown.iter().any(|(_, end)| end.is_none());
-                if !here || !member_state::shown_own(s, member_state::last_leave(shown)) {
+                if !here || !member_state::shown_own(state, member_state::last_leave(shown)) {
                     continue;
                 }
             }
-            let mut shared = member_state::shared_part(s);
+            let mut shared = member_state::shared_part(state);
             let mut tags = Vec::new();
             for t in shared.tags {
                 match t.strip_prefix("state:") {
-                    Some(id) => tags.extend(custom_state_name(conn, self.account, id)?),
+                    Some(id) => tags.extend(custom_state_name(conn, account, id)?),
                     None => tags.push(t),
                 }
             }
@@ -571,13 +569,28 @@ impl Sharing {
         Audience { ceiling, follower_buckets: buckets, policies: &self.policies }
     }
 
-    fn narrow(&self, view: &[Seen], a: &Audience) -> Vec<Seen> {
+    /// The layers `front` notifies about; `None`: all of them.
+    fn layers(&self, front: &str) -> Option<&BTreeSet<String>> {
+        let id = if front.is_empty() { &self.account } else { front };
+        self.current.as_ref()?.system.fronts.get(id)?.notification_layers.as_ref()
+    }
+
+    /// What the sharing rules allow of `view`, on a front that notifies about all its layers.
+    fn allowed(&self, view: &[Seen], a: &Audience) -> Vec<Seen> {
         let here = |s: &&Seen| !matches!(s, Seen::Subject { subject_id, .. } if self.absent.contains(subject_id));
         notify::narrow(view.iter().filter(here), a)
     }
 
+    /// [`Sharing::allowed`], less the layers `front` doesn't notify about, named or "someone".
+    fn narrow(&self, front: &str, view: &[Seen], a: &Audience) -> Vec<Seen> {
+        let layers = self.layers(front);
+        let mut out = self.allowed(view, a);
+        out.retain(|e| layers.is_none_or(|l| l.contains(e.level())));
+        out
+    }
+
     /// **What of a waiting row this follower may see now** (D-531), the one answer: the sharing
-    /// rules, deleted and archived members, and each state's audience (`live`, see
+    /// rules, the front's own layer selection, deleted and archived members, and each state's audience (`live`, see
     /// [`StateCtx::visible`]) as they are at this moment. It only takes away from what was planned.
     /// A state the follower already sees (`shown`) says nothing new: it goes when its own change
     /// is due, not sooner.
@@ -591,8 +604,9 @@ impl Sharing {
             let same = |now: &&Shared| now.note == s.note && now.tags.iter().all(|t| s.tags.contains(t));
             live.get(member).filter(same).map(|now| s.tags.clone_from(&now.tags)).is_some()
         });
-        let view = self.narrow(&q.view, a);
-        (view.clone(), states_in(&states, &view))
+        let view = self.narrow(&q.front_id, &q.view, a);
+        let states = states_in(&states, &view);
+        (view, states)
     }
 }
 
@@ -626,13 +640,15 @@ enum How {
     Same,
 }
 
-/// [`How`] for `front`, whose people went from `was` to `is`.
+/// [`How`] for `front`, whose people went from `was` to `is`. `edited` keeps [`edited_since`]'s
+/// answer for this op, the same for every follower and front.
 fn how(
     conn: &Connection,
     account: &str,
     trigger: &Trigger,
     front: &str,
     is: &[Presence],
+    edited: &mut Option<bool>,
     now: i64,
 ) -> anyhow::Result<How> {
     use chorus_core::front_history::{Action, Change, Event};
@@ -668,7 +684,10 @@ fn how(
     let Some((_, notify)) = notify else { return Ok(How::Narrow) };
     // told later than it happened, and sharing was edited in between: who is visible now may not
     // have been then, so it counts from now
-    let late = event.occurred_at < now && edited_since(conn, account, event.occurred_at)?;
+    if edited.is_none() {
+        *edited = Some(event.occurred_at < now && edited_since(conn, account, event.occurred_at)?);
+    }
+    let late = *edited == Some(true);
     if late && !changed {
         return Ok(How::Same); // the past was filled in; who is here now didn't change
     }
@@ -699,9 +718,8 @@ fn edited_since(conn: &Connection, account: &str, at: i64) -> anyhow::Result<boo
                         'pref.set', 'member.set', 'account.set')
            AND coalesce(occurred_at, device_at) > ?2",
     )?;
-    let ids: Vec<String> = st.query_map(params![account, at], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    for id in ids {
-        if crate::oplog::by_id(conn, &id)?.is_some_and(|o| changes_policy(&o)) {
+    for id in st.query_map(params![account, at], |r| r.get::<_, String>(0))? {
+        if crate::oplog::by_id(conn, &id?)?.is_some_and(|o| changes_policy(&o)) {
             return Ok(true);
         }
     }
@@ -858,6 +876,19 @@ pub fn changes_policy(o: &chorus_core::op::Op) -> bool {
     }
 }
 
+/// At server start, before the worker's first tick: rows an older build queued get the delay
+/// the rules ask for now. Never sooner than they were, and running it again changes nothing.
+pub fn on_start(conn: &Connection, now: i64) -> anyhow::Result<()> {
+    let accounts: Vec<String> = conn
+        .prepare(&format!(
+            "SELECT DISTINCT json_extract(payload, '$.target_account_id') FROM notification
+             WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL AND {PENDING_SQL}"
+        ))?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    accounts.iter().try_for_each(|account| on_policy_change(conn, account, now))
+}
+
 /// D-529/D-531: the sharing rules changed. What waits is judged again when it is due; here it can
 /// only be moved later (a longer delay). With nothing waiting only states can change.
 pub fn on_policy_change(conn: &Connection, account: &str, now: i64) -> anyhow::Result<()> {
@@ -877,8 +908,9 @@ fn queue_front_change(conn: &Connection, account: &str, trigger: Trigger<'_>, no
     // only these can take a front away from a follower
     let grants =
         matches!(trigger, Trigger::Policy) || matches!(trigger, Trigger::Front(o, _) if o.kind == "front.define");
-    let mut states = StateCtx::load(conn, account, sharing.current.as_ref())?;
+    let mut states = StateCtx::load(conn, account)?;
     let mut presence: BTreeMap<String, Vec<Presence>> = BTreeMap::new();
+    let mut edited = None;
     for f in follows {
         let (ceiling, buckets) = ceiling_for(conn, account, &f)?;
         let granted = granted_fronts(account, sharing.current.as_ref(), &ceiling);
@@ -891,8 +923,8 @@ fn queue_front_change(conn: &Connection, account: &str, trigger: Trigger<'_>, no
                 presence.insert(front_id.clone(), sharing.presence(conn, &front_id)?);
             }
             let here = &presence[&front_id];
-            let visible = states.visible(conn, &front_id, &viewer, &ceiling)?;
-            let how = how(conn, account, &trigger, &front_id, here, now)?;
+            let visible = states.visible(conn, &sharing, &front_id, &viewer, &ceiling)?;
+            let how = how(conn, account, &trigger, &front_id, here, &mut edited, now)?;
             let set = matches!(trigger, Trigger::States { set: true });
             let ctx = FrontCtx { id: front_id, name: front_name, here, states: visible, set, how };
             let audience = sharing.audience(&ceiling, &buckets);
@@ -998,7 +1030,8 @@ fn queue_for_front(
     let (base, mut held) = match queued.last() {
         Some(r) => s.seen_now(&r.q, audience, &ctx.states, &shown.states),
         None if matches!(ctx.how, How::Switch(_)) => (shown.view.clone(), shown.states.clone()),
-        None => (s.narrow(&known, audience), shown.states.clone()),
+        // a layer taken out just now is news
+        None => (s.allowed(&known, audience), shown.states.clone()),
     };
     let row = |q: Queued| Row {
         id: chorus_core::id::new_id(now as u64, rand::random()),
@@ -1039,7 +1072,7 @@ fn queue_for_front(
         from.extend(back.iter().cloned());
         from.extend(redo.iter().flat_map(|(q, _)| q.view.clone()));
         let view = notify::plan(&from, placed, ctx.here, audience);
-        let seen = s.narrow(&view, audience);
+        let seen = s.narrow(&ctx.id, &view, audience);
         if seen != base && (at.is_some() || queued.is_empty()) {
             let mut q = plan(view, at.unwrap_or(&quiet));
             q.cause = redo.map(|(_, cause)| cause).or(at.and(cause).map(Into::into));
@@ -1099,7 +1132,7 @@ fn queue_for_front(
             }
         }
         Some(last) => {
-            let seen = s.narrow(&last.q.view, audience);
+            let seen = s.narrow(&ctx.id, &last.q.view, audience);
             held = states_in(&held, &seen);
             let changed = states_in(&ctx.states, &seen) != held;
             if changed {
@@ -1281,7 +1314,8 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
     let rows: Vec<(String, String, String, i64)> =
         st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
     let n = rows.len();
-    let mut sharing: BTreeMap<String, Sharing> = BTreeMap::new();
+    // each account's rules, states and stays are read once per tick, whoever follows it
+    let mut sharing: BTreeMap<String, (Sharing, StateCtx)> = BTreeMap::new();
     let mut digests: BTreeMap<(String, String), Vec<(String, Queued)>> = BTreeMap::new();
     for (id, follower, payload, due_at) in rows {
         // how late the tick is picking this one up (metrics.rs)
@@ -1304,15 +1338,15 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
             // §5: the follower view changes here and only here
             let target = q.target_account_id.clone();
             if !sharing.contains_key(&target) {
-                sharing.insert(target.clone(), Sharing::load(conn, &target)?);
+                sharing.insert(target.clone(), (Sharing::load(conn, &target)?, StateCtx::load(conn, &target)?));
             }
-            let s = &sharing[&target];
+            let (s, member_states) = sharing.get_mut(&target).expect("loaded above");
             let audience = s.audience(&ceiling, &buckets);
             let live = if q.states.is_empty() {
                 States::new()
             } else {
                 let viewer = crate::profiles::Viewer::of(conn, &follower, &target)?;
-                StateCtx::load(conn, &target, s.current.as_ref())?.visible(conn, &q.front_id, &viewer, &ceiling)?
+                member_states.visible(conn, s, &q.front_id, &viewer, &ceiling)?
             };
             let before = revealed(conn, &follower, &target, &q.front_id)?;
             (q.view, q.states) = s.seen_now(&q, &audience, &live, &before.states);
@@ -1362,7 +1396,7 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
                 close(conn, &id, &mut q, now)?;
                 continue;
             }
-            if q.state_only {
+            if q.state_only && q.notify == Notify::Silent {
                 q.occurred_at = now; // someone was hidden meanwhile: when a state changed says nothing of that
             }
             q.revealed_at = Some(now);

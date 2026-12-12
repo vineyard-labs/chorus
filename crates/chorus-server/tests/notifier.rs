@@ -2132,3 +2132,74 @@ fn two_revealed_mistakes_undone_in_either_order_lead_back() {
         }
     }
 }
+
+/// A layer taken out of a front's own notification selection is out of what waits there too, named
+/// or "someone", at the first tick; with nothing waiting it goes as before, after the delay.
+#[test]
+fn a_layer_no_longer_selected_is_not_revealed() {
+    for granted in [false, true] {
+        for hidden in [false, true] {
+            let (mut w, kai, _) = named_world(&[WORK], &["front"]);
+            w.rules(json!({"fronts":[WORK],"stacking":"sequence","hidden_subjects":"someone"}), NOW - 1500);
+            if hidden {
+                w.announce(&kai, json!("nobody"), NOW - 1000);
+            }
+            let front = if granted { WORK.to_string() } else { w.sys.clone() };
+            let entries = |w: &World| {
+                let v = notifier::follower_view(&w.c, &w.friend, &w.sys).unwrap().unwrap();
+                if granted { v["fronts"][0]["entries"].clone() } else { v["entries"].clone() }
+            };
+            let none = |v: &Value| v.as_array().is_none_or(Vec::is_empty);
+            w.change(&front, &[(&kai, "front")], NOW);
+            w.push("front.define", &front, json!({"notification_layers":[]}), NOW + 5 * MINUTE);
+            notifier::process_due(&w.c, FIRST).unwrap();
+            assert!(none(&entries(&w)), "granted {granted} hidden {hidden}: {}", entries(&w));
+            notifier::process_due(&w.c, FIRST + 10 * MINUTE).unwrap();
+            assert!(none(&entries(&w)) && w.inbox().is_empty() && w.logged() == 0);
+
+            w.push("front.define", &front, json!({"notification_layers":["front"]}), NOW + 60 * MINUTE);
+            notifier::process_due(&w.c, NOW + 91 * MINUTE).unwrap();
+            assert!(!none(&entries(&w)), "granted {granted} hidden {hidden}: selected again");
+            w.push("front.define", &front, json!({"notification_layers":[]}), NOW + 100 * MINUTE);
+            notifier::process_due(&w.c, NOW + 130 * MINUTE).unwrap();
+            assert!(!none(&entries(&w)), "gone before the delay");
+            notifier::process_due(&w.c, NOW + 131 * MINUTE).unwrap();
+            assert!(none(&entries(&w)), "granted {granted} hidden {hidden}: still shown");
+        }
+    }
+}
+
+/// The build before D-531 left out the extra delay of someone the friend wants no alerts about.
+/// The pass at server start puts such a row right before the worker looks at it, and only once.
+#[test]
+fn rows_from_an_older_build_get_the_owners_whole_delay_at_start() {
+    for named in [false, true] {
+        for stacking in ["sequence", "collapse"] {
+            let (mut w, kai, june) = slow_world(named);
+            w.rules(json!({"stacking":stacking}), NOW - 1500);
+            w.c.execute("UPDATE follow SET prefs = ?1", [json!({"subjects":{"mode":"only","ids":[kai]}}).to_string()])
+                .unwrap();
+            let hour = json!({"notify_policy":{"announce":"everyone","extra_delay_range":{"min_s":3600,"max_s":3600}}});
+            w.push("member.set", &june, hour, NOW - 1000);
+            w.put(named, &[&kai, &june], NOW);
+            w.c.execute(
+                "UPDATE notification SET due_at = ?1, payload = json_remove(payload, '$.cause', '$.before', '$.base')",
+                [FIRST],
+            )
+            .unwrap();
+            let old = pending_for(&w, &w.friend);
+            notifier::on_start(&w.c, NOW + 10 * MINUTE).unwrap();
+            let new = pending_for(&w, &w.friend);
+            assert_eq!((&new[0].0, new[0].1), (&old[0].0, FIRST + HOUR), "named {named} {stacking}");
+            let draws = |row: &str| serde_json::from_str::<Value>(row).unwrap()["draws"].clone();
+            assert_eq!(draws(&new[0].2), draws(&old[0].2));
+            notifier::on_start(&w.c, NOW + 20 * MINUTE).unwrap();
+            assert_eq!(pending_for(&w, &w.friend), new);
+            notifier::process_due(&w.c, FIRST + HOUR - 1).unwrap();
+            assert!(w.view().is_empty() && w.logged() == 0);
+            notifier::process_due(&w.c, FIRST + HOUR).unwrap();
+            assert_eq!((w.view().len(), w.since()), (2, NOW));
+            assert_eq!(w.inbox(), ["Kai is fronting"]);
+        }
+    }
+}

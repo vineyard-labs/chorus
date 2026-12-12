@@ -97,7 +97,7 @@ follower's buckets → account default.
 **While a switch is waiting (D-115, D-529, D-531).** A waiting reveal keeps what was planned at its
 switch: who it shows, its time, its delay and whether it alerts. Each friend and front has its own.
 When it falls due we ask once more what this friend may see *now*, and show only that part. The
-friend's follow and front access, the sharing rules, each status's audience, and whether a member,
+friend's follow and front access, the sharing rules, the front's own notification layers, each status's audience, and whether a member,
 group, custom state or tag was deleted (or a member archived) all count. This can take someone out, turn
 a name into “Someone”, or drop a status. It never adds anyone, gives a name back to “Someone”, or
 shows anything sooner. If nothing new is left, nothing is told, not even that something waited.
@@ -126,8 +126,8 @@ shown, the friend goes back to who they knew, after the usual delay and without 
 access to a front, or deleting it, ends this for good: an undo never brings back something from before.
 
 **A status that waits (D-138)** has its own delay, and holds back the reveal it joins. Made private,
-changed or cleared before the friend saw it, the old one is never shown and holds nothing back. One the
-friend already sees goes after the usual delay. Already revealed history stays as it was.
+changed or cleared before the friend saw it, the old one is never shown. One the friend
+already sees goes after the usual delay. Already revealed history stays as it was.
 
 Each bucket (D-115) has a name, an icon (one of the shared set in `fixtures/ui_bucket_controls.json`
 or its own emoji), a colour and its ceiling. Basic shows the presets; Advanced shows every field below, each inherited until
