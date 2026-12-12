@@ -26,7 +26,7 @@
 //!
 //! Pure: no IO, no clock, no randomness.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde_json::{Map, Value};
 

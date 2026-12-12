@@ -15,7 +15,7 @@
 //! UniFFI bindings wrap, and the answer must equal `expect`. The web (`web/src/lib/core/identity.test.ts`)
 //! and Android (`IdentityConformanceTest`) runners run exactly these cases through their bridges.
 
-use std::collections::BTreeMap;
+use crate::map::Map as BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::front_projection::Current;

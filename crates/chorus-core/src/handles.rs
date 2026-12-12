@@ -20,7 +20,8 @@
 //! member they know, archived and deleted included, so a handle doesn't move when someone else
 //! is archived.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 

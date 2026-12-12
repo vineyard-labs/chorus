@@ -240,7 +240,7 @@
       {#if person && ['fronting', 'members', 'history', 'fronts', 'layers', 'review'].includes(router.route.name)}
         <HomeDashboard {projection} {dark} onswitch={() => {}} />
       {:else if router.route.name === 'members'}
-        <Members {projection} {dark} tab={router.route.id} />
+        <Members {projection} {dark} tab={router.route.id} remapAt={router.route.memberId} />
       {:else if router.route.name === 'member' && router.route.id}
         <MemberEditor {projection} id={router.route.id} {dark} page={router.route.memberId} />
       {:else if router.route.name === 'friend' && router.route.id && router.route.memberId}

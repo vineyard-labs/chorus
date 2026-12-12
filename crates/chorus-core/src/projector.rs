@@ -24,7 +24,8 @@
 //! *partial*, holding only keys recomputed since, which is all [`Projector::take_delta`] reads.
 //! A mismatch (ops saved after the snapshot was) projects everything, as before.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

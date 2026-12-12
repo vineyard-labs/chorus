@@ -927,8 +927,9 @@ A reference is **dangling** when its Current reading is nobody (an `ended` entry
     it is not a `message.send` op. The other side receives that notice only through §4.8's
     released identity view, with the member name only if all required ends may be shown; otherwise
     no notice. It grants no chat or history access. The private source remains in the log.
-- **Reviving** the lineage later (a new remap mapping the ended member, or reversing) reopens what
-  was closed; nothing else needs writing.
+- **Reviving** the lineage later means reversing the remap that ended it (§4.7): that reopens what
+  was closed, and nothing else needs writing. A later remap of the ended member does not: once the
+  ending applies the fold (§4.2) has nobody left for a later change to start from.
 
 ### 4.6 `remap::preview`
 

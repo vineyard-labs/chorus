@@ -11,7 +11,9 @@
   import { ownMembers, whoKey, whoMap, type Who } from '../fronting-subjects';
   import { fuzzy, groups } from '../data';
   import { sync, type Projection } from '../sync/client';
+  import { andNames, lineageOf, subjectLine } from '../lineage';
   import Face from './Face.svelte';
+  import RecordedAs from './RecordedAs.svelte';
   import Icon from './Icon.svelte';
   import FormCard from './kit/FormCard.svelte';
   import SectionLabel from './kit/SectionLabel.svelte';
@@ -27,6 +29,8 @@
   const scene = $derived(fd.scene(frontLayers(projection, sync.accountId), [], display, front, []));
   const inner = $derived(scene.all.find((l) => !l.separate)?.id ?? 'front');
   const who = $derived(whoMap(projection));
+  const lineage = $derived(lineageOf(projection));
+  const memberName = (id: string) => who.get(whoKey('member', id))?.name ?? 'Someone';
   const local = (t: number) => new Date(t - new Date(t).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
   let fromText = $state(local(Date.now() - 2 * 3_600_000));
   let untilText = $state(local(Date.now() - 3_600_000));
@@ -87,14 +91,15 @@
   <SectionLabel label="Who was there" />
   <FormCard>
     {#each people as e, i (whoKey(e.subject_type, e.subject_id))}
-      {@const w = who.get(whoKey(e.subject_type, e.subject_id))}{@const l = scene.all.find((x) => x.id === e.layer_id)}
+      {@const by = subjectLine(lineage, e.subject_type, e.subject_id, new Date(fromText).getTime())}
+      {@const w = who.get(whoKey(e.subject_type, by?.ids[0] ?? e.subject_id))}{@const name = by ? andNames(by.ids.map(memberName)) : w?.name ?? 'Someone'}{@const l = scene.all.find((x) => x.id === e.layer_id)}
       <div class="person">
-        <Face who={w} size={40} {dark} /><strong>{w?.name ?? 'Someone'}</strong>
-        <select class="layer" style={l ? fd.inkVars(l.style, l.color) : ''} value={e.layer_id} aria-label="{w?.name ?? 'Someone'}'s layer"
+        <Face who={w} size={40} {dark} /><span class="named"><strong>{name}</strong>{#if by}<RecordedAs by={{ ...by, late: false }} nameOf={memberName} />{/if}</span>
+        <select class="layer" style={l ? fd.inkVars(l.style, l.color) : ''} value={e.layer_id} aria-label="{name}'s layer"
           onchange={(ev) => (people = people.map((p, j) => (j === i ? { ...p, layer_id: ev.currentTarget.value } : p)))}>
           {#each scene.all as x (x.id)}<option value={x.id}>{x.name}</option>{/each}
         </select>
-        <button class="icon-btn" aria-label="Remove {w?.name ?? 'someone'}" onclick={() => (people = people.filter((_, j) => j !== i))}><Icon name="close" size={18} /></button>
+        <button class="icon-btn" aria-label="Remove {name}" onclick={() => (people = people.filter((_, j) => j !== i))}><Icon name="close" size={18} /></button>
       </div>
     {/each}
     <button class="add" onclick={() => (picking = !picking)} aria-expanded={picking}><Icon name="plus" size={20} />Add member</button>
@@ -131,7 +136,8 @@
   .row span { flex: 1; font-size: var(--fs-md); }
   .row select, .row input { font: inherit; color: var(--accent); font-weight: 500; background: none; border: 0; text-align: right; color-scheme: inherit; }
   .person { display: flex; align-items: center; gap: var(--s-3); padding: var(--s-2) var(--s-1) var(--s-2) var(--s-3); }
-  .person strong { flex: 1; font-size: var(--fs-base); font-weight: 600; }
+  .named { flex: 1; min-width: 0; }
+  .person strong { font-size: var(--fs-base); font-weight: 600; }
   .layer { font: inherit; font-size: var(--fs-sm); font-weight: 500; color: var(--l-label, var(--ink)); background: var(--l-fill, transparent); border: 1px var(--l-dash, solid) var(--l-border, var(--line)); border-radius: 8px; padding: 6px var(--s-2); }
   .add { display: flex; align-items: center; gap: var(--s-3); padding: 14px var(--s-4); border: 0; background: none; color: var(--accent); font: inherit; font-size: var(--fs-md); font-weight: 500; cursor: pointer; text-align: left; }
   .picker { display: grid; gap: var(--s-2); padding: 0 var(--s-3) var(--s-3); }

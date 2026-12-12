@@ -10,7 +10,7 @@
 //! Deterministic: rows are visited in a documented order, edges are sorted, and every pool keeps
 //! recorded seeds first and then breadth-first discovery order (§1.3).
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::Serialize;
 

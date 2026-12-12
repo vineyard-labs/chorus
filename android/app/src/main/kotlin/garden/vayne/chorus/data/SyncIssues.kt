@@ -26,6 +26,8 @@ object SyncIssues {
         val postName = (p.optString("title").ifEmpty { null } ?: post?.title?.ifEmpty { null })?.let { "“$it”" }
         val memberName = (p.optString("name").ifEmpty { null } ?: issue.entityId?.let { model.member(it)?.shownName })
         return when (issue.kind) {
+            "remap.create" -> "Remap not recorded"
+            "remap.reverse" -> "Remap not reversed"
             "message.send" -> "Message$where"
             "message.forward" -> "Forwarded message$where"
             "message.edit" -> "Edit to a message$where"
@@ -51,6 +53,7 @@ object SyncIssues {
     /** "Not saved · the channel was deleted": the server's reason, as a sentence's tail. */
     fun reason(issue: SyncIssue): String {
         val why = issue.message.trim().trimEnd('.').ifEmpty { issue.code.replace('_', ' ') }
+        if (issue.kind == "remap.create") return "Nobody reads as anyone else. Members it created or archived stay that way. $why."
         return "Not saved · ${why.replaceFirstChar { it.lowercase() }}"
     }
 

@@ -21,7 +21,7 @@
 //!
 //! Pure as the rest of core: every time is a parameter and every collection is ordered.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::{Deserialize, Serialize};
 

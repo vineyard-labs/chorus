@@ -4,7 +4,7 @@
 //! control without reconstructing all intervals; late, corrected, targeted or rejected writes
 //! use the reference current-state fold. Neither path changes the source log.
 
-use std::collections::BTreeSet;
+use crate::map::Set as BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +17,7 @@ use crate::op::Op;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Current {
     pub system: System,
-    pub resolved: std::collections::BTreeMap<String, ResolvedFront>,
+    pub resolved: crate::map::Map<String, ResolvedFront>,
 }
 
 /// Derived append guards. This is private replica/server cache metadata, never a follower view.

@@ -15,7 +15,7 @@
 //! end) or an age (`30d`, `12h`, `2w`: older than, newer than). Unknown `key:value` words are
 //! plain words.
 
-use std::collections::BTreeMap;
+use crate::map::Map as BTreeMap;
 
 use serde::{Deserialize, Serialize};
 

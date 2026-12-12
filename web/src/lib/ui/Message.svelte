@@ -32,6 +32,8 @@
   import type { MemberChange } from '../many-members';
   import { layout as menuLayout, type Action } from '../chat-actions';
   import { tag as asideTag } from '../chat-aside';
+  import { authorIds, authorText, mentionReads, type Lineage, type Written } from '../lineage';
+  import RecordedAs from './RecordedAs.svelte';
 
   export type Quote = TextRange;
   export type Forwarded = SnapshotItem;
@@ -81,7 +83,10 @@
     profileOf,
     fresh = false,
     systemName,
+    lineage = null,
   }: {
+    /** Our remaps, when there are any: who each author reads as (lineage.ts). */
+    lineage?: Lineage | null;
     /** Names whose system an aside stays with (F5.4). */
     systemName?: string;
     m: MessageRow;
@@ -174,13 +179,22 @@
     'react', 'reply', 'thread', ...(m.text ? ['copy' as const] : []), 'pin', 'forward', 'select', 'reply_in', 'quote', 'link',
     ...(mine ? ['edit' as const, 'delete' as const] : []), ...(onreplyprivately ? ['private' as const] : []), ...(m.edited ? ['history' as const] : []),
   ]));
+  // whose this is (IDENTITY §4.2): the heirs' names and face, with who was recorded under them. Only
+  // our own records are read, so what is inside another account's message stays as it came.
+  const ours = $derived(lineage && (!m.account_id || m.account_id === sync.accountId) ? lineage : null);
+  const by = $derived(ours?.byline(m) ?? null);
+  const authors = $derived(by?.ids ?? m.authors);
+  const lead = $derived(authors[0] ?? '');
+  const who = (row: Written) => authorText(lineage, row, nameOf);
+  const inside = (row: Written) => authorText(ours, row, nameOf);
+  const reads = $derived(ours ? (id: string) => mentionReads(ours, id, m.occurred_at, nameOf) : undefined);
   const PALETTE = ['💜', '👍', '😂', '🥹', '🎉', '😢', '👀', '🔥'];
   let palette = $state(false);
   let cwExpanded = $state<boolean | null>(null);
   const showBody = $derived(!m.cw || (cwExpanded ?? cwAutoExpand));
   // the one speaking here writes on the right; this account's other members on the left, named
   // (a message still waiting to sync has no account yet: it's ours)
-  const out = $derived(right ?? ((mine || !m.account_id) && (!speaker || m.authors.includes(speaker))));
+  const out = $derived(right ?? ((mine || !m.account_id) && (!speaker || authors.includes(speaker))));
   /** Ticks sit on our side's bubbles only (D-103). */
   const shownTick = $derived(out ? tick : undefined);
 
@@ -281,7 +295,7 @@
   <span class="swipe-hint" aria-hidden="true"><Icon name="action-reply" size={18} /></span>
   {#if out}{@render aside()}{/if}
   {#if !out}
-    <span class="slot">{#if last}{@const a = m.authors[0] ?? ''}{@const href = profileOf?.(a)}
+    <span class="slot">{#if last}{@const a = lead}{@const href = profileOf?.(a)}
       {#if href}<a class="avatar" {href} style="--ring: {color(a).ring}; --avatar-ink: {color(a).avatar_ink}" title={nameOf(a)} aria-label="{nameOf(a)}’s profile"><AvatarImage hash={people.get(a)?.avatar_blob} glyph={people.get(a)?.sigils[0] ?? nameOf(a)[0]} name={nameOf(a)} /></a>
       {:else}<span class="avatar" style="--ring: {color(a).ring}; --avatar-ink: {color(a).avatar_ink}" title={nameOf(a)}><AvatarImage hash={people.get(a)?.avatar_blob} glyph={people.get(a)?.sigils[0] ?? nameOf(a)[0]} name={nameOf(a)} /></span>{/if}{/if}</span>
   {/if}
@@ -291,27 +305,28 @@
     {#if !cont || selecting}
       <div class="head">
         {#if selecting}<button class="select-toggle" aria-label={selected ? 'Deselect message' : 'Select message'} aria-pressed={selected} onclick={onselect}>{selected ? '☑' : '□'}</button>{/if}
-        {#if m.authors.length > 1}
+        {#if authors.length > 1}
           <span class="avatars">
-            {#each m.authors.slice(0, 3) as a (a)}
+            {#each authors.slice(0, 3) as a (a)}
               <span class="avatar small" style="--ring: {color(a).ring}; --avatar-ink: {color(a).avatar_ink}"><AvatarImage hash={people.get(a)?.avatar_blob} glyph={people.get(a)?.sigils[0] ?? nameOf(a)[0]} name={nameOf(a)} /></span>
             {/each}
           </span>
         {/if}
         <span class="who">
-          {#each m.authors as a, i (a)}{@const href = profileOf?.(a)}{#if i}<span class="amp">{' & '}</span>{/if}{@const handle = handleOf?.(a) ?? people.get(a)?.handle}{#if href}<a class="name" {href} title={handle ? `@${handle}` : undefined} style="color: {color(a).name}">{nameOf(a)}</a>{:else}<span title={handle ? `@${handle}` : undefined} style="color: {color(a).name}">{nameOf(a)}</span>{/if}{/each}
+          {#each authors as a, i (a)}{@const href = profileOf?.(a)}{#if i}<span class="amp">{by?.seps[i] ?? ' & '}</span>{/if}{@const handle = handleOf?.(a) ?? people.get(a)?.handle}{#if href}<a class="name" {href} title={handle ? `@${handle}` : undefined} style="color: {color(a).name}">{nameOf(a)}</a>{:else}<span title={handle ? `@${handle}` : undefined} style="color: {color(a).name}">{nameOf(a)}</span>{/if}{/each}
         </span>
         {#if tag}<span class="layer">{tag}</span>{/if}
         {#if m.visibility?.mode === 'system_only'}<span class="layer aside-tag">{asideTag(mine, systemName)}</span>{/if}
         {#if m.sent_offline}<span class="tag" title="Composed offline, synced later">sent offline</span>{/if}
         {#if m.pinned}<span class="tag pin-tag" title="Pinned"><Icon name="pin" size={12} /></span>{/if}
       </div>
+      {#if by}<RecordedAs {by} {nameOf} />{/if}
     {/if}
     {#if replied}
-      {@const qc = color(replied.authors[0] ?? '')}
+      {@const qc = color(authorIds(lineage, replied)[0] ?? '')}
       <button class="reply-quote" style="--q: {qc.name}" disabled={!onjump || replied.deleted} onclick={(e) => jump(e, replied)}
         title={onjump && !replied.deleted ? 'Show the message this replies to' : undefined}>
-        <span class="q-name">{replied.authors.map(nameOf).join(' & ')}{#if replied.channel_id !== m.channel_id && replied.channel_name}<span class="elsewhere"> · #{replied.channel_name}</span>{/if}</span>
+        <span class="q-name">{who(replied)}{#if replied.channel_id !== m.channel_id && replied.channel_name}<span class="elsewhere"> · #{replied.channel_name}</span>{/if}</span>
         <span class="snip">{replied.deleted ? 'Deleted message' : replied.cw ? `Content warning: ${replied.cw}` : replied.text.slice(0, 120)}</span>
       </button>
     {/if}
@@ -325,7 +340,7 @@
         {#if 'items' in m.quote}
           {#each m.quote.items as q, i (`${q.message_id}:${i}`)}
             {@const src = onjump ? original(q.message_id) : undefined}
-            {@const from = `${q.authors.map(nameOf).join(' & ')}${q.channel_name ? ` · #${q.channel_name}` : ''}`}
+            {@const from = `${inside(q)}${q.channel_name ? ` · #${q.channel_name}` : ''}`}
             <!-- the header button is the keyboard path; the whole quote answers a pointer -->
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
             <blockquote class:jumps={!!src} onclick={(e) => jump(e, src)}>
@@ -338,13 +353,13 @@
           {@const src = onjump ? original(m.quote.message_id) : undefined}
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
           <blockquote class:jumps={!!src} onclick={(e) => jump(e, src)}>
-            {#if src}<button class="q-src" onclick={(e) => jump(e, src)} title="Show the quoted message">{src.authors.map(nameOf).join(' & ')}</button>{/if}{m.quote.text}
+            {#if src}<button class="q-src" onclick={(e) => jump(e, src)} title="Show the quoted message">{who(src)}</button>{/if}{m.quote.text}
           </blockquote>
         {/if}
       {/if}
       {#each m.forward_snapshot ?? [] as f (f.message_id)}
         {@const src = onjump ? original(f.message_id) : undefined}
-        {@const from = forwardedFrom(f.authors, nameOf, f.channel_name)}
+        {@const from = forwardedFrom(f.authors.length ? [inside(f)] : [], (n) => n, f.channel_name)}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
         <div class="forward" class:jumps={!!src} onclick={(e) => jump(e, src)}>
           {#if src}<button class="fwd q-src" onclick={(e) => jump(e, src)} title="Show the original message">{from}</button>{:else}<span class="fwd">{from}</span>{/if}
@@ -355,22 +370,24 @@
       {#if m.segments.length > 1}
         {#each m.segments as s, i (i)}
           {@const seg = segmentRich(m, s)}
-          <div class="segment" style="--q: {color(s.authors[0] ?? '').name}">
+          {@const part = { authors: s.authors, occurred_at: m.occurred_at }}
+          {@const ids = authorIds(ours, part)}
+          <div class="segment" style="--q: {color(ids[0] ?? '').name}">
             <span class="segment-head">
               <span class="segment-avatars">
-                {#each s.authors as author (author)}
+                {#each ids as author (author)}
                   <span class="segment-avatar" style="--ring: {color(author).ring}; --avatar-ink: {color(author).avatar_ink}" title={nameOf(author)}><AvatarImage hash={people.get(author)?.avatar_blob} glyph={people.get(author)?.sigils[0] ?? nameOf(author)[0]} name={nameOf(author)} /></span>
                 {/each}
               </span>
-              <span class="who" style="color: {color(s.authors[0] ?? '').name}">{s.authors.map(nameOf).join(' & ')}</span>
+              <span class="who" style="color: {color(ids[0] ?? '').name}">{inside(part)}</span>
             </span>
-            <span class="selectable" data-message-offset={s.offset}><RichText text={seg.text} entities={seg.entities} emoji={emojiById} /></span>
+            <span class="selectable" data-message-offset={s.offset}><RichText text={seg.text} entities={seg.entities} emoji={emojiById} {reads} /></span>
           </div>
         {/each}
       {:else if m.text}
-        <span class="selectable text" data-message-offset="0"><RichText text={m.text} entities={m.entities} emoji={emojiById} /></span>
+        <span class="selectable text" data-message-offset="0"><RichText text={m.text} entities={m.entities} emoji={emojiById} {reads} /></span>
       {/if}
-      {#if postOf && embedLookup && m.entities.length}<LinkEmbeds text={m.text} entities={m.entities} lookup={embedLookup} {postOf} {nameOf} {onjump} />{/if}
+      {#if postOf && embedLookup && m.entities.length}<LinkEmbeds text={m.text} entities={m.entities} lookup={embedLookup} {postOf} {nameOf} {onjump} {lineage} />{/if}
       {#if m.attachments.length && !m.forward_snapshot?.some((f) => f.attachments?.length)}
         <div class="attachments">{#each m.attachments as a (a.id)}<AttachmentView attachment={a} />{/each}</div>
       {/if}

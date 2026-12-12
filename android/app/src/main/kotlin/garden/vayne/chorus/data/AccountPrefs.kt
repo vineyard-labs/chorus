@@ -90,7 +90,7 @@ data class AccountPrefs(val notifyChat: JSONObject = JSONObject(), val followCei
 
         /** Account-wide (no device) prefs under [prefix], by the rest of the key; a pending local
          * change wins over the stamped row, so a cleared (null) value hides an older one. */
-        private fun keyed(prefs: JSONObject?, accountId: String, prefix: String): Map<String, Any?> {
+        internal fun keyed(prefs: JSONObject?, accountId: String, prefix: String): Map<String, Any?> {
             val pending = HashMap<String, Any?>()
             val stamped = HashMap<String, Any?>()
             for (k in prefs?.keys()?.asSequence().orEmpty()) {

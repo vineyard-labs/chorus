@@ -11,6 +11,8 @@
   import ReviewRow from './ReviewRow.svelte';
   import LogPastSwitch from './LogPastSwitch.svelte';
   import Face from './Face.svelte';
+  import { andNames, lineageOf, recordedAs, subjectLine, type Byline } from '../lineage';
+  import RecordedAs from './RecordedAs.svelte';
   import Icon from './Icon.svelte';
 
   let { projection, dark }: { projection: Projection; dark: boolean } = $props();
@@ -39,19 +41,36 @@
   const scene = $derived(fd.scene(layers, [], display, front, []));
   const order = $derived([...scene.all.filter((l) => !l.separate), ...scene.all.filter((l) => l.separate)].map((l) => l.id));
   const who = $derived(whoMap(projection));
-  const name = (type: string, id: string) => who.get(whoKey(type, id))?.name ?? 'Someone';
+  // entries keep who was switched; each is read as whoever it belongs to at its own time (IDENTITY §4.2)
+  const lineage = $derived(lineageOf(projection));
+  const memberName = (id: string) => who.get(whoKey('member', id))?.name ?? 'Someone';
+  const name = (type: string, id: string, at: number) => {
+    const by = subjectLine(lineage, type, id, at);
+    return by ? andNames(by.ids.map(memberName)) : who.get(whoKey(type, id))?.name ?? 'Someone';
+  };
+  /** Only an entry that brings someone in can come from a device the remap had not reached. */
+  const lineNote = (l: fd.StoryLine): Byline | null => {
+    const by = subjectLine(lineage, l.subjectType, l.subjectId, l.at);
+    return by && !l.came ? { ...by, late: false } : by;
+  };
   const layerOf = (id: string | null) => (id ? scene.all.find((l) => l.id === id) : undefined);
   type Saved = { id: string; occurred_at: number; entries: FrontPresence[]; resulting_front: FrontPresence[]; note: string | null; retracted: boolean };
   const asPresence = (e: { subject_type: string; subject_id: string; level?: string; layer_id?: string; is_primary: boolean }): FrontPresence =>
     ({ subject_type: e.subject_type as FrontPresence['subject_type'], subject_id: e.subject_id, layer_id: e.layer_id ?? e.level ?? '', is_primary: e.is_primary });
   const saved = $derived<Saved[]>(configured ? named?.saved.switches ?? []
     : (fold?.switches ?? []).map((s) => ({ ...s, entries: s.entries.map(asPresence), resulting_front: s.resulting_front.map(asPresence) })));
+  const savedNote = (s: Saved): Byline | null => {
+    const by = lineage?.byline({ authors: (s.retracted ? s.entries : s.resulting_front).filter((e) => e.subject_type === 'member').map((e) => e.subject_id), occurred_at: s.occurred_at }) ?? null;
+    return by && { ...by, late: by.late && by.recorded.every((id) => s.entries.some((e) => e.subject_id === id)) };
+  };
   const states = $derived<fd.FrontState[]>(configured
     ? (named?.effective.changes ?? []).filter((c) => !c.deleted && c.state !== 'unavailable').map((c) => ({ id: c.id, at: c.occurred_at, entries: c.entries }))
     : saved.filter((s) => !s.retracted).map((s) => ({ id: s.id, at: s.occurred_at, entries: s.resulting_front })));
-  const spans = $derived(configured ? named?.effective.intervals ?? []
+  const stretches = $derived(configured ? named?.effective.intervals ?? []
     : (fold?.intervals ?? []).map((i) => ({ ...i, layer_id: i.level })));
-  const lines = $derived(fd.story(states, order, scene.all.filter((l) => !l.separate).at(-1)?.id ?? null, (id) => layerOf(id)?.name ?? id, name));
+  const spans = $derived(lineage ? lineage.spans<(typeof stretches)[number]>(stretches) : stretches);
+  const lines = $derived(fd.story(states, order, scene.all.filter((l) => !l.separate).at(-1)?.id ?? null, (id) => layerOf(id)?.name ?? id, name,
+    (type, id, at) => (subjectLine(lineage, type, id, at)?.ids ?? [id])));
   const dayStart = $derived.by(() => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - dayOffset); return d.getTime(); });
   const rangeEnd = $derived(dayStart + DAY);
   const rangeStart = $derived(rangeEnd - zoom.days * DAY);
@@ -148,13 +167,15 @@
     <ol class="list">
       {#each inRange.slice(0, shown) as line (lineKey(line))}
         {@const l = layerOf(line.layerId)}
+        {@const by = lineNote(line)}
         <li><button onclick={() => { acting = acting === lineKey(line) ? null : lineKey(line); const s = savedFor(line); editAt = s ? local(s.occurred_at) : ''; }} aria-expanded={acting === lineKey(line)}>
-          <time>{stamp(line.at)}</time><Face who={who.get(whoKey(line.subjectType, line.subjectId))} size={34} {dark} />
-          <span class="what">{line.text}</span>{#if l}<span class="tag" style={fd.inkVars(l.style, l.color)}>{l.name}</span>{/if}
+          <time>{stamp(line.at)}</time><Face who={who.get(whoKey(line.subjectType, by?.ids[0] ?? line.subjectId))} size={34} {dark} />
+          <span class="what">{line.text}{#if by}<small class="recorded">{recordedAs(by, memberName)}</small>{/if}</span>{#if l}<span class="tag" style={fd.inkVars(l.style, l.color)}>{l.name}</span>{/if}
         </button>
         {#if acting === lineKey(line)}
           {@const s = savedFor(line)}
           <div class="actions">
+            {#if by}<RecordedAs {by} nameOf={memberName} />{/if}
             {#if s}
               {#if s.note}<p class="note">{s.note}</p>{/if}
               <label>Time <input type="datetime-local" bind:value={editAt} /></label>
@@ -176,7 +197,8 @@
     <ol class="saved">
       {#each [...saved].reverse().slice(0, shown) as s (s.id)}
         <li class:undone={s.retracted}>
-          <span class="what">{(s.retracted ? s.entries : s.resulting_front).map((e) => `${name(e.subject_type, e.subject_id)} (${layerOf(e.layer_id)?.name ?? e.layer_id})`).join(' & ') || 'No one recorded'}{s.note ? ` — “${s.note}”` : ''}</span>
+          <span class="what">{(s.retracted ? s.entries : s.resulting_front).map((e) => `${name(e.subject_type, e.subject_id, s.occurred_at)} (${layerOf(e.layer_id)?.name ?? e.layer_id})`).join(' & ') || 'No one recorded'}{s.note ? ` — “${s.note}”` : ''}</span>
+          {#if savedNote(s)}<RecordedAs by={savedNote(s)!} nameOf={memberName} />{/if}
           <time>{new Date(s.occurred_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}{s.retracted ? ' · undone' : ''}</time>
           <button class="link" onclick={() => change(s.retracted ? 'unretract' : 'retract', s.id)}>{s.retracted ? 'Redo' : 'Undo'}</button>
         </li>
@@ -228,6 +250,7 @@
   .list li > button { display: flex; align-items: center; gap: var(--s-3); width: 100%; padding: 10px var(--s-3); border: 0; background: none; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
   .list time { width: 64px; flex: none; color: var(--ink-3); font-size: var(--fs-sm); white-space: nowrap; }
   .what { flex: 1; min-width: 0; font-size: var(--fs-md); line-height: 20px; }
+  .recorded { display: block; color: var(--ink-3); font-size: var(--fs-xs); line-height: 1.35; }
   .tag { font-size: 11px; line-height: 14px; font-weight: 700; padding: 1px 7px; border-radius: 8px; background: var(--l-tag-fill); color: var(--l-tag-ink); border: 1px var(--l-dash) var(--l-tag-border); white-space: nowrap; }
   .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-4); padding: 0 var(--s-3) var(--s-3) 64px; }
   .actions label { display: flex; gap: 6px; align-items: center; font-size: var(--fs-sm); color: var(--ink-2); }
@@ -242,6 +265,6 @@
   .saved { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
   .saved li { display: grid; grid-template-columns: 1fr auto; gap: 2px var(--s-3); padding: 10px var(--s-3); background: var(--surface); border-radius: var(--r-control); }
   .saved li time { color: var(--ink-3); font-size: var(--fs-xs); }
-  .saved li .link { grid-row: 1 / 3; grid-column: 2; }
+  .saved li .link { grid-row: 1 / 4; grid-column: 2; }
   .saved li.undone .what { color: var(--ink-3); text-decoration: line-through; }
 </style>

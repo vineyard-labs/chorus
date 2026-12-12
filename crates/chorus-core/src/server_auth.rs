@@ -642,7 +642,7 @@ fn write_value(out: &mut Vec<u8>, value: &Value, depth: usize, start: usize) -> 
             write_count(out, fields.len())?;
             // UTF-8 byte order is stable even with serde_json's preserve_order feature.
             let mut ordered: Vec<_> = fields.iter().collect();
-            crate::sort::by_key(&mut ordered, |&(key, _)| key.as_bytes());
+            crate::sort::by(&mut ordered, |a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             for (key, value) in ordered {
                 check_payload_space(out.len() - start, 4 + key.len())?;
                 write_text(out, key, MAX_PAYLOAD_BYTES)?;

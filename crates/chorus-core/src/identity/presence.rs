@@ -10,7 +10,7 @@
 //! I1 does not iterate: Φ₂ (layer following) is I6, so `layer_follow`, `locks` and `limit` are
 //! carried and ignored, and the result is always settled.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::Serialize;
 
@@ -150,7 +150,7 @@ mod tests {
         );
         assert_eq!(ids(&fronts.value().access["body"]), ["kai", "rin"], "null keeps the default");
         let body = system.fronts.get_mut("body").unwrap();
-        body.purpose_layers.insert("access".into(), Some(std::collections::BTreeSet::new()));
+        body.purpose_layers.insert("access".into(), Some(crate::map::Set::new()));
         let fronts = resolve(
             &system,
             &LayerFollow::default(),
