@@ -103,6 +103,17 @@ class SubsystemsTest {
         assertFalse(Subsystems.wouldLoop(m, "garden", "fox"))
     }
 
+    @Test fun linkingAGroupCannotPutAMemberInsideThemselves() {
+        val m = model()
+        // wren is in g and already holds moss
+        assertTrue(Subsystems.linkLoops(m, "moss", "g"))
+        // being in the group themselves is fine: nobody is their own part
+        assertFalse(Subsystems.linkLoops(m, "moss", "w"))
+        // garden is in g as well, and holds kai
+        assertTrue(Subsystems.linkLoops(m, "kai", "g"))
+        assertFalse(Subsystems.linkLoops(m, "fox", "g"))
+    }
+
     @Test fun aFrontingSubsystemMemberBringsEveryoneInsideAtItsLayer() {
         val m = model(listOf(Entry("member", "garden", "front", true), Entry("member", "kai", "cocon", false)))
         val out = Subsystems.expand(m, m.current)

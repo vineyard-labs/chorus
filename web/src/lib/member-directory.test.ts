@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { candidates, counts, groupLine, layerName, membershipOp, nameList, names, subsystemOwners, wouldLoop } from './member-directory';
+import { candidates, counts, groupLine, layerName, linkLoops, membershipOp, nameList, names, subsystemOwners, wouldLoop } from './member-directory';
 import type { Projection } from './sync/client';
 
 const row = (fields: Record<string, unknown>) => ({ exists: true, fields });
@@ -79,4 +79,13 @@ it('keeps every holder of a shared group out of it, and refuses a loop through a
   expect(again.filter((c) => c.loops).map((c) => c.member.id).sort()).toEqual(['ash', 'jun']);
   expect(wouldLoop(looped, 'acc', 'san', 'jun')).toBe(true);
   expect(wouldLoop(looped, 'acc', 'fox', 'jun')).toBe(false);
+});
+
+it('refuses linking a group when someone in it already holds the member, at any depth', () => {
+  // Juniper is in Ash's group and Rue in Juniper's: Rue can hold neither, but can share Ivy's.
+  const rue = linkLoops(shared, 'acc', 'rue');
+  expect(['s', 'a', 'j'].filter(rue)).toEqual(['a']); // j holds Rue themselves, who is never their own part
+  expect(linkLoops(shared, 'acc', 'san')('a')).toBe(false);
+  const deeper = { ...shared, sets: { group_membership: { ...shared.sets.group_membership, 's|{"member_id":"ash"}': true } } } as unknown as Projection;
+  expect(linkLoops(deeper, 'acc', 'rue')('s')).toBe(true);
 });

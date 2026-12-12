@@ -67,6 +67,12 @@ object Subsystems {
     fun containers(model: Model, memberId: String): List<Member> = model.accountPrefs.memberSubsystems.keys
         .filter { it != memberId }.mapNotNull(model::member).filter { !it.archived && parts(model, it.id).any { p -> p.id == memberId } }
 
+    /** Whether making [memberId] hold [groupId]'s members would put them inside themselves: someone in
+     * the group already holds them, at any depth. Being in the group themselves is fine (they never
+     * count as their own part). */
+    fun linkLoops(model: Model, memberId: String, groupId: String): Boolean = model.membership[groupId].orEmpty()
+        .any { id -> id != memberId && model.member(id)?.archived == false && wouldLoop(model, memberId, id) }
+
     /** Whether putting [candidate] inside [memberId] would make [memberId] (or the candidate) end
      * up inside themselves. */
     fun wouldLoop(model: Model, memberId: String, candidate: String): Boolean {

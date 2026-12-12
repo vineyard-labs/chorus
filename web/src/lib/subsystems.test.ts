@@ -78,7 +78,7 @@ it('every caller of "who is directly inside" gives the same one-level answer (D-
 // D-443: reading the member→subsystem link is where "who is inside" starts; only these may read it
 const LINK_READERS: Record<string, string> = {
   'subsystems.ts': 'the choke point (subsystemParts)',
-  'member-directory.ts': 'subsystemOf / subsystemOwner: which group a member is; partsOf delegates',
+  'member-directory.ts': 'subsystemOf / subsystemOwners: which group a member is; partsOf delegates',
   'ui/SubsystemSheet.svelte': 'the link editor (D-092)',
   'ui/MemberEditor.svelte': "shows the linked group's name",
 };

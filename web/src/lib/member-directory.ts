@@ -108,6 +108,18 @@ export function wouldLoop(p: Projection, accountId: string, memberId: string, ca
   return false;
 }
 
+/** Whether making [memberId] hold [groupId]'s members would put them inside themselves: someone in
+ *  the group already holds them, at any depth. Being in the group themselves is fine (they never
+ *  count as their own part). Bound once, asked for every group. */
+export function linkLoops(p: Projection, accountId: string, memberId: string): (groupId: string) => boolean {
+  const parts = subsystemParts(p, accountId);
+  return (groupId) => {
+    const reached = new Set(groupMembers(p, groupId).map((m) => m.id).filter((id) => id !== memberId));
+    for (const id of reached) for (const part of parts(id)) reached.add(part); // a Set visits what is added while iterating
+    return reached.has(memberId);
+  };
+}
+
 export interface Candidate { member: MemberRow; inside: boolean; loops: boolean }
 
 /** This account's active members who could be in [group], those already in it first. A subsystem's

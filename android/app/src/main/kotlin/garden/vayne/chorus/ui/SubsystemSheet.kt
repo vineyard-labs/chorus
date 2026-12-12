@@ -65,15 +65,16 @@ internal fun SubsystemSheet(chorus: Chorus, model: Model, member: Member, onDism
                         val others = holders.filter { it.id != member.id }
                         if (i > 0) FormDivider()
                         val count = model.membership[g.id].orEmpty().count { id -> id != member.id && model.member(id)?.archived == false }
-                        Row(Modifier.fillMaxWidth().clickable(enabled = !busy) {
+                        val loops = Subsystems.linkLoops(model, member.id, g.id)
+                        Row(Modifier.fillMaxWidth().clickable(enabled = !busy && !loops) {
                             write("Could not link ${g.name}. Try again.") { chorus.create("pref.set", null, Subsystems.payload(member.id, g.id)) }
                         }.heightIn(min = 56.dp).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             GroupTile(g, 36.dp)
                             Column(Modifier.weight(1f)) {
-                                Text(model.groupPath(g), color = p.ink, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(model.groupPath(g), color = if (loops) p.ink3 else p.ink, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 val shared = if (others.isEmpty()) "" else " · Shared with ${Subsystems.nameList(others)}"
-                                Text("$count ${if (count == 1) "member" else "members"}$shared", color = p.ink3, fontSize = 12.sp)
+                                Text(if (loops) "$name is inside someone in it" else "$count ${if (count == 1) "member" else "members"}$shared", color = p.ink3, fontSize = 12.sp)
                             }
                         }
                     }
