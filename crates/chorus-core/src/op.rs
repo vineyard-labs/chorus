@@ -760,6 +760,19 @@ pub fn is_purged(payload: &serde_json::Value) -> bool {
 
 /// Structural validation every op passes before permission checks.
 pub fn validate(op: &Op) -> Result<Known, OpError> {
+    // A former core accepted v2 as opaque. Never materialize a malformed
+    // preserved patch, or fail the entire restore when the log contains one.
+    match validate_inner(op) {
+        Err(OpError::BadPayload(_) | OpError::FieldNotAllowed(_, _) | OpError::PayloadNotObject)
+            if op.v == 2 && matches!(op.kind.as_str(), "relationship.set" | "reltype.set") =>
+        {
+            Ok(Known::Opaque)
+        }
+        result => result,
+    }
+}
+
+fn validate_inner(op: &Op) -> Result<Known, OpError> {
     if !is_valid_id(&op.id) {
         return Err(OpError::BadId(op.id.clone()));
     }
@@ -824,10 +837,14 @@ pub fn validate(op: &Op) -> Result<Known, OpError> {
             return Err(OpError::BadPayload("emoji name must be 2–32 lowercase letters, digits or underscores".into()));
         }
     }
+    if op.v == 2 && matches!(op.kind.as_str(), "relationship.set" | "reltype.set") {
+        crate::identity::validate_patch(op)?;
+    }
     Ok(Known::Yes(spec))
 }
 
-/// [`validate`] plus the value rules (`FIELD_RULES`, [`payload_shape`]) for an op being created or
+/// The same envelope as [`validate`], rejecting malformed v2 relations instead of retaining
+/// them as opaque, plus the value rules (`FIELD_RULES`, [`payload_shape`]) for an op being created or
 /// received now: clients run it when creating an op, the server at ingest. Projection runs only
 /// [`validate`], so an op stored before a rule existed keeps projecting as it always did.
 pub fn validate_new(op: &Op) -> Result<Known, OpError> {
@@ -838,12 +855,15 @@ pub fn validate_new(op: &Op) -> Result<Known, OpError> {
     if is_purged(&op.payload) {
         return Err(OpError::BadPayload("a purge tombstone is written by the server, not sent by a device".into()));
     }
-    let known = validate(op)?;
+    let known = validate_inner(op)?;
+    if op.kind == "reltype.delete"
+        && let Some(account) = op.scope.strip_prefix("account:")
+        && op.entity().is_some_and(|id| crate::identity::template(account, id).is_some())
+    {
+        return Err(OpError::BadPayload("cannot delete a relationship template".into()));
+    }
     if matches!(known, Known::Yes(_)) {
         payload_shape(op)?;
-        if op.v == 2 && matches!(op.kind.as_str(), "relationship.set" | "reltype.set") {
-            crate::identity::validate_patch(op)?;
-        }
     }
     Ok(known)
 }
@@ -1726,6 +1746,30 @@ mod tests {
         assert_eq!(first, serde_json::to_value(model::project(&ops)).unwrap());
         assert_eq!(identity::identity_shown(&first, a, 9).hidden_lists, [id(2)].into());
         assert_eq!(identity::identity_shown(&first, a, 10).hidden_lists, [id(2), id(3), id(4)].into());
+    }
+
+    #[test]
+    fn protected_templates_and_malformed_history() {
+        let scope = acct();
+        let mut o = op("reltype.delete", &scope, json!({}));
+        assert!(validate_new(&o).is_ok());
+        for name in ["reltype:dual", "reltype:contains"] {
+            o.entity_id = Some(crate::identity::stable_id(scope.strip_prefix("account:").unwrap(), name));
+            assert!(validate_new(&o).is_err());
+            assert!(validate(&o).is_ok());
+        }
+        o.kind = "relationship.set".into();
+        o.v = 2;
+        for payload in [
+            json!({"ends":[{}]}),
+            json!({"ends":[{"role":1,"kind":"member","id":"a"},{"role":"peer","kind":"member","id":"b"}]}),
+            json!({"certain":null}),
+        ] {
+            o.payload = payload;
+            assert!(validate_new(&o).is_err());
+            assert!(matches!(validate(&o), Ok(Known::Opaque)));
+            assert!(!crate::model::project([&o]).rows.contains_key("relationship"));
+        }
     }
 
     #[test]

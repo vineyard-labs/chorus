@@ -13,6 +13,8 @@ class LocalRelationshipsTest {
                 "mentor":{"exists":true,"fields":{"name":"Mentor","inverse_name":"Mentee"}},
                 "gone":{"exists":true,"fields":{"name":"Old","deleted_at":1}}},
             "relationship":{
+                "dual":{"exists":true,"fields":{"form":"v2","type_id":"dual","ends":[{"id":"kai"},{"id":"rin"}]}},
+                "old":{"exists":true,"fields":{"form":"v2","type_id":"old","deleted_at":1}},
                 "one":{"exists":true,"fields":{"from_member_id":"kai","to_kind":"member","to_id":"rin","type_id":"mentor","note":"Helpful"}},
                 "two":{"exists":true,"fields":{"from_member_id":"rin","to_kind":"member","to_id":"kai","type_id":"sibling"}},
                 "three":{"exists":true,"fields":{"from_member_id":"kai","to_kind":"external","to_label":"Sam","type_id":"sibling"}},
@@ -20,6 +22,7 @@ class LocalRelationshipsTest {
                 "broken":{"exists":true,"fields":{"from_member_id":"kai","to_kind":"member","type_id":"mentor"}}
             }}}""")
         val model = Model.parse(p, "acct")
+        assertEquals(setOf("dual", "mentor", "sibling"), model.relationships.map { it.typeId }.toSet())
         assertEquals(listOf("mentor", "sibling"), model.relationshipTypes.map { it.id })
         assertEquals(setOf(ProfileLink("one", "Mentor", "Rin", "Helpful"),
             ProfileLink("two", "Sibling", "Rin", null), ProfileLink("three", "Sibling", "Sam", null)),

@@ -289,6 +289,9 @@ fn restore_accepts_time_dependent_and_pre_0004_projections() {
             t,
         )
         .unwrap();
+        chorus_server::ingest::server_op(&conn,sys,"relationship.set",&acct,Some("0192f8c2-0000-7000-8000-00000000000d"),
+            serde_json::json!({"form":"v2","type_id":chorus_core::identity::stable_id(sys,"reltype:dual"),"ends":[
+                {"kind":"member","role":"peer","id":kai},{"kind":"member","role":"peer","id":"0192f8c2-0000-7000-8000-00000000000c"}]}),t).unwrap();
         // as if computed at another time, and written before migration 0004
         assert!(conn.execute("UPDATE front_daily SET seconds = seconds + 7", []).unwrap() > 0);
         let stale = "UPDATE read_state SET state_ok = 0, mark_at = NULL, mark_id = NULL, mark_hlc = NULL";
@@ -300,6 +303,11 @@ fn restore_accepts_time_dependent_and_pre_0004_projections() {
     let into = fixture.root.join("restored");
     let restored = fixture.run(&["restore", "--from", &snapshot, "--into", &into.to_string_lossy()]);
     assert!(restored.status.success(), "{}", String::from_utf8_lossy(&restored.stderr));
+    let restored = Connection::open(into.join("chorus.db")).unwrap();
+    assert_eq!(
+        restored.query_row("SELECT count(*) FROM relation_end WHERE role='peer'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        2
+    );
 }
 
 /// A snapshot taken by an older build (here: before migration 0004, in cff36c05's shared-pool

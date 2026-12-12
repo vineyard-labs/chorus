@@ -1362,10 +1362,30 @@ value, the words it comes from, and the step that makes it act (§13.1):
   Use the leading row's priority and scopes for that group. This converges in either arrival
   order without dropping an addition. Archived and deleted ends neither compete nor join rows.
   A lone active end stays visible. Keep the stored ends for history and restoration.
-- **Who is shown** (Q68). In each scope visit the best candidate's pairs first (§1.6), so
-  exactly one of N eligible alternates remains unless a higher rule intervenes. Pick the first
+- **Heirs of one end (D-532).** Expand each member end through Current lineage. In the combined
+  Dual group skip any pair whose ids occurred together in one expanded end. This includes two
+  heirs of a split and the continuing members of a shared remap. Both may show together. Each
+  still competes with the other alternates. A pair skipped here makes no priority claim.
+- **Who is shown** (Q68). In each scope visit the best candidate's pairs first (§1.6). One
+  alternate wins unless D-532 or a higher rule intervenes. Pick the first
   primary, else first present in effective front order (any layer, Body for lists), else first
   active end. "Usually shown" reorders the ends as a technical edit (§5.5).
+  Read every effective member entry through Current lineage, including repeats on other
+  layers. A primary on any entry counts, in primary-entry order. Hide the stored front id
+  only when every active current member it represents is hidden.
+- **Device contract.** Call `identityShown(projectionJson, accountId, atMillis)` in wasm or
+  UniFFI. Pass the account's projection subset, with `rows` for `member`, `member_group`,
+  `relationship_type`, `relationship`, `pref`, `remap`, `remap_entry`, `remap_member`,
+  plus `sets.group_membership` and `front_systems[accountId].resolved` (or legacy
+  `fronts[accountId].current`). Omit unrelated tables, especially messages. The JSON result is
+  `{groups: [{rows: string[], members: string[]}], hidden_lists: string[], hidden_fronts: Record<string, string[]>}`.
+  Each group lists live Dual row ids in priority order, leading first, and distinct active
+  current ids in end order. Groups of fewer than two active ids drop out. A leading off
+  row still belongs to its group. Use all row ids when editing a combined group. Lists
+  filter current ids. Fronts filter stored member ids by front id, with missing keys meaning
+  no suppression. Search and records keep their own rules. Neither client rebuilds groups.
+- **Permanent template ids.** A live `reltype.delete` cannot delete this account's stable Dual
+  or Contains type. Editing those templates remains possible.
 - **Every alternate stays reachable** (open point 5): a list row shows the chosen alternate with a small
   "⇄ San Tiago" control that opens the other alternates; search, pickers' search and the switcher's search
   match all names. Switching a hidden alternate in is ordinary. History (the switch log, Insights,

@@ -8,6 +8,17 @@ pub enum Acting {
     Display,
 }
 
+/// Account-owned template ids are permanent, including before a type row exists.
+pub fn template(account: &str, id: &str) -> Option<&'static str> {
+    if id == contains_type_id(account) {
+        Some("contains")
+    } else if id == stable_id(account, "reltype:dual") {
+        Some("dual")
+    } else {
+        None
+    }
+}
+
 pub(super) fn is_contains(id: &str, account: &str) -> bool {
     id == CONTAINS_RELTYPE || id == contains_type_id(account)
 }
@@ -45,14 +56,10 @@ pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
         return Err(bad());
     }
     if is_type {
-        if let Some(template) = p.get("template") {
-            let name = match template.as_str() {
-                Some("dual") => "reltype:dual",
-                Some("contains") => "reltype:contains",
-                _ => return Err(bad()),
-            };
+        if let Some(value) = p.get("template") {
             let account = op.scope.strip_prefix("account:").ok_or_else(bad)?;
-            if op.entity() != Some(stable_id(account, name).as_str()) {
+            let name = value.as_str().ok_or_else(bad)?;
+            if op.entity().and_then(|id| template(account, id)) != Some(name) {
                 return Err(bad());
             }
         }
@@ -223,6 +230,12 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
     cfg
 }
 
+/// Own display at `at` (milliseconds). Pass only rows for member, member_group,
+/// relationship_type, relationship, pref, remap, remap_entry and remap_member,
+/// sets.group_membership, and front_systems[account].resolved (or legacy
+/// fronts[account].current). No messages. Returns groups in priority order
+/// (rows leading first, members current and ordered), hidden_lists of current
+/// ids and hidden_fronts keyed by front, containing stored member ids.
 pub fn identity_shown(projection: &Value, account: &str, at: i64) -> expand::Hidden {
     let cfg = device_config(projection, account);
     let resolved = &projection["front_systems"][account]["resolved"];

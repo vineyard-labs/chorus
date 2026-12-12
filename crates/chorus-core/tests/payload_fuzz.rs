@@ -110,7 +110,8 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         .prop_map(|(k, fields, entity, member, rand, dt)| {
             let spec = &CATALOGUE[k];
             // the kind's own fields four times as often as the shared keys
-            let names: Vec<&str> = (0..4).flat_map(|_| spec.fields.iter()).chain(KEYS).copied().collect();
+            let version = 1 + u32::from(rand[0]) % spec.v;
+            let names: Vec<&str> = (0..4).flat_map(|_| spec.fields_at(version)).chain(KEYS).copied().collect();
             let mut payload = Map::new();
             for (i, v) in fields {
                 payload.insert(i.get(&names).to_string(), v);
@@ -124,7 +125,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
             Op {
                 id: new_id(at, rand),
                 kind: spec.kind.into(),
-                v: 1,
+                v: version,
                 scope,
                 entity_id: entity,
                 hlc: Hlc::new(at, (dt % 3) as u16, 1),

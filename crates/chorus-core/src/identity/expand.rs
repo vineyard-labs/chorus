@@ -473,7 +473,14 @@ struct Graph {
 }
 
 #[derive(Default, serde::Serialize, Debug, PartialEq, Eq)]
+pub struct DualGroup {
+    pub rows: Vec<String>,
+    pub members: Vec<String>,
+}
+
+#[derive(Default, serde::Serialize, Debug, PartialEq, Eq)]
 pub struct Hidden {
+    pub groups: Vec<DualGroup>,
     pub hidden_lists: BTreeSet<String>,
     pub hidden_fronts: BTreeMap<String, BTreeSet<String>>,
 }
@@ -483,68 +490,122 @@ pub(super) fn shown(cfg: &Config, fronts: &Resolved, at: i64) -> Hidden {
     display(cfg, fronts, at, &eligible::<false>(cfg, at).0)
 }
 
-/// Φ₃. Only winning pairs suppress. Visit a group's best candidate first so that
-/// a losing intermediate can never hide a better candidate before it loses.
+/// One effective entry, retaining the id the front card actually displays.
+struct Present<'a> {
+    stored: &'a str,
+    primary: bool,
+    current: Vec<String>,
+}
+
+fn present<'a>(cfg: &Config, entries: &'a [Presence], at: i64) -> Vec<Present<'a>> {
+    entries
+        .iter()
+        .filter(|e| e.subject_type == SubjectType::Member)
+        .map(|e| {
+            let mut current = lineage::resolve(&cfg.lineage, &e.subject_id, 0, at, Reading::Current).ids;
+            current.retain(|id| cfg.members.get(id).is_some_and(|m| m.active()));
+            Present { stored: &e.subject_id, primary: e.is_primary, current }
+        })
+        .collect()
+}
+
+struct DisplayRule<'a> {
+    row: &'a Row,
+    dual: bool,
+    effect: &'a super::OneShown,
+    group: DualGroup,
+    siblings: Vec<Vec<String>>,
+}
+
+/// Φ₃. Fold each connected Dual component once. A second walk in priority
+/// order keeps end order stable even when the connecting row comes last.
 fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row]) -> Hidden {
     use super::{OneShown, ShowScope};
     let dual = super::stable_id(&cfg.account_id, "reltype:dual");
     let mut rules = Vec::new();
     for row in rows {
         let Some(effect) = &row.effects.one_shown else { continue };
-        let mut ids = Vec::new();
-        for (_, end) in expand_ends(cfg, row, at) {
-            for id in end {
-                if cfg.members.get(&id).is_some_and(|m| m.active()) && !ids.contains(&id) {
-                    ids.push(id)
+        let is_dual = row.type_id.as_str() == dual;
+        let mut group = DualGroup { rows: vec![row.id.clone()], members: Vec::new() };
+        let mut siblings = Vec::new();
+        for (_, mut end) in expand_ends(cfg, row, at) {
+            end.retain(|id| cfg.members.get(id).is_some_and(|m| m.active()));
+            for id in &end {
+                if !group.members.contains(id) {
+                    group.members.push(id.clone())
                 }
             }
+            if is_dual && end.len() > 1 {
+                siblings.push(end)
+            }
         }
-        if ids.len() > 1 {
-            rules.push((std::cmp::Reverse(row.priority), &row.type_id, &row.id, effect, ids))
+        if group.members.len() > 1 {
+            rules.push(DisplayRule { row, dual: is_dual, effect, group, siblings })
         }
     }
-    sort::by(&mut rules, |a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
-    // D-523. Fresh successor rows can overlap after concurrent additions.
-    for i in 0..rules.len() {
-        if rules[i].1 != &dual || rules[i].4.is_empty() {
+    sort::by(&mut rules, |a, b| {
+        let a = a.row;
+        let b = b.row;
+        b.priority.cmp(&a.priority).then_with(|| a.type_id.cmp(&b.type_id)).then_with(|| a.id.cmp(&b.id))
+    });
+    for index in 0..rules.len() {
+        let (leader, rest) = rules[index..].split_first_mut().unwrap();
+        if !leader.dual || leader.group.members.is_empty() {
             continue;
         }
+        let mut connected = leader.group.members.clone();
         loop {
-            let mut changed = false;
-            for j in i + 1..rules.len() {
-                if rules[j].1 == &dual && rules[j].4.iter().any(|id| rules[i].4.contains(id)) {
-                    for id in std::mem::take(&mut rules[j].4) {
-                        if !rules[i].4.contains(&id) {
-                            rules[i].4.push(id)
+            let before = connected.len();
+            for r in rest.iter().filter(|r| r.dual) {
+                if r.group.members.iter().any(|id| connected.contains(id)) {
+                    for id in &r.group.members {
+                        if !connected.contains(id) {
+                            connected.push(id.clone())
                         }
                     }
-                    changed = true;
                 }
             }
-            if !changed {
+            if before == connected.len() {
                 break;
             }
         }
+        for r in rest.iter_mut().filter(|r| r.dual) {
+            if !r.group.members.iter().any(|id| connected.contains(id)) {
+                continue;
+            }
+            leader.group.rows.append(&mut r.group.rows);
+            leader.siblings.append(&mut r.siblings);
+            for id in r.group.members.drain(..) {
+                if !leader.group.members.contains(&id) {
+                    leader.group.members.push(id)
+                }
+            }
+        }
     }
-    let suppress = |scope: ShowScope, entries: &[Presence]| {
+    rules.retain(|r| !r.group.members.is_empty());
+    let suppress = |scope: ShowScope, entries: &[Present]| {
         let mut hidden = BTreeSet::new();
         let mut claimed = BTreeSet::new();
-        let rank = |id: &str| {
+        let rank = |id: &String| {
             entries
                 .iter()
                 .enumerate()
-                .find(|(_, e)| e.subject_type == SubjectType::Member && e.subject_id == id)
-                .map(|(i, e)| (!e.is_primary, i))
+                .filter(|(_, e)| e.current.contains(id))
+                .map(|(i, e)| (!e.primary, i))
+                .min()
                 .unwrap_or((true, usize::MAX))
         };
-        for (_, _, _, effect, ids) in &rules {
-            let on = matches!(effect,OneShown::In(scopes) if scopes.contains(&scope));
+        for r in &rules {
+            let on = matches!(r.effect,OneShown::In(scopes) if scopes.contains(&scope));
             let mut candidates: Vec<_> =
-                ids.iter().filter(|id| scope == ShowScope::Lists || rank(id).1 != usize::MAX).collect();
-            // The stable sort preserves end order when nobody is present.
+                r.group.members.iter().filter(|id| scope == ShowScope::Lists || rank(id).1 != usize::MAX).collect();
             sort::by_key(&mut candidates, |id| rank(id));
             for (i, &a) in candidates.iter().enumerate() {
                 for &b in &candidates[i + 1..] {
+                    // D-532. Only pairs across different ends compete.
+                    if r.siblings.iter().any(|end| end.contains(a) && end.contains(b)) {
+                        continue;
+                    }
                     if claimed.insert((a.min(b), a.max(b))) && on && !hidden.contains(a) {
                         hidden.insert(b.clone());
                     }
@@ -554,16 +615,24 @@ fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row]) -> Hidden {
         hidden
     };
     let mut out = Hidden::default();
+    let mut body = Vec::new();
     for &(id, entries) in fronts {
-        let h = suppress(ShowScope::Fronts, entries);
-        if !h.is_empty() {
-            out.hidden_fronts.insert(id.into(), h);
+        let here = present(cfg, entries, at);
+        let hidden = suppress(ShowScope::Fronts, &here);
+        let stored: BTreeSet<String> = sort::set(
+            here.iter()
+                .filter(|e| !e.current.is_empty() && e.current.iter().all(|m| hidden.contains(m)))
+                .map(|e| e.stored.to_owned()),
+        );
+        if !stored.is_empty() {
+            out.hidden_fronts.insert(id.into(), stored);
+        }
+        if id == cfg.account_id {
+            body = here
         }
     }
-    out.hidden_lists = suppress(
-        ShowScope::Lists,
-        fronts.iter().find(|(id, _)| *id == cfg.account_id).map_or(&[], |(_, entries)| *entries),
-    );
+    out.hidden_lists = suppress(ShowScope::Lists, &body);
+    out.groups = rules.into_iter().filter(|r| r.dual).map(|r| r.group).collect();
     out
 }
 

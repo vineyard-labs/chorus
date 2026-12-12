@@ -208,7 +208,8 @@ fn judge(
     restoring: bool,
     preserved: bool,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
-    let checked = if restoring { op::validate(&o) } else { op::validate_new(&o) };
+    let checked =
+        if restoring && (preserved || o.kind != "reltype.delete") { op::validate(&o) } else { op::validate_new(&o) };
     if let Err(e) = checked {
         return Ok(refused(
             &o,
@@ -331,7 +332,7 @@ fn judge(
     if let Some(why) = foreign_scope(conn, &author, &o, preserved)? {
         return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignScope, why)));
     }
-    if let Some(why) = foreign_reference(conn, &author, &o)? {
+    if let Some(why) = foreign_reference(conn, &author, &o, preserved)? {
         return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignReference, why)));
     }
     // A key record against what the server applied and registered (§4.8: references, `stale_key`,
@@ -719,7 +720,12 @@ fn owner_of(conn: &Connection, table: &str, id: &str) -> anyhow::Result<Option<S
 /// profile a highlight goes on, a member put into a group, and the attachments a message or post
 /// carries (else anyone could show another account's private file under their own public post).
 /// Ids the server doesn't know yet pass, as in [`foreign_speaker`].
-pub(crate) fn foreign_reference(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<String>> {
+pub(crate) fn foreign_reference(
+    conn: &Connection,
+    author: &str,
+    o: &Op,
+    preserved: bool,
+) -> anyhow::Result<Option<String>> {
     let p = |k: &str| o.payload.get(k).and_then(serde_json::Value::as_str);
     let mut named: Vec<(&str, &str)> = Vec::new();
     match o.kind.as_str() {
@@ -728,7 +734,7 @@ pub(crate) fn foreign_reference(conn: &Connection, author: &str, o: &Op) -> anyh
             named.extend(p("field_id").map(|f| ("field_def", f)));
         }
         "relationship.set" => {
-            if let Some(id) = o.entity() {
+            if !preserved && let Some(id) = o.entity() {
                 // A group row cannot switch to v1 (or vice versa) by a later sparse edit.
                 let marked = p("form") == Some("v2");
                 if (marked || o.v == 1)
@@ -762,9 +768,11 @@ pub(crate) fn foreign_reference(conn: &Connection, author: &str, o: &Op) -> anyh
                         return Ok(Some("invalid relation interval".into()));
                     }
                     let old = stored.1.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-                    let ty = p("type_id").or(stored.0.as_deref());
+                    let ty = o.payload.get("type_id").map_or(stored.0.as_deref(), serde_json::Value::as_str);
                     let ends = o.payload.get("ends").or(old.as_ref()).and_then(serde_json::Value::as_array);
-                    if let (Some(ty), Some(ends)) = (ty, ends) {
+                    if (o.payload.get("ends").is_some() || o.payload.get("type_id").is_some())
+                        && let (Some(ty), Some(ends)) = (ty, ends)
+                    {
                         let shape = conn
                             .query_row(
                                 "SELECT is_directional,is_symmetric,arity,ends FROM relationship_type
@@ -1053,6 +1061,37 @@ mod relation_tests {
     use serde_json::json;
 
     #[test]
+    fn malformed_historical_groups_do_not_block_rebuild() {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        let now = 1_790_000_000_000;
+        let acct = chorus_core::id::new_id(now as u64, [1; 10]);
+        let scope = format!("account:{acct}");
+        for (n, payload) in [
+            json!({"ends":[{}]}),
+            json!({"ends":[{"role":1,"kind":"member","id":"a"},{"role":"peer","kind":"member","id":"b"}]}),
+            json!({"certain":null}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = chorus_core::id::new_id(now as u64, [n as u8 + 3; 10]);
+            let mut o = make_op(&c, "relationship.set", &scope, Some(&row), payload, now + n as i64, None).unwrap();
+            o.v = 2;
+            o.account_id = Some(acct.clone());
+            o.device_id = Some(SERVER_DEVICE.into());
+            o.occurred_at = Some(now);
+            o.received_at = Some(now);
+            o.seq = Some(oplog::insert(&c, &o, false, false).unwrap());
+            project::after_insert(&c, &o).unwrap();
+        }
+        project::rebuild(&mut c).unwrap();
+        for table in ["relationship", "relation_end"] {
+            assert_eq!(c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
+    }
+
+    #[test]
     fn groups_project_and_enforce_ownership_after_upgrade() {
         for upgrade in [false, true] {
             let mut c = crate::db::open_memory().unwrap();
@@ -1106,13 +1145,31 @@ mod relation_tests {
             );
             let bad = |payload| {
                 let op = make_op(&c, "relationship.set", &scope, Some(&row), payload, now + 4, None).unwrap();
-                assert!(foreign_reference(&c, &acct, &op).unwrap().is_some());
+                assert!(foreign_reference(&c, &acct, &op, false).unwrap().is_some());
             };
             bad(json!({"note":"v1"}));
             c.execute("INSERT INTO relationship_type(id,account_id) VALUES ('theirs','other')", []).unwrap();
             bad(json!({"form":"v2","type_id":"theirs"}));
             c.execute("INSERT INTO member(id,account_id,created_at) VALUES (?1,'other',0)", [id(6)]).unwrap();
             bad(json!({"ends":ends(3)}));
+            for template in ["reltype:dual", "reltype:contains"] {
+                let stable = chorus_core::identity::stable_id(&acct, template);
+                assert!(server_op(&c, &acct, "reltype.delete", &scope, Some(&stable), json!({}), now + 5).is_err());
+            }
+            let check = |p, preserved| {
+                let op = make_op(&c, "relationship.set", &scope, Some(&row), p, now + 6, None).unwrap();
+                foreign_reference(&c, &acct, &op, preserved).unwrap()
+            };
+            assert!(check(json!({"note":"old"}), true).is_none());
+            assert!(check(json!({"ends":ends(3)}), true).is_some(), "replay still checks ownership");
+            put("relationship.set", &row, json!({"since_at":5,"until_at":10}), 7);
+            assert!(check(json!({"until_at":4}), false).is_some());
+            assert!(check(json!({"until_at":4}), true).is_none());
+            assert!(check(json!({"since_at":null,"until_at":4}), false).is_none());
+            put("reltype.set", &ty, json!({"ends":{"peer":["group"]}}), 8);
+            assert!(check(json!({"until_at":9}), false).is_none());
+            assert!(check(json!({"ends":ends(2)}), false).is_some());
+            assert!(check(json!({"ends":ends(2)}), true).is_none());
             assert_eq!(
                 c.query_row("SELECT needs FROM account WHERE id=?1", [&acct], |r| r.get::<_, String>(0)).unwrap(),
                 "[]"
