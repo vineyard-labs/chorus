@@ -6,6 +6,7 @@
   import TextField from './kit/TextField.svelte';
   import Button from './kit/Button.svelte';
   import { channels, latestMessage, members, selfMember, spaces, unread, type ChannelRow, type SpaceRow } from '../data';
+  import { andNames, authorIds, lineageOf, subjectLine } from '../lineage';
   import { chatPrefs, chatTime, discColor, groupsInto, previewOf, privateVisible, stillArchived } from '../chat-list';
   import { chatMembers } from '../subsystems';
   import { bodyAuthors, bodyPresence, frontLayers, frontView } from '../front-view';
@@ -102,6 +103,7 @@
     listSpaces().then((l) => { if (live) directory = new Map(l.map((s) => [s.id, s])); }).catch(() => {});
     return () => { live = false; };
   });
+  const lineage = $derived(lineageOf(projection));
   interface Chat { channel: ChannelRow; space: SpaceRow | undefined; title: string; context: string | null; at: number; unread: number; muted: boolean; archived: boolean; who: string | null; text: string }
   const chats = $derived.by((): Chat[] => {
     const all = channels(projection).filter((c) => !c.archived && c.kind !== 'thread');
@@ -123,7 +125,7 @@
       const title = c.kind === 'member_dm' ? c.name : space?.kind === 'dm' ? spaceTitle(space, directory.get(space.id), accountId)
         : space?.kind === 'shared' ? (groupsInto(space, siblings) ? c.name : space.name) : c.name;
       const notify = (prefs[`${accountId}||notify_channel:${c.id}`] ?? prefs[`||notify_channel:${c.id}`])?.fields.value;
-      const p = previewOf(latest, (id) => names.get(id) ?? '', c.kind !== 'member_dm');
+      const p = previewOf(latest, (id) => names.get(id) ?? '', c.kind !== 'member_dm', lineage);
       out.push({
         channel: c, space, title, at: latest?.occurred_at ?? 0, unread: unread(projection, c.id, accountId), muted: notify === 'none',
         archived: stillArchived(organize.archived.get(c.id), latest?.occurred_at), who: p.who, text: p.text,
@@ -142,7 +144,7 @@
     const list = handoverMessages(projection, hoChannel.id);
     if (!list.length) return null;
     const view = handoverView(projection, accountId, hoChannel.id, bodyIntervals(projection, accountId), reader ?? null);
-    return homeCard(view, list, (id) => who.get(whoKey('member', id))?.name ?? '');
+    return homeCard(view, list, (id) => who.get(whoKey('member', id))?.name ?? '', lineage);
   });
   function readHandover(id: string) {
     if (hoChannel && reader) sync.create('handover.ack', `space:${hoChannel.space_id}`, id, ackPayload(id, reader));
@@ -174,13 +176,16 @@
   // ---- today
   const dayStart = $derived.by(() => { void Math.floor(now / 60_000); const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); });
   const todayEvents = $derived.by(() => {
-    const name = (type: string, id: string) => who.get(whoKey(type, id))?.name;
+    const name = (type: string, id: string, at: number) => {
+      const by = subjectLine(lineage, type, id, at);
+      return by ? andNames(by.ids.map((x) => who.get(whoKey('member', x))?.name ?? 'Someone')) : who.get(whoKey(type, id))?.name;
+    };
     const rows = configured ? named?.saved.switches ?? [] : projection.fronts[accountId]?.switches ?? [];
     const switches = rows.map((s) => ({ id: s.id, occurred_at: s.occurred_at, retracted: s.retracted,
       resulting_front: s.resulting_front.map((e) => { const x = e as { layer_id?: string; level?: string; subject_type: string; subject_id: string; is_primary: boolean };
-        return { level: x.layer_id ?? x.level ?? 'front', is_primary: x.is_primary, name: name(x.subject_type, x.subject_id) }; }) }));
+        return { level: x.layer_id ?? x.level ?? 'front', is_primary: x.is_primary, name: name(x.subject_type, x.subject_id, s.occurred_at) }; }) }));
     const ps = ownPosts(projection).filter((p) => !p.deleted).map((p) => ({ id: p.id, occurred_at: p.occurred_at, reply_to: p.reply_to, repost_of: p.repost_of,
-      title: p.title, text: p.text, author: p.authors.map((a) => who.get(whoKey('member', a))?.name).find(Boolean) ?? null }));
+      title: p.title, text: p.text, author: authorIds(lineage, p).map((a) => who.get(whoKey('member', a))?.name).find(Boolean) ?? null }));
     return H.today(switches, ps, dayStart, layers.map((l) => ({ id: l.id, name: l.name })));
   });
 

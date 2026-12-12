@@ -13,7 +13,11 @@
   import Pill from './kit/Pill.svelte';
   import Switch from './kit/Switch.svelte';
 
-  let { projection, dark = false }: { projection: Projection; dark?: boolean } = $props();
+  let { projection, dark = false, at }: { projection: Projection; dark?: boolean;
+    /** The remap a profile's Lineage line points at. */
+    at?: string } = $props();
+  /** Brings that remap into view and marks it, once. */
+  function pointed(node: HTMLElement, here: boolean) { if (here) node.scrollIntoView({ block: 'center' }); }
   const remaps = $derived.by(() => { void projection; return sync.remaps(); });
   const known = $derived(memberNames(projection, sync.accountId));
   const name = (id: string) => known.get(id) ?? 'Someone';
@@ -77,7 +81,7 @@
   {#if !remaps.length}<EmptyState icon="swap" label="No remaps yet" action="New remap" onaction={start} />{/if}
   {#each remaps as r (r.id)}
     {@const shown = all.has(r.id) || r.entries.length <= 5 ? r.entries : r.entries.slice(0, 4)}
-    <article aria-label="Remap, {dateText(r.effective_at)}">
+    <article aria-label="Remap, {dateText(r.effective_at)}" class:at={r.id === at} use:pointed={r.id === at}>
       <div class="head"><strong>{spanText(r.effective_at, r.until_at)}</strong>{#if r.reversed}<Pill>Reversed</Pill>{/if}</div>
       <p class="quiet">{what(r)}</p>
       <ul>{#each shown as e (e.id)}<li>{changeLine(e as never, name)}</li>{/each}</ul>
@@ -123,6 +127,7 @@
   .quiet { color: var(--ink-3); font-size: var(--fs-sm); line-height: 18px; }
   .said { padding: 10px var(--s-3); border-radius: var(--r-row); background: var(--accent-soft); font-size: var(--fs-md); }
   article { display: grid; gap: var(--s-2); padding: 14px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); }
+  article.at { border-color: var(--accent); }
   .head { display: flex; align-items: center; gap: var(--s-2); }
   .head strong { flex: 1; font-weight: 600; }
   ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; font-size: var(--fs-md); line-height: 21px; overflow-wrap: anywhere; }

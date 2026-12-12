@@ -117,6 +117,19 @@ describe('fronting display (D-122, F3)', () => {
       'Ama joined Fox', 'Nai moved inward', 'Ama left', 'Vio left', 'Nai left']);
   });
 
+  it('names people as a remap reads them: no taking over from themselves, and a plural for two (I3d)', () => {
+    const states = [
+      { id: '1', at: 100, entries: [p('wren', 'front', true)] },
+      { id: '2', at: 200, entries: [p('ember', 'front', true), p('kit', 'present')] },
+      { id: '3', at: 300, entries: [p('ember', 'front', true), p('wren', 'front'), p('kit', 'other')] },
+      { id: '4', at: 400, entries: [p('ember', 'front', true), p('wren', 'front'), p('fox', 'front'), p('pair', 'other')] },
+    ];
+    const names: Record<string, string> = { wren: 'Ember', ember: 'Ember', kit: 'Kit', fox: 'Fox', pair: 'Wren and Ash' };
+    const lines = story(states, ['front', 'present'], 'present', (id) => id, (_, id) => names[id], (_, id) => id === 'pair');
+    expect(lines.map((l) => [l.text, l.came])).toEqual([['Ember started fronting', true], ['Ember started fronting', true], ['Kit came close', true],
+      ['Ember started fronting', true], ['Kit moved outward', false], ['Fox joined Ember', true], ['Wren and Ash are other', true], ['Kit left', false]]);
+  });
+
   it('gives up primary when leaving the front, and gives it to the first into an empty one', () => {
     const current = [p('fox', 'front', true), p('nai', 'cocon')];
     type Move = { type: string; id: string; layer: string | null; primary?: boolean };

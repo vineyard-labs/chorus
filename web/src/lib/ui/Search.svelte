@@ -18,6 +18,7 @@
   import type { FriendPost } from '../friends-feed';
   import { pollOf } from '../polls';
   import PollCard from './PollCard.svelte';
+  import { authorText, lineageOf } from '../lineage';
   import Message from './Message.svelte';
   import PostCard from './PostCard.svelte';
   import FriendPostCard from './FriendPostCard.svelte';
@@ -175,7 +176,8 @@
   const lookup = (id:string) => {const m=messageById(projection,id);return m && visible(m) ? m : undefined;};
   const noop = () => {};
   const chatName = (id: string) => channels(projection).find((c) => c.id === id)?.name ?? 'Chat';
-  const who = (m: MessageRow) => (m.authors ?? []).map((a) => people.get(a)?.display_name ?? people.get(a)?.name).filter(Boolean).join(' & ') || 'Someone';
+  const lineage = $derived(lineageOf(projection));
+  const who = (m: MessageRow) => lineage?.byline(m) ? authorText(lineage, m, (a) => people.get(a)?.display_name ?? people.get(a)?.name ?? 'Someone') : (m.authors ?? []).map((a) => people.get(a)?.display_name ?? people.get(a)?.name).filter(Boolean).join(' & ') || 'Someone';
   /** a click on a button or link inside a result (a spoiler's Reveal) is that control's, not the result's */
   const inner = (e: MouseEvent) => { const b = (e.target as HTMLElement).closest('button, a'); return !!b && b !== e.currentTarget; };
   const goChat = (id: string) => { location.hash = `/chat/${id}`; onclose?.(); };
@@ -231,7 +233,7 @@
       {@const context = contexts.get(hit.id) ?? []}
       <div class="match" role="link" tabindex="0" aria-label="Message search result" onclick={(e) => !inner(e) && open(hit)} onkeydown={(e) => e.key === 'Enter' && e.target === e.currentTarget && open(hit)}>
         <p class="where">{who(hit)} · {chatName(hit.channel_id)} · {new Date(hit.occurred_at).toLocaleString()}</p>
-        {#each context as m (m.id)}<div class:matched={m.id===hit.id}><Message {m} readOnly cont={false} {people} {dark} {lookup} mine={false} right={false} onreply={noop} onreplyin={noop} onquote={noop} onedit={noop} ondelete={noop} onrestore={noop} onpin={noop} onforward={noop} onselect={noop} selecting={false} selected={false} onthread={noop} reacts={reacts.get(m.id)} speaker={null} onreact={noop} {emojiById} cwAutoExpand={false} extra={pollBody}/></div>{/each}
+        {#each context as m (m.id)}<div class:matched={m.id===hit.id}><Message {m} {lineage} readOnly cont={false} {people} {dark} {lookup} mine={false} right={false} onreply={noop} onreplyin={noop} onquote={noop} onedit={noop} ondelete={noop} onrestore={noop} onpin={noop} onforward={noop} onselect={noop} selecting={false} selected={false} onthread={noop} reacts={reacts.get(m.id)} speaker={null} onreact={noop} {emojiById} cwAutoExpand={false} extra={pollBody}/></div>{/each}
       </div>
     {:else}<EmptyState icon="search" label="No matches" />{/each}
   {:else if scope==='switches'}

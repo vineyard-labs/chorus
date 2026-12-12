@@ -7,6 +7,7 @@
   import { core } from '../core';
   import { buckets, members, reactions as allReactions, type MemberRow } from '../data';
   import { canWriteAs, postReaction, posts } from '../posts';
+  import { authorText, lineageOf } from '../lineage';
   import { replyAudience } from '../profile-audience';
   import { authorProfileHref, mergedReactions, opensPost, quoteView, remoteNames, tagLine, threadAncestors, threadQuotes, threadReplies, type PostDetail, type ThreadItem, type ThreadPost } from '../post-threads';
   import QuoteEmbed from './QuoteEmbed.svelte';
@@ -86,7 +87,7 @@
     return quoteView(id, postById, name, item.remote?.quoted ?? (id && !postById.has(id) ? remotePost(id) : null));
   };
   const focused = $derived(own ?? (detail ? detail as ThreadPost : null));
-  const focusedNames = $derived(own ? own.authors.map(name).join(' & ') : detail ? remoteNames(detail) : '');
+  const focusedNames = $derived(own ? authorText(lineageOf(projection), own, name) : detail ? remoteNames(detail) : '');
   const focusedOwn = $derived(!!own || detail?.account_id === sync.accountId);
   const liveBuckets = $derived(new Set(buckets(projection).map((b) => b.id)));
   const replyStart = $derived(replyAudience(focusedOwn, own ? own.visibility : detail?.visibility, liveBuckets));

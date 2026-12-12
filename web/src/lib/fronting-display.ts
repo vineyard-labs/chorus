@@ -297,12 +297,16 @@ export function withPrimary<M extends { type: string; id: string; layer: string 
   });
 }
 
-export interface StoryLine { changeId: string; at: number; subjectType: string; subjectId: string; text: string; layerId: string | null }
+export interface StoryLine { changeId: string; at: number; subjectType: string; subjectId: string; text: string; layerId: string | null;
+  /** They came in with this change (else they moved, or left). */
+  came: boolean }
 export interface FrontState { id: string; at: number; entries: FrontPresence[] }
 
-/** Successive front states as plain sentences (F3.7; Android FrontStory). */
+/** Successive front states as plain sentences (F3.7; Android FrontStory). A name is asked for at the
+ * change's own time, since a remap can read it as someone else from then on (IDENTITY §4.2);
+ * `several`: it names more than one person. */
 export function story(states: FrontState[], order: string[], outermost: string | null, layerName: (id: string) => string,
-  name: (type: string, id: string) => string): StoryLine[] {
+  name: (type: string, id: string, at: number) => string, several: (type: string, id: string, at: number) => boolean = () => false): StoryLine[] {
   const inner = order[0];
   const out: StoryLine[] = [];
   let prev: FrontPresence[] = [];
@@ -315,23 +319,25 @@ export function story(states: FrontState[], order: string[], outermost: string |
     const mentioned = new Set<string>();
     for (const e of s.entries) {
       const was = before.get(key(e));
-      const who = name(e.subject_type, e.subject_id);
+      const who = name(e.subject_type, e.subject_id, s.at);
+      // someone reading as the same person is not someone to take over from or to join
+      const other = (x: FrontPresence | undefined) => { const n = x && name(x.subject_type, x.subject_id, s.at); return n === who ? undefined : n; };
       let text: string | null;
       if (was?.layer_id === e.layer_id) text = null;
-      else if (e.layer_id === inner && !was && leftFront.length) { mentioned.add(key(leftFront[0])); text = `${who} took over from ${name(leftFront[0].subject_type, leftFront[0].subject_id)}`; }
-      else if (e.layer_id === inner && !was && stayed.length) text = `${who} joined ${name(stayed[0].subject_type, stayed[0].subject_id)}`;
+      else if (e.layer_id === inner && !was && leftFront.length) { mentioned.add(key(leftFront[0])); text = other(leftFront[0]) ? `${who} took over from ${other(leftFront[0])}` : `${who} started fronting`; }
+      else if (e.layer_id === inner && !was && stayed.some(other)) text = `${who} joined ${other(stayed.find(other))}`;
       else if (!was && e.layer_id === inner) text = `${who} started fronting`;
       else if (!was && e.layer_id === outermost) text = `${who} came close`;
-      else if (!was) text = `${who} is ${layerName(e.layer_id).toLowerCase()}`;
+      else if (!was) text = `${who} ${several(e.subject_type, e.subject_id, s.at) ? 'are' : 'is'} ${layerName(e.layer_id).toLowerCase()}`;
       else {
         const rank = (id: string) => (order.indexOf(id) < 0 ? Infinity : order.indexOf(id));
         text = rank(e.layer_id) < rank(was.layer_id) ? `${who} moved inward` : `${who} moved outward`;
       }
-      if (text) out.push({ changeId: s.id, at: s.at, subjectType: e.subject_type, subjectId: e.subject_id, text, layerId: e.layer_id });
+      if (text) out.push({ changeId: s.id, at: s.at, subjectType: e.subject_type, subjectId: e.subject_id, text, layerId: e.layer_id, came: !was });
     }
     for (const e of prev) {
       if (after.has(key(e)) || mentioned.has(key(e))) continue;
-      out.push({ changeId: s.id, at: s.at, subjectType: e.subject_type, subjectId: e.subject_id, text: `${name(e.subject_type, e.subject_id)} left`, layerId: null });
+      out.push({ changeId: s.id, at: s.at, subjectType: e.subject_type, subjectId: e.subject_id, text: `${name(e.subject_type, e.subject_id, s.at)} left`, layerId: null, came: false });
     }
     prev = s.entries;
   }
