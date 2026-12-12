@@ -212,7 +212,7 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
     fun open(e: Entry) { model.subject(e.subjectType, e.subjectId)?.let { placing = it } }
     fun options(e: Entry) { model.subject(e.subjectType, e.subjectId)?.let { rowMenu = it } }
     fun lineFor(e: Entry): String? {
-        val status = if (view.preset != Preset.Simple && e.subjectType == "member") model.accountPrefs.memberStatus[e.subjectId]?.takeIf { FrontingDisplay.statusShowing(it, since[e.subjectId]) }?.line(model.states) else null
+        val status = if (view.preset != Preset.Simple && e.subjectType == "member") FrontingDisplay.statusLineFor(model.accountPrefs.memberStatus[e.subjectId], model.states, since[e.subjectId]) else null
         if (status != null) return status
         val pronouns = if (e.subjectType == "member") model.member(e.subjectId)?.pronouns?.takeIf { it.isNotBlank() } else null
         val at = since[e.subjectId]?.let { "since ${time.format(Date(it))}" }

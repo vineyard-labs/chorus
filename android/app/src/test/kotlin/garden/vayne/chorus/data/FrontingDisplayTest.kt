@@ -109,6 +109,29 @@ class FrontingDisplayTest {
         assertTrue("On a walk" in FrontingDisplay.statusChoices(emptyList(), MemberStatus(listOf("On a walk"))))
     }
 
+    @Test fun theStatusLineIsTheLabelWhileItStillShows() {
+        val states = listOf(CustomState("b1", "Blurry", null, null, null))
+        val clears = MemberStatus(listOf("low_spoons"), "Typing only", 1_000_000, true)
+        assertEquals("Low spoons · Typing only", FrontingDisplay.statusLineFor(clears, states, 900_000))
+        assertEquals("not in the front: nothing to clear yet", "Low spoons · Typing only", FrontingDisplay.statusLineFor(clears, states, null))
+        assertNull("left and came back after setting it", FrontingDisplay.statusLineFor(clears, states, 2_000_000))
+        assertEquals("Blurry", FrontingDisplay.statusLineFor(MemberStatus(listOf("state:b1")), states, 2_000_000))
+        assertNull(FrontingDisplay.statusLineFor(null, states, 5))
+        assertNull(FrontingDisplay.statusLineFor(MemberStatus(), states, null))
+    }
+
+    @Test fun eachMemberGetsTheLineThatStillShowsAndNobodyElse() {
+        val statuses = mapOf(
+            "fox" to MemberStatus(listOf("busy"), null, 1_000_000, true),                // came back after setting it: gone
+            "ama" to MemberStatus(listOf("tired"), "slow day", 1_000_000, true),         // away: shown
+            "nai" to MemberStatus(listOf("needs_quiet"), null, 1_000_000, false),        // never clears
+            "vio" to MemberStatus(listOf("busy"), null, 1_000_000, true))                // still the stretch it was set in: shown
+        val lines = FrontingDisplay.statusLines(statuses, emptyList(), mapOf("fox" to 2_000_000L, "vio" to 1_000_000L, "nai" to 2_000_000L))
+        assertEquals(mapOf("ama" to "Tired · slow day", "nai" to "Needs quiet", "vio" to "Busy"), lines)
+        assertTrue("sab has no state", "sab" !in lines)
+        assertTrue(FrontingDisplay.statusLines(emptyMap(), emptyList(), emptyMap()).isEmpty())
+    }
+
     @Test fun sceneSortsEntriesIntoNestedSeparateAndAway() {
         val display = FrontingDisplay.Settings(layers = mapOf("present" to FrontingDisplay.LayerLook(null, null, true, null)),
             fronts = mapOf("acct" to FrontingDisplay.FrontView(hiddenLayers = setOf("away"))))

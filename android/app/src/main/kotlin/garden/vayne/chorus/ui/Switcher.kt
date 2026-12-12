@@ -90,6 +90,8 @@ fun Switcher(chorus: Chorus, model: Model, frontId: String? = null, addTo: Strin
     val named = model.namedFronts
     val accountId = chorus.device?.accountId.orEmpty()
     val target = frontId ?: named?.bodyId
+    // the status line under a member's name (IDENTITY §5.9), as it reads in the front being switched
+    val statuses = rememberStatusLines(chorus, model, target ?: accountId)
     val frontLabel = frontName(target?.let { named?.fronts?.get(it) })
     val scene = FrontScene.build(model, target ?: accountId, if (named != null && target != null) named.entries(target) else model.current, accountId)
     // the cycle: nested layers inner to outer, then the separately listed ones
@@ -191,7 +193,7 @@ fun Switcher(chorus: Chorus, model: Model, frontId: String? = null, addTo: Strin
             items(subjects, key = { "${it.type}:${it.id}" }) { s ->
                 val e = placed.firstOrNull { it.subjectType == s.type && it.subjectId == s.id }
                 val layer = e?.let(layerOf)
-                PickFace(s, layer, e?.level, Modifier.combinedClickable(onClickLabel = "Place ${s.name}", onLongClick = {
+                PickFace(s, layer, e?.level, statuses.takeIf { s.type == "member" }?.get(s.id), Modifier.combinedClickable(onClickLabel = "Place ${s.name}", onLongClick = {
                     placed.removeAll { it.subjectType == s.type && it.subjectId == s.id }
                 }) { tap(s) })
             }
@@ -243,10 +245,10 @@ internal fun switchSubjects(model: Model, query: String, accountId: String, pins
 
 /** A face in the switch grid, ringed and tagged with the layer it's placed on (F3.2). */
 @Composable
-private fun PickFace(s: Subject, layer: SceneLayer?, layerId: String?, modifier: Modifier) {
+private fun PickFace(s: Subject, layer: SceneLayer?, layerId: String?, status: String?, modifier: Modifier) {
     val p = LocalChorusPalette.current
     val ink = layer?.let { layerInk(it.style, parseHex(it.color), p) }
-    Column(modifier.clip(RoundedCornerShape(12.dp)).semantics { contentDescription = s.name + (layer?.let { ", ${it.name}" } ?: layerId?.let { ", $it" } ?: "") },
+    Column(modifier.clip(RoundedCornerShape(12.dp)).semantics { contentDescription = s.name + (layer?.let { ", ${it.name}" } ?: layerId?.let { ", $it" } ?: "") + (status?.let { ", $it" } ?: "") },
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         val ring = Modifier.size(62.dp).clip(CircleShape).then(when {
             ink == null -> Modifier
@@ -260,6 +262,7 @@ private fun PickFace(s: Subject, layer: SceneLayer?, layerId: String?, modifier:
         }
         Text(s.name, color = p.ink, fontSize = 13.sp, fontWeight = if (layer != null) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+        StatusLineText(status, Modifier.fillMaxWidth(), fontSize = 11.sp, textAlign = TextAlign.Center)
         if (layer != null && ink != null) LayerTag(layer.name, ink) else Spacer(Modifier.height(15.dp))
     }
 }

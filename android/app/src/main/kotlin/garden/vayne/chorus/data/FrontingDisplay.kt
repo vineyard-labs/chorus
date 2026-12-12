@@ -169,6 +169,16 @@ object FrontingDisplay {
      * they left and came back. A minute's slack for the clock of the device that set it. */
     fun statusShowing(status: MemberStatus, since: Long?): Boolean = !status.clearOnLeave || since == null || since <= status.at + 60_000
 
+    /** The line a state shows right now, or null when it has cleared on leave or says nothing: the one place the
+     * label and the clear-on-leave rule meet (the status line beside a name, IDENTITY §5.9). */
+    fun statusLineFor(status: MemberStatus?, states: List<CustomState>, since: Long?): String? =
+        status?.takeIf { statusShowing(it, since) }?.line(states)?.ifEmpty { null }
+
+    /** Each of our members' status line that still shows, by member id; [since] is the start of each one's current
+     * stretch in the front being shown. Members with no state, or one that cleared on leave, have no entry. */
+    fun statusLines(statuses: Map<String, MemberStatus>, states: List<CustomState>, since: Map<String, Long>): Map<String, String> =
+        statuses.mapNotNull { (id, status) -> statusLineFor(status, states, since[id])?.let { id to it } }.toMap()
+
     /** The default look of the layer at `index` among the nested (not separately listed) ones. */
     fun defaultStyle(index: Int): Style = when (index) { 0 -> Style.Solid; 1 -> Style.Dashed; else -> Style.Faint }
 
