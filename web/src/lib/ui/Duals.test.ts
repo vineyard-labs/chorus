@@ -88,6 +88,12 @@ describe('what each screen shows', () => {
   });
 });
 
+it('every icon these screens name exists', () => {
+  for (const file of ['DualSheet', 'DualSwap', 'ProfileRelationships'])
+    for (const [, name] of readFileSync(new URL(`./${file}.svelte`, import.meta.url), 'utf8').matchAll(/(?:icon|<Icon name)="([a-z-]+)"/g))
+      expect(existsSync(new URL(`../../../public/icons/${name}.svg`, import.meta.url)), `${file}: ${name}`).toBe(true);
+});
+
 // ── the sheet and the lists, mounted in a real browser with the real core ──
 const root = fileURLToPath(new URL('../../../', import.meta.url)).replaceAll('\\', '/').replace(/\/$/, '');
 const svelte = `${root}/node_modules/svelte/src`;

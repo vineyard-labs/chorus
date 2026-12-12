@@ -178,7 +178,7 @@
 {#if dualOpen}<Lazy load={screens.dual} {projection} {id} dual={dualOpen.dual} {dark} onclose={() => (dualOpen = null)} />{/if}
 {#if past && !forgetting}
   <MenuSheet title="Dual with {othersText(past)}" subtitle="until {dateText(past.until!)}" onclose={() => (past = null)}>
-    <MenuRow icon="undo" label="Bring it back" sub="As if it had not ended" onclick={() => again('revive')} />
+    <MenuRow icon="history" label="Bring it back" sub="As if it had not ended" onclick={() => again('revive')} />
     <MenuRow icon="delete" danger label="Remove it, it was a mistake" onclick={() => (forgetting = true)} />
   </MenuSheet>
 {/if}
@@ -234,6 +234,7 @@
   .relations ul { list-style: none; display: grid; gap: var(--s-2); margin: 0; padding: 0; }
   .link { padding: var(--s-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); }
   .link { display: flex; justify-content: space-between; gap: var(--s-2); }
+  .who :global(.pill) { justify-self: start; }
   .link small { color: var(--ink-3); }
   label { display: grid; gap: var(--s-1); color: var(--ink-3); font-size: var(--fs-sm); }
   input, select { box-sizing: border-box; width: 100%; min-width: 0; padding: var(--s-3) 14px; border: 0; border-radius: var(--r-row); background: var(--surface-2); color: var(--ink); font: inherit; font-size: var(--fs-md); }
