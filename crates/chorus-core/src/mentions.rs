@@ -10,7 +10,7 @@
 //! The server notifies from this (`activity.rs`); apps can use it for a mention inbox. Callers
 //! supply the lookups ([`Directory`]) from their own data.
 
-use std::collections::BTreeSet;
+use crate::map::Set as BTreeSet;
 
 use serde::Serialize;
 use serde_json::Value;

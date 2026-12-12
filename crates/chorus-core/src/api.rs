@@ -4,7 +4,7 @@
 //! wire shapes are exactly the documented JSON (DATA_MODEL.md). Errors are `Err(String)` with a
 //! human-readable message (feed errors are JSON `{pos, message}` for the editor).
 
-use std::collections::BTreeMap;
+use crate::map::Map as BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -518,7 +518,7 @@ pub fn note_tags(messages_json: &str) -> Result<String, String> {
             crate::text::hashtags(m.get("text").and_then(Value::as_str).unwrap_or(""), entities)
         })
         .collect();
-    let mut counts: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+    let mut counts: crate::map::Map<&str, u32> = crate::map::Map::new();
     for t in tags.iter().flatten() {
         *counts.entry(t.as_str()).or_default() += 1;
     }
@@ -695,7 +695,7 @@ pub fn frame_kind(json: &str) -> Result<String, String> {
         return Err("bad frame JSON: a frame is an object".into());
     }
     let fields = object_spans(json).map_err(|e| format!("bad frame JSON: {e}"))?;
-    let mut keys = std::collections::BTreeSet::new();
+    let mut keys = crate::map::Set::new();
     let mut kind = None;
     for (key, raw) in &fields {
         if !keys.insert(key.as_str()) {
@@ -1584,7 +1584,7 @@ pub fn seal_op_open_finish(op_json: &str, created_json: &str, slots_json: &str) 
 /// §3.1). Any failure delivers nothing (§8.3).
 #[cfg(feature = "seal")]
 pub fn seal_op_open(op_json: &str, created_json: &str, keys_json: &str) -> Result<String, String> {
-    use std::collections::BTreeMap;
+    use crate::map::Map as BTreeMap;
     let (o, payload) = op_and_payload(op_json)?;
     let kind = class_kind(&o)?.to_string();
     let created = created_op(created_json)?;

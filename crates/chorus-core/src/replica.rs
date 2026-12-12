@@ -440,7 +440,7 @@ impl Replica {
         d: &DeviceNow,
         egress: Egress,
     ) -> Result<(Vec<String>, Vec<Outgoing>), OpError> {
-        let mut ids = std::collections::BTreeSet::new();
+        let mut ids = crate::map::Set::new();
         let mut ops = Vec::with_capacity(batch.len());
         for (id, n) in batch {
             if id.is_empty() || self.store.holds(&id) || !ids.insert(id.clone()) {
@@ -754,7 +754,7 @@ impl Replica {
     }
 
     /// The refusals *Sync issues* may show, by op id ([`MemStore::issues`]).
-    pub fn refusals(&self) -> std::collections::BTreeMap<String, crate::sync::AckError> {
+    pub fn refusals(&self) -> crate::map::Map<String, crate::sync::AckError> {
         self.store.issues().map(|(o, e)| (o.id.clone(), e.clone())).collect()
     }
 
@@ -964,7 +964,7 @@ mod tests {
         meta.meta_dirty = false;
         let r2 = Replica::restore("dev", 7, Some(meta), vec![parent.clone(), dependent.clone()], None);
         let order: Vec<String> =
-            r2.store.pending(&std::collections::BTreeSet::new(), 10, false).iter().map(|o| o.id.clone()).collect();
+            r2.store.pending(&crate::map::Set::new(), 10, false).iter().map(|o| o.id.clone()).collect();
         assert_eq!(order, vec![parent.id.clone(), dependent.id.clone()], "by clock, the parent first");
     }
 
@@ -1353,7 +1353,7 @@ mod tests {
         r.store.local_order.clear();
         r.store.ops.insert(o.id.clone(), crate::server_auth::test_record(o, false));
         r.store.demote_for_restore(&space);
-        let none = std::collections::BTreeSet::new();
+        let none = crate::map::Set::new();
         assert!(r.store.pending(&none, usize::MAX, true).is_empty(), "the legacy queue leaves it out");
         assert_eq!(r.store.pending_records(true).count(), 1);
         assert_eq!(r.restoring_blobs(), vec![hash]);
@@ -2421,7 +2421,7 @@ mod tests {
             deletes.extend(d482_deletes(&leader.tick(60_000)));
             deletes.extend(d482_deletes(&leader.on_frame(r9_welcome(&scopes, "e2", true), 61_000)));
             deletes.extend(d482_deletes(&leader.tick(120_000)));
-            let ids: std::collections::BTreeSet<&str> = deletes.iter().map(|(id, _)| id.as_str()).collect();
+            let ids: crate::map::Set<&str> = deletes.iter().map(|(id, _)| id.as_str()).collect();
             assert_eq!(ids.len(), 1, "{reload:?}: one delete op, never a second: {deletes:?}");
             assert!(deletes.iter().all(|(_, e)| *e == entity), "{reload:?}: only M is deleted: {deletes:?}");
         }
@@ -2682,7 +2682,7 @@ mod tests {
                 crate::server_auth::parse_record(&serde_json::to_string(r).unwrap(), serde_json::from_str).unwrap()
             })
             .collect();
-        assert_eq!(meta.awaiting_canonical, std::collections::BTreeSet::from([foreign.id.clone(), own.id.clone()]));
+        assert_eq!(meta.awaiting_canonical, crate::map::Set::from([foreign.id.clone(), own.id.clone()]));
 
         let mut reopened = Replica::restore("dev", 1, Some(meta.clone()), rows.clone(), Some(saved.hlc_last));
         assert_eq!(reopened.store.awaiting_canonical, meta.awaiting_canonical);
@@ -2706,7 +2706,7 @@ mod tests {
             })
             .collect();
         let mut reopened = Replica::restore("dev", 1, Some(broken), disk, Some(saved.hlc_last));
-        assert_eq!(reopened.store.awaiting_canonical, std::collections::BTreeSet::from([foreign.id.clone()]));
+        assert_eq!(reopened.store.awaiting_canonical, crate::map::Set::from([foreign.id.clone()]));
         assert_eq!(reopened.store.restoring.iter().collect::<Vec<_>>(), vec![own.id.as_str()]);
         assert!(reopened.store.local_order.is_empty(), "a protected copy is never a fresh write");
         assert!(reopened.take_record_changes().meta.is_some(), "the checked markers are saved");
@@ -2753,7 +2753,7 @@ mod tests {
 
     /// The words a search over the message rows of `tab`'s projection can find (what the web
     /// SearchIndex and Android's search cards index from the rows the deltas carry).
-    fn d488_words(tab: &mut Replica) -> std::collections::BTreeSet<String> {
+    fn d488_words(tab: &mut Replica) -> crate::map::Set<String> {
         let rows = tab.projection().rows.get("message").cloned().unwrap_or_default();
         rows.values()
             .filter(|m| m.exists)
@@ -2921,8 +2921,7 @@ mod tests {
 
         // a cold open from the disk: the old snapshot is not adopted, the new one is
         let changes = tab.take_record_changes();
-        let mut rows: std::collections::BTreeMap<String, Record> =
-            saved.ops.into_iter().map(|r| (r.id.clone(), r)).collect();
+        let mut rows: crate::map::Map<String, Record> = saved.ops.into_iter().map(|r| (r.id.clone(), r)).collect();
         rows.extend(changes.ops.into_iter().map(|r| (r.id.clone(), r)));
         let meta = changes.meta.or(saved.meta);
         for (snapshot, adopted) in [(before, false), (after, true)] {

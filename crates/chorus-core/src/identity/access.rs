@@ -10,7 +10,7 @@
 //! I1 leaves out what §5.7 adds later: `chat_exclude` (`Excluded`), lineage (`closed_for_us`,
 //! I3) and exclusions through `inseparable`. Each is named where it belongs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::{Deserialize, Serialize};
 

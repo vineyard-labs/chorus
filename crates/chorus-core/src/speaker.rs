@@ -562,7 +562,7 @@ mod tests {
         };
         let mut system = System::legacy("body", vec![p("gone", "front"), p("co", "cocon"), p("present", "present")]);
         let mut chorus = Front::new("chorus".into(), "Chorus".into());
-        chorus.authorship_layers = Some(std::collections::BTreeSet::from(["quiet".into(), "front".into()]));
+        chorus.authorship_layers = Some(crate::map::Set::from(["quiet".into(), "front".into()]));
         chorus.set_presence(vec![p("custom", "quiet"), p("co", "front")]);
         system.fronts.insert("chorus".into(), chorus);
         let c = SpeakerContext { members: vec!["co".into(), "present".into(), "custom".into()], ..Default::default() };

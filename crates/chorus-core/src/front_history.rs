@@ -5,7 +5,7 @@
 //! a manual override. This fold retains both orders and never mutates the source operations.
 //! Effective/inherited history is a separate projection; these intervals describe OWN presence.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

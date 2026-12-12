@@ -11,7 +11,7 @@
 //! force keeps reading through it; a record written before `effective_at` or from `until_at` on
 //! reads as if the mapping had expired.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

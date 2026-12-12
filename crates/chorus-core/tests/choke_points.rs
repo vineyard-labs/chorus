@@ -138,3 +138,82 @@ fn the_lineage_scan_catches_each_way_the_rule_is_broken() {
     // and is not allowed in another file under an allowed function's name
     assert!(!lineage_answers("api.rs", "fn past_default() {\n    RemapMode::Shared => 1,\n}").is_empty());
 }
+
+// ---- the ordered maps of core come from `chorus_core::map` -------------------------------------
+//
+// On wasm the standard library's B-tree costs several KB per key and value type, so core's ordered
+// maps and sets are `crate::map`'s: compact there, the standard ones everywhere else (D-524,
+// NOTES.md). Native builds cannot tell the two apart; this scan does. Test code is scanned too, or
+// it would stop compiling where a test is ever built for wasm.
+
+/// Where the standard collections may be named: the module that chooses, and the access reference,
+/// which is never in the web core.
+const STANDARD_MAPS: &[&str] = &["map.rs", "map/", "access/reference/"];
+
+/// Every path in `source` to a standard ordered collection, as `line: path`.
+fn standard_maps(file: &str, source: &str) -> Vec<String> {
+    if STANDARD_MAPS.iter().any(|allowed| file.starts_with(allowed)) {
+        return Vec::new();
+    }
+    let code: String = source.lines().map(|l| l.split("//").next().unwrap_or_default().to_string() + "\n").collect();
+    let mut found = Vec::new();
+    for (at, module) in code.match_indices("collections::") {
+        let rest = &code[at + module.len()..];
+        // the whole list of a `use`, or the one path that follows
+        let path = match rest.strip_prefix('{') {
+            Some(list) => list.split('}').next().unwrap_or_default(),
+            None => rest.split(|c: char| !(c.is_alphanumeric() || "_:*".contains(c))).next().unwrap_or_default(),
+        };
+        if ["BTreeMap", "BTreeSet", "btree_map", "btree_set", "*"].iter().any(|name| path.contains(name)) {
+            found.push(format!("{}: {module}{}", code[..at].matches('\n').count() + 1, path.trim()));
+        }
+    }
+    found
+}
+
+#[test]
+fn core_names_no_standard_ordered_collection() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&src, &mut files);
+    files.sort();
+    assert!(files.iter().any(|f| f.ends_with("map.rs")), "the scan did not find map.rs");
+    let mut offenders = Vec::new();
+    for path in &files {
+        let rel = path.strip_prefix(&src).expect("under src").to_string_lossy().replace('\\', "/");
+        let text = std::fs::read_to_string(path).expect("read");
+        offenders.extend(standard_maps(&rel, &text).into_iter().map(|site| format!("src/{rel}:{site}")));
+    }
+    assert!(
+        offenders.is_empty(),
+        "these name the standard BTreeMap/BTreeSet, which cost the web core its size budget; write \
+         `use crate::map::{{Map as BTreeMap, Set as BTreeSet}};` (or `crate::map::Map` inline) instead:\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn the_map_scan_catches_each_way_the_rule_is_broken() {
+    for source in [
+        "use std::collections::BTreeMap;",
+        "use std::collections::{BTreeMap, BTreeSet, HashMap};",
+        "use std::collections::{\n    HashMap,\n    BTreeSet,\n};",
+        "use std::collections::btree_map::Entry;",
+        "use std::collections::*;",
+        "    let mut seen = std::collections::BTreeSet::new();",
+        "pub struct Clocks(pub std::collections::BTreeMap<String, Hlc>);",
+        "use std::{collections::BTreeMap, fmt};",
+        "use alloc::collections::BTreeMap;",
+    ] {
+        assert!(!standard_maps("sync.rs", source).is_empty(), "{source} was not caught");
+        assert!(standard_maps("access/reference/world.rs", source).is_empty(), "{source} in the reference");
+    }
+    for source in [
+        "use crate::map::{Map as BTreeMap, Set as BTreeSet};\nlet m: BTreeMap<String, i64> = BTreeMap::new();",
+        "use std::collections::{HashMap, HashSet};\nlet m: BTreeMap<String, i64> = BTreeMap::new();",
+        "let mut q: std::collections::VecDeque<String> =\n    BTreeSet::new().into_iter().collect();",
+        "// std::collections::BTreeMap is what this was",
+    ] {
+        assert!(standard_maps("sync.rs", source).is_empty(), "{source} was caught");
+    }
+}
