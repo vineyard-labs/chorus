@@ -1,5 +1,5 @@
 {
-  "description": "D-138: since is the earliest start among the member's open intervals",
+  "description": "D-527: a gap of one millisecond is a leave: only touching intervals are one stretch",
   "fn": "member_state_shown",
   "args": [
     {
@@ -11,17 +11,17 @@
     },
     [
       [
-        1090000,
-        null
+        995000,
+        1300000
       ],
       [
-        999990,
+        1300001,
         null
       ]
     ]
   ],
   "expect": {
-    "since": 999990,
-    "shown": true
+    "left": 1300000,
+    "shown": false
   }
 }

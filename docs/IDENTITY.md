@@ -843,6 +843,7 @@ lineage::resolve(l, id, written_at, at, reading) -> Heirs:
   for each remap R applicable for (at, written_at, reading) (above), in order:
       ids := ids with every x named in some entry e of R replaced, all at once, by:
           reading = Record and written_at < R.effective_at:  keep → [x], heirs → heirs(e), both → [x] ++ heirs(e)
+          reading = Record, mode = shared, written_at ≥ R.effective_at:  [x]   (D-530)
           otherwise:                                         heirs(e)
   dedupe ids keeping first positions; ended := ids is empty
   recorded_as := if ids = [id] then None else Some(id)
@@ -850,6 +851,9 @@ lineage::resolve(l, id, written_at, at, reading) -> Heirs:
 
 - **Epochs.** Between two applicable remaps that touch an id, its reading doesn't change: a date
   resolves against the last remap before it and holds until the next (owner).
+- **Shared lineages carry on separately** (D-530, owner). After a `shared` change both sides are
+  still here, so a record written from the remap on reads as whoever wrote it, with no "recorded
+  as". Only records from before it follow `past`; Current still reads as both.
 - **Swaps.** All entries of one remap replace at once, so A → B with B → A swaps them: a
   permutation, applied once. Nothing inside a remap is mapped twice.
 - **Across remaps** the steps compose in the total order: a finite fold, so no fixed point and no
@@ -1518,10 +1522,26 @@ The server never runs stage 5 and never reads a sealed field.
   the viewer may read the post (`posts::readable_sql`) **and** the Contains row's audience reaches
   them with every end visible. By default the row is only us, so friends see exactly what they see
   today.
-- **The status line** is the existing member state note (D-122, D-138, D-159; ≤ 200 characters,
+- **The status line** is the existing member state note (D-122, D-138, D-159, D-527; ≤ 200 characters,
   clears on leave, has an audience) shown as one line beside the name on member rows, the front
   card, switcher rows and the profile header (agent's reading, kept). No new record. Friends see it
   only where states already reach them (the follower front view, D-159).
+  Built (web and Android): one reader per platform turns the member states and the front history into
+  the line (`member-status-line.ts` with `statusLineFor`; Android `rememberStatusLines` with
+  `FrontingDisplay.statusLineFor`), so the label and the clear-on-leave rule stay in the formatter;
+  *where it sits:* one quiet ellipsised line under the name, full text as the title / content
+  description. *When it clears (D-527):* a state marked "Clear when X stops fronting" goes once X has
+  left after it was set (core `member_state::last_leave` and `shown_own`), not before and not only
+  until they leave: set while they are away, it stays through their next stretch. Every one of our
+  screens (member list, profile, switcher, front card, place sheet) asks over **all of our fronts
+  together**, whichever front it is showing, so a member has one answer everywhere and being in any
+  front counts as still fronting; a friend's view asks only about the front that friend is shown
+  (NOTIFICATIONS §5 rule 10). **Set status works for any member** who is not archived (owner's
+  request, 2026-12-12), fronting or not: the one state editor opens from a member's profile (web
+  *Set status* beside Message / Edit profile; Android's profile menu) and from a row of the member
+  list (web ⋮ menu; Android long-press menu), as well as from the front rows as before. The
+  switcher's tiles have no menu (a long press there already takes someone out of the pick), so no entry
+  there. No friend-facing surface changed.
 
 ---
 
@@ -2490,7 +2510,10 @@ A device below its account's level keeps receiving everything: v2 ops and new ki
 its core (stored, forwarded, never projected), so its digests match and nothing needs withholding.
 Its pushes into the account's scope and its pushes as the account into spaces are refused
 `upgrade_required` (`retry: false`), except `read.mark`, `read.set` and `pref.set` for its own
-device id, so unread counts keep working. It shows "Update Chorus to keep switching and posting" in
+device id, so unread counts keep working. Those are judged as any device's are, and where another
+rule refuses one for good the answer is `upgrade_required` all the same (D-528): a chat open at its
+end marks the device's own new message read, the message was just refused, and any other code would
+leave that mark in Sync issues for good. It shows "Update Chorus to keep switching and posting" in
 Sync issues, and `welcome` adds `"read_only": "upgrade_required"` (ENCRYPTION §9.1). Its outbox waits
 and is pushed unchanged after the update (§4.10). A device must meet both `seal1` and `identN` where
 both are needed.
@@ -2502,7 +2525,13 @@ met, removes only `upgrade_required` rejections and relists the retained ops by 
 the same ids, payloads, timestamps and `seen_seq`. It also scans persisted rejections written by
 older builds; no other rejection is retried. A disabled account/space or still-missing seal
 capability stays blocked. Test an old build's saved rejection after upgrading and reopening,
-not just an in-memory outbox. This same recovery is needed by D-178's seal gate. I1 must install
+not just an in-memory outbox (`fixtures/upgrade_recovery/`, the state a 60da0ba6 core saved, run by
+Rust, web and Android). The trigger is a `welcome` without `read_only`: the server compares the
+device's caps with everything the account needs, and any value, a later one this build does not know
+too, leaves every refusal where it is. The op itself is still on the device: a refusal is only an
+entry beside it, in the metadata both hosts store; *Discard* is what deletes it, and a discarded op
+does not come back. Web sends again the files refused `upgrade_required` too, which it had set
+aside; Android never sets one aside. This same recovery is needed by D-178's seal gate. I1 must install
 this minimal gate before allowing its first ident1 write (a Contains override or a Contains row
 beyond the legacy link); I2 adds the held UI.
 

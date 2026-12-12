@@ -192,6 +192,7 @@ Core answers everything (`remapPreview`); the sheet only words it. Preview again
 - "Kai isn't inside Foxglove."
 - "Still to name: Kai and Moss."
 - "Choose a date and time."
+- "Finish the date and time, or clear it." (a half-typed one; never read as "doesn't end")
 - "“Ends on” must be after the start."
 - "Ember would have 7 handles. A member can have up to 5."
 - "Ember is archived. Unarchive them first."

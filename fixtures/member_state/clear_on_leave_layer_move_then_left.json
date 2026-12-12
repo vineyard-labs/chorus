@@ -1,0 +1,27 @@
+{
+  "description": "D-527: a stretch of touching intervals ends where its last one does",
+  "fn": "member_state_shown",
+  "args": [
+    {
+      "tags": [
+        "tired"
+      ],
+      "at": 1000000,
+      "clear_on_leave": true
+    },
+    [
+      [
+        995000,
+        1300000
+      ],
+      [
+        1300000,
+        1500000
+      ]
+    ]
+  ],
+  "expect": {
+    "left": 1500000,
+    "shown": false
+  }
+}

@@ -359,8 +359,8 @@ resource costs and versioned enrollment remain open.
   gz with `remapPreview`. That passed D-108's 500 KB, so the owner raised the budget to 560 KB
   (D-524) and the preview ships in the one core. The real headroom was
   ~3 KB (557.4 KB at bef03b18). I3b added the remaps reader and `create_batch` (+5 KB) and moved the
-  identity code's std sorts and `collect()`ed maps and sets onto `chorus_core::sort` (-5 KB): 557.3 KB,
-  under 3 KB left. The gate builds the wasm but not its bindings: run `scripts/build-web-core.ps1` first,
+  identity code's std sorts and `collect()`ed maps and sets onto `chorus_core::sort` (-5 KB): 557.3 KB.
+  I3u's upgrade recovery added 0.4 KB: 557.7 KB, 2.3 KB left. The gate builds the wasm but not its bindings: run `scripts/build-web-core.ps1` first,
   or its web tests and bundle line are about the old core. D1a's device `Config` builder shares this code, but measure every addition. To see
   what is large, build with `CARGO_PROFILE_WASM_STRIP=none` and sum the code section by function name;
   D1a on 365cc710 measured 568.7 KB gz before sharing the device loader and reading the
@@ -4914,7 +4914,7 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
 - **One choke point each.** "Does this op hold an envelope" is `chorus_core::seal::op::holds_envelope`
   (sealed paths of `seal::classes`, `looks_sealed`; a `$s` object in a payload it can't classify
   counts, so an old core is never sent what might be sealed). The device filter is
-  `crate::access::read::receives(conn, Reader, op)`; the gate is `accounts::below_gate` over `accounts::needs`
+  `crate::access::read::receives(conn, Reader, op)`; the gate is `accounts::gate` over `accounts::needs`
   (the one reader of `account.needs`). Key-record checks are `chorus_core::keys::records`, asked by
   both the server (`keys::Sql`) and the access reference (`World::keys`), so the replay differential
   holds for every new refusal site.

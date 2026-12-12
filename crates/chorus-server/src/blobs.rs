@@ -33,7 +33,9 @@ impl IntoResponse for BlobError {
         // uploads are capped, D-167 finding 5). 507 is the opposite - no amount of waiting frees it.
         let retry = (self.0.is_server_error() && self.0 != StatusCode::INSUFFICIENT_STORAGE)
             || self.0 == StatusCode::TOO_MANY_REQUESTS;
-        (self.0, axum::Json(json!({"error": {"code": self.1, "message": self.1, "retry": retry}}))).into_response()
+        // a person reads this one under a file that could not be sent (Sync issues)
+        let message = if self.1 == UPGRADE { chorus_core::sync::UPGRADE_LEVEL_TEXT } else { self.1 };
+        (self.0, axum::Json(json!({"error": {"code": self.1, "message": message, "retry": retry}}))).into_response()
     }
 }
 
@@ -51,10 +53,13 @@ fn suspended() -> BlobError {
     BlobError(StatusCode::FORBIDDEN, "suspended")
 }
 
-/// ENCRYPTION §9.1 (D-487): a device below its sealed account's version gate writes nothing, files
-/// included; the client keeps the file queued and sends it once it is updated.
+/// The code of [`upgrade_required`].
+const UPGRADE: &str = "upgrade_required";
+
+/// ENCRYPTION §9.1 (D-487), IDENTITY §11.2: a device below its account's version gate writes nothing,
+/// files included; the client keeps the file queued and sends it once it is updated.
 fn upgrade_required() -> BlobError {
-    BlobError(StatusCode::FORBIDDEN, "upgrade_required")
+    BlobError(StatusCode::FORBIDDEN, UPGRADE)
 }
 
 /// Whether this device may send a file now (`accounts::write_bar`, the one answer).
@@ -62,7 +67,7 @@ fn may_upload(conn: &rusqlite::Connection, me: &auth::Authed) -> Result<(), Blob
     match crate::accounts::write_bar(conn, &me.account_id, Some(&me.device_id)).map_err(internal)? {
         None => Ok(()),
         Some(crate::accounts::Bar::Suspended) => Err(suspended()),
-        Some(crate::accounts::Bar::UpgradeRequired) => Err(upgrade_required()),
+        Some(crate::accounts::Bar::UpgradeRequired(_)) => Err(upgrade_required()),
     }
 }
 

@@ -367,32 +367,41 @@ fn member_states(conn: &Connection, account: &str) -> anyhow::Result<BTreeMap<St
     Ok(out)
 }
 
-/// When each subject's current stretch in `front` began ('' = Body), as Fronting computes it
-/// (`member_state::since`): open intervals of the front's effective history, or the legacy table.
-fn front_since(
+/// One member's time in a front: `(layer, start_at, end_at)`.
+type Stay = (String, i64, Option<i64>);
+
+/// Where each member of `wanted` (member → when their state was set) has been in `front` alone
+/// (the account's own id = Body): its effective history, or the legacy table. Never another
+/// front's: a state disappearing must not tell a follower about a front they aren't shown
+/// (D-527). Only stays that could hold a leave after the state was set, or that are still open.
+fn front_stays(
     conn: &Connection,
     account: &str,
     front: &str,
     configured: bool,
-) -> anyhow::Result<BTreeMap<String, i64>> {
-    let mut intervals: Vec<(String, i64, Option<i64>)> = Vec::new();
+    wanted: &BTreeMap<&str, i64>,
+) -> anyhow::Result<BTreeMap<String, Vec<Stay>>> {
+    let mut out: BTreeMap<String, Vec<Stay>> = BTreeMap::new();
+    let mut add = |member: String, stay: Stay| {
+        if wanted.get(member.as_str()).is_some_and(|at| stay.2.is_none_or(|end| end > *at)) {
+            out.entry(member).or_default().push(stay);
+        }
+    };
     if configured {
         let ops = crate::fronts::account_ops(conn, account)?;
-        let selected = if front.is_empty() { account } else { front };
-        let history = chorus_core::front_effective::fold(account, selected, &ops);
-        intervals.extend(history.intervals.into_iter().map(|i| (i.subject_id, i.start_at, i.end_at)));
-    } else {
-        let mut st = conn.prepare_cached(
-            "SELECT subject_id, start_at, end_at FROM front_interval WHERE account_id = ?1 AND end_at IS NULL",
-        )?;
-        for r in st.query_map([account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
-            intervals.push(r?);
+        for i in chorus_core::front_effective::fold(account, front, &ops).intervals {
+            if i.subject_type == SubjectType::Member {
+                add(i.subject_id, (i.layer_id, i.start_at, i.end_at));
+            }
         }
-    }
-    let mut out = BTreeMap::new();
-    for (id, start, end) in intervals {
-        if let Some(s) = member_state::since([(start, end)]) {
-            out.entry(id).and_modify(|x: &mut i64| *x = (*x).min(s)).or_insert(s);
+    } else if let Some(earliest) = wanted.values().min() {
+        let mut st = conn.prepare_cached(
+            "SELECT subject_id, level, start_at, end_at FROM front_interval
+             WHERE account_id = ?1 AND subject_type = 'member' AND (end_at IS NULL OR end_at > ?2)",
+        )?;
+        for r in st.query_map(params![account, earliest], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))? {
+            let (member, stay) = r?;
+            add(member, stay);
         }
     }
     Ok(out)
@@ -401,34 +410,56 @@ fn front_since(
 /// What the account's member states show, for the follower front views of one change.
 struct StateCtx<'a> {
     states: BTreeMap<String, member_state::State>,
-    /// front id → member → since; filled per front only when a state clears on leave
-    since: BTreeMap<String, BTreeMap<String, i64>>,
+    /// front id → member → stays; filled per front only when a state clears on leave
+    stays: BTreeMap<String, BTreeMap<String, Vec<Stay>>>,
     account: &'a str,
-    configured: bool,
+    /// the account's named fronts; `None` = the legacy Body timeline
+    current: Option<&'a Current>,
 }
 
 impl<'a> StateCtx<'a> {
-    fn load(conn: &Connection, account: &'a str, configured: bool) -> anyhow::Result<Self> {
-        Ok(StateCtx { states: member_states(conn, account)?, since: BTreeMap::new(), account, configured })
+    fn load(conn: &Connection, account: &'a str, current: Option<&'a Current>) -> anyhow::Result<Self> {
+        Ok(StateCtx { states: member_states(conn, account)?, stays: BTreeMap::new(), account, current })
     }
 
     /// Every member state `viewer` may see on `front`: in its audience, and still showing. One
-    /// that clears on leave is gone once the member left the front, or left and came back after
-    /// it was set (the own view's rule, `member_state::shown_own`); with no stretch to go by it
-    /// is hidden, failing closed. `state:<id>` tags become the custom state's name.
-    fn visible(&mut self, conn: &Connection, front: &str, viewer: &crate::profiles::Viewer) -> anyhow::Result<States> {
+    /// that clears on leave is gone once the member left the front after it was set (the own
+    /// view's rule, `member_state::shown_own`), where the front is what this follower is shown of
+    /// it: this front only, and only the layers it shares that `ceiling` lets through, so neither
+    /// a state that goes nor one that stays says where else the member was (D-527). With no
+    /// stretch to go by it is hidden, failing closed. `state:<id>` tags become the custom state's
+    /// name.
+    fn visible(
+        &mut self,
+        conn: &Connection,
+        front: &str,
+        viewer: &crate::profiles::Viewer,
+        ceiling: &Ceiling,
+    ) -> anyhow::Result<States> {
+        let id = if front.is_empty() { self.account } else { front };
+        let layers = self.current.and_then(|c| c.system.fronts.get(id)).and_then(|f| f.notification_layers.as_ref());
+        let shares = |layer: &String| layers.is_none_or(|l| l.contains(layer)) && ceiling.allows_layer(layer);
         let mut out = States::new();
         for (member, s) in &self.states {
             if !viewer.allows(&s.audience) {
                 continue;
             }
             if s.clear_on_leave {
-                if !self.since.contains_key(front) {
-                    let since = front_since(conn, self.account, front, self.configured)?;
-                    self.since.insert(front.to_string(), since);
+                if !self.stays.contains_key(front) {
+                    let clears = self.states.iter().filter(|(_, s)| s.clear_on_leave);
+                    let wanted = clears.map(|(m, s)| (m.as_str(), s.at)).collect();
+                    let stays = front_stays(conn, self.account, id, self.current.is_some(), &wanted)?;
+                    self.stays.insert(front.to_string(), stays);
                 }
-                let since = self.since.get(front).and_then(|m| m.get(member)).copied();
-                if since.is_none() || !member_state::shown_own(s, since) {
+                let shown: Vec<(i64, Option<i64>)> = self.stays[front]
+                    .get(member)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(layer, ..)| shares(layer))
+                    .map(|(_, start, end)| (*start, *end))
+                    .collect();
+                let here = shown.iter().any(|(_, end)| end.is_none());
+                if !here || !member_state::shown_own(s, member_state::last_leave(shown)) {
                     continue;
                 }
             }
@@ -528,22 +559,31 @@ pub fn changes_policy(o: &chorus_core::op::Op) -> bool {
 /// so they are planned again under the new ones, from the same switch time. A stricter rule makes
 /// a reveal later, smaller or silent; nothing already revealed changes. Under `sequence` stacking
 /// the states between are not revealed separately any more, only where the front is now.
+/// Each follower's front is planned again from its own pending reveal alone (D-529): another
+/// front's switch, or another follower's, must not lend it a time, a ping or a reason to reveal.
 pub fn on_policy_change(conn: &Connection, account: &str, now: i64) -> anyhow::Result<()> {
-    let newest: Option<String> = conn
-        .query_row(
-            &format!(
-                "SELECT payload FROM notification WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL
+    let mut newest = Replan::new();
+    {
+        let mut st = conn.prepare_cached(&format!(
+            "SELECT recipient_account_id, payload FROM notification
+             WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL
                AND json_extract(payload, '$.target_account_id') = ?1 AND {PENDING_SQL}
-             ORDER BY json_extract(payload, '$.occurred_at') DESC, id DESC LIMIT 1"
-            ),
-            [account],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(q) = newest.and_then(|p| serde_json::from_str::<Queued>(&p).ok()) else {
+             ORDER BY json_extract(payload, '$.occurred_at'), id"
+        ))?;
+        let rows = st.query_map([account], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (follower, payload) = row?;
+            if let Ok(q) = serde_json::from_str::<Queued>(&payload) {
+                let at =
+                    Latest { id: None, occurred_at: q.occurred_at, tz_offset_min: q.tz_offset_min, notify: q.notify };
+                newest.insert((follower, q.front_id), at); // the last one is the newest
+            }
+        }
+    }
+    if newest.is_empty() {
         // nothing pending: only states can change now (an audience narrowed or widened, D-138)
         return on_audience_change(conn, account, now);
-    };
+    }
     conn.execute(
         &format!(
             "UPDATE notification SET cancelled_at = ?2 WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL
@@ -551,15 +591,17 @@ pub fn on_policy_change(conn: &Connection, account: &str, now: i64) -> anyhow::R
         ),
         params![account, now],
     )?;
-    let at = Latest { id: None, occurred_at: q.occurred_at, tz_offset_min: q.tz_offset_min, notify: q.notify };
-    queue_front_change(conn, account, None, Some(at), false, now)
+    queue_front_change(conn, account, None, Some(newest), false, now)
 }
+
+/// The newest pending switch of each (follower, front) a policy change plans again.
+type Replan = BTreeMap<(String, String), Latest>;
 
 fn queue_front_change(
     conn: &Connection,
     account: &str,
     cause: Option<&chorus_core::op::Op>,
-    replan: Option<Latest>,
+    replan: Option<Replan>,
     only_states: bool,
     now: i64,
 ) -> anyhow::Result<()> {
@@ -569,7 +611,7 @@ fn queue_front_change(
     }
     let current = crate::fronts::current(conn, account)?;
     let latest = if replan.is_some() {
-        replan
+        None // each pair's own, below
     } else if current.is_some() {
         cause.and_then(|op| chorus_core::front_history::Event::from_op(account, op).ok().flatten()).map(|e| {
             use chorus_core::front_history::{Action, Change};
@@ -588,7 +630,7 @@ fn queue_front_change(
     };
     let policies = policies(conn, account)?;
     let groups = groups(conn, account)?;
-    let mut states = StateCtx::load(conn, account, current.is_some())?;
+    let mut states = StateCtx::load(conn, account, current.as_ref())?;
     let mut presence: BTreeMap<String, Vec<Presence>> = BTreeMap::new();
     for f in follows {
         let (ceiling, buckets) = ceiling_for(conn, account, &f)?;
@@ -600,11 +642,19 @@ fn queue_front_change(
                 let p = front_presence(conn, account, current.as_ref(), &front_id)?;
                 presence.insert(front_id.clone(), p);
             }
-            let visible = states.visible(conn, &front_id, &viewer)?;
+            let visible = states.visible(conn, &front_id, &viewer, &ceiling)?;
+            // a pair with nothing pending is told of states only, as when nothing is pending at all
+            let (latest, only_states) = match &replan {
+                Some(own) => {
+                    let own = own.get(&(f.follower.clone(), front_id.clone()));
+                    (own, own.is_none())
+                }
+                None => (latest.as_ref(), only_states),
+            };
             let ctx =
                 FrontCtx { id: front_id, name: front_name, current: current.as_ref(), states: visible, only_states };
             let audience = Audience { ceiling: &ceiling, follower_buckets: &buckets, policies: &policies };
-            queue_for_front(conn, account, &f, &audience, &groups, &presence[&ctx.id], &ctx, latest.as_ref(), now)?;
+            queue_for_front(conn, account, &f, &audience, &groups, &presence[&ctx.id], &ctx, latest, now)?;
         }
     }
     Ok(())

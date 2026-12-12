@@ -228,8 +228,11 @@ fn fold(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Reading) -> (P
             path.push(step);
             let mut reads = |ids: Vec<String>| next.extend(ids.into_iter().map(|h| (h, path.clone())));
             // §4.2: `past` decides what a record written before this remap reads as; every other
-            // record (and every Current question) reads the heirs.
-            if reading == Reading::Record && written_at < r.effective_at {
+            // record (and every Current question) reads the heirs. Except that both sides of a
+            // shared lineage carry on, so a record written from the remap on is its writer's (D-530).
+            if reading == Reading::Record && written_at >= r.effective_at && e.mode == RemapMode::Shared {
+                reads(vec![x.clone()]);
+            } else if reading == Reading::Record && written_at < r.effective_at {
                 match e.past {
                     Past::Keep => reads(vec![x.clone()]),
                     Past::Heirs => reads(heirs(e, x)),
@@ -714,6 +717,28 @@ mod tests {
         assert_eq!(resolve(&l, "a", 50, 150, Reading::Record).ids, ["a", "b"]);
         assert_eq!(resolve(&l, "a", 150, 150, Reading::Record).ids, ["b"], "a record from the epoch on reads heirs");
         assert_eq!(resolve(&l, "a", 50, 150, Reading::Current).ids, ["b"], "Current never honours `past`");
+    }
+
+    /// D-530 (owner, Q74): after "partly replaced (both carry on)" what a writes is a's alone; only
+    /// older records follow `past`, and who they are now (chats, access) still reads as both.
+    #[test]
+    fn both_sides_of_a_shared_lineage_write_as_themselves_afterwards() {
+        for past in [Past::Keep, Past::Heirs, Past::Both] {
+            let shared = entry("e1", &["a"], &["b"], RemapMode::Shared, past);
+            let l = Lineage { remaps: vec![Remap { entries: vec![shared], ..remap("r1", 100, None, 1) }] };
+            for at in [100, 150] {
+                let h = resolve(&l, "a", 100, at, Reading::Record);
+                assert_eq!((h.ids, h.recorded_as), (vec!["a".to_string()], None), "{past:?}");
+            }
+            assert_eq!(resolve(&l, "b", 150, 150, Reading::Record).ids, ["b"]);
+            let before: &[&str] = if past == Past::Keep { &["a"] } else { &["a", "b"] };
+            assert_eq!(resolve(&l, "a", 99, 150, Reading::Record).ids, before);
+            assert_eq!(resolve(&l, "a", 150, 150, Reading::Current).ids, ["a", "b"]);
+        }
+        // within its time-bounded epoch too, at every later query time (D-270)
+        let shared = entry("e1", &["a"], &["b"], RemapMode::Shared, Past::Both);
+        let l = Lineage { remaps: vec![Remap { entries: vec![shared], ..remap("r1", 100, Some(200), 1) }] };
+        assert_eq!(resolve(&l, "a", 150, 250, Reading::Record).ids, ["a"]);
     }
 
     #[test]

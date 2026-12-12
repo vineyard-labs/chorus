@@ -32,7 +32,9 @@ pub struct Session {
     pub device_id: String,
     pub sample: ClockSample,
     /// What the device's core stated in its hello (`hello.caps`, ENCRYPTION §9.1). A device whose
-    /// account needs more is below the version gate: every push is refused `upgrade_required`.
+    /// account needs more is below the version gate (`accounts::gate`): every push is refused
+    /// `upgrade_required`, or every push but a few when only its identity level is missing
+    /// (`accounts::below_level_may_push`).
     /// Server-made sessions (`SERVER_DEVICE`, a token) are outside the gate, as they are outside a
     /// suspension.
     pub caps: Vec<String>,
@@ -125,10 +127,11 @@ fn unprocessable(o: &Op, e: &anyhow::Error) -> AckResult {
 fn accept_op(
     conn: &Connection,
     s: &Session,
-    mut o: Op,
+    o: Op,
     now: i64,
     restore: bool,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
+    use crate::accounts::Gate;
     if let Some(existing) = oplog::by_id(conn, &o.id)? {
         return Ok((AckResult::ok(&existing), None));
     }
@@ -162,19 +165,49 @@ fn accept_op(
     // nothing. Every push is refused `upgrade_required` (never retried), plain spaces included, in a
     // restore replay too: after the duplicate check and a suspension's hold, before any other rule
     // (§4.9 "Algorithm checks" step 0) and before E3's `must_seal`. Server-made ops are outside it.
-    if !by_server && crate::accounts::below_gate(conn, &s.account_id, &s.caps)? {
-        return Ok(refused(
-            &o,
-            crate::perms::WriteDenial::standing_with_code(
-                crate::perms::StandingSite::SealGate,
-                "upgrade_required",
-                chorus_core::sync::UPGRADE_REQUIRED_TEXT,
-            ),
-        ));
-    }
+    //
+    // IDENTITY §11.2 (D-185): one below only its identity level may still push what
+    // `accounts::below_level_may_push` says, and a restore replay passes (it puts back what was
+    // accepted once). The seal gate is asked first: it wins when both are missing.
+    //
     // History may retain an old shape only inside the bounded restore window (SYNC §7.3).
     // The wire flag alone must not let a fresh write bypass today's value rules.
     let restoring = restore && restore_open(conn, now)?;
+    let preserved = restoring && o.account_id.is_some() && o.occurred_at.is_some();
+    let gate = if by_server { Gate::Met } else { crate::accounts::gate_of(conn, &s.account_id, &s.caps)? };
+    let text = gate.upgrade_text();
+    match gate {
+        Gate::Seal => {
+            let site = crate::perms::StandingSite::SealGate;
+            Ok(refused(&o, crate::perms::WriteDenial::standing_with_code(site, "upgrade_required", text)))
+        }
+        // Below the level, "update first" is the only final no, whichever rule says it. A read mark can
+        // name a message of this device that was refused just before: any other code would keep the mark
+        // in Sync issues for good, where this one is sent again after the update, behind the message.
+        Gate::Level if !preserved => {
+            if crate::accounts::below_level_may_push(&o, &s.device_id) {
+                let answer = judge(conn, s, o.clone(), now, restoring, preserved)?;
+                if answer.0.error.as_ref().is_none_or(|e| e.retry) {
+                    return Ok(answer);
+                }
+            }
+            let site = crate::perms::LiveSite::LevelGate;
+            Ok(refused(&o, crate::perms::WriteDenial::live(site, "upgrade_required", text)))
+        }
+        Gate::Level | Gate::Met => judge(conn, s, o, now, restoring, preserved),
+    }
+}
+
+/// Everything [`accept_op`] asks once the device itself may push: the op's shape, its gates, and
+/// storing it.
+fn judge(
+    conn: &Connection,
+    s: &Session,
+    mut o: Op,
+    now: i64,
+    restoring: bool,
+    preserved: bool,
+) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     let checked = if restoring { op::validate(&o) } else { op::validate_new(&o) };
     if let Err(e) = checked {
         return Ok(refused(
@@ -186,7 +219,6 @@ fn accept_op(
             ),
         ));
     }
-    let preserved = restoring && o.account_id.is_some() && o.occurred_at.is_some();
     // ENCRYPTION §4.8 (E2a): a key record's own shape, D-504's algorithm checks first (§4.9
     // "Algorithm checks", steps 1 to 3), before anything reads stored state. Both modes (G0).
     let key_record = match crate::keys::shape(&o) {

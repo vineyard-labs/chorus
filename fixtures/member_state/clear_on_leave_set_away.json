@@ -1,0 +1,23 @@
+{
+  "description": "D-527: set while away (they left before it was set): it shows",
+  "fn": "member_state_shown",
+  "args": [
+    {
+      "tags": [
+        "tired"
+      ],
+      "at": 1000000,
+      "clear_on_leave": true
+    },
+    [
+      [
+        900000,
+        950000
+      ]
+    ]
+  ],
+  "expect": {
+    "left": 950000,
+    "shown": true
+  }
+}

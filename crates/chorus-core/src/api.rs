@@ -1235,6 +1235,12 @@ impl JsonReplica {
         js(&crate::front_effective::fold(account_id, front_id, self.0.store.visible()))
     }
 
+    /// `{member id: ms}`: when each of our members last stopped fronting, over all of our fronts
+    /// (D-527), in one pass: cheap enough to ask again on every front change.
+    pub fn last_leaves(&self, account_id: &str) -> String {
+        js(&crate::front_effective::last_leaves(account_id, self.0.store.visible()))
+    }
+
     /// Blobs to upload again after a reconcile (JSON array of hashes; SYNC.md §7.3).
     pub fn restoring_blobs(&self) -> String {
         js(&self.0.restoring_blobs())

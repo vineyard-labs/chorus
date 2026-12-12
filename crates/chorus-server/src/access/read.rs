@@ -256,7 +256,8 @@ pub(crate) fn op_recipients(
 }
 
 /// Who is reading, as the version gate sees it (ENCRYPTION §9.1, E2a): the account, and whether this
-/// device is below what that account needs (`accounts::below_gate`). A gated reader receives no op
+/// device lacks a seal capability that account needs (`accounts::Gate::Seal`; a missing identity
+/// level withholds nothing, IDENTITY §11.2). A gated reader receives no op
 /// holding an envelope, in any scope, and its digests leave them out. The gate is a **device**
 /// filter applied beside the access answer ([`op_visible_to`], ACCESS.md §4.1), not an access rule:
 /// the one predicate is [`receives`], which every sync reader asks.

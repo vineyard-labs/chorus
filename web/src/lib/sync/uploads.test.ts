@@ -94,6 +94,25 @@ describe('uploads the server refuses for good', () => {
     expect(one.blocked).toBeUndefined();
   });
 
+  it('for an out-of-date Chorus go by themselves once it is updated, and no other refusal does', async () => {
+    const waited = file('1'.repeat(64));
+    waited.blocked = { code: 'upgrade_required', message: 'Update Chorus to keep switching and posting', at: 1 };
+    const big = file('2'.repeat(64));
+    big.blocked = { code: 'quota', message: 'over quota', at: 1 };
+    const another = { ...file('3'.repeat(64)), account_id: 'b', blocked: { code: 'upgrade_required', message: 'x', at: 1 } };
+    store.uploads = [waited, big, another];
+
+    await flushUploads(device); // still out of date: nothing is asked
+    expect(waited.blocked?.code).toBe('upgrade_required');
+
+    answers.push(new Response(null, { status: 404 }), new Response(null, { status: 201 }));
+    await flushUploads(device, true);
+    expect(uploaded).toEqual([waited.hash]);
+    expect(big.blocked?.code).toBe('quota');
+    expect(another.blocked?.code).toBe('upgrade_required');
+    expect(answers).toHaveLength(0);
+  });
+
   it('a 409 is a race with another tab, not a refusal: it is retried, not set aside', async () => {
     const one = file('d'.repeat(64));
     store.uploads = [one];

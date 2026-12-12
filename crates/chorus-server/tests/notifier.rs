@@ -1054,6 +1054,255 @@ fn a_state_reaches_only_the_followers_in_its_audience() {
     assert_eq!(w.inbox(), ["Kai is fronting"]);
 }
 
+/// A world on named fronts, where `friend`'s ceiling also grants `fronts` and `levels`.
+fn named_world(fronts: &[&str], levels: &[&str]) -> (World, String, String) {
+    let (mut w, kai, june, _) = world();
+    for (i, f) in fronts.iter().chain([&HIDDEN]).enumerate() {
+        w.push("front.define", f, json!({"name": format!("Front {i}"), "notification_layers": null}), NOW - 2_900);
+    }
+    let follow: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+    let ceiling = json!({"delay": {"min_s": DELAY / 1000, "max_s": DELAY / 1000}, "time": {"mode": "exact"},
+                         "levels": levels, "fronts": fronts});
+    w.push("follow.set_ceiling", &follow, json!({"ceiling": ceiling}), NOW - 2_800);
+    (w, kai, june)
+}
+
+/// A front the friend is never granted.
+const HIDDEN: &str = "0192f8c2-0000-7000-8000-0000000000f1";
+const WORK: &str = "0192f8c2-0000-7000-8000-0000000000f2";
+const HOUR: i64 = 3_600_000;
+
+impl World {
+    /// Make `who` (`(member, layer)`) the whole of `front`.
+    fn change(&mut self, front: &str, who: &[(&str, &str)], at: i64) {
+        let entries: Vec<Value> = who
+            .iter()
+            .map(|(id, layer)| json!({"subject_type": "member", "subject_id": id, "layer_id": layer}))
+            .collect();
+        self.push("front.change", front, json!({"action": "switch", "entries": entries}), at);
+    }
+
+    /// Everything the friend can read or is about to be told: views, inbox and queued rows.
+    fn all_for_friend(&self) -> String {
+        let rows: Vec<String> =
+            self.c
+                .prepare("SELECT id || ' ' || due_at || ' ' || coalesce(cancelled_at, '') || ' ' || payload FROM notification ORDER BY id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+        let stored: Vec<String> = self
+            .c
+            .prepare(
+                "SELECT front_id || ' ' || entries || ' ' || revealed_at FROM follower_front_view ORDER BY front_id",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let view = notifier::follower_view_at(&self.c, &self.friend, &self.sys, NOW + 1_000 * HOUR).unwrap();
+        format!("{view:?} {} {rows:?} {stored:?}", notifier::list(&self.c, &self.friend, 50).unwrap())
+    }
+}
+
+/// D-527: a state set while Kai is away has not been cleared by anything, so it comes in with
+/// them: at the arrival's reveal, under the same delay, on both kinds of account. Until then the
+/// friend is told nothing, and it goes once Kai leaves.
+#[test]
+fn a_state_set_while_away_shows_with_the_next_arrival_and_goes_when_they_leave() {
+    for named in [false, true] {
+        let (mut w, kai, june) = if named {
+            named_world(&[], &["front"])
+        } else {
+            let (w, kai, june, _) = world();
+            (w, kai, june)
+        };
+        let body = w.sys.clone();
+        let go = |w: &mut World, id: &str, at: i64| {
+            if named { w.change(&body, &[(id, "front")], at) } else { _ = w.switch(&[id], at) }
+        };
+        go(&mut w, &kai, NOW);
+        go(&mut w, &june, NOW + HOUR);
+        notifier::process_due(&w.c, NOW + 2 * HOUR).unwrap();
+        assert_eq!(w.view(), ["June"], "named {named}");
+        let before = w.all_for_friend();
+        let t = NOW + 3 * HOUR;
+        w.set_state(&kai, state_value("Back soon", t, true, json!({"mode": "followers"})), t);
+        notifier::process_due(&w.c, t + HOUR).unwrap();
+        assert_eq!(w.all_for_friend(), before, "named {named}: a state set while away told the friend something");
+
+        let a = t + 2 * HOUR;
+        go(&mut w, &kai, a);
+        notifier::process_due(&w.c, a + SETTLE + DELAY - 1).unwrap();
+        assert_eq!(w.view(), ["June"], "named {named}: shown before the arrival's reveal");
+        notifier::process_due(&w.c, a + SETTLE + DELAY).unwrap();
+        assert_eq!(w.states(), kai_with(json!({"tags": ["tired"], "note": "Back soon"})), "named {named}");
+
+        // gone, then back without it
+        go(&mut w, &june, a + HOUR);
+        notifier::process_due(&w.c, a + 2 * HOUR).unwrap();
+        assert_eq!(w.states(), vec![("June".to_string(), Value::Null)], "named {named}");
+        go(&mut w, &kai, a + 3 * HOUR);
+        notifier::process_due(&w.c, a + 4 * HOUR).unwrap();
+        assert_eq!(w.states(), kai_with(Value::Null), "named {named}: the state came back with Kai");
+    }
+}
+
+/// D-527: moving between layers the friend is shown is one stretch, so the state stays.
+#[test]
+fn a_layer_move_the_friend_is_shown_keeps_the_state() {
+    let (mut w, kai, _) = named_world(&[], &["front", "cocon"]);
+    let body = w.sys.clone();
+    w.change(&body, &[(&kai, "front")], NOW);
+    let t = NOW + HOUR;
+    w.set_state(&kai, state_value("Back soon", t, true, json!({"mode": "followers"})), t);
+    w.change(&body, &[(&kai, "cocon")], t + HOUR);
+    w.change(&body, &[(&kai, "front")], t + 2 * HOUR);
+    notifier::process_due(&w.c, t + 3 * HOUR).unwrap();
+    assert_eq!(w.states(), kai_with(json!({"tags": ["tired"], "note": "Back soon"})));
+}
+
+/// D-527: a move to a layer the friend is not shown reads as a leave to them, whatever Kai did
+/// after it: whether the state is there when Kai is back does not tell a hidden layer from away.
+#[test]
+fn a_hidden_layer_reads_the_same_as_away() {
+    let shown = |hidden_layer: bool| {
+        let (mut w, kai, _) = named_world(&[], &["front"]);
+        let body = w.sys.clone();
+        w.change(&body, &[(&kai, "front")], NOW);
+        let t = NOW + HOUR;
+        w.set_state(&kai, state_value("Back soon", t, true, json!({"mode": "followers"})), t);
+        notifier::process_due(&w.c, t + HOUR).unwrap();
+        assert_eq!(w.states(), kai_with(json!({"tags": ["tired"], "note": "Back soon"})));
+        let there: &[(&str, &str)] = if hidden_layer { &[(&kai, "present")] } else { &[] };
+        w.change(&body, there, t + 2 * HOUR);
+        notifier::process_due(&w.c, t + 3 * HOUR).unwrap();
+        assert!(w.view().is_empty());
+        w.change(&body, &[(&kai, "front")], t + 4 * HOUR);
+        notifier::process_due(&w.c, t + 5 * HOUR).unwrap();
+        w.states()
+    };
+    assert_eq!(shown(true), kai_with(Value::Null));
+    assert_eq!(shown(true), shown(false));
+}
+
+/// D-527: what Kai does in a front the friend is not shown changes nothing the friend has, gets or
+/// is going to get: no state goes, none stays longer, and no reveal is queued.
+#[test]
+fn leaving_a_front_hidden_from_the_friend_changes_nothing_they_receive() {
+    let (mut w, kai, _) = named_world(&[], &["front"]);
+    let body = w.sys.clone();
+    w.change(&body, &[(&kai, "front")], NOW);
+    w.change(HIDDEN, &[(&kai, "front")], NOW + 1_000);
+    let t = NOW + HOUR;
+    w.set_state(&kai, state_value("Back soon", t, true, json!({"mode": "followers"})), t);
+    notifier::process_due(&w.c, t + HOUR).unwrap();
+    let shared = kai_with(json!({"tags": ["tired"], "note": "Back soon"}));
+    assert_eq!(w.states(), shared);
+    let before = w.all_for_friend();
+    for (i, who) in [vec![], vec![(kai.as_str(), "cocon")], vec![]].iter().enumerate() {
+        let at = t + (2 + i as i64) * HOUR;
+        w.change(HIDDEN, who, at);
+        assert_eq!(w.all_for_friend(), before, "change {i} in a hidden front reached the friend");
+        notifier::process_due(&w.c, at + HOUR / 2).unwrap();
+        assert_eq!(w.all_for_friend(), before, "change {i} in a hidden front reached the friend later");
+    }
+
+    // and Kai still being in the hidden front does not keep it once they leave the one shown
+    w.change(HIDDEN, &[(&kai, "front")], t + 6 * HOUR);
+    w.change(&body, &[], t + 7 * HOUR);
+    w.change(&body, &[(&kai, "front")], t + 8 * HOUR);
+    notifier::process_due(&w.c, t + 9 * HOUR).unwrap();
+    assert_eq!(w.states(), kai_with(Value::Null));
+}
+
+/// D-527: in two fronts the friend is shown, each front's entry goes by that front: leaving Work
+/// takes Kai off Work, leaves Body's entry as it was, and Work shows no state when Kai is back.
+#[test]
+fn each_front_a_friend_is_shown_keeps_its_own_state() {
+    let (mut w, kai, _) = named_world(&[WORK], &["front"]);
+    let body = w.sys.clone();
+    w.change(&body, &[(&kai, "front")], NOW);
+    w.change(WORK, &[(&kai, "front")], NOW + 1_000);
+    let t = NOW + HOUR;
+    w.set_state(&kai, state_value("Back soon", t, true, json!({"mode": "followers"})), t);
+    notifier::process_due(&w.c, t + HOUR).unwrap();
+    let work =
+        |w: &World| notifier::follower_view(&w.c, &w.friend, &w.sys).unwrap().unwrap()["fronts"][0]["entries"].clone();
+    let shared = json!({"tags": ["tired"], "note": "Back soon"});
+    assert_eq!(w.states(), kai_with(shared.clone()));
+    assert_eq!(work(&w)[0]["state"], shared);
+    w.change(WORK, &[], t + 2 * HOUR);
+    notifier::process_due(&w.c, t + 3 * HOUR).unwrap();
+    assert_eq!(work(&w), json!([]), "Kai is still shown on the front they left");
+    assert_eq!(w.states(), kai_with(shared.clone()));
+    w.change(WORK, &[(&kai, "front")], t + 4 * HOUR);
+    notifier::process_due(&w.c, t + 5 * HOUR).unwrap();
+    assert_eq!(work(&w)[0]["name"], "Kai");
+    assert_eq!(work(&w)[0].get("state"), None);
+    assert_eq!(w.states(), kai_with(shared));
+}
+
+/// D-529: a policy change plans each friend's front again from that friend's own pending reveal of
+/// that front. Another front's switch, which only someone else is granted, lends it no time, no
+/// ping and no reason to reveal.
+#[test]
+fn a_policy_change_borrows_nothing_from_a_front_the_friend_is_not_granted() {
+    // what is queued for `friend`: the switch time, the ping and when it is due
+    let queued = |w: &World| -> Vec<(i64, String, i64)> {
+        w.c.prepare(
+            "SELECT json_extract(payload, '$.occurred_at'), json_extract(payload, '$.notify'), due_at FROM notification
+             WHERE recipient_account_id = ?1 AND kind = 'switch' AND cancelled_at IS NULL AND delivered_at IS NULL",
+        )
+        .unwrap()
+        .query_map([&w.friend], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    };
+    let run = |body_pending: bool, hidden_switch: bool| {
+        let (mut w, kai, june) = named_world(&[], &["front"]);
+        let sam = new_id(1, [9; 10]);
+        w.c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'person', 'sam', 0)", [&sam])
+            .unwrap();
+        let (follow, _) = follows::request(&w.c, &sam, "@stars", NOW - 2_700).unwrap();
+        w.push("follow.accept", &follow, json!({}), NOW - 2_600);
+        let ceiling = json!({"delay": {"min_s": DELAY / 1000, "max_s": DELAY / 1000}, "time": {"mode": "exact"},
+                             "levels": ["front"], "fronts": [HIDDEN]});
+        w.push("follow.set_ceiling", &follow, json!({"ceiling": ceiling}), NOW - 2_500);
+        let body = w.sys.clone();
+        if body_pending {
+            w.change(&body, &[(&kai, "front")], NOW);
+        }
+        if hidden_switch {
+            let entries = json!([{"subject_type": "member", "subject_id": june, "layer_id": "front"}]);
+            w.push(
+                "front.change",
+                HIDDEN,
+                json!({"action": "switch", "entries": entries, "notify": "now"}),
+                NOW + 20_000,
+            );
+        }
+        // sam's rules change, then the account default: both plan everything pending again
+        let t = NOW + 30_000; // before Body's reveal is due, so nothing is drawn at random
+        w.push("follow.set_ceiling", &follow, json!({"ceiling": ceiling}), t);
+        w.push(
+            "pref.set",
+            &new_id(t as u64, [7; 10]),
+            json!({"device": "", "key": "follow_ceiling", "value": {}}),
+            t + 1,
+        );
+        queued(&w)
+    };
+    let alone = run(true, false);
+    assert_eq!(alone.len(), 1);
+    assert_eq!(alone[0].0, NOW, "planned again from its own switch time");
+    assert_eq!(run(true, true), alone);
+    assert_eq!(run(false, true), []);
+}
+
 /// D-138: "clear when Kai stops fronting" holds for friends: gone with Kai's entry when Kai is
 /// shown leaving, not back when Kai returns, and gone (silently, the shown time unchanged) after
 /// a leave and return the follower is never shown.

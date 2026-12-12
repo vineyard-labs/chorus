@@ -70,6 +70,7 @@ export const MODES: { mode: Mode; label: string; line: string }[] = [
   { mode: 'ended', label: 'Lineage ended', line: 'Nobody takes over. Their history stays as it was written.' },
 ];
 
+export const HALF_DATE = 'Finish the date and time, or clear it.';
 export const STALE = 'Something changed while you were looking. Nothing was recorded; check it over again.';
 export const TOO_BIG = 'This remap is too big to record at once. Split it into smaller ones.';
 const MAX_ENTRIES = 500;

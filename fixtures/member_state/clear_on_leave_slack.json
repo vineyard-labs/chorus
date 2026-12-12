@@ -1,5 +1,5 @@
 {
-  "description": "D-138: a stretch that began up to a minute after the state still counts as the same one",
+  "description": "D-527: a leave up to a minute after the state was set does not clear it",
   "fn": "member_state_shown",
   "args": [
     {
@@ -11,13 +11,13 @@
     },
     [
       [
-        1060000,
-        null
+        991000,
+        1060000
       ]
     ]
   ],
   "expect": {
-    "since": 1060000,
+    "left": 1060000,
     "shown": true
   }
 }

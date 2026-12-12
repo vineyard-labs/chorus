@@ -1,0 +1,23 @@
+{
+  "description": "D-527: an interval with no length is no time fronting, so ending it is not a leave",
+  "fn": "member_state_shown",
+  "args": [
+    {
+      "tags": [
+        "tired"
+      ],
+      "at": 1000000,
+      "clear_on_leave": true
+    },
+    [
+      [
+        1500000,
+        1500000
+      ]
+    ]
+  ],
+  "expect": {
+    "left": null,
+    "shown": true
+  }
+}

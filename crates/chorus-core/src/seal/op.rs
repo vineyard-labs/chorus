@@ -4682,7 +4682,11 @@ mod open_tests {
                         {
                             true
                         }
-                        ("crates/chorus-core/src/front_effective.rs", "serde_json::to_vec(") if func == "fold" => true,
+                        ("crates/chorus-core/src/front_effective.rs", "serde_json::to_vec(")
+                            if func == "fold_events" =>
+                        {
+                            true
+                        }
                         ("crates/chorus-core/src/front_history.rs", "serde_json::to_vec(") if func == "interval_id" => {
                             true
                         }

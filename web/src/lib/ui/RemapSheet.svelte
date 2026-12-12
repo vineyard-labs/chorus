@@ -8,7 +8,7 @@
   import { spaces, type MemberRow } from '../data';
   import { eligible } from '../member-directory';
   import {
-    changeLine, dateProblem, entryProblem, hasHeirs, MODES, names, opCount, pastDefault, problem, recordBatch, STALE, stillToName, withCounts,
+    changeLine, dateProblem, entryProblem, HALF_DATE, hasHeirs, MODES, names, opCount, pastDefault, problem, recordBatch, STALE, stillToName, withCounts,
     type Answers, type BatchInput, type Draft, type Entry, type Mode,
   } from '../remap';
   import { previewBase, previewInput, recordedFronts, switchesByMember, type Preview, type PreviewBase } from '../remap-input';
@@ -145,7 +145,7 @@
     const entry = $state.snapshot(editing) as Entry;
     const next: Draft = {
       ...draft,
-      new_members: [...draft.new_members.filter((n) => !fresh.some((f) => f.id === n.id)), ...fresh.filter((f) => entry.to.includes(f.id))],
+      new_members: [...draft.new_members.filter((n) => !fresh.some((f) => f.id === n.id)), ...fresh], // prune keeps the ones some change still names
       entries: draft.entries.some((e) => e.id === entry.id) ? draft.entries.map((e) => (e.id === entry.id ? entry : e)) : [...draft.entries, entry],
     };
     const why = entryProblem({ members: people, inside: inside.map((i) => i.id), draft: next }, entry, draft.entries.filter((e) => e.id !== entry.id));
@@ -171,7 +171,10 @@
   // ── 3: when ──
   const local = (t: number) => new Date(t - new Date(t).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
   const timeOf = (text: string): number | null => { const t = new Date(text).getTime(); return text && Number.isFinite(t) ? t : null; };
+  let whenBox = $state<HTMLElement>();
   async function toCheck() {
+    // a half-typed date reads as empty, and an empty end means it never ends
+    if ([...(whenBox?.querySelectorAll('input') ?? [])].some((i) => i.validity.badInput)) { error = HALF_DATE; return; }
     const next = { ...draft, effective_at: anotherTime ? timeOf(fromText) : Date.now(), until_at: timeOf(untilText) };
     const why = dateProblem(next);
     if (why) { error = why; return; }
@@ -231,6 +234,7 @@
   }
   function again() {
     if (!gathered) return;
+    failed = '';
     try { preview = ask(gathered); } catch (e) { failed = reason(e); }
   }
   function answer(patch: Partial<Answers> & { swapped?: boolean }) {
@@ -388,6 +392,7 @@
       </details>
     {/if}
   {:else if step === 'when'}
+    <div class="when" bind:this={whenBox}>
     <div class="choices" role="radiogroup" aria-label="When?">
       {@render choice(!anotherTime, 'Now', null, () => { anotherTime = false; error = ''; })}
       {@render choice(anotherTime, 'Another time', 'It can be in the past.', () => { anotherTime = true; if (!fromText) fromText = local(Date.now()); error = ''; })}
@@ -399,6 +404,7 @@
       <TextField tall type="datetime-local" bind:value={untilText} aria-label="Ends on" />
       <p class="quiet">Leave it empty if it doesn't end.</p>
     </details>
+    </div>
   {:else if step === 'check'}
     {#if stale}<FormNote warning icon="alert" text={STALE} />{/if}
     {#if working}<p class="quiet" role="status">Working out what changes…</p>
@@ -411,10 +417,7 @@
     {/if}
   {:else if step === 'export'}
     <p class="text">A full export is a copy of everything, kept outside Chorus. It's there if you ever want to look back.</p>
-    {#if exporting}
-      {#key exportTry}<ExportBundle startNow onstate={(s) => (exported = s)} />{/key}
-      <p class="quiet">{exported === 'failed' ? "The export didn't finish. Nothing was changed." : 'You can go on when the export is saved.'}</p>
-    {:else if sync.status !== 'live'}<p class="quiet">The export needs a connection. You can continue without it.</p>{/if}
+    {#if !exporting && sync.status !== 'live'}<p class="quiet">The export needs a connection. You can continue without it.</p>{/if}
   {:else}
     <ul class="plain strong">{#each draft.entries as e (e.id)}<li>{changeLine(e, nameOf)}</li>{/each}</ul>
     <p class="text">{spanText(draft.effective_at ?? 0, draft.until_at)}</p>
@@ -424,6 +427,13 @@
       {#if moving}<li>{moving} {moving === 1 ? 'switch' : 'switches'} will move to Trash.</li>{/if}
     </ul>
     <p class="quiet">You can reverse a remap later.</p>
+  {/if}
+  {#if exporting}
+    <!-- kept while the steps around it show, so coming back doesn't start another export -->
+    <div class="when" hidden={step !== 'export'}>
+      {#key exportTry}<ExportBundle startNow onstate={(s) => (exported = s)} />{/key}
+      <p class="quiet">{exported === 'failed' ? "The export didn't finish. Nothing was changed." : 'You can go on when the export is saved.'}</p>
+    </div>
   {/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 
@@ -455,6 +465,8 @@
 
 <style>
   p { margin: 0; }
+  .when { display: contents; }
+  .when[hidden] { display: none; }
   .quiet, .text { padding-inline: var(--s-1); }
   .quiet { color: var(--ink-3); font-size: var(--fs-sm); line-height: 18px; overflow-wrap: anywhere; }
   .text { font-size: var(--fs-md); line-height: 21px; }

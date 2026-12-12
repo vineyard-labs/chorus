@@ -20,11 +20,18 @@
   import { openMemberDm } from '../member-dm';
   import { memberHandles } from '../handles';
   import { bodyAuthors } from '../front-view';
+  import { statusLines } from '../member-status-line';
+  import { whoKey, whoMap } from '../fronting-subjects';
+  import MemberState from './MemberState.svelte';
 
   let { projection, id, dark }: { projection: Projection; id: string; dark: boolean } = $props();
   const people = $derived(new Map(members(projection).map((m) => [m.id, m] as [string, MemberRow])));
   const member = $derived(people.get(id));
   const handle = $derived(memberHandles(projection, sync.accountId).get(id)?.shown);
+  // the status line (IDENTITY §5.9) and "Set status": the state editor works for any of our members, fronting or not
+  const status = $derived(statusLines(projection).get(id) ?? null);
+  const who = $derived(whoMap(projection).get(whoKey('member', id)));
+  let stating = $state(false);
   const own = $derived(canWriteAs(projection, id, sync.accountId));
   const writeAs = $derived(own ? id : members(projection).find((m) => canWriteAs(projection, m.id, sync.accountId))?.id ?? null);
   // Message: our chat with this member, written from whoever fronts (else another of ours)
@@ -83,8 +90,8 @@
 <section class="profile">
   {#if member}
     <ProfileHeader banner={member.banner_blob} avatar={member.avatar_blob} glyph={member.sigils[0] ?? member.name[0]} name={member.display_name ?? member.name}
-      {handle} color={member.color} subtitle={[member.pronouns, member.sigils.join(' ')].filter(Boolean).join(' · ')} {dark}>
-      {#snippet actions()}{#if own}{#if dmFrom}<button class="action" onclick={() => openMemberDm(projection, dmFrom, id)}>Message</button>{/if}<a class="action" href="#/members/{id}">Edit profile</a>{/if}{/snippet}
+      {handle} color={member.color} {status} subtitle={[member.pronouns, member.sigils.join(' ')].filter(Boolean).join(' · ')} {dark}>
+      {#snippet actions()}{#if own}{#if dmFrom}<button class="action" onclick={() => openMemberDm(projection, dmFrom, id)}>Message</button>{/if}{#if who}<button class="action" onclick={() => (stating = true)}>Set status</button>{/if}<a class="action" href="#/members/{id}">Edit profile</a>{/if}{/snippet}
       {#if member.description}<p class="bio">{member.description}</p>{/if}
       {#if custom.length}<dl class="fields">{#each custom as field (field.name)}<div><dt>{field.name}</dt><dd>{shownValue(field.value)}</dd></div>{/each}</dl>{/if}
     </ProfileHeader>
@@ -102,6 +109,7 @@
     {:else}<div class="list">{#each shown as post (post.id)}<PostCard {projection} {post} quote={quoteView(post.quote_post_id, postById, memberName)} {people} {dark} reactions={reacts.get(post.id) ?? new Map()} speaker={writeAs} {social} {saved} replyCount={social.replies.get(post.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} onreact={(emoji, add, as) => react(post, emoji, add, as)} />{#if own}<div class="post-tools">{#if member.pinned_post_id !== post.id}<button onclick={() => pin(post.id)}>Pin to profile</button>{/if}<button onclick={() => highlight(post.id)}>{highlighted.has(post.id) ? 'Remove highlight' : 'Highlight post'}</button></div>{/if}{:else}<EmptyState icon="journal" label="Nothing yet" />{/each}</div>{/if}
   {:else}<p>This member is unavailable.</p>{/if}
 </section>
+{#if stating && who}<MemberState {projection} {dark} {who} onclose={() => (stating = false)} />{/if}
 
 <style>
   .profile { max-width: 760px; margin: 0 auto; display: grid; gap: var(--s-4); }

@@ -8,6 +8,21 @@ import org.junit.Test
 import uniffi.chorus_ffi.CoreReplica
 
 class NamedHistoryTest {
+    /** When each member last left, from the operations through a real replica: a deleted front, a retracted switch, … */
+    @Test fun lastLeavesRunTheSharedVectors() {
+        val root = File(requireNotNull(System.getProperty("chorus.fixtures")), "member_state")
+        val files = root.listFiles { f -> f.name.startsWith("last_leaves_") }.orEmpty()
+        assertEquals(3, files.size)
+        for (file in files) {
+            val fixture = JSONObject(file.readText())
+            val account = fixture.getJSONArray("args").getString(0)
+            CoreReplica.restore("device",1U,"",fixture.getJSONArray("args").getJSONArray(1).toString(),"").use { replica ->
+                val expected = fixture.getJSONObject("expect").let { o -> o.keys().asSequence().associateWith { o.getLong(it) } }
+                assertEquals(fixture.getString("description"), expected, NamedHistoryCache().lastLeaves(account, 1) { replica.lastLeaves(account) })
+            }
+        }
+    }
+
     @Test fun actualReplicaHistoryKeepsIndependentLayersAndInvalidatesForPastEdits() {
         val root = File(requireNotNull(System.getProperty("chorus.fixtures")))
         val fixture = JSONObject(File(root,"front_runtime/channel_pools.json").readText())

@@ -685,3 +685,409 @@ async fn every_rest_mutation_refuses_a_device_below_the_gate() {
     }
     assert!(stored(&s)[0] > before[0], "the capable device's writes are in the log");
 }
+
+// ------------------------------------------------------------- the identity level (IDENTITY §11.2)
+
+/// A small world for the level gate: one account with two devices, a member each way round a remap,
+/// and a space with a channel and one message by the up-to-date device.
+struct Remapped {
+    s: Server,
+    new: Value,
+    old: Value,
+    account: String,
+    acct_scope: String,
+    space_scope: String,
+    channel: String,
+    wren: String,
+    ember: String,
+    said: Op,
+}
+
+fn fresh_id() -> String {
+    new_id(chorus_server::now_ms() as u64, rand::random())
+}
+
+async fn world_before_a_remap() -> Remapped {
+    let s = start().await;
+    let new = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let account = new["account_id"].as_str().unwrap().to_string();
+    let old = enrol(&s, auth::InviteKind::Device, Some(&account), 2, "").await;
+    let acct_scope = format!("account:{account}");
+    let (space, channel, wren, ember) = (fresh_id(), fresh_id(), fresh_id(), fresh_id());
+    let space_scope = format!("space:{space}");
+    {
+        let conn = s.state.db.write(Class::Other);
+        chorus_server::access::scope::grant(&conn, &account, &space_scope).unwrap();
+    }
+    let said = op(
+        "message.send",
+        &space_scope,
+        Some(&fresh_id()),
+        json!({"channel_id": channel, "text": "hello", "entities": [], "authors": [wren]}),
+    );
+    let mut sock = connect(&s, &new, &["ident2"]).await;
+    let r = push(
+        &mut sock,
+        vec![
+            op("member.create", &acct_scope, Some(&wren), json!({"name": "Wren"})),
+            op("member.create", &acct_scope, Some(&ember), json!({"name": "Ember"})),
+            op("space.create", &space_scope, Some(&space), json!({"kind": "shared", "name": "Club"})),
+            op("channel.create", &space_scope, Some(&channel), json!({"space_id": space, "kind": "text", "name": "c"})),
+            said.clone(),
+        ],
+    )
+    .await;
+    assert!(r.iter().all(|r| r.error.is_none()), "{r:?}");
+    Remapped { s, new, old, account, acct_scope, space_scope, channel, wren, ember, said }
+}
+
+impl Remapped {
+    /// The up-to-date device's remap: the account needs `ident2` from here on.
+    async fn remap(&self) -> Op {
+        let o = op(
+            "remap.create",
+            &self.acct_scope,
+            Some(&fresh_id()),
+            json!({"effective_at": 100, "scope": "partial", "entries": [
+                {"id": "e1", "from": [self.wren], "to": [self.ember], "mode": "replaced", "past": "heirs"}]}),
+        );
+        let r = push(&mut connect(&self.s, &self.new, &["ident2"]).await, vec![o.clone()]).await;
+        assert!(r[0].error.is_none(), "{r:?}");
+        assert_eq!(accounts::needs(&self.s.state.db.read(Class::Other), &self.account).unwrap(), ["ident2"]);
+        o
+    }
+
+    fn message(&self, text: &str) -> Op {
+        op(
+            "message.send",
+            &self.space_scope,
+            Some(&fresh_id()),
+            json!({"channel_id": self.channel, "text": text, "entities": [], "authors": [self.wren]}),
+        )
+    }
+
+    fn mark(&self, message: &str, at: i64) -> Op {
+        op(
+            "read.mark",
+            &self.space_scope,
+            None,
+            json!({"channel_id": self.channel, "message_id": message, "message_at": at, "reader_member_id": ""}),
+        )
+    }
+
+    /// How many log rows hold this op id.
+    fn landed(&self, id: &str) -> i64 {
+        let conn = self.s.state.db.read(Class::Other);
+        conn.query_row("SELECT count(*) FROM op WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+    }
+}
+
+/// §11.2: below the level a device is sent everything, envelopes and the remap included, its digests
+/// are the account's own, and of its pushes only a read mark, a manual unread and its own device's
+/// setting land. Everything else, into the account and as the account into a space, is refused with
+/// the level's sentence, over REST too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_below_the_identity_level_receives_everything_and_pushes_only_its_own_marks() {
+    let w = world_before_a_remap().await;
+    let sealed = insert(
+        &w.s,
+        op("member.create", &w.acct_scope, Some(&fresh_id()), json!({"name": envelope()})),
+        &w.account,
+        w.new["device_id"].as_str().unwrap(),
+    );
+    let mut live = connect(&w.s, &w.old, &[]).await;
+    assert_eq!(live.read_only, None);
+    let remap = w.remap().await;
+
+    // its open socket stays, and is sent the remap
+    loop {
+        match next_frame(&mut live.ws).await {
+            Some(Frame::Ops { ops, .. }) if ops.iter().any(|o| o.id == remap.id) => break,
+            Some(Frame::Error { code, .. }) => panic!("closed: {code}"),
+            Some(_) => {}
+            None => panic!("the remap never came"),
+        }
+    }
+    let r = push(&mut live, vec![w.message("from the open socket")]).await;
+    assert_eq!(r[0].error.as_ref().map(|e| e.code.as_str()), Some("upgrade_required"), "judged per push");
+    drop(live);
+
+    let mut old = connect(&w.s, &w.old, &[]).await;
+    assert_eq!(old.read_only.as_deref(), Some("upgrade_required"));
+    for id in [&remap.id, &sealed.id, &w.said.id] {
+        assert!(old.ops.iter().any(|o| o.id == *id), "it receives everything");
+    }
+    {
+        let conn = w.s.state.db.read(Class::Other);
+        for (scope, digest) in &old.caught {
+            let full = chorus_server::access::read::visible_digest_in(&conn, &w.account, scope, None).unwrap();
+            assert_eq!(*digest, full, "{scope}: nothing is withheld, so no repair");
+        }
+    }
+
+    let own = w.old["device_id"].as_str().unwrap();
+    let other = w.new["device_id"].as_str().unwrap();
+    let pref = |device: &str| {
+        op("pref.set", &w.acct_scope, None, json!({"device": device, "key": "appearance.theme", "value": "dark"}))
+    };
+    let account_pref = op("pref.set", &w.acct_scope, None, json!({"key": "appearance.theme", "value": "dark"}));
+    let unread = op("read.set", &w.space_scope, None, json!({"channel_id": w.channel, "reader_member_id": ""}));
+    let mine = w.message("still on the old one");
+    let said_id = w.said.entity_id.clone().unwrap();
+    let passes = vec![w.mark(&said_id, w.said.device_at), unread, pref(own)];
+    let refused = vec![
+        // a mark names the last message the device shows, which can be one of its own that was refused:
+        // told to update like the message, so it is sent again with it
+        w.mark(mine.entity_id.as_deref().unwrap(), mine.device_at),
+        mine,
+        op(
+            "front.switch",
+            &w.acct_scope,
+            Some(&fresh_id()),
+            json!({"entries": [{"subject_type": "member", "subject_id": w.wren, "layer": "front", "position": 0}]}),
+        ),
+        op("member.set", &w.acct_scope, Some(&w.wren), json!({"name": "W"})),
+        op("channel.set", &w.space_scope, Some(&w.channel), json!({"name": "d"})),
+        pref(other),
+        account_pref,
+    ];
+    for (o, r) in passes.iter().zip(push(&mut old, passes.clone()).await) {
+        assert!(r.error.is_none() && r.seq.is_some(), "{} {} passes: {:?}", o.kind, o.payload, r.error);
+    }
+    for (o, r) in refused.iter().zip(push(&mut old, refused.clone()).await) {
+        let e = r.error.unwrap_or_else(|| panic!("{} {} is refused", o.kind, o.payload));
+        assert_eq!((e.code.as_str(), e.retry), ("upgrade_required", false), "{}", o.kind);
+        assert_eq!(e.message, chorus_core::sync::UPGRADE_LEVEL_TEXT);
+        assert_eq!(w.landed(&o.id), 0);
+    }
+
+    // REST, judged by the caps of its latest hello
+    let r = reqwest::Client::new()
+        .post(format!("http://{}/api/v1/follows", w.s.base))
+        .bearer_auth(w.old["session"].as_str().unwrap())
+        .json(&json!({"target": "@nobody"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "upgrade_required");
+    assert_eq!(body["error"]["message"], chorus_core::sync::UPGRADE_LEVEL_TEXT);
+}
+
+/// §9.1 wins where both are needed: a device stating the level but not the seal capability (or
+/// neither) writes nothing, its read marks included, and is sent no envelope; one stating the seal
+/// capability alone is below the level only.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_seal_gate_wins_over_the_identity_level() {
+    let w = world_before_a_remap().await;
+    let d1 = w.new["device_id"].as_str().unwrap().to_string();
+    w.remap().await;
+    register_seal(&w.s, &d1);
+    let root = op("key.root", &w.acct_scope, None, setup_root(&w.account, &d1));
+    let r = push(&mut connect(&w.s, &w.new, &["ident2", "seal1"]).await, vec![root]).await;
+    assert!(r[0].error.is_none(), "{r:?}");
+    let sealed = insert(
+        &w.s,
+        op("member.create", &w.acct_scope, Some(&fresh_id()), json!({"name": envelope()})),
+        &w.account,
+        &d1,
+    );
+    let said = w.said.entity_id.clone().unwrap();
+    for (caps, text) in [
+        (&["ident2"][..], chorus_core::sync::UPGRADE_REQUIRED_TEXT),
+        (&[][..], chorus_core::sync::UPGRADE_REQUIRED_TEXT),
+        (&["seal1"][..], chorus_core::sync::UPGRADE_LEVEL_TEXT),
+    ] {
+        let mut old = connect(&w.s, &w.old, caps).await;
+        assert_eq!(old.read_only.as_deref(), Some("upgrade_required"), "{caps:?}");
+        let seals = caps.contains(&"seal1");
+        assert_eq!(old.ops.iter().any(|o| o.id == sealed.id), seals, "{caps:?}: an envelope");
+        let r = push(&mut old, vec![w.mark(&said, w.said.device_at), w.message("no")]).await;
+        assert_eq!(r[0].error.is_none(), seals, "{caps:?}: a read mark");
+        let e = r[1].error.as_ref().expect("a message is refused either way");
+        assert_eq!((e.code.as_str(), e.message.as_str()), ("upgrade_required", text), "{caps:?}");
+    }
+    assert_eq!(connect(&w.s, &w.old, &["ident2", "seal1"]).await.read_only, None);
+}
+
+/// A device as a host runs it: the core's own replica, and what the host saves of it.
+struct Phone {
+    r: chorus_core::api::JsonReplica,
+    rows: std::collections::BTreeMap<String, Value>,
+    meta: String,
+    hlc: String,
+    ws: Option<Ws>,
+    /// Every op id put on the wire, in order.
+    sent: Vec<String>,
+}
+
+impl Phone {
+    fn new(e: &Value, caps: Value) -> Phone {
+        let mut r = chorus_core::api::JsonReplica::new(e["device_id"].as_str().unwrap(), 77);
+        r.set_caps(&caps.to_string()).unwrap();
+        Phone { r, rows: Default::default(), meta: String::new(), hlc: String::new(), ws: None, sent: Vec::new() }
+    }
+
+    fn save(&mut self) {
+        let p: Value = serde_json::from_str(&self.r.take_record_changes()).unwrap();
+        for row in p["ops"].as_array().unwrap() {
+            self.rows.insert(row["id"].as_str().unwrap().into(), row.clone());
+        }
+        for id in p["removed"].as_array().unwrap() {
+            self.rows.remove(id.as_str().unwrap());
+        }
+        if let Some(m) = p["meta_json"].as_str() {
+            self.meta = m.into();
+        }
+        self.hlc = p["hlc_last"].as_str().unwrap().into();
+    }
+
+    /// The app is closed and opened again, by a build stating `caps`, from what was saved.
+    fn reopen(mut self, e: &Value, caps: Value) -> Phone {
+        self.save();
+        let rows = Value::Array(self.rows.values().cloned().collect()).to_string();
+        let mut r = chorus_core::api::JsonReplica::restore_records(
+            e["device_id"].as_str().unwrap(),
+            77,
+            &self.meta,
+            &rows,
+            &self.hlc,
+        )
+        .unwrap();
+        r.set_caps(&caps.to_string()).unwrap();
+        Phone { r, ws: None, sent: Vec::new(), ..self }
+    }
+
+    fn write(&mut self, kind: &str, scope: &str, entity: Option<&str>, payload: Value, at: i64) -> String {
+        let out = self
+            .r
+            .create_records(
+                &json!({"kind": kind, "scope": scope, "entity_id": entity, "payload": payload}).to_string(),
+                &json!({"now": at, "tz_offset_min": 0, "mono": null, "boot_id": null}).to_string(),
+                &rand::random::<[u8; 10]>(),
+            )
+            .unwrap();
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert!(out["frames"].as_array().unwrap().is_empty(), "written offline");
+        out["op"]["id"].as_str().unwrap().into()
+    }
+
+    /// Connect, and run until nothing is on its way. The answer `lose` names is dropped with the
+    /// socket instead of being read.
+    async fn sync(&mut self, s: &Server, e: &Value, lose: Option<&str>) {
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
+        self.ws = Some(ws);
+        let clock = json!({"wall": chorus_server::now_ms(), "mono": null, "boot_id": null}).to_string();
+        let hello = self.r.connect(&clock, e["session"].as_str().unwrap()).unwrap();
+        self.ws.as_mut().unwrap().send(Message::Text(hello.into())).await.unwrap();
+        let mut live = false;
+        while !(live && self.r.pending_count() == 0 && self.r.settled()) {
+            let text = match tokio::time::timeout(Duration::from_secs(5), self.ws.as_mut().unwrap().next()).await {
+                Ok(Some(Ok(Message::Text(t)))) => t.to_string(),
+                other => panic!("the sync stopped: {other:?}"),
+            };
+            if lose.is_some_and(|id| text.contains("\"ack\"") && text.contains(id)) {
+                break;
+            }
+            for frame in
+                serde_json::from_str::<Vec<String>>(&self.r.on_frame_records(&text, chorus_server::now_ms()).unwrap())
+                    .unwrap()
+            {
+                let f: Value = serde_json::from_str(&frame).unwrap();
+                if f["t"] == "push" {
+                    self.sent.extend(f["ops"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap().into()));
+                }
+                self.ws.as_mut().unwrap().send(Message::Text(frame.into())).await.unwrap();
+            }
+            live = self.r.state() == "live";
+        }
+        self.ws = None;
+        self.r.disconnect();
+    }
+
+    fn issues(&self) -> Vec<String> {
+        let v: Value = serde_json::from_str(&self.r.sync_issues()).unwrap();
+        v.as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect()
+    }
+}
+
+/// §11.2's everyday case: somebody's other device records a remap while this one is an older build.
+/// A message, a switch and a read mark are written here: the mark lands, the others wait in Sync
+/// issues. Opened again by a build that states the level, everything that waited lands once, with
+/// the ids and times it was written with; nothing that was discarded comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_outdated_device_wrote_lands_once_after_it_updates() {
+    let w = world_before_a_remap().await;
+    let mut phone = Phone::new(&w.old, json!([]));
+    phone.sync(&w.s, &w.old, None).await;
+    w.remap().await;
+
+    let written = chorus_server::now_ms() - 3 * 60_000;
+    let body = |text: &str| json!({"channel_id": w.channel, "text": text, "entities": [], "authors": [w.wren]});
+    let m1_entity = fresh_id();
+    let m1 = phone.write("message.send", &w.space_scope, Some(&m1_entity), body("one"), written);
+    let switch = phone.write(
+        "front.switch",
+        &w.acct_scope,
+        Some(&fresh_id()),
+        json!({"entries": [{"subject_type": "member", "subject_id": w.ember, "layer": "front", "position": 0}]}),
+        written + 60_000,
+    );
+    let said = w.said.entity_id.clone().unwrap();
+    let mark = phone.write(
+        "read.mark",
+        &w.space_scope,
+        None,
+        json!({"channel_id": w.channel, "message_id": said, "message_at": w.said.device_at, "reader_member_id": ""}),
+        written + 61_000,
+    );
+    // the chat is open at its end, so the device also marks its own message read
+    let own_mark = phone.write(
+        "read.mark",
+        &w.space_scope,
+        None,
+        json!({"channel_id": w.channel, "message_id": m1_entity, "message_at": written, "reader_member_id": ""}),
+        written + 61_500,
+    );
+    let gone = phone.write("message.send", &w.space_scope, Some(&fresh_id()), body("never mind"), written + 62_000);
+    phone.sync(&w.s, &w.old, None).await;
+    assert_eq!(phone.issues(), [m1.clone(), switch.clone(), own_mark.clone(), gone.clone()]);
+    assert_eq!((w.landed(&mark), w.landed(&m1), w.landed(&switch)), (1, 0, 0));
+    assert!(phone.r.dismiss_issue(&gone), "discarded by the person");
+
+    // reopened by the same old build: still below the level, nothing is tried again
+    let mut phone = phone.reopen(&w.old, json!([]));
+    phone.sync(&w.s, &w.old, None).await;
+    assert!(phone.sent.is_empty(), "{:?}", phone.sent);
+    assert_eq!(phone.issues(), [m1.clone(), switch.clone(), own_mark.clone()]);
+
+    // updated. The first answer is lost with its socket: the ops landed, and the next connection's
+    // push of them is answered by the duplicate check.
+    let mut phone = phone.reopen(&w.old, json!(["ident2"]));
+    phone.sync(&w.s, &w.old, Some(&m1)).await;
+    assert_eq!(
+        phone.sent,
+        [m1.clone(), switch.clone()],
+        "what waited, in the order it was written; the mark waits for its message"
+    );
+    assert_eq!((w.landed(&m1), w.landed(&switch)), (1, 1));
+    phone.sync(&w.s, &w.old, None).await;
+    assert!(phone.issues().is_empty());
+    assert_eq!(phone.sent.last(), Some(&own_mark), "behind its message");
+    assert_eq!((w.landed(&m1), w.landed(&switch), w.landed(&own_mark), w.landed(&gone)), (1, 1, 1, 0), "once each");
+    let sent = phone.sent.len();
+    let mut phone = phone.reopen(&w.old, json!(["ident2"]));
+    phone.sync(&w.s, &w.old, None).await;
+    assert!(phone.sent.is_empty(), "nothing left to send after {sent}");
+
+    let conn = w.s.state.db.read(Class::Other);
+    let at = |id: &str| -> (i64, i64) {
+        conn.query_row("SELECT device_at, occurred_at FROM op WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    };
+    let (device_at, occurred_at) = at(&switch);
+    assert_eq!(device_at, written + 60_000);
+    assert!((occurred_at - device_at).abs() < 5_000, "the switch keeps its own time: {occurred_at} for {device_at}");
+    assert_eq!(at(&m1).0, written);
+}

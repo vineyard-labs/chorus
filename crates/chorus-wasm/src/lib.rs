@@ -361,6 +361,12 @@ impl WebReplica {
         self.0.effective_front_history(account_id, front_id)
     }
 
+    /// `{member id: ms}`: when each of our members last stopped fronting, over all our fronts (D-527).
+    #[wasm_bindgen(js_name = lastLeaves)]
+    pub fn last_leaves(&self, account_id: &str) -> String {
+        self.0.last_leaves(account_id)
+    }
+
     /// After a `welcome` with `reconcile: true`: blobs (JSON array of hashes) named by the ops
     /// being restored; upload the ones this browser has (SYNC.md §7.3).
     #[wasm_bindgen(js_name = restoringBlobs)]

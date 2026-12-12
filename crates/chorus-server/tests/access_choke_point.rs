@@ -697,7 +697,7 @@ const RULES: &[Rule] = &[
     },
     // ── E2a (ENCRYPTION §9.1, §4.8, D-443): the version gate's and the key records' one places ──
     // `account.needs` and `account.sealed_at` are read and written through `accounts` only
-    // (`needs`, `sealed_at`, `below_gate`, `mark_sealed`, `reset_sealed`).
+    // (`needs`, `sealed_at`, `gate_of`, `mark_sealed`, `reset_sealed`).
     Rule {
         name: "account.needs / account.sealed_at SQL: only `accounts`",
         fn_allow: &[],
@@ -734,11 +734,11 @@ const RULES: &[Rule] = &[
     },
     // The comparison of a device's caps with its account's needs.
     Rule {
-        name: "caps against needs: only `accounts::below` (core `sync::gates_met`)",
+        name: "caps against needs: only `accounts::gate` (core `sync::gates_met`)",
         fn_allow: &[FnAllow {
             file: "crates/chorus-server/src/accounts.rs",
-            func: "below",
-            reason: "the server's one comparison (E2a)",
+            func: "gate",
+            reason: "the server's one comparison (E2a, I3u)",
         }],
         patterns: &[MatchKind::CodeWord("gates_met")],
         allow: &[
@@ -747,6 +747,20 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-core/src/access/reference/gates.rs",
                 reason: "the reference's independent `g1_seal_gate` (§3.3: the reference reimplements nothing of the server)",
             },
+        ],
+    },
+    // IDENTITY §11.2 (I3u): what a device below its account's identity level may still push.
+    Rule {
+        name: "what a device below its level may push: `accounts::below_level_may_push`, asked by ingest",
+        fn_allow: &[FnAllow {
+            file: "crates/chorus-server/src/ingest.rs",
+            func: "accept_op",
+            reason: "the one place that asks it: no REST write is a read mark or an own-device pref",
+        }],
+        patterns: &[MatchKind::CodeWord("below_level_may_push"), MatchKind::CodeWord("LevelGate")],
+        allow: &[
+            AllowEntry { file: "crates/chorus-server/src/accounts.rs", reason: "defines the answer" },
+            AllowEntry { file: "crates/chorus-server/src/perms.rs", reason: "declares the refusal site" },
         ],
     },
     // The key tables and the Links are written by `keys` alone (its projection, the seal-key route,
