@@ -291,13 +291,21 @@ device's own locale and zone.
   The same note under it. (Two people who wrote together keep today's ` & `.)
 - Written with the old id after the remap: `recorded as Wren before the remap reached this device`
   Rule: the record's time is at or after the start of a remap whose change names the recorded member and is
-  *recreated* or *replaced* (with *shared* they carry on, so writing as them is normal: the plain note).
+  *recreated* or *replaced*.
+- After *shared* both carry on (D-530): a record written from the remap on shows only its writer, with no note.
+  Core answers this; the apps add no rule. Records from before it still follow `past`.
 - Several recorded names changed: `recorded as Wren and Kai`.
 - The recorded name in the note opens that member's profile (heir's name opens the heir's).
 - Grouped messages: a new author line starts when the names or the note differ from the message above.
 
 ### Mentions
 - `@Wren` stays as written. Its tooltip: `Reads as Ember` / `Reads as Wren and Ember`. Nothing when it reads as itself.
+  Not only on hover: a screen reader says it after the name, and it shows while the keyboard is in that message or post.
+  No extra tab stop per mention.
+
+### Reply privately (in our own chats)
+- Writes to whoever the message reads as; of several, the first who is still here.
+- Not offered when that is the person speaking now, or someone who has become them.
 
 ### Switch history
 - A line's subject reads the same way at that switch's time: `Ember started fronting`, face Ember, under it `recorded as Wren`.
@@ -314,9 +322,10 @@ device's own locale and zone.
 ### Member list and profile (one quiet line under the status line; both can show)
 - `dormant since 1 Dec 2026` · `unknown since 1 Dec 2026` · `lineage ended 1 Dec 2026`
 - From the newest remap in force that names them. Nothing for the other kinds.
+- Front hours, last fronted and the message count on a profile all count for whoever each record reads as.
 
 ### Profile, under **More** (folded): **Lineage**
-Only when a remap in force (or one that has ended) touches them. Oldest first. Each line opens the Remap list at that remap.
+Only when a remap in force (or one that has ended) touches them. Oldest first. Each line opens the Remap list at that remap, with the keyboard and screen reader on it.
 - `Became Ember on 1 Dec 2026` (several: `Became Ember and Ash on 1 Dec 2026`)
 - `Was Wren until 1 Dec 2026` (on the heir, one became one)
 - `Wren and Ash became Kit on 1 Dec 2026` (several became one, or one became several, on an heir; several-to-one on each of them too)

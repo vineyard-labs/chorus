@@ -16,8 +16,16 @@
   let { projection, dark = false, at }: { projection: Projection; dark?: boolean;
     /** The remap a profile's Lineage line points at. */
     at?: string } = $props();
-  /** Brings that remap into view and marks it, once. */
-  function pointed(node: HTMLElement, here: boolean) { if (here) node.scrollIntoView({ block: 'center' }); }
+  /** Takes the reader, and the keyboard, to that remap: once when it opens, and again for another. */
+  function pointed(node: HTMLElement, here: boolean) {
+    let was = false;
+    const update = (is: boolean) => {
+      if (is && !was) { node.focus({ preventScroll: true }); node.scrollIntoView({ block: 'center' }); }
+      was = is;
+    };
+    update(here);
+    return { update };
+  }
   const remaps = $derived.by(() => { void projection; return sync.remaps(); });
   const known = $derived(memberNames(projection, sync.accountId));
   const name = (id: string) => known.get(id) ?? 'Someone';
@@ -81,7 +89,7 @@
   {#if !remaps.length}<EmptyState icon="swap" label="No remaps yet" action="New remap" onaction={start} />{/if}
   {#each remaps as r (r.id)}
     {@const shown = all.has(r.id) || r.entries.length <= 5 ? r.entries : r.entries.slice(0, 4)}
-    <article aria-label="Remap, {dateText(r.effective_at)}" class:at={r.id === at} use:pointed={r.id === at}>
+    <article aria-label="Remap, {dateText(r.effective_at)}" class:at={r.id === at} tabindex="-1" use:pointed={r.id === at}>
       <div class="head"><strong>{spanText(r.effective_at, r.until_at)}</strong>{#if r.reversed}<Pill>Reversed</Pill>{/if}</div>
       <p class="quiet">{what(r)}</p>
       <ul>{#each shown as e (e.id)}<li>{changeLine(e as never, name)}</li>{/each}</ul>

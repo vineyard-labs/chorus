@@ -3,7 +3,9 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { core, loadCore } from './core';
-import { andNames, authorIds, authorText, lineageOf, mentionReads, recordedAs, type Lineage } from './lineage';
+import { andNames, authorIds, authorText, lineageOf, mentionReads, privateWith, recordedAs, type Lineage } from './lineage';
+import { quoteRead, quoteView } from './post-threads';
+import type { PostRow } from './posts';
 import { DAY, DEC1, ME, nameOf, NOW, projected, remapId, who, type RemapShape } from './testing/lineage-fixture';
 
 beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
@@ -38,10 +40,12 @@ describe('whose a record is (§4.2 Record)', () => {
     expect(authorIds(l, { authors: [wren], occurred_at: BEFORE })).toEqual([ember]);
   });
 
-  it('shared: both, and writing as them afterwards is no old device', () => {
+  it('shared: records from before read as both; from then on each writes as themselves (D-530)', () => {
     const l = bind([{ changes: [{ from: ['wren'], to: ['ember'], mode: 'shared', past: 'both' }] }]);
     expect(line(l, [wren], BEFORE)).toEqual(['Wren and Ember', 'recorded as Wren']);
-    expect(line(l, [wren], AFTER)).toEqual(['Wren and Ember', 'recorded as Wren']);
+    for (const at of [DEC1, AFTER]) expect(line(l, [wren], at)).toEqual(['Wren', null]);
+    expect(line(l, [ember], AFTER)).toEqual(['Ember', null]);
+    expect(l.current(wren)).toEqual([wren, ember]); // who they are now is still both
   });
 
   it.each(['dormant', 'unknown', 'ended'])('%s: every record stays as it was recorded', (mode) => {
@@ -55,6 +59,27 @@ describe('whose a record is (§4.2 Record)', () => {
     expect(past('keep')).toEqual(['Wren', null]);
     expect(past('heirs')).toEqual(['Ember', 'recorded as Wren']);
     expect(past('both')).toEqual(['Wren and Ember', 'recorded as Wren']);
+  });
+
+  it('a quote of our own post names whoever it reads as', () => {
+    const l = bind([{ changes: [{ from: ['wren'], to: ['ember'], mode: 'recreated' }] }]);
+    const post = { id: 'p', account_id: ME, authors: [wren], occurred_at: BEFORE } as unknown as PostRow;
+    const quote = quoteView('p', new Map([['p', post]]), nameOf);
+    expect(quote?.names).toBe('Wren');
+    expect(quoteRead(quote, l, nameOf)?.names).toBe('Ember');
+  });
+
+  it('a private reply goes to whoever it reads as, never to yourself', () => {
+    const to = (l: Lineage | null, self: string, authors = [wren], at = BEFORE) => privateWith(l, { authors, occurred_at: at }, self);
+    const change = (mode: string, past = 'heirs') => bind([{ changes: [{ from: ['wren'], to: ['ember'], mode, past }] }]);
+    expect([to(null, moss), to(null, wren), to(null, moss, [])]).toEqual([wren, null, null]);
+    expect([to(change('recreated'), moss), to(change('recreated'), ember)]).toEqual([ember, null]);
+    // read as both: to the one still here
+    expect([to(change('recreated', 'both'), moss), to(change('recreated', 'both'), ember)]).toEqual([ember, null]);
+    // kept as recorded: still Wren's, but Ember is Wren now
+    expect([to(change('recreated', 'keep'), moss), to(change('recreated', 'keep'), ember)]).toEqual([wren, null]);
+    // partly replaced: two people, who can write to each other
+    expect([to(change('shared', 'both'), ember, [wren], AFTER), to(change('shared', 'both'), wren, [wren], AFTER)]).toEqual([wren, null]);
   });
 
   it('several heirs, several authors, and someone who reads as a co-author', () => {
@@ -90,9 +115,9 @@ describe('whose a record is (§4.2 Record)', () => {
   });
 
   it('a mention keeps its words and says who it reads as', () => {
-    const l = bind([{ changes: [{ from: ['wren'], to: ['ember'], mode: 'shared', past: 'keep' }] }]);
-    expect(mentionReads(l, wren, AFTER, nameOf)).toBe('Reads as Wren and Ember');
-    expect(mentionReads(l, wren, BEFORE, nameOf)).toBeUndefined();
+    const l = bind([{ changes: [{ from: ['wren'], to: ['ember'], mode: 'shared', past: 'both' }] }]);
+    expect(mentionReads(l, wren, BEFORE, nameOf)).toBe('Reads as Wren and Ember');
+    expect(mentionReads(l, wren, AFTER, nameOf)).toBeUndefined(); // D-530
     expect(mentionReads(l, moss, AFTER, nameOf)).toBeUndefined();
   });
 

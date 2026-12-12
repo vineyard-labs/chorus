@@ -51,7 +51,7 @@
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
   import { chatShown, privacyChannel } from '../chat-visible';
-  import { andNames, asRead, authorIds, authorText, lineageOf, readMarks, subjectLine } from '../lineage';
+  import { andNames, asRead, authorIds, authorText, lineageOf, privateWith, readMarks, subjectLine } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
   import { editDraft, inputDraft, markupDraft, parseComposer, updateDraft, mentionAt, mentionChoices, replaceSelection, unicodeEmoji, type MentionChoice, type ComposerDraft } from '../chat-composer';
   import { groups } from '../data';
@@ -579,8 +579,8 @@
   async function replyPrivately(m: MessageRow) {
     if (!current || !space) return;
     if (space.kind === 'internal') {
-      const author = m.authors[0];
-      if (!speaker || !author || author === speaker) return;
+      const author = privateWith(lineage, m, speaker);
+      if (!speaker || !author) return;
       const pair = [speaker, author];
       let dm = allChannels.find((c) => c.space_id === space.id && c.kind === 'member_dm' && !c.archived
         && c.member_ids?.length === 2 && pair.every((id) => c.member_ids?.includes(id)));
@@ -1590,7 +1590,7 @@
           onreplyin={() => (replyIn = m)}
           unseen={unseenBy(m).map((id) => people.get(id)?.name ?? '?')}
           tick={ticks.get(m.id)}
-          onreplyprivately={(space?.kind === 'internal' ? !homeHidden && m.authors[0] !== speaker : m.account_id !== sync.accountId) ? () => void replyPrivately(m) : undefined}
+          onreplyprivately={(space?.kind === 'internal' ? !homeHidden && !!privateWith(lineage, m, speaker) : m.account_id !== sync.accountId) ? () => void replyPrivately(m) : undefined}
           onquote={(q) => { quoting = q; forwarding = null; quoteSourceSpaceId = current?.space_id ?? ''; quoteSourceChannelId = current?.id ?? ''; quoteSensitive = !!privacyRoot?.member_ids?.length || !!m.visibility && m.visibility.mode !== 'all'; replyTo = m; editing = null; editingParts = null; box?.focus(); }}
           onedit={() => startEdit(m)}
           ondelete={() => sync.create('message.delete', scope, m.id, {}, { memberId: speaker ?? undefined })}
