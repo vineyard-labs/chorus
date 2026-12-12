@@ -481,13 +481,12 @@ class Chorus private constructor(private val ctx: Context) {
 
     /** When each member last stopped fronting, over all of this account's named fronts (a deleted one too: its
      * history still says when they left it), for "clear when they stop fronting" (D-527). Null when there are
-     * no named fronts. Coalesced like [frontHistory]. */
+     * no named fronts. One core pass that builds no history, once per front change. */
     suspend fun lastLeaves(): Map<String, Long>? = withContext(dispatcher) {
         val r = replica ?: return@withContext null
         val account = device?.accountId ?: return@withContext null
-        val fronts = _model.value.namedFronts?.fronts?.keys ?: return@withContext null
-        frontHistories.lastLeaves(account, _frontHistoryRevision.value, fronts,
-            { r.frontSystemHistory(account) }, { r.effectiveFrontHistory(account, it) })
+        if (_model.value.namedFronts == null) return@withContext null
+        frontHistories.lastLeaves(account, _frontHistoryRevision.value) { r.lastLeaves(account) }
     }
 
     /** Coalesced: at most one pending rebuild of the typed model. */

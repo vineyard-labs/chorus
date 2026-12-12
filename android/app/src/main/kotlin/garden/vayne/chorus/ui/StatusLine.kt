@@ -35,9 +35,8 @@ fun rememberStatusLines(chorus: Chorus, model: Model): Map<String, String> {
     val named by produceState<Map<String, Long>?>(null, revision, configured, clears) {
         value = if (configured && clears) runCatching { chorus.lastLeaves() }.getOrNull() else null
     }
-    val legacy = remember(model.frontIntervals, configured, clears) {
-        if (configured || !clears) null
-        else FrontingDisplay.lastLeaves(model.frontIntervals.filter { it.subjectType == "member" }.map { Triple(it.subjectId, it.startAt, it.endAt) })
+    val legacy = remember(model.frontIntervals, model.frontKnown, configured, clears) {
+        if (configured || !clears) null else FrontingDisplay.legacyLeaves(model)
     }
     val left = if (configured) named else legacy
     return remember(statuses, model.states, left) { FrontingDisplay.statusLines(statuses, model.states, left) }

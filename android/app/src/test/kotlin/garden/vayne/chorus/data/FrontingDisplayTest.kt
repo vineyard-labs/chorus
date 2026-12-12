@@ -115,21 +115,24 @@ class FrontingDisplayTest {
         }
     }
 
-    /** One answer for a member over all the fronts, read once per front change (D-527). */
-    @Test fun lastLeavesLookAtEveryFrontTogetherAndAreKept() {
-        fun stay(front: String, id: String, start: Long, end: Long?, type: String = "member") = NamedFrontInterval("$front$id$start", front,
-            FrontPresence(type, id, "front", false), 0, start, end, "s", null, 0).toJson()
-        val effective = mapOf(
-            "body" to listOf(stay("body", "fox", 10, 20), stay("body", "ama", 10, 20), stay("body", "nai", 10, null), stay("body", "grp", 10, 20, "group")),
-            "work" to listOf(stay("work", "fox", 5, null), stay("work", "ama", 15, 30)))
-        var reads = 0
+    /** One pass in core over all the fronts per front change, and no front's history read for it (D-527). */
+    @Test fun lastLeavesAreAskedForOncePerFrontChange() {
+        var asked = 0
         val cache = NamedHistoryCache()
-        fun read(revision: Long) = cache.lastLeaves("acct", revision, effective.keys, { "{}" }) { reads++; JSONObject().put("intervals", org.json.JSONArray(effective.getValue(it))).toString() }
-        assertEquals("fox is still in work, nai never left", mapOf("ama" to 30L), read(1))
-        repeat(20) { read(1) }
-        assertEquals(2, reads)
+        fun read(revision: Long) = cache.lastLeaves("acct", revision) { asked++; """{"ama":30}""" }
+        repeat(20) { assertEquals(mapOf("ama" to 30L), read(1)) }
+        assertEquals(1, asked)
         read(2)
-        assertEquals(4, reads)
+        assertEquals(2, asked)
+    }
+
+    /** No front has arrived at all: not "nobody ever left", so a state that may have cleared waits. */
+    @Test fun noFrontAtAllIsUnknownNotNeverLeft() {
+        assertNull(FrontingDisplay.legacyLeaves(Model.parse(JSONObject("""{"rows":{},"sets":{},"fronts":{}}"""), "acct")))
+        fun left(intervals: String) = FrontingDisplay.legacyLeaves(Model.parse(
+            JSONObject("""{"rows":{},"sets":{},"fronts":{"acct":{"current":[],"switches":[],"intervals":$intervals}}}"""), "acct"))
+        assertEquals(emptyMap<String, Long>(), left("[]"))
+        assertEquals(mapOf("fox" to 20L), left("""[{"id":"i","subject_type":"member","subject_id":"fox","level":"front","start_at":10,"end_at":20}]"""))
     }
 
     @Test fun aStateMeantToClearIsGoneOnceTheyLeftAfterItWasSet() {

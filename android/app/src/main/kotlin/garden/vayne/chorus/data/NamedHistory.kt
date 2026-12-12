@@ -69,13 +69,11 @@ class NamedHistoryCache {
         }
     }
 
-    /** When each member last stopped fronting over all of [frontIds] together (D-527), worked out once per
-     * revision ([FrontingDisplay.lastLeaves]). */
-    fun lastLeaves(accountId: String, atRevision: Long, frontIds: Collection<String>, readOwn: () -> String,
-        readEffective: (String) -> String): Map<String, Long> {
+    /** When each member last stopped fronting over all of our fronts together (D-527): core's answer, asked for
+     * once per revision. */
+    fun lastLeaves(accountId: String, atRevision: Long, readLeaves: () -> String): Map<String, Long> {
         at(accountId, atRevision)
-        return leaves ?: FrontingDisplay.lastLeaves(frontIds.flatMap { read(accountId, atRevision, it, readOwn, readEffective).intervals }
-            .filter { it.presence.subjectType == "member" }.map { Triple(it.presence.subjectId, it.startAt, it.endAt) }).also { leaves = it }
+        return leaves ?: JSONObject(readLeaves()).let { o -> o.keys().asSequence().associateWith { o.getLong(it) } }.also { leaves = it }
     }
 
     private fun at(accountId: String, atRevision: Long) {
