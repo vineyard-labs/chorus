@@ -3,7 +3,7 @@ export interface Route {
   name: 'home' | 'fronting' | 'notifications' | 'members' | 'member' | 'history' | 'chat' | 'trash' | 'people' | 'stage' | 'data' | 'search' | 'insights' | 'journal' | 'profile' | 'post-stage' | 'post' | 'more' | 'settings' | 'computer' | 'fronts' | 'layers' | 'friend' | 'message' | 'review' | 'board';
   id?: string;
   messageId?: string;
-  /** a friend's member (friend route, D-101) */
+  /** a friend's member (friend route, D-101); the remap a Remap link points at */
   memberId?: string;
 }
 
@@ -11,7 +11,7 @@ function parse(hash: string): Route {
   // a ?query on the hash (e.g. #/computer?welcome) is for the page, not the route
   const parts = hash.replace(/^#\/?/, '').split('?')[0].split('/').filter(Boolean);
   // the Members tabs and Reorder have words for ids; a member's pages hang off their id
-  if (parts[0] === 'members' && ['groups', 'fronts', 'fields', 'reorder', 'remap'].includes(parts[1])) return { name: 'members', id: parts[1] };
+  if (parts[0] === 'members' && ['groups', 'fronts', 'fields', 'reorder', 'remap'].includes(parts[1])) return { name: 'members', id: parts[1], memberId: parts[2] ? decodeURIComponent(parts[2]) : undefined };
   if (parts[0] === 'members' && parts[1]) return { name: 'member', id: decodeURIComponent(parts[1]), memberId: parts[2] };
   if (parts[0] === 'members') return { name: 'members' };
   if (parts[0] === 'profile' && parts[1]) return { name: 'profile', id: decodeURIComponent(parts[1]) };

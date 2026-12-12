@@ -7,8 +7,9 @@
   import { core } from '../core';
   import { buckets, members, reactions as allReactions, type MemberRow } from '../data';
   import { canWriteAs, postReaction, posts } from '../posts';
+  import { authorText, lineageOf } from '../lineage';
   import { replyAudience } from '../profile-audience';
-  import { authorProfileHref, mergedReactions, opensPost, quoteView, remoteNames, tagLine, threadAncestors, threadQuotes, threadReplies, type PostDetail, type ThreadItem, type ThreadPost } from '../post-threads';
+  import { authorProfileHref, mergedReactions, opensPost, quoteRead, quoteView, remoteNames, tagLine, threadAncestors, threadQuotes, threadReplies, type PostDetail, type ThreadItem, type ThreadPost } from '../post-threads';
   import QuoteEmbed from './QuoteEmbed.svelte';
   import { apiFetch } from '../http';
   import { apiBase } from '../sync/device';
@@ -81,12 +82,13 @@
   const listed = $derived(showQuotes && quotes.length ? quotes : replies);
   const postById = $derived(new Map(rows.map((post) => [post.id, post])));
   // our own post quoting another account's: the server's copy, read once (D-127)
+  const lineage = $derived(lineageOf(projection));
   const quoteFor = (item: ThreadItem) => {
     const id = item.local?.quote_post_id ?? item.remote?.quote?.post_id;
-    return quoteView(id, postById, name, item.remote?.quoted ?? (id && !postById.has(id) ? remotePost(id) : null));
+    return quoteRead(quoteView(id, postById, name, item.remote?.quoted ?? (id && !postById.has(id) ? remotePost(id) : null)), lineage, name);
   };
   const focused = $derived(own ?? (detail ? detail as ThreadPost : null));
-  const focusedNames = $derived(own ? own.authors.map(name).join(' & ') : detail ? remoteNames(detail) : '');
+  const focusedNames = $derived(own ? authorText(lineage, own, name) : detail ? remoteNames(detail) : '');
   const focusedOwn = $derived(!!own || detail?.account_id === sync.accountId);
   const liveBuckets = $derived(new Set(buckets(projection).map((b) => b.id)));
   const replyStart = $derived(replyAudience(focusedOwn, own ? own.visibility : detail?.visibility, liveBuckets));

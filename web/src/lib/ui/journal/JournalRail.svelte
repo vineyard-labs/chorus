@@ -3,6 +3,7 @@
   import { posts } from '../../posts';
   import { savedFeeds } from '../../feeds';
   import { BUILT_IN_NAMES, pinnedTabs, storedPins } from '../../feed-pins';
+  import { asRead, lineageOf } from '../../lineage';
   import { trendingTags, tagLine } from '../../journal-rail';
   import { sync, type Projection } from '../../sync/client';
   import Icon from '../Icon.svelte';
@@ -11,7 +12,7 @@
 
   const singlet = $derived(!!selfMember(projection));
   const names = $derived(new Map(members(projection).map((m) => [m.id, m.display_name ?? m.name] as [string, string])));
-  const trends = $derived(trendingTags(posts(projection), Date.now()));
+  const trends = $derived(trendingTags(asRead(lineageOf(projection), posts(projection)), Date.now()));
   const feeds = $derived(savedFeeds(projection));
   const tabIds = $derived(pinnedTabs(storedPins(projection, sync.accountId), new Set(feeds.map((f) => f.id))));
   // saved feeds in the pinned list are this account's own (feeds shared by others are not pinnable)

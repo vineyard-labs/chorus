@@ -10,6 +10,7 @@
   import { counts, eligible, frontingIds, groupLine, groupMembers, layerName, names } from '../member-directory';
   import { orderedMembers } from '../member-order';
   import { statusLines } from '../member-status-line';
+  import { lineageOf } from '../lineage';
   import { whoKey, whoMap } from '../fronting-subjects';
   import { addFolder, bioLine, FOLDER_OF, FOLDERS, memberListPrefs, memberSections, pillsFor, roleField, rolesOf, VIEW, type MembersView } from '../member-list';
   import AvatarImage from './AvatarImage.svelte';
@@ -32,7 +33,7 @@
   import SectionLabel from './kit/SectionLabel.svelte';
   import UnderlineTabs from './kit/UnderlineTabs.svelte';
 
-  let { projection, dark, tab }: { projection: Projection; dark: boolean; tab?: string } = $props();
+  let { projection, dark, tab, remapAt }: { projection: Projection; dark: boolean; tab?: string; remapAt?: string } = $props();
 
   type Tab = 'members' | 'groups' | 'fronts' | 'fields';
   const current = $derived<Tab>(tab === 'groups' || tab === 'fronts' || tab === 'fields' ? tab : 'members');
@@ -58,6 +59,8 @@
   // the status line beside each name (IDENTITY §5.9) and the editor behind a row's menu: any member, fronting or not, but not an archived one
   const statuses = $derived(statusLines(projection));
   const who = $derived(whoMap(projection));
+  // "dormant since 1 Dec 2026" under a member a remap rests, beside their own status (IDENTITY §4.1)
+  const lineage = $derived(lineageOf(projection));
   let rowMenu = $state<string | null>(null);
   let stating = $state<string | null>(null);
 
@@ -173,7 +176,7 @@
 {#if tab === 'reorder'}
   <MemberReorder {projection} {dark} />
 {:else if tab === 'remap'}
-  <Lazy load={screens.remap} {projection} {dark} />
+  <Lazy load={screens.remap} {projection} {dark} at={remapAt} />
 {:else}
 <section class="page">
   <header class="title">
@@ -295,6 +298,7 @@
     <span class="info">
       <strong>{m.display_name ?? m.name}</strong>
       <StatusLine text={statuses.get(m.id)} />
+      <StatusLine text={lineage?.marker(m.id)} />
       {#if line}<span class="sub">{line}</span>{/if}
       {#if bio}<span class="sub">{bio}</span>{/if}
     </span>

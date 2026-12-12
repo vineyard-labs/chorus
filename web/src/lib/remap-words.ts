@@ -3,13 +3,14 @@ import { core } from './core';
 import { chatShown } from './chat-visible';
 import { privateSides } from './chat-manage';
 import { channels, groups, memberLists, relationships, relationshipTypes, spaces, type MemberRow } from './data';
+import { dateText } from './lineage';
 import { names } from './remap';
 import { ownMembers, type RecordedRemap } from './remap-input';
 import type { Words } from './remap-preview';
 import { subsystemParts } from './subsystems';
 import type { Projection } from './sync/client';
 
-export const dateText = (at: number): string => new Date(at).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+export { dateText };
 export const dateTimeText = (at: number): string => `${dateText(at)}, ${new Date(at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`;
 export const spanText = (from: number, until: number | null): string => dateTimeText(from) + (until === null ? '' : ` until ${dateTimeText(until)}`);
 

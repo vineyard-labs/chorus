@@ -1,5 +1,6 @@
 import type { Entity } from './core';
 import type { AttachmentRow } from './data';
+import { authorText, type Lineage } from './lineage';
 import type { PollTally } from './polls';
 import type { PostRow } from './posts';
 
@@ -139,16 +140,22 @@ export interface QuoteView {
   id: string;
   post: { text: string; title?: string | null; cw?: string | null; entities?: Entity[]; occurred_at: number } | null;
   names: string;
+  /** One of our own posts: who its names are read from (lineage.ts). */
+  own?: PostRow;
 }
 
 export function quoteView(quoteId: string | null | undefined, byId: Map<string, PostRow>, name: (memberId: string) => string,
   remote?: ThreadPost | null): QuoteView | null {
   if (!quoteId) return null;
   const local = byId.get(quoteId);
-  if (local && !local.deleted && !local.repost_of) return { id: quoteId, post: local, names: local.authors.map(name).join(' & ') || 'Someone' };
+  if (local && !local.deleted && !local.repost_of) return { id: quoteId, post: local, names: local.authors.map(name).join(' & ') || 'Someone', own: local };
   if (remote) return { id: quoteId, post: remote, names: remoteNames(remote) };
   return { id: quoteId, post: null, names: '' };
 }
+
+/** A quote of our own post by whoever wrote it now reads as (IDENTITY §4.2). */
+export const quoteRead = <Q extends QuoteView | null>(quote: Q, l: Lineage | null | undefined, name: (memberId: string) => string): Q =>
+  (l && quote?.own && l.byline(quote.own) ? { ...quote, names: authorText(l, quote.own, name) } : quote);
 
 /** A reaction that came without its member (one this reader may not see, D-154) still counts
  * under its emoji: it gets an id of its own that no member has, so it is never one of ours, and

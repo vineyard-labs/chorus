@@ -4,6 +4,7 @@ import type { ChannelRow, MemberRow, MessageRow, SpaceRow } from './data';
 import type { SpaceInfo } from './spaces';
 import type { Interval } from './sync/client';
 import { privateSides } from './chat-manage';
+import { authorText, type Lineage } from './lineage';
 
 export type Folder = 'all' | 'internal' | 'shared' | 'direct';
 
@@ -52,11 +53,11 @@ export function dayLabel(at: number, now: number = Date.now(), locale?: string):
 }
 
 /** The second line of a row: who wrote last (when it isn't the only voice there) and what. */
-export function previewOf(m: MessageRow | undefined, nameOf: (id: string) => string, showWho = true): { who: string | null; text: string } {
+export function previewOf(m: MessageRow | undefined, nameOf: (id: string) => string, showWho = true, lineage: Lineage | null = null): { who: string | null; text: string } {
   if (!m) return { who: null, text: 'No messages yet' };
   // an author this device can't name (another system's member) is left out rather than "Someone"
   const names = m.authors.map(nameOf).filter(Boolean);
-  const who = showWho && names.length ? names.join(' & ') : null;
+  const who = showWho && names.length ? (lineage?.byline(m) ? authorText(lineage, m, nameOf) : names.join(' & ')) : null;
   const text = m.cw ? `Content warning: ${m.cw}`
     : m.forward_snapshot?.length ? `Forwarded · ${m.forward_snapshot[0].text}`
     : m.text.trim() ? hideSpoilers(m.text, m.entities)
@@ -93,12 +94,12 @@ export interface FrontEvent { at: number; text: string }
 
 /** "Foxglove started fronting · 10:30" lines for an internal chat: switches that began inside
  * the stretch of time the shown messages cover. Starts in the same minute and layer read as one. */
-export function frontEvents(intervals: Interval[], from: number, to: number, nameOf: (type: string, id: string) => string | undefined,
+export function frontEvents(intervals: Interval[], from: number, to: number, nameOf: (type: string, id: string, at: number) => string | undefined,
   layerName: (level: string) => string | undefined): FrontEvent[] {
   const groups = new Map<string, { at: number; level: string; names: string[] }>();
   for (const iv of intervals) {
     if (iv.start_at <= from || iv.start_at > to) continue;
-    const name = nameOf(iv.subject_type, iv.subject_id);
+    const name = nameOf(iv.subject_type, iv.subject_id, iv.start_at);
     if (!name) continue;
     // one switch can stamp its subjects a few ms apart: a minute is one moment here
     const key = `${Math.floor(iv.start_at / 60_000)}|${iv.level}`;

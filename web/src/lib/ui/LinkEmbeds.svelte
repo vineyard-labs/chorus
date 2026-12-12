@@ -13,19 +13,21 @@
   import type { Entity } from '../core';
   import type { MessageRow } from '../data';
   import type { PostRow } from '../posts';
-  import { quoteView, type QuoteView } from '../post-threads';
+  import { authorText, type Lineage } from '../lineage';
+  import { quoteRead, quoteView, type QuoteView } from '../post-threads';
   import { apiFetch } from '../http';
   import { apiBase } from '../sync/device';
   import { sync } from '../sync/client';
   import QuoteEmbed from './QuoteEmbed.svelte';
 
-  let { text, entities, lookup, postOf, nameOf, onjump }: {
+  let { text, entities, lookup, postOf, nameOf, onjump, lineage = null }: {
     text: string;
     entities: Entity[];
     lookup: (id: string) => (MessageRow & { channel_name?: string }) | undefined;
     postOf: (id: string) => PostRow | undefined;
     nameOf: (memberId: string) => string;
     onjump?: (target: MessageRow) => void;
+    lineage?: Lineage | null;
   } = $props();
 
   const targets = $derived(linksIn(text, entities, location.origin).slice(0, 3));
@@ -43,7 +45,7 @@
 
   function postView(t: LinkTarget): QuoteView | Promise<QuoteView | null> {
     const own = postOf(t.id);
-    if (own) return quoteView(t.id, new Map([[t.id, own]]), nameOf)!;
+    if (own) return quoteRead(quoteView(t.id, new Map([[t.id, own]]), nameOf)!, lineage, nameOf);
     return fetchPost(t.id).then((p) => quoteView(t.id, new Map(), nameOf, p));
   }
 </script>
@@ -60,7 +62,7 @@
     {@const found = lookup(t.id)}
     {#if found && !found.deleted}
       <button class="message" onclick={(e) => { e.stopPropagation(); onjump?.(found); }} disabled={!onjump}>
-        <span class="by"><strong>{found.authors.map(nameOf).join(' & ') || 'Someone'}</strong>{#if found.channel_name} · {found.channel_name}{/if} · {new Date(found.occurred_at).toLocaleDateString()}</span>
+        <span class="by"><strong>{authorText(lineage, found, nameOf) || 'Someone'}</strong>{#if found.channel_name} · {found.channel_name}{/if} · {new Date(found.occurred_at).toLocaleDateString()}</span>
         <span class="text">{found.cw ? `Content warning: ${found.cw}` : found.text}</span>
       </button>
     {:else}
