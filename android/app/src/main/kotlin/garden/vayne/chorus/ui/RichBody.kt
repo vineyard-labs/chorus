@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
@@ -65,6 +66,13 @@ internal fun spoilerPreview(text: String): AnnotatedString {
     }
 }
 
+/** What a screen reader says in place of [text]: each mention a remap reads as someone else, with
+ * that after its name, "@Wren (Reads as Ember)". Null when there is none. */
+internal fun spokenMentions(text: AnnotatedString): String? {
+    val mentions = text.getStringAnnotations("mention", 0, text.length).sortedByDescending { it.end }.ifEmpty { return null }
+    return mentions.fold(text.text) { said, m -> said.replaceRange(m.end, m.end, " (${m.item})") }
+}
+
 /** Render the core's entities rather than reparsing Markdown. Hidden spoiler characters are
  * replaced before accessibility/selection sees them; links inside hidden spoilers cannot open. */
 @Composable
@@ -73,7 +81,7 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
     style: TextStyle = MaterialTheme.typography.bodyLarge, onPlainClick: () -> Unit = {},
     onLongClick: (() -> Unit)? = null, onDoubleClick: (() -> Unit)? = null,
     /** "Reads as Ember" for a mention of someone a remap reads as someone else (IDENTITY §4.2), else null.
-     * The words stay as written; a tap on the mention says it. */
+     * The words stay as written; a tap on the mention shows it, and a screen reader says it after the name. */
     reads: ((String) -> String?)? = null) {
     val p = LocalChorusPalette.current
     val uri = LocalUriHandler.current
@@ -144,6 +152,7 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
     val longClick by rememberUpdatedState(onLongClick)
     val doubleClick by rememberUpdatedState(onDoubleClick)
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val spoken = remember(annotated) { spokenMentions(annotated) }
     var hint by remember(annotated) { mutableStateOf<AnnotatedString.Range<String>?>(null) }
     fun activate(offset: Int) {
             val spoiler = annotated.getStringAnnotations("spoiler", offset, offset).firstOrNull()?.item?.toIntOrNull()
@@ -164,12 +173,13 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
             drawLine(rule, androidx.compose.ui.geometry.Offset(1.5.dp.toPx(), top), androidx.compose.ui.geometry.Offset(1.5.dp.toPx(), bottom), 3.dp.toPx())
         }
     }.semantics {
+        spoken?.let { contentDescription = it }
         if (onLongClick != null) {
             onClick("Message actions") { plainClick(); true }
             onLongClick("Message actions") { longClick?.invoke(); true }
         }
-        customActions = annotated.getStringAnnotations(0, annotated.length).distinctBy { it.tag to it.item }.map { annotation ->
-            CustomAccessibilityAction(when (annotation.tag) { "spoiler" -> "Reveal or hide spoiler"; "mention" -> annotation.item; else -> "Open ${annotation.item}" }) {
+        customActions = annotated.getStringAnnotations(0, annotated.length).filter { it.tag != "mention" }.distinctBy { it.tag to it.item }.map { annotation ->
+            CustomAccessibilityAction(when (annotation.tag) { "spoiler" -> "Reveal or hide spoiler"; else -> "Open ${annotation.item}" }) {
                 activate(annotation.start); true
             }
         }

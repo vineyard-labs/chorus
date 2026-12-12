@@ -168,6 +168,8 @@ import garden.vayne.chorus.data.asRead
 import garden.vayne.chorus.data.authorIds
 import garden.vayne.chorus.data.authorText
 import garden.vayne.chorus.data.byline
+import garden.vayne.chorus.data.memberName
+import garden.vayne.chorus.data.privateWith
 import garden.vayne.chorus.data.marksRead
 import garden.vayne.chorus.data.mentionReads
 import garden.vayne.chorus.data.subjectName
@@ -371,7 +373,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 if (source.kind == "internal") {
                     val speaker = replySpeakerId?.let(model::member)
                         ?: throw IllegalArgumentException("Choose who is speaking first.")
-                    val author = message.authors.firstOrNull()?.let(model::member)
+                    val author = model.privateWith(message, speaker.id)?.let(model::member)
                         ?: throw IllegalArgumentException("This message has no available member to reply to.")
                     val existing = PrivateReplies.existing(model.channels, source.id, speaker.id, author.id)
                     val target = existing?.id ?: chorus.newId().also { id ->
@@ -952,7 +954,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         "dm" -> channel.kind == "member_dm" && paneSides?.mine?.isNotEmpty() == true
         else -> ChatManage.canEditSpace(space?.kind, ChatManage.roleIn(model.spaceRoles, space?.id.orEmpty(), space?.id?.let { directory[it] }, chorus.device?.accountId.orEmpty()))
     }
-    fun nameOf(id: String) = model.member(id)?.shownName ?: shownAuthors[id]?.name ?: privateCards[id]?.name ?: "Someone"
+    fun nameOf(id: String) = model.member(id)?.shownName ?: shownAuthors[id]?.name ?: privateCards[id]?.name ?: model.memberName(id)
     // which bubbles sit on our side (D-103): the room's speakers and whoever speaks now, and everyone
     // inside any of them that is a subsystem (D-102: the only place they count as fronting with it)
     val alignedIds = remember(model, channel?.id, replySpeakerId, paneSides) {
@@ -1226,8 +1228,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     color = p.accent, fontSize = 12.sp, lineHeight = 16.sp, textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).background(p.surface).padding(vertical = 6.dp))
                 for (marker in timelinePlan.before) TimelineMarker(marker)
-                val canPrivate = if (space.kind == "internal") replySpeakerId != null &&
-                    message.authors.firstOrNull()?.let { it != replySpeakerId && model.member(it) != null } == true
+                val canPrivate = if (space.kind == "internal") model.privateWith(message, replySpeakerId)?.let(model::member) != null
                 else message.accountId != null && message.accountId != chorus.device?.accountId
                 ChatMessageCard(message, model, shownAuthors, chorus, unseenByMessage[message.id].orEmpty(),
                     heldMessages[message.id], actingMemberId = replySpeakerId, aligned = alignedIds, tick = ticksByMessage[message.id],
@@ -1426,7 +1427,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChatIcon(R.drawable.ic_reply, tint = p.accent)
                     Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                        val name = model.authorText(target) { model.member(it)?.shownName ?: shownAuthors[it]?.name ?: "Someone" }
+                        val name = model.authorText(target) { model.member(it)?.shownName ?: shownAuthors[it]?.name ?: model.memberName(it) }
                         Text(if (carriedReply?.id == replyTo) "Reply to $name · from another chat" else "Reply to $name", color = p.accent, fontSize = 13.sp, lineHeight = 18.sp)
                         Text(spoilerPreview(ChatPresentation.preview(target)), color = p.ink3, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2)
                     }
@@ -1946,7 +1947,7 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
     LaunchedEffect(held?.until) {
         while (held != null) { delay(1_000); now = System.currentTimeMillis() }
     }
-    fun nameIn(id: String) = model.member(id)?.shownName ?: foreignAuthors[id]?.name ?: message.authorCards[id]?.name ?: "Someone"
+    fun nameIn(id: String) = model.member(id)?.shownName ?: foreignAuthors[id]?.name ?: message.authorCards[id]?.name ?: model.memberName(id)
     // whose this is (IDENTITY §4.2): the heirs' names and face, with who was recorded under them
     val by = model.byline(message)
     val read = model.asRead(message)

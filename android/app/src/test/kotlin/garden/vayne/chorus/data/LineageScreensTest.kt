@@ -77,6 +77,61 @@ class LineageScreensTest {
         assertNull(model().mentionReads(ME, BEFORE))
     }
 
+    /** Web's table (lineage.test.ts), case for case. */
+    @Test fun aPrivateReplyGoesToWhoeverItReadsAsNeverToYourself() {
+        fun to(m: Model, self: String?, at: Long = BEFORE) = m.privateWith(message("a", wren, at), self)
+        fun change(mode: String, past: String = "heirs") = model(remap(mode, wren, ember, past = past))
+        assertEquals(listOf(wren, null, null), listOf(to(model(), moss), to(model(), wren), to(model(), null)))
+        assertNull(model().privateWith(message("a", wren, BEFORE).copy(authors = emptyList()), moss))
+        assertEquals(listOf(ember, null), change("recreated").let { listOf(to(it, moss), to(it, ember)) })
+        assertEquals(listOf(ember, null), change("recreated", "both").let { listOf(to(it, moss), to(it, ember)) })
+        assertEquals(listOf(wren, null), change("recreated", "keep").let { listOf(to(it, moss), to(it, ember)) })
+        assertEquals(listOf(wren, null), change("shared", "both").let { listOf(to(it, ember, DEC1 + HOUR), to(it, wren, DEC1 + HOUR)) })
+    }
+
+    @Test fun aProfileCountsMessagesForWhoeverTheyReadAs() {
+        fun row(fields: String) = JSONObject().put("exists", true).put("fields", JSONObject(fields))
+        fun counts(vararg r: Remap): Map<String, Int> {
+            val p = LineageFixture.projected(r.toList())
+            p.getJSONObject("rows").put("space", JSONObject().put("s", row("""{"kind":"internal","name":"Home"}""")))
+                .put("channel", JSONObject().put("c", row("""{"space_id":"s","name":"general"}""")))
+                .put("message", JSONObject(listOf("m1", "m2").associateWith {
+                    row("""{"channel_id":"c","account_id":"$ME","authors":["$wren"],"text":"hi","occurred_at":$BEFORE}""") }))
+            return Model.parse(p, ME, now = NOW).messageCounts
+        }
+        assertEquals(mapOf(wren to 2), counts())
+        assertEquals(mapOf(ember to 2), counts(remap("recreated", wren, ember)))
+        assertEquals(mapOf(wren to 2, ember to 2), counts(remap("recreated", wren, ember, past = "both")))
+    }
+
+    @Test fun aDeletedMemberKeepsTheirNameInTheLines() {
+        val gone = listOf(Op(NOW - HOUR, "member.delete", wren, JSONObject()))
+        val m = model(remap("recreated", wren, ember), more = gone)
+        assertNull(m.member(wren))
+        assertEquals("recorded as Wren", m.byline(message("a", wren, BEFORE))!!.note(m::memberName))
+        assertEquals("Was Wren until ${Lineage.date(DEC1)}", m.lineage!!.lines(ember, m::memberName).single().second)
+        assertEquals("Someone", model(more = gone).memberName(wren))
+    }
+
+    @Test fun aReadTickComparesPeopleAsTheyRead() {
+        // only Wren's own mark: Ember, who the message reads as, has read their own words, and nobody else has
+        val m = model(remap("recreated", wren, ember))
+        val mine = message("a", wren, BEFORE)
+        fun tick(marks: List<ReadMark>) = Ticks.of(listOf(m.asRead(mine)), ME, marks, emptyList())["a"]
+        val marks = listOf(ReadMark(wren, BEFORE, "a"))
+        assertEquals(Ticks.SAVED, tick(m.lineage!!.marks(marks)))
+        assertEquals(Ticks.READ, tick(m.lineage!!.marks(marks + ReadMark(moss, BEFORE, "a"))))
+    }
+
+    @Test fun aScreenReaderSaysAMentionsReadingAfterTheName() {
+        fun text(reads: String?) = androidx.compose.ui.text.buildAnnotatedString {
+            append("hi @Wren, tea?")
+            if (reads != null) addStringAnnotation("mention", reads, 3, 8)
+        }
+        assertEquals("hi @Wren (Reads as Ember), tea?", garden.vayne.chorus.ui.spokenMentions(text("Reads as Ember")))
+        assertNull(garden.vayne.chorus.ui.spokenMentions(text(null)))
+    }
+
     @Test fun aNewGroupStartsWhereTheNoteChanges() {
         val m = model(remap("recreated", wren, ember))
         val before = message("a", wren, DEC1 - 60_000); val after = message("b", wren, DEC1 + 60_000)

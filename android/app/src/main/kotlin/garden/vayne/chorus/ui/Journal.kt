@@ -834,7 +834,7 @@ private fun JournalPostCardBody(post: JournalPost, model: Model, chorus: Chorus,
             if (post.kind == "entry") {
                 if (full) EntryChips(JournalPresentation.audience(post.visibility, model.isPerson).takeIf { post.visibility == "private" || post.visibility == "friends" || post.visibility == "followers" || post.visibility == "following" },
                     JournalPresentation.readTime(post.text),
-                    post.takeIf { model.namedFronts == null }?.let { JournalPresentation.frontContext(model.lineage?.fronts(model.frontIntervals) ?: model.frontIntervals, it.occurredAt) { id -> model.member(id)?.shownName } })
+                    post.takeIf { model.namedFronts == null }?.let { JournalPresentation.frontContext(model.readIntervals, it.occurredAt) { id -> model.member(id)?.shownName } })
                 else Text(JournalPresentation.entryMeta(post.text, emptyList()), color = p.ink3, style = MaterialTheme.typography.bodySmall)
             }
             post.mood?.let { Text(it, color = p.ink2, style = MaterialTheme.typography.bodySmall) }
@@ -962,7 +962,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
                         JournalPresentation.audience(focused.visibility, model.isPerson).takeIf { rootPost != null && rootPost.kind != "entry" },
                         // own posts only: who was here when it was written (Body; not for configured layers)
                         rootPost?.takeIf { model.namedFronts == null && it.kind != "entry" }?.let { post ->
-                            JournalPresentation.frontContext(model.lineage?.fronts(model.frontIntervals) ?: model.frontIntervals, post.occurredAt) { model.member(it)?.shownName }
+                            JournalPresentation.frontContext(model.readIntervals, post.occurredAt) { model.member(it)?.shownName }
                         }).joinToString(" · "),
                         color = p.ink3, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 12.dp))
                     if (hearts > 0 || reposts > 0 || replies.isNotEmpty() || quotes.isNotEmpty()) {

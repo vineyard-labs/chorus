@@ -258,12 +258,20 @@ fun Model.byline(m: ChatMessage): Byline? = lineage?.byline(m.accountId, m.autho
 fun Model.byline(post: JournalPost): Byline? = lineage?.byline(post.accountId, post.authors, post.occurredAt)
 fun Model.authorIds(m: ChatMessage): List<String> = byline(m)?.ids ?: m.authors
 fun Model.authorIds(post: JournalPost): List<String> = byline(post)?.ids ?: post.authors
+/** Who to write to about one of our messages: whoever it reads as, someone still here first. Null when that is
+ * [self], or someone who is [self] now: nobody has a chat with themselves (web: `privateWith`). */
+fun Model.privateWith(m: ChatMessage, self: String?): String? {
+    val ids = authorIds(m)
+    fun here(id: String) = lineage?.current(id)?.contains(id) ?: true
+    val to = ids.firstOrNull(::here) ?: ids.firstOrNull()
+    return to?.takeUnless { self == null || it == self || !here(it) && self in lineage!!.current(it) }
+}
 fun Model.asRead(m: ChatMessage): ChatMessage = byline(m)?.let { m.copy(authors = it.ids) } ?: m
 fun Model.asRead(list: List<ChatMessage>): List<ChatMessage> = if (lineage == null) list else list.map { asRead(it) }
 /** Our members' read marks in a chat, through lineage. */
 fun Model.marksRead(channelId: String?): List<ReadMark> = readMarks[channelId].orEmpty().let { lineage?.marks(it) ?: it }
 
-fun Model.memberName(id: String): String = member(id)?.shownName ?: "Someone"
+fun Model.memberName(id: String): String = member(id)?.shownName ?: goneNames[id] ?: "Someone"
 fun Model.authorText(m: ChatMessage, name: (String) -> String): String = byline(m)?.names(name) ?: m.authors.joinToString(" & ", transform = name)
 /** What a message carries from elsewhere (a forward, a quote): read through our remaps only when the message is ours. */
 fun Model.byline(holder: ChatMessage, item: ForwardItem): Byline? = lineage?.byline(holder.accountId, item.authors, item.occurredAt)

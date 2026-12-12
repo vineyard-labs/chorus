@@ -14,6 +14,7 @@ import garden.vayne.chorus.data.accountVisible
 import garden.vayne.chorus.data.memberVisible
 import garden.vayne.chorus.data.asRead
 import garden.vayne.chorus.data.byline
+import garden.vayne.chorus.data.marksRead
 import garden.vayne.chorus.data.memberName
 
 /** The chat list's rows (Chat, and Home's *Waiting for you*): every chat this reader may see, its
@@ -56,7 +57,7 @@ internal fun chatListRows(model: Model, viewingAs: String?, accountId: String, d
             ?: directory[home.id]?.accounts?.find { it.id == latest.accountId }?.shownName ?: "Someone" }
         // our last message: on its way, saved or read (D-131); core is asked only where a read could show
         val tick = latest?.takeIf { it.accountId == null || it.accountId == accountId }?.let { m ->
-            val members = if (model.accountPrefs.readPerMember) marks.filter { it.member.isNotEmpty() } else emptyList()
+            val members = if (model.accountPrefs.readPerMember) model.marksRead(candidate.id).filter { it.member.isNotEmpty() } else emptyList()
             val friends = if (prefs.shareReads && home.kind != "internal") receipts[candidate.id].orEmpty() else emptyList()
             if (m.accountId == null) Ticks.PENDING
             else if (members.isEmpty() && friends.isEmpty()) Ticks.SAVED

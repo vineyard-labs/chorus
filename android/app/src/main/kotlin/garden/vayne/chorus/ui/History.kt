@@ -133,7 +133,7 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
     }
     val spans = remember(model.frontIntervals, history, configured, lineage) {
         if (configured) history?.intervals.orEmpty().let { lineage?.named(it) ?: it }.map { Span(it.presence.subjectType, it.presence.subjectId, it.presence.layerId, it.startAt, it.endAt) }
-        else model.frontIntervals.let { lineage?.fronts(it) ?: it }.map { Span(it.subjectType, it.subjectId, it.level, it.startAt, it.endAt) }
+        else model.readIntervals.map { Span(it.subjectType, it.subjectId, it.level, it.startAt, it.endAt) }
     }
     val saved: List<SwitchRow> = if (configured) history?.saved.orEmpty() else model.switches
     val lines = remember(states, order, lineage) {
