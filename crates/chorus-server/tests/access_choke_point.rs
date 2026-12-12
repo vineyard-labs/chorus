@@ -94,7 +94,11 @@ const RULES: &[Rule] = &[
     },
     Rule {
         name: "D-531: pending policy comparisons stay inside the notifier",
-        patterns: &[MatchKind::CodeWord("policy_fingerprint"), MatchKind::CodePath("notify::narrow_pending")],
+        patterns: &[
+            MatchKind::CodeWord("policy_fingerprint"),
+            MatchKind::CodePath("notify::narrow_pending"),
+            MatchKind::CodePath("notify::still_in_front"),
+        ],
         allow: &[AllowEntry {
             file: "crates/chorus-server/src/notifier.rs",
             reason: "private switch queue payload and policy replan",

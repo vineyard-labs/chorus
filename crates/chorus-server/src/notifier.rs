@@ -2,7 +2,7 @@
 //!
 //! The rules are `chorus_core::notify`; this module feeds them from SQL and keeps the queue:
 //!
-//! - [`on_front_change`] runs inside the ingest transaction after any `front.*` op (never during a
+//! - [`on_front_op`] runs inside the ingest transaction after any `front.*` op (never during a
 //!   rebuild). For each active follower it computes the privacy-filtered view; if that differs
 //!   from what is already revealed or queued, it queues one `notification` row with a randomized
 //!   `due_at` (settle + delay; late arrivals spread over 2 min) and collapses older pending rows.
@@ -117,6 +117,25 @@ struct Queued {
     accepted_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     states_at: Option<i64>,
+    /// D-531, while pending: who this reveal was planned to show before any later sharing edit hid
+    /// them, less whoever left the front since. Edits narrow from here, so their order is nothing.
+    /// `diff_arrived` is the planned ping in the same way: what is still hidden drops at reveal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    planned: Option<Vec<Seen>>,
+    /// D-531: which op this reveal comes from, hashed ([`cause_of`]), so that undoing it finds
+    /// what it replaced. Never the raw id: a cause may be on a front the follower can't see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cause: Option<String>,
+    /// D-531: that op was undone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    undone: bool,
+}
+
+impl Queued {
+    /// Who this row stands for: planned while it waits, shown once it was revealed.
+    fn knows(&self) -> &[Seen] {
+        self.planned.as_deref().unwrap_or(&self.view)
+    }
 }
 
 fn is_zero(v: &i64) -> bool {
@@ -179,28 +198,11 @@ fn granted_fronts(account: &str, current: Option<&Current>, ceiling: &Ceiling) -
 }
 
 struct Latest {
+    /// the legacy switch row, when this is one
     id: Option<String>,
     occurred_at: i64,
     tz_offset_min: i32,
     notify: Notify,
-}
-
-fn latest_switch(conn: &Connection, account: &str) -> anyhow::Result<Option<Latest>> {
-    Ok(conn
-        .query_row(
-            "SELECT id, occurred_at, tz_offset_min, notify FROM switch
-             WHERE account_id = ?1 AND retracted = 0 ORDER BY occurred_at DESC, id DESC LIMIT 1",
-            [account],
-            |r| {
-                Ok(Latest {
-                    id: Some(r.get(0)?),
-                    occurred_at: r.get(1)?,
-                    tz_offset_min: r.get(2)?,
-                    notify: serde_json::from_value(json!(r.get::<_, String>(3)?)).unwrap_or_default(),
-                })
-            },
-        )
-        .optional()?)
 }
 
 struct Follow {
@@ -552,25 +554,238 @@ fn fingerprint(a: &Audience, view: &[Seen], left: &[Seen]) -> anyhow::Result<Str
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
+fn cause_of(op_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(op_id))
+}
+
+/// Who was in each front before an op, on either kind of account (D-531).
+pub struct Before {
+    current: Option<Current>,
+    body: Vec<Presence>,
+}
+
+impl Before {
+    pub fn load(conn: &Connection, account: &str) -> anyhow::Result<Before> {
+        let current = crate::fronts::current(conn, account)?;
+        let body = if current.is_none() { front_presence(conn, account, None, "")? } else { Vec::new() };
+        Ok(Before { current, body })
+    }
+
+    fn pool(&self, conn: &Connection, account: &str, front: &str) -> anyhow::Result<Vec<Presence>> {
+        match &self.current {
+            Some(_) => front_presence(conn, account, self.current.as_ref(), front),
+            None if front.is_empty() => Ok(self.body.clone()),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
 enum Trigger<'a> {
-    Front(Option<&'a chorus_core::op::Op>, Option<&'a Current>),
+    Front(&'a chorus_core::op::Op, &'a Before),
+    LateParent(&'a str),
     Policy,
     States,
 }
 
-/// Queue follower notifications after a front change of `account` (inside the ingest tx).
-pub fn on_front_change(conn: &Connection, account: &str, now: i64) -> anyhow::Result<()> {
-    queue_front_change(conn, account, Trigger::Front(None, None), now)
+/// What a trigger may do to one front as one follower sees it. **The rule of D-531, and its one
+/// place:** someone the follower has not been shown, and who was not planned for the reveal that
+/// waits, appears only through a real switch on that front and from that switch's time, or when
+/// the op itself puts them there (then they alone). Everything else only narrows.
+enum How {
+    /// A switch, add or remove that reached this front: the whole view, as the rules are now.
+    Switch(Latest),
+    /// Another op put these in the front (a move to another layer, following another front).
+    Placed(Vec<Presence>, Latest),
+    /// A correction of the past, or a removal.
+    Narrow,
+    /// An undo, or a redo, of the op with this cause.
+    Undo { cause: String, redo: bool },
+    /// The sharing rules changed: nobody comes or goes while nothing waits.
+    Policy,
+    /// Nothing happened here: only the states may differ.
+    States,
 }
 
+/// [`How`] for `front`, whose people went from `was` to `is`.
+fn how(
+    conn: &Connection,
+    account: &str,
+    trigger: &Trigger,
+    front: &str,
+    is: &[Presence],
+    now: i64,
+) -> anyhow::Result<How> {
+    use chorus_core::front_history::{Action, Change, Event};
+    let in_place = |was: &[Presence], e: &Presence| {
+        was.iter().any(|w| w.subject_type == e.subject_type && w.subject_id == e.subject_id && w.layer_id == e.layer_id)
+    };
+    let (op, was) = match trigger {
+        Trigger::Policy => return Ok(How::Policy),
+        Trigger::States => return Ok(How::States),
+        Trigger::LateParent(id) => {
+            let placed = is.iter().filter(|e| e.subject_id == *id).cloned().collect();
+            let at = Latest { id: None, occurred_at: now, tz_offset_min: 0, notify: Notify::Default };
+            return Ok(How::Placed(placed, at));
+        }
+        Trigger::Front(op, before) => (*op, before.pool(conn, account, front)?),
+    };
+    let Some(event) = Event::from_op(account, op).ok().flatten() else { return Ok(How::States) };
+    let changed = was != is;
+    let direct = event.front_id == if front.is_empty() { account } else { front };
+    let notify = match &event.action {
+        Action::Change(Change::Retract { target_op_id }) => {
+            return Ok(How::Undo { cause: cause_of(target_op_id), redo: false });
+        }
+        Action::Change(Change::Unretract { target_op_id }) => {
+            return Ok(How::Undo { cause: cause_of(target_op_id), redo: true });
+        }
+        Action::Change(Change::Amend { .. }) => None,
+        Action::Change(_) if event.history_only => None,
+        Action::Change(Change::Switch { notify, .. } | Change::Add { notify, .. } | Change::Remove { notify, .. }) => {
+            Some((true, *notify))
+        }
+        _ => Some((false, Notify::Default)),
+    };
+    let real = matches!(notify, Some((true, _)));
+    if !changed && !(real && direct) {
+        return Ok(How::States);
+    }
+    let Some((_, notify)) = notify else { return Ok(How::Narrow) };
+    // told later than it happened, and sharing was edited in between: who is visible now may not
+    // have been then, so it counts from now
+    let late = event.occurred_at < now && edited_since(conn, account, event.occurred_at)?;
+    if late && !changed {
+        return Ok(How::States); // the past was filled in; who is here now didn't change
+    }
+    let at = Latest {
+        // No raw cause crosses the follower boundary, even when Body follows a private front.
+        id: event.legacy.is_some().then(|| op.id.clone()).filter(|_| real && is_legacy(trigger)),
+        occurred_at: if late { now } else { event.occurred_at },
+        tz_offset_min: event.tz_offset_min,
+        notify,
+    };
+    Ok(if real {
+        How::Switch(at)
+    } else {
+        How::Placed(is.iter().filter(|e| !in_place(&was, e)).cloned().collect(), at)
+    })
+}
+
+fn is_legacy(trigger: &Trigger) -> bool {
+    matches!(trigger, Trigger::Front(_, before) if before.current.is_none())
+}
+
+/// Did the account edit its sharing after `at`? [`changes_policy`] decides; the kinds here only
+/// keep the read small, so a new kind there belongs here too.
+fn edited_since(conn: &Connection, account: &str, at: i64) -> anyhow::Result<bool> {
+    let mut st = conn.prepare_cached(
+        "SELECT id FROM op WHERE scope = 'account:' || ?1 AND status = 'applied'
+           AND kind IN ('bucket.set', 'bucket.delete', 'bucket.assign', 'bucket.unassign', 'follow.set_ceiling',
+                        'pref.set', 'member.set', 'account.set')
+           AND coalesce(occurred_at, device_at) > ?2",
+    )?;
+    let ids: Vec<String> = st.query_map(params![account, at], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    for id in ids {
+        if crate::oplog::by_id(conn, &id)?.is_some_and(|o| changes_policy(&o)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// An op was undone (or redone, `redo`): mark its reveals, and say who the follower knew without
+/// it: the newest reveal still standing, and the last one from before it. A reveal it replaced
+/// before either was seen comes back exactly as it was (id, due time, draws, ping). `None`: it
+/// never told this follower anything.
+fn undo(
+    conn: &Connection,
+    follower: &str,
+    target: &str,
+    front: &str,
+    cause: &str,
+    redo: bool,
+    now: i64,
+) -> anyhow::Result<Option<Vec<Seen>>> {
+    let mut st = conn.prepare_cached(
+        "SELECT id, payload, delivered_at IS NULL AND cancelled_at IS NULL, collapsed_into FROM notification
+         WHERE recipient_account_id = ?1 AND kind = 'switch'
+           AND json_extract(payload, '$.target_account_id') = ?2
+           AND coalesce(json_extract(payload, '$.front_id'), '') = ?3
+         ORDER BY rowid DESC",
+    )?;
+    let mut rows = st.query(params![follower, target, front])?;
+    let mut mine: Vec<(String, bool)> = Vec::new();
+    let (mut found, mut seen, mut newer) = (false, false, None);
+    let mut older: Option<(String, Queued, bool, Option<String>)> = None;
+    while let Some(r) = rows.next()? {
+        let (id, payload, live, into): (String, String, bool, Option<String>) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        let Ok(q) = serde_json::from_str::<Queued>(&payload) else { continue };
+        let Some(of) = q.cause.as_deref() else { continue }; // states only, or from before D-531
+        if of == cause {
+            (found, seen) = (true, seen || q.state != QueueState::Pending);
+            if redo && mine.is_empty() {
+                newer.get_or_insert(Vec::new()).extend(q.knows().to_vec());
+            }
+            mine.push((id, live && q.state == QueueState::Pending));
+            continue;
+        }
+        if found && redo {
+            break;
+        }
+        if q.undone {
+            continue;
+        }
+        // it cancelled this one without a reveal of its own: back to what the follower knew
+        found |= into.as_deref() == Some(cause);
+        if found {
+            older = Some((id, q, live, into));
+            break;
+        }
+        if newer.is_none() {
+            newer = Some(q.knows().to_vec());
+        }
+    }
+    drop(rows);
+    if !found {
+        return Ok(None);
+    }
+    for (id, pending) in mine {
+        conn.execute(
+            "UPDATE notification SET payload = json_set(payload, '$.undone', json(?2)),
+               cancelled_at = CASE WHEN ?3 THEN ?4 ELSE cancelled_at END WHERE id = ?1",
+            params![id, if redo { "false" } else { "true" }, pending && !redo, now],
+        )?;
+    }
+    if let Some((id, q, live, into)) = &older
+        && !seen
+        && newer.is_none()
+        && !live
+        && into.is_some()
+        && q.state == QueueState::Pending
+    {
+        conn.execute("UPDATE notification SET cancelled_at = NULL, collapsed_into = NULL WHERE id = ?1", [id])?;
+    }
+    let mut known = newer.unwrap_or_default();
+    known.extend(older.iter().flat_map(|(_, q, ..)| q.knows().to_vec()));
+    Ok(Some(known))
+}
+
+/// Queue follower notifications after a `front.*` op of `account` (inside the ingest tx).
 pub fn on_front_op(
     conn: &Connection,
     account: &str,
     op: &chorus_core::op::Op,
-    before: Option<&Current>,
+    before: &Before,
     now: i64,
 ) -> anyhow::Result<()> {
-    queue_front_change(conn, account, Trigger::Front(Some(op), before), now)
+    queue_front_change(conn, account, Trigger::Front(op, before), now)
+}
+
+/// `subject` was created after the switch that named it (an offline device): it comes in now.
+pub fn on_late_parent(conn: &Connection, account: &str, subject: &str, now: i64) -> anyhow::Result<()> {
+    queue_front_change(conn, account, Trigger::LateParent(subject), now)
 }
 
 /// Does this op change who hears what about the account's front, and when (NOTIFICATIONS §3,
@@ -604,34 +819,12 @@ fn queue_front_change(conn: &Connection, account: &str, trigger: Trigger<'_>, no
         return Ok(());
     }
     let current = crate::fronts::current(conn, account)?;
-    let (cause, before) = match trigger {
-        Trigger::Front(op, before) => (op, before),
-        _ => (None, None),
-    };
-    let event = cause.and_then(|op| chorus_core::front_history::Event::from_op(account, op).ok().flatten());
-    let switch = event.as_ref().and_then(|e| {
-        use chorus_core::front_history::{Action, Change};
-        match &e.action {
-            Action::Change(
-                Change::Switch { notify, .. } | Change::Add { notify, .. } | Change::Remove { notify, .. },
-            ) if !e.history_only => Some((e.front_id.as_str(), *notify)),
-            _ => None,
-        }
-    });
-    let latest = if !matches!(trigger, Trigger::Front(..)) {
-        None
-    } else if current.is_some() {
-        event.as_ref().map(|e| {
-            let notify = switch.map_or(Notify::Default, |(_, how)| how);
-            // No raw cause/source op ID crosses the follower boundary, even when Body follows
-            // a private front. Control changes use record time; presence keeps its human time.
-            Latest { id: None, occurred_at: e.occurred_at, tz_offset_min: e.tz_offset_min, notify }
-        })
-    } else {
-        latest_switch(conn, account)?
-    };
     let policies = policies(conn, account)?;
     let groups = groups(conn, account)?;
+    let cause = match trigger {
+        Trigger::Front(op, _) => Some(cause_of(&op.id)),
+        _ => None,
+    };
     let mut states = StateCtx::load(conn, account, current.as_ref())?;
     let mut presence: BTreeMap<String, Vec<Presence>> = BTreeMap::new();
     for f in follows {
@@ -645,31 +838,10 @@ fn queue_front_change(conn: &Connection, account: &str, trigger: Trigger<'_>, no
                 presence.insert(front_id.clone(), p);
             }
             let visible = states.visible(conn, &front_id, &viewer, &ceiling)?;
-            // An unrelated front must not activate a wider rule or lend its clock to this
-            // one. A followed source counts when it actually changed this notification pool.
-            let id = if front_id.is_empty() { account } else { &front_id };
-            let direct = switch.is_some_and(|(source, _)| source == id);
-            let unchanged = cause.is_some()
-                && current.is_some()
-                && !direct
-                && match before {
-                    Some(old) => {
-                        old.resolved.get(id).map(|f| &f.notifications)
-                            == current.as_ref().and_then(|c| c.resolved.get(id)).map(|f| &f.notifications)
-                    }
-                    // The first named op creates the cache. Body may already have a legacy front.
-                    None => front_presence(conn, account, None, &front_id)? == presence[&front_id],
-                };
-            let ctx = FrontCtx {
-                id: front_id,
-                name: front_name,
-                current: current.as_ref(),
-                states: visible,
-                only_states: unchanged || matches!(trigger, Trigger::States),
-                policy: matches!(trigger, Trigger::Policy),
-            };
+            let how = how(conn, account, &trigger, &front_id, &presence[&front_id], now)?;
+            let ctx = FrontCtx { id: front_id, name: front_name, current: current.as_ref(), states: visible, how };
             let audience = Audience { ceiling: &ceiling, follower_buckets: &buckets, policies: &policies };
-            queue_for_front(conn, account, &f, &audience, &groups, &presence[&ctx.id], &ctx, latest.as_ref(), now)?;
+            queue_for_front(conn, account, &f, &audience, &groups, &presence[&ctx.id], &ctx, cause.as_deref(), now)?;
         }
     }
     Ok(())
@@ -681,9 +853,7 @@ struct FrontCtx<'a> {
     current: Option<&'a Current>,
     /// the member states this follower may see on this front now (D-138)
     states: States,
-    /// only states may change, not who is shown ([`on_audience_change`])
-    only_states: bool,
-    policy: bool,
+    how: How,
 }
 
 /// Does this op change a member's state (D-138)? A state reaches followers only through their
@@ -742,25 +912,41 @@ fn queue_for_front(
     groups: &BTreeMap<String, BTreeSet<String>>,
     front: &[Presence],
     ctx: &FrontCtx,
-    latest: Option<&Latest>,
+    cause: Option<&str>,
     now: i64,
 ) -> anyhow::Result<()> {
     let ceiling = audience.ceiling;
     {
         let (shown, shown_states, _) = revealed(conn, &f.follower, account, &ctx.id)?;
+        let undone = match &ctx.how {
+            How::Undo { cause, redo } => undo(conn, &f.follower, account, &ctx.id, cause, *redo, now)?,
+            _ => None,
+        };
         let mut queued = pending(conn, &f.follower, account, &ctx.id)?;
         let (base, base_states) = queued
             .last()
             .map(|(_, _, q)| (q.view.clone(), q.states.clone()))
             .unwrap_or_else(|| (shown.clone(), shown_states.clone()));
-        let replan = ctx.policy && !queued.is_empty();
-        let after = if replan {
-            notify::narrow_pending(&base, front, audience)
-        } else if ctx.only_states || ctx.policy {
-            base.clone()
-        } else {
-            notify::view_layers(front, audience)
+        let known = undone.unwrap_or_else(|| queued.last().map_or(&shown[..], |(_, _, q)| q.knows()).to_vec());
+        let narrowed = |placed: &[Presence]| notify::narrow_pending(&known, placed, front, audience);
+        // `switch`: a switch with its own time and ping, for this follower; else a change of plan
+        let (after, switch) = match &ctx.how {
+            How::Switch(at) => (notify::view_layers(front, audience), Some(at)),
+            How::Placed(placed, at) => {
+                let with = narrowed(placed);
+                let brings = with != narrowed(&[]);
+                (with, brings.then_some(at))
+            }
+            How::States => (base.clone(), None),
+            How::Policy if queued.is_empty() => (base.clone(), None),
+            How::Policy | How::Narrow | How::Undo { .. } => (narrowed(&[]), None),
         };
+        let replan = switch.is_none() && !queued.is_empty() && !matches!(ctx.how, How::States);
+        // who the rules may still let back in before this reveal
+        let mut planned = notify::still_in_front(&known, front);
+        planned.retain(|k| !after.iter().any(|e| e.same_place(k)));
+        let waits = !planned.is_empty();
+        planned.extend(after.iter().cloned());
         let after_states = states_in(&ctx.states, &after);
         if after == base && after_states == base_states {
             let mut unchanged = true;
@@ -773,19 +959,41 @@ fn queue_for_front(
                 }
             }
             if unchanged {
+                // somebody hidden may have left: the rest of the row stays exactly as it is
+                if let Some((id, _, q)) = queued.last()
+                    && q.knows().iter().any(|k| !planned.contains(k))
+                {
+                    conn.execute(
+                        "UPDATE notification SET payload = json_set(payload, '$.planned', json(?2)) WHERE id = ?1",
+                        params![id, serde_json::to_string(&planned)?],
+                    )?;
+                }
                 return Ok(());
             }
         }
         // D-138: a state difference is never shown sooner than settle + delay after it happened,
         // even when it joins a reveal already planned (a state that clears on leave can stand for
         // a leave and return the follower is never shown)
-        let states_changed = after_states != base_states;
+        // (someone's state going with them is no state change: the others stay on time)
+        let states_changed = after_states
+            != base_states
+                .iter()
+                .filter(|(id, _)| {
+                    after.iter().any(|s| matches!(s, Seen::Subject { subject_id, .. } if subject_id == *id))
+                })
+                .map(|(id, s)| (id.clone(), s.clone()))
+                .collect::<States>();
         // who is shown is what the follower already sees: only a state differs, if anything
         let state_only = after == shown;
-        if state_only && (!replan || after_states == shown_states) {
-            // e.g. an undo: back to what the follower already knows — nothing left to tell
+        // nothing to tell for now, but somebody hidden still waits their turn: the row stays
+        let waits = waits && switch.is_none() && !queued.is_empty();
+        if state_only && !waits && (!replan || after_states == shown_states) {
+            // e.g. switched back: what the follower already knows — nothing left to tell
             for (id, _, _) in &queued {
-                conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+                conn.execute(
+                    "UPDATE notification SET cancelled_at = ?2, collapsed_into = ?3 WHERE id = ?1",
+                    params![id, now, switch.and(cause)],
+                )?;
             }
             if after_states == shown_states {
                 return Ok(());
@@ -810,19 +1018,26 @@ fn queue_for_front(
             .collect();
         let prior = queued.last().filter(|_| replan);
         let d = prior.map_or_else(draws, |(_, _, q)| q.draws);
-        if let Some((_, _, old)) = prior {
-            // Folding a sequence must not promote earlier silent arrivals into the last ping.
-            arrived.retain(|e| old.diff_arrived.contains(e));
-            left.retain(|e| old.diff_left.contains(e));
-        }
         // Only states differ from the newest pending reveal: the new one stands in for it, with its
         // switch time and ping, and is due no sooner than it was.
         let inherit = prior.or_else(|| queued.last().filter(|_| after == base));
+        if let Some((_, _, old)) = inherit
+            && (replan || ceiling.stacking == notify::Stacking::Collapse)
+        {
+            // The ping stays the planned one; who is hidden drops out of it at the reveal. Folding a
+            // sequence must not promote earlier silent arrivals into the last ping.
+            arrived.clone_from(&old.diff_arrived);
+            left.retain(|e| old.diff_left.contains(e));
+        }
+        // an undo may bring back someone the waiting row never had: not with its time
+        let lends = |q: &Queued| after.iter().all(|e| q.knows().iter().any(|k| k.same_place(e)));
         let accepted_at = prior.and_then(|(_, _, q)| q.accepted_at).unwrap_or(now);
         let (occurred_at, tz, how) = match inherit {
-            _ if state_only => (accepted_at, latest.map_or(0, |l| l.tz_offset_min), Notify::Silent),
+            _ if state_only && !waits => (accepted_at, 0, Notify::Silent),
+            Some((_, _, q)) if matches!(ctx.how, How::Undo { .. }) && !lends(q) => (now, q.tz_offset_min, q.notify),
             Some((_, _, q)) => (q.occurred_at, q.tz_offset_min, q.notify),
-            None => latest.map_or((now, 0, Notify::Default), |l| (l.occurred_at, l.tz_offset_min, l.notify)),
+            // a correction: later, and without a ping
+            None => switch.map_or((now, 0, Notify::Silent), |l| (l.occurred_at, l.tz_offset_min, l.notify)),
         };
         let due = notify::due_at(
             ceiling,
@@ -905,11 +1120,14 @@ fn queue_for_front(
             states_at,
             policy_fingerprint,
             accepted_at: Some(accepted_at),
+            cause: inherit.map_or_else(|| switch.and(cause).map(Into::into), |(_, _, q)| q.cause.clone()),
+            planned: Some(planned),
+            undone: false,
         };
         conn.execute(
             "INSERT INTO notification (id, recipient_account_id, kind, source_op_id, payload, created_at, due_at)
              VALUES (?1, ?2, 'switch', ?3, ?4, ?5, ?6)",
-            params![id, f.follower, latest.and_then(|l| l.id.clone()), serde_json::to_string(&q)?, now, due],
+            params![id, f.follower, switch.and_then(|l| l.id.clone()), serde_json::to_string(&q)?, now, due],
         )?;
     }
     Ok(())
@@ -1039,9 +1257,20 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
             continue;
         }
         if q.state == QueueState::Pending {
-            q.policy_fingerprint = None;
+            // what was hidden until now stays hidden: the next switch tells
+            (q.policy_fingerprint, q.planned) = (None, None);
+            q.diff_arrived.retain(|e| q.view.iter().any(|v| v.same_place(e)));
             // §5: the follower view changes here and only here
-            let (prev_view, _, prev_since) = revealed(conn, &follower, &q.target_account_id, &q.front_id)?;
+            let (prev_view, prev_states, prev_since) = revealed(conn, &follower, &q.target_account_id, &q.front_id)?;
+            if q.view == prev_view && q.states == prev_states {
+                // everything in it was hidden again: nothing to tell, nor that something waited
+                q.state = QueueState::Revealed;
+                conn.execute(
+                    "UPDATE notification SET cancelled_at = ?2, payload = ?3 WHERE id = ?1",
+                    params![id, now, serde_json::to_string(&q)?],
+                )?;
+                continue;
+            }
             let shown_since =
                 notify::displayed(q.occurred_at, now, ceiling.time, q.tz_offset_min, prev_since, q.draws.jitter);
             let shown: Vec<Shown> = q

@@ -101,13 +101,29 @@ moves, even when the switch is due. Changing a bucket's name or icon has no effe
 A change to the account default, a bucket or its membership, a friend's override or a member's
 announce setting can hide a name, turn it into “Someone”, delay a reveal or silence a ping.
 It cannot add someone to a waiting switch or give a name to “Someone”. If June joined quietly
-after Kai, sharing June now won't put her in Kai's earlier alert. She can appear at the next
-switch on that front, with that switch's time and delay. A change on another front that leaves
-this one alone doesn't count. States still wait for their own delay (D-138).
+after Kai, sharing June now won't put her in Kai's earlier alert.
+
+**Who can appear, and when.** Someone a friend hasn't been shown, and who wasn't part of the
+switch that is waiting, appears only with a real switch on that front, with that switch's time
+and delay. If that switch is told late (a typed earlier time, a phone that was offline) and
+sharing was edited after its time, it counts from when we were told. Undoing a switch, answering
+a review card, correcting an old switch or a change on another front never brings them in or gives
+them a time or an alert. Moving someone to a layer the friend sees, or making a front follow
+another, counts as a switch for those people only. So does a member made offline who reaches us
+after the switch that named them: they come in alone, from then on.
+
+**Undo.** The friend is left with what they would have had without the mistaken switch: a reveal
+it had replaced is waiting again as it was, with its time, delay and alert. If the mistake was
+already shown, the friend goes back to who they knew, after the usual delay and without an alert.
+
+**Edits in any order.** What one edit hides the next can give back, until the reveal: moving a
+friend from one bucket to another leaves a waiting switch as it was. Someone who left the front
+in between doesn't come back. If everything in a reveal is hidden when it is due, nothing is told.
 
 When the rules change for a waiting switch, we keep its random draws and never move it earlier.
 If several switches were waiting in sequence, only the last view remains, with no new arrivals
-in its ping. Already revealed history stays as it was.
+in its ping. States still wait for their own delay (D-138); hiding someone with a state doesn't
+hold back the others. Already revealed history stays as it was.
 
 Each bucket (D-115) has a name, an icon (one of the shared set in `fixtures/ui_bucket_controls.json`
 or its own emoji), a colour and its ceiling. Basic shows the presets; Advanced shows every field below, each inherited until

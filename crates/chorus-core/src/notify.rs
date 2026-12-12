@@ -396,6 +396,22 @@ impl Seen {
             Seen::Subject { level, .. } | Seen::Someone { level } => level,
         }
     }
+
+    /// Is this named entry `e`, in the same layer? Who is primary doesn't matter.
+    fn is_at(&self, e: &crate::front_system::Presence) -> bool {
+        matches!(self, Seen::Subject { subject_type, subject_id, level, .. }
+            if *subject_type == e.subject_type && *subject_id == e.subject_id && *level == e.layer_id)
+    }
+
+    /// The same someone in the same layer, primary or not.
+    pub fn same_place(&self, other: &Seen) -> bool {
+        id_of(self) == id_of(other)
+            && self.level() == other.level()
+            && match (self, other) {
+                (Seen::Subject { subject_type: a, .. }, Seen::Subject { subject_type: b, .. }) => a == b,
+                _ => true,
+            }
+    }
 }
 
 /// Everything about the followed account the view needs.
@@ -477,35 +493,56 @@ pub fn view_layers(front: &[crate::front_system::Presence], a: &Audience) -> Vec
     out
 }
 
-/// D-531. A policy edit may remove or blur a pending fact, never supply a new one.
-/// Match the whole entry (including kind, layer and primary status). Someone is a single
-/// anonymous presence per layer, never a count or a way to recover a name.
-pub fn narrow_pending(old: &[Seen], front: &[crate::front_system::Presence], a: &Audience) -> Vec<Seen> {
-    let current = view_layers(front, a);
+/// D-531: who a follower may be shown without a real switch. `known` is who was planned at the
+/// last one (or, with nothing waiting, who they see); `placed` is who this very op put there.
+/// Everyone else in `front` waits for the next switch, however the rules changed meanwhile.
+/// Someone is one anonymous presence per layer, never a count or a way to recover a name.
+pub fn narrow_pending(
+    known: &[Seen],
+    placed: &[crate::front_system::Presence],
+    front: &[crate::front_system::Presence],
+    a: &Audience,
+) -> Vec<Seen> {
+    let arrived = view_layers(placed, a);
     let mut kept = Vec::new();
-    for entry in &current {
-        if old.contains(entry) {
-            kept.push(entry.clone());
-            continue;
-        }
+    for entry in view_layers(front, a) {
         let level = entry.level();
         let generic = Seen::Someone { level: level.into() };
-        let blur = match entry {
-            Seen::Subject { subject_type: SubjectType::Member, .. } => old.contains(&generic),
-            Seen::Someone { .. } => old.iter().any(|was| {
+        if arrived.contains(&entry) || known.iter().any(|k| k.same_place(&entry)) {
+            kept.push(entry);
+            continue;
+        }
+        let blur = match &entry {
+            Seen::Subject { subject_type: SubjectType::Member, .. } => known.contains(&generic),
+            Seen::Someone { .. } => known.iter().any(|was| {
                 matches!(was, Seen::Subject { subject_type: SubjectType::Member, subject_id, level: l, .. }
-                    if l == level && !a.member_rules(subject_id).visible && front.iter().any(|e|
-                        e.subject_type == SubjectType::Member && e.subject_id == *subject_id && e.layer_id == level))
+                    if l == level && !a.member_rules(subject_id).visible && front.iter().any(|e| was.is_at(e)))
             }),
             _ => false,
         };
-        if blur && !kept.contains(&generic) {
+        if blur {
             kept.push(generic);
         }
     }
     crate::sort::ord(&mut kept);
     kept.dedup();
     kept
+}
+
+/// The part of `known` still in `front`, whatever the rules say now: someone who left is not
+/// brought back by a later edit. An unnamed someone stays while anyone unnamed is in that layer.
+pub fn still_in_front(known: &[Seen], front: &[crate::front_system::Presence]) -> Vec<Seen> {
+    let named = |e: &crate::front_system::Presence| known.iter().any(|k| k.is_at(e));
+    known
+        .iter()
+        .filter(|k| match k {
+            Seen::Subject { .. } => front.iter().any(|e| k.is_at(e)),
+            Seen::Someone { level } => {
+                front.iter().any(|e| e.subject_type == SubjectType::Member && e.layer_id == *level && !named(e))
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 /// §7.1 (D-267): one front as a follower sees it, layer by layer, stored beside the flat list. Each
@@ -1033,15 +1070,27 @@ mod tests {
             (vec![named(&hidden)], vec![hidden.clone()], vec![someone.clone()]),
             (vec![someone.clone()], vec![kai.clone(), june, hidden], vec![someone]),
             (vec![named(&kai)], vec![person(Member, "kai", "custom")], vec![]),
-            (vec![named(&kai)], vec![Presence { is_primary: true, ..kai.clone() }], vec![]),
+            (
+                vec![named(&kai)],
+                vec![Presence { is_primary: true, ..kai.clone() }],
+                vec![named(&Presence { is_primary: true, ..kai.clone() })],
+            ),
         ] {
-            assert_eq!(narrow_pending(&old, &front, &a), expected);
+            assert_eq!(narrow_pending(&old, &[], &front, &a), expected);
         }
         for kind in [Member, Group, State] {
             let e = person(kind, "kai", "custom");
-            assert_eq!(narrow_pending(&[named(&e)], std::slice::from_ref(&e), &a), [named(&e)]);
-            assert!(narrow_pending(&[], &[e], &a).is_empty());
+            assert_eq!(narrow_pending(&[named(&e)], &[], std::slice::from_ref(&e), &a), [named(&e)]);
+            assert!(narrow_pending(&[], &[], std::slice::from_ref(&e), &a).is_empty());
+            // who the op itself put there comes in, alone
+            let front = [e.clone(), person(Member, "other", "custom")];
+            assert_eq!(narrow_pending(&[], std::slice::from_ref(&e), &front, &a), [named(&e)]);
         }
+        let (kai, june) = (person(Member, "kai", "front"), person(Member, "june", "front"));
+        let someone = Seen::Someone { level: "front".into() };
+        let planned = [named(&kai), someone.clone()];
+        assert_eq!(still_in_front(&planned, std::slice::from_ref(&kai)), [named(&kai)]);
+        assert_eq!(still_in_front(&planned, &[june]), [someone]);
     }
 
     #[test]
