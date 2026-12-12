@@ -290,7 +290,7 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
                             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Avatar(lead?.glyph ?: "·", lead?.color ?: "#A09184", 32.dp, avatarBlob = lead?.avatarBlob, ring = false)
                             Column(Modifier.weight(1f)) {
-                                val who = (if (row.retracted) row.entries else row.resultingFront).joinToString(" & ") { e -> "${name(e.subjectType, e.subjectId, row.occurredAt)} (${layerOf(e.level)?.name ?: e.level})" }
+                                val who = (if (row.retracted) row.entries else row.resultingFront).joinToString(" & ") { e -> "${name(e.subjectType, e.subjectId, row.occurredAt, emptySet())} (${layerOf(e.level)?.name ?: e.level})" }
                                 Text(who.ifEmpty { "No one recorded" }, color = if (row.retracted) p.ink3 else p.ink, fontWeight = FontWeight.Medium,
                                     textDecoration = if (row.retracted) TextDecoration.LineThrough else null)
                                 noteOf(row)?.let { RecordedAs(it, model) }
