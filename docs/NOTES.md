@@ -357,8 +357,12 @@ resource costs and versioned enrollment remain open.
   was 472.5 KB gz; the lineage readers add 7.6 KB, and anything that takes an `identity::Config`
   from JSON adds ~25 KB for the parse alone and ~35 KB more for stages 2-3 and the preview: 540 KB
   gz with `remapPreview`. That passed D-108's 500 KB, so the owner raised the budget to 560 KB
-  (D-524) and the preview ships in the one core. ~20 KB of headroom is left: D1a's device `Config`
-  builder shares this code, but a new large dependency needs measuring first. Measure with
+  (D-524) and the preview ships in the one core. The real headroom was
+  ~3 KB (557.4 KB at bef03b18). I3b added the remaps reader and `create_batch` (+5 KB) and moved the
+  identity code's std sorts and `collect()`ed maps and sets onto `chorus_core::sort` (-5 KB): 558.1 KB,
+  about 2 KB left. D1a's device `Config` builder shares this code, but measure every addition. To see
+  what is large, build with `CARGO_PROFILE_WASM_STRIP=none` and sum the code section by function name;
+  the row readers behind `lineageResolve` and the sorts in `handles.rs` and the ack map are next. Measure with
   `cargo build -p chorus-wasm --target wasm32-unknown-unknown --profile wasm`, `wasm-bindgen`, then
   gzip -9 of `chorus_wasm_bg.wasm` (the gate's bundle line reads the same bytes after `npm run build`).
 - UniFFI: an error field named `message` clashes with `Throwable.message` (call it `reason`);
