@@ -304,9 +304,10 @@ export interface FrontState { id: string; at: number; entries: FrontPresence[] }
 
 /** Successive front states as plain sentences (F3.7; Android FrontStory). A name is asked for at the
  * change's own time, since a remap can read it as someone else from then on (IDENTITY §4.2);
- * `reads`: the ids it names, so nobody takes over from, joins or leaves themselves. */
+ * `reads`: the ids it names, so nobody takes over from, joins or leaves themselves. With a shared
+ * lineage two entries can read as some of the same people: `but` is who not to name again. */
 export function story(states: FrontState[], order: string[], outermost: string | null, layerName: (id: string) => string,
-  name: (type: string, id: string, at: number) => string, reads: (type: string, id: string, at: number) => string[] = (_, id) => [id]): StoryLine[] {
+  name: (type: string, id: string, at: number, but?: ReadonlySet<string>) => string, reads: (type: string, id: string, at: number) => string[] = (_, id) => [id]): StoryLine[] {
   const inner = order[0];
   const out: StoryLine[] = [];
   let prev: FrontPresence[] = [];
@@ -315,21 +316,23 @@ export function story(states: FrontState[], order: string[], outermost: string |
     const before = new Map(prev.map((e) => [key(e), e]));
     const after = new Map(s.entries.map((e) => [key(e), e]));
     const people = (e: FrontPresence) => reads(e.subject_type, e.subject_id, s.at).map((id) => `${e.subject_type}:${id}`);
-    const among = (list: FrontPresence[]) => { const here = new Set(list.flatMap(people)); return (e: FrontPresence) => people(e).every((id) => here.has(id)); };
-    const fronts = among(s.entries.filter((e) => e.layer_id === inner));
-    const stays = among(s.entries);
-    const leftFront = prev.filter((e) => e.layer_id === inner && after.get(key(e))?.layer_id !== inner && !fronts(e));
+    const all = (list: FrontPresence[]) => new Set(list.flatMap(people));
+    const within = (e: FrontPresence, here: ReadonlySet<string>) => people(e).every((id) => here.has(id));
+    const fronts = all(s.entries.filter((e) => e.layer_id === inner));
+    const here = all(s.entries);
+    const say = (e: FrontPresence, but?: ReadonlySet<string>) => name(e.subject_type, e.subject_id, s.at, but);
+    const leftFront = prev.filter((e) => e.layer_id === inner && after.get(key(e))?.layer_id !== inner && !within(e, fronts));
     const stayed = s.entries.filter((e) => e.layer_id === inner && before.get(key(e))?.layer_id === inner);
     const mentioned = new Set<string>();
     for (const e of s.entries) {
       const was = before.get(key(e));
-      const who = name(e.subject_type, e.subject_id, s.at);
+      const who = say(e);
       const from = leftFront[0];
-      const beside = stayed.find((x) => people(x).join() !== people(e).join());
+      const beside = stayed.find((x) => !within(x, all([e])) || !within(e, all([x])));
       let text: string | null;
       if (was?.layer_id === e.layer_id) text = null;
-      else if (e.layer_id === inner && !was && from) { mentioned.add(key(from)); text = `${who} took over from ${name(from.subject_type, from.subject_id, s.at)}`; }
-      else if (e.layer_id === inner && !was && beside) text = `${who} joined ${name(beside.subject_type, beside.subject_id, s.at)}`;
+      else if (e.layer_id === inner && !was && from) { mentioned.add(key(from)); text = `${who} took over from ${say(from, fronts)}`; }
+      else if (e.layer_id === inner && !was && beside) text = within(e, all([beside])) ? `${who} joined ${say(beside, all([e]))}` : `${say(e, all([beside]))} joined ${say(beside)}`;
       else if (!was && e.layer_id === inner) text = `${who} started fronting`;
       else if (!was && e.layer_id === outermost) text = `${who} came close`;
       else if (!was) text = `${who} ${people(e).length > 1 ? 'are' : 'is'} ${layerName(e.layer_id).toLowerCase()}`;
@@ -340,8 +343,8 @@ export function story(states: FrontState[], order: string[], outermost: string |
       if (text) out.push({ changeId: s.id, at: s.at, subjectType: e.subject_type, subjectId: e.subject_id, text, layerId: e.layer_id, came: !was });
     }
     for (const e of prev) {
-      if (after.has(key(e)) || mentioned.has(key(e)) || stays(e)) continue;
-      out.push({ changeId: s.id, at: s.at, subjectType: e.subject_type, subjectId: e.subject_id, text: `${name(e.subject_type, e.subject_id, s.at)} left`, layerId: null, came: false });
+      if (after.has(key(e)) || mentioned.has(key(e)) || within(e, here)) continue;
+      out.push({ changeId: s.id, at: s.at, subjectType: e.subject_type, subjectId: e.subject_id, text: `${say(e, here)} left`, layerId: null, came: false });
     }
     prev = s.entries;
   }

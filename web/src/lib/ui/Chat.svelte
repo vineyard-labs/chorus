@@ -487,7 +487,11 @@
     olderDone = false;
     olderError = '';
     // a reply started elsewhere ("Reply in…", "Reply privately") lands here
-    if (current) replyTo = takeReply(current.id, current.space_id);
+    const carried = current && takeReply(current.id, current.space_id);
+    if (carried) {
+      replyTo = carried.message;
+      if (carried.speaker && ownSenders.some((m) => m.id === carried.speaker)) chosen = carried.speaker;
+    }
   });
   $effect(() => { const value = draftProvenance; const isEditing = editing; untrack(() => { if (activeChannelId && !isEditing) saveDraft(activeChannelId, value); }); });
 
@@ -589,7 +593,7 @@
         const name = pair.map((id) => people.get(id)?.name ?? '?').join(' & ');
         sync.create('channel.create', scope, target, { space_id: space.id, kind: 'member_dm', name, member_ids: pair });
       }
-      carryReply(m, target);
+      carryReply(m, target, speaker);
       location.hash = `#/chat/${target}`;
     } else if (m.account_id && m.account_id !== sync.accountId) {
       const dm = await openDm(m.account_id);
@@ -1020,11 +1024,13 @@
     const order = frontLayers(projection, sync.accountId).map((l) => l.id);
     const marks = new Map(marksHere.map((x) => [x.member, x.at]));
     const inRoom = current?.member_ids?.length ? roomMembers.filter((m) => current.member_ids?.includes(m.id)) : roomMembers;
+    // whoever a message reads as wrote it: their own are never unread to them
+    const read = perMember ? asRead(lineage, visibleMsgs) : visibleMsgs;
     return inRoom.map((m) => {
       const e = shownFront.entries.find((f) => f.subject_type === 'member' && f.subject_id === m.id);
       const via = shownFront.via.get(m.id);
       const mark = perMember ? marks.get(m.id) : undefined;
-      const behind = mark === undefined ? 0 : visibleMsgs.filter((x) => !x.deleted && x.occurred_at > mark && !x.authors.includes(m.id)).length;
+      const behind = mark === undefined ? 0 : read.filter((x) => !x.deleted && x.occurred_at > mark && !x.authors.includes(m.id)).length;
       return { m, rank: (e ? order.indexOf(e.level) : 99) * 2 + (via ? 1 : 0), layer: e ? `${layerNames.get(e.level)?.toLowerCase() ?? ''}${via ? ` with ${via}` : ''}` : undefined, unread: behind };
     }).sort((a, b) => a.rank - b.rank || nameOf(a.m.id).localeCompare(nameOf(b.m.id)));
   });
@@ -1648,7 +1654,7 @@
     {#if slowMode && !canManage}<p class="hint slow">Slow mode: one message every {slowLabel(slowMode)} here.</p>{/if}
     {#if retainedAllowed && (replyTo || quoting || editing)}
       <div class="bar">
-        {#if editing}Editing message{:else if quoting}Quoting {#if 'items' in quoting}{quoting.items.length} {quoting.items.length === 1 ? 'message' : 'messages'}{:else}“{quoting.text.slice(0, 60)}”{/if}{:else if replyTo}Replying to {replyTo.authors.map((a) => people.get(a)?.name ?? '?').join(' & ')}{/if}
+        {#if editing}Editing message{:else if quoting}Quoting {#if 'items' in quoting}{quoting.items.length} {quoting.items.length === 1 ? 'message' : 'messages'}{:else}“{quoting.text.slice(0, 60)}”{/if}{:else if replyTo}Replying to {authorText(lineage, replyTo, (a) => people.get(a)?.name ?? '?')}{/if}
         {#if quoting}
           <button onclick={() => (quoteIn = true)}>Quote in…</button>
         {/if}
