@@ -280,7 +280,6 @@
     <span class="end">
       {#if layer}<span class="layer">{layer}</span>{/if}
       {#if !selecting}
-        {#if foldered && folders.length}<button class="bar-icon" aria-label="Move {m.display_name ?? m.name} to a folder" onclick={() => (moving = [m.id])}><Icon name="folder" size={18} /></button>{/if}
         <button class="bar-icon" aria-label="{m.display_name ?? m.name} options" aria-haspopup="menu" onclick={() => (rowMenu = m.id)}><Icon name="more-vert" size={18} /></button>
         <Icon name="chevron-right" size={18} />
       {/if}
@@ -313,6 +312,7 @@
   {@const w = who.get(whoKey('member', rowMenu))!}
   <MenuSheet title={w.name} onclose={() => (rowMenu = null)}>
     <MenuRow icon="smile" label="Set status" onclick={() => { stating = rowMenu; rowMenu = null; }} />
+    {#if folders.length}<MenuRow icon="folder" label="Move to folder" onclick={() => { moving = [rowMenu!]; rowMenu = null; }} />{/if}
   </MenuSheet>
 {/if}
 {#if stating && who.get(whoKey('member', stating))}<MemberState {projection} {dark} who={who.get(whoKey('member', stating))!} onclose={() => (stating = null)} />{/if}
