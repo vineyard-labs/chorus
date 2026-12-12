@@ -107,6 +107,8 @@ export function displayPrefs(prefs: PrefRows | undefined, accountId: string): Se
 export interface MemberStatus { tags: string[]; note: string | null; at: number; clearOnLeave: boolean; audience: Audience; extra?: Record<string, unknown> }
 export interface CustomState { id: string; name: string }
 export const MAX_STATUS_TAG = 40;
+/** A stored tag as it counts: own words are cut, the id of one of our states never (core `tag_limit`). */
+const cutTag = (t: string) => t.slice(0, t.startsWith('state:') ? 64 : MAX_STATUS_TAG);
 export const MAX_STATUS_NOTE = 200;
 export const MAX_STATUS_TAGS = 8;
 export const BUILT_IN_STATUSES: [string, string][] = [['tired', 'Tired'], ['nonverbal', 'Nonverbal'], ['busy', 'Busy'],
@@ -170,7 +172,7 @@ export function status(value: unknown): MemberStatus | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const o = value as Record<string, unknown>;
   const raw = Array.isArray(o.tags) ? o.tags.filter((t): t is string => typeof t === 'string' && !!t.trim()) : [];
-  const tags = [...new Set(raw.map((t) => t.slice(0, MAX_STATUS_TAG)))].slice(0, MAX_STATUS_TAGS);
+  const tags = [...new Set(raw.map(cutTag))].slice(0, MAX_STATUS_TAGS);
   const note = str('tags' in o ? o.note : o.text)?.trim().slice(0, MAX_STATUS_NOTE) || null;
   if (!tags.length && !note) return null;
   const extra = Object.fromEntries(Object.entries(o).filter(([k]) => !KNOWN_STATUS.has(k)));
