@@ -145,7 +145,7 @@
     const entry = $state.snapshot(editing) as Entry;
     const next: Draft = {
       ...draft,
-      new_members: [...draft.new_members.filter((n) => !fresh.some((f) => f.id === n.id)), ...fresh.filter((f) => entry.to.includes(f.id))],
+      new_members: [...draft.new_members.filter((n) => !fresh.some((f) => f.id === n.id)), ...fresh], // prune keeps the ones some change still names
       entries: draft.entries.some((e) => e.id === entry.id) ? draft.entries.map((e) => (e.id === entry.id ? entry : e)) : [...draft.entries, entry],
     };
     const why = entryProblem({ members: people, inside: inside.map((i) => i.id), draft: next }, entry, draft.entries.filter((e) => e.id !== entry.id));
@@ -231,6 +231,7 @@
   }
   function again() {
     if (!gathered) return;
+    failed = '';
     try { preview = ask(gathered); } catch (e) { failed = reason(e); }
   }
   function answer(patch: Partial<Answers> & { swapped?: boolean }) {
