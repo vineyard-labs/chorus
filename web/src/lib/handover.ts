@@ -3,6 +3,7 @@
 // projection and turns its answer into what the chat and Home draw. Pure: the front's history comes in.
 import { core } from './core';
 import { messages, type MessageRow } from './data';
+import { authorText, type Lineage } from './lineage';
 import { sync, type Projection } from './sync/client';
 
 type Rows = Record<string, { exists?: boolean; fields: Record<string, unknown> } | undefined>;
@@ -64,11 +65,11 @@ export function firstLine(m: MessageRow): string {
 export interface HomeCard { id: string; channelId: string; title: string; line: string; more: number }
 
 /** The Home card (F0.1): the newest unread handover and how many others wait. */
-export function homeCard(view: HandoverView | null, list: MessageRow[], nameOf: (id: string) => string): HomeCard | null {
+export function homeCard(view: HandoverView | null, list: MessageRow[], nameOf: (id: string) => string, lineage: Lineage | null = null): HomeCard | null {
   const id = view?.unread.at(-1);
   const m = id ? list.find((x) => x.id === id) : undefined;
   if (!view || !m) return null;
-  const who = m.authors.map(nameOf).filter(Boolean).join(' & ');
+  const who = lineage?.byline(m) ? authorText(lineage, m, nameOf) : m.authors.map(nameOf).filter(Boolean).join(' & ');
   return { id: m.id, channelId: m.channel_id, title: who ? `Handover from ${who}` : 'Handover', line: firstLine(m), more: view.unread.length - 1 };
 }
 

@@ -12,7 +12,7 @@
 //! comes from the inputs, and every collection is a `BTreeMap`/`BTreeSet` or sorted through
 //! `crate::sort`, so the same inputs give byte-identical output on the server, Android and the web.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -293,10 +293,10 @@ pub type PrefLink = (Option<String>, Hlc, String);
 
 mod pref_links {
     use super::{Hlc, PrefLink};
+    use crate::map::Map as BTreeMap;
     use serde::ser::SerializeMap;
     use serde::{Deserialize, Deserializer, Serializer};
     use serde_json::Value;
-    use std::collections::BTreeMap;
 
     pub fn serialize<S: Serializer>(links: &BTreeMap<String, PrefLink>, s: S) -> Result<S::Ok, S::Error> {
         let mut map = s.serialize_map(Some(links.len()))?;

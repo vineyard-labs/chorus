@@ -10,11 +10,11 @@ use crate::hlc::Hlc;
 
 /// A row's per-field clocks, stored as JSON `{"field": "<hlc>"}` in the `clocks` column.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Clocks(pub std::collections::BTreeMap<String, Hlc>);
+pub struct Clocks(pub crate::map::Map<String, Hlc>);
 
 impl Clocks {
     pub fn from_json(v: &Value) -> Clocks {
-        let mut m = std::collections::BTreeMap::new();
+        let mut m = crate::map::Map::new();
         if let Some(obj) = v.as_object() {
             for (k, v) in obj {
                 if let Some(h) = v.as_str().and_then(|s| s.parse().ok()) {

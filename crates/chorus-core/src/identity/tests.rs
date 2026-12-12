@@ -165,9 +165,9 @@ fn resolve_500_members() {
     add("x", "y", "r1");
     add("y", "z", "r2");
     add("z", "x", "r3");
-    let graphs = std::collections::BTreeMap::from([(Effect::See, dense)]);
+    let graphs = crate::map::Map::from([(Effect::See, dense)]);
     let started = Instant::now();
-    let closed = expand::closed_cycles(&graphs, &std::collections::BTreeMap::new());
+    let closed = expand::closed_cycles(&graphs, &crate::map::Map::new());
     let cycle_check = started.elapsed();
     assert_eq!(closed.len(), 1, "the dense group plus the triangle is one closed cycle");
 
@@ -304,7 +304,7 @@ fn bench_system() -> System {
     System { layers, fronts }
 }
 
-fn cset(layers: &[&str]) -> Option<std::collections::BTreeSet<String>> {
+fn cset(layers: &[&str]) -> Option<crate::map::Set<String>> {
     Some(layers.iter().map(|l| (*l).to_string()).collect())
 }
 

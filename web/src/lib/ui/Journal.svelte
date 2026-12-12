@@ -17,6 +17,7 @@
   import TimelineEvent from './journal/TimelineEvent.svelte';
   import { MediaQuery } from 'svelte/reactivity';
   import { quoteView } from '../post-threads';
+  import { authorText, lineageOf, subjectLine } from '../lineage';
   import { repostOriginal, savedList, savedPosts, socialIndex } from '../journal-social';
   import JournalFriends from './JournalFriends.svelte';
   import { router } from '../router.svelte';
@@ -91,6 +92,14 @@
   const quoteOf = (post: PostRow) => quoteView(post.quote_post_id, postById, memberName,
     post.quote_post_id && !postById.has(post.quote_post_id) ? remotePost(post.quote_post_id) : null);
   const memberName = name;
+  const lineage = $derived(lineageOf(projection));
+  /** Who a switch shows, each person once. */
+  const frontNames = (list: { subject_type: string; subject_id: string }[], at: number) => {
+    const seen = new Set<string>();
+    return list.flatMap((e) => (subjectLine(lineage, e.subject_type, e.subject_id, at)?.ids ?? [e.subject_id])
+      .filter((id) => !seen.has(id) && seen.add(id)).map((subject_id) => frontName({ subject_id })));
+  };
+  const writers = (id: string | undefined) => { const post = id ? byId.get(id) : undefined; return post && authorText(lineage, post, name); };
   const frontName = (e: { subject_id: string }) => subjectNames.get(e.subject_id) ?? 'Someone';
   function react(post: PostRow, emoji: string, add: boolean, as = speaker) {
     if (!as) return;
@@ -134,7 +143,7 @@
   <div class="timeline">
     {#each savedPostsList as post (post.id)}
       <PostCard {projection} {post} quote={quoteOf(post)} {people} {dark} reactions={reactionsOf(post.id)} reactorNames={theirNames} {speaker} compactEntry
-        {social} {saved} replyCount={repliesTo(post.id)} replyToNames={post.reply_to ? byId.get(post.reply_to)?.authors.map(name).join(' & ') : undefined}
+        {social} {saved} replyCount={repliesTo(post.id)} replyToNames={writers(post.reply_to)}
         onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} onreact={(emoji, add, as) => react(post, emoji, add, as)} />
     {:else}<EmptyState icon="bookmark" label="Nothing saved" />{/each}
   </div>
@@ -144,18 +153,18 @@
     {#each shownTimeline as item (`${item.kind}:${item.id}`)}
       {#if item.kind === 'post'}
         {@const original = item.post.repost_of ? repostOriginal(social, item.post) : item.post}
-        {@const by = item.post.repost_of ? item.post.authors.map(name).join(' & ') || 'Someone' : undefined}
+        {@const by = item.post.repost_of ? authorText(lineage, item.post, name) || 'Someone' : undefined}
         {#if !original}<p class="repost-gone">{by} reposted a post that’s no longer available</p>
         {:else}
         <div use:arrives>
         <!-- replying opens the post's thread, where the reply box shows what it answers -->
         <PostCard {projection} post={original} quote={quoteOf(original)} {people} {dark} reactions={reactionsOf(original.id)} reactorNames={theirNames} {speaker} compactEntry
-          {social} {saved} repostedBy={by} replyCount={repliesTo(original.id)} replyToNames={original.reply_to ? byId.get(original.reply_to)?.authors.map(name).join(' & ') : undefined}
+          {social} {saved} repostedBy={by} replyCount={repliesTo(original.id)} replyToNames={writers(original.reply_to)}
           onreply={() => router.go(`/journal/post/${encodeURIComponent(original.id)}`)} onreact={(emoji, add, as) => react(original, emoji, add, as)} />
         </div>
         {/if}
       {:else if item.kind === 'switch'}
-        <TimelineEvent marker={switchMarker({ retracted: item.sw.retracted, names: item.sw.fronting.map(frontName), at: item.at })} />
+        <TimelineEvent marker={switchMarker({ retracted: item.sw.retracted, names: frontNames(item.sw.fronting, item.at), at: item.at })} />
       {:else}
         <TimelineEvent marker={pinMarker({ channel: channelById.get(item.pin.channelId) ?? null, text: item.pin.text.slice(0, 160), at: item.at })} />
       {/if}

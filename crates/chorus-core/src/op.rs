@@ -1036,7 +1036,7 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
                         if items.len() > 16 {
                             return bad("identity.fronting_layers takes at most 16 layer ids");
                         }
-                        let mut seen = std::collections::BTreeSet::new();
+                        let mut seen = crate::map::Set::new();
                         for item in items {
                             let Some(id) = item.as_str().filter(|id| !id.is_empty()) else {
                                 return bad("every identity.fronting_layers entry must be a layer id");

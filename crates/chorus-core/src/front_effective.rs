@@ -5,7 +5,7 @@
 //! This is an on-demand history read, not the current-state render/composer path. Never expose
 //! these source IDs, causes or intervals as a follower view (D-016, D-084).
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
