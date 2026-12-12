@@ -1749,6 +1749,27 @@ mod tests {
     }
 
     #[test]
+    fn the_dual_template_a_device_writes_is_the_shipped_one() {
+        use crate::identity::{self, RelType};
+        let account = acct();
+        let a = account.strip_prefix("account:").unwrap();
+        let (id, patches) = identity::dual_patches(a);
+        let mut ops = Vec::new();
+        for (n, payload) in patches.into_iter().enumerate() {
+            let mut o = op("reltype.set", &account, payload);
+            o.entity_id = Some(id.clone());
+            o.id = new_id(1_790_000_000_000, [n as u8 + 1; 10]);
+            o.v = patch_version(&o.kind, &o.payload);
+            assert_eq!(o.v, n as u32 + 1);
+            assert!(matches!(validate_new(&o), Ok(Known::Yes(_))), "{o:?}");
+            ops.push(o);
+        }
+        let projected = serde_json::to_value(crate::model::project(&ops)).unwrap();
+        assert_eq!(projected["rows"]["relationship_type"][&id]["fields"]["name"], "Dual");
+        assert_eq!(identity::device_config(&projected, a).types[&id], RelType::dual(a));
+    }
+
+    #[test]
     fn protected_templates_and_malformed_history() {
         let scope = acct();
         let mut o = op("reltype.delete", &scope, json!({}));

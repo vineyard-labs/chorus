@@ -211,6 +211,12 @@ pub fn contains_row_id(account_id: String, member_id: String) -> String {
     api::contains_row_id(&account_id, &member_id)
 }
 
+/// The shipped Dual type's id and the payloads that write it (IDENTITY §5.4.1).
+#[uniffi::export]
+pub fn dual_template(account_id: String) -> String {
+    api::dual_template(&account_id)
+}
+
 /// D-132: Notes' `#tags`, per message and as chips (`chorus_core::api::note_tags`).
 #[uniffi::export]
 pub fn note_tags(messages_json: String) -> Result<String, CoreError> {

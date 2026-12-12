@@ -19,6 +19,23 @@ pub fn template(account: &str, id: &str) -> Option<&'static str> {
     }
 }
 
+/// What a device writes the first time it records a dual (§5.4.1): the template's stable id and its
+/// `reltype.set` payloads, each field in the version that knows it. One builder, so web and Android
+/// can't write two different templates.
+pub fn dual_patches(account: &str) -> (String, [Value; 2]) {
+    let ty = RelType::dual(account);
+    let mut v2 = serde_json::to_value(&ty).unwrap_or_default();
+    if let Some(fields) = v2.as_object_mut() {
+        for key in ["id", "deleted", "is_symmetric"] {
+            fields.remove(key);
+        }
+        if let Some(Value::Object(effects)) = fields.remove("effects") {
+            fields.extend(effects);
+        }
+    }
+    (ty.id, [serde_json::json!({"name": "Dual", "is_symmetric": true}), v2])
+}
+
 pub(super) fn is_contains(id: &str, account: &str) -> bool {
     id == CONTAINS_RELTYPE || id == contains_type_id(account)
 }

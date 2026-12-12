@@ -517,6 +517,13 @@ pub fn contains_row_id(account_id: &str, member_id: &str) -> String {
     crate::identity::legacy_contains_id(account_id, member_id)
 }
 
+/// The shipped Dual type (IDENTITY §5.4.1): `{id, patches}`, the stable type id and the
+/// `reltype.set` payloads to write, in order, when the account has no such type yet.
+pub fn dual_template(account_id: &str) -> String {
+    let (id, patches) = crate::identity::dual_patches(account_id);
+    js(&serde_json::json!({"id": id, "patches": patches}))
+}
+
 /// Notes' tag chips (D-132, `text::hashtags`): `[{text, entities}]` → `{tags: [[tag]] per
 /// message, chips: [{tag, count}]}`, chips most used first, then by tag.
 pub fn note_tags(messages_json: &str) -> Result<String, String> {
