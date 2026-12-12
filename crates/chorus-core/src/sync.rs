@@ -417,9 +417,17 @@ pub const CAP_SEAL1: &str = "seal1";
 /// state it with the remap screens (I3b, I3c, one deploy), never before.
 pub const CAP_IDENT2: &str = "ident2";
 
+/// The code of a refusal, and the `welcome.read_only` value, of a device below what its account
+/// needs (ENCRYPTION §9.1, IDENTITY §11.2).
+pub const UPGRADE_REQUIRED: &str = "upgrade_required";
+
 /// The text of an `upgrade_required` refusal (ENCRYPTION §9.1: what today's clients show in Sync
 /// issues). One text, so the server and the access reference say the same.
 pub const UPGRADE_REQUIRED_TEXT: &str = "Update Chorus to keep syncing this chat";
+
+/// The same for a device that only lacks its account's identity level (IDENTITY §11.2): it still
+/// receives everything.
+pub const UPGRADE_LEVEL_TEXT: &str = "Update Chorus to keep switching and posting";
 
 /// Whether a device stating `caps` meets every capability `needs` names (`needs ⊆ caps`, §9.1):
 /// the one answer to "is this device below its account's gate". Exact names, no ordering.
@@ -431,7 +439,7 @@ pub fn gates_met<C: AsRef<str>, N: AsRef<str>>(caps: &[C], needs: &[N]) -> bool 
 /// and `None` means the account may write. One function, so every welcome builder agrees.
 pub fn read_only_value(upgrade_required: bool, suspended: bool) -> Option<&'static str> {
     if upgrade_required {
-        Some("upgrade_required")
+        Some(UPGRADE_REQUIRED)
     } else if suspended {
         Some("suspended")
     } else {
@@ -472,6 +480,11 @@ pub trait ClientStore {
     /// Move a pending op to "sync issues" (it stays out of projections and digests). Like
     /// [`ClientStore::ack`], it never answers a protected restore copy.
     fn reject(&mut self, id: &str, error: AckError);
+    /// Upgrade recovery (IDENTITY §11.2, D-185): every op refused [`UPGRADE_REQUIRED`] is on its way
+    /// again, by `(HLC, id)`, as it was made: same id, payload, time and `seen_seq`. No other refusal is
+    /// touched, and nothing the person dismissed comes back (its op is gone and its tombstone stands).
+    /// Refusals an older build saved are the same rows. Called when a welcome says the device may write.
+    fn relist_upgraded(&mut self) {}
     /// [`ClientStore::ack`] from the ack of a batch: `sent` is how this connection's in-flight batch
     /// carried `id` (`None`: the batch is not in flight here, or does not carry `id` — a stale,
     /// replayed or unsolicited answer). A protected restore copy (D-488) takes only the ack of the
@@ -1525,6 +1538,13 @@ impl ClientEngine {
                 self.pulls_out = crate::sort::map(scopes.iter().map(|s| (s.clone(), 1)));
                 store.set_scopes(&scopes);
                 self.state = ClientState::Live;
+                // Upgrade recovery (IDENTITY §11.2, D-185): the server has compared this hello's caps
+                // with everything the account needs, and only a welcome without `read_only` says the
+                // device may write: `"upgrade_required"`, `"suspended"` and a value this build does not
+                // know all leave the refusals as they are.
+                if self.read_only.is_none() {
+                    store.relist_upgraded();
+                }
                 if reconcile {
                     // The server lost ops (restored from a backup). Seqs from the old epoch mean
                     // nothing now — they get reused — so every confirmed op goes back into the
@@ -2289,6 +2309,45 @@ impl MemStore {
         self.meta_dirty = true;
     }
 
+    /// Unconfirmed ops of this device that the metadata doesn't list go back in the outbox, in
+    /// the order they were made (HLC). A browser's tabs share one store, and a tab that saved the
+    /// metadata last didn't know another tab's new ops (SYNC §6.1): without this a message
+    /// written there and never sent was lost (R29). A protected row (a receipt, or a server copy
+    /// claiming server authority) is server history, never a write of this device (D-488): it is a
+    /// restore copy or nothing. `resort`: put the whole queue in that order even when nothing was missing.
+    pub(crate) fn relist_unsent(&mut self, resort: bool) {
+        let listed = crate::sort::set(self.local_order.iter().map(String::as_str).chain(self.restoring.iter()));
+        let mut unsent: Vec<(crate::hlc::Hlc, String)> = self
+            .ops
+            .values()
+            .filter(|r| !protected_record(r))
+            .filter(|o| !listed.contains(o.id.as_str()) && self.wants(o))
+            .map(|o| (o.hlc, o.id.clone()))
+            .collect();
+        if unsent.is_empty() && !resort {
+            return;
+        }
+        crate::sort::ord(&mut unsent);
+        self.local_order.extend(unsent.into_iter().map(|(_, id)| id));
+        // Show the outbox in the order the ops were made (by clock), not "whatever was listed, then
+        // the rest" - another tab's saved list need not name this tab's ops. **Safety does
+        // not depend on this**: the engine holds a dependent behind the op that creates what it
+        // names wherever it sits (`ClientEngine::fill_batch`); the order is for the person reading
+        // the queue.
+        let mut order = std::mem::take(&mut self.local_order);
+        {
+            let ops = &self.ops;
+            order.sort_by(|a, b| match (ops.get(a), ops.get(b)) {
+                (Some(x), Some(y)) => (x.hlc, x.id.as_str()).cmp(&(y.hlc, y.id.as_str())),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+        }
+        self.local_order = order;
+        self.meta_dirty = true;
+    }
+
     /// Whether `id` is on the restoring list: every "is this op being restored" question of the
     /// store goes through here, an index lookup ([`RestoreQueue::contains`]).
     pub(crate) fn is_restoring(&self, id: &str) -> bool {
@@ -2452,6 +2511,22 @@ impl ClientStore for MemStore {
         self.rejected.insert(id.into(), error);
         self.touched.insert(id.into());
         self.meta_dirty = true;
+    }
+    fn relist_upgraded(&mut self) {
+        let back: Vec<String> =
+            self.rejected.iter().filter(|(_, e)| e.code == UPGRADE_REQUIRED).map(|(id, _)| id.clone()).collect();
+        if back.is_empty() {
+            return;
+        }
+        for id in back {
+            self.rejected.remove(&id);
+            // shown again, as pending, in its own place
+            self.touched.insert(id);
+        }
+        // a refused restore copy never left the restoring list: it goes again from its place there
+        self.restore_version += 1;
+        self.meta_dirty = true;
+        self.relist_unsent(true);
     }
     fn pending_creates(&self) -> Vec<(String, Dep)> {
         // no op copies: this runs once per pump
