@@ -1385,6 +1385,14 @@ value, the words it comes from, and the step that makes it act (§13.1):
   row still belongs to its group. Use all row ids when editing a combined group. Lists
   filter current ids. Fronts filter stored member ids by front id, with missing keys meaning
   no suppression. Search and records keep their own rules. Neither client rebuilds groups.
+- **Writing it (D1b, D1c).** `dualTemplate(accountId)` in wasm or UniFFI gives `{id, patches}`: the
+  type's id and the two `reltype.set` payloads (v1, then v2), sent with the first dual only, in the
+  same batch. A membership change of a combined group ends every one of its rows and its fresh row
+  supersedes the leading one; changing who is usually shown edits `ends` in place, unless the one
+  chosen is only in a later row. A profile shows the replaced rows as the same dual, not as ended ones.
+- **What a number counts.** A number beside a list counts that list's rows, so a dual counts once
+  (Members, Fronting, folders, groups, who is here, Away). Search, pickers, Select, Reorder, Quick
+  switch and the switcher list and count everyone.
 - **Permanent template ids.** A live `reltype.delete` cannot delete this account's stable Dual
   or Contains type. Editing those templates remains possible.
 - **Every alternate stays reachable** (open point 5): a list row shows the chosen alternate with a small
