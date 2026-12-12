@@ -1,7 +1,9 @@
 package garden.vayne.chorus.data
 
 /** One line of Front history's list (F3.7): "10:48 · Amarynthe joined Foxglove · Steering". */
-data class StoryLine(val changeId: String, val at: Long, val subjectType: String, val subjectId: String, val text: String, val layerId: String?)
+data class StoryLine(val changeId: String, val at: Long, val subjectType: String, val subjectId: String, val text: String, val layerId: String?,
+    /** They came in with this change (else they moved, or left). */
+    val came: Boolean = false)
 
 /** One state of a front: when it began and who was where. */
 data class FrontState(val id: String, val at: Long, val entries: List<Entry>)
@@ -9,46 +11,52 @@ data class FrontState(val id: String, val at: Long, val entries: List<Entry>)
 /**
  * Turns successive front states into plain sentences. Layer order decides inward/outward and
  * which layer is the front itself; names come from `name`. Nothing is inferred from a layer's name.
+ * A name is asked for at the change's own time, since a remap can read it as someone else from then
+ * on (IDENTITY §4.2); `reads`: the ids it names, so nobody takes over from, joins or leaves themselves.
  */
 object FrontStory {
     fun lines(states: List<FrontState>, order: List<String>, outermost: String?, layerName: (String) -> String,
-        name: (String, String) -> String): List<StoryLine> {
+        name: (String, String, Long) -> String, reads: (String, String, Long) -> List<String> = { _, id, _ -> listOf(id) }): List<StoryLine> {
         val inner = order.firstOrNull()
         val out = ArrayList<StoryLine>()
         var prev = emptyList<Entry>()
         for (s in states.sortedBy { it.at }) {
             val before = prev.associateBy { it.subjectType to it.subjectId }
             val after = s.entries.associateBy { it.subjectType to it.subjectId }
-            val leftFront = prev.filter { it.level == inner && after[it.subjectType to it.subjectId]?.level != inner }
+            fun people(e: Entry) = reads(e.subjectType, e.subjectId, s.at).map { e.subjectType to it }
+            val frontPeople = s.entries.filter { it.level == inner }.flatMap(::people).toSet()
+            val herePeople = s.entries.flatMap(::people).toSet()
+            val leftFront = prev.filter { it.level == inner && after[it.subjectType to it.subjectId]?.level != inner && !frontPeople.containsAll(people(it)) }
             val stayedFront = s.entries.filter { it.level == inner && before[it.subjectType to it.subjectId]?.level == inner }
             val mentioned = HashSet<Pair<String, String>>()
             for (e in s.entries) {
                 val key = e.subjectType to e.subjectId
                 val was = before[key]
-                val who = name(e.subjectType, e.subjectId)
+                val who = name(e.subjectType, e.subjectId, s.at)
+                val beside = stayedFront.firstOrNull { people(it) != people(e) }
                 val text = when {
                     was?.level == e.level -> null
                     e.level == inner && leftFront.isNotEmpty() && was == null -> {
                         val gone = leftFront.first(); mentioned += gone.subjectType to gone.subjectId
-                        "$who took over from ${name(gone.subjectType, gone.subjectId)}"
+                        "$who took over from ${name(gone.subjectType, gone.subjectId, s.at)}"
                     }
-                    e.level == inner && was == null && stayedFront.isNotEmpty() ->
-                        "$who joined ${name(stayedFront.first().subjectType, stayedFront.first().subjectId)}"
+                    e.level == inner && was == null && beside != null ->
+                        "$who joined ${name(beside.subjectType, beside.subjectId, s.at)}"
                     was == null && e.level == inner -> "$who started fronting"
                     was == null && e.level == outermost -> "$who came close"
-                    was == null -> "$who is ${layerName(e.level).lowercase()}"
+                    was == null -> "$who ${if (people(e).size > 1) "are" else "is"} ${layerName(e.level).lowercase()}"
                     else -> {
                         val from = order.indexOf(was.level).let { if (it < 0) Int.MAX_VALUE else it }
                         val to = order.indexOf(e.level).let { if (it < 0) Int.MAX_VALUE else it }
                         if (to < from) "$who moved inward" else "$who moved outward"
                     }
                 } ?: continue
-                out += StoryLine(s.id, s.at, e.subjectType, e.subjectId, text, e.level)
+                out += StoryLine(s.id, s.at, e.subjectType, e.subjectId, text, e.level, came = was == null)
             }
             for (e in prev) {
                 val key = e.subjectType to e.subjectId
-                if (key in after || key in mentioned) continue
-                out += StoryLine(s.id, s.at, e.subjectType, e.subjectId, "${name(e.subjectType, e.subjectId)} left", null)
+                if (key in after || key in mentioned || herePeople.containsAll(people(e))) continue
+                out += StoryLine(s.id, s.at, e.subjectType, e.subjectId, "${name(e.subjectType, e.subjectId, s.at)} left", null)
             }
             prev = s.entries
         }

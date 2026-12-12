@@ -94,9 +94,9 @@ import garden.vayne.chorus.ui.InsightsScreen
 
 private data class OpenChatRequest(val id: Long, val spaceId: String?, val channelId: String, val messageId: String? = null)
 /** A tapped post alert (D-106): the post, or (no post) Friends for a request or its answer. */
-/** Somewhere a link or a notification opens: a post, a message, a friend's page or a tab ("notifications", "history"). */
+/** Somewhere a link or a notification opens: a post, a message, a friend's page, one of our members' profiles or a tab ("notifications", "history"). */
 private data class OpenPostRequest(val id: Long, val postId: String?, val messageId: String? = null,
-    val friend: String? = null, val tab: String? = null)
+    val friend: String? = null, val tab: String? = null, val member: String? = null)
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -156,7 +156,8 @@ class MainActivity : ComponentActivity() {
         }
         garden.vayne.chorus.data.Push.ensure(this)
         garden.vayne.chorus.data.Updater.schedule(this)
-        setContent { androidx.compose.runtime.CompositionLocalProvider(garden.vayne.chorus.ui.LocalChorusLinks provides ::openOwnLink) {
+        setContent { androidx.compose.runtime.CompositionLocalProvider(garden.vayne.chorus.ui.LocalChorusLinks provides ::openOwnLink,
+            garden.vayne.chorus.ui.LocalOpenProfile provides { id -> openPostRequest.value = OpenPostRequest(++nextOpenChatId, null, member = id) }) {
             InspectionOverrides(intent) { ChorusTheme { garden.vayne.chorus.ui.ProvideCustomEmoji(chorus) { App(chorus, inviteLink.value, sharedDraft.value,
             onShareDismissed = { sharedDraft.value = null }, newEntryRequest = newEntryRequest.value,
             onNewEntryConsumed = { newEntryRequest.value = null },
@@ -370,7 +371,8 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
         } else if (req.postId != null) {
             journalReplyPost = null; journalOpenPost = req.postId
             tab = Tab.Journal
-        } else if (req.friend != null) { friendsRoute = listOf("friend:${req.friend}"); tab = Tab.People }
+        } else if (req.member != null) { journalOpenPost = null; journalOpenProfile = req.member; tab = Tab.Journal }
+        else if (req.friend != null) { friendsRoute = listOf("friend:${req.friend}"); tab = Tab.People }
         else if (req.tab == "notifications") tab = Tab.Notifications
         else if (req.tab == "history") tab = Tab.History
         else tab = Tab.People

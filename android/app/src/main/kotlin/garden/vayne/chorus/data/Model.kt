@@ -119,6 +119,8 @@ data class JournalPost(
     /** `post.create` `quote.post_id`: the post a quote post embeds. */
     val quotePostId: String? = null,
     val audience: Audience = Audience(visibility),
+    /** Whose it is; null while it waits to sync. */
+    val accountId: String? = null,
 )
 
 data class MemberList(val id: String, val name: String, val description: String?, val memberIds: Set<String>)
@@ -207,6 +209,8 @@ class Model(
     val memberHandles: Map<String, MemberHandles> = emptyMap(),
     /** This account's handle (`account.set`), the `.system` part of every default. */
     val accountHandle: String? = null,
+    /** Who our records read as after a remap (IDENTITY §4.2); null when no remap is in the way. */
+    val lineage: Lineage? = null,
     /** Deleted things this account may restore (F9.5, D-053), newest first. */
     val trash: List<TrashItem> = emptyList(),
     /** Every live message with a `handover` (D-132), oldest first, however old: core's `handover_view` needs them all. */
@@ -380,7 +384,9 @@ class Model(
             p.put("opaque", d.optInt("opaque"))
         }
 
-        fun parse(p: JSONObject, accountId: String, typingNames: TypingNames = TypingNames(accountId)): Model {
+        /** [lineage]: the last model's, kept while its remaps stand. */
+        fun parse(p: JSONObject, accountId: String, typingNames: TypingNames = TypingNames(accountId), lineage: Lineage? = null,
+            now: Long = System.currentTimeMillis()): Model {
             val members = rows(p, "member")
                 .filter { (_, f) -> !f.present("deleted_at") }
                 .map { (id, f) ->
@@ -511,7 +517,7 @@ class Model(
                     f.optJSONObject("visibility")?.str("mode") ?: "private", f.str("reply_to"),
                     f.str("mood"), strings(f.optJSONArray("tags")), postReactions[id].orEmpty(),
                     files(f.optJSONArray("attachments"), attachments), f.optJSONArray("entities")?.toString() ?: "[]",
-                    f.str("repost_of"), (f.opt("quote") as? JSONObject)?.str("post_id"), ProfileAudience.of(f.opt("visibility"))) }
+                    f.str("repost_of"), (f.opt("quote") as? JSONObject)?.str("post_id"), ProfileAudience.of(f.opt("visibility")), f.str("account_id")) }
                 .sortedWith(compareByDescending<JournalPost> { it.occurredAt }.thenByDescending { it.id })
             val listItems = HashMap<String, MutableSet<String>>()
             p.optJSONObject("sets")?.optJSONObject("member_list_item")?.let { set ->
@@ -564,6 +570,7 @@ class Model(
                 resolvedReviews = rows(p, "front_review").filter { it.second.present("resolution") }.mapTo(HashSet()) { it.first },
                 memberHandles = Handles.fromProjection(p, accountId),
                 accountHandle = rows(p, "account").firstOrNull { it.first == accountId }?.second?.str("handle"),
+                lineage = Lineage.of(p, accountId, now, lineage),
                 trash = Trash.items(p, accountId),
                 handoverMessages = messageRows.filter { (_, f) -> f.optJSONObject("handover") != null }
                     .map { (id, f) -> chatMessage(id, f, attachments, (messageTable?.optJSONObject(id)?.optInt("edits") ?: 0) > 0) }
