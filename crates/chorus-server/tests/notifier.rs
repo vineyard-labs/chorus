@@ -1245,6 +1245,64 @@ fn each_front_a_friend_is_shown_keeps_its_own_state() {
     assert_eq!(w.states(), kai_with(shared));
 }
 
+/// D-529: a policy change plans each friend's front again from that friend's own pending reveal of
+/// that front. Another front's switch, which only someone else is granted, lends it no time, no
+/// ping and no reason to reveal.
+#[test]
+fn a_policy_change_borrows_nothing_from_a_front_the_friend_is_not_granted() {
+    // what is queued for `friend`: the switch time, the ping and when it is due
+    let queued = |w: &World| -> Vec<(i64, String, i64)> {
+        w.c.prepare(
+            "SELECT json_extract(payload, '$.occurred_at'), json_extract(payload, '$.notify'), due_at FROM notification
+             WHERE recipient_account_id = ?1 AND kind = 'switch' AND cancelled_at IS NULL AND delivered_at IS NULL",
+        )
+        .unwrap()
+        .query_map([&w.friend], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    };
+    let run = |body_pending: bool, hidden_switch: bool| {
+        let (mut w, kai, june) = named_world(&[], &["front"]);
+        let sam = new_id(1, [9; 10]);
+        w.c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'person', 'sam', 0)", [&sam])
+            .unwrap();
+        let (follow, _) = follows::request(&w.c, &sam, "@stars", NOW - 2_700).unwrap();
+        w.push("follow.accept", &follow, json!({}), NOW - 2_600);
+        let ceiling = json!({"delay": {"min_s": DELAY / 1000, "max_s": DELAY / 1000}, "time": {"mode": "exact"},
+                             "levels": ["front"], "fronts": [HIDDEN]});
+        w.push("follow.set_ceiling", &follow, json!({"ceiling": ceiling}), NOW - 2_500);
+        let body = w.sys.clone();
+        if body_pending {
+            w.change(&body, &[(&kai, "front")], NOW);
+        }
+        if hidden_switch {
+            let entries = json!([{"subject_type": "member", "subject_id": june, "layer_id": "front"}]);
+            w.push(
+                "front.change",
+                HIDDEN,
+                json!({"action": "switch", "entries": entries, "notify": "now"}),
+                NOW + 20_000,
+            );
+        }
+        // sam's rules change, then the account default: both plan everything pending again
+        let t = NOW + 30_000; // before Body's reveal is due, so nothing is drawn at random
+        w.push("follow.set_ceiling", &follow, json!({"ceiling": ceiling}), t);
+        w.push(
+            "pref.set",
+            &new_id(t as u64, [7; 10]),
+            json!({"device": "", "key": "follow_ceiling", "value": {}}),
+            t + 1,
+        );
+        queued(&w)
+    };
+    let alone = run(true, false);
+    assert_eq!(alone.len(), 1);
+    assert_eq!(alone[0].0, NOW, "planned again from its own switch time");
+    assert_eq!(run(true, true), alone);
+    assert_eq!(run(false, true), []);
+}
+
 /// D-138: "clear when Kai stops fronting" holds for friends: gone with Kai's entry when Kai is
 /// shown leaving, not back when Kai returns, and gone (silently, the shown time unchanged) after
 /// a leave and return the follower is never shown.

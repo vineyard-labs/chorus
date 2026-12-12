@@ -559,22 +559,31 @@ pub fn changes_policy(o: &chorus_core::op::Op) -> bool {
 /// so they are planned again under the new ones, from the same switch time. A stricter rule makes
 /// a reveal later, smaller or silent; nothing already revealed changes. Under `sequence` stacking
 /// the states between are not revealed separately any more, only where the front is now.
+/// Each follower's front is planned again from its own pending reveal alone (D-529): another
+/// front's switch, or another follower's, must not lend it a time, a ping or a reason to reveal.
 pub fn on_policy_change(conn: &Connection, account: &str, now: i64) -> anyhow::Result<()> {
-    let newest: Option<String> = conn
-        .query_row(
-            &format!(
-                "SELECT payload FROM notification WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL
+    let mut newest = Replan::new();
+    {
+        let mut st = conn.prepare_cached(&format!(
+            "SELECT recipient_account_id, payload FROM notification
+             WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL
                AND json_extract(payload, '$.target_account_id') = ?1 AND {PENDING_SQL}
-             ORDER BY json_extract(payload, '$.occurred_at') DESC, id DESC LIMIT 1"
-            ),
-            [account],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(q) = newest.and_then(|p| serde_json::from_str::<Queued>(&p).ok()) else {
+             ORDER BY json_extract(payload, '$.occurred_at'), id"
+        ))?;
+        let rows = st.query_map([account], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (follower, payload) = row?;
+            if let Ok(q) = serde_json::from_str::<Queued>(&payload) {
+                let at =
+                    Latest { id: None, occurred_at: q.occurred_at, tz_offset_min: q.tz_offset_min, notify: q.notify };
+                newest.insert((follower, q.front_id), at); // the last one is the newest
+            }
+        }
+    }
+    if newest.is_empty() {
         // nothing pending: only states can change now (an audience narrowed or widened, D-138)
         return on_audience_change(conn, account, now);
-    };
+    }
     conn.execute(
         &format!(
             "UPDATE notification SET cancelled_at = ?2 WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL
@@ -582,15 +591,17 @@ pub fn on_policy_change(conn: &Connection, account: &str, now: i64) -> anyhow::R
         ),
         params![account, now],
     )?;
-    let at = Latest { id: None, occurred_at: q.occurred_at, tz_offset_min: q.tz_offset_min, notify: q.notify };
-    queue_front_change(conn, account, None, Some(at), false, now)
+    queue_front_change(conn, account, None, Some(newest), false, now)
 }
+
+/// The newest pending switch of each (follower, front) a policy change plans again.
+type Replan = BTreeMap<(String, String), Latest>;
 
 fn queue_front_change(
     conn: &Connection,
     account: &str,
     cause: Option<&chorus_core::op::Op>,
-    replan: Option<Latest>,
+    replan: Option<Replan>,
     only_states: bool,
     now: i64,
 ) -> anyhow::Result<()> {
@@ -600,7 +611,7 @@ fn queue_front_change(
     }
     let current = crate::fronts::current(conn, account)?;
     let latest = if replan.is_some() {
-        replan
+        None // each pair's own, below
     } else if current.is_some() {
         cause.and_then(|op| chorus_core::front_history::Event::from_op(account, op).ok().flatten()).map(|e| {
             use chorus_core::front_history::{Action, Change};
@@ -632,10 +643,18 @@ fn queue_front_change(
                 presence.insert(front_id.clone(), p);
             }
             let visible = states.visible(conn, &front_id, &viewer, &ceiling)?;
+            // a pair with nothing pending is told of states only, as when nothing is pending at all
+            let (latest, only_states) = match &replan {
+                Some(own) => {
+                    let own = own.get(&(f.follower.clone(), front_id.clone()));
+                    (own, own.is_none())
+                }
+                None => (latest.as_ref(), only_states),
+            };
             let ctx =
                 FrontCtx { id: front_id, name: front_name, current: current.as_ref(), states: visible, only_states };
             let audience = Audience { ceiling: &ceiling, follower_buckets: &buckets, policies: &policies };
-            queue_for_front(conn, account, &f, &audience, &groups, &presence[&ctx.id], &ctx, latest.as_ref(), now)?;
+            queue_for_front(conn, account, &f, &audience, &groups, &presence[&ctx.id], &ctx, latest, now)?;
         }
     }
     Ok(())

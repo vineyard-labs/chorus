@@ -101,7 +101,9 @@ a member's `notify_policy`), every pending reveal of that account is planned aga
 switch time under the new rules (`notifier::on_policy_change`): a stricter rule makes it later,
 smaller or silent, a looser one may make it sooner. Nothing already revealed changes. Under
 `sequence` stacking the states in between are no longer revealed one by one, only the current
-one. A bucket's name and icon are presentation only and never re-plan.
+one. A bucket's name and icon are presentation only and never re-plan. Each follower's front is planned again from its own pending
+reveal only (D-529): another front's switch, or another follower's, never gives it a time, a ping or
+a reason to reveal; a front with nothing pending for that follower only has its states looked at.
 
 Each bucket (D-115) has a name, an icon (one of the shared set in `fixtures/ui_bucket_controls.json`
 or its own emoji), a colour and its ceiling. Basic shows the presets; Advanced shows every field below, each inherited until
