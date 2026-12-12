@@ -814,6 +814,32 @@ fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
     out
 }
 
+/// One row stage 3 keeps at `at` (§5.3 steps 1–2: pref links folded in, conditions, lineage and
+/// exclusivity applied), with its ends expanded (step 3). What the remap preview compares before
+/// and after a remap (§4.6); it reads the same rows the resolver does, never its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowView {
+    pub id: String,
+    pub type_id: String,
+    pub ends: Vec<End>,
+    pub expanded: Vec<(EndRole, Vec<String>)>,
+}
+
+/// §5.3 steps 1–3 as rows: the rows kept, sorted by id, and the ids exclusivity set aside.
+pub fn row_views(cfg: &Config, at: i64) -> (Vec<RowView>, Vec<String>) {
+    let (rows, aside) = exclusivity(cfg, at, live_rows(cfg, at));
+    let views = rows
+        .iter()
+        .map(|row| RowView {
+            id: row.id.clone(),
+            type_id: row.type_id.clone(),
+            ends: row.ends.clone(),
+            expanded: expand_ends(cfg, row, at),
+        })
+        .collect();
+    (views, aside)
+}
+
 /// The member a row's `from` end names, when it has one.
 fn member_of(r: &Relation) -> Option<&str> {
     r.ends.iter().find(|e| e.role == EndRole::From && e.kind == EndKind::Member).map(|e| e.id.as_str())
@@ -963,8 +989,11 @@ fn exclusivity(cfg: &Config, at: i64, rows: Vec<Row>) -> (Vec<Row>, Vec<String>)
 /// §5.3 step 3: expand surviving ends in stored end order, members sorted by id within each
 /// group, retaining first occurrences.
 ///
-/// I1: a group end expands a live group's active members (D-110, today's `with_parts`); a `state`
-/// end never expands, because blend-state presence is I6, so a row that only has one is inactive.
+/// A group end expands a live group's members as they read now (§4.4: a group's members are read
+/// through lineage, `Current`, for every effect), active ones only (D-110). With no remap that is
+/// today's `with_parts`. The stored membership is not changed: adding an heir to the group is a
+/// real op the remap sheet offers, for display and handle paths. A `state` end never expands,
+/// because blend-state presence is I6, so a row that only has one is inactive.
 fn expand_ends(cfg: &Config, row: &Row, at: i64) -> Vec<(EndRole, Vec<String>)> {
     let mut out: Vec<(EndRole, Vec<String>)> = Vec::new();
     for end in &row.ends {
@@ -973,10 +1002,11 @@ fn expand_ends(cfg: &Config, row: &Row, at: i64) -> Vec<(EndRole, Vec<String>)> 
             EndKind::Member => ids.extend(lineage::resolve(&cfg.lineage, &end.id, 0, at, Reading::Current).ids),
             EndKind::Group => {
                 if let Some(group) = cfg.groups.get(&end.id).filter(|g| !g.deleted) {
-                    let mut members: Vec<&String> =
-                        group.members.iter().filter(|m| cfg.members.get(*m).is_some_and(|mb| mb.active())).collect();
-                    sort::ord(&mut members);
-                    ids.extend(members.into_iter().cloned());
+                    for m in &group.members {
+                        ids.extend(lineage::resolve(&cfg.lineage, m, 0, at, Reading::Current).ids);
+                    }
+                    ids.retain(|m| cfg.members.get(m).is_some_and(|mb| mb.active()));
+                    sort::ord(&mut ids);
                 }
             }
             EndKind::State => {}

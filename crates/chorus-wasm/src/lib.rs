@@ -163,6 +163,26 @@ pub fn handover_view(input_json: &str) -> Result<String, JsError> {
     wrap(api::handover_view(input_json))
 }
 
+/// IDENTITY §4.2: what a recorded member id reads as (see `chorus_core::api::lineage_resolve`).
+/// `reading` is `record` or `current`; times are milliseconds.
+#[wasm_bindgen(js_name = lineageResolve)]
+pub fn lineage_resolve(rows_json: &str, id: &str, written_at: f64, at: f64, reading: &str) -> Result<String, JsError> {
+    wrap(api::lineage_resolve(rows_json, id, written_at as i64, at as i64, reading))
+}
+
+/// IDENTITY §4.2 for a screen of records in one call: `[{id, written_at}]` → one answer each.
+#[wasm_bindgen(js_name = lineageResolveMany)]
+pub fn lineage_resolve_many(rows_json: &str, items_json: &str, at: f64, reading: &str) -> Result<String, JsError> {
+    wrap(api::lineage_resolve_many(rows_json, items_json, at as i64, reading))
+}
+
+/// IDENTITY §4.6: what a remap would change, before anything is written
+/// (see `chorus_core::api::remap_preview`). It brings the identity resolver into the web core (D-524).
+#[wasm_bindgen(js_name = remapPreview)]
+pub fn remap_preview(input_json: &str) -> Result<String, JsError> {
+    wrap(api::remap_preview(input_json))
+}
+
 /// D-132: Notes' `#tags`, per message and as chips (see `chorus_core::api::note_tags`).
 #[wasm_bindgen(js_name = noteTags)]
 pub fn note_tags(messages_json: &str) -> Result<String, JsError> {

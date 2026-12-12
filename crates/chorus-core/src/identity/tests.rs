@@ -184,6 +184,63 @@ fn resolve_500_members() {
     assert!(cycle_check <= Duration::from_millis(5), "closed-cycle check {cycle_check:?} over 5 ms");
 }
 
+/// §13 I3's budget: a full 500-member remap previewed in ≤ 300 ms, on the I1 bench account (500
+/// members, 60 Contains rows six deep, three named fronts, 400 chats) plus a list, a sticky speaker,
+/// a notify rule, handles and ten recorded switches per member. Every member is in one entry: a third
+/// recreated, a third replaced onto the next member, which stays (dormant), so pairs converge. Run it like
+/// `resolve_500_members`:
+/// `cargo test --release -p chorus-core identity::tests::remap_preview_500_members -- --ignored --nocapture`
+#[test]
+#[ignore = "release performance check"]
+fn remap_preview_500_members() {
+    use super::lineage::{Remap, RemapEntry, RemapMode, RemapScope};
+    use super::remap::{Inputs, preview};
+    use std::time::{Duration, Instant};
+
+    let cfg = bench_config();
+    let presence = bench_presence();
+    let moment = Moment { at: 1_000, presence: &presence, reader: None };
+    let chats = bench_chats(&cfg);
+    let ids: Vec<String> = cfg.members.keys().cloned().collect();
+    let mut inputs = Inputs::default();
+    inputs.lists.insert("all".into(), ids.clone());
+    inputs.sticky.insert("autoproxy:c000".into(), vec!["m000".into()]);
+    for id in &ids {
+        inputs.notify_rules.insert(id.clone(), 1);
+        inputs.handles.insert(id.clone(), vec![id.clone()]);
+        inputs.switches.insert(id.clone(), (0..10).map(|t| 400 + t * 100).collect());
+        inputs.polls.insert(id.clone(), 1);
+    }
+    let entries = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let (mode, to) = match i % 3 {
+                0 => (RemapMode::Recreated, vec![format!("n{i:03}")]),
+                1 if i + 1 < ids.len() => (RemapMode::Replaced, vec![ids[i + 1].clone()]),
+                _ => (RemapMode::Dormant, Vec::new()),
+            };
+            RemapEntry { id: format!("e{i:03}"), from: vec![id.clone()], to, mode, ..RemapEntry::default() }
+        })
+        .collect();
+    let remap = Remap { id: "rm".into(), effective_at: 500, scope: RemapScope::Full, entries, ..Remap::default() };
+
+    let started = Instant::now();
+    let p = preview(&cfg, &moment, &chats, &inputs, &remap);
+    let took = started.elapsed();
+    assert!(p.settled);
+    assert_eq!(p.members.len(), 500);
+    assert!(!p.gains.is_empty() && !p.converging.is_empty() && !p.past_switches.is_empty());
+    eprintln!(
+        "identity remap_preview_500_members: {took:?} ({} gains, {} losses, {} converging, {} past switch rows)",
+        p.gains.len(),
+        p.losses.len(),
+        p.converging.len(),
+        p.past_switches.len()
+    );
+    assert!(took <= Duration::from_millis(300), "full 500-member preview {took:?} over 300 ms");
+}
+
 fn bench_members() -> BTreeMap<String, Member> {
     (0..500).map(|i| (format!("m{i:03}"), Member { id: format!("m{i:03}"), ..Default::default() })).collect()
 }

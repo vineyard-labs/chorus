@@ -6,14 +6,51 @@ rules — not blessed from the resolver — so a case that disagrees with the co
 them, and the diff says which.
 
 They name no Rust type, so the wasm (web vitest) and UniFFI (Android JVM) conformance runs can
-carry the same files once those bridges export the resolver. Until then `chorus-core/tests/identity.rs`
-runs them.
+carry the same files once those bridges export the resolver. `chorus-core/tests/identity.rs` runs
+every case; the bridges export lineage and the remap preview so far, and their runners
+(`web/src/lib/core/identity.test.ts`, `android/core-bridge/.../IdentityConformanceTest.kt`) run the
+call cases below.
 
 | File | Pins |
 | --- | --- |
 | `contains/*.json` | stage 3 with containment only: §5.3 steps 1–5, §5.4's Contains template, §5.6's pref fallback and cycles |
 | `access/*.json` | stage 4: §5.3 step 5's pools, D-097/D-098/D-110/D-155 chats, §5.6's per-subsystem switches, §5.9's profile posts |
 | `worked/r05.json` | §12.4's worked example (a subsystem inside a subsystem) |
+| `lineage/current_and_reversed.json` | §4.2 Current through stage 3: a relation end reads as its heir; a reversed remap applies nowhere |
+| `lineage/*.json` (call cases) | §4.2's fold through `lineage_resolve` / `lineage_resolve_many`: D-270's bounded example, chains and `recorded_as`, `past: both`, swaps, ended |
+| `remap_preview/*.json` | §4.6's preview, step 1's subset (§4.11): one entry per mode, a past date with switches after it, a bounded remap, a swap, a local remap inside a shared subsystem group, conflicts |
+
+## A call case
+
+A case with `call` is JSON in, JSON out through the `chorus_core::api` function every bridge wraps
+(`lineageResolve`/`lineage_resolve`, …), so the three runtimes compare the same strings:
+
+```json
+{
+  "name": "what it is",
+  "why": "the rule it pins",
+  "call": "lineage_resolve",       // or lineage_resolve_many, remap_preview
+  "input": { ... },                // the call's arguments, below
+  "expect": { ... }                // the parsed answer
+}
+```
+
+- `lineage_resolve`: `{rows, id, written_at, at, reading}` → `{ids, recorded_as, ended, why}`.
+  `rows` is `{remaps, entries, members}`, the account's projected `remap`, `remap_entry` and
+  `remap_member` rows (§3.3; `identity::lineage::from_rows`). `reading` is `record` or `current`.
+- `lineage_resolve_many`: `{rows, items: [{id, written_at?}], at, reading}` → one answer per item.
+  `written_at` is optional and defaults to 0, a record from before every remap (`Current` ignores it).
+- `remap_preview`: `{config, at, presence, chats, inputs, remap}` → the preview
+  (`identity::remap::Preview`): `settled`, `rounds`, `members`, `swapped`, `gains`, `losses`, `dangling`,
+  `converging`, `handles`, `conflicts`, `bounded`, `fronting`, `past_switches`, `export_first`.
+  Every key is always present (`bounded` is null without `until_at`); `gains` are sorted by
+  (`what`, `id`, `heir`, `via`) and `losses` by (`what`, `id`, `member`), with `what` in the order
+  chat, private_chat, contains, relation, list, group, sticky, notify_rule. A gain's `count` is
+  present for `notify_rule` only. `conflicts` list overlaps (in remap order), then `missing`, then
+  row conflicts by relation id, then `also_inside` in entry order.
+  A chat's gains and losses name everyone of ours who can see it, through the subsystems it lists
+  too; `via` is the `from` id that brought the heir in, else the listed member it is reached through.
+  `past_switches` has one row per member and set of heirs, by earliest switch.
 
 ## A case
 

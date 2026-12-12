@@ -819,6 +819,12 @@ entry maps a group of members (`from`) onto others (`to`) in one **mode**:
 | `unknown` | in an unknown state, keeping lineage | itself | `keep` | — (shown "unknown since 1 Dec") |
 | `ended` | lineage ended, nobody mapped | nobody | `keep` | `member.archive` (ticked) |
 
+**Swapped members** (D-525, owner: "Ask each time"): a `from` member that is also a `to` of the
+same remap (replaced A→B with B→A) goes on as the other's heir, so the table's `member.archive` does
+not apply by default. The sheet asks "Archive the swapped members?" (default no) whenever the
+preview's `swapped` is not empty; the answer goes back as `Inputs.archive_swapped`, and then they
+are archive companions like any other (§4.11's tick rule).
+
 `past` (per entry, the user's choice in the preview): what records written **before** the remap
 read as. `keep`: their original member. `heirs`: the heirs. `both`: the original and the heirs.
 `counts` (`merged`/`split`) is chosen per converging group (§4.9); `handles` (`keep`/`pass`) per
@@ -886,7 +892,7 @@ rewritten: every reference keeps the id it was written with and is read through 
 | Message-level `members` audiences | yes, the list only | Current | still matched against recorded presence; widened only by `see_messages` edges toward a listed member (D-265), never by `see` or `present`; a list whose members all ended reads as nobody (`Readers::Only([])`), never as unrestricted |
 | Relation ends | yes | Current | an end resolving to nobody makes the row inactive (listed in the preview); never the maintainer |
 | Composition parts | for time and overlap only | Current | attribution and the overlap prompt read heirs (§6.5); a blend's audience and announce operands are its recorded parts, never heirs, as `visibility` and `notify_policy` never move (§6.4); never the maintainer |
-| Group membership (effects: `@group`, Contains parts, chats listing a subsystem) | yes | Current | the preview offers to add heirs to the groups for display and D-126 handle paths (real ops) |
+| Group membership (effects: `@group`, Contains parts, chats listing a subsystem) | yes | Current | for every effect a group's members are its stored members read through lineage, active ones only (§5.3 step 3), so an heir is inside the subsystem without being written into it. The stored membership itself never changes: the preview offers to add heirs to the groups as real ops, for display and D-126 handle paths only |
 | Member lists (`list.*`) and feeds' `from:` | yes | Current | |
 | Sticky speakers (`autoproxy:` `member`/`members`), room speakers | yes | Current | |
 | `notify_member:<id>` rules | yes, as fallback | Current | the heir's own rule wins when set |
@@ -909,8 +915,8 @@ A reference is **dangling** when its Current reading is nobody (an `ended` entry
   instead (`Reason::Maintainer`). Relation ends and composition parts never do: a maintainer must
   not become someone's duality.
 - **Without one:**
-  - an internal members' chat (D-097) with no live listed member stays hidden for us, and Chat info
-    says "Kai is no longer present";
+  - an internal members' chat (D-097) that nobody of ours can see any more, listed or inside a
+    listed subsystem, stays hidden for us, and Chat info says "Kai is no longer present";
   - a D-098 chat whose kept set on our side becomes empty is **closed for us**: hidden, nobody of
     ours may speak (the server refuses), no pings. Its `member_ids` are never edited, because an
     empty list would make it an ordinary DM that the whole system sees (§0.12). Our timeline
@@ -930,8 +936,11 @@ pub struct Preview {
     pub settled: bool,
     pub rounds: Vec<Round>,                 // the whole resolver re-run with the remap, round by round (≤ limit)
     pub members: Vec<MemberChange>,         // per entry: from, to, mode, past (default), will archive / create
+    pub swapped: Vec<String>,               // D-525: from-members that are also a to of this remap, sorted;
+                                            // kept unless the sheet's answer (Inputs.archive_swapped) archives them
     pub gains: Vec<Gain>,                   // heir, what (chat, private chat, relation, list, group effect,
-                                            // notify rule, post-alert subscribers: a count), via which from-id
+                                            // notify rule, post-alert subscribers: a count), via which from-id;
+                                            // for chats, everyone who can see them, through subsystems too (D-110)
     pub losses: Vec<Loss>,                  // what dormant, ended or replaced members stop reaching now
     pub dangling: Vec<Dangling>,            // reference, fate: Maintainer(id) | NoLongerPresent | Inactive (relations)
     pub converging: Vec<Converging>,        // heir, from-ids, open polls: tallies merged vs split; reactions:
@@ -1119,7 +1128,9 @@ judged again.
   `id`), which composes (§4.2). The remap list shows every remap in that order, each with Reverse.
 - **A date in the past** is allowed. The preview lists the switches recorded after `effective_at`
   that name a `from` member (a count per member, first and last time) with two choices: **Read
-  them as <heirs>** (default; the fold, §4.2) or **Move them to Trash** (a `front.change {action:
+  them as <heirs>** (default; the fold, §4.2: each switch as `Record` at its own time, seen now, so
+  when another remap also applies a member's switches are listed per set of heirs) or **Move them
+  to Trash** (a `front.change {action:
   retract}` per switch in the remap's batch; restorable with unretract, as §4.10's "apply up to").
   Messages, reactions and votes are never moved: they read through lineage (§4.10).
 - **A device that had not seen the remap** and writes with an old id after it: the op is stored
@@ -1131,7 +1142,8 @@ judged again.
   with audience only us ("Same people can see them" is not offered in step 1: R08, nothing new
   reaches a friend at the remap's real time). Archiving a `from` member who is visible beyond only
   us is unticked by default, with the line "Friends who can see Wren will see Wren archived as soon
-  as you confirm." Passed handles are ordinary `member.set` ops (§4.4).
+  as you confirm." Passed handles are ordinary `member.set` ops (§4.4). A swap's members
+  (`Preview.swapped`) are kept by default and the sheet asks whether to archive them (D-525, §4.1).
 - **A partial remap of a subsystem** is scope `local` with `root` the subsystem member; its entries
   name members inside. When the group is shared (D-521), the preview adds "Also inside San Tiago"
   for each entry whose member another container holds.
@@ -1226,7 +1238,8 @@ At time `at`:
    reserves M alone. M has one subsystem group, while any number of members may contain G (a dual's
    halves share one, §5.4.1); a part may be in many subsystems and a subsystem may itself be a part. Unknown creation seq is tentative until the complete prefix arrives.
    Now expand surviving ends in stored end order, members sorted by id within each group/state,
-   retaining first occurrences; groups use active direct memberships, Contains excludes its own
+   retaining first occurrences; a group gives its direct members read through lineage (Current,
+   §4.4), then the active ones of those; Contains excludes its own
    `from`. Empty expanded ends make the row inactive but do not restart exclusivity selection:
    claims depend on rows, never on group contents, so adding or removing a group member never
    changes which row holds an endpoint (the set-aside row shows in Advanced, and a remap that
@@ -2746,7 +2759,7 @@ presence, locks, mixed following and batch-clash cases to that same bench. Measu
 queries after a switch, not 400 account resolves. Full cold resolve ≤ 10 ms, warm presence-only
 resolve ≤ 2 ms, warm may_speak ≤ 0.2 ms, wasm ≤ 3× native. These targets do not replace SPEC §9:
 server ingestion ≥ 2000 ops/s, local send ≤ 50 ms, cross-device switch ≤ 1 s p95, widget ≤ 150 ms,
-member search ≤ 16 ms, opening script ≤ 300 KB gz and async wasm ≤ 500 KB gz. Include ledger and
+member search ≤ 16 ms, opening script ≤ 300 KB gz and async wasm ≤ 560 KB gz (D-524). Include ledger and
 release-journal updates in the end-to-end measurements. Prefix replay uses checkpoints indexed
 by seq and per-device high watermarks; history corrections may rebuild affected suffixes, while
 normal hot paths may not refold the account per channel. If a required budget fails, optimize

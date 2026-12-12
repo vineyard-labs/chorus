@@ -1,0 +1,524 @@
+{
+  "description": "§4.11 a date in the past, before another remap: each switch reads as history will show it (Record, at its own time, seen now), one row per member and heirs. ember reads as kai from 10; the preview maps wren onto ember from 1, seen at 20.",
+  "cases": [
+    {
+      "name": "a switch after the later remap names its heir, not the one this remap names",
+      "why": "§4.2: the switch at 12 reads wren → ember (1) → kai (10)",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai"
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": true,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            }
+          ],
+          "lineage": {
+            "remaps": [
+              {
+                "id": "r0",
+                "effective_at": 10,
+                "scope": "partial",
+                "entries": [
+                  {
+                    "id": "e0",
+                    "from": [
+                      "ember"
+                    ],
+                    "to": [
+                      "kai"
+                    ],
+                    "mode": "replaced",
+                    "past": "heirs",
+                    "counts": "merged",
+                    "handles": "keep"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "at": 20,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {},
+        "inputs": {
+          "switches": {
+            "wren": [
+              12
+            ]
+          }
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 1,
+          "scope": "partial",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "wren"
+              ],
+              "to": [
+                "ember"
+              ],
+              "mode": "replaced",
+              "past": "heirs",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "wren"
+            ],
+            "to": [
+              "ember"
+            ],
+            "mode": "replaced",
+            "past": "heirs",
+            "past_default": "heirs",
+            "archive": [
+              {
+                "member": "wren",
+                "ticked": false,
+                "beyond_us": true
+              }
+            ],
+            "create": []
+          }
+        ],
+        "swapped": [],
+        "gains": [
+          {
+            "heir": "kai",
+            "what": "relation",
+            "id": "r-pal",
+            "via": "wren"
+          }
+        ],
+        "losses": [
+          {
+            "member": "wren",
+            "what": "relation",
+            "id": "r-pal"
+          }
+        ],
+        "dangling": [],
+        "converging": [],
+        "handles": [],
+        "conflicts": [
+          {
+            "kind": "overlap",
+            "remap": "r0",
+            "members": [
+              "ember"
+            ]
+          }
+        ],
+        "bounded": null,
+        "fronting": [
+          "wren"
+        ],
+        "past_switches": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "heirs": [
+              "kai"
+            ],
+            "count": 1,
+            "first": 12,
+            "last": 12
+          }
+        ],
+        "export_first": true
+      }
+    },
+    {
+      "name": "switches on both sides of the later remap read differently",
+      "why": "§4.2 past keep on the later remap: the switches at 5 and 7 stay ember, 12 and 15 read kai",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai"
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": true,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            }
+          ],
+          "lineage": {
+            "remaps": [
+              {
+                "id": "r0",
+                "effective_at": 10,
+                "scope": "partial",
+                "entries": [
+                  {
+                    "id": "e0",
+                    "from": [
+                      "ember"
+                    ],
+                    "to": [
+                      "kai"
+                    ],
+                    "mode": "replaced",
+                    "past": "keep",
+                    "counts": "merged",
+                    "handles": "keep"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "at": 20,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {},
+        "inputs": {
+          "switches": {
+            "wren": [
+              12,
+              5,
+              15,
+              7
+            ]
+          }
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 1,
+          "scope": "partial",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "wren"
+              ],
+              "to": [
+                "ember"
+              ],
+              "mode": "replaced",
+              "past": "heirs",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "wren"
+            ],
+            "to": [
+              "ember"
+            ],
+            "mode": "replaced",
+            "past": "heirs",
+            "past_default": "heirs",
+            "archive": [
+              {
+                "member": "wren",
+                "ticked": false,
+                "beyond_us": true
+              }
+            ],
+            "create": []
+          }
+        ],
+        "swapped": [],
+        "gains": [
+          {
+            "heir": "kai",
+            "what": "relation",
+            "id": "r-pal",
+            "via": "wren"
+          }
+        ],
+        "losses": [
+          {
+            "member": "wren",
+            "what": "relation",
+            "id": "r-pal"
+          }
+        ],
+        "dangling": [],
+        "converging": [],
+        "handles": [],
+        "conflicts": [
+          {
+            "kind": "overlap",
+            "remap": "r0",
+            "members": [
+              "ember"
+            ]
+          }
+        ],
+        "bounded": null,
+        "fronting": [
+          "wren"
+        ],
+        "past_switches": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "heirs": [
+              "ember"
+            ],
+            "count": 2,
+            "first": 5,
+            "last": 7
+          },
+          {
+            "entry": "e1",
+            "member": "wren",
+            "heirs": [
+              "kai"
+            ],
+            "count": 2,
+            "first": 12,
+            "last": 15
+          }
+        ],
+        "export_first": true
+      }
+    }
+  ]
+}
