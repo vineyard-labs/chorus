@@ -548,37 +548,39 @@ fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row]) -> Hidden {
         let b = b.row;
         b.priority.cmp(&a.priority).then_with(|| a.type_id.cmp(&b.type_id)).then_with(|| a.id.cmp(&b.id))
     });
+    // Union by the first (highest-priority) row, with path compression.
+    // A late bridge joins both earlier groups without scanning every row pair.
+    fn root(parents: &mut [usize], mut index: usize) -> usize {
+        while parents[index] != index {
+            parents[index] = parents[parents[index]];
+            index = parents[index];
+        }
+        index
+    }
+    let mut parents: Vec<_> = (0..rules.len()).collect();
+    let mut seen = BTreeMap::new();
+    for (index, rule) in rules.iter().enumerate().filter(|(_, r)| r.dual) {
+        for id in &rule.group.members {
+            if let Some(other) = seen.insert(id.as_str(), index) {
+                let a = root(&mut parents, index);
+                let b = root(&mut parents, other);
+                parents[a.max(b)] = a.min(b);
+            }
+        }
+    }
     for index in 0..rules.len() {
-        let (leader, rest) = rules[index..].split_first_mut().unwrap();
-        if !leader.dual || leader.group.members.is_empty() {
+        let first = root(&mut parents, index);
+        if first == index {
             continue;
         }
-        let mut connected = leader.group.members.clone();
-        loop {
-            let before = connected.len();
-            for r in rest.iter().filter(|r| r.dual) {
-                if r.group.members.iter().any(|id| connected.contains(id)) {
-                    for id in &r.group.members {
-                        if !connected.contains(id) {
-                            connected.push(id.clone())
-                        }
-                    }
-                }
-            }
-            if before == connected.len() {
-                break;
-            }
-        }
-        for r in rest.iter_mut().filter(|r| r.dual) {
-            if !r.group.members.iter().any(|id| connected.contains(id)) {
-                continue;
-            }
-            leader.group.rows.append(&mut r.group.rows);
-            leader.siblings.append(&mut r.siblings);
-            for id in r.group.members.drain(..) {
-                if !leader.group.members.contains(&id) {
-                    leader.group.members.push(id)
-                }
+        let (before, rest) = rules.split_at_mut(index);
+        let leader = &mut before[first];
+        let r = &mut rest[0];
+        leader.group.rows.append(&mut r.group.rows);
+        leader.siblings.append(&mut r.siblings);
+        for id in r.group.members.drain(..) {
+            if !leader.group.members.contains(&id) {
+                leader.group.members.push(id)
             }
         }
     }
@@ -656,6 +658,13 @@ fn edges(cfg: &Config, at: i64, rows: &[Row]) -> Graph {
     // template is reciprocal, but a row can be written for one, and a one-way row must grant
     // nothing (it used to grant its forward effects, which widened an audience with `see_messages`).
     for row in rows {
+        // Avoid expanding a display-only row again for a graph it cannot affect.
+        if row.effects.inseparable != Some(true)
+            && row.effects.present.is_none()
+            && DIRECT_EFFECTS.iter().all(|e| row.effects.of(*e).is_none())
+        {
+            continue;
+        }
         let expanded = expand_ends(cfg, row, at);
         // §5.3: "Empty expanded ends make the row inactive but do not restart exclusivity
         // selection." The row grants nothing — no direct effect, no `present` — while the claim it
@@ -892,11 +901,12 @@ fn live_rows<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> Vec<Row> {
     let links = containment_links(cfg);
     let by_member: BTreeMap<&str, &Link> = sort::map(links.iter().map(|l| (l.member.as_str(), l)));
     let mut out: Vec<Row> = Vec::new();
+    let mut acting_by_type = BTreeMap::new();
     let mut relations: Vec<&Relation> = cfg.relations.iter().collect();
     sort::by(&mut relations, |a, b| a.id.cmp(&b.id));
     for r in relations {
         let Some(ty) = cfg.types.get(&r.type_id).filter(|t| !t.deleted) else { continue };
-        let mut r = r.clone();
+        let mut r = std::borrow::Cow::Borrowed(r);
         // Where the pref is newer than this row's own link controls it replaces this row's `to`
         // group: the row is the materialized fallback of that pref (§3.6). The pref's write is also
         // newer than an older tombstone, so it restores the link the tombstone took away.
@@ -905,7 +915,8 @@ fn live_rows<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> Vec<Row> {
         {
             match &link.group {
                 Some(group) => {
-                    replace_group(&mut r, group);
+                    let r = r.to_mut();
+                    replace_group(r, group);
                     r.deleted = false;
                 }
                 None => continue, // an unlink: no link while the pref says so
@@ -922,19 +933,25 @@ fn live_rows<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> Vec<Row> {
         }
         // §5.3 step 1: a row whose ends, after lineage, name fewer than two distinct keys is
         // degenerate — inactive, and it claims nothing in step 2.
-        let mut keys: BTreeSet<(EndKind, String)> = BTreeSet::new();
-        for (kind, ids) in end_keys(cfg, &r.ends, at) {
-            for id in ids {
-                keys.insert((kind, id));
-            }
-        }
-        if keys.len() < 2 {
+        // Without remaps the stored keys are already current. Otherwise
+        // two distinct keys suffice, including when one end has two heirs.
+        let distinct = if cfg.lineage.remaps.is_empty() {
+            r.ends.first().is_some_and(|a| r.ends[1..].iter().any(|b| a.kind != b.kind || a.id != b.id))
+        } else {
+            let mut keys = end_keys(cfg, &r.ends, at)
+                .into_iter()
+                .flat_map(|(kind, ids)| ids.into_iter().map(move |id| (kind, id)));
+            keys.next().is_some_and(|first| keys.any(|key| key != first))
+        };
+        if !distinct {
             continue;
         }
-        let mut effects = r.effects.merged_over(&ty.effects);
-        if !(cfg!(test) && FULL_GRAPH) && super::acting(ty, &cfg.account_id) == super::Acting::Display {
-            effects = Effects { one_shown: effects.one_shown, ..Effects::default() };
-        }
+        let acting = *acting_by_type.entry(ty.id.as_str()).or_insert_with(|| super::acting(ty, &cfg.account_id));
+        let effects = if !(cfg!(test) && FULL_GRAPH) && acting == super::Acting::Display {
+            Effects { one_shown: r.effects.merged_one_shown(&ty.effects), ..Effects::default() }
+        } else {
+            r.effects.merged_over(&ty.effects)
+        };
         out.push(Row {
             id: r.id.clone(),
             type_id: r.type_id.clone(),
@@ -1068,6 +1085,9 @@ struct Link {
 /// a pref naming any other group is no link at all; an explicit row expands whatever live group
 /// its `to` end names (§5.3 step 3).
 fn containment_links(cfg: &Config) -> Vec<Link> {
+    if cfg.prefs.member_subsystem.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     // Only the stable legacy link competes with the pref (§3.6): an additional row of any type is
     // an ordinary row, even a member to group row of the Contains type at another id.
@@ -1181,8 +1201,10 @@ fn expand_ends(cfg: &Config, row: &Row, at: i64) -> Vec<(EndRole, Vec<String>)> 
         }
         // Only repeats inside one end are dropped: a member named by two ends of the row keeps
         // both roles, so the answer never depends on the order the ends are stored in.
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        ids.retain(|id| seen.insert(id.clone()));
+        if ids.len() > 1 {
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            ids.retain(|id| seen.insert(id.clone()));
+        }
         out.push((end.role, ids));
     }
     out

@@ -561,13 +561,18 @@ impl Effects {
         }
     }
 
+    fn merged_one_shown(&self, ty: &Effects) -> Option<OneShown> {
+        self.one_shown.clone().or_else(|| ty.one_shown.clone())
+    }
+
     /// This set's value for `effect` with every absent field taken from the type's defaults.
     pub fn merged_over(&self, ty: &Effects) -> Effects {
+        let one_shown = self.merged_one_shown(ty);
         Effects {
             see: self.see.or(ty.see),
             act: self.act.or(ty.act),
             inseparable: self.inseparable.or(ty.inseparable),
-            one_shown: self.one_shown.clone().or_else(|| ty.one_shown.clone()),
+            one_shown,
             side: self.side.or(ty.side),
             shown: self.shown.or(ty.shown),
             present: self.present.clone().or_else(|| ty.present.clone()),
