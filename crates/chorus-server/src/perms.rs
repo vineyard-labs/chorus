@@ -450,6 +450,9 @@ mod denial {
         }
         live {
             // ── live-only: a rule §2.2 skips in a restore replay ──
+            // A device below its account's identity level (IDENTITY §11.2, D-185): G1, every push but
+            // `accounts::below_level_may_push`'s. Asked with `SealGate`, which wins.
+            LevelGate,
             // A payload id that disagrees with the op's subject (D-123): G0, but not asked in a replay.
             SubjectMismatch,
             // A person's self profile must stay active (D-003): not asked in a replay, as in the reference.

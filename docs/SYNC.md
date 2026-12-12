@@ -806,6 +806,16 @@ may read, and an account resumed later gets its queued writes accepted on the ne
 answer `403 suspended`, uploads `403 suspended`, and a new sign-in `403 suspended`; exporting stays
 possible (D-167: read and export, no writes).
 
+**After an update (`upgrade_required`, IDENTITY §11.2, D-185, D-528).** A `welcome` without
+`read_only` says this device states everything its account needs. The engine then drops the refusals
+whose code is `upgrade_required`, and only those, puts their ops back in the outbox in `(HLC, id)`
+order, and sends them as they were written (`ClientStore::relist_upgraded`): the ids, payloads,
+times and `seen_seq` are the stored rows', so one that landed after all is answered as a duplicate.
+It is saved with the metadata, like any refusal. It reads saved refusals as well as the
+session's own, an older build's included. Under any `read_only` value nothing is dropped. Tests:
+`chorus-core/tests/upgrade_recovery.rs` (web and Android run the same cases) and the server's
+`version_gate::what_an_outdated_device_wrote_lands_once_after_it_updates`.
+
 **A dependent across batches (`unknown_parent`).** When the parent is not in the same batch, the
 device decides from what it knows of the op that creates the entity (`ClientStore::parent_state`):
 its own creating op still unconfirmed (held by slow mode, waiting for an upload, offline, or being

@@ -495,7 +495,7 @@ pub(super) fn publish(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &
     }
     // The version gate, under the same writer hold as the enqueue: these pages were filtered by the
     // answer of the hello (or the pull), and a root may have been applied since.
-    if !c.gated && crate::accounts::below_gate(conn, &c.account, &c.caps)? {
+    if !c.gated && crate::accounts::gate_of(conn, &c.account, &c.caps)? == crate::accounts::Gate::Seal {
         return Ok(Fate::BelowGate);
     }
     match &c.only {

@@ -123,7 +123,10 @@ async function send(upload: BlobUpload, dev: DeviceRecord): Promise<void> {
   }
 }
 
-export async function flushUploads(dev: DeviceRecord | null): Promise<void> {
+/** Send what waits. `mayWrite`: the server has just welcomed this device without `read_only`, so a
+ * file it refused only because this browser's Chorus was out of date goes by itself, as the core
+ * sends again what was written then (IDENTITY §11.2). Other refusals wait for the person's Retry. */
+export async function flushUploads(dev: DeviceRecord | null, mayWrite = false): Promise<void> {
   latestDevice = dev;
   if (!dev || running) return;
   if (retry) clearTimeout(retry);
@@ -132,7 +135,11 @@ export async function flushUploads(dev: DeviceRecord | null): Promise<void> {
   const fence = onBehalf('upload', { account: dev.account_id });
   try {
     for (const upload of await pendingBlobs()) {
-      if (upload.account_id !== dev.account_id || upload.blocked) continue;
+      if (upload.account_id !== dev.account_id) continue;
+      if (upload.blocked) {
+        if (!mayWrite || upload.blocked.code !== 'upgrade_required') continue;
+        await retryBlob(upload.hash, fence);
+      }
       try {
         await send(upload, dev);
       } catch (error) {
