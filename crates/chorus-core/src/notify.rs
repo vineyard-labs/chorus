@@ -493,56 +493,64 @@ pub fn view_layers(front: &[crate::front_system::Presence], a: &Audience) -> Vec
     out
 }
 
-/// D-531: who a follower may be shown without a real switch. `known` is who was planned at the
-/// last one (or, with nothing waiting, who they see); `placed` is who this very op put there.
-/// Everyone else in `front` waits for the next switch, however the rules changed meanwhile.
-/// Someone is one anonymous presence per layer, never a count or a way to recover a name.
-pub fn narrow_pending(
+/// D-531: a waiting view as the rules are now. It only takes away: an entry goes, or a name
+/// becomes "someone"; nobody comes in and no name comes back.
+pub fn narrow<'a>(planned: impl IntoIterator<Item = &'a Seen>, a: &Audience) -> Vec<Seen> {
+    let c = a.ceiling;
+    let mut out: Vec<Seen> = Vec::new();
+    if !c.switch_notifications && !c.share_current_front {
+        return out;
+    }
+    for e in planned.into_iter().filter(|e| c.allows_layer(e.level())) {
+        let named = match e {
+            Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => a.member_rules(subject_id).visible,
+            Seen::Subject { .. } => true,
+            Seen::Someone { .. } => false,
+        };
+        if named {
+            out.push(e.clone());
+        } else if c.hidden_subjects == HiddenSubjects::Someone {
+            out.push(Seen::Someone { level: e.level().into() });
+        }
+    }
+    crate::sort::ord(&mut out);
+    out.dedup();
+    out
+}
+
+/// D-531: the view to plan after a change: whoever of `known` (who the follower was to have last)
+/// is still in `front`, whatever the rules say of them today ([`narrow`] does that when it is
+/// shown), and `placed`, whom this very change may bring in, as the rules allow now. An unnamed
+/// someone stays while anyone else unnamed is in that layer.
+pub fn plan(
     known: &[Seen],
     placed: &[crate::front_system::Presence],
     front: &[crate::front_system::Presence],
     a: &Audience,
 ) -> Vec<Seen> {
-    let arrived = view_layers(placed, a);
-    let mut kept = Vec::new();
-    for entry in view_layers(front, a) {
-        let level = entry.level();
-        let generic = Seen::Someone { level: level.into() };
-        if arrived.contains(&entry) || known.iter().any(|k| k.same_place(&entry)) {
-            kept.push(entry);
-            continue;
-        }
-        let blur = match &entry {
-            Seen::Subject { subject_type: SubjectType::Member, .. } => known.contains(&generic),
-            Seen::Someone { .. } => known.iter().any(|was| {
-                matches!(was, Seen::Subject { subject_type: SubjectType::Member, subject_id, level: l, .. }
-                    if l == level && !a.member_rules(subject_id).visible && front.iter().any(|e| was.is_at(e)))
-            }),
-            _ => false,
+    let mut view: Vec<Seen> = front
+        .iter()
+        .filter(|e| known.iter().any(|k| k.is_at(e)))
+        .map(|e| Seen::Subject {
+            subject_type: e.subject_type,
+            subject_id: e.subject_id.clone(),
+            level: e.layer_id.clone(),
+            is_primary: e.is_primary,
+        })
+        .collect();
+    let new: Vec<_> = placed.iter().filter(|e| !view.iter().any(|v| v.is_at(e))).cloned().collect();
+    view.extend(view_layers(&new, a));
+    for k in known.iter().filter(|k| matches!(k, Seen::Someone { .. })) {
+        let unnamed = |e: &crate::front_system::Presence| {
+            e.subject_type == SubjectType::Member && e.layer_id == k.level() && !view.iter().any(|v| v.is_at(e))
         };
-        if blur {
-            kept.push(generic);
+        if front.iter().any(unnamed) {
+            view.push(k.clone());
         }
     }
-    crate::sort::ord(&mut kept);
-    kept.dedup();
-    kept
-}
-
-/// The part of `known` still in `front`, whatever the rules say now: someone who left is not
-/// brought back by a later edit. An unnamed someone stays while anyone unnamed is in that layer.
-pub fn still_in_front(known: &[Seen], front: &[crate::front_system::Presence]) -> Vec<Seen> {
-    let named = |e: &crate::front_system::Presence| known.iter().any(|k| k.is_at(e));
-    known
-        .iter()
-        .filter(|k| match k {
-            Seen::Subject { .. } => front.iter().any(|e| k.is_at(e)),
-            Seen::Someone { level } => {
-                front.iter().any(|e| e.subject_type == SubjectType::Member && e.layer_id == *level && !named(e))
-            }
-        })
-        .cloned()
-        .collect()
+    crate::sort::ord(&mut view);
+    view.dedup();
+    view
 }
 
 /// §7.1 (D-267): one front as a follower sees it, layer by layer, stored beside the flat list. Each
@@ -1076,21 +1084,26 @@ mod tests {
                 vec![named(&Presence { is_primary: true, ..kai.clone() })],
             ),
         ] {
-            assert_eq!(narrow_pending(&old, &[], &front, &a), expected);
+            assert_eq!(narrow(&plan(&old, &[], &front, &a), &a), expected);
         }
         for kind in [Member, Group, State] {
             let e = person(kind, "kai", "custom");
-            assert_eq!(narrow_pending(&[named(&e)], &[], std::slice::from_ref(&e), &a), [named(&e)]);
-            assert!(narrow_pending(&[], &[], std::slice::from_ref(&e), &a).is_empty());
+            assert_eq!(plan(&[named(&e)], &[], std::slice::from_ref(&e), &a), [named(&e)]);
+            assert!(plan(&[], &[], std::slice::from_ref(&e), &a).is_empty());
             // who the op itself put there comes in, alone
             let front = [e.clone(), person(Member, "other", "custom")];
-            assert_eq!(narrow_pending(&[], std::slice::from_ref(&e), &front, &a), [named(&e)]);
+            assert_eq!(plan(&[], std::slice::from_ref(&e), &front, &a), [named(&e)]);
         }
         let (kai, june) = (person(Member, "kai", "front"), person(Member, "june", "front"));
         let someone = Seen::Someone { level: "front".into() };
         let planned = [named(&kai), someone.clone()];
-        assert_eq!(still_in_front(&planned, std::slice::from_ref(&kai)), [named(&kai)]);
-        assert_eq!(still_in_front(&planned, &[june]), [someone]);
+        assert_eq!(plan(&planned, &[], std::slice::from_ref(&kai), &a), [named(&kai)]);
+        assert_eq!(plan(&planned, &[], std::slice::from_ref(&june), &a), [someone]);
+        // a switch names June: "someone" was her, and goes
+        assert_eq!(plan(&planned, std::slice::from_ref(&june), std::slice::from_ref(&june), &a), [named(&june)]);
+        // hidden while planned: kept in the plan, not in what is shown
+        let hidden = person(Member, "hidden", "front");
+        assert_eq!(plan(&[named(&hidden)], &[], std::slice::from_ref(&hidden), &a), [named(&hidden)]);
     }
 
     #[test]

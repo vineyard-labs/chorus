@@ -93,24 +93,15 @@ const RULES: &[Rule] = &[
         fn_allow: &[],
     },
     Rule {
-        name: "D-531: pending policy comparisons stay inside the notifier",
+        name: "D-531: what of a waiting reveal a follower may see now is answered in the notifier only",
         patterns: &[
-            MatchKind::CodeWord("policy_fingerprint"),
-            MatchKind::CodePath("notify::narrow_pending"),
-            MatchKind::CodePath("notify::still_in_front"),
+            MatchKind::FnDef("seen_now"),
+            MatchKind::CodePath("notify::narrow"),
+            MatchKind::CodePath("notify::plan"),
         ],
         allow: &[AllowEntry {
             file: "crates/chorus-server/src/notifier.rs",
-            reason: "private switch queue payload and policy replan",
-        }],
-        fn_allow: &[],
-    },
-    Rule {
-        name: "D-531: only core narrows a pending view",
-        patterns: &[MatchKind::FnDef("narrow_pending")],
-        allow: &[AllowEntry {
-            file: "crates/chorus-core/src/notify.rs",
-            reason: "the intersection of old and permitted entries",
+            reason: "Sharing::seen_now, the one judgement of a waiting row",
         }],
         fn_allow: &[],
     },

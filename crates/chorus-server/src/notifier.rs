@@ -20,7 +20,7 @@ use chorus_core::front_projection::Current;
 use chorus_core::front_system::Presence;
 use chorus_core::member_state::{self, Shared};
 use chorus_core::notify::{
-    self, Audience, Ceiling, Diff, Draws, MemberPolicy, Pending, Precision, Prefs, Route, RouteIn, ScheduleIn, Seen,
+    self, Audience, Ceiling, Draws, MemberPolicy, Pending, Precision, Prefs, Route, RouteIn, ScheduleIn, Seen,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -60,11 +60,12 @@ type States = BTreeMap<String, Shared>;
 /// - `held` → `delivered`; `digest` → `delivered` (as the summary, or folded into it:
 ///   `cancelled_at` + `collapsed_into`).
 ///
-/// A row can also be cancelled (`cancelled_at`) in any undelivered state: superseded, a policy
-/// change re-planning it (D-115), the follow ending or a grant being revoked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A row can also be cancelled (`cancelled_at`) in any undelivered state: replaced by a
+/// newer switch, undone, the follow ending or a grant being revoked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum QueueState {
+    #[default]
     Pending,
     Held,
     Digest,
@@ -75,12 +76,15 @@ enum QueueState {
 /// SQL for "this switch row is still pending" (`QueueState::Pending` in the payload).
 const PENDING_SQL: &str = "json_extract(payload, '$.state') = 'pending'";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Queued {
     target_account_id: String,
     follow_id: String,
+    /// Who this reveal was planned to show. What of it is shown is judged when it is due
+    /// ([`Sharing::seen_now`]); from then on, who it did show.
     view: Vec<Seen>,
     names: Names,
+    /// The alert, worked out when the row is revealed (as `diff_left`).
     diff_arrived: Vec<Seen>,
     diff_left: Vec<Seen>,
     occurred_at: i64,
@@ -107,35 +111,28 @@ struct Queued {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     state_only: bool,
     /// The earliest these states may show: settle + delay after the newest state difference was
-    /// accepted. A later reveal that carries the same states keeps it.
+    /// accepted (`states_at`). A later reveal that carries the same states keeps it.
     #[serde(default, skip_serializing_if = "is_zero")]
     states_due: i64,
-    /// D-531: local comparison only. Old pending rows have no fingerprint and replan once.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    policy_fingerprint: Option<String>,
-    #[serde(default)]
-    accepted_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     states_at: Option<i64>,
-    /// D-531, while pending: who this reveal was planned to show before any later sharing edit hid
-    /// them, less whoever left the front since. Edits narrow from here, so their order is nothing.
-    /// `diff_arrived` is the planned ping in the same way: what is still hidden drops at reveal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    planned: Option<Vec<Seen>>,
     /// D-531: which op this reveal comes from, hashed ([`cause_of`]), so that undoing it finds
-    /// what it replaced. Never the raw id: a cause may be on a front the follower can't see.
+    /// it. Never the raw id: a cause may be on a front the follower can't see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cause: Option<String>,
-    /// D-531: that op was undone.
+    /// D-531: what the follower knew, or was about to, when this was planned: what undoing it
+    /// gives back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    before: Vec<Seen>,
+    /// D-531: the event `before` comes from: the row it was queued behind (its id) or the reveal
+    /// shown then (its `revealed_at`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revealed_at: Option<i64>,
+    /// D-531: that op was undone, or the grant it was planned under ended.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     undone: bool,
-}
-
-impl Queued {
-    /// Who this row stands for: planned while it waits, shown once it was revealed.
-    fn knows(&self) -> &[Seen] {
-        self.planned.as_deref().unwrap_or(&self.view)
-    }
 }
 
 fn is_zero(v: &i64) -> bool {
@@ -197,6 +194,7 @@ fn granted_fronts(account: &str, current: Option<&Current>, ceiling: &Ceiling) -
     out
 }
 
+#[derive(Clone)]
 struct Latest {
     /// the legacy switch row, when this is one
     id: Option<String>,
@@ -324,35 +322,36 @@ pub(crate) fn names_for(conn: &Connection, account: &str, seen: &[&Seen]) -> any
     Ok(out)
 }
 
-/// The revealed view for (follower, target): `(view, states shown with it, displayed_since)`.
-fn revealed(
-    conn: &Connection,
-    follower: &str,
-    target: &str,
-    front: &str,
-) -> anyhow::Result<(Vec<Seen>, States, Option<i64>)> {
-    let row: Option<(String, Option<i64>)> = conn
+/// What a follower sees of one front.
+#[derive(Default)]
+struct Revealed {
+    view: Vec<Seen>,
+    states: States,
+    /// as they were shown
+    names: Names,
+    since: Option<i64>,
+    revealed_at: Option<i64>,
+}
+
+fn revealed(conn: &Connection, follower: &str, target: &str, front: &str) -> anyhow::Result<Revealed> {
+    let row: Option<(String, Option<i64>, i64)> = conn
         .query_row(
-            "SELECT entries, displayed_since FROM follower_front_view
+            "SELECT entries, displayed_since, revealed_at FROM follower_front_view
              WHERE follower_account_id = ?1 AND target_account_id = ?2 AND front_id = ?3",
             params![follower, target, front],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    Ok(match row {
-        Some((entries, since)) => {
-            let shown: Vec<Shown> = serde_json::from_str(&entries).unwrap_or_default();
-            let states = shown
-                .iter()
-                .filter_map(|s| match (&s.seen, &s.state) {
-                    (Seen::Subject { subject_id, .. }, Some(st)) => Some((subject_id.clone(), st.clone())),
-                    _ => None,
-                })
-                .collect();
-            (shown.into_iter().map(|s| s.seen).collect(), states, since)
+    let Some((entries, since, revealed_at)) = row else { return Ok(Revealed::default()) };
+    let mut out = Revealed { since, revealed_at: Some(revealed_at), ..Revealed::default() };
+    for s in serde_json::from_str::<Vec<Shown>>(&entries).unwrap_or_default() {
+        if let Seen::Subject { subject_id, .. } = &s.seen {
+            out.names.insert(subject_id.clone(), (s.name, s.color, s.glyph));
+            out.states.extend(s.state.map(|st| (subject_id.clone(), st)));
         }
-        None => (Vec::new(), States::new(), None),
-    })
+        out.view.push(s.seen);
+    }
+    Ok(out)
 }
 
 /// The account's member states that may reach someone (D-138): parsed, with a non-private
@@ -510,48 +509,8 @@ fn states_in(all: &States, view: &[Seen]) -> States {
         .collect()
 }
 
-/// Pending (not yet revealed) rows for (follower, target), oldest first.
-fn pending(conn: &Connection, follower: &str, target: &str, front: &str) -> anyhow::Result<Vec<(String, i64, Queued)>> {
-    let mut st = conn.prepare_cached(&format!(
-        "SELECT id, due_at, payload FROM notification
-         WHERE recipient_account_id = ?1 AND kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL
-           AND json_extract(payload, '$.target_account_id') = ?2 AND {PENDING_SQL}
-           AND coalesce(json_extract(payload, '$.front_id'), '') = ?3
-         ORDER BY due_at, id"
-    ))?;
-    let rows = st.query_map(params![follower, target, front], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        let (id, due, payload) = r?;
-        if let Ok(q) = serde_json::from_str::<Queued>(&payload) {
-            out.push((id, due, q));
-        }
-    }
-    Ok(out)
-}
-
 fn draws() -> Draws {
     Draws { delay: rand::random(), extra: rand::random(), late: rand::random(), jitter: rand::random() }
-}
-
-/// Only rules bearing on this candidate. In particular another follower's override and the
-/// policy of a member omitted from this view cannot cause a fresh draw.
-fn fingerprint(a: &Audience, view: &[Seen], left: &[Seen]) -> anyhow::Result<String> {
-    use sha2::{Digest, Sha256};
-    let members: BTreeMap<_, _> = view
-        .iter()
-        .chain(left)
-        .filter_map(|e| match e {
-            Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => {
-                Some((subject_id, a.member_rules(subject_id)))
-            }
-            _ => None,
-        })
-        .collect();
-    let bytes = serde_json::to_vec(&(a.ceiling, a.follower_buckets, members))?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 fn cause_of(op_id: &str) -> String {
@@ -581,11 +540,70 @@ impl Before {
     }
 }
 
+/// What an account shares with its followers, whoever they are.
+struct Sharing {
+    account: String,
+    current: Option<Current>,
+    policies: BTreeMap<String, MemberPolicy>,
+    /// deleted or archived subjects: in no reveal, whatever else allows them
+    absent: BTreeSet<String>,
+}
+
+impl Sharing {
+    fn load(conn: &Connection, account: &str) -> anyhow::Result<Self> {
+        let mut st = conn.prepare_cached(
+            "SELECT id FROM member WHERE account_id = ?1 AND (deleted_at IS NOT NULL OR archived_at IS NOT NULL)
+             UNION ALL SELECT id FROM member_group WHERE account_id = ?1 AND deleted_at IS NOT NULL
+             UNION ALL SELECT id FROM custom_state WHERE account_id = ?1 AND deleted_at IS NOT NULL",
+        )?;
+        let absent = st.query_map([account], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let current = crate::fronts::current(conn, account)?;
+        Ok(Sharing { account: account.into(), current, policies: policies(conn, account)?, absent })
+    }
+
+    fn presence(&self, conn: &Connection, front: &str) -> anyhow::Result<Vec<Presence>> {
+        let mut p = front_presence(conn, &self.account, self.current.as_ref(), front)?;
+        p.retain(|e| !self.absent.contains(&e.subject_id));
+        Ok(p)
+    }
+
+    fn audience<'b>(&'b self, ceiling: &'b Ceiling, buckets: &'b BTreeSet<String>) -> Audience<'b> {
+        Audience { ceiling, follower_buckets: buckets, policies: &self.policies }
+    }
+
+    fn narrow(&self, view: &[Seen], a: &Audience) -> Vec<Seen> {
+        let here = |s: &&Seen| !matches!(s, Seen::Subject { subject_id, .. } if self.absent.contains(subject_id));
+        notify::narrow(view.iter().filter(here), a)
+    }
+
+    /// **What of a waiting row this follower may see now** (D-531), the one answer: the sharing
+    /// rules, deleted and archived members, and each state's audience (`live`, see
+    /// [`StateCtx::visible`]) as they are at this moment. It only takes away from what was planned.
+    /// A state the follower already sees (`shown`) says nothing new: it goes when its own change
+    /// is due, not sooner.
+    fn seen_now(&self, q: &Queued, a: &Audience, live: &States, shown: &States) -> (Vec<Seen>, States) {
+        let mut states = q.states.clone();
+        states.retain(|member, s| {
+            if shown.get(member) == Some(s) {
+                return true;
+            }
+            // the same one still, less a tag that was deleted; a new one waits for its own delay
+            let same = |now: &&Shared| now.note == s.note && now.tags.iter().all(|t| s.tags.contains(t));
+            live.get(member).filter(same).map(|now| s.tags.clone_from(&now.tags)).is_some()
+        });
+        let view = self.narrow(&q.view, a);
+        (view.clone(), states_in(&states, &view))
+    }
+}
+
 enum Trigger<'a> {
     Front(&'a chorus_core::op::Op, &'a Before),
     LateParent(&'a str),
     Policy,
-    States,
+    /// `set`: a state was written; otherwise only who may see one changed.
+    States {
+        set: bool,
+    },
 }
 
 /// What a trigger may do to one front as one follower sees it. **The rule of D-531, and its one
@@ -593,18 +611,19 @@ enum Trigger<'a> {
 /// waits, appears only through a real switch on that front and from that switch's time, or when
 /// the op itself puts them there (then they alone). Everything else only narrows.
 enum How {
-    /// A switch, add or remove that reached this front: the whole view, as the rules are now.
+    /// A switch, add or remove that reached this front: everyone the rules allow now.
     Switch(Latest),
-    /// Another op put these in the front (a move to another layer, following another front).
+    /// Another op put these in the front, or took some out (a move to another layer, following
+    /// another front).
     Placed(Vec<Presence>, Latest),
     /// A correction of the past, or a removal.
     Narrow,
-    /// An undo, or a redo, of the op with this cause.
-    Undo { cause: String, redo: bool },
-    /// The sharing rules changed: nobody comes or goes while nothing waits.
-    Policy,
-    /// Nothing happened here: only the states may differ.
-    States,
+    /// An undo of the op with this id.
+    Undo(String),
+    /// That op after all.
+    Redo(String),
+    /// Nobody comes or goes: the sharing rules or only a state changed.
+    Same,
 }
 
 /// [`How`] for `front`, whose people went from `was` to `is`.
@@ -621,8 +640,7 @@ fn how(
         was.iter().any(|w| w.subject_type == e.subject_type && w.subject_id == e.subject_id && w.layer_id == e.layer_id)
     };
     let (op, was) = match trigger {
-        Trigger::Policy => return Ok(How::Policy),
-        Trigger::States => return Ok(How::States),
+        Trigger::Policy | Trigger::States { .. } => return Ok(How::Same),
         Trigger::LateParent(id) => {
             let placed = is.iter().filter(|e| e.subject_id == *id).cloned().collect();
             let at = Latest { id: None, occurred_at: now, tz_offset_min: 0, notify: Notify::Default };
@@ -630,16 +648,12 @@ fn how(
         }
         Trigger::Front(op, before) => (*op, before.pool(conn, account, front)?),
     };
-    let Some(event) = Event::from_op(account, op).ok().flatten() else { return Ok(How::States) };
+    let Some(event) = Event::from_op(account, op).ok().flatten() else { return Ok(How::Same) };
     let changed = was != is;
     let direct = event.front_id == if front.is_empty() { account } else { front };
     let notify = match &event.action {
-        Action::Change(Change::Retract { target_op_id }) => {
-            return Ok(How::Undo { cause: cause_of(target_op_id), redo: false });
-        }
-        Action::Change(Change::Unretract { target_op_id }) => {
-            return Ok(How::Undo { cause: cause_of(target_op_id), redo: true });
-        }
+        Action::Change(Change::Retract { target_op_id }) => return Ok(How::Undo(target_op_id.clone())),
+        Action::Change(Change::Unretract { target_op_id }) => return Ok(How::Redo(target_op_id.clone())),
         Action::Change(Change::Amend { .. }) => None,
         Action::Change(_) if event.history_only => None,
         Action::Change(Change::Switch { notify, .. } | Change::Add { notify, .. } | Change::Remove { notify, .. }) => {
@@ -649,14 +663,14 @@ fn how(
     };
     let real = matches!(notify, Some((true, _)));
     if !changed && !(real && direct) {
-        return Ok(How::States);
+        return Ok(How::Same);
     }
     let Some((_, notify)) = notify else { return Ok(How::Narrow) };
     // told later than it happened, and sharing was edited in between: who is visible now may not
     // have been then, so it counts from now
     let late = event.occurred_at < now && edited_since(conn, account, event.occurred_at)?;
     if late && !changed {
-        return Ok(How::States); // the past was filled in; who is here now didn't change
+        return Ok(How::Same); // the past was filled in; who is here now didn't change
     }
     let at = Latest {
         // No raw cause crosses the follower boundary, even when Body follows a private front.
@@ -694,82 +708,125 @@ fn edited_since(conn: &Connection, account: &str, at: i64) -> anyhow::Result<boo
     Ok(false)
 }
 
-/// An op was undone (or redone, `redo`): mark its reveals, and say who the follower knew without
-/// it: the newest reveal still standing, and the last one from before it. A reveal it replaced
-/// before either was seen comes back exactly as it was (id, due time, draws, ping). `None`: it
-/// never told this follower anything.
+/// A queued row and what it was when read.
+struct Row {
+    id: String,
+    due: i64,
+    /// when the server accepted what it tells: the row was made then
+    accepted_at: i64,
+    q: Queued,
+    /// the payload as stored; `None`: not yet
+    stored: Option<String>,
+}
+
+/// SQL for "a row of this follow (?1 = follower, ?2 = follow) on this front (?3)".
+const OF_FRONT_SQL: &str = "recipient_account_id = ?1 AND kind = 'switch'
+    AND json_extract(payload, '$.follow_id') = ?2 AND coalesce(json_extract(payload, '$.front_id'), '') = ?3";
+
+/// Pending (not yet revealed) rows of this follow on `front`, oldest first.
+fn pending(conn: &Connection, f: &Follow, front: &str) -> anyhow::Result<Vec<Row>> {
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT id, due_at, created_at, payload FROM notification
+         WHERE delivered_at IS NULL AND cancelled_at IS NULL AND {OF_FRONT_SQL} AND {PENDING_SQL}
+         ORDER BY due_at, id"
+    ))?;
+    let rows = st.query_map(params![f.follower, f.id, front], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (id, due, accepted_at, payload) = r?;
+        if let Ok(q) = serde_json::from_str::<Queued>(&payload) {
+            let stored = Some(serde_json::to_string(&q)?);
+            out.push(Row { id, due, accepted_at, q, stored });
+        }
+    }
+    Ok(out)
+}
+
+/// What `op` told this follower about `front`: `(id, which row replaced it, still waiting)`.
+/// `undone` picks a telling that was undone, for a redo.
+fn told(
+    conn: &Connection,
+    f: &Follow,
+    front: &str,
+    op: &str,
+    undone: bool,
+) -> anyhow::Result<Option<(Row, Option<String>, bool)>> {
+    let row = conn
+        .prepare_cached(&format!(
+            "SELECT id, due_at, created_at, payload, collapsed_into, delivered_at IS NULL AND cancelled_at IS NULL
+             FROM notification WHERE {OF_FRONT_SQL}
+               AND (json_extract(payload, '$.cause') = ?4 OR source_op_id = ?5)
+               AND coalesce(json_extract(payload, '$.undone'), 0) = ?6
+             ORDER BY rowid DESC LIMIT 1"
+        ))?
+        .query_row(params![f.follower, f.id, front, cause_of(op), op, undone], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get(4)?, r.get(5)?))
+        })
+        .optional()?;
+    let Some((id, due, accepted_at, payload, into, live)) = row else { return Ok(None) };
+    let q: Queued = serde_json::from_str(&payload)?;
+    let live = live && q.state == QueueState::Pending;
+    Ok(Some((Row { id, due, accepted_at, q, stored: Some(payload) }, into, live)))
+}
+
+/// Where a row stands in line: when it is due, and its id.
+type Place = (i64, String);
+
+/// Take `op`'s row out of the chain of what this follower was told: what came after it now follows
+/// what came before it. A row it had replaced, with nothing since, waits again exactly as it was
+/// (id, due time, draws, alert). Otherwise: who the follower knew before it, and the place in line
+/// after which they belong.
 fn undo(
     conn: &Connection,
-    follower: &str,
-    target: &str,
+    f: &Follow,
     front: &str,
-    cause: &str,
-    redo: bool,
+    op: &str,
     now: i64,
-) -> anyhow::Result<Option<Vec<Seen>>> {
-    let mut st = conn.prepare_cached(
-        "SELECT id, payload, delivered_at IS NULL AND cancelled_at IS NULL, collapsed_into FROM notification
-         WHERE recipient_account_id = ?1 AND kind = 'switch'
-           AND json_extract(payload, '$.target_account_id') = ?2
-           AND coalesce(json_extract(payload, '$.front_id'), '') = ?3
-         ORDER BY rowid DESC",
+) -> anyhow::Result<(Vec<Seen>, Option<Place>)> {
+    let Some((r, into, live)) = told(conn, f, front, op, false)? else { return Ok(Default::default()) };
+    conn.execute(
+        &format!(
+            "UPDATE notification SET payload = json_set(payload, '$.base', ?4, '$.before', json(?5))
+             WHERE {OF_FRONT_SQL} AND json_extract(payload, '$.base') IN (?6, ?7)"
+        ),
+        params![
+            f.follower,
+            f.id,
+            front,
+            r.q.base,
+            serde_json::to_string(&r.q.before)?,
+            r.id,
+            r.q.revealed_at.map(|at| at.to_string())
+        ],
     )?;
-    let mut rows = st.query(params![follower, target, front])?;
-    let mut mine: Vec<(String, bool)> = Vec::new();
-    let (mut found, mut seen, mut newer) = (false, false, None);
-    let mut older: Option<(String, Queued, bool, Option<String>)> = None;
-    while let Some(r) = rows.next()? {
-        let (id, payload, live, into): (String, String, bool, Option<String>) =
-            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-        let Ok(q) = serde_json::from_str::<Queued>(&payload) else { continue };
-        let Some(of) = q.cause.as_deref() else { continue }; // states only, or from before D-531
-        if of == cause {
-            (found, seen) = (true, seen || q.state != QueueState::Pending);
-            if redo && mine.is_empty() {
-                newer.get_or_insert(Vec::new()).extend(q.knows().to_vec());
-            }
-            mine.push((id, live && q.state == QueueState::Pending));
-            continue;
+    conn.execute(
+        "UPDATE notification SET payload = json_set(payload, '$.undone', json('true')),
+           cancelled_at = CASE WHEN ?2 THEN ?3 ELSE cancelled_at END WHERE id = ?1",
+        params![r.id, live, now],
+    )?;
+    let replaced = format!(
+        "collapsed_into = ?1 AND recipient_account_id = ?2 AND kind = 'switch' AND {PENDING_SQL}
+         AND coalesce(json_extract(payload, '$.undone'), 0) = 0"
+    );
+    if live {
+        let back = conn.execute(
+            &format!("UPDATE notification SET cancelled_at = NULL, collapsed_into = NULL WHERE {replaced}"),
+            params![r.id, f.follower],
+        )?;
+        if back > 0 {
+            return Ok(Default::default());
         }
-        if found && redo {
-            break;
-        }
-        if q.undone {
-            continue;
-        }
-        // it cancelled this one without a reveal of its own: back to what the follower knew
-        found |= into.as_deref() == Some(cause);
-        if found {
-            older = Some((id, q, live, into));
-            break;
-        }
-        if newer.is_none() {
-            newer = Some(q.knows().to_vec());
-        }
+        return Ok((r.q.before, Some((r.due, r.id))));
     }
-    drop(rows);
-    if !found {
-        return Ok(None);
-    }
-    for (id, pending) in mine {
+    if r.q.state == QueueState::Pending {
         conn.execute(
-            "UPDATE notification SET payload = json_set(payload, '$.undone', json(?2)),
-               cancelled_at = CASE WHEN ?3 THEN ?4 ELSE cancelled_at END WHERE id = ?1",
-            params![id, if redo { "false" } else { "true" }, pending && !redo, now],
+            &format!("UPDATE notification SET collapsed_into = ?3 WHERE {replaced}"),
+            params![r.id, f.follower, into],
         )?;
     }
-    if let Some((id, q, live, into)) = &older
-        && !seen
-        && newer.is_none()
-        && !live
-        && into.is_some()
-        && q.state == QueueState::Pending
-    {
-        conn.execute("UPDATE notification SET cancelled_at = NULL, collapsed_into = NULL WHERE id = ?1", [id])?;
-    }
-    let mut known = newer.unwrap_or_default();
-    known.extend(older.iter().flat_map(|(_, q, ..)| q.knows().to_vec()));
-    Ok(Some(known))
+    Ok((r.q.before, None))
 }
 
 /// Queue follower notifications after a `front.*` op of `account` (inside the ingest tx).
@@ -807,8 +864,8 @@ pub fn changes_policy(o: &chorus_core::op::Op) -> bool {
     }
 }
 
-/// D-529/D-531: compare each granted pair with its own queue, in reveal order. Only a
-/// changed plan replaces its sequence. With no pending switch only states can change.
+/// D-529/D-531: the sharing rules changed. What waits is judged again when it is due; here it can
+/// only be moved later (a longer delay). With nothing waiting only states can change.
 pub fn on_policy_change(conn: &Connection, account: &str, now: i64) -> anyhow::Result<()> {
     queue_front_change(conn, account, Trigger::Policy, now)
 }
@@ -818,30 +875,34 @@ fn queue_front_change(conn: &Connection, account: &str, trigger: Trigger<'_>, no
     if follows.is_empty() {
         return Ok(());
     }
-    let current = crate::fronts::current(conn, account)?;
-    let policies = policies(conn, account)?;
-    let groups = groups(conn, account)?;
+    let sharing = Sharing::load(conn, account)?;
     let cause = match trigger {
         Trigger::Front(op, _) => Some(cause_of(&op.id)),
         _ => None,
     };
-    let mut states = StateCtx::load(conn, account, current.as_ref())?;
+    // only these can take a front away from a follower
+    let grants =
+        matches!(trigger, Trigger::Policy) || matches!(trigger, Trigger::Front(o, _) if o.kind == "front.define");
+    let mut states = StateCtx::load(conn, account, sharing.current.as_ref())?;
     let mut presence: BTreeMap<String, Vec<Presence>> = BTreeMap::new();
     for f in follows {
         let (ceiling, buckets) = ceiling_for(conn, account, &f)?;
-        let granted = granted_fronts(account, current.as_ref(), &ceiling);
-        revoke_ungranted(conn, &f.follower, account, &granted, now)?;
+        let granted = granted_fronts(account, sharing.current.as_ref(), &ceiling);
+        if grants {
+            revoke_ungranted(conn, &f.follower, account, &granted, now)?;
+        }
         let viewer = crate::profiles::Viewer::of(conn, &f.follower, account)?;
         for (front_id, front_name) in granted {
             if !presence.contains_key(&front_id) {
-                let p = front_presence(conn, account, current.as_ref(), &front_id)?;
-                presence.insert(front_id.clone(), p);
+                presence.insert(front_id.clone(), sharing.presence(conn, &front_id)?);
             }
+            let here = &presence[&front_id];
             let visible = states.visible(conn, &front_id, &viewer, &ceiling)?;
-            let how = how(conn, account, &trigger, &front_id, &presence[&front_id], now)?;
-            let ctx = FrontCtx { id: front_id, name: front_name, current: current.as_ref(), states: visible, how };
-            let audience = Audience { ceiling: &ceiling, follower_buckets: &buckets, policies: &policies };
-            queue_for_front(conn, account, &f, &audience, &groups, &presence[&ctx.id], &ctx, cause.as_deref(), now)?;
+            let how = how(conn, account, &trigger, &front_id, here, now)?;
+            let set = matches!(trigger, Trigger::States { set: true });
+            let ctx = FrontCtx { id: front_id, name: front_name, here, states: visible, set, how };
+            let audience = sharing.audience(&ceiling, &buckets);
+            queue_for_front(conn, &sharing, &f, &audience, &ctx, cause.as_deref(), now)?;
         }
     }
     Ok(())
@@ -850,9 +911,11 @@ fn queue_front_change(conn: &Connection, account: &str, trigger: Trigger<'_>, no
 struct FrontCtx<'a> {
     id: String,
     name: Option<String>,
-    current: Option<&'a Current>,
+    here: &'a [Presence],
     /// the member states this follower may see on this front now (D-138)
     states: States,
+    /// a state was written just now
+    set: bool,
     how: How,
 }
 
@@ -868,18 +931,19 @@ pub fn changes_state(o: &chorus_core::op::Op) -> bool {
 /// already pending carries the new state when it is due; otherwise a silent, state-only reveal is
 /// queued with the usual delay, so a state set as someone switches in never shows before them.
 pub fn on_state_change(conn: &Connection, account: &str, now: i64) -> anyhow::Result<()> {
-    queue_front_change(conn, account, Trigger::States, now)
+    queue_front_change(conn, account, Trigger::States { set: true }, now)
 }
 
 /// Who is in a state's audience may have changed (a bucket's followers, a follow either way, the
 /// account's sharing policy): the states each follower may see are worked out again and reach
 /// them through a silent reveal, as a state change does. Who is shown doesn't change here.
 pub fn on_audience_change(conn: &Connection, account: &str, now: i64) -> anyhow::Result<()> {
-    queue_front_change(conn, account, Trigger::States, now)
+    queue_front_change(conn, account, Trigger::States { set: false }, now)
 }
 
-/// A revoked grant (or a deleted front) stops revealing: its pending reveals are cancelled and its
-/// revealed view is withdrawn. The follower's revealed log keeps only Body's history.
+/// A revoked grant (or a deleted front) stops revealing: its pending reveals are cancelled, its
+/// revealed view is withdrawn, and no undo reaches back past it: every row ever queued there,
+/// replaced ones too, is closed for good. The follower's revealed log keeps only Body's history.
 fn revoke_ungranted(
     conn: &Connection,
     follower: &str,
@@ -895,242 +959,216 @@ fn revoke_ungranted(
         params![follower, target, keep],
     )?;
     conn.execute(
-        "UPDATE notification SET cancelled_at = ?4 WHERE recipient_account_id = ?1 AND kind = 'switch'
-         AND delivered_at IS NULL AND cancelled_at IS NULL AND json_extract(payload, '$.target_account_id') = ?2
-         AND coalesce(json_extract(payload, '$.front_id'), '') NOT IN (SELECT value FROM json_each(?3))",
+        "UPDATE notification SET payload = json_set(payload, '$.undone', json('true')),
+           cancelled_at = CASE WHEN delivered_at IS NULL THEN coalesce(cancelled_at, ?4) ELSE cancelled_at END
+         WHERE recipient_account_id = ?1 AND kind = 'switch' AND json_extract(payload, '$.target_account_id') = ?2
+         AND coalesce(json_extract(payload, '$.front_id'), '') NOT IN (SELECT value FROM json_each(?3))
+         AND coalesce(json_extract(payload, '$.undone'), 0) = 0",
         params![follower, target, keep, now],
     )?;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+fn has(view: &[Seen], e: &Seen) -> bool {
+    view.iter().any(|x| x.same_place(e))
+}
+
 fn queue_for_front(
     conn: &Connection,
-    account: &str,
+    s: &Sharing,
     f: &Follow,
     audience: &Audience,
-    groups: &BTreeMap<String, BTreeSet<String>>,
-    front: &[Presence],
     ctx: &FrontCtx,
     cause: Option<&str>,
     now: i64,
 ) -> anyhow::Result<()> {
     let ceiling = audience.ceiling;
-    {
-        let (shown, shown_states, _) = revealed(conn, &f.follower, account, &ctx.id)?;
-        let undone = match &ctx.how {
-            How::Undo { cause, redo } => undo(conn, &f.follower, account, &ctx.id, cause, *redo, now)?,
-            _ => None,
-        };
-        let mut queued = pending(conn, &f.follower, account, &ctx.id)?;
-        let (base, base_states) = queued
-            .last()
-            .map(|(_, _, q)| (q.view.clone(), q.states.clone()))
-            .unwrap_or_else(|| (shown.clone(), shown_states.clone()));
-        let known = undone.unwrap_or_else(|| queued.last().map_or(&shown[..], |(_, _, q)| q.knows()).to_vec());
-        let narrowed = |placed: &[Presence]| notify::narrow_pending(&known, placed, front, audience);
-        // `switch`: a switch with its own time and ping, for this follower; else a change of plan
-        let (after, switch) = match &ctx.how {
-            How::Switch(at) => (notify::view_layers(front, audience), Some(at)),
-            How::Placed(placed, at) => {
-                let with = narrowed(placed);
-                let brings = with != narrowed(&[]);
-                (with, brings.then_some(at))
-            }
-            How::States => (base.clone(), None),
-            How::Policy if queued.is_empty() => (base.clone(), None),
-            How::Policy | How::Narrow | How::Undo { .. } => (narrowed(&[]), None),
-        };
-        let replan = switch.is_none() && !queued.is_empty() && !matches!(ctx.how, How::States);
-        // who the rules may still let back in before this reveal
-        let mut planned = notify::still_in_front(&known, front);
-        planned.retain(|k| !after.iter().any(|e| e.same_place(k)));
-        let waits = !planned.is_empty();
-        planned.extend(after.iter().cloned());
-        let after_states = states_in(&ctx.states, &after);
-        if after == base && after_states == base_states {
-            let mut unchanged = true;
-            if replan {
-                for (_, _, q) in &queued {
-                    if q.policy_fingerprint.as_ref() != Some(&fingerprint(audience, &q.view, &q.diff_left)?) {
-                        unchanged = false;
-                        break;
-                    }
-                }
-            }
-            if unchanged {
-                // somebody hidden may have left: the rest of the row stays exactly as it is
-                if let Some((id, _, q)) = queued.last()
-                    && q.knows().iter().any(|k| !planned.contains(k))
-                {
-                    conn.execute(
-                        "UPDATE notification SET payload = json_set(payload, '$.planned', json(?2)) WHERE id = ?1",
-                        params![id, serde_json::to_string(&planned)?],
-                    )?;
-                }
-                return Ok(());
-            }
+    let shown = revealed(conn, &f.follower, &s.account, &ctx.id)?;
+    let (back, undone_at) = match &ctx.how {
+        How::Undo(op) => undo(conn, f, &ctx.id, op, now)?,
+        _ => Default::default(),
+    };
+    let redo = match &ctx.how {
+        How::Redo(op) => told(conn, f, &ctx.id, op, true)?.map(|(r, ..)| (r.q, cause_of(op))),
+        _ => None,
+    };
+    let mut queued = pending(conn, f, &ctx.id)?;
+    if ctx.set {
+        // what was cleared or changed is gone from what waits, even if the same is set again
+        for r in &mut queued {
+            r.q.states = s.seen_now(&r.q, audience, &ctx.states, &shown.states).1;
         }
-        // D-138: a state difference is never shown sooner than settle + delay after it happened,
-        // even when it joins a reveal already planned (a state that clears on leave can stand for
-        // a leave and return the follower is never shown)
-        // (someone's state going with them is no state change: the others stay on time)
-        let states_changed = after_states
-            != base_states
-                .iter()
-                .filter(|(id, _)| {
-                    after.iter().any(|s| matches!(s, Seen::Subject { subject_id, .. } if subject_id == *id))
-                })
-                .map(|(id, s)| (id.clone(), s.clone()))
-                .collect::<States>();
-        // who is shown is what the follower already sees: only a state differs, if anything
-        let state_only = after == shown;
-        // nothing to tell for now, but somebody hidden still waits their turn: the row stays
-        let waits = waits && switch.is_none() && !queued.is_empty();
-        if state_only && !waits && (!replan || after_states == shown_states) {
-            // e.g. switched back: what the follower already knows — nothing left to tell
-            for (id, _, _) in &queued {
+    }
+    // who and what the follower will have last, as planned, and as they may see it now
+    let known = queued.last().map_or(&shown.view, |r| &r.q.view).clone();
+    let (base, mut held) = match queued.last() {
+        Some(r) => s.seen_now(&r.q, audience, &ctx.states, &shown.states),
+        None if matches!(ctx.how, How::Switch(_)) => (shown.view.clone(), shown.states.clone()),
+        None => (s.narrow(&known, audience), shown.states.clone()),
+    };
+    let row = |q: Queued| Row {
+        id: chorus_core::id::new_id(now as u64, rand::random()),
+        due: i64::MIN,
+        accepted_at: now,
+        q,
+        stored: None,
+    };
+    let behind = queued.last().map(|r| r.id.clone()).or(shown.revealed_at.map(|at| at.to_string()));
+    let quiet = Latest { id: None, occurred_at: now, tz_offset_min: 0, notify: Notify::Silent };
+    let plan = |view: Vec<Seen>, at: &Latest| Queued {
+        target_account_id: s.account.clone(),
+        follow_id: f.id.clone(),
+        view,
+        occurred_at: at.occurred_at,
+        tz_offset_min: at.tz_offset_min,
+        notify: at.notify,
+        draws: draws(),
+        front_id: ctx.id.clone(),
+        front_name: ctx.name.clone(),
+        before: known.clone(),
+        base: behind.clone(),
+        ..Queued::default()
+    };
+    // `at`: a switch with its own time and alert, for this follower; else a correction
+    let again = redo.as_ref().map(|(q, _)| Latest {
+        notify: if q.state == QueueState::Pending { q.notify } else { Notify::Silent },
+        ..quiet.clone()
+    });
+    let (placed, at) = match &ctx.how {
+        How::Switch(at) => (ctx.here, Some(at)),
+        How::Placed(placed, at) => (&placed[..], Some(at)),
+        _ => (&[][..], again.as_ref()),
+    };
+    let mut source = None;
+    if !matches!(ctx.how, How::Same) {
+        let mut from = known.clone();
+        from.extend(back.iter().cloned());
+        from.extend(redo.iter().flat_map(|(q, _)| q.view.clone()));
+        let view = notify::plan(&from, placed, ctx.here, audience);
+        let seen = s.narrow(&view, audience);
+        if seen != base && (at.is_some() || queued.is_empty()) {
+            let mut q = plan(view, at.unwrap_or(&quiet));
+            q.cause = redo.map(|(_, cause)| cause).or(at.and(cause).map(Into::into));
+            source = at.and_then(|at| at.id.clone());
+            if let Some(last) = queued.last() {
+                (q.states_due, q.states_at) = (last.q.states_due, last.q.states_at);
+            }
+            let mut new = row(q);
+            let waiting: Vec<Pending> = queued.iter().map(|r| Pending { id: r.id.clone(), due_at: r.due }).collect();
+            let (cancel, due) = notify::supersede(ceiling.stacking, &waiting, new.due);
+            new.due = due;
+            for id in &cancel {
                 conn.execute(
                     "UPDATE notification SET cancelled_at = ?2, collapsed_into = ?3 WHERE id = ?1",
-                    params![id, now, switch.and(cause)],
+                    params![id, now, new.id],
                 )?;
             }
-            if after_states == shown_states {
-                return Ok(());
-            }
-            // a silent reveal of states only, timed from now
-            queued.clear();
-        }
-        // collapse: the survivor replaces everything pending, so it is described relative to what
-        // the follower actually knows; sequence: relative to the previous queued item
-        let since = if replan || ceiling.stacking == notify::Stacking::Collapse { &shown } else { &base };
-        let Diff { mut arrived, mut left } = notify::diff(since, &after, audience, &f.prefs, groups);
-        // A sequence can fold a silent arrival into the view. Its extra delay still
-        // applies even though it cannot be added to the surviving ping.
-        let member_extra: Vec<_> = arrived
-            .iter()
-            .filter_map(|s| match s {
-                Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => {
-                    audience.member_rules(subject_id).extra
+            queued.retain(|r| !cancel.contains(&r.id));
+            queued.push(new);
+        } else if let Some((last, earlier)) = queued.split_last_mut() {
+            // Who left without a switch was never coming, and who an undo gives back never left.
+            // What the follower sees now may not change sooner than this op allows: that is the
+            // last row's, from now.
+            for r in earlier {
+                r.q.view.retain(|e| has(&view, e) || !has(&known, e) || has(&shown.view, e));
+                if undone_at.as_ref().is_none_or(|at| *at < (r.due, r.id.clone())) {
+                    let back = back.iter().filter(|e| has(&view, e) && has(&shown.view, e));
+                    let back: Vec<Seen> = back.filter(|e| !has(&r.q.view, e)).cloned().collect();
+                    r.q.view.extend(back);
+                    r.q.view.sort();
                 }
-                _ => None,
-            })
-            .collect();
-        let prior = queued.last().filter(|_| replan);
-        let d = prior.map_or_else(draws, |(_, _, q)| q.draws);
-        // Only states differ from the newest pending reveal: the new one stands in for it, with its
-        // switch time and ping, and is due no sooner than it was.
-        let inherit = prior.or_else(|| queued.last().filter(|_| after == base));
-        if let Some((_, _, old)) = inherit
-            && (replan || ceiling.stacking == notify::Stacking::Collapse)
-        {
-            // The ping stays the planned one; who is hidden drops out of it at the reveal. Folding a
-            // sequence must not promote earlier silent arrivals into the last ping.
-            arrived.clone_from(&old.diff_arrived);
-            left.retain(|e| old.diff_left.contains(e));
-        }
-        // an undo may bring back someone the waiting row never had: not with its time
-        let lends = |q: &Queued| after.iter().all(|e| q.knows().iter().any(|k| k.same_place(e)));
-        let accepted_at = prior.and_then(|(_, _, q)| q.accepted_at).unwrap_or(now);
-        let (occurred_at, tz, how) = match inherit {
-            _ if state_only && !waits => (accepted_at, 0, Notify::Silent),
-            Some((_, _, q)) if matches!(ctx.how, How::Undo { .. }) && !lends(q) => (now, q.tz_offset_min, q.notify),
-            Some((_, _, q)) => (q.occurred_at, q.tz_offset_min, q.notify),
-            // a correction: later, and without a ping
-            None => switch.map_or((now, 0, Notify::Silent), |l| (l.occurred_at, l.tz_offset_min, l.notify)),
-        };
-        let due = notify::due_at(
-            ceiling,
-            &ScheduleIn {
-                occurred_at,
-                accepted_at,
-                notify: how,
-                settle_ms: notify::DEFAULT_SETTLE_MS,
-                member_extra: &member_extra,
-                draws: d,
-            },
-        );
-        let mut due = due.max(inherit.map_or(i64::MIN, |(_, due, _)| *due));
-        // the same states as the newest pending reveal: they still may not show before it allowed
-        let mut states_due = if states_changed { 0 } else { queued.last().map_or(0, |(_, _, q)| q.states_due) };
-        let states_at = if states_changed {
-            Some(now)
-        } else if states_due != 0 {
-            Some(queued.last().and_then(|(_, _, q)| q.states_at).unwrap_or(now))
-        } else {
-            None
-        };
-        if let Some(at) = states_at
-            && (states_changed || replan)
-        {
-            states_due = states_due.max(notify::due_at(
-                ceiling,
-                &ScheduleIn {
-                    occurred_at: at,
-                    accepted_at: at,
+            }
+            let gone = base.iter().any(|e| !has(&seen, e) && has(&shown.view, e));
+            if gone || seen.iter().any(|e| !has(&base, e) && !has(&shown.view, e)) {
+                let due = ScheduleIn {
+                    occurred_at: now,
+                    accepted_at: now,
                     notify: Notify::Default,
                     settle_ms: notify::DEFAULT_SETTLE_MS,
                     member_extra: &[],
-                    draws: d,
-                },
-            ));
+                    draws: last.q.draws,
+                };
+                last.due = last.due.max(notify::due_at(ceiling, &due));
+            }
+            last.q.view = view;
         }
-        due = due.max(states_due);
-        let pend: Vec<Pending> = queued.iter().map(|(id, due, _)| Pending { id: id.clone(), due_at: *due }).collect();
-        let stacking = if replan { notify::Stacking::Collapse } else { ceiling.stacking };
-        let (cancel, due) = notify::supersede(stacking, &pend, due);
-        let id = chorus_core::id::new_id(now as u64, rand::random());
-        for c in cancel {
+    }
+    // D-138: a state difference is never shown sooner than settle + delay after it happened, even
+    // when it joins a reveal already planned (a state that clears on leave can stand for a leave
+    // and return the follower is never shown). Someone's state going with them is no difference.
+    match queued.last_mut() {
+        None => {
+            let states = states_in(&ctx.states, &shown.view);
+            if states != shown.states {
+                let q = plan(shown.view.clone(), &quiet);
+                queued.push(row(Queued { states, states_at: Some(now), state_only: true, ..q }));
+            }
+        }
+        Some(last) => {
+            let seen = s.narrow(&last.q.view, audience);
+            held = states_in(&held, &seen);
+            let changed = states_in(&ctx.states, &seen) != held;
+            if changed {
+                last.q.states_at = Some(now);
+            }
+            if changed || last.stored.is_none() {
+                last.q.states = states_in(&ctx.states, &last.q.view);
+            }
+        }
+    }
+    let mut prev: Option<(Vec<Seen>, i64)> = None;
+    for r in &mut queued {
+        // (a deleted member may be restored before this is due, so their delay still counts)
+        let seen = notify::narrow(&r.q.view, audience);
+        let before = prev.as_ref().map_or(&shown.view, |(view, _)| view);
+        let was = r.due;
+        (r.due, r.q.states_due) = schedule(r, seen.iter().filter(|e| !has(before, e)), audience);
+        if let Some((_, due)) = prev {
+            r.due = r.due.max(due + 1000);
+        }
+        prev = Some((seen, r.due));
+        // a name once written down stays: a later rename isn't told sooner
+        let unnamed = |e: &&Seen| matches!(e, Seen::Subject { subject_id, .. } if !r.q.names.contains_key(subject_id));
+        let names = names_for(conn, &s.account, &r.q.view.iter().filter(unnamed).collect::<Vec<_>>())?;
+        r.q.names.extend(names);
+        for e in r.q.view.iter().filter(|e| !notify::ORIGINAL_LAYERS.contains(&e.level())) {
+            if let Some(l) = s.current.as_ref().and_then(|c| c.system.layers.get(e.level())) {
+                r.q.layer_names.entry(l.id.clone()).or_insert_with(|| l.name.clone());
+            }
+        }
+        let payload = serde_json::to_string(&r.q)?;
+        if r.stored.is_none() {
             conn.execute(
-                "UPDATE notification SET cancelled_at = ?2, collapsed_into = ?3 WHERE id = ?1",
-                params![c, now, id],
+                "INSERT INTO notification (id, recipient_account_id, kind, source_op_id, payload, created_at, due_at)
+                 VALUES (?1, ?2, 'switch', ?3, ?4, ?5, ?6)",
+                params![r.id, f.follower, source, payload, now, r.due],
+            )?;
+        } else if r.stored.as_ref() != Some(&payload) || r.due != was {
+            conn.execute(
+                "UPDATE notification SET payload = ?2, due_at = ?3 WHERE id = ?1",
+                params![r.id, payload, r.due],
             )?;
         }
-        let policy_fingerprint = Some(fingerprint(audience, &after, &left)?);
-        let all: Vec<&Seen> = after.iter().chain(left.iter()).collect();
-        let layer_names = all
-            .iter()
-            .filter(|s| !notify::ORIGINAL_LAYERS.contains(&s.level()))
-            .filter_map(|s| {
-                let l = ctx.current?.system.layers.get(s.level())?;
-                Some((l.id.clone(), l.name.clone()))
-            })
-            .collect();
-        let q = Queued {
-            target_account_id: account.into(),
-            follow_id: f.id.clone(),
-            names: names_for(conn, account, &all)?,
-            view: after,
-            diff_arrived: arrived,
-            diff_left: left,
-            occurred_at,
-            tz_offset_min: tz,
-            notify: how,
-            draws: d,
-            state: QueueState::Pending,
-            text: None,
-            displayed: None,
-            front_id: ctx.id.clone(),
-            front_name: ctx.name.clone(),
-            layer_names,
-            states: after_states,
-            // the reveal checks that who is shown is still the same before changing states only
-            state_only: state_only || inherit.is_some(),
-            states_due,
-            states_at,
-            policy_fingerprint,
-            accepted_at: Some(accepted_at),
-            cause: inherit.map_or_else(|| switch.and(cause).map(Into::into), |(_, _, q)| q.cause.clone()),
-            planned: Some(planned),
-            undone: false,
-        };
-        conn.execute(
-            "INSERT INTO notification (id, recipient_account_id, kind, source_op_id, payload, created_at, due_at)
-             VALUES (?1, ?2, 'switch', ?3, ?4, ?5, ?6)",
-            params![id, f.follower, switch.and_then(|l| l.id.clone()), serde_json::to_string(&q)?, now, due],
-        )?;
     }
     Ok(())
+}
+
+/// When a row is due under the rules as they are now, never sooner than it was: `(due, states_due)`.
+/// The delay is the owner's: it covers everyone `new` to the follower, whatever they chose to be
+/// alerted about.
+fn schedule<'a>(r: &Row, new: impl Iterator<Item = &'a Seen>, a: &Audience) -> (i64, i64) {
+    let extra: Vec<_> = new
+        .filter_map(|e| match e {
+            Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => a.member_rules(subject_id).extra,
+            _ => None,
+        })
+        .collect();
+    let at = |occurred_at, accepted_at, notify, member_extra| {
+        let (settle_ms, draws) = (notify::DEFAULT_SETTLE_MS, r.q.draws);
+        notify::due_at(a.ceiling, &ScheduleIn { occurred_at, accepted_at, notify, settle_ms, member_extra, draws })
+    };
+    let states = r.q.states_at.map_or(0, |t| at(t, t, Notify::Default, &[])).max(r.q.states_due);
+    (r.due.max(at(r.q.occurred_at, r.accepted_at, r.q.notify, &extra)).max(states), states)
 }
 
 fn level_phrase(q: &Queued, level: &str, n: usize) -> String {
@@ -1206,7 +1244,8 @@ fn sent_today(conn: &Connection, follower: &str, target: &str, now: i64) -> anyh
     )?)
 }
 
-fn follow_prefs_and_ceiling(conn: &Connection, q: &Queued) -> anyhow::Result<Option<(Ceiling, Prefs)>> {
+/// The follow a row was queued for while it is active, with its ceiling and buckets.
+fn follow_of(conn: &Connection, q: &Queued) -> anyhow::Result<Option<(Follow, Ceiling, BTreeSet<String>)>> {
     let row: Option<(String, String, String, Option<String>)> = conn
         .query_row(
             "SELECT id, follower_account_id, ceiling, prefs FROM follow WHERE id = ?1 AND status = 'active'",
@@ -1217,8 +1256,18 @@ fn follow_prefs_and_ceiling(conn: &Connection, q: &Queued) -> anyhow::Result<Opt
     let Some((id, follower, ceiling, prefs)) = row else { return Ok(None) };
     let f =
         Follow { id, follower, ceiling: serde_json::from_str(&ceiling).unwrap_or(json!({})), prefs: json_col(prefs) };
-    let (c, _) = ceiling_for(conn, &q.target_account_id, &f)?;
-    Ok(Some((c, f.prefs)))
+    let (ceiling, buckets) = ceiling_for(conn, &q.target_account_id, &f)?;
+    Ok(Some((f, ceiling, buckets)))
+}
+
+/// A pending row is done without an alert.
+fn close(conn: &Connection, id: &str, q: &mut Queued, now: i64) -> anyhow::Result<()> {
+    q.state = QueueState::Revealed;
+    conn.execute(
+        "UPDATE notification SET cancelled_at = ?2, payload = ?3 WHERE id = ?1",
+        params![id, now, serde_json::to_string(q)?],
+    )?;
+    Ok(())
 }
 
 /// What one pass produced: rows handled, and encrypted pushes to send once the lock is released.
@@ -1238,6 +1287,7 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
     let rows: Vec<(String, String, String, i64)> =
         st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
     let n = rows.len();
+    let mut sharing: BTreeMap<String, Sharing> = BTreeMap::new();
     let mut digests: BTreeMap<(String, String), Vec<(String, Queued)>> = BTreeMap::new();
     for (id, follower, payload, due_at) in rows {
         // how late the tick is picking this one up (metrics.rs)
@@ -1247,7 +1297,7 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
             continue;
         };
         // the follow ended (or was never accepted) since this was queued: drop it silently
-        let Some((ceiling, prefs)) = follow_prefs_and_ceiling(conn, &q)? else {
+        let Some((Follow { prefs, .. }, ceiling, buckets)) = follow_of(conn, &q)? else {
             conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
             continue;
         };
@@ -1257,22 +1307,27 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
             continue;
         }
         if q.state == QueueState::Pending {
-            // what was hidden until now stays hidden: the next switch tells
-            (q.policy_fingerprint, q.planned) = (None, None);
-            q.diff_arrived.retain(|e| q.view.iter().any(|v| v.same_place(e)));
             // §5: the follower view changes here and only here
-            let (prev_view, prev_states, prev_since) = revealed(conn, &follower, &q.target_account_id, &q.front_id)?;
-            if q.view == prev_view && q.states == prev_states {
-                // everything in it was hidden again: nothing to tell, nor that something waited
-                q.state = QueueState::Revealed;
-                conn.execute(
-                    "UPDATE notification SET cancelled_at = ?2, payload = ?3 WHERE id = ?1",
-                    params![id, now, serde_json::to_string(&q)?],
-                )?;
+            let target = q.target_account_id.clone();
+            if !sharing.contains_key(&target) {
+                sharing.insert(target.clone(), Sharing::load(conn, &target)?);
+            }
+            let s = &sharing[&target];
+            let audience = s.audience(&ceiling, &buckets);
+            let live = if q.states.is_empty() {
+                States::new()
+            } else {
+                let viewer = crate::profiles::Viewer::of(conn, &follower, &target)?;
+                StateCtx::load(conn, &target, s.current.as_ref())?.visible(conn, &q.front_id, &viewer, &ceiling)?
+            };
+            let before = revealed(conn, &follower, &target, &q.front_id)?;
+            (q.view, q.states) = s.seen_now(&q, &audience, &live, &before.states);
+            if q.view == before.view && q.states == before.states {
+                // switched back, or everything new in it is hidden now: nothing to tell, nor that
+                // something waited
+                close(conn, &id, &mut q, now)?;
                 continue;
             }
-            let shown_since =
-                notify::displayed(q.occurred_at, now, ceiling.time, q.tz_offset_min, prev_since, q.draws.jitter);
             let shown: Vec<Shown> = q
                 .view
                 .iter()
@@ -1301,7 +1356,7 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
                     Ok(Shown { seen: s.clone(), name, color, glyph, avatar_blob, state })
                 })
                 .collect::<anyhow::Result<_>>()?;
-            if q.state_only && prev_view == q.view && !q.view.is_empty() {
+            if q.view == before.view {
                 // D-138: only states changed. The entries change; the time shown, the history log
                 // and the inbox don't.
                 conn.execute(
@@ -1309,13 +1364,24 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
                      WHERE follower_account_id = ?1 AND target_account_id = ?2 AND front_id = ?3",
                     params![follower, q.target_account_id, q.front_id, serde_json::to_string(&shown)?, now],
                 )?;
-                q.state = QueueState::Revealed;
-                conn.execute(
-                    "UPDATE notification SET cancelled_at = ?2, payload = ?3 WHERE id = ?1",
-                    params![id, now, serde_json::to_string(&q)?],
-                )?;
+                (q.state_only, q.revealed_at) = (true, Some(now));
+                close(conn, &id, &mut q, now)?;
                 continue;
             }
+            if q.state_only {
+                q.occurred_at = now; // someone was hidden meanwhile: when a state changed says nothing of that
+            }
+            q.revealed_at = Some(now);
+            // the alert: what is new to the follower, less what they don't want to hear about
+            let groups = groups(conn, &target)?;
+            let diff = notify::diff(&before.view, &q.view, &audience, &prefs, &groups);
+            (q.diff_arrived, q.diff_left) = (diff.arrived, diff.left);
+            q.diff_left.retain(|e| !matches!(e, Seen::Subject { subject_id, .. } if s.absent.contains(subject_id)));
+            for (id, name) in before.names {
+                q.names.entry(id).or_insert(name);
+            }
+            let shown_since =
+                notify::displayed(q.occurred_at, now, ceiling.time, q.tz_offset_min, before.since, q.draws.jitter);
             conn.execute(
                 "INSERT INTO follower_front_view
                    (follower_account_id, target_account_id, front_id, front_name, entries, displayed_since, revealed_at)
@@ -1368,13 +1434,7 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
                 Route::Deliver { at } if at <= now => pushes.extend(deliver(conn, &id, &follower, &mut q, now)?),
                 Route::Deliver { at } => hold(conn, &id, &mut q, QueueState::Held, at)?,
                 Route::Digest { at } => hold(conn, &id, &mut q, QueueState::Digest, at)?,
-                Route::RevealOnly => {
-                    q.state = QueueState::Revealed;
-                    conn.execute(
-                        "UPDATE notification SET cancelled_at = ?2, payload = ?3 WHERE id = ?1",
-                        params![id, now, serde_json::to_string(&q)?],
-                    )?;
-                }
+                Route::RevealOnly => close(conn, &id, &mut q, now)?,
             }
         } else {
             if q.state == QueueState::Digest {

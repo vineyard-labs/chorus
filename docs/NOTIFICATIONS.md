@@ -94,36 +94,40 @@ Stored as JSON: defaults on the account, per-bucket (`bucket.ceiling`), per-foll
 (`follow.ceiling`). Effective value per field: follow override → most permissive among the
 follower's buckets → account default.
 
-**Editing sharing while a switch is waiting (D-115, D-529, D-531).** Each friend and front
-keeps its own place in line. If their rules and what they will see stay the same, nothing
-moves, even when the switch is due. Changing a bucket's name or icon has no effect.
+**While a switch is waiting (D-115, D-529, D-531).** A waiting reveal keeps what was planned at its
+switch: who it shows, its time, its delay and whether it alerts. Each friend and front has its own.
+When it falls due we ask once more what this friend may see *now*, and show only that part. The
+friend's follow and front access, the sharing rules, each status's audience, and whether a member,
+group, custom state or tag was deleted (or a member archived) all count. This can take someone out, turn
+a name into “Someone”, or drop a status. It never adds anyone, gives a name back to “Someone”, or
+shows anything sooner. If nothing new is left, nothing is told, not even that something waited.
 
-A change to the account default, a bucket or its membership, a friend's override or a member's
-announce setting can hide a name, turn it into “Someone”, delay a reveal or silence a ping.
-It cannot add someone to a waiting switch or give a name to “Someone”. If June joined quietly
-after Kai, sharing June now won't put her in Kai's earlier alert.
+So the order of edits before the due time doesn't matter: someone hidden and then allowed again
+still appears at the original time. An edit that makes the delay longer moves the reveal later at
+once; nothing moves it earlier, and an edit that doesn't concern it leaves it alone. The delay is
+the owner's: a member's extra delay counts for everyone new in the reveal, whatever the friend
+chose to be alerted about.
 
 **Who can appear, and when.** Someone a friend hasn't been shown, and who wasn't part of the
 switch that is waiting, appears only with a real switch on that front, with that switch's time
 and delay. If that switch is told late (a typed earlier time, a phone that was offline) and
 sharing was edited after its time, it counts from when we were told. Undoing a switch, answering
-a review card, correcting an old switch or a change on another front never brings them in or gives
-them a time or an alert. Moving someone to a layer the friend sees, or making a front follow
-another, counts as a switch for those people only. So does a member made offline who reaches us
-after the switch that named them: they come in alone, from then on.
+a review card or correcting an old switch never brings them in or gives them a time or an alert.
+Moving someone to or from a layer the friend sees, or making a front follow another, counts as a switch
+for those people only. So does a member made offline who reaches us after the switch that named
+them: they come in alone, from then on.
+
+**One after another, or only the latest.** With `collapse`, a new switch replaces what waits. With
+`sequence` it joins the end of the line, also when it goes back to who the friend already sees.
 
 **Undo.** The friend is left with what they would have had without the mistaken switch: a reveal
-it had replaced is waiting again as it was, with its time, delay and alert. If the mistake was
-already shown, the friend goes back to who they knew, after the usual delay and without an alert.
+it had replaced waits again as it was, with its time, delay and alert. If the mistake was already
+shown, the friend goes back to who they knew, after the usual delay and without an alert. Taking away
+access to a front, or deleting it, ends this for good: an undo never brings back something from before.
 
-**Edits in any order.** What one edit hides the next can give back, until the reveal: moving a
-friend from one bucket to another leaves a waiting switch as it was. Someone who left the front
-in between doesn't come back. If everything in a reveal is hidden when it is due, nothing is told.
-
-When the rules change for a waiting switch, we keep its random draws and never move it earlier.
-If several switches were waiting in sequence, only the last view remains, with no new arrivals
-in its ping. States still wait for their own delay (D-138); hiding someone with a state doesn't
-hold back the others. Already revealed history stays as it was.
+**A status that waits (D-138)** has its own delay, and holds back the reveal it joins. Made private,
+changed or cleared before the friend saw it, the old one is never shown and holds nothing back. One the
+friend already sees goes after the usual delay. Already revealed history stays as it was.
 
 Each bucket (D-115) has a name, an icon (one of the shared set in `fixtures/ui_bucket_controls.json`
 or its own emoji), a colour and its ceiling. Basic shows the presets; Advanced shows every field below, each inherited until
@@ -298,7 +302,8 @@ Rules:
    states differ from the ones before it is due no sooner than settle + the ceiling's delay after
    the server accepted the change (`states_due`), so a state set as someone switches in never
    shows early, and joining a reveal already planned keeps that reveal's ping and never makes it
-   sooner. Not shown anywhere else: not on member profiles (`/accounts/{id}/members`), not in a DM
+   sooner. A snapshot still waiting is judged again when it is due (§3): a state no longer shared,
+   cleared or changed by then is left out unless the follower already sees it. Not shown anywhere else: not on member profiles (`/accounts/{id}/members`), not in a DM
    with another account, not in shared feeds' `fronting:`.
 
 11. **Fronting status shared with a space** (D-133, `space_fronts.rs`) is a sharing path of its
