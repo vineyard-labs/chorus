@@ -412,6 +412,11 @@ fn pending_page(
 /// account's devices must state in `hello.caps` to write, and to be sent ops holding envelopes.
 pub const CAP_SEAL1: &str = "seal1";
 
+/// The identity level of a core that reads remaps and their selectors (IDENTITY §11.1, D-520: I3
+/// ships before I2, so remaps are level 2). An account needs it from its first applied remap; hosts
+/// state it with the remap screens (I3b, I3c, one deploy), never before.
+pub const CAP_IDENT2: &str = "ident2";
+
 /// The text of an `upgrade_required` refusal (ENCRYPTION §9.1: what today's clients show in Sync
 /// issues). One text, so the server and the access reference say the same.
 pub const UPGRADE_REQUIRED_TEXT: &str = "Update Chorus to keep syncing this chat";

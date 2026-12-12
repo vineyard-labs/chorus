@@ -4190,6 +4190,15 @@ fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
         ("*", "space_id", "the place a channel is made in, judged by the same-space rule"),
         ("*", "member_ids", "own members put in one's own channel (D-119)"),
         ("*", "type_id", "the account's own relationship type (D-119)"),
+        // IDENTITY §3.2 (I3a): a remap names only the author's own members and ops (D-119, first
+        // scope; `remap::refusal`), never a G2–G4 target
+        ("remap.create", "entity", "the remap row is the author's own (D-119, first scope)"),
+        ("remap.create", "root", "the author's own member (D-119)"),
+        ("remap.create", "maintainer", "the author's own member (D-119)"),
+        ("remap.create", "entries[].from[]", "the author's own members (D-119)"),
+        ("remap.create", "entries[].to[]", "the author's own members (D-119)"),
+        ("remap.create", "companion_ids[]", "the author's own ops, §3.2's manifest (D-119)"),
+        ("remap.create", "companion_ids", "the author's own ops, §3.2's manifest (D-119)"),
         // Round 8's reader-driven rule: ids the readers read that are not separate objects.
         ("handover.ack", "message_id", "the message a handover keys on: its entity (`op::message_subject`, D-132)"),
         (

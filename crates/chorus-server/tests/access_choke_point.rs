@@ -749,6 +749,40 @@ const RULES: &[Rule] = &[
             },
         ],
     },
+    // IDENTITY §3.3 (I3a): what a remap says is read in one place, `lineage::from_rows`; only the
+    // projectors write the rows and only the two loaders hand them to it.
+    Rule {
+        name: "remap_entry / remap_member: only `lineage::from_rows` reads them (D-443)",
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-core/src/model.rs",
+                func: "remap_rows",
+                reason: "the device projector writes the rows",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/identity/lineage.rs",
+                func: "from_projection",
+                reason: "hands a device's rows to `from_rows`",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "project",
+                reason: "the server projector writes the rows",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "load",
+                reason: "hands the SQL rows to `from_rows`",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/project.rs",
+                func: "DERIVED",
+                reason: "a rebuild clears every projection (data_locations)",
+            },
+        ],
+        patterns: &[MatchKind::StringWord("remap_entry"), MatchKind::StringWord("remap_member")],
+        allow: &[],
+    },
 ];
 
 fn in_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
@@ -1121,6 +1155,16 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
              fn second_exclusion(c: &C) -> bool { c.prepare_cached(EXCLUDED_CHANNELS).is_ok() }
              fn third_exclusion() -> &'static str { \"SELECT 1 FROM pref WHERE key >= 'chat_exclude:'\" }",
         ),
+        // I3a: a second reader of a remap's entries, and one inside the loader's file but outside `load`
+        (
+            "crates/chorus-server/src/api_rogue_remap.rs",
+            "fn heirs() -> &'static str { \"SELECT member_id FROM remap_member WHERE side = 'to'\" }",
+        ),
+        (
+            "crates/chorus-server/src/remap.rs",
+            "pub fn load() {}
+fn shortcut() -> &'static str { \"SELECT mode FROM remap_entry\" }",
+        ),
         // Non-access / comment / test module mentions must NEVER falsely fail
         (
             "crates/chorus-server/src/innocent_clean.rs",
@@ -1164,6 +1208,8 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         "chain: only `identity_load::exclusion_on_chain`] pattern leaked outside allow-list in `crates/chorus-server/src/identity_load.rs` (fn `third_exclusion`)",
         "declares its class: only `perms::WriteDenial::standing|live`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_denial.rs`",
         "refusal ack on the write path: only `ingest::denial_ack`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_refusal.rs`",
+        "api_rogue_remap.rs",
+        "only `lineage::from_rows` reads them (D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/remap.rs` (fn `shortcut`)",
     ] {
         assert!(
             violations.iter().any(|v| v.contains(expected_file)),
@@ -1174,4 +1220,39 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         !violations.iter().any(|v| v.contains("innocent_clean.rs")),
         "comments / test modules / plain space_member count must not false-positive: {violations:?}"
     );
+}
+
+/// IDENTITY §3.3 (I3a, D-443): the web and Android clients read a remap only through core
+/// (`lineage::from_rows`, through the bridges), never from the projection's `remap_entry` or
+/// `remap_member` rows themselves.
+#[test]
+fn clients_never_read_the_remap_rows_themselves() {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n == "node_modules" || n == "build" || n == "generated") {
+                    continue;
+                }
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| ["ts", "js", "svelte", "kt"].iter().any(|k| x == *k)) {
+                out.push(p);
+            }
+        }
+    }
+    let root = workspace_root();
+    let mut files = Vec::new();
+    walk(&root.join("web/src"), &mut files);
+    walk(&root.join("android/app/src/main"), &mut files);
+    assert!(!files.is_empty(), "no client sources found under web/src or android/app/src/main");
+    let hits: Vec<String> = files
+        .iter()
+        .filter(|p| {
+            let text = std::fs::read_to_string(p).unwrap_or_default();
+            text.contains("remap_entry") || text.contains("remap_member")
+        })
+        .map(|p| p.strip_prefix(&root).unwrap_or(p).display().to_string())
+        .collect();
+    assert!(hits.is_empty(), "read a remap through core's lineage, not its rows: {hits:?}");
 }

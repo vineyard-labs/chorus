@@ -52,6 +52,7 @@ pub mod qr;
 pub mod ratelimit;
 pub mod receipts;
 pub mod reconcile;
+pub mod remap;
 pub mod search;
 pub mod seed;
 pub mod spaces;

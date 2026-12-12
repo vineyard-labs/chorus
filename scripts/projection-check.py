@@ -44,6 +44,11 @@ HANDLED = {
     ('post', 'counts'): 'poll_tally (post.poll_tally, project.rs)',
     ('post', 'voters'): 'poll_tally',
     ('post', 'channel_id'): 'never set for posts',
+    ('remap', 'root'): 'root_id (remap::project)',
+    ('remap', 'maintainer'): 'maintainer_id (remap::project)',
+    ('remap', 'entries'): 'remap_entry / remap_member (remap::project, IDENTITY §3.3)',
+    ('remap', 'note'): 'refused in step 1 (IDENTITY §4.11); E3 seals it',
+    ('remap', 'reversed'): 'reversed_at / reversed_hlc / reversed_op (remap::project)',
 }
 
 

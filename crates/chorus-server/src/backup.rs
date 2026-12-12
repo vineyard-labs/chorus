@@ -3154,11 +3154,14 @@ mod tests {
         let (cfg, conn) = init_server(&root.0);
         drop(conn);
         let snap = create(&cfg, None).unwrap();
-        assert_eq!(db::MIGRATIONS.last().unwrap().0, "0040_key_root", "this test needs the schema before 0040");
+        // the schema just before 0040, whatever migrations came after it
+        let previous = db::MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == "0040_key_root")
+            .expect("this test needs 0040_key_root");
         let older = root.0.join("older.db");
         {
             let conn = db::open(&older).unwrap();
-            let previous = db::MIGRATIONS.len() - 1;
             for (_, sql) in &db::MIGRATIONS[..previous] {
                 conn.execute_batch(sql).unwrap();
             }
