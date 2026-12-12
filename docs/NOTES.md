@@ -359,8 +359,9 @@ resource costs and versioned enrollment remain open.
   gz with `remapPreview`. That passed D-108's 500 KB, so the owner raised the budget to 560 KB
   (D-524) and the preview ships in the one core. The real headroom was
   ~3 KB (557.4 KB at bef03b18). I3b added the remaps reader and `create_batch` (+5 KB) and moved the
-  identity code's std sorts and `collect()`ed maps and sets onto `chorus_core::sort` (-5 KB): 558.1 KB,
-  about 2 KB left. D1a's device `Config` builder shares this code, but measure every addition. To see
+  identity code's std sorts and `collect()`ed maps and sets onto `chorus_core::sort` (-5 KB): 557.3 KB,
+  under 3 KB left. The gate builds the wasm but not its bindings: run `scripts/build-web-core.ps1` first,
+  or its web tests and bundle line are about the old core. D1a's device `Config` builder shares this code, but measure every addition. To see
   what is large, build with `CARGO_PROFILE_WASM_STRIP=none` and sum the code section by function name;
   the row readers behind `lineageResolve` and the sorts in `handles.rs` and the ack map are next. Measure with
   `cargo build -p chorus-wasm --target wasm32-unknown-unknown --profile wasm`, `wasm-bindgen`, then
