@@ -170,6 +170,7 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
     val scene = FrontScene.build(model, frontId, entries, accountId)
     val view = display.front(frontId)
     val since = rememberSince(chorus, model, frontId)
+    val statuses = rememberStatusLines(chorus, model)
     val note = if (view.preset == Preset.Complete) rememberFrontNote(chorus, model, frontId) else null
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { delay(30_000); now = System.currentTimeMillis() } }
@@ -192,7 +193,7 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
     val resolved = named?.resolved?.get(frontId)
 
     if (switcher != null) Switcher(chorus, model, if (named != null) frontId else null, addTo = switcher?.ifEmpty { null }) { switcher = null }
-    placing?.let { s -> PlaceSheet(chorus, model, frontId, s, since[s.id], onState = { stateFor = s; placing = null }) { placing = null } }
+    placing?.let { s -> PlaceSheet(chorus, model, frontId, s, since[s.id], statuses[s.id], onState = { stateFor = s; placing = null }) { placing = null } }
     stateFor?.let { s -> MemberStatePage(chorus, model, s) { stateFor = null } }
     rowMenu?.let { s ->
         val front = frontName(named?.fronts?.get(frontId))
@@ -212,7 +213,7 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
     fun open(e: Entry) { model.subject(e.subjectType, e.subjectId)?.let { placing = it } }
     fun options(e: Entry) { model.subject(e.subjectType, e.subjectId)?.let { rowMenu = it } }
     fun lineFor(e: Entry): String? {
-        val status = if (view.preset != Preset.Simple && e.subjectType == "member") FrontingDisplay.statusLineFor(model.accountPrefs.memberStatus[e.subjectId], model.states, since[e.subjectId]) else null
+        val status = if (view.preset != Preset.Simple && e.subjectType == "member") statuses[e.subjectId] else null
         if (status != null) return status
         val pronouns = if (e.subjectType == "member") model.member(e.subjectId)?.pronouns?.takeIf { it.isNotBlank() } else null
         val at = since[e.subjectId]?.let { "since ${time.format(Date(it))}" }

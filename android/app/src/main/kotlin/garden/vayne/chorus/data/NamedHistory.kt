@@ -58,15 +58,28 @@ class NamedHistoryCache {
     private var revision: Long? = null
     private var own: JSONObject? = null
     private val fronts = HashMap<String, NamedHistory>()
+    private var leaves: Map<String, Long>? = null
 
     fun read(accountId: String, atRevision: Long, frontId: String, readOwn: () -> String,
         readEffective: (String) -> String): NamedHistory {
-        if (account != accountId || revision != atRevision) {
-            account = accountId; revision = atRevision; own = null; fronts.clear()
-        }
+        at(accountId, atRevision)
         return fronts.getOrPut(frontId) {
             val saved = own ?: JSONObject(readOwn()).also { own = it }
             NamedHistory.parse(frontId, saved, JSONObject(readEffective(frontId)))
         }
+    }
+
+    /** When each member last stopped fronting over all of [frontIds] together (D-527), worked out once per
+     * revision ([FrontingDisplay.lastLeaves]). */
+    fun lastLeaves(accountId: String, atRevision: Long, frontIds: Collection<String>, readOwn: () -> String,
+        readEffective: (String) -> String): Map<String, Long> {
+        at(accountId, atRevision)
+        return leaves ?: FrontingDisplay.lastLeaves(frontIds.flatMap { read(accountId, atRevision, it, readOwn, readEffective).intervals }
+            .filter { it.presence.subjectType == "member" }.map { Triple(it.presence.subjectId, it.startAt, it.endAt) }).also { leaves = it }
+    }
+
+    private fun at(accountId: String, atRevision: Long) {
+        if (account == accountId && revision == atRevision) return
+        account = accountId; revision = atRevision; own = null; fronts.clear(); leaves = null
     }
 }

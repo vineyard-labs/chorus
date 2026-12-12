@@ -248,7 +248,7 @@ private fun ProfileHero(member: Member, chorus: Chorus, closeLabel: String, onCl
     ProfileHeroFrame(chorus, member.bannerBlob, member.color, member.glyph, member.avatarBlob, closeLabel, onClose,
         menuTitle = member.shownName, menu = { close ->
             MenuRow("Edit profile", R.drawable.ic_edit) { close(); onEdit() }
-            MenuRow("Set status", R.drawable.ic_emoji) { close(); onStatus() }
+            if (!member.archived) MenuRow("Set status", R.drawable.ic_emoji) { close(); onStatus() }
             // Message takes the hero's first pill; the way into writing stays one tap away
             if (onMessage != null) MenuRow(writeLabel ?: "Post as ${member.shownName}", if (writeLabel == null) R.drawable.ic_edit else R.drawable.ic_journal) { close(); onWrite() }
             if (subsystemLabel != null) MenuRow(subsystemLabel, R.drawable.ic_layers) { close(); onSubsystem() }

@@ -165,19 +165,41 @@ object FrontingDisplay {
         (s.tags.map { statusLabel(it, emptyList()) } + listOfNotNull(s.note)).joinToString(" · ").ifEmpty { null }
     }
 
-    /** Whether a state still shows for someone here since [since]: one meant to clear stays gone once
-     * they left and came back. A minute's slack for the clock of the device that set it. */
-    fun statusShowing(status: MemberStatus, since: Long?): Boolean = !status.clearOnLeave || since == null || since <= status.at + 60_000
+    /** When someone last stopped fronting (core `member_state::last_leave`, D-527): the end of their newest
+     * stretch that nothing continues, or null when they never left. Intervals that touch or overlap are one
+     * stretch, so a layer move, or still being in another of the fronts given, is not a leave. */
+    fun lastLeave(intervals: Iterable<Pair<Long, Long?>>): Long? {
+        val spans = intervals.map { (start, end) -> start to (end ?: Long.MAX_VALUE) }.filter { (start, end) -> start < end }.sortedBy { it.first }
+        var left: Long? = null
+        var until: Long? = null
+        for ((start, end) in spans) {
+            if (until != null && until < start) left = until
+            until = maxOf(until ?: end, end)
+        }
+        return if (until == Long.MAX_VALUE) left else until
+    }
+
+    /** [lastLeave] for each member, from `(member id, start, end)` in all the fronts to look at together;
+     * no entry for someone who never left. */
+    fun lastLeaves(stays: Iterable<Triple<String, Long, Long?>>): Map<String, Long> =
+        stays.groupBy({ it.first }, { it.second to it.third }).mapNotNull { (id, own) -> lastLeave(own)?.let { id to it } }.toMap()
+
+    /** Whether a state still shows (core `member_state::shown_own`, D-527): one meant to clear is gone once they
+     * left ([lastLeave]) after it was set. A minute's slack for the clock of the device that set it. */
+    fun statusShowing(status: MemberStatus, left: Long?): Boolean = !status.clearOnLeave || left == null || left <= status.at + 60_000
 
     /** The line a state shows right now, or null when it has cleared on leave or says nothing: the one place the
      * label and the clear-on-leave rule meet (the status line beside a name, IDENTITY §5.9). */
-    fun statusLineFor(status: MemberStatus?, states: List<CustomState>, since: Long?): String? =
-        status?.takeIf { statusShowing(it, since) }?.line(states)?.ifEmpty { null }
+    fun statusLineFor(status: MemberStatus?, states: List<CustomState>, left: Long?): String? =
+        status?.takeIf { statusShowing(it, left) }?.line(states)?.ifEmpty { null }
 
-    /** Each of our members' status line that still shows, by member id; [since] is the start of each one's current
-     * stretch in the front being shown. Members with no state, or one that cleared on leave, have no entry. */
-    fun statusLines(statuses: Map<String, MemberStatus>, states: List<CustomState>, since: Map<String, Long>): Map<String, String> =
-        statuses.mapNotNull { (id, status) -> statusLineFor(status, states, since[id])?.let { id to it } }.toMap()
+    /** Each of our members' status line that still shows, by member id; [left] is when each one last stopped fronting
+     * ([lastLeaves] over all of our fronts), or null while that isn't known. Members with no state, or one that
+     * cleared on leave, have no entry; nor does one that clears on leave while [left] is null, so a cleared state
+     * never flashes up. */
+    fun statusLines(statuses: Map<String, MemberStatus>, states: List<CustomState>, left: Map<String, Long>?): Map<String, String> =
+        statuses.filterValues { left != null || !it.clearOnLeave }
+            .mapNotNull { (id, status) -> statusLineFor(status, states, left?.get(id))?.let { id to it } }.toMap()
 
     /** The default look of the layer at `index` among the nested (not separately listed) ones. */
     fun defaultStyle(index: Int): Style = when (index) { 0 -> Style.Solid; 1 -> Style.Dashed; else -> Style.Faint }

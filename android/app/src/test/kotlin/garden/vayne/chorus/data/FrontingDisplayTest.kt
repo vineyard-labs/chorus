@@ -98,10 +98,44 @@ class FrontingDisplayTest {
         }
     }
 
-    @Test fun aStateMeantToClearStaysGoneOnceTheyLeftAndCameBack() {
+    /** The core's clear-on-leave vectors (D-527): the same leave, and the same answer. */
+    @Test fun clearsAStateAsTheCoreDoes() {
+        val dir = java.io.File(System.getProperty("chorus.fixtures"), "member_state")
+        val cases = dir.listFiles { f -> f.name.startsWith("clear_on_leave_") && f.name.endsWith(".json") }.orEmpty().sortedBy { it.name }
+        assertTrue(cases.size > 10)
+        for (file in cases) {
+            val case = JSONObject(file.readText())
+            val status = FrontingDisplay.status(case.getJSONArray("args").getJSONObject(0))!!
+            val intervals = case.getJSONArray("args").getJSONArray(1)
+            val left = FrontingDisplay.lastLeave((0 until intervals.length()).map { intervals.getJSONArray(it) }
+                .map { it.getLong(0) to (if (it.isNull(1)) null else it.getLong(1)) })
+            val expect = case.getJSONObject("expect")
+            assertEquals(file.name, if (expect.isNull("left")) null else expect.getLong("left"), left)
+            assertEquals(file.name, expect.getBoolean("shown"), FrontingDisplay.statusShowing(status, left))
+        }
+    }
+
+    /** One answer for a member over all the fronts, read once per front change (D-527). */
+    @Test fun lastLeavesLookAtEveryFrontTogetherAndAreKept() {
+        fun stay(front: String, id: String, start: Long, end: Long?, type: String = "member") = NamedFrontInterval("$front$id$start", front,
+            FrontPresence(type, id, "front", false), 0, start, end, "s", null, 0).toJson()
+        val effective = mapOf(
+            "body" to listOf(stay("body", "fox", 10, 20), stay("body", "ama", 10, 20), stay("body", "nai", 10, null), stay("body", "grp", 10, 20, "group")),
+            "work" to listOf(stay("work", "fox", 5, null), stay("work", "ama", 15, 30)))
+        var reads = 0
+        val cache = NamedHistoryCache()
+        fun read(revision: Long) = cache.lastLeaves("acct", revision, effective.keys, { "{}" }) { reads++; JSONObject().put("intervals", org.json.JSONArray(effective.getValue(it))).toString() }
+        assertEquals("fox is still in work, nai never left", mapOf("ama" to 30L), read(1))
+        repeat(20) { read(1) }
+        assertEquals(2, reads)
+        read(2)
+        assertEquals(4, reads)
+    }
+
+    @Test fun aStateMeantToClearIsGoneOnceTheyLeftAfterItWasSet() {
         val clears = MemberStatus(listOf("tired"), null, 1_000_000, true)
         assertTrue(FrontingDisplay.statusShowing(clears, 900_000))
-        assertTrue("a slow clock isn't a return", FrontingDisplay.statusShowing(clears, 1_030_000))
+        assertTrue("a slow clock isn't a leave", FrontingDisplay.statusShowing(clears, 1_030_000))
         assertFalse(FrontingDisplay.statusShowing(clears, 2_000_000))
         assertTrue(FrontingDisplay.statusShowing(clears, null))
         assertTrue(FrontingDisplay.statusShowing(clears.copy(clearOnLeave = false), 2_000_000))
@@ -113,8 +147,8 @@ class FrontingDisplayTest {
         val states = listOf(CustomState("b1", "Blurry", null, null, null))
         val clears = MemberStatus(listOf("low_spoons"), "Typing only", 1_000_000, true)
         assertEquals("Low spoons · Typing only", FrontingDisplay.statusLineFor(clears, states, 900_000))
-        assertEquals("not in the front: nothing to clear yet", "Low spoons · Typing only", FrontingDisplay.statusLineFor(clears, states, null))
-        assertNull("left and came back after setting it", FrontingDisplay.statusLineFor(clears, states, 2_000_000))
+        assertEquals("never left: nothing to clear yet", "Low spoons · Typing only", FrontingDisplay.statusLineFor(clears, states, null))
+        assertNull("left after setting it", FrontingDisplay.statusLineFor(clears, states, 2_000_000))
         assertEquals("Blurry", FrontingDisplay.statusLineFor(MemberStatus(listOf("state:b1")), states, 2_000_000))
         assertNull(FrontingDisplay.statusLineFor(null, states, 5))
         assertNull(FrontingDisplay.statusLineFor(MemberStatus(), states, null))
@@ -122,13 +156,14 @@ class FrontingDisplayTest {
 
     @Test fun eachMemberGetsTheLineThatStillShowsAndNobodyElse() {
         val statuses = mapOf(
-            "fox" to MemberStatus(listOf("busy"), null, 1_000_000, true),                // came back after setting it: gone
-            "ama" to MemberStatus(listOf("tired"), "slow day", 1_000_000, true),         // away: shown
+            "fox" to MemberStatus(listOf("busy"), null, 1_000_000, true),                // left after it was set: gone
+            "ama" to MemberStatus(listOf("tired"), "slow day", 1_000_000, true),         // never left: shown
             "nai" to MemberStatus(listOf("needs_quiet"), null, 1_000_000, false),        // never clears
-            "vio" to MemberStatus(listOf("busy"), null, 1_000_000, true))                // still the stretch it was set in: shown
+            "vio" to MemberStatus(listOf("busy"), null, 1_000_000, true))                // left as it was set, within the slack: shown
         val lines = FrontingDisplay.statusLines(statuses, emptyList(), mapOf("fox" to 2_000_000L, "vio" to 1_000_000L, "nai" to 2_000_000L))
         assertEquals(mapOf("ama" to "Tired · slow day", "nai" to "Needs quiet", "vio" to "Busy"), lines)
         assertTrue("sab has no state", "sab" !in lines)
+        assertEquals("the history isn't read yet: only what never clears", mapOf("nai" to "Needs quiet"), FrontingDisplay.statusLines(statuses, emptyList(), null))
         assertTrue(FrontingDisplay.statusLines(emptyMap(), emptyList(), emptyMap()).isEmpty())
     }
 
