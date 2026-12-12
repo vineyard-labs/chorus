@@ -32,8 +32,9 @@ is for reads, auth, blobs, exports and third-party scripts.
   D-504), `bad_point` (`400`: a public key that is not a key of its named algorithm, for `p256` the
   canonical 91-byte SPKI of a point on the curve), `stale_key` (per op: a key record names a root
   epoch the server has not applied; the device redoes it under the applied one, never retried as
-  is) and `upgrade_required` (the device states less than its sealed account needs, `hello.caps`:
-  every push is refused, `retry: false`, SYNC §6.5; and every REST write and upload from that device
+  is) and `upgrade_required` (the device states less than its account needs, `hello.caps`:
+  every push is refused, `retry: false`, SYNC §6.5, except that a device below only an identity
+  level still sends its read marks and its own device's prefs, IDENTITY §11.2; and every REST write and upload from that device
   is `403`, judged by the caps of its latest hello. Outside it: signing in and enrolling,
   `PUT /devices/seal-key`, signing a device out, revoking a token, exports, and API tokens, which are
   no device. A blob `HEAD` is never `403`: there is nothing to resume (`404`), and the `PUT` carries
@@ -667,10 +668,11 @@ fenced.
 
 The `Welcome` frame carries `read_only` when the account may not write over this connection:
 `"suspended"` (D-167: a suspended account's devices read and export, and write nothing) or
-`"upgrade_required"` (a device whose `hello.caps` lacks what its sealed account needs, ENCRYPTION
-§9.1: every push it makes is refused `upgrade_required`, plain spaces included, and it is sent no op
-holding an envelope; its open sockets are closed when its account's first root is applied, so the
-next welcome says so). The field is absent
+`"upgrade_required"` (a device whose `hello.caps` lacks what its account needs). Without `seal1`
+(ENCRYPTION §9.1) every push it makes is refused `upgrade_required`, plain spaces included, and it is
+sent no op holding an envelope; its open sockets are closed when its account's first root is applied,
+so the next welcome says so. Without only the identity level (`identN`, IDENTITY §11.2) it is sent
+everything, its sockets stay open, and its read marks and its own device's prefs still land. The field is absent
 when writes are allowed, `"upgrade_required"` wins when both apply, and a client that does not know
 a value treats the connection as read-only (SYNC.md 6.2).
 

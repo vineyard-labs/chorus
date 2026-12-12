@@ -1974,6 +1974,18 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     w.must_op(&d, "key.root", &format!("account:{d}"), None, delta_root);
     let m_d = w.m_d.clone();
     let e_gate = w.next_id(965);
+    // IDENTITY §11.2 (I3u): Echo's account needs an identity level its device does not state
+    let echo = w.next_id(966);
+    let e_level = w.next_id(967);
+    let sc_e = format!("account:{echo}");
+    db_op(&w.env, |conn| {
+        conn.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'system', 0)", [&echo]).unwrap();
+        chorus_server::access::scope::grant(conn, &echo, &sc_e).unwrap();
+        chorus_server::accounts::add_need(conn, &echo, chorus_core::sync::CAP_IDENT2).unwrap();
+    });
+    let mut echo_facts = w.reflog.accounts[&a].clone();
+    (echo_facts.id, echo_facts.is_admin, echo_facts.needs_ident_level) = (echo.clone(), false, 2);
+    w.reflog.accounts.insert(echo.clone(), echo_facts);
     let shape_text = chorus_core::keys::records::shape("key.wrap", &c, &bad_wrap).unwrap_err().message;
     let replay_ids: Vec<String> = (0..40).map(|_| w.next_id(950)).collect();
     let mut next_replay = replay_ids.into_iter();
@@ -2405,6 +2417,24 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                 ("upgrade_required".into(), chorus_core::sync::UPGRADE_REQUIRED_TEXT.into(), false),
                 None,
             ),
+            RefusalSite::LevelGate => vec![RefusalRow {
+                label: "level_gate: a device below its account's identity level writes an account-wide pref",
+                who: "echo",
+                op: make_op(
+                    e_level.clone(),
+                    "pref.set",
+                    &sc_e,
+                    None,
+                    now,
+                    1,
+                    46,
+                    json!({"device": "", "key": "theme", "value": "dark"}),
+                ),
+                live: ("upgrade_required".into(), chorus_core::sync::UPGRADE_LEVEL_TEXT.into(), false),
+                drift: None,
+                owner_question: None,
+                device: Some("dev_echo"),
+            }],
             RefusalSite::KeyShape => one(
                 "key_shape: a key.wrap to a name that is no recipient",
                 "charlie",
@@ -2485,7 +2515,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
             rows.push((*site, row));
         }
     }
-    assert_eq!(RefusalSite::ALL.len(), 30, "the classified sites changed; update this count and §2.2's report");
+    assert_eq!(RefusalSite::ALL.len(), 31, "the classified sites changed; update this count and §2.2's report");
     assert!(
         RefusalSite::ALL.iter().filter(|s| s.stands()).count() == 18,
         "the standing/live split changed; update ACCESS.md §2.2 and the report"
@@ -2500,6 +2530,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
             "alpha" => a.clone(),
             "charlie" => c.clone(),
             "delta" => w.delta.clone(),
+            "echo" => echo.clone(),
             _ => b.clone(),
         };
         let dev = row.device.unwrap_or_else(|| w.dev_for(&who)).to_string();

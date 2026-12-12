@@ -1583,7 +1583,8 @@ export class SyncClient {
       if (frame.t === 'welcome') {
         this.typingOffset = frame.server_time - Date.now();
         this.move('live');
-        void flushUploads(this.device);
+        // absent = this device may write (SYNC §5); any value, one this build does not know too, is read-only
+        void flushUploads(this.device, frame.read_only == null);
         void this.keepFiles();
       }
       let out: string[];

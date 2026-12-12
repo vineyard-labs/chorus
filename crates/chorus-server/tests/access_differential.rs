@@ -234,6 +234,18 @@ struct InitConfig {
     identity_level: bool,
 }
 
+/// One op asked of a device below its account's identity level (`WorldHarness::below_level_answers`).
+struct BelowLevel {
+    op: Op,
+    may_push: bool,
+    below: AckResult,
+    at_level: AckResult,
+    reference: Answer,
+}
+
+/// How many of those the gate let through and refused.
+static LEVEL_PROBES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 #[derive(Clone, Copy, Debug)]
 enum MsgVis {
     All,
@@ -2370,12 +2382,15 @@ impl WorldHarness {
         let mode = if restore_flag { Mode::Replay } else { Mode::Live };
         let ref_ans = judge_write(&w, &subj, &op, mode, now);
 
+        // asked of the state the op meets, so before it is stored
+        let before = self.below_level_answers(&w, &subj, &op, mode);
         let (ack, accepted) = db_op(&self.env, |conn| {
             let s = make_session(&acct, &dev_id, now, 0);
             let (ack, accepted) = ingest::accept(conn, &s, op.clone(), now, restore_flag).unwrap();
             (planted_ack(conn, &op, ack), accepted)
         });
         self.compare_answers(&w, &subj, &op, &ack, &ref_ans, "write", mode, step_idx)?;
+        self.probe_below_level(before, step_idx)?;
 
         if let Some(acc) = accepted {
             // Only record in RefLog if not already present (idempotent retry doesn't duplicate op seq).
@@ -2386,6 +2401,72 @@ impl WorldHarness {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// IDENTITY §11.2 (I3u): every op a case pushes is also asked of a device below its account's
+    /// identity level, as is a pref of that device's own and one of another device's, on both sides:
+    /// the account needs `ident2` in a savepoint, and the same world with the level raised. Each
+    /// entry: the op, the server's answer, the reference's, and the server's to a device at the level.
+    fn below_level_answers(&self, w: &World, subj: &Subject, op: &Op, mode: Mode) -> Vec<BelowLevel> {
+        let Principal::Device { device_id, .. } = &subj.principal else { return Vec::new() };
+        let (now, acct) = (self.now, &subj.account);
+        let mut asked = vec![op.clone()];
+        if op.kind == "pref.set" {
+            for device in [device_id.as_str(), "another-device"] {
+                let mut own = op.clone();
+                own.payload["device"] = json!(device);
+                asked.push(own);
+            }
+        }
+        let mut raised = w.clone();
+        raised.accounts.get_mut(acct).expect("the author's account").needs_ident_level = 2;
+        asked
+            .into_iter()
+            .map(|op| {
+                let reference = judge_write(&raised, subj, &op, mode, now);
+                let (below, at_level) = db_op(&self.env, |conn| {
+                    let ask = |caps: &[&str]| {
+                        with_savepoint(conn, "below_level_sp", || {
+                            chorus_server::accounts::add_need(conn, acct, chorus_core::sync::CAP_IDENT2).unwrap();
+                            let mut s = make_session(acct, device_id, now, 0);
+                            s.caps = caps.iter().map(|c| c.to_string()).collect();
+                            ingest::accept(conn, &s, op.clone(), now, mode == Mode::Replay).unwrap().0
+                        })
+                    };
+                    (ask(&[]), ask(&[chorus_core::sync::CAP_IDENT2]))
+                });
+                BelowLevel {
+                    may_push: chorus_server::accounts::below_level_may_push(&op, device_id),
+                    op,
+                    below,
+                    at_level,
+                    reference,
+                }
+            })
+            .collect()
+    }
+
+    /// The two sides agree about each of [`Self::below_level_answers`]; a refusal of the level gate is
+    /// each side's exact answer, never a drift; what the gate lets through is answered as it is for a
+    /// device at the level; and of the kinds it lets through, it refuses only what that one is refused
+    /// for good.
+    fn probe_below_level(&self, answers: Vec<BelowLevel>, step_idx: usize) -> Result<(), TestCaseError> {
+        let refused: Sig = ("upgrade_required".into(), chorus_core::sync::UPGRADE_LEVEL_TEXT.into(), false, None);
+        for BelowLevel { op, may_push, below, at_level, reference } in answers {
+            let (srv, rf) = (ack_sig(&below), ref_sig(&reference));
+            let gated = srv == refused || rf == refused;
+            let refused_anyway = at_level.error.as_ref().is_some_and(|e| !e.retry);
+            let fails = if gated { srv != rf || (may_push && !refused_anyway) } else { srv != ack_sig(&at_level) };
+            if fails {
+                return Err(TestCaseError::fail(format!(
+                    "BELOW THE LEVEL seed={} step={step_idx}: srv={srv:?} ref={rf:?} at the level={:?}\nop={op:?}",
+                    self.seed,
+                    ack_sig(&at_level)
+                )));
+            }
+            LEVEL_PROBES[usize::from(gated)].fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Tier A.1 / A.3: the server's answer equals `judge_write`'s, code, text and retry
@@ -5160,8 +5241,7 @@ fn access_differential_catches_planted_leaks() {
     // Review r4 high 4, negative control 1, asked of the classifier itself (1a review r4 Opus low
     // 2): a level-1 device whose account needs identity level 2 is refused `upgrade_required` by
     // the reference, and an acceptance of it is nobody's listed entry. The acceptance is
-    // synthesized, not today's ingest: the control used to run the server and passed only because
-    // the server has no version gate yet, so the gate's arrival would have blamed the classifier.
+    // synthesized, not today's ingest, which refuses it too since I3u (asked below).
     {
         let mut h = WorldHarness::new(&InitConfig {
             seed: 0x000A_CCE5_51A0_0006,
@@ -5195,6 +5275,9 @@ fn access_differential_catches_planted_leaks() {
         let device_subject = h.device_subject(0, 0);
         let rf = ref_sig(&judge_write(&w, &device_subject, &send, Mode::Live, now));
         assert_eq!(rf.0, "upgrade_required", "the reference refuses the device below its level: {rf:?}");
+        let below = h.below_level_answers(&w, &device_subject, &send, Mode::Live);
+        assert_eq!(ack_sig(&below[0].below), rf, "the server refuses it in the same words");
+        assert_eq!(below[0].at_level.error, None, "and takes it from a device at the level");
         let accepted: Sig = ("ok".into(), String::new(), false, None);
         assert_eq!(
             classify_answer_drift(&w, &device_subject, &send, &accepted, &rf, now, Mode::Live),
@@ -5294,6 +5377,9 @@ fn access_differential_matches_reference() {
     if let Err(e) = res {
         panic!("access_differential failed (ACCESS_SEED={seed}): {e}");
     }
+    let probes = LEVEL_PROBES.each_ref().map(|n| n.load(Ordering::Relaxed));
+    eprintln!("access_differential: level probes passed={} refused={}", probes[0], probes[1]);
+    assert!(probes.iter().all(|n| *n > 0), "the level gate was asked of both kinds of op: {probes:?}");
     // The stale-entry check is the default seed's contract (the gate and `--quick` runs); another
     // seed (the nightly's) samples other worlds and need not meet every listed difference.
     if seed_override().is_none()

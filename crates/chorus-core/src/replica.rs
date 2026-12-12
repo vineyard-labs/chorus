@@ -156,50 +156,9 @@ impl Replica {
     /// memory is added: what is saved is the truth (r9 A).
     fn settle_saved(&mut self) {
         self.store.settle_restore_markers();
-        self.relist_unsent();
+        self.store.relist_unsent(false);
         let store = &self.store;
         self.engine.held.retain(|id, _| store.ops.get(id).is_some_and(|o| store.wants(o)));
-    }
-
-    /// Unconfirmed ops of this device that the metadata doesn't list go back in the outbox, in
-    /// the order they were made (HLC). A browser's tabs share one store, and a tab that saved the
-    /// metadata last didn't know another tab's new ops (SYNC §6.1): without this a message
-    /// written there and never sent was lost (R29). A protected row (a receipt, or a server copy
-    /// claiming server authority) is server history, never a write of this device (D-488): it is a
-    /// restore copy or nothing.
-    fn relist_unsent(&mut self) {
-        let listed =
-            crate::sort::set(self.store.local_order.iter().map(String::as_str).chain(self.store.restoring.iter()));
-        let mut unsent: Vec<(crate::hlc::Hlc, String)> = self
-            .store
-            .ops
-            .values()
-            .filter(|r| !crate::sync::protected_record(r))
-            .filter(|o| !listed.contains(o.id.as_str()) && self.store.wants(o))
-            .map(|o| (o.hlc, o.id.clone()))
-            .collect();
-        if unsent.is_empty() {
-            return;
-        }
-        crate::sort::ord(&mut unsent);
-        self.store.local_order.extend(unsent.into_iter().map(|(_, id)| id));
-        // Show the outbox in the order the ops were made (by clock), not "whatever was listed, then
-        // the rest" - another tab's saved list need not name this tab's ops. **Safety does
-        // not depend on this**: the engine holds a dependent behind the op that creates what it
-        // names wherever it sits (`ClientEngine::fill_batch`); the order is for the person reading
-        // the queue.
-        let mut order = std::mem::take(&mut self.store.local_order);
-        {
-            let ops = &self.store.ops;
-            order.sort_by(|a, b| match (ops.get(a), ops.get(b)) {
-                (Some(x), Some(y)) => (x.hlc, x.id.as_str()).cmp(&(y.hlc, y.id.as_str())),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            });
-        }
-        self.store.local_order = order;
-        self.store.meta_dirty = true;
     }
 
     /// Ops another tab of this browser made (sent over, SYNC §6.1): into this replica's outbox

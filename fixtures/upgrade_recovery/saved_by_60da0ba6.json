@@ -1,0 +1,181 @@
+{
+  "written_by": "chorus-core at 60da0ba6, the build that was live before the identity level gate",
+  "saved": {
+    "device_id": "d1",
+    "hlc": "019b10076a00-0000-0000000a",
+    "meta": "{\"epoch\":\"e1\",\"cursors\":{},\"scopes\":[\"account:0192f8c2-0000-7000-8000-0000000000a1\",\"space:0192f8c2-0000-7000-8000-0000000000d1\"],\"local_order\":[\"019b1001-0160-7101-8101-010101010101\",\"019b1001-ebc0-7202-8202-020202020202\",\"019b1002-d620-7303-8303-030303030303\",\"019b1003-c080-7404-8404-040404040404\",\"019b1004-aae0-7505-8505-050505050505\",\"019b1006-7fa0-7707-8707-070707070707\",\"019b1007-6a00-7808-8808-080808080808\"],\"rejected\":{\"019b1001-0160-7101-8101-010101010101\":{\"code\":\"upgrade_required\",\"message\":\"Update Chorus to keep switching and posting\",\"retry\":false},\"019b1001-ebc0-7202-8202-020202020202\":{\"code\":\"upgrade_required\",\"message\":\"Update Chorus to keep switching and posting\",\"retry\":false},\"019b1002-d620-7303-8303-030303030303\":{\"code\":\"upgrade_required\",\"message\":\"Update Chorus to keep switching and posting\",\"retry\":false},\"019b1003-c080-7404-8404-040404040404\":{\"code\":\"forbidden\",\"message\":\"that member belongs to another account\",\"retry\":false},\"019b1004-aae0-7505-8505-050505050505\":{\"code\":\"chat_read_only\",\"message\":\"This chat is read-only\",\"retry\":false},\"019b1006-7fa0-7707-8707-070707070707\":{\"code\":\"upgrade_required\",\"message\":\"Update Chorus to keep switching and posting\",\"retry\":false}},\"restoring\":[],\"dismissed_parents\":[[\"message\",\"0192f8c2-0000-7000-8000-0000000000e2\"]],\"dropped\":[\"019b1005-9540-7606-8606-060606060606\"],\"account\":\"0192f8c2-0000-7000-8000-0000000000a1\"}",
+    "node": 10,
+    "rows": [
+      {
+        "id": "019b1001-0160-7101-8101-010101010101",
+        "json": "{\"id\":\"019b1001-0160-7101-8101-010101010101\",\"kind\":\"message.send\",\"v\":1,\"scope\":\"space:0192f8c2-0000-7000-8000-0000000000d1\",\"entity_id\":\"0192f8c2-0000-7000-8000-0000000000e1\",\"hlc\":\"019b10010160-0000-0000000a\",\"device_at\":1765500060000,\"tz_offset_min\":780,\"mono\":5001,\"boot_id\":\"b1\",\"time_source\":\"auto\",\"seen_seq\":0,\"member_id\":null,\"payload\":{\"authors\":[\"0192f8c2-0000-7000-8000-0000000000b1\"],\"channel_id\":\"0192f8c2-0000-7000-8000-0000000000c1\",\"entities\":[],\"text\":\"On the phone\"}}",
+        "record_format": 1
+      },
+      {
+        "id": "019b1001-ebc0-7202-8202-020202020202",
+        "json": "{\"id\":\"019b1001-ebc0-7202-8202-020202020202\",\"kind\":\"front.switch\",\"v\":1,\"scope\":\"account:0192f8c2-0000-7000-8000-0000000000a1\",\"entity_id\":\"0192f8c2-0000-7000-8000-0000000000f1\",\"hlc\":\"019b1001ebc0-0000-0000000a\",\"device_at\":1765500120000,\"tz_offset_min\":780,\"mono\":5002,\"boot_id\":\"b1\",\"time_source\":\"auto\",\"seen_seq\":0,\"member_id\":null,\"payload\":{\"entries\":[{\"layer\":\"front\",\"position\":0,\"subject_id\":\"0192f8c2-0000-7000-8000-0000000000b1\",\"subject_type\":\"member\"}]}}",
+        "record_format": 1
+      },
+      {
+        "id": "019b1002-d620-7303-8303-030303030303",
+        "json": "{\"id\":\"019b1002-d620-7303-8303-030303030303\",\"kind\":\"read.mark\",\"v\":1,\"scope\":\"space:0192f8c2-0000-7000-8000-0000000000d1\",\"entity_id\":null,\"hlc\":\"019b1002d620-0000-0000000a\",\"device_at\":1765500180000,\"tz_offset_min\":780,\"mono\":5003,\"boot_id\":\"b1\",\"time_source\":\"auto\",\"seen_seq\":0,\"member_id\":null,\"payload\":{\"channel_id\":\"0192f8c2-0000-7000-8000-0000000000c1\",\"message_at\":1765500060000,\"message_id\":\"0192f8c2-0000-7000-8000-0000000000e1\",\"reader_member_id\":\"\"}}",
+        "record_format": 1
+      },
+      {
+        "id": "019b1003-c080-7404-8404-040404040404",
+        "json": "{\"id\":\"019b1003-c080-7404-8404-040404040404\",\"kind\":\"member.set\",\"v\":1,\"scope\":\"account:0192f8c2-0000-7000-8000-0000000000a1\",\"entity_id\":\"0192f8c2-0000-7000-8000-0000000000b9\",\"hlc\":\"019b1003c080-0000-0000000a\",\"device_at\":1765500240000,\"tz_offset_min\":780,\"mono\":5004,\"boot_id\":\"b1\",\"time_source\":\"auto\",\"seen_seq\":0,\"member_id\":null,\"payload\":{\"name\":\"Not ours\"}}",
+        "record_format": 1
+      },
+      {
+        "id": "019b1004-aae0-7505-8505-050505050505",
+        "json": "{\"id\":\"019b1004-aae0-7505-8505-050505050505\",\"kind\":\"message.send\",\"v\":1,\"scope\":\"space:0192f8c2-0000-7000-8000-0000000000d1\",\"entity_id\":\"0192f8c2-0000-7000-8000-0000000000e5\",\"hlc\":\"019b1004aae0-0000-0000000a\",\"device_at\":1765500300000,\"tz_offset_min\":780,\"mono\":5005,\"boot_id\":\"b1\",\"time_source\":\"auto\",\"seen_seq\":0,\"member_id\":null,\"payload\":{\"authors\":[\"0192f8c2-0000-7000-8000-0000000000b1\"],\"channel_id\":\"0192f8c2-0000-7000-8000-0000000000c2\",\"entities\":[],\"text\":\"In a chat that is read-only\"}}",
+        "record_format": 1
+      },
+      {
+        "id": "019b1006-7fa0-7707-8707-070707070707",
+        "json": "{\"id\":\"019b1006-7fa0-7707-8707-070707070707\",\"kind\":\"message.send\",\"v\":1,\"scope\":\"space:0192f8c2-0000-7000-8000-0000000000d1\",\"entity_id\":\"0192f8c2-0000-7000-8000-0000000000e3\",\"hlc\":\"019b10067fa0-0000-0000000a\",\"device_at\":1765500420000,\"tz_offset_min\":780,\"mono\":5007,\"boot_id\":\"b1\",\"time_source\":\"auto\",\"seen_seq\":0,\"member_id\":null,\"payload\":{\"authors\":[\"0192f8c2-0000-7000-8000-0000000000b1\"],\"channel_id\":\"0192f8c2-0000-7000-8000-0000000000c1\",\"entities\":[],\"reply_to\":\"0192f8c2-0000-7000-8000-0000000000e1\",\"text\":\"And another thing\"}}",
+        "record_format": 1
+      },
+      {
+        "id": "019b1007-6a00-7808-8808-080808080808",
+        "json": "{\"id\":\"019b1007-6a00-7808-8808-080808080808\",\"kind\":\"message.send\",\"v\":1,\"scope\":\"space:0192f8c2-0000-7000-8000-0000000000d1\",\"entity_id\":\"0192f8c2-0000-7000-8000-0000000000e4\",\"hlc\":\"019b10076a00-0000-0000000a\",\"device_at\":1765500480000,\"tz_offset_min\":780,\"mono\":5008,\"boot_id\":\"b1\",\"time_source\":\"auto\",\"seen_seq\":0,\"member_id\":null,\"payload\":{\"authors\":[\"0192f8c2-0000-7000-8000-0000000000b1\"],\"channel_id\":\"0192f8c2-0000-7000-8000-0000000000c1\",\"entities\":[],\"text\":\"Offline\"}}",
+        "record_format": 1
+      }
+    ]
+  },
+  "ids": {
+    "dismissed": "019b1005-9540-7606-8606-060606060606",
+    "message": "019b1001-0160-7101-8101-010101010101",
+    "other refusal": "019b1003-c080-7404-8404-040404040404",
+    "quiet chat": "019b1004-aae0-7505-8505-050505050505",
+    "read mark": "019b1002-d620-7303-8303-030303030303",
+    "reply": "019b1006-7fa0-7707-8707-070707070707",
+    "switch": "019b1001-ebc0-7202-8202-020202020202",
+    "waiting": "019b1007-6a00-7808-8808-080808080808"
+  },
+  "cases": [
+    {
+      "name": "every need met",
+      "caps": [
+        "ident2"
+      ],
+      "welcome": {
+        "t": "welcome",
+        "server_time": 1765600000000,
+        "epoch": "e1",
+        "account_id": "0192f8c2-0000-7000-8000-0000000000a1",
+        "offset_ms": 0,
+        "scopes": [
+          "account:0192f8c2-0000-7000-8000-0000000000a1",
+          "space:0192f8c2-0000-7000-8000-0000000000d1"
+        ],
+        "max_seq": {},
+        "reconcile": false,
+        "core_min": "0.1.0"
+      },
+      "pushed": [
+        "019b1001-0160-7101-8101-010101010101",
+        "019b1001-ebc0-7202-8202-020202020202",
+        "019b1007-6a00-7808-8808-080808080808",
+        "019b1002-d620-7303-8303-030303030303",
+        "019b1006-7fa0-7707-8707-070707070707"
+      ],
+      "issues": [
+        "019b1003-c080-7404-8404-040404040404",
+        "019b1004-aae0-7505-8505-050505050505"
+      ]
+    },
+    {
+      "name": "still below the level",
+      "caps": [],
+      "welcome": {
+        "t": "welcome",
+        "server_time": 1765600000000,
+        "epoch": "e1",
+        "account_id": "0192f8c2-0000-7000-8000-0000000000a1",
+        "offset_ms": 0,
+        "scopes": [
+          "account:0192f8c2-0000-7000-8000-0000000000a1",
+          "space:0192f8c2-0000-7000-8000-0000000000d1"
+        ],
+        "max_seq": {},
+        "reconcile": false,
+        "core_min": "0.1.0",
+        "read_only": "upgrade_required"
+      },
+      "pushed": [
+        "019b1007-6a00-7808-8808-080808080808"
+      ],
+      "issues": [
+        "019b1001-0160-7101-8101-010101010101",
+        "019b1001-ebc0-7202-8202-020202020202",
+        "019b1002-d620-7303-8303-030303030303",
+        "019b1003-c080-7404-8404-040404040404",
+        "019b1004-aae0-7505-8505-050505050505",
+        "019b1006-7fa0-7707-8707-070707070707"
+      ]
+    },
+    {
+      "name": "the account is disabled",
+      "caps": [
+        "ident2"
+      ],
+      "welcome": {
+        "t": "welcome",
+        "server_time": 1765600000000,
+        "epoch": "e1",
+        "account_id": "0192f8c2-0000-7000-8000-0000000000a1",
+        "offset_ms": 0,
+        "scopes": [
+          "account:0192f8c2-0000-7000-8000-0000000000a1",
+          "space:0192f8c2-0000-7000-8000-0000000000d1"
+        ],
+        "max_seq": {},
+        "reconcile": false,
+        "core_min": "0.1.0",
+        "read_only": "suspended"
+      },
+      "pushed": [
+        "019b1007-6a00-7808-8808-080808080808"
+      ],
+      "issues": [
+        "019b1001-0160-7101-8101-010101010101",
+        "019b1001-ebc0-7202-8202-020202020202",
+        "019b1002-d620-7303-8303-030303030303",
+        "019b1003-c080-7404-8404-040404040404",
+        "019b1004-aae0-7505-8505-050505050505",
+        "019b1006-7fa0-7707-8707-070707070707"
+      ]
+    },
+    {
+      "name": "read-only for a reason this build does not know",
+      "caps": [],
+      "welcome": {
+        "t": "welcome",
+        "server_time": 1765600000000,
+        "epoch": "e1",
+        "account_id": "0192f8c2-0000-7000-8000-0000000000a1",
+        "offset_ms": 0,
+        "scopes": [
+          "account:0192f8c2-0000-7000-8000-0000000000a1",
+          "space:0192f8c2-0000-7000-8000-0000000000d1"
+        ],
+        "max_seq": {},
+        "reconcile": false,
+        "core_min": "0.1.0",
+        "read_only": "paused"
+      },
+      "pushed": [
+        "019b1007-6a00-7808-8808-080808080808"
+      ],
+      "issues": [
+        "019b1001-0160-7101-8101-010101010101",
+        "019b1001-ebc0-7202-8202-020202020202",
+        "019b1002-d620-7303-8303-030303030303",
+        "019b1003-c080-7404-8404-040404040404",
+        "019b1004-aae0-7505-8505-050505050505",
+        "019b1006-7fa0-7707-8707-070707070707"
+      ]
+    }
+  ]
+}
