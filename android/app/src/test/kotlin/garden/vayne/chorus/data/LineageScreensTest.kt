@@ -7,7 +7,9 @@ import garden.vayne.chorus.data.LineageFixture.ME
 import garden.vayne.chorus.data.LineageFixture.NOW
 import garden.vayne.chorus.data.LineageFixture.Op
 import garden.vayne.chorus.data.LineageFixture.Remap
+import garden.vayne.chorus.data.LineageFixture.ash
 import garden.vayne.chorus.data.LineageFixture.ember
+import garden.vayne.chorus.data.LineageFixture.kai
 import garden.vayne.chorus.data.LineageFixture.model
 import garden.vayne.chorus.data.LineageFixture.moss
 import garden.vayne.chorus.data.LineageFixture.recordId
@@ -40,6 +42,9 @@ class LineageScreensTest {
         val both = InsightsData.snapshot(fronting(remap("recreated", wren, ember, past = "both", at = NOW - 3 * HOUR)), 7, NOW)
         assertEquals(0L, both.together)
         assertEquals(emptyList<FrontPair>(), both.pairs)
+        // the longest goes to whoever the chart credits, joined across the remap
+        val split = fronting(remap("recreated", wren, ember, ash, at = NOW - 3 * HOUR))
+        assertEquals(FrontStretch(ember, NOW - 5 * HOUR, 3 * 3600), InsightsData.snapshot(split, 7, NOW).longest)
     }
 
     @Test fun aProfilesFrontTimeIsWhatReadsAsTheirs() {
@@ -87,6 +92,12 @@ class LineageScreensTest {
         assertEquals(listOf(ember, null), change("recreated", "both").let { listOf(to(it, moss), to(it, ember)) })
         assertEquals(listOf(wren, null), change("recreated", "keep").let { listOf(to(it, moss), to(it, ember)) })
         assertEquals(listOf(wren, null), change("shared", "both").let { listOf(to(it, ember, DEC1 + HOUR), to(it, wren, DEC1 + HOUR)) })
+        // the first heir was deleted: the next one, if that is not you
+        val split = remap("recreated", wren, ember, ash)
+        fun without(id: String) = listOf(Op(NOW - HOUR, "member.delete", id, JSONObject()))
+        assertEquals(ember, to(model(split), kai))
+        assertEquals(listOf(ash, null), model(split, more = without(ember)).let { listOf(to(it, kai), to(it, ash)) })
+        assertNull(to(model(more = without(wren)), moss))
     }
 
     @Test fun aProfileCountsMessagesForWhoeverTheyReadAs() {

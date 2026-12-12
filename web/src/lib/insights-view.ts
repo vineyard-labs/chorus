@@ -46,8 +46,9 @@ export function insightColumns(daily: DailyTime[], range: InsightRange, from: nu
 export interface InsightStats { switches: number; previous: number; together: number; busiestHour: number | null; longest: { id: string; start: number; seconds: number } | null }
 
 /** The tiles and patterns: changes in the range and just before it, the busiest local hour, the
- * longest unbroken stretch of one member, and the time two or more were here at once. */
-export function insightStats(changes: readonly number[], intervals: readonly Interval[], from: number, now: number, days: number, layer: string, timeZone?: string): InsightStats {
+ * longest unbroken stretch of one member, and the time two or more were here at once. `credited`:
+ * the intervals the chart counts, when a remap gives one stretch to several; the longest is theirs. */
+export function insightStats(changes: readonly number[], intervals: readonly Interval[], from: number, now: number, days: number, layer: string, timeZone?: string, credited: readonly Interval[] = intervals): InsightStats {
   const inRange = changes.filter((t) => t >= from && t <= now);
   const previousFrom = windowStart(from - 1, days, timeZone);
   const previous = changes.filter((t) => t >= previousFrom && t < from).length;
@@ -56,17 +57,20 @@ export function insightStats(changes: readonly number[], intervals: readonly Int
   for (const t of inRange) perHour.set(hourOf(t), (perHour.get(hourOf(t)) ?? 0) + 1);
   const busiestHour = [...perHour].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0]?.[0] ?? null;
   // each member's time as unbroken stretches, so a switch that keeps someone does not split them
-  const byMember = new Map<string, [number, number][]>();
-  for (const i of [...intervals].filter((x) => x.subject_type === 'member' && x.level === layer).sort((a, b) => a.start_at - b.start_at)) {
-    const a = Math.max(i.start_at, from), b = Math.min(i.end_at ?? now, now);
-    if (b <= a) continue;
-    const spans = byMember.get(i.subject_id) ?? [];
-    const last = spans[spans.length - 1];
-    if (last && a <= last[1]) last[1] = Math.max(last[1], b); else spans.push([a, b]);
-    byMember.set(i.subject_id, spans);
-  }
-  const stretches = [...byMember].flatMap(([id, spans]) => spans.map(([a, b]) => ({ id, start: a, end: b, seconds: Math.floor((b - a) / 1000) })));
-  const longest = [...stretches].sort((a, b) => b.seconds - a.seconds || a.start - b.start || a.id.localeCompare(b.id))[0] ?? null;
+  const stretchesOf = (rows: readonly Interval[]) => {
+    const byMember = new Map<string, [number, number][]>();
+    for (const i of [...rows].filter((x) => x.subject_type === 'member' && x.level === layer).sort((a, b) => a.start_at - b.start_at)) {
+      const a = Math.max(i.start_at, from), b = Math.min(i.end_at ?? now, now);
+      if (b <= a) continue;
+      const spans = byMember.get(i.subject_id) ?? [];
+      const last = spans[spans.length - 1];
+      if (last && a <= last[1]) last[1] = Math.max(last[1], b); else spans.push([a, b]);
+      byMember.set(i.subject_id, spans);
+    }
+    return [...byMember].flatMap(([id, spans]) => spans.map(([a, b]) => ({ id, start: a, end: b, seconds: Math.floor((b - a) / 1000) })));
+  };
+  const stretches = stretchesOf(intervals);
+  const longest = (credited === intervals ? [...stretches] : stretchesOf(credited)).sort((a, b) => b.seconds - a.seconds || a.start - b.start || a.id.localeCompare(b.id))[0] ?? null;
   const edges = stretches.flatMap((s) => [[s.start, 1], [s.end, -1]] as [number, number][]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   let here = 0, at = from, together = 0;
   for (const [t, step] of edges) { if (here >= 2) together += t - at; here += step; at = t; }

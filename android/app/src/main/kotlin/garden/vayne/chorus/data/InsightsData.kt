@@ -53,12 +53,13 @@ object InsightsData {
             .filter { it.frontId == h.frontId && (it.endAt ?: now) > from && it.startAt < now } }
         fun legacy(single: Boolean) = model.frontIntervals.let { lineage?.fronts(it, single) ?: it }.filter { (it.endAt ?: now) > from && it.startAt < now }
         val named = named(false)
-        val candidates = named(true)?.map { i -> FrontInterval(i.id, i.presence.subjectType, i.presence.subjectId,
-            i.presence.layerId, i.presence.isPrimary, i.startAt, i.endAt) }
-            ?: legacy(true)
+        fun plain(i: NamedFrontInterval) = FrontInterval(i.id, i.presence.subjectType, i.presence.subjectId,
+            i.presence.layerId, i.presence.isPrimary, i.startAt, i.endAt)
+        val candidates = named(true)?.map(::plain) ?: legacy(true)
+        val credited = named?.map(::plain) ?: legacy(false)
         val intervals = if (named != null) JSONArray().apply { for (row in named) put(row.toJson()
             .put("start_at", maxOf(row.startAt, from)).put("end_at", minOf(row.endAt ?: now, now))) }
-            else JSONArray().apply { for (row in legacy(false)) put(JSONObject()
+            else JSONArray().apply { for (row in credited) put(JSONObject()
             .put("id", row.id).put("subject_type", row.subjectType).put("subject_id", row.subjectId)
             .put("level", row.level).put("is_primary", row.isPrimary)
             .put("start_at", maxOf(row.startAt, from)).put("end_at", minOf(row.endAt ?: now, now))) }
@@ -84,8 +85,9 @@ object InsightsData {
             week.toString() to day.memberId
         }.map { (key, group) -> FrontDay(key.first, key.second, group.sumOf { it.seconds },
             group.sumOf { it.primarySeconds }) }.sortedWith(compareBy<FrontDay> { it.day }.thenBy { it.memberId })
-        val active = candidates.filter { it.subjectType == "member" && it.level == layerId }
+        fun onLayer(rows: List<FrontInterval>) = rows.filter { it.subjectType == "member" && it.level == layerId }
             .sortedBy { it.startAt }
+        val active = onLayer(candidates)
         val pairTotals = HashMap<Pair<String, String>, Long>()
         for (i in active.indices) for (j in i + 1 until active.size) {
             val a = active[i]; val b = active[j]
@@ -110,7 +112,7 @@ object InsightsData {
         val busiest = changes.filter { it in from..now }.groupingBy { Instant.ofEpochMilli(it).atZone(zone).hour }.eachCount()
             .entries.sortedWith(compareByDescending<Map.Entry<Int, Int>> { it.value }.thenBy { it.key }).firstOrNull()?.key
         // each member's time as unbroken stretches, so a switch that keeps someone doesn't split them
-        val stretches = active.groupBy { it.subjectId }.mapValues { (_, rows) ->
+        fun stretches(of: List<FrontInterval>) = of.groupBy { it.subjectId }.mapValues { (_, rows) ->
             val out = ArrayList<LongArray>()
             for (row in rows.sortedBy { it.startAt }) {
                 val a = maxOf(row.startAt, from); val b = minOf(row.endAt ?: now, now)
@@ -120,9 +122,10 @@ object InsightsData {
             }
             out
         }
-        val longest = stretches.flatMap { (member, spans) -> spans.map { FrontStretch(member, it[0], (it[1] - it[0]) / 1000) } }
+        // the longest goes to whoever the chart credits with that time
+        val longest = stretches(onLayer(credited)).flatMap { (member, spans) -> spans.map { FrontStretch(member, it[0], (it[1] - it[0]) / 1000) } }
             .sortedWith(compareByDescending<FrontStretch> { it.seconds }.thenBy { it.startAt }.thenBy { it.memberId }).firstOrNull()
-        val edges = stretches.values.flatten().flatMap { listOf(it[0] to 1, it[1] to -1) }
+        val edges = stretches(active).values.flatten().flatMap { listOf(it[0] to 1, it[1] to -1) }
             .sortedWith(compareBy<Pair<Long, Int>> { it.first }.thenBy { it.second })
         var here = 0; var last = from; var together = 0L
         for ((at, step) in edges) {

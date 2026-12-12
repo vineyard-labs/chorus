@@ -183,8 +183,8 @@ internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
     val handoverChat = remember(model.spaces, model.channels) { if (person) null else Special.channel(model, Special.HANDOVER) }
     val acknowledger = remember(model) { Handover.reader(model, accountId) }
     val handoverView = rememberHandoverView(chorus, model, handoverChat?.id, acknowledger?.id)
-    val handoverCard = remember(handoverView, model.handoverMessages, model.members) {
-        Handover.card(handoverView, model.handoverMessages, model.lineage) { model.member(it)?.shownName.orEmpty() }
+    val handoverCard = remember(handoverView, model.handoverMessages, model.members, model.lineage) {
+        Handover.card(handoverView, model.handoverMessages, model.lineage) { model.member(it)?.shownName ?: model.goneNames[it].orEmpty() }
     }
     var reading by remember { mutableStateOf(false) }
     val chatRows = remember(model, accountId, directory, privateCards) { chatListRows(model, null, accountId, directory, emptyMap(), privateCards) }

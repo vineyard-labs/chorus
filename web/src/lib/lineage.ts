@@ -249,10 +249,11 @@ export function authorText(l: Lineage | null | undefined, row: Written, name: (i
 /** Who to draw for a record: its face and colour are the first one's. With no remap, the row's own list. */
 export const authorIds = (l: Lineage | null | undefined, row: Written): string[] => l?.byline(row)?.ids ?? row.authors;
 
-/** Who to write to about one of our records: whoever it reads as, someone still here first. Null
- *  when that is `self`, or someone who is `self` now: nobody has a chat with themselves. */
-export function privateWith(l: Lineage | null | undefined, row: Written, self: string | null | undefined): string | null {
-  const ids = authorIds(l, row);
+/** Who to write to about one of our records: whoever it reads as that we still `have`, someone
+ *  current first. Null when nobody is left, or that is `self`, or someone who is `self` now: nobody
+ *  has a chat with themselves. */
+export function privateWith(l: Lineage | null | undefined, row: Written, self: string | null | undefined, have: (id: string) => boolean): string | null {
+  const ids = authorIds(l, row).filter(have);
   const here = (id: string) => !l || l.current(id).includes(id);
   const to = ids.find(here) ?? ids[0];
   return !to || !self || to === self || (!here(to) && l!.current(to).includes(self)) ? null : to;

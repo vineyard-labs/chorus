@@ -567,7 +567,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         if (receiptsOn && syncStatus == Status.Live) chorus.fetchReceipts(id)
     }
     val ticksByMessage by produceState<Map<String, String>>(emptyMap(), messages, marksRead, receipts, receiptsOn,
-        model.accountPrefs.readPerMember) {
+        model.accountPrefs.readPerMember, model.lineage) {
         val account = chorus.device?.accountId.orEmpty()
         val readers = if (model.accountPrefs.readPerMember) marksRead.filter { it.member.isNotEmpty() } else emptyList()
         val friends = if (receiptsOn) receipts[channel?.id].orEmpty() else emptyList()

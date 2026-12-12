@@ -258,10 +258,10 @@ fun Model.byline(m: ChatMessage): Byline? = lineage?.byline(m.accountId, m.autho
 fun Model.byline(post: JournalPost): Byline? = lineage?.byline(post.accountId, post.authors, post.occurredAt)
 fun Model.authorIds(m: ChatMessage): List<String> = byline(m)?.ids ?: m.authors
 fun Model.authorIds(post: JournalPost): List<String> = byline(post)?.ids ?: post.authors
-/** Who to write to about one of our messages: whoever it reads as, someone still here first. Null when that is
- * [self], or someone who is [self] now: nobody has a chat with themselves (web: `privateWith`). */
+/** Who to write to about one of our messages: whoever it reads as that we still have, someone current first.
+ * Null when nobody is left, or that is [self], or someone who is [self] now: nobody has a chat with themselves (web: `privateWith`). */
 fun Model.privateWith(m: ChatMessage, self: String?): String? {
-    val ids = authorIds(m)
+    val ids = authorIds(m).filter { member(it) != null }
     fun here(id: String) = lineage?.current(id)?.contains(id) ?: true
     val to = ids.firstOrNull(::here) ?: ids.firstOrNull()
     return to?.takeUnless { self == null || it == self || !here(it) && self in lineage!!.current(it) }
