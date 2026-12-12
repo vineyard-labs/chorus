@@ -803,6 +803,8 @@ export class SyncClient {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (this.beatTimer) clearTimeout(this.beatTimer);
     this.reconnectTimer = this.beatTimer = null;
+    // Upload permission lasts only for this welcome, including automatic retries.
+    if (from === 'live' && to !== 'live') void flushUploads(this.device, false);
     if (this.ws && to !== 'live') {
       const ws = this.ws;
       this.ws = null; // its handlers stop here
