@@ -778,13 +778,7 @@ type Place = (i64, String);
 /// what came before it. A row it had replaced, with nothing since, waits again exactly as it was
 /// (id, due time, draws, alert). Otherwise: who the follower knew before it, and the place in line
 /// after which they belong.
-fn undo(
-    conn: &Connection,
-    f: &Follow,
-    front: &str,
-    op: &str,
-    now: i64,
-) -> anyhow::Result<(Vec<Seen>, Option<Place>)> {
+fn undo(conn: &Connection, f: &Follow, front: &str, op: &str, now: i64) -> anyhow::Result<(Vec<Seen>, Option<Place>)> {
     let Some((r, into, live)) = told(conn, f, front, op, false)? else { return Ok(Default::default()) };
     conn.execute(
         &format!(
