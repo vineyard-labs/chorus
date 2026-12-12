@@ -6,27 +6,20 @@ import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { core, loadCore } from './core';
 import { WebReplica } from './core/pkg/chorus_wasm.js';
-import { changeOf, dateProblem, endDual, laterText, removeDual, replaceText, reviveDual, sharesText, subsystemOffer, writeDual, type Draft, type DualOp } from './dual-edit';
+import { changeOf, dateProblem, endDual, laterText, removeDual, replaceText, reviveDual, shareOne, sharesText, subsystemOffer, writeDual, type Draft, type DualOp } from './dual-edit';
 import { dualsOf, type Dual, type Duals } from './duals';
 import { counts } from './member-directory';
 import { rest, type Words } from './remap-preview';
 import { wordsFor } from './remap-words';
 import type { Projection } from './sync/client';
-import { accountOps, DAY, DEC1, ME, nameOf, NOW, who, type Op, type RemapShape } from './testing/lineage-fixture';
+import { DAY0, dualOps, dualRow, front, rowId, typeOps } from './testing/dual-fixture';
+import { DEC1, ME, nameOf, NOW, who, type Op, type RemapShape } from './testing/lineage-fixture';
 
 beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
 
 const { wren, ember, ash, moss, kai } = who;
-const DAY0 = DEC1 - 20 * DAY;
-const rowId = (n: number) => `0192f8c2-0000-7000-9000-${n.toString(16).padStart(12, '0')}`;
-const typeOps = (): Op[] => { const t = core.dualTemplate(ME); return t.patches.map((p, i) => [DAY0 + i, 'reltype.set', t.id, p]); };
-const dualRow = (n: number, ends: string[], more: object = {}): Op =>
-  [DAY0 + 10 + n, 'relationship.set', rowId(n), { form: 'v2', type_id: core.dualTemplate(ME).id, ends: ends.map((id) => ({ role: 'peer', kind: 'member', id })), visibility: { mode: 'private' }, ...more }];
-const front = (...ids: string[]): Op => [NOW - 1000, 'front.switch', rowId(900), { entries: ids.map((id, i) => ({ subject_type: 'member', subject_id: id, level: 'front', is_primary: i === 0 })) }];
-const v2 = (text: string) => JSON.stringify((JSON.parse(text) as { kind: string; payload: Record<string, unknown>; v: number }[]).map((o) =>
-  ((o.kind === 'reltype.set' && !('name' in o.payload)) || o.kind === 'relationship.set' ? { ...o, v: 2 } : o)));
 
-const replicaOf = (more: Op[], remaps: RemapShape[] = []) => { const r = new WebReplica('fixture', 1); r.absorb(v2(accountOps(remaps, more)), '[]'); return r; };
+const replicaOf = (more: Op[], remaps: RemapShape[] = []) => { const r = new WebReplica('fixture', 1); r.absorb(dualOps(more, remaps), '[]'); return r; };
 const projected = (more: Op[], remaps: RemapShape[] = []) => JSON.parse(replicaOf(more, remaps).projection()) as Projection;
 const bind = (more: Op[], remaps: RemapShape[] = []): Duals => dualsOf(projected([...typeOps(), ...more], remaps), ME, NOW)!;
 const list = (d: Duals, ids: string[] = Object.values(who)) => d.list(ids.map((id) => ({ id }))).map((r) => nameOf(r.id));
@@ -236,6 +229,7 @@ describe('what the sheet writes', () => {
     expect(offer(sub(G, wren), [wren, ember], [])).toBeNull(); // a change that adds nobody asks nothing
     expect(offer([...sub(G, wren), ...sub(H, ember)], [wren, ember, kai])).toEqual({ kind: 'several' });
     expect(offer([...sub(G, wren), inside(G, ash), ...sub(H, ash), inside(H, ember)], [wren, ember])).toMatchObject({ members: [], blocked: [ember] });
+    expect([shareOne(projected(sub(G, wren)), ME, [wren, ember]), shareOne(projected([...sub(G, wren), [DAY0 + 3, 'pref.set', rowId(802), { device: '', key: `member_subsystem:${ember}`, value: G }]]), ME, [wren, ember])]).toEqual([false, true]);
     expect(offer([...sub(G, wren), inside(G, kai), inside(G, ember)], [wren, ember, kai])).toMatchObject({ members: [ember], blocked: [kai] });
   });
 

@@ -9,11 +9,13 @@
   import * as fd from '../fronting-display';
   import { frontingUi } from '../fronting-ui.svelte';
   import { ownMembers, whoKey, whoMap, type Who } from '../fronting-subjects';
+  import { dualsOf } from '../duals';
   import { statusLines, stretchStarts } from '../member-status-line';
   import LinkDevice from './LinkDevice.svelte';
   import Icon from './Icon.svelte';
   import Face from './Face.svelte';
   import ReviewRow from './ReviewRow.svelte';
+  import DualSwap from './DualSwap.svelte';
   import PlaceSheet from './PlaceSheet.svelte';
   import MemberState from './MemberState.svelte';
   import MenuSheet from './kit/MenuSheet.svelte';
@@ -31,7 +33,10 @@
   const layers = $derived(frontLayers(projection, sync.accountId));
   const who = $derived(whoMap(projection));
   const own = $derived(ownMembers(projection));
-  const scene = $derived(fd.scene(layers, selected?.entries ?? [], display, frontId, own.map((m) => m.id)));
+  // one of each dual shows on a front, with "⇄" to whoever else is on it (IDENTITY §5.4.1); a change still starts from everyone who is
+  const duals = $derived(dualsOf(projection));
+  const shownOn = (f: (typeof fronts)[number]) => duals?.front(f.id, f.entries) ?? f.entries;
+  const scene = $derived(fd.scene(layers, selected ? shownOn(selected) : [], display, frontId, (duals?.away(own, selected?.entries ?? []) ?? own).map((m) => m.id)));
   // when each subject arrived: the front's effective history, cached per front change (never per render)
   const since = $derived(stretchStarts(projection, frontId));
   // each member's state line while it still shows (the one reader, IDENTITY §5.9)
@@ -75,6 +80,8 @@
     const name = selected?.name ?? 'Body';
     place([{ type: w.type, id: w.id, layer: null, present: true }], `${w.name} left ${name}`, configured ? frontId : null, selected?.entries ?? [], scene.nested[0]?.id);
   }
+  const swaps = (e: FrontPresence) => (duals && e.subject_type === 'member' ? duals.frontSwaps(frontId, e.subject_id) : []).map((id) => who.get(whoKey('member', id))).filter((w): w is Who => !!w);
+  const layerOf = (w: Who) => layers.find((l) => l.id === selected?.entries.find((e) => e.subject_type === w.type && e.subject_id === w.id)?.layer_id)?.name ?? null;
   const open = (e: FrontPresence) => { const w = whoOf(e); if (w) placing = w; };
   function otherSummary(f: (typeof fronts)[number]): string {
     const named = projection.front_systems?.[sync.accountId];
@@ -84,20 +91,24 @@
       f.state === 'following' ? `follows ${f.sourceName ?? 'another front'}` : f.state === 'overridden' ? 'changed by hand' : null].filter(Boolean) as string[];
     if (parts.length) return parts.join(' · ');
     return layers.map((l) => {
-      const here = f.entries.filter((e) => e.layer_id === l.id);
+      const here = shownOn(f).filter((e) => e.layer_id === l.id);
       return here.length ? `${l.name}: ${here.length === 1 ? whoOf(here[0])?.name ?? '' : here.length}` : null;
     }).filter(Boolean).join(' · ') || 'No one here';
   }
   const simpleRest = $derived(scene.all.filter((l) => l.id !== scene.nested[0]?.id && !l.hidden).flatMap((l) => l.entries.map((e) => ({ e, l }))));
 </script>
 
+{#snippet swap(e: FrontPresence)}{#if duals}<DualSwap name={whoOf(e)?.name ?? 'Someone'} others={swaps(e)} {dark} sub={layerOf} onpick={(w) => (placing = w)} />{/if}{/snippet}
 {#snippet memberRow(e: FrontPresence, simple: boolean)}
   <div class="row" class:simple>
-    <button class="main" onclick={() => open(e)}>
-      <Face who={whoOf(e)} size={40} {dark} />
-      <span class="info"><strong>{whoOf(e)?.name ?? 'Someone'}</strong>{#if line(e)}<span>{line(e)}</span>{/if}</span>
-      {#if took(e)}<span class="took">{took(e)}</span>{/if}
-    </button>
+    <div class="mid">
+      <button class="main" onclick={() => open(e)}>
+        <Face who={whoOf(e)} size={40} {dark} />
+        <span class="info"><strong>{whoOf(e)?.name ?? 'Someone'}</strong>{#if line(e)}<span>{line(e)}</span>{/if}</span>
+        {#if took(e)}<span class="took">{took(e)}</span>{/if}
+      </button>
+      {@render swap(e)}
+    </div>
     <button class="icon-btn" aria-label="{whoOf(e)?.name ?? 'Someone'} options" onclick={() => { const w = whoOf(e); if (w) rowMenu = w; }}><Icon name="more-vert" size={18} /></button>
   </div>
 {/snippet}
@@ -106,7 +117,7 @@
     <div class="tabs" role="tablist" aria-label="Fronts">
       {#each tabs as f (f.id)}
         <button role="tab" aria-selected={f.id === frontId} class:on={f.id === frontId} onclick={() => (frontingUi.front = f.id)}>
-          <Icon name={fd.icon(f.id, f.name, sync.accountId, display)} size={16} /><span>{f.name}</span><span class="count">{f.entries.length}</span>
+          <Icon name={fd.icon(f.id, f.name, sync.accountId, display)} size={16} /><span>{f.name}</span><span class="count">{shownOn(f).length}</span>
         </button>
       {/each}
       <a class="add-front" href="#/fronts" aria-label="Add or manage fronts"><Icon name="plus" size={16} /></a>
@@ -138,7 +149,7 @@
             <span class="chev" class:up={simpleMore}><Icon name="chevron" size={18} /></span>
           </button>
           {#if simpleMore}<div class="chips">{#each simpleRest as { e, l } (whoKey(e.subject_type, e.subject_id))}
-            <button class="chip" onclick={() => open(e)}><Face who={whoOf(e)} size={24} {dark} /><span>{whoOf(e)?.name}</span>{#if took(e)}<small>{took(e)}</small>{/if}<span class="tag" style={fd.inkVars(l.style, l.color)}>{l.name}</span></button>
+            <button class="chip" onclick={() => open(e)}><Face who={whoOf(e)} size={24} {dark} /><span>{whoOf(e)?.name}</span>{#if took(e)}<small>{took(e)}</small>{/if}<span class="tag" style={fd.inkVars(l.style, l.color)}>{l.name}</span></button>{@render swap(e)}
           {/each}</div>{/if}
         {/if}
       </section>
@@ -170,7 +181,7 @@
                 <div class="layer-foot">
                   <span class="foot-label"><strong>{l.name}</strong>{#if fd.shortAbout(l.about)}<span>{fd.shortAbout(l.about)}</span>{/if}</span>
                   <span class="chips end">{#each l.entries as e (whoKey(e.subject_type, e.subject_id))}
-                    <button class="chip" class:faint={l.style === 'faint' || l.style === 'plain'} onclick={() => open(e)}><Face who={whoOf(e)} size={24} {dark} faint={l.style === 'faint' || l.style === 'plain'} /><span>{whoOf(e)?.name}</span>{#if took(e)}<small>{took(e)}</small>{/if}</button>
+                    <button class="chip" class:faint={l.style === 'faint' || l.style === 'plain'} onclick={() => open(e)}><Face who={whoOf(e)} size={24} {dark} faint={l.style === 'faint' || l.style === 'plain'} /><span>{whoOf(e)?.name}</span>{#if took(e)}<small>{took(e)}</small>{/if}</button>{@render swap(e)}
                   {/each}</span>
                   <button class="icon-btn add" aria-label="Add someone to {l.name}" onclick={() => onswitch(frontId, l.id)}><Icon name="plus" size={18} /></button>
                 </div>
@@ -189,7 +200,7 @@
               <span class="stack">{#each faces.slice(0, 3) as w (whoKey(w.type, w.id))}<Face who={w} size={24} {dark} />{/each}</span>
               <span class="turn" class:down={isOpen}><Icon name="chevron-right" size={18} /></span>
             </button>
-            {#if isOpen}<div class="chips pad">{#each l.entries as e (whoKey(e.subject_type, e.subject_id))}<button class="chip" onclick={() => open(e)}><Face who={whoOf(e)} size={24} {dark} /><span>{whoOf(e)?.name}</span></button>{/each}</div>{/if}
+            {#if isOpen}<div class="chips pad">{#each l.entries as e (whoKey(e.subject_type, e.subject_id))}<button class="chip" onclick={() => open(e)}><Face who={whoOf(e)} size={24} {dark} /><span>{whoOf(e)?.name}</span></button>{@render swap(e)}{/each}</div>{/if}
           </div>
         {/each}
         {#if scene.unlisted.length}<p class="none">Other: {scene.unlisted.map((e) => whoOf(e)?.name).filter(Boolean).join(', ')}</p>{/if}
@@ -211,7 +222,7 @@
           <button class="other" onclick={() => (frontingUi.front = f.id)}>
             <span class="round"><Icon name={fd.icon(f.id, f.name, sync.accountId, display)} size={18} /></span>
             <span class="info"><strong>{f.name}</strong><span>{otherSummary(f)}</span></span>
-            <span class="stack">{#each f.entries.slice(0, 3) as e (whoKey(e.subject_type, e.subject_id))}<Face who={whoOf(e)} size={24} {dark} />{/each}</span>
+            <span class="stack">{#each shownOn(f).slice(0, 3) as e (whoKey(e.subject_type, e.subject_id))}<Face who={whoOf(e)} size={24} {dark} />{/each}</span>
             <Icon name="chevron-right" size={18} />
           </button>
         {/each}
@@ -274,6 +285,8 @@
   .layer-label span { flex: 1; min-width: 0; color: var(--ink-3); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .row { display: flex; align-items: center; width: 100%; border-radius: var(--r-row); background: var(--surface); color: var(--ink); }
   .row.simple { background: var(--accent-soft); }
+  .mid { display: grid; flex: 1; min-width: 0; }
+  .mid :global(.swap) { margin: -4px 0 var(--s-1) 50px; }
   .row .main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; padding: var(--s-2) var(--s-1) var(--s-2) var(--s-2); border: 0; border-radius: var(--r-row); background: none; color: inherit; font: inherit; cursor: pointer; text-align: left; }
   .info { flex: 1; min-width: 0; display: grid; gap: 1px; text-align: left; }
   .info strong { font-size: var(--fs-md); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

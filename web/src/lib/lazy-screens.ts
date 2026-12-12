@@ -14,6 +14,7 @@ export const screens = {
   chatFolders: () => import('./ui/ChatFolders.svelte'),
   trash: () => import('./ui/Trash.svelte'),
   lineage: () => import('./ui/ProfileLineage.svelte'),
+  dual: () => import('./ui/DualSheet.svelte'),
   remap: () => import('./ui/RemapList.svelte'),
 };
 

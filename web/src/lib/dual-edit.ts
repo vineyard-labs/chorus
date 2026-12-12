@@ -100,6 +100,12 @@ export function subsystemOffer(p: Projection, account: string, members: string[]
   return { kind: 'share', group, owner: members.find((m) => groups.get(m))!, members: ok, blocked };
 }
 
+/** All of them contain one and the same subsystem. */
+export const shareOne = (p: Projection, account: string, members: string[]): boolean => {
+  const groups = members.map((m) => subsystemOf(p, account, m)?.id);
+  return groups.length > 1 && !!groups[0] && groups.every((g) => g === groups[0]);
+};
+
 /** "San Tiago shares Foxglove's subsystem". */
 export const sharesText = (who: string[], owner: string): string => `${andNames(who)} ${who.length === 1 ? 'shares' : 'share'} ${owner}'s subsystem`;
 /** IDENTITY §13.1's fixed sentence. */

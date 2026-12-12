@@ -7,11 +7,12 @@
   import { fieldDefs, fieldValues, fuzzy, groups, type MemberRow } from '../data';
   import { router } from '../router.svelte';
   import { sync, type Projection } from '../sync/client';
-  import { counts, eligible, frontingIds, groupLine, groupMembers, layerName, names } from '../member-directory';
+  import { counts, eligible, frontingIds, groupLine, groupMembers, layerName, listed, names } from '../member-directory';
+  import { dualsOf } from '../duals';
   import { orderedMembers } from '../member-order';
   import { statusLines } from '../member-status-line';
   import { lineageOf } from '../lineage';
-  import { whoKey, whoMap } from '../fronting-subjects';
+  import { whoKey, whoMap, type Who } from '../fronting-subjects';
   import { addFolder, bioLine, FOLDER_OF, FOLDERS, memberListPrefs, memberSections, pillsFor, roleField, rolesOf, VIEW, type MembersView } from '../member-list';
   import AvatarImage from './AvatarImage.svelte';
   import MemberBanner from './MemberBanner.svelte';
@@ -20,6 +21,7 @@
   import MembersViewSheet from './MembersViewSheet.svelte';
   import MemberGroups from './MemberGroups.svelte';
   import CustomFronts from './CustomFronts.svelte';
+  import DualSwap from './DualSwap.svelte';
   import CustomFields from './CustomFields.svelte';
   import MemberReorder from './MemberReorder.svelte';
   import MemberState from './MemberState.svelte';
@@ -43,6 +45,7 @@
   let searching = $state(false);
   let filter = $state<'all' | 'fronting' | 'archived'>('all');
   let menu = $state(false);
+  let selecting = $state(false);
   let advanced = $state(false);
   let customizing = $state(false);
   let importing = $state(false);
@@ -61,6 +64,9 @@
   const who = $derived(whoMap(projection));
   // "dormant since 1 Dec 2026" under a member a remap rests, beside their own status (IDENTITY §4.1)
   const lineage = $derived(lineageOf(projection));
+  // one of each dual shows, with "⇄" to the others (IDENTITY §5.4.1); a search and Select show everyone
+  const duals = $derived(dualsOf(projection));
+  const swaps = (id: string) => (duals?.swaps(id) ?? []).map((m) => who.get(whoKey('member', m))).filter((w): w is Who => !!w);
   let rowMenu = $state<string | null>(null);
   let stating = $state<string | null>(null);
 
@@ -99,9 +105,10 @@
   });
   /** Folders only for the plain list of active members; searches, Fronting, Archived and the flat view are one list. */
   const foldered = $derived(!view.flat && !searched && filter === 'all');
+  const rows = $derived(selecting ? filtered : listed(projection, account, filtered));
   const sections = $derived(foldered
-    ? memberSections(filtered, folders, prefs.folderOf).filter((s) => s.folder || s.members.length || !folders.length)
-    : [{ folder: null, members: searched ?? orderedMembers(filtered) }]);
+    ? memberSections(rows, folders, prefs.folderOf).filter((s) => s.folder || s.members.length || !folders.length)
+    : [{ folder: null, members: searched ?? orderedMembers(rows) }]);
   const shownCount = $derived(sections.reduce((k, s) => k + s.members.length, 0));
   const plain = $derived(filter === 'all' && !searched);
 
@@ -114,7 +121,6 @@
 
   // filing: a row's Move menu, choosing several, or dragging onto a folder
   let moving = $state<string[] | null>(null);
-  let selecting = $state(false);
   let picked = $state(new Set<string>());
   function pick(id: string) {
     const next = new Set(picked);
@@ -238,7 +244,7 @@
         <SectionLabel label="Groups" link="Manage" href="#/members/groups" />
         <div class="list">
           {#each gs.slice(0, 4) as g (g.id)}
-            {@const inside = groupMembers(projection, g.id)}
+            {@const inside = listed(projection, account, groupMembers(projection, g.id))}
             <a class="tile-row" href="#/members/groups">
               <GroupTile group={g} />
               <span class="info"><strong>{g.name}</strong><span class="sub">{inside.length ? names(inside) : groupLine(0, undefined)}</span></span>
@@ -283,7 +289,10 @@
     {#if selecting}
       <label class="hit"><input type="checkbox" checked={picked.has(m.id)} onchange={() => pick(m.id)} aria-label="Select {m.display_name ?? m.name}" />{@render body()}</label>
     {:else}
-      <a class="hit" href="#/members/{m.id}" draggable="false">{@render body()}</a>
+      <div class="mid">
+        <a class="hit" href="#/members/{m.id}" draggable="false">{@render body()}</a>
+        {#if duals}<DualSwap name={m.display_name ?? m.name} others={swaps(m.id)} {dark} />{/if}
+      </div>
     {/if}
     <span class="end">
       {#if layer}<span class="layer">{layer}</span>{/if}
@@ -372,6 +381,8 @@
   .member.picked { outline: 2px solid var(--accent); }
   .member[draggable='true'] { cursor: grab; }
   .hit { display: flex; align-items: center; gap: var(--s-3); flex: 1; min-width: 0; align-self: stretch; padding: var(--s-2) var(--s-1) var(--s-2) 6px; text-decoration: none; color: inherit; cursor: pointer; }
+  .mid { display: grid; flex: 1; min-width: 0; align-self: stretch; }
+  .mid :global(.swap) { margin: -6px 0 var(--s-1) 54px; }
   .hit input { width: 18px; height: 18px; accent-color: var(--accent); flex: none; }
   .avatar { width: 44px; height: 44px; display: grid; place-items: center; flex: none; font-weight: 700; font-size: 20px; border-radius: 50%; overflow: hidden; background: var(--ring); color: var(--avatar-ink); }
   .info { display: grid; flex: 1; min-width: 0; }
