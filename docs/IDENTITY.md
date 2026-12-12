@@ -817,6 +817,12 @@ entry maps a group of members (`from`) onto others (`to`) in one **mode**:
 | `unknown` | in an unknown state, keeping lineage | itself | `keep` | — (shown "unknown since 1 Dec") |
 | `ended` | lineage ended, nobody mapped | nobody | `keep` | `member.archive` (ticked) |
 
+**Swapped members** (D-525, owner: "Ask each time"): a `from` member that is also a `to` of the
+same remap (replaced A→B with B→A) goes on as the other's heir, so the table's `member.archive` does
+not apply by default. The sheet asks "Archive the swapped members?" (default no) whenever the
+preview's `swapped` is not empty; the answer goes back as `Inputs.archive_swapped`, and then they
+are archive companions like any other (§4.11's tick rule).
+
 `past` (per entry, the user's choice in the preview): what records written **before** the remap
 read as. `keep`: their original member. `heirs`: the heirs. `both`: the original and the heirs.
 `counts` (`merged`/`split`) is chosen per converging group (§4.9); `handles` (`keep`/`pass`) per
@@ -928,6 +934,8 @@ pub struct Preview {
     pub settled: bool,
     pub rounds: Vec<Round>,                 // the whole resolver re-run with the remap, round by round (≤ limit)
     pub members: Vec<MemberChange>,         // per entry: from, to, mode, past (default), will archive / create
+    pub swapped: Vec<String>,               // D-525: from-members that are also a to of this remap, sorted;
+                                            // kept unless the sheet's answer (Inputs.archive_swapped) archives them
     pub gains: Vec<Gain>,                   // heir, what (chat, private chat, relation, list, group effect,
                                             // notify rule, post-alert subscribers: a count), via which from-id
     pub losses: Vec<Loss>,                  // what dormant, ended or replaced members stop reaching now
@@ -1129,7 +1137,8 @@ judged again.
   with audience only us ("Same people can see them" is not offered in step 1: R08, nothing new
   reaches a friend at the remap's real time). Archiving a `from` member who is visible beyond only
   us is unticked by default, with the line "Friends who can see Wren will see Wren archived as soon
-  as you confirm." Passed handles are ordinary `member.set` ops (§4.4).
+  as you confirm." Passed handles are ordinary `member.set` ops (§4.4). A swap's members
+  (`Preview.swapped`) are kept by default and the sheet asks whether to archive them (D-525, §4.1).
 - **A partial remap of a subsystem** is scope `local` with `root` the subsystem member; its entries
   name members inside. When the group is shared (D-521), the preview adds "Also inside San Tiago"
   for each entry whose member another container holds.
