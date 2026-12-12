@@ -583,12 +583,14 @@ fn upgrade_restore_and_purge_start_correct_or_empty() {
     let mut cfg = chorus_server::config::Config::default();
     cfg.server.data_dir = root.join("data");
     let mut conn = db::open(&cfg.db_path()).unwrap();
-    let previous = db::MIGRATIONS.len() - 1;
+    // An older build's schema: everything before `0040_key_root`, whose columns `db::migrate` adds
+    // from Rust, so raw SQL cannot stand in for it; the upgrade runs 0040 and every later migration.
+    let previous = db::MIGRATIONS.iter().position(|(name, _)| *name == "0040_key_root").unwrap();
     for (_, sql) in &db::MIGRATIONS[..previous] {
         conn.execute_batch(sql).unwrap();
     }
     db::set_meta(&conn, "schema_version", &previous.to_string()).unwrap();
-    assert_eq!(db::migrate(&mut conn).unwrap(), 1);
+    assert_eq!(db::migrate(&mut conn).unwrap(), db::MIGRATIONS.len() - previous);
     assert_eq!(digests::verify(&conn).unwrap(), 0, "a fresh migration starts with no rows");
     // The use-order migration replaces the disposable table, twice if it is ever replayed.
     let (_, use_order) = db::MIGRATIONS.iter().find(|(name, _)| *name == "0027_digest_use_order").unwrap();

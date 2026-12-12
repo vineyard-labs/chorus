@@ -69,6 +69,11 @@ pub fn fold_front(ops_json: &str) -> Result<String, JsError> {
     wrap(api::fold_front(ops_json))
 }
 
+#[wasm_bindgen(js_name = identityShown)]
+pub fn identity_shown(projection: &str, account: &str, at: f64) -> Result<String, JsError> {
+    wrap(api::identity_shown(projection, account, at as i64))
+}
+
 /// Own-account named-front state. Follower views require separate reveal-time filtering.
 #[wasm_bindgen(js_name = resolveFrontSystem)]
 pub fn resolve_front_system(system_json: &str) -> Result<String, JsError> {

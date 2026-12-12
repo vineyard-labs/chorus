@@ -64,6 +64,11 @@ pub fn fold_front(ops_json: String) -> Result<String, CoreError> {
     wrap(api::fold_front(&ops_json))
 }
 
+#[uniffi::export]
+pub fn identity_shown(projection: String, account: String, at: i64) -> Result<String, CoreError> {
+    wrap(api::identity_shown(&projection, &account, at))
+}
+
 /// Own-account named-front state. Follower views require separate reveal-time filtering.
 #[uniffi::export]
 pub fn resolve_front_system(system_json: String) -> Result<String, CoreError> {

@@ -315,6 +315,7 @@ pub enum Action {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KindSpec {
+    pub v: u32,
     pub kind: &'static str,
     /// Table the op affects (DATA_MODEL.md §4).
     pub table: &'static str,
@@ -387,7 +388,52 @@ const CHANNEL_FIELDS: &[&str] = &[
 /// A channel's role (D-132): one of each, server-made, in an internal space only.
 pub const SPECIALS: &[&str] = &["handover", "notes"];
 const CHANNEL_CREATE_ONLY: &[&str] = &["space_id", "kind", "parent_message_id", "special"];
+const V2_RELTYPE_FIELDS: &[&str] = &[
+    "arity",
+    "directional",
+    "reciprocal",
+    "transitive",
+    "exclusive",
+    "priority",
+    "ends",
+    "template",
+    "see",
+    "act",
+    "side",
+    "shown",
+    "listed",
+    "posts",
+    "see_messages",
+    "inseparable",
+    "one_shown",
+    "present",
+];
 const RELTYPE_FIELDS: &[&str] = &["name", "inverse_name", "is_symmetric", "color", "icon"];
+const V2_REL_FIELDS: &[&str] = &[
+    "ends",
+    "since_at",
+    "until_at",
+    "certain",
+    "priority",
+    "condition",
+    "supersedes",
+    "form",
+    "type_id",
+    "note",
+    "to_label",
+    "visibility",
+    "migration_source",
+    "see",
+    "act",
+    "side",
+    "shown",
+    "listed",
+    "posts",
+    "see_messages",
+    "inseparable",
+    "one_shown",
+    "present",
+];
 const REL_FIELDS: &[&str] = &["from_member_id", "to_kind", "to_id", "to_label", "type_id", "note", "visibility"];
 const LIST_FIELDS: &[&str] = &["name", "description", "visibility"];
 const FEED_FIELDS: &[&str] = &["name", "description", "query", "query_ast", "visibility"];
@@ -401,6 +447,7 @@ const POST_SET_FIELDS: &[&str] = &["visibility"];
 macro_rules! k {
     ($kind:literal, $table:literal, $scope:ident, $action:ident) => {
         KindSpec {
+            v: 1,
             kind: $kind,
             table: $table,
             scope: ScopeKind::$scope,
@@ -411,6 +458,7 @@ macro_rules! k {
     };
     ($kind:literal, $table:literal, $scope:ident, $action:ident, $fields:expr) => {
         KindSpec {
+            v: 1,
             kind: $kind,
             table: $table,
             scope: ScopeKind::$scope,
@@ -421,6 +469,7 @@ macro_rules! k {
     };
     ($kind:literal, $table:literal, $scope:ident, $action:ident, $fields:expr, $co:expr) => {
         KindSpec {
+            v: 1,
             kind: $kind,
             table: $table,
             scope: ScopeKind::$scope,
@@ -521,9 +570,9 @@ pub static CATALOGUE: &[KindSpec] = &[
     k!("post.poll_close", "poll_close", Account, Special),
     // D-136: our own members reminded to vote, private to the account like a vote
     k!("poll.nudge", "poll_nudge", Account, Special),
-    k!("reltype.set", "relationship_type", Account, Set, RELTYPE_FIELDS),
+    KindSpec { v: 2, ..k!("reltype.set", "relationship_type", Account, Set, RELTYPE_FIELDS) },
     k!("reltype.delete", "relationship_type", Account, Delete),
-    k!("relationship.set", "relationship", Account, Set, REL_FIELDS),
+    KindSpec { v: 2, ..k!("relationship.set", "relationship", Account, Set, REL_FIELDS) },
     k!("relationship.delete", "relationship", Account, Delete),
     k!("list.set", "member_list", Account, Set, LIST_FIELDS),
     k!("list.delete", "member_list", Account, Delete),
@@ -559,6 +608,28 @@ pub static CATALOGUE: &[KindSpec] = &[
 /// first set makes the row exist.
 pub fn set_upserts(table: &str) -> bool {
     !CATALOGUE.iter().any(|k| k.table == table && matches!(k.action, Action::Create | Action::Append))
+}
+
+impl KindSpec {
+    pub fn fields_at(&self, version: u32) -> &'static [&'static str] {
+        match (self.kind, version) {
+            ("reltype.set", 2) => V2_RELTYPE_FIELDS,
+            ("relationship.set", 2) => V2_REL_FIELDS,
+            _ => self.fields,
+        }
+    }
+}
+
+/// A local sparse patch uses v2 only when it carries a field v1 cannot express.
+pub fn patch_version(kind: &str, payload: &Value) -> u32 {
+    if let Some(s) = spec(kind)
+        && s.v == 2
+        && payload.as_object().is_some_and(|p| p.keys().any(|k| !s.fields.contains(&k.as_str())))
+    {
+        2
+    } else {
+        CURRENT_V
+    }
 }
 
 pub fn spec(kind: &str) -> Option<&'static KindSpec> {
@@ -708,7 +779,7 @@ pub fn validate(op: &Op) -> Result<Known, OpError> {
         return Ok(Known::Opaque);
     }
     let Some(spec) = spec(&op.kind) else { return Ok(Known::Opaque) };
-    if op.v > CURRENT_V {
+    if op.v > spec.v {
         return Ok(Known::Opaque);
     }
     let scope_ok = matches!(
@@ -729,7 +800,8 @@ pub fn validate(op: &Op) -> Result<Known, OpError> {
     if matches!(spec.action, Action::Create | Action::Set) {
         let obj = op.payload_obj().ok_or(OpError::PayloadNotObject)?;
         for key in obj.keys() {
-            if !spec.fields.contains(&key.as_str()) {
+            let fields = spec.fields_at(op.v);
+            if !fields.contains(&key.as_str()) {
                 return Err(OpError::FieldNotAllowed(key.clone(), op.kind.clone()));
             }
             if spec.action == Action::Set && spec.create_only.contains(&key.as_str()) {
@@ -760,6 +832,9 @@ pub fn validate_new(op: &Op) -> Result<Known, OpError> {
     let known = validate(op)?;
     if matches!(known, Known::Yes(_)) {
         payload_shape(op)?;
+        if op.v == 2 && matches!(op.kind.as_str(), "relationship.set" | "reltype.set") {
+            crate::identity::validate_patch(op)?;
+        }
     }
     Ok(known)
 }
@@ -1584,6 +1659,100 @@ mod tests {
         for payload in [json!({}), json!({"name":"Nope"}), json!({"name":"x"})] {
             assert!(matches!(validate(&op("emoji.create", "server", payload)), Err(OpError::BadPayload(_))));
         }
+    }
+
+    #[test]
+    fn dual_successors_converge_without_losing_offline_additions() {
+        use crate::{identity, model};
+        let account = acct();
+        let a = account.strip_prefix("account:").unwrap();
+        let tid = identity::stable_id(a, "reltype:dual");
+        let id = |n| new_id(1_790_000_000_000, [n; 10]);
+        let mut ops = Vec::new();
+        let mut add = |kind: &str, entity: String, payload: Value| {
+            let mut o = op(kind, &account, payload);
+            o.entity_id = Some(entity);
+            o.id = id(20 + ops.len() as u8);
+            o.v = patch_version(kind, &o.payload);
+            assert!(matches!(validate_new(&o), Ok(Known::Yes(_))), "{o:?}");
+            ops.push(o);
+        };
+        for n in 1..=4 {
+            add("member.create", id(n), json!({"name":n.to_string()}));
+        }
+        add(
+            "reltype.set",
+            tid.clone(),
+            json!({"arity":"group","ends":{"peer":["member"]},"one_shown":{"scopes":["lists"]}}),
+        );
+        let ends =
+            |ids: &[u8]| ids.iter().map(|&n| json!({"kind":"member","role":"peer","id":id(n)})).collect::<Vec<_>>();
+        add("relationship.set", id(5), json!({"form":"v2","type_id":tid,"ends":ends(&[1,2]),"until_at":10}));
+        for n in [3, 4] {
+            add(
+                "relationship.set",
+                id(n + 3),
+                json!({"form":"v2","type_id":tid,"ends":ends(&[1,2,n]),"since_at":10,"supersedes":id(5)}),
+            );
+        }
+        let first = serde_json::to_value(model::project(&ops)).unwrap();
+        ops.reverse();
+        assert_eq!(first, serde_json::to_value(model::project(&ops)).unwrap());
+        assert_eq!(identity::identity_shown(&first, a, 9).hidden_lists, [id(2)].into());
+        assert_eq!(identity::identity_shown(&first, a, 10).hidden_lists, [id(2), id(3), id(4)].into());
+    }
+
+    #[test]
+    fn relation_versions_and_refusals() {
+        let mut o = op("relationship.set", &acct(), json!({}));
+        o.v = 2;
+        let a = json!({"role":"peer","kind":"member","id":"a"});
+        let b = json!({"role":"peer","kind":"member","id":"b"});
+        for bad in [
+            json!({"from_member_id":"x"}),
+            json!({"type_id":"t"}),
+            json!({"note":"x"}),
+            json!({"to_label":"x"}),
+            json!({"visibility":{}}),
+            json!({"form":"v1"}),
+            json!({"ends":[a]}),
+            json!({"ends":[a,a]}),
+            json!({"ends":[a,{"role":"peer","kind":"state","id":"b"}]}),
+            json!({"ends":[a,{"role":"from","kind":"member","id":"b"}]}),
+            json!({"ends":[a,{"role":"peer","kind":"other","id":"b"}]}),
+            json!({"since_at":1,"until_at":1}),
+            json!({"since_at":2,"until_at":1}),
+            json!({"condition":{}}),
+            json!({"see_messages":"both"}),
+            json!({"present":{"unknown":"both"}}),
+            json!({"priority":1001}),
+        ] {
+            o.payload = bad;
+            assert!(validate_new(&o).is_err(), "{}", o.payload);
+        }
+        o.payload = json!({"form":"v2","type_id":"t","ends":[a,b],"see_messages":"off","since_at":1,"until_at":2});
+        assert!(validate_new(&o).is_ok());
+        o.v = 3;
+        assert!(matches!(validate_new(&o), Ok(Known::Opaque)));
+        o.kind = "reltype.set".into();
+        assert!(matches!(validate_new(&o), Ok(Known::Opaque)));
+        o.v = 2;
+        for bad in [
+            json!({"name":"x"}),
+            json!({"is_symmetric":true}),
+            json!({"exclusive":"peer"}),
+            json!({"exclusive":"to","directional":false}),
+            json!({"ends":{"peer":["state"]}}),
+            json!({"ends":{"from":["member"]}}),
+            json!({"directional":true,"ends":{"peer":["member"]}}),
+            json!({"arity":"trio"}),
+            json!({"see_messages":"back"}),
+        ] {
+            o.payload = bad;
+            assert!(validate_new(&o).is_err(), "{}", o.payload);
+        }
+        o.payload = json!({"directional":true,"exclusive":"from","ends":{"from":["member"],"to":["group"]}});
+        assert!(validate_new(&o).is_ok());
     }
 
     #[test]

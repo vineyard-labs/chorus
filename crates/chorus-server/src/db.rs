@@ -54,6 +54,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     // E2a (ENCRYPTION §4.8). Reserved as 0041 and renamed to 0040 when E2a merged before ACCESS-1b,
     // which now follows it (NUMBERS.md). Its columns: [`key_root_columns`].
     ("0040_key_root", include_str!("../migrations/0040_key_root.sql")),
+    ("0043_identity_relations", include_str!("../migrations/0043_identity_relations.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.
@@ -61,6 +62,10 @@ const KEY_ROOT: &str = "0040_key_root";
 
 /// Run one migration's SQL and the steps it needs in Rust, in the caller's transaction.
 fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
+    // 0043 is atomic. A rewound snapshot may already have the entire migration.
+    if name == "0043_identity_relations" && tx.table_exists(None, "relation_end")? {
+        return Ok(());
+    }
     tx.execute_batch(sql).with_context(|| format!("migration {name}"))?;
     if name == "0013_front_review_resolution" {
         crate::project::repair_review_resolutions(tx)?;

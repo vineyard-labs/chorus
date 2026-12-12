@@ -20,6 +20,11 @@ HANDLED = {
     ('message', 'segments'): 'message_segment / message_segment_author',
     ('message', 'attachments'): 'item_attachment',
     ('message', 'message_id'): 'the edited message (entity), not a column',
+    ('relationship_type', 'directional'): 'is_directional (project.rs)',
+    ('relationship_type', 'reciprocal'): 'is_reciprocal (project.rs)',
+    ('relationship_type', 'transitive'): 'is_transitive (project.rs)',
+    ('relationship', 'certain'): 'is_certain (project.rs)',
+    ('relationship', 'supersedes'): 'supersedes_id (project.rs)',
     ('message', 'reply_to'): 'reply_to_id (project.rs)',
     ('message', 'forward'): 'message.forward carries forward_of_id / forward_snapshot instead',
     ('post', 'authors'): 'post_author',
@@ -85,6 +90,8 @@ def main() -> int:
     problems = []
     for m in re.finditer(r'^\| `([a-z_]+)\.([a-z_]+)` \| `\{([^`]*)\}`', doc, re.M):
         table, action, body = m.groups()
+        if table == 'reltype':
+            table = 'relationship_type'
         if table not in tables:
             continue  # special kinds (front.*, pref.*, read.*…) have their own projections
         cols = {r[1] for r in db.execute(f'PRAGMA table_xinfo({table})')}

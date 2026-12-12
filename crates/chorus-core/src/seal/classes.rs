@@ -721,6 +721,43 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("draft.set", "authors"),
     ("reltype.set", "is_symmetric"),
     ("reltype.set", "color"),
+    ("relationship.set", "ends"),
+    ("relationship.set", "since_at"),
+    ("relationship.set", "until_at"),
+    ("relationship.set", "certain"),
+    ("relationship.set", "priority"),
+    ("relationship.set", "condition"),
+    ("relationship.set", "supersedes"),
+    ("relationship.set", "form"),
+    ("relationship.set", "migration_source"),
+    ("relationship.set", "see"),
+    ("relationship.set", "act"),
+    ("relationship.set", "side"),
+    ("relationship.set", "shown"),
+    ("relationship.set", "listed"),
+    ("relationship.set", "posts"),
+    ("relationship.set", "see_messages"),
+    ("relationship.set", "inseparable"),
+    ("relationship.set", "one_shown"),
+    ("relationship.set", "present"),
+    ("reltype.set", "arity"),
+    ("reltype.set", "directional"),
+    ("reltype.set", "reciprocal"),
+    ("reltype.set", "transitive"),
+    ("reltype.set", "exclusive"),
+    ("reltype.set", "priority"),
+    ("reltype.set", "ends"),
+    ("reltype.set", "template"),
+    ("reltype.set", "see"),
+    ("reltype.set", "act"),
+    ("reltype.set", "side"),
+    ("reltype.set", "shown"),
+    ("reltype.set", "listed"),
+    ("reltype.set", "posts"),
+    ("reltype.set", "see_messages"),
+    ("reltype.set", "inseparable"),
+    ("reltype.set", "one_shown"),
+    ("reltype.set", "present"),
     ("relationship.set", "from_member_id"),
     ("relationship.set", "to_kind"),
     ("relationship.set", "to_id"),
@@ -2282,11 +2319,30 @@ mod tests {
                 json!({"name":"partner","inverse_name":"partner","is_symmetric":true,"color":"#AA4488",
                 "icon":"heart"}),
             ),
+            (
+                "reltype.set",
+                json!({
+                    "arity":"group","directional":false,"reciprocal":false,"transitive":false,
+                    "exclusive":false,"priority":25,"ends":{"peer":["member"]},"template":"dual",
+                    "see":"both","act":"both","side":"both","shown":"off","listed":"off","posts":"off",
+                    "see_messages":"off","inseparable":false,"one_shown":{"scopes":["lists"]},"present":{"reading":"both"}
+                }),
+            ),
             ("reltype.delete", json!({})),
             (
                 "relationship.set",
                 json!({"from_member_id":"mem_kai","to_kind":"member","to_id":"mem_june","to_label":null,
                 "type_id":"rel_partner","note":"Since spring.","visibility":{"mode":"friends"}}),
+            ),
+            (
+                "relationship.set",
+                json!({
+                    "form":"v2","type_id":"dual","since_at":1,"until_at":2,"certain":true,"priority":25,
+                    "ends":[{"role":"peer","kind":"member","id":"a"},{"role":"peer","kind":"member","id":"b"}],
+                    "condition":null,"supersedes":"old","migration_source":"pref",
+                    "see":"both","act":"both","side":"both","shown":"off","listed":"off","posts":"off",
+                    "see_messages":"off","inseparable":false,"one_shown":{"scopes":["lists"]},"present":{"reading":"both"}
+                }),
             ),
             ("relationship.delete", json!({})),
             (
@@ -3285,7 +3341,7 @@ mod tests {
     /// `payload_shape` checks) — per kind, because Append and Special kinds have no field list.
     fn accepted_fields(spec: &op::KindSpec) -> BTreeSet<&str> {
         let mut fields: BTreeSet<&str> = BTreeSet::new();
-        for field in spec.fields {
+        for field in (1..=spec.v).flat_map(|v| spec.fields_at(v)) {
             if spec.action == op::Action::Set && spec.create_only.contains(field) {
                 continue;
             }

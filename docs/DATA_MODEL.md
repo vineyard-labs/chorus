@@ -269,8 +269,10 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | `post.edit` / `post.delete` / `post.set_visibility` | | APP / LWW-F |
 | `draft.set` / `draft.delete` | composer drafts (per channel or post), synced | LWW-F |
 | `highlight.add` / `highlight.remove` / `highlight.reorder` | `{profile_member_id, post_id, sort_key}` | SET + LWW-F |
-| `relationship.set` / `relationship.delete` | | LWW-F |
-| `reltype.set` / `reltype.delete` | | LWW-F |
+| `relationship.set` | `{form, type_id, note, to_label, visibility, since_at, until_at, certain, condition, supersedes, migration_source, priority, ends, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present}` (v2 sparse, IDENTITY §3.2, v1 unchanged) | LWW-F |
+| `relationship.delete` | | LWW-F |
+| `reltype.set` | `{arity, directional, reciprocal, transitive, exclusive, template, priority, ends, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present}` (v2 sparse, IDENTITY §3.2, v1 unchanged) | LWW-F |
+| `reltype.delete` | | LWW-F |
 | `list.set` / `list.delete` / `list.add` / `list.remove` | | LWW-F / SET |
 | `feed.set` / `feed.delete` | `{name, query, visibility}` | LWW-F |
 | `bucket.set` / `bucket.delete` / `bucket.assign` / `bucket.unassign` | | LWW-F / SET |
@@ -804,6 +806,8 @@ CREATE TABLE highlight (
   PRIMARY KEY (profile_member_id, post_id)
 );
 
+-- Base columns below. Migration 0043 adds the v2 fields listed in the op catalogue above.
+-- IDENTITY §3.3 names the SQL aliases and the ordered relation_end projection.
 CREATE TABLE relationship_type (
   id TEXT PRIMARY KEY, account_id TEXT NOT NULL, name TEXT NOT NULL, inverse_name TEXT,
   is_symmetric INTEGER NOT NULL DEFAULT 0, color TEXT, icon TEXT, deleted_at INTEGER,

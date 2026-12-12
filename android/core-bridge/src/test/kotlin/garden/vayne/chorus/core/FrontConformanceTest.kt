@@ -8,6 +8,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.chorus_ffi.defaultSpeakerForFront
+import uniffi.chorus_ffi.identityShown
 import uniffi.chorus_ffi.foldFrontSystem
 import uniffi.chorus_ffi.foldFront
 import uniffi.chorus_ffi.frontEffectiveHistory
@@ -20,6 +21,16 @@ import uniffi.chorus_ffi.stagePlan
 /** Same checked-in JSON vectors as Rust/wasm, through generated Kotlin and the real host DLL. */
 class FrontConformanceTest {
     private val root = File(requireNotNull(System.getProperty("chorus.fixtures")))
+
+    @Test
+    fun dualGroupsMatchTheSharedContract() {
+        val cases = JSONObject(File(root, "identity/relations/dual_groups.json").readText()).getJSONArray("cases")
+        for (index in 0 until cases.length()) {
+            val case = cases.getJSONObject(index)
+            val result = identityShown(case.getJSONObject("projection").toString(), "acct", 10L)
+            assertEquals(case.getString("name"), normalized(case.get("expect")), normalized(JSONObject(result)))
+        }
+    }
 
     @Test
     fun namedFrontFixturesMatchTheSharedContract() {

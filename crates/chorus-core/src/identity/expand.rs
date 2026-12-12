@@ -22,8 +22,8 @@ use crate::sort;
 use super::lineage::{self, Reading};
 use super::presence::Fronts;
 use super::{
-    Config, Directed, Effect, Effects, End, EndKind, EndRole, GroupKind, PresentValue, Reason, RelType, Relation,
-    Settle,
+    Config, Directed, Effect, Effects, End, EndKind, EndRole, Exclusive, GroupKind, PresentValue, Reason, RelType,
+    Relation, Settle,
 };
 
 /// §1.3's pool entry: the member, the front layer(s) it is recorded in (none for an inferred
@@ -125,7 +125,15 @@ pub struct Counted {
 /// Stage 3 (§1.3). I1 never iterates, so the result is always `Settled` with 0 rounds; a
 /// containment cycle is monotone and reported as a closed cycle, never as an error (§1.6, §5.6).
 pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
-    let Graph { effects: edges, present: present_edges, set_aside: exclusive_set_aside, inseparable } = edges(cfg, at);
+    counted_for::<false>(cfg, fronts, at)
+}
+
+// The pre-D-521 conformance suite exercises the full graph engine, including
+// effects that are dormant in step 1. Only its unit-test runner instantiates true.
+pub(super) fn counted_for<const FULL_GRAPH: bool>(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
+    let (rows, exclusive_set_aside) = eligible::<FULL_GRAPH>(cfg, at);
+    let hidden = display(cfg, &fronts.fronts, at, &rows);
+    let Graph { effects: edges, present: present_edges, inseparable } = edges(cfg, at, &rows);
     let body = cfg.account_id.as_str();
     let front = fronts.fronts.get(body).filter(|f| !f.deleted);
     let _ = front;
@@ -177,8 +185,8 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
             shown,
             present,
             authorship_layers_unset: fronts.authorship_layers_unset.clone(),
-            hidden_fronts: BTreeMap::new(),
-            hidden_lists: BTreeSet::new(),
+            hidden_fronts: hidden.hidden_fronts,
+            hidden_lists: hidden.hidden_lists,
             exclusive_set_aside,
         },
         rounds: 0,
@@ -415,7 +423,7 @@ struct Row {
     ends: Vec<End>,
     effects: Effects,
     priority: i32,
-    exclusive: bool,
+    exclusive: Exclusive,
     symmetric: bool,
     directional: bool,
     transitive: bool,
@@ -427,10 +435,15 @@ struct Row {
 /// last by (creation HLC, row id). An accepted row's clock does not take part, and a pending one
 /// has no seq.
 impl Row {
-    /// This row's unexpanded endpoint keys, member ends read through lineage (§5.3 step 2).
+    /// The unexpanded endpoint keys this row claims and is tested on (§5.3 step 2): the ends of
+    /// the roles its type's `exclusive` names (every end for `true`, one role's for `"from"` or
+    /// `"to"`, D-521), member ends read through lineage.
     fn keys(&self, cfg: &Config, at: i64) -> Vec<(EndKind, String)> {
         let mut out = Vec::new();
-        for (kind, ids) in end_keys(cfg, &self.ends, at) {
+        for (end, (kind, ids)) in self.ends.iter().zip(end_keys(cfg, &self.ends, at)) {
+            if !self.exclusive.claims(end.role) {
+                continue;
+            }
             for id in ids {
                 out.push((kind, id));
             }
@@ -452,27 +465,129 @@ struct Graph {
     effects: BTreeMap<Effect, Vec<Edge>>,
     /// The same per `present` purpose (§5.3 step 4 resolves it per purpose).
     present: BTreeMap<String, Vec<Edge>>,
-    /// Relation ids losing an `exclusive` tie (§5.3 step 2).
-    set_aside: Vec<String>,
+
     /// Member → its `inseparable` class (§5.3 step 5).
     inseparable: BTreeMap<String, BTreeSet<String>>,
 }
 
+#[derive(Default, serde::Serialize, Debug, PartialEq, Eq)]
+pub struct Hidden {
+    pub hidden_lists: BTreeSet<String>,
+    pub hidden_fronts: BTreeMap<String, BTreeSet<String>>,
+}
+
+type Resolved = BTreeMap<String, crate::front_system::ResolvedFront>;
+pub(super) fn shown(cfg: &Config, fronts: &Resolved, at: i64) -> Hidden {
+    display(cfg, fronts, at, &eligible::<false>(cfg, at).0)
+}
+
+/// Φ₃. Only winning pairs suppress. Visit a group's best candidate first so that
+/// a losing intermediate can never hide a better candidate before it loses.
+fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row]) -> Hidden {
+    use super::{OneShown, ShowScope};
+    let dual = super::stable_id(&cfg.account_id, "reltype:dual");
+    let mut rules = Vec::new();
+    for row in rows {
+        let Some(effect) = &row.effects.one_shown else { continue };
+        let mut ids = Vec::new();
+        for (_, end) in expand_ends(cfg, row, at) {
+            for id in end {
+                if cfg.members.get(&id).is_some_and(|m| m.active()) && !ids.contains(&id) {
+                    ids.push(id)
+                }
+            }
+        }
+        if ids.len() > 1 {
+            rules.push((std::cmp::Reverse(row.priority), &row.type_id, &row.id, effect, ids))
+        }
+    }
+    sort::by(&mut rules, |a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
+    // D-523. Fresh successor rows can overlap after concurrent additions.
+    for i in 0..rules.len() {
+        if rules[i].1 != &dual || rules[i].4.is_empty() {
+            continue;
+        }
+        loop {
+            let mut changed = false;
+            for j in i + 1..rules.len() {
+                if rules[j].1 == &dual && rules[j].4.iter().any(|id| rules[i].4.contains(id)) {
+                    for id in std::mem::take(&mut rules[j].4) {
+                        if !rules[i].4.contains(&id) {
+                            rules[i].4.push(id)
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    let suppress = |scope: ShowScope, entries: &[Presence]| {
+        let mut hidden = BTreeSet::new();
+        let mut claimed = BTreeSet::new();
+        let rank = |id: &str| {
+            entries
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.subject_type == SubjectType::Member && e.subject_id == id)
+                .map(|(i, e)| (!e.is_primary, i))
+                .unwrap_or((true, usize::MAX))
+        };
+        for (_, _, _, effect, ids) in &rules {
+            let on = matches!(effect,OneShown::In(scopes) if scopes.contains(&scope));
+            let mut candidates: Vec<_> =
+                ids.iter().filter(|id| scope == ShowScope::Lists || rank(id).1 != usize::MAX).collect();
+            sort::by(&mut candidates, |a, b| {
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| ids.iter().position(|x| x == *a).cmp(&ids.iter().position(|x| x == *b)))
+            });
+            for (i, &a) in candidates.iter().enumerate() {
+                for &b in &candidates[i + 1..] {
+                    if claimed.insert((a.min(b), a.max(b))) && on && !hidden.contains(a) {
+                        hidden.insert(b.clone());
+                    }
+                }
+            }
+        }
+        hidden
+    };
+    let mut out = Hidden::default();
+    for (id, front) in fronts.iter().filter(|(_, f)| !f.deleted) {
+        let h = suppress(ShowScope::Fronts, &front.effective);
+        if !h.is_empty() {
+            out.hidden_fronts.insert(id.clone(), h);
+        }
+    }
+    out.hidden_lists = suppress(
+        ShowScope::Lists,
+        fronts.get(&cfg.account_id).filter(|f| !f.deleted).map_or(&[], |f| f.effective.as_slice()),
+    );
+    out
+}
+
 /// §5.3 steps 1–4 for every live row at `at`.
-fn edges(cfg: &Config, at: i64) -> Graph {
-    let rows = live_rows(cfg, at);
+fn eligible<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> (Vec<Row>, Vec<String>) {
+    let rows = live_rows::<FULL_GRAPH>(cfg, at);
     let (rows, aside) = exclusivity(cfg, at, rows);
+    let reciprocal = reciprocal_kept(cfg, at, &rows);
+    (
+        rows.into_iter()
+            .filter(|row| !cfg.types.get(&row.type_id).is_some_and(|t| t.reciprocal) || reciprocal.contains(&row.id))
+            .collect(),
+        aside,
+    )
+}
+fn edges(cfg: &Config, at: i64, rows: &[Row]) -> Graph {
     let mut claims: Vec<Claim> = Vec::new();
     let mut present_claims: BTreeMap<String, Vec<Claim>> = BTreeMap::new();
     let mut inseparable_pairs: Vec<(String, String)> = Vec::new();
     // §5.3 step 2/3: a `reciprocal` type keeps a pair only when a row gives it both ways. No I1
     // template is reciprocal, but a row can be written for one, and a one-way row must grant
     // nothing (it used to grant its forward effects, which widened an audience with `see_messages`).
-    let reciprocal = reciprocal_kept(cfg, at, &rows);
-    for row in &rows {
-        if cfg.types.get(&row.type_id).is_some_and(|t| t.reciprocal) && !reciprocal.contains(&row.id) {
-            continue;
-        }
+    for row in rows {
         let expanded = expand_ends(cfg, row, at);
         // §5.3: "Empty expanded ends make the row inactive but do not restart exclusivity
         // selection." The row grants nothing — no direct effect, no `present` — while the claim it
@@ -550,7 +665,7 @@ fn edges(cfg: &Config, at: i64) -> Graph {
             present.insert(purpose, list.clone());
         }
     }
-    Graph { effects, present, set_aside: aside, inseparable: inseparable_classes(&inseparable_pairs) }
+    Graph { effects, present, inseparable: inseparable_classes(&inseparable_pairs) }
 }
 
 /// §5.3 step 2/3's reciprocity: the ids of the reciprocal rows that are part of a complete unit.
@@ -717,7 +832,7 @@ fn claim(out: &mut Vec<Claim>, row: &Row, effect: Effect, x: &str, y: &str, valu
 
 /// §5.3 step 1: live rows, with the `member_subsystem:` pref folded in as the fallback of the
 /// stable legacy link (§5.6, §3.6). Rows of unknown or deleted types are inactive.
-fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
+fn live_rows<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> Vec<Row> {
     let links = containment_links(cfg);
     let by_member: BTreeMap<&str, &Link> = links.iter().map(|l| (l.member.as_str(), l)).collect();
     let mut out: Vec<Row> = Vec::new();
@@ -760,7 +875,10 @@ fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
         if keys.len() < 2 {
             continue;
         }
-        let effects = r.effects.merged_over(&ty.effects);
+        let mut effects = r.effects.merged_over(&ty.effects);
+        if !(cfg!(test) && FULL_GRAPH) && super::acting(ty, &cfg.account_id) == super::Acting::Display {
+            effects = Effects { one_shown: effects.one_shown, ..Effects::default() };
+        }
         out.push(Row {
             id: r.id.clone(),
             type_id: r.type_id.clone(),
@@ -922,8 +1040,9 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
     out
 }
 
-/// §5.3 step 2: an exclusive type's unexpanded endpoints are claimed by at most one live row.
-/// Groups claim their own keys, never their parts, so adding or removing a group member never
+/// §5.3 step 2: an exclusive type's unexpanded endpoints in a claimed role are claimed by at most
+/// one live row. Contains claims its `from` only (D-521): one group per subsystem member, while
+/// any number of members may contain one group. Groups claim their own keys, never their parts, so adding or removing a group member never
 /// changes which row holds an endpoint. Member ends are read through lineage (stage 1), so a remap
 /// that makes two rows collide is decided here and needs no change in I3.
 fn exclusivity(cfg: &Config, at: i64, rows: Vec<Row>) -> (Vec<Row>, Vec<String>) {
@@ -935,7 +1054,7 @@ fn exclusivity(cfg: &Config, at: i64, rows: Vec<Row>) -> (Vec<Row>, Vec<String>)
     let mut aside = Vec::new();
     for (_, mut group) in by_type {
         sort::by(&mut group, |a, b| a.order.cmp(&b.order));
-        if !group.iter().any(|r| r.exclusive) {
+        if !group.iter().any(|r| r.exclusive.is_on()) {
             keep.extend(group);
             continue;
         }

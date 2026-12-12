@@ -36,7 +36,7 @@ use crate::{ingest, oplog};
 /// - `0` (absent in `server_meta`): projections built before `projection_version` existed (e.g.
 ///   rows missing `clocks.created_by_account_id`, or older `front_daily` / `message.poll` / FTS).
 /// - `1`: current `project.rs` projection rules.
-pub const PROJECTION_VERSION: u32 = 1;
+pub const PROJECTION_VERSION: u32 = 2;
 pub const PROJECTION_VERSION_KEY: &str = "projection_version";
 pub const NEEDS_REBUILD_MESSAGE: &str =
     "this database needs a one-time rebuild: start the server once, or stop it and run `chorus-server rebuild`";
@@ -52,8 +52,9 @@ pub const NEEDS_REBUILD_MESSAGE: &str =
 /// exactly. No bump: those tables are empty for every log an older build stored (migration
 /// `0040_key_root` writes the admission line, so a `key.*` op stored before it never projects), so an
 /// upgraded database already equals its rebuild and a bump would only cost every install a rebuild.
+/// Version 2 replays previously opaque relation v2 patches and indexes their ordered ends (0043).
 #[cfg(test)]
-const PROJECTION_GOLDEN_PIN: (u32, &str) = (1, "7a9e3f88da5e91b089db016792531f4829258878feda6910f7dd043600ab452c");
+const PROJECTION_GOLDEN_PIN: (u32, &str) = (2, "0531f62964d38ac96fc4d108b9f5853d6861aea333c10fd8bb8817d2c6de8b56");
 
 /// Read the stored projection-rules version from `server_meta` (`0` when absent).
 pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -380,6 +381,22 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
     {
         vals.insert("updated_at".into(), Value::from(last.time()));
     }
+    if matches!(table, "relationship" | "relationship_type") {
+        for (field, column) in [
+            ("directional", "is_directional"),
+            ("transitive", "is_transitive"),
+            ("reciprocal", "is_reciprocal"),
+            ("certain", "is_certain"),
+            ("supersedes", "supersedes_id"),
+        ] {
+            if let Some(v) = vals.remove(field) {
+                vals.insert(column.into(), v);
+            }
+        }
+        if let Some(Value::Bool(all)) = vals.get("exclusive") {
+            vals.insert("exclusive".into(), if *all { Value::from("all") } else { Value::Null });
+        }
+    }
     if table == "custom_emoji" {
         vals.insert("created_by".into(), Value::from(first.and_then(|f| f.account_id.clone())));
     }
@@ -441,6 +458,16 @@ fn write(conn: &Connection, p: &Prepared) -> anyhow::Result<()> {
         _ => upsert(conn, table, &["id"], names, values)?,
     }
     match table {
+        "relationship" => {
+            exec(conn, "DELETE FROM relation_end WHERE relationship_id=?1", [id])?;
+            for (idx, end) in fields.get("ends").and_then(Value::as_array).into_iter().flatten().enumerate() {
+                exec(
+                    conn,
+                    "INSERT INTO relation_end(relationship_id,idx,role,kind,end_id) VALUES (?1,?2,?3,?4,?5)",
+                    params![id, idx as i64, end["role"].as_str(), end["kind"].as_str(), end["id"].as_str()],
+                )?;
+            }
+        }
         "message" => {
             write_revisions(conn, "message", id, revisions)?;
             if let Some(rows) = message_rows {
@@ -1881,6 +1908,7 @@ pub(crate) const DERIVED: &[&str] = &[
     "post_revision",
     "post_revision_diff",
     "highlight",
+    "relation_end",
     "relationship_type",
     "relationship",
     "member_list",

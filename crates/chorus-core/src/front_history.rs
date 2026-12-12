@@ -460,7 +460,7 @@ fn validate_action(action: &Action) -> Result<(), String> {
     Ok(())
 }
 
-fn presence(e: &front::Entry) -> Presence {
+pub(crate) fn presence(e: &front::Entry) -> Presence {
     Presence {
         subject_type: e.subject_type,
         subject_id: e.subject_id.clone(),

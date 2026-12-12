@@ -167,6 +167,10 @@ pub fn compose(
     Ok(js(&speaker::compose(src, &speakers, opts, &defaults, &names(names_json)?)))
 }
 
+pub fn identity_shown(projection: &str, account: &str, at: i64) -> Result<String, String> {
+    Ok(js(&crate::identity::identity_shown(&parse("projection", projection)?, account, at)))
+}
+
 /// Ops (JSON array) → `{"switches", "intervals", "current"}` for one account.
 pub fn fold_front(ops_json: &str) -> Result<String, String> {
     let ops = parse_ops(ops_json)?;
