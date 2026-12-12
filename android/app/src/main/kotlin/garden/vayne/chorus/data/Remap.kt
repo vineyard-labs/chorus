@@ -53,17 +53,17 @@ internal class RemapContext(val account: String, val lineage: JSONObject,
                 .mapKeys { (id, _) -> "autoproxy:$id" }
                 .mapValues { (_, s) -> if (s.mode == "member") listOfNotNull(s.memberId) else s.members }
                 .filterValues { it.isNotEmpty() }))
-            .put("handles", JSONObject(model.members.filter { it.handles.isNotEmpty() }.associate { it.id to it.handles }))
+            .put("handles", JSONObject(model.ownMembers.filter { it.handles.isNotEmpty() }.associate { it.id to it.handles }))
             .put("archive_swapped", draft.swapped)
-        val members = extra.optJSONObject("members") ?: JSONObject()
-        model.members.forEach { m ->
+        val members = JSONObject(extra.optJSONObject("members")?.toString() ?: "{}")
+        model.ownMembers.forEach { m ->
             members.put(m.id, JSONObject().put("id", m.id).put("archived", m.archived).put("is_self", m.isSelf)
                 .put("visibility", m.visibility?.let { JSONObject(it) }))
         }
         val groups = extra.optJSONObject("groups") ?: JSONObject()
         model.groups.forEach { g ->
             groups.put(g.id, JSONObject().put("id", g.id).put("kind", if (g.isSubsystem) "subsystem" else "group")
-                .put("parent", g.parentId).put("members", JSONArray(model.membership[g.id].orEmpty().sorted())))
+                .put("parent", g.parentId).put("members", JSONArray(model.membership[g.id].orEmpty().filter { members.has(it) }.sorted())))
         }
         val types = model.relationshipTypes.associateBy { it.id }
         val relations = model.relationships.filter { it.toKind == "member" && it.toId != null }.map { r ->
@@ -73,7 +73,7 @@ internal class RemapContext(val account: String, val lineage: JSONObject,
             JSONObject().put("id", r.id).put("type_id", r.typeId)
                 .put("ends", JSONArray().put(end("from", r.fromMemberId)).put(end("to", r.toId)))
         }
-        val links = model.accountPrefs.memberSubsystems.mapValues { (_, group) ->
+        val links = model.accountPrefs.memberSubsystems.filterKeys { members.has(it) }.mapValues { (_, group) ->
             JSONArray().put(group).put("000000000000-0000-00000000")
         }
         val config = JSONObject().put("account_id", account).put("members", members)
@@ -129,7 +129,10 @@ internal class RemapPreview(val result: JSONObject, private val switches: Map<St
  * Copy just their preview fields while on the projection's dispatcher. */
 internal fun remapExtras(projection: JSONObject, account: String): JSONObject {
     fun removed(table: String, extra: (JSONObject) -> JSONObject) = JSONObject(
-        Model.rows(projection, table).filterNot { it.second.isNull("deleted_at") }.associate { (id, fields) ->
+        Model.rows(projection, table).filter { (_, f) ->
+            !f.isNull("deleted_at") && (table != "member" ||
+                ownMember(f.optString("created_by_account_id").takeUnless { f.isNull("created_by_account_id") || it.isEmpty() }, account))
+        }.associate { (id, fields) ->
             id to extra(fields).put("id", id).put("deleted", true)
         })
     val members = removed("member") { f ->

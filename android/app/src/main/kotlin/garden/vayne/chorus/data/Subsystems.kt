@@ -53,11 +53,11 @@ object Subsystems {
     /** [ids] followed by everyone inside any of them who is a subsystem, recursively, each once: who a
      * members' chat with a subsystem includes (owner, 2026-11-02). Never upward: a chat with
      * someone inside doesn't include their subsystem. The server keeps D-098 chats the same way. */
-    fun including(model: Model, ids: List<String>): List<String> {
+    fun including(model: Model, ids: List<String>, allowed: Set<String>? = null): List<String> {
         val out = ids.distinct().toMutableList()
         var i = 0
         while (i < out.size) {
-            for (part in parts(model, out[i])) if (part.id !in out) out.add(part.id)
+            for (part in parts(model, out[i])) if ((allowed == null || part.id in allowed) && part.id !in out) out.add(part.id)
             i++
         }
         return out

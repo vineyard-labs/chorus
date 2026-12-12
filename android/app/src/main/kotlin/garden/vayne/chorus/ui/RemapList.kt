@@ -121,28 +121,49 @@ internal fun RemapSheet(chorus: Chorus, model: Model, close: () -> Unit) {
     }
 }
 
+/** Freeze exactly the question shown until confirmation. The model can change
+ * underneath the drawer as other devices sync. */
+internal data class ReverseQuestion(val apply: Boolean, val archived: List<Member>) {
+    fun defaults() = archived.filter(::onlyUs).map { it.id }
+}
+
+private fun onlyUs(m: Member) = m.visibility?.let { JSONObject(it).optString("mode") == "private" } ?: true
+
+private fun JSONObject.companionMembers(model: Model, kind: String) = rowsOf("companions")
+    .filter { it.getString("kind") == kind }
+    .mapNotNull { model.member(it.optString("entity_id")) }
+    .filter { it.id in model.ownMemberIds }.distinctBy { it.id }
+
+internal fun reverseQuestion(row: JSONObject, model: Model) = ReverseQuestion(row.optBoolean("reversed"),
+    row.companionMembers(model, "member.archive").filter { it.archived })
+
 @Composable
 private fun ReverseRemap(chorus: Chorus, owner: String, model: Model, row: JSONObject, close: () -> Unit) {
-    val apply = row.optBoolean("reversed")
+    var question by remember(row) { mutableStateOf(reverseQuestion(row, model)) }
+    val (apply, archived) = question
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val companions = row.rowsOf("companions")
-    fun members(kind: String) = companions.filter { it.getString("kind") == kind }
-        .mapNotNull { model.member(it.optString("entity_id")) }.distinctBy { it.id }
-    val created = members("member.create")
-    val archived = members("member.archive").filter { it.archived }
-    fun onlyUs(m: Member) = m.visibility?.let { JSONObject(it).optString("mode") == "private" } ?: true
-    var ticks by remember(row, archived) { mutableStateOf(archived.filter(::onlyUs).map { it.id }) }
+    val created = row.companionMembers(model, "member.create")
+    var ticks by remember(question) { mutableStateOf(question.defaults()) }
     Drawer(close, if (apply) "Apply this remap again?" else "Reverse this remap?", dismissible = !busy, footer = {
         DrawerButton(if (apply) "Apply again" else "Reverse", {
             busy = true
             scope.launch {
                 try {
-                    chorus.saveRemap(owner, model) { next -> reverseRemap(row.getString("id"), !apply, ticks, next) }
+                    val id = row.getString("id")
+                    val current = chorus.model.value
+                    val latest = chorus.remapContext().history.firstOrNull { it.getString("id") == id }
+                    if (latest == null || reverseQuestion(latest, current) != question) {
+                        if (latest != null) question = reverseQuestion(latest, current)
+                        error = RemapDraft.CHANGED
+                        return@launch
+                    }
+                    chorus.saveRemap(owner, current) { next -> reverseRemap(id, !apply, if (apply) emptyList() else ticks, next) }
                     close()
                 } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { error = "Nothing was changed. ${e.message}" }
+                catch (e: Exception) { error = if (e.message == RemapDraft.CHANGED) RemapDraft.CHANGED else "Nothing was changed. ${e.message}" }
                 finally { busy = false }
             }
         }, enabled = !busy)

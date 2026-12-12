@@ -5,6 +5,10 @@ import org.json.JSONObject
 
 /** Typed views over the core projection (DATA_MODEL.md §4), mirroring web/src/lib/data.ts. */
 
+/** Cards from a DM or shared space also live in the projection. Legacy local
+ * members have no creator. A card is not an editable member of our system. */
+internal fun ownMember(creator: String?, account: String?) = creator == null || creator == account
+
 data class Member(
     val id: String,
     val name: String,
@@ -213,6 +217,7 @@ class Model(
     val checklistChecks: List<ChecklistCheck> = emptyList(),
     /** The server's custom emoji (D-054), retired ones too: an old message still names them. */
     val customEmoji: List<CustomEmoji> = emptyList(),
+    private val viewerAccountId: String? = null,
 ) {
     val emojiById: Map<String, CustomEmoji> by lazy { customEmoji.associateBy { it.id } }
 
@@ -223,6 +228,9 @@ class Model(
     private val groupById = groups.associateBy { it.id }
 
     fun member(id: String) = memberById[id]
+    internal val ownMembers by lazy { members.filter { ownMember(it.createdByAccountId, viewerAccountId) } }
+    internal val ownMemberIds by lazy { ownMembers.mapTo(HashSet()) { it.id } }
+    internal val ownActive by lazy { ownMembers.filterNot { it.archived } }
     fun group(id: String) = groupById[id]
 
     fun subject(type: String, id: String): Subject? = when (type) {
@@ -569,7 +577,7 @@ class Model(
                 handoverAcks = rows(p, "handover_ack").map { (_, f) -> HandoverAck(f.optString("message_id"), f.optString("member_id"), f.optLong("acked_at")) },
                 checklistChecks = rows(p, "checklist_item_state").map { (_, f) ->
                     ChecklistCheck(f.optString("message_id"), f.optString("item_id"), f.optBoolean("done"), f.optString("member_id")) },
-                customEmoji = CustomEmojis.parse(p))
+                customEmoji = CustomEmojis.parse(p), viewerAccountId = accountId)
         }
     }
 }

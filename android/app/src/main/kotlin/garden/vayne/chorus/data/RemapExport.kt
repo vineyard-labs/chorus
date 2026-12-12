@@ -2,6 +2,9 @@ package garden.vayne.chorus.data
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.provider.DocumentsContract
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -13,6 +16,20 @@ import org.json.JSONObject
 /** D-068. Wait for the server's full export and stream the zip to the chosen document.
  * The short-lived download URL stays here, out of intents, logs and saved UI state. */
 internal suspend fun Chorus.saveRemapExport(owner: String, resolver: ContentResolver, destination: Uri) {
+    // CreateDocument returns a newly allocated URI, never a pre-existing backup.
+    // A failed or cancelled transfer must not leave a plausible-looking zip behind.
+    try {
+        writeRemapExport(owner, resolver, destination)
+    } catch (failure: Exception) {
+        withContext(NonCancellable + Dispatchers.IO) {
+            if (!runCatching { DocumentsContract.deleteDocument(resolver, destination) }.getOrDefault(false))
+                runCatching { resolver.delete(destination, null, null) }
+        }
+        throw failure
+    }
+}
+
+private suspend fun Chorus.writeRemapExport(owner: String, resolver: ContentResolver, destination: Uri) {
     // Returning from Android's document picker resumes the activity before the
     // sync socket has necessarily caught up. Wait for pending local writes.
     check(withTimeoutOrNull(30_000) { upToDate.first { it } } == true)
@@ -32,7 +49,18 @@ internal suspend fun Chorus.saveRemapExport(owner: String, resolver: ContentReso
                         check(response.isSuccessful && editorOwner == owner)
                         val body = checkNotNull(response.body)
                         val copied = checkNotNull(resolver.openOutputStream(destination, "wt")).use { output ->
-                            body.byteStream().copyTo(output)
+                            val input = body.byteStream()
+                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                            var total = 0L
+                            while (true) {
+                                ensureActive()
+                                check(editorOwner == owner)
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                output.write(buffer, 0, count)
+                                total += count
+                            }
+                            total
                         }
                         check(copied > 0 && copied == job.getLong("bytes"))
                     }

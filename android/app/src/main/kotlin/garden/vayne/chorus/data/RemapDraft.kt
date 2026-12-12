@@ -29,6 +29,19 @@ internal data class RemapChange(
     val past: String = mode?.past ?: "keep",
     val pass: String? = null,
 ) {
+    fun withMode(next: ChangeMode) = when {
+        mode == next -> this
+        next.hasHeirs -> copy(mode = next, past = next.past)
+        else -> RemapChange(id, from, next)
+    }
+
+    fun pastChoices(name: (String) -> String): List<Pair<String, String>> {
+        val keep = "keep" to "As recorded"
+        return if (mode == ChangeMode.shared)
+            listOf(keep, "both" to "As ${namesOf((from + to).map(name))}")
+        else listOf(keep, "heirs" to "As ${namesOf(to.map(name))}", "both" to "Both")
+    }
+
     fun line(name: (String) -> String): String {
         val arrow = if (mode == ChangeMode.shared) " + " else " → "
         return namesOf(from.map(name)) + (if (to.isEmpty()) "" else arrow + namesOf(to.map(name))) + " · " + mode?.label
@@ -54,14 +67,20 @@ internal data class RemapDraft(
     val split: Set<String> = emptySet(),
     val groups: Set<Pair<String, String>> = emptySet(),
 ) {
+    fun withChanges(entries: List<RemapChange>): RemapDraft {
+        val used = entries.flatMapTo(HashSet()) { it.to }
+        return copy(changes = entries, newNames = newNames.filterKeys { it in used },
+            archive = emptyMap(), groups = emptySet(), swapped = false, split = emptySet(), trash = emptySet())
+    }
+
     fun name(model: Model, id: String) = newNames[id] ?: model.member(id)?.shownName ?: id
     fun names(model: Model, ids: List<String>) = namesOf(ids.map { name(model, it) })
-    fun inside(model: Model) = Subsystems.including(model, listOfNotNull(root)).drop(1)
+    fun inside(model: Model) = Subsystems.including(model, listOfNotNull(root).filter { it in model.ownMemberIds }, model.ownMemberIds).drop(1)
     fun missing(model: Model) = if (scope != "full") emptyList() else
-        model.active.map { it.id } - changes.flatMap { it.from + it.to }.toSet()
+        model.ownActive.map { it.id } - changes.flatMap { it.from + it.to }.toSet()
 
     fun problem(model: Model): String? {
-        if (scope == "local" && (root == null || Subsystems.groupOf(model, root) == null)) return "Pick a subsystem."
+        if (scope == "local" && (root == null || root !in model.ownMemberIds || Subsystems.groupOf(model, root) == null)) return "Pick a subsystem."
         if (changes.isEmpty()) return "Add a change first."
         val used = mutableSetOf<String>()
         val local = if (scope == "local") inside(model).toSet() else null
@@ -73,12 +92,12 @@ internal data class RemapDraft(
                 if (!used.add(id)) return "${name(model, id)} is in two changes. Keep one."
                 if (local != null && id !in local) return "${name(model, id)} isn't inside ${name(model, root!!)}."
                 if (id in c.to) return "${name(model, id)} can't take over from themselves. Choose “Partly replaced” instead."
-                if (model.member(id) == null) return CHANGED
+                if (id !in model.ownMemberIds) return CHANGED
             }
             for (id in c.to) {
                 if (model.member(id)?.archived == true) return "${name(model, id)} is archived. Unarchive them first."
                 if (newNames[id]?.isBlank() == true) return "Give the new member a name."
-                if (id !in newNames && model.member(id) == null) return CHANGED
+                if (id !in model.ownMemberIds && (id !in newNames || model.member(id) != null)) return CHANGED
             }
         }
         if (missing(model).isNotEmpty()) return "Still to name: ${names(model, missing(model))}."

@@ -34,6 +34,7 @@ internal class RemapSession : androidx.lifecycle.ViewModel() {
     var step by mutableStateOf(RemapStep.Scope)
     var now by mutableStateOf(true)
     var input by mutableStateOf("")
+    var exported by mutableStateOf(false)
     fun forgetDraft() {
         draft = null
         change = null
@@ -41,6 +42,7 @@ internal class RemapSession : androidx.lifecycle.ViewModel() {
         step = RemapStep.Scope
         now = true
         input = ""
+        exported = false
     }
 }
 
@@ -68,15 +70,15 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
     var failed by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
-    var exported by remember { mutableStateOf(false) }
+    val exported = session.exported
     var exportFailed by remember { mutableStateOf(false) }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        if (uri != null) scope.launch {
+        if (uri != null) scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             exporting = true
             exportFailed = false
             try {
                 chorus.saveRemapExport(owner, context.contentResolver, uri)
-                exported = true
+                session.exported = true
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { exportFailed = true }
             finally { exporting = false }
@@ -88,6 +90,7 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
             preview = null
             reviewedDraft = null
         }
+        if (step == RemapStep.Heirs) session.input = ""
         step = to
     }
     fun dismiss() {
@@ -109,14 +112,14 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
         }
     }
     fun edit(c: RemapChange = RemapChange(chorus.newId())) {
+        session.input = ""
         change = c
         go(RemapStep.Who)
     }
     fun finishChange() {
         val changes = if (draft.changes.any { it.id == change.id })
             draft.changes.map { if (it.id == change.id) change else it } else draft.changes + change
-        draft = draft.copy(changes = changes, archive = emptyMap(), groups = emptySet(), swapped = false,
-            split = emptySet(), trash = emptySet())
+        draft = draft.withChanges(changes)
         go(RemapStep.Changes)
     }
     suspend fun checkPreview(d: RemapDraft, snapshot: Model): RemapPreview {
@@ -235,15 +238,15 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
             val showNext = step != RemapStep.Preview || enabled
             if (compact) {
                 if (showNext) DrawerButton(button, ::next, enabled = enabled && !busy)
-                DrawerButton(previous, ::back, ButtonKind.Quiet, enabled = !busy)
+                DrawerButton(previous, ::back, ButtonKind.Quiet, enabled = !busy && !exporting)
             } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                DrawerButton(previous, ::back, ButtonKind.Quiet, enabled = !busy, modifier = Modifier.weight(1f))
+                DrawerButton(previous, ::back, ButtonKind.Quiet, enabled = !busy && !exporting, modifier = Modifier.weight(1f))
                 if (showNext) DrawerButton(button, ::next, enabled = enabled && !busy, modifier = Modifier.weight(2f))
             }
         }
         // Keep long member lists and large text out of the two-line header.
         val inlineQuestion = compact || step == RemapStep.Mode
-        Drawer(::dismiss, "New remap", question.takeUnless { inlineQuestion }, dismissible = !busy,
+        Drawer(::dismiss, "New remap", question.takeUnless { inlineQuestion }, dismissible = !busy && !exporting,
             footer = if (compact) null else actions) {
             if (inlineQuestion) RemapText(question, true)
             when (step) {
@@ -260,10 +263,10 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                     }
                     if (draft.scope == "local") {
                         RemapText("Which subsystem?", true)
-                        val holders = model.active.filter { Subsystems.groupOf(model, it.id) != null }
+                        val holders = model.ownActive.filter { Subsystems.groupOf(model, it.id) != null }
                         if (holders.isEmpty()) RemapText("No one here has a subsystem yet.")
                         PickMembers(holders, listOfNotNull(draft.root), false, {
-                            "${Subsystems.including(model, listOf(it.id)).size - 1} members inside"
+                            "${Subsystems.including(model, listOf(it.id), model.ownMemberIds).size - 1} members inside"
                         }) {
                             if (draft.root != it) {
                                 draft = draft.copy(root = it)
@@ -275,7 +278,7 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                             val tree = draft.inside(model)
                             tree.forEach { id ->
                                 RemapText(name(id))
-                                Subsystems.containers(model, id).filter { it.id != root && it.id !in tree }
+                                Subsystems.containers(model, id).filter { it.id in model.ownMemberIds && it.id != root && it.id !in tree }
                                     .forEach { FormNote("Also inside ${it.shownName}") }
                             }
                         }
@@ -289,8 +292,7 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                                 DrawerButton("Edit ${names(c.from)}'s change", { edit(c) }, ButtonKind.Quiet)
                                 DrawerButton("Remove ${names(c.from)}'s change", {
                                     change = RemapChange(chorus.newId())
-                                    draft = draft.copy(changes = draft.changes - c, archive = emptyMap(), groups = emptySet(),
-                                        swapped = false, split = emptySet(), trash = emptySet())
+                                    draft = draft.withChanges(draft.changes - c)
                                 }, ButtonKind.Quiet)
                             }
                         }
@@ -302,7 +304,7 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                     RemapText("Pick several only if the same thing happened to all of them.")
                     val used = draft.changes.filter { it.id != change.id }.flatMap { it.from }.toSet()
                     val inside = if (draft.scope == "local") draft.inside(model).toSet() else null
-                    val choices = model.members.filter { it.id !in used && (inside == null || it.id in inside) }
+                    val choices = model.ownMembers.filter { it.id !in used && (inside == null || it.id in inside) }
                     if (draft.scope == "full") DrawerButton("Pick everyone left", {
                         change = change.copy(from = (change.from + draft.missing(model)).distinct(), to = emptyList(), pass = null)
                     }, ButtonKind.Neutral)
@@ -312,7 +314,7 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                 }
                 RemapStep.Mode -> ChangeMode.entries.forEach { mode ->
                     RemapOption(mode.label, mode == change.mode, mode.explanation) {
-                        if (mode != change.mode) change = RemapChange(change.id, change.from, mode)
+                        change = change.withMode(mode)
                     }
                 }
                 RemapStep.Heirs -> {
@@ -332,11 +334,10 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                         RemapOption(label, id in change.to, "New, visible to only us", multiple = true) { pick(id) }
                     }
                     RemapText("Or someone who is here", true)
-                    PickMembers(model.active.filter { it.id !in change.from }, change.to, pick = ::pick)
+                    PickMembers(model.ownActive.filter { it.id !in change.from }, change.to, pick = ::pick)
                     if (change.to.isNotEmpty()) MoreRemap {
                         RemapText("Earlier records show", true)
-                        RemapChoices(listOf("keep" to "As recorded", "heirs" to "As ${names(change.to)}", "both" to "Both"),
-                            change.past) { change = change.copy(past = it) }
+                        RemapChoices(change.pastChoices(::name), change.past) { change = change.copy(past = it) }
                         val claimed = change.from.mapNotNull(model::member).filter { it.handles.isNotEmpty() }
                         if (claimed.isNotEmpty()) {
                             RemapText("Handles", true)
