@@ -13,7 +13,8 @@ type Name = keyof typeof who;
 
 export interface Change { from: Name[]; to?: Name[]; mode: string; past?: string }
 export interface RemapShape { at?: number; until?: number; changes: Change[]; reversed?: boolean }
-type Op = [at: number, kind: string, entity: string, payload: object];
+/** `scope`: our account's unless it says otherwise. */
+export type Op = [at: number, kind: string, entity: string, payload: object, scope?: string];
 
 export const remapId = (n: number) => id(0xc00 + n);
 export const entryId = (remap: number, n: number) => id(0xd00 + remap * 16 + n);
@@ -33,8 +34,8 @@ export function remapOps(remaps: RemapShape[]): Op[] {
 
 export const memberOps = (): Op[] => Object.entries(who).map(([name, entity], i) => [DEC1 - 30 * DAY + i, 'member.create', entity, { name: name[0].toUpperCase() + name.slice(1), color: '#C0694E' }]);
 
-export const asOps = (ops: Op[]) => ops.map(([at, kind, entity_id, payload], i) => ({
-  id: id(i + 1), scope: `account:${ME}`, kind, entity_id, payload, v: 1, device_at: at, tz_offset_min: 0,
+export const asOps = (ops: Op[]) => ops.map(([at, kind, entity_id, payload, scope = `account:${ME}`], i) => ({
+  id: id(i + 1), scope, kind, entity_id, payload, v: 1, device_at: at, tz_offset_min: 0,
   hlc: `${at.toString(16).padStart(12, '0')}-0000-00000001`,
 }));
 

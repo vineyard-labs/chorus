@@ -21,7 +21,7 @@
   import { memberHandles } from '../handles';
   import { bodyAuthors } from '../front-view';
   import { statusLines } from '../member-status-line';
-  import { lineageOf } from '../lineage';
+  import { authorIds, lineageOf } from '../lineage';
   import { whoKey, whoMap } from '../fronting-subjects';
   import MemberState from './MemberState.svelte';
 
@@ -76,7 +76,7 @@
   const monthHours = $derived(hours(windowStart(now, 28, timeZone)));
   const weekHours = $derived(hours(windowStart(now, 7, timeZone)));
   const lastFront = $derived(mine.reduce((latest, row) => Math.max(latest, row.end_at ?? now), 0));
-  const messageCount = $derived(channels(projection).reduce((count, channel) => count + messages(projection, channel.id).filter((message) => message.authors.includes(id) && !message.deleted).length, 0));
+  const messageCount = $derived(channels(projection).reduce((count, channel) => count + messages(projection, channel.id).filter((message) => !message.deleted && authorIds(lineage, message).includes(id)).length, 0));
   function pin(postId: string | null) {
     if (own) sync.create('member.set', sync.accountScope, id, { pinned_post_id: postId });
   }

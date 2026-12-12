@@ -8,7 +8,7 @@ import { dateText, lineageOf } from '../lineage';
 import { posts } from '../posts';
 import { lineageLine } from '../lineage-words';
 import { sync, type Projection } from '../sync/client';
-import { DAY, DEC1, ME, memberOps, nameOf, NOW, projected, remapId, remapOps, replicaOf, who, type RemapShape } from '../testing/lineage-fixture';
+import { DAY, DEC1, ME, memberOps, nameOf, NOW, projected, remapId, remapOps, replicaOf, who, type Op, type RemapShape } from '../testing/lineage-fixture';
 import History from './History.svelte';
 import Insights from './Insights.svelte';
 import Members from './Members.svelte';
@@ -23,6 +23,7 @@ import RichText from './RichText.svelte';
 vi.hoisted(() => Object.assign(globalThis, { location: { hash: '' }, addEventListener: () => {} }));
 const HOUR = 3_600_000;
 const { wren, ember, ash, kit, moss, kai } = who;
+const [SPACE, CHAT] = ['0192f8c2-0000-7000-8000-00000000a001', '0192f8c2-0000-7000-8000-00000000c001'];
 const BECAME: RemapShape = { changes: [{ from: ['wren'], to: ['ember'], mode: 'recreated' }] };
 // the device's own date words; noon UTC is the same day in the zone pinned below
 const [D1, D2] = [dateText(DEC1), dateText(DEC1 + DAY)];
@@ -71,6 +72,16 @@ it('a mention keeps its words and says who it reads as', () => {
   const props = { text: 'hi @Wren', entities: [{ type: 'mention', start: 3, end: 8, offset: 3, length: 5, target_type: 'member', target_id: wren }] };
   expect(html(RichText, { ...props, reads: (id: string) => (id === wren ? 'Reads as Ember' : undefined) })).toContain('title="Reads as Ember"');
   expect(html(RichText, props)).not.toContain('Reads as');
+});
+
+it('a profile counts messages for whoever they read as, as its front hours do', () => {
+  const say = (n: number, at: number, author: string): Op =>
+    [at, 'message.send', `0192f8c2-0000-7000-8000-00000000e00${n}`, { channel_id: CHAT, authors: [author], text: `hi ${n}`, entities: [] }, `space:${SPACE}`];
+  const ops: Op[] = [[DEC1 - 5 * DAY, 'channel.create', CHAT, { space_id: SPACE, kind: 'text', name: 'notes' }, `space:${SPACE}`], say(1, DEC1 - DAY, wren), say(2, DEC1 - DAY + 1, ember), say(3, DEC1 - DAY + 2, moss)];
+  const count = (p: Projection, id: string) => words(html(Profile, { projection: p, id, dark: false })).match(/\d+ messages?/)?.[0];
+  const [before, after] = [projected([], ops), projected([BECAME], ops)];
+  expect([count(before, wren), count(before, ember)]).toEqual(['1 messages', '1 messages']);
+  expect([count(after, wren), count(after, ember), count(after, moss)]).toEqual(['0 messages', '2 messages', '1 messages']);
 });
 
 const postOp = (n: number, at: number, author: string): [number, string, string, object] =>
@@ -134,7 +145,7 @@ it('the profile’s Lineage: one line per remap that touches them, each opening 
   expect([...body.matchAll(/href="([^"]*)"/g)].map((m) => m[1])).toEqual([0, 1].map((n) => `#/members/remap/${remapId(n)}`));
   expect(words(block(kai))).toBe('');
   const list = html(RemapList, { projection: p, at: remapId(1) });
-  expect([...list.matchAll(/<article[^>]*aria-label="([^"]*)" class="[^"]*\bat\b/g)].map((m) => m[1])).toEqual([`Remap, ${D2}`]);
+  expect([...list.matchAll(/<article[^>]*aria-label="([^"]*)"[^>]* class="[^"]*\bat\b/g)].map((m) => m[1])).toEqual([`Remap, ${D2}`]);
 });
 
 it('says each change in words', () => {
