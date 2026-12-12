@@ -143,7 +143,7 @@ fn copy_hash(o: &Op) -> [u8; 32] {
                     }
                 } else {
                     let mut sorted: Vec<_> = members.iter().collect();
-                    sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                    crate::sort::by(&mut sorted, |a, b| a.0.cmp(b.0));
                     for (k, v) in sorted {
                         text(h, k);
                         value(h, v);

@@ -865,11 +865,11 @@ pub fn finish(
         .collect();
     let mut seen: Vec<&str> = sealed.iter().map(|(path, _)| path.as_str()).collect();
     // one sorted pass names a duplicate, rather than comparing every name with every other (A1)
-    seen.sort_unstable();
+    crate::sort::ord(&mut seen);
     if let Some(pair) = seen.windows(2).find(|pair| pair[0] == pair[1]) {
         return Err(format!("{kind}: {} is sealed twice", pair[0]));
     }
-    want.sort_unstable();
+    crate::sort::ord(&mut want);
     if !same_paths(&seen, &want) {
         // no per-path scan of the other list: a stale list missing one of many paths answers at
         // once, and a same-length list costs one comparison per path (laneB E1 fix-r4 F4)
@@ -1051,13 +1051,13 @@ pub fn open_finish(
     for (path, _) in opened {
         seen.push(path);
     }
-    seen.sort_unstable();
+    crate::sort::ord(&mut seen);
     if let Some(pair) = seen.windows(2).find(|pair| pair[0] == pair[1]) {
         return Err(format!("{kind}: {} is opened twice", pair[0]));
     }
     let mut expected: Vec<&str> =
         verdict.fields.iter().map(|field| field.path.as_str()).chain(newer.iter().copied()).collect();
-    expected.sort_unstable();
+    crate::sort::ord(&mut expected);
     if !same_paths(&seen, &expected) {
         // as `finish`: a length difference answers at once, a same-length one in one pass (F4)
         return Err(format!("{kind}: slots do not match the sealed paths"));

@@ -195,7 +195,7 @@ pub fn member_handles(input: &Input) -> BTreeMap<String, Handles> {
         }
     }
     let mut ordered: Vec<&Member> = input.members.iter().collect();
-    ordered.sort_by(|a, b| a.id.cmp(&b.id));
+    crate::sort::by(&mut ordered, |a, b| a.id.cmp(&b.id));
     let mut taken: BTreeSet<String> = BTreeSet::new();
     let mut out = BTreeMap::new();
     for m in ordered {
