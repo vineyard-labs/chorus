@@ -2483,7 +2483,10 @@ A device below its account's level keeps receiving everything: v2 ops and new ki
 its core (stored, forwarded, never projected), so its digests match and nothing needs withholding.
 Its pushes into the account's scope and its pushes as the account into spaces are refused
 `upgrade_required` (`retry: false`), except `read.mark`, `read.set` and `pref.set` for its own
-device id, so unread counts keep working. It shows "Update Chorus to keep switching and posting" in
+device id, so unread counts keep working. Those are judged as any device's are, and where another
+rule refuses one for good the answer is `upgrade_required` all the same (D-528): a chat open at its
+end marks the device's own new message read, the message was just refused, and any other code would
+leave that mark in Sync issues for good. It shows "Update Chorus to keep switching and posting" in
 Sync issues, and `welcome` adds `"read_only": "upgrade_required"` (ENCRYPTION §9.1). Its outbox waits
 and is pushed unchanged after the update (§4.10). A device must meet both `seal1` and `identN` where
 both are needed.
@@ -2495,7 +2498,13 @@ met, removes only `upgrade_required` rejections and relists the retained ops by 
 the same ids, payloads, timestamps and `seen_seq`. It also scans persisted rejections written by
 older builds; no other rejection is retried. A disabled account/space or still-missing seal
 capability stays blocked. Test an old build's saved rejection after upgrading and reopening,
-not just an in-memory outbox. This same recovery is needed by D-178's seal gate. I1 must install
+not just an in-memory outbox (`fixtures/upgrade_recovery/`, the state a 60da0ba6 core saved, run by
+Rust, web and Android). The trigger is a `welcome` without `read_only`: the server compares the
+device's caps with everything the account needs, and any value, a later one this build does not know
+too, leaves every refusal where it is. The op itself is still on the device: a refusal is only an
+entry beside it, in the metadata both hosts store; *Discard* is what deletes it, and a discarded op
+does not come back. Web sends again the files refused `upgrade_required` too, which it had set
+aside; Android never sets one aside. This same recovery is needed by D-178's seal gate. I1 must install
 this minimal gate before allowing its first ident1 write (a Contains override or a Contains row
 beyond the legacy link); I2 adds the held UI.
 

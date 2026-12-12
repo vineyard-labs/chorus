@@ -175,7 +175,7 @@ impl Drop for Signed {
 fn close_below_gate(s: &AppState, account: &str, needs: &[String]) {
     let sockets = s.sockets();
     for socket in sockets.by_account.get(account).into_iter().flatten() {
-        if !socket.told && crate::accounts::below(&socket.caps, needs) {
+        if !socket.told && crate::accounts::gate(&socket.caps, needs) == crate::accounts::Gate::Seal {
             socket.close.below_gate();
         }
     }
@@ -425,11 +425,11 @@ impl SocketSession {
                         // Listed first, checked after: a root applied since the welcome either finds
                         // this socket listed and closes it, or is seen here (ENCRYPTION §9.1).
                         if !gated
-                            && crate::accounts::below_gate(
+                            && crate::accounts::gate_of(
                                 &s.db.read(crate::metrics::current_class()),
                                 &session.account_id,
                                 &session.caps,
-                            )?
+                            )? == crate::accounts::Gate::Seal
                         {
                             send(queue, gate_frame());
                             return Ok(SocketStep::Close);
@@ -1306,10 +1306,14 @@ fn hello_start(
     }
     // D-167: the account may not write while suspended, and the socket says so once - the device
     // has authenticated, so this tells only the account itself. `upgrade_required` (ENCRYPTION
-    // §9.1, D-487): the device states less than its sealed account needs; it wins over a suspension.
+    // §9.1, D-487; IDENTITY §11.2): the device states less than its account needs; it wins over a
+    // suspension. Only a missing seal capability withholds anything (`gated`): a device below its
+    // identity level receives every op.
     let suspended = crate::accounts::suspended(&conn, &who.account_id)?;
-    let gated = crate::accounts::below_gate(&conn, &who.account_id, &h.caps)?;
-    let read_only = chorus_core::sync::read_only_value(gated, suspended).map(str::to_string);
+    let gate = crate::accounts::gate_of(&conn, &who.account_id, &h.caps)?;
+    let gated = gate == crate::accounts::Gate::Seal;
+    let read_only =
+        chorus_core::sync::read_only_value(gate != crate::accounts::Gate::Met, suspended).map(str::to_string);
     // the device's latest caps, which its REST writes are judged by (`accounts::device_caps`)
     conn.execute(
         "UPDATE device SET clock_offset_ms = ?2, caps = ?3 WHERE id = ?1",
@@ -1398,7 +1402,8 @@ fn hello_start(
 /// session exists - a device still cooling down after a slow-consumer close (A5).
 #[allow(clippy::large_enum_variant)] // one value per hello; boxing the catch-up would only add indirection
 enum HelloStart {
-    /// `gated`: the welcome said `upgrade_required`.
+    /// `gated`: the device lacks a seal capability its account needs (`accounts::Gate::Seal`), so
+    /// the welcome said `upgrade_required` and ops holding envelopes are left out.
     Ready {
         session: ingest::Session,
         gated: bool,
@@ -1483,7 +1488,7 @@ fn pull_start(
     }
     drop(peers);
     let epoch = s.epoch(&conn);
-    let gated = crate::accounts::below_gate(&conn, &sess.account_id, &sess.caps)?;
+    let gated = crate::accounts::gate_of(&conn, &sess.account_id, &sess.caps)? == crate::accounts::Gate::Seal;
     drop(conn);
     let mut catchup = super::paged::Catchup::new(
         &sess.account_id,
@@ -1747,7 +1752,7 @@ pub(crate) fn fan_out(
             Some(n) => n,
             None => needs.entry(p.account.clone()).or_insert(crate::accounts::needs(conn, &p.account)?),
         };
-        Ok(crate::accounts::below(&p.caps, n))
+        Ok(crate::accounts::gate(&p.caps, n) == crate::accounts::Gate::Seal)
     };
     let mut gates: HashMap<String, bool> = HashMap::new();
     let mut seen: HashMap<(String, bool, i64), bool> = HashMap::new();
@@ -1892,7 +1897,7 @@ fn fan_out_reference(
             p.queue.frame(Frame::Scope { add, remove });
         }
         // the version gate (ENCRYPTION §9.1), as the indexed fan-out decides it
-        let gated = crate::accounts::below_gate(conn, &p.account, &p.caps)?;
+        let gated = crate::accounts::gate_of(conn, &p.account, &p.caps)? == crate::accounts::Gate::Seal;
         let reader = crate::access::read::Reader { account: &p.account, gated };
         let mut by_scope: BTreeMap<&str, Vec<Op>> = BTreeMap::new();
         for o in deliver.values().filter(|o| {

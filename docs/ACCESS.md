@@ -232,12 +232,13 @@ channel of another space is refused "in another space", as the reference's
 | `ScopeWritable` | standing G1 | `can_write`/`can_access` | `g1_write_standing` |
 | `ServerOnlyFollow` | standing G1 | `follow.request`/`set_prefs` from a device | `g1_write_standing` |
 | `ServerOnlyTally` | standing G1 | a poll tally from a device | `g1_write_standing` |
-| `SealGate` | standing G1 | `accounts::below_gate` in `ingest::accept_op`, first after a suspension's hold (ENCRYPTION §9.1, D-487, D-503) | `g1_seal_gate`, top of `eval_write` |
+| `SealGate` | standing G1 | `accounts::gate_of` (`Gate::Seal`) in `ingest::accept_op`, first after a suspension's hold (ENCRYPTION §9.1, D-487, D-503) | `g1_seal_gate`, top of `eval_write` |
 | `KeyAuthor` | standing G1 | `keys::author` (a key record from the server, a token, or another scope) | `g1_write_standing` `key_author` (core `keys::records::author`) |
 | `ForeignScope` | standing G5 | `ingest::foreign_scope` (raw in a replay) | `check_foreign_scope` |
 | `ForeignSpace` | standing G5 | `perms::foreign_space` via `replay_refusal` (raw in a replay) | `g5_replay_checks` `check_foreign_space` |
 | `ReferPrivate` | standing G5 | `perms::replay_refusal` | `g5_replay_checks` `refer_private` |
 | `KeyReference`, `KeyStale`, `KeyConflict` | standing G5 | `keys::against` (a name not the account's or not live, a record against the registered seal key; `stale_key`; `conflict`) | `g5_keys` (core `keys::records::against` over `World::keys`, folded from the log's admitted key records (`Facts::key_records_after_seq`) and `Facts::devices`) |
+| `LevelGate` | live | `accounts::gate_of` (`Gate::Level`) and `accounts::below_level_may_push` in `ingest::accept_op`, beside `SealGate` (IDENTITY §11.2, D-185, D-528) | `below_level`, `below_level_may_write`, top of `eval_write` |
 | `SubjectMismatch` | live | `op::subject_mismatch` | `g0_write_shape`, `!preserved` |
 | `SelfMember` | live | D-003 self member | `d003_self_member`, `!preserved` |
 | `ForeignItem` | live | `ingest::foreign_item` | `check_foreign_item_owner`, `!preserved` |
@@ -334,7 +335,10 @@ G0 reads the payload and the op's own scope; it never looks at a message or chan
 - The session or token is valid; a token reaches only its scopes, and `own_only` marks every read
   as "own items only, ancestors included" (G3, G4).
 - Writes: `suspended` (D-167); `upgrade_required` below the account's identity level except read
-  marks and the device's own prefs (D-185); `SERVER_DEVICE`-only kinds (`*.poll_tally`,
+  marks and the device's own prefs (D-185), asked right after the `seal1` gate and before any shape
+  check, live only (`LevelGate`). Those exceptions are then judged as any device's are, and a
+  final refusal of one is answered `upgrade_required` too, whichever rule gave it (D-528; a hold
+  stays a hold); `SERVER_DEVICE`-only kinds (`*.poll_tally`,
   `follow.request`, `follow.set_prefs`); the `server` scope only for `is_admin`; the op's scope must
   be writable and accessible to the session (`can_write`, `can_access`).
 - The `seal1` version gate (ENCRYPTION §9.1, D-487, D-503; E2a): a device of a sealed account whose

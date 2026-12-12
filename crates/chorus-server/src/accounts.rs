@@ -267,16 +267,58 @@ pub fn sealed_at(conn: &Connection, account: &str) -> anyhow::Result<Option<i64>
         .flatten())
 }
 
-/// Whether a device of `account` stating `caps` is below its account's gate (§9.1, D-487): the
-/// account needs something the device does not state.
-pub fn below_gate(conn: &Connection, account: &str, caps: &[String]) -> anyhow::Result<bool> {
-    Ok(below(caps, &needs(conn, account)?))
+/// Where a device stands against what its account needs ([`gate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// It states everything the account needs.
+    Met,
+    /// Only an identity level (`identN`) is missing (IDENTITY §11.2, D-185): it receives everything,
+    /// and what it may still push is [`below_level_may_push`].
+    Level,
+    /// A seal capability (`sealN`) is missing (ENCRYPTION §9.1, D-487), with or without a level: it
+    /// writes nothing, read marks included, and is sent no op holding an envelope.
+    Seal,
 }
 
-/// [`below_gate`] with the account's needs already read (a fan-out reads them once per batch): the
-/// server's one comparison of caps with needs (core `sync::gates_met`).
-pub fn below(caps: &[String], needs: &[String]) -> bool {
-    !chorus_core::sync::gates_met(caps, needs)
+impl Gate {
+    /// What the device is told in the welcome, its REST writes and its refused pushes.
+    pub fn upgrade_text(self) -> &'static str {
+        match self {
+            Gate::Level => chorus_core::sync::UPGRADE_LEVEL_TEXT,
+            Gate::Met | Gate::Seal => chorus_core::sync::UPGRADE_REQUIRED_TEXT,
+        }
+    }
+}
+
+/// The server's one comparison of a device's caps with its account's needs (core
+/// `sync::gates_met`), which also says which gate it misses. A need that is no identity level counts
+/// as a seal: the stricter answer.
+pub fn gate(caps: &[String], needs: &[String]) -> Gate {
+    let seals: Vec<&String> = needs.iter().filter(|n| !n.starts_with("ident")).collect();
+    if !chorus_core::sync::gates_met(caps, &seals) {
+        Gate::Seal
+    } else if !chorus_core::sync::gates_met(caps, needs) {
+        Gate::Level
+    } else {
+        Gate::Met
+    }
+}
+
+/// [`gate`] for a device of `account` stating `caps`.
+pub fn gate_of(conn: &Connection, account: &str, caps: &[String]) -> anyhow::Result<Gate> {
+    Ok(gate(caps, &needs(conn, account)?))
+}
+
+/// The one answer to "may a device below its account's identity level push this op" (IDENTITY §11.2,
+/// D-185, D-443): its read marks, so unread counts keep working, and prefs of its own device. Every
+/// other push, as the account into a space too, is refused. A device below [`Gate::Seal`] is never
+/// asked this: it pushes nothing.
+pub fn below_level_may_push(o: &chorus_core::op::Op, device: &str) -> bool {
+    match o.kind.as_str() {
+        "read.mark" | "read.set" => true,
+        "pref.set" => o.payload.get("device").and_then(|d| d.as_str()) == Some(device),
+        _ => false,
+    }
 }
 
 /// The capabilities `device` stated in its latest hello (`device.caps`), which its REST writes
@@ -292,8 +334,10 @@ pub fn device_caps(conn: &Connection, device: &str) -> anyhow::Result<Vec<String
 pub enum Bar {
     /// The operator suspended the account (D-167).
     Suspended,
-    /// The calling device is below its sealed account's version gate (ENCRYPTION §9.1, D-487).
-    UpgradeRequired,
+    /// The calling device is below its account's version gate (ENCRYPTION §9.1, D-487; IDENTITY
+    /// §11.2), with what to tell it ([`Gate::upgrade_text`]). No REST write is a read mark or a pref
+    /// of its own device, so a device below a level gets none of them either.
+    UpgradeRequired(&'static str),
 }
 
 /// The one answer to "may this caller change stored state over HTTP" (D-443): the routes'
@@ -305,10 +349,11 @@ pub fn write_bar(conn: &Connection, account: &str, device: Option<&str>) -> anyh
     if suspended(conn, account)? {
         return Ok(Some(Bar::Suspended));
     }
-    match device {
-        Some(device) if below_gate(conn, account, &device_caps(conn, device)?)? => Ok(Some(Bar::UpgradeRequired)),
-        _ => Ok(None),
-    }
+    let Some(device) = device else { return Ok(None) };
+    Ok(match gate_of(conn, account, &device_caps(conn, device)?)? {
+        Gate::Met => None,
+        below => Some(Bar::UpgradeRequired(below.upgrade_text())),
+    })
 }
 
 /// The projection of an applied `key.root` (`keys::project`): `sealed_at` is set once (first
@@ -321,7 +366,7 @@ pub fn mark_sealed(conn: &Connection, account: &str, at: i64) -> anyhow::Result<
 }
 
 /// `needs` gains `cap`, which it never loses: the one writer of the column's growth (the gate
-/// compares it with each device's caps, [`below`]). `seal1` from the first applied root
+/// compares it with each device's caps, [`gate`]). `seal1` from the first applied root
 /// ([`mark_sealed`]); `ident2` from the first applied `remap.create` or `remap.reverse` (IDENTITY
 /// §11.1, `remap::project`). Derived from applied ops, so a rebuild ([`reset_sealed`]) derives it
 /// again. Sorted with none twice; an account with no row is left alone.

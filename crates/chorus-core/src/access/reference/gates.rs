@@ -83,6 +83,30 @@ pub(crate) fn eval_write(w: &World, s: &Subject, op: &Op, mode: Mode, now: i64) 
     if let Err((code, text)) = g1_seal_gate(w, s, &mut trace) {
         return Answer::deny(Gate::G1Standing, code, text, false, trace);
     }
+    // IDENTITY §11.2: below the level the only final refusal is "update first", whichever rule says it
+    let below = !preserved && below_level(w, s);
+    if !below || below_level_may_write(s, op) {
+        let answer = eval_write_judged(w, s, author, op, preserved, now, trace);
+        if !below || !matches!(answer.decision, super::Decision::Deny { .. }) {
+            return answer;
+        }
+        trace = answer.trace;
+    }
+    let (gate, text) = (Gate::G1Standing, crate::sync::UPGRADE_LEVEL_TEXT);
+    trace.push(TraceStep { gate, passed: false, rule: "upgrade_required".into(), detail: text.into() });
+    Answer::deny(gate, "upgrade_required", text.to_string(), false, trace)
+}
+
+/// What [`eval_write`] asks once the device itself may write.
+fn eval_write_judged(
+    w: &World,
+    s: &Subject,
+    author: &str,
+    op: &Op,
+    preserved: bool,
+    now: i64,
+    mut trace: Vec<TraceStep>,
+) -> Answer {
     if let Err((code, text)) = g0_write_shape(w, author, op, preserved, now, &mut trace) {
         return Answer::deny(Gate::G0Shape, code, text, false, trace);
     }
@@ -419,8 +443,9 @@ fn g1_standing(w: &World, s: &Subject, a: Action, _target: &ResolvedTarget<'_>, 
     true
 }
 
-/// **G1 Write Standing** (D-167, D-185, D-086): Checks scope validity, writability, suspension,
-/// device ident level (`upgrade_required`), `SERVER_DEVICE`-only ops, and admin `server` writes.
+/// **G1 Write Standing** (D-167, D-086): Checks scope validity, writability, suspension,
+/// `SERVER_DEVICE`-only ops, and admin `server` writes. The device's identity level is
+/// [`below_level`]'s, asked before any shape.
 fn g1_write_standing(
     w: &World,
     s: &Subject,
@@ -459,21 +484,6 @@ fn g1_write_standing(
                 "suspended",
                 "this account is suspended".into(),
             );
-        }
-        if let Principal::Device { device_id, ident_level, .. } = &s.principal {
-            let needs = w.accounts.get(author).map_or(0, |a| a.needs_ident_level);
-            let is_own_device_pref =
-                op.kind == "pref.set" && op.payload.get("device").and_then(Value::as_str) == Some(device_id.as_str());
-            let exempt = op.kind.starts_with("read.") || is_own_device_pref;
-            if *ident_level < needs && !exempt {
-                return record_write_fail(
-                    trace,
-                    Gate::G1Standing,
-                    "upgrade_required",
-                    "upgrade_required",
-                    "Update Chorus to keep switching and posting".into(),
-                );
-            }
         }
     }
     let server_authored =
@@ -2337,6 +2347,26 @@ fn g1_seal_gate(w: &World, s: &Subject, trace: &mut Vec<TraceStep>) -> Result<()
         );
     }
     Ok(())
+}
+
+/// **G1, the identity level gate** (IDENTITY §11.2, D-185): whether the device is below its account's
+/// identity level. Asked right after the seal gate, which wins, and before any shape or pending file:
+/// the first thing such a device is told is to update, and the op is judged by the other rules when it
+/// is sent again. Live only: a restore replay puts back what was accepted once. A suspended account's
+/// push is held before it.
+fn below_level(w: &World, s: &Subject) -> bool {
+    let Principal::Device { ident_level, .. } = &s.principal else { return false };
+    w.accounts.get(&s.account).is_some_and(|a| !a.suspended && *ident_level < a.needs_ident_level)
+}
+
+/// What a device [`below_level`] still writes: its read marks, and the prefs of its own device.
+fn below_level_may_write(s: &Subject, op: &Op) -> bool {
+    let Principal::Device { device_id, .. } = &s.principal else { return false };
+    match op.kind.as_str() {
+        "read.mark" | "read.set" => true,
+        "pref.set" => op.payload.get("device").and_then(Value::as_str) == Some(device_id.as_str()),
+        _ => false,
+    }
 }
 
 /// The device that wrote `op`: the session's live, the op's own in a restore replay (as the server
