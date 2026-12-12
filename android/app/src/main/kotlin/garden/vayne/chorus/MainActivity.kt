@@ -156,7 +156,11 @@ class MainActivity : ComponentActivity() {
         }
         garden.vayne.chorus.data.Push.ensure(this)
         garden.vayne.chorus.data.Updater.schedule(this)
-        setContent { androidx.compose.runtime.CompositionLocalProvider(garden.vayne.chorus.ui.LocalChorusLinks provides ::openOwnLink,
+        setContent {
+            // the Remap list open at the remap a profile's Lineage line points at
+            var remapAt by rememberSaveable { mutableStateOf<String?>(null) }
+            androidx.compose.runtime.CompositionLocalProvider(garden.vayne.chorus.ui.LocalChorusLinks provides ::openOwnLink,
+            garden.vayne.chorus.ui.LocalOpenRemap provides { id -> remapAt = id },
             garden.vayne.chorus.ui.LocalOpenProfile provides { id -> openPostRequest.value = OpenPostRequest(++nextOpenChatId, null, member = id) }) {
             InspectionOverrides(intent) { ChorusTheme { garden.vayne.chorus.ui.ProvideCustomEmoji(chorus) { App(chorus, inviteLink.value, sharedDraft.value,
             onShareDismissed = { sharedDraft.value = null }, newEntryRequest = newEntryRequest.value,
@@ -166,7 +170,8 @@ class MainActivity : ComponentActivity() {
             openPostRequest = openPostRequest.value,
             onOpenPostConsumed = { openPostRequest.value = null },
             switchRequest = switchRequest.value, onSwitchConsumed = { switchRequest.value = null },
-            handoverRequest = handoverRequest.value, onHandoverConsumed = { handoverRequest.value = null }) } } } } }
+            handoverRequest = handoverRequest.value, onHandoverConsumed = { handoverRequest.value = null },
+            remapAt = remapAt, onRemapClosed = { remapAt = null }) } } } } }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -256,7 +261,8 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
     openChatRequest: OpenChatRequest? = null, onOpenChatConsumed: () -> Unit = {},
     openPostRequest: OpenPostRequest? = null, onOpenPostConsumed: () -> Unit = {},
     switchRequest: Boolean? = null, onSwitchConsumed: () -> Unit = {},
-    handoverRequest: Long? = null, onHandoverConsumed: () -> Unit = {}) {
+    handoverRequest: Long? = null, onHandoverConsumed: () -> Unit = {},
+    remapAt: String? = null, onRemapClosed: () -> Unit = {}) {
     val p = LocalChorusPalette.current
     val context = LocalContext.current
     val navPrefs = remember { context.getSharedPreferences("chorus.navigation", 0) }
@@ -410,6 +416,8 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
         DeviceNavigation.resolve(navPrefs.getString(navAccount, null), model.isPerson), model.isPerson, { editingBar = false }) { choices ->
         navPrefs.edit().putString(navAccount, choices.joinToString(",")).apply()
     }
+    if (remapAt != null && status != Status.Loading && status != Status.NoDevice && status != Status.SignedOut && status != Status.StorageError)
+        garden.vayne.chorus.ui.RemapSheet(chorus, model, at = remapAt, close = onRemapClosed)
     if (quickSwitchOpen && !model.isPerson) Switcher(chorus, model, handover = handoverOpen) { quickSwitchOpen = false; handoverOpen = false }
     BackHandler(sharedDraft == null && !quickSwitchOpen && !settingsOpen && !searchOpen && !insightsOpen && !frontsOpen && layersFront == null && routedTab != Tab.Home) {
         // Front history is a Fronting page (F3.7): back returns there when Fronting is on the bar; a

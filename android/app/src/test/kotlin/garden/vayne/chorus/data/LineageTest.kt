@@ -226,8 +226,14 @@ class LineageTest {
     private val reads = Regex("""["']remap(_entry|_member)?["']|\blineageResolve(Many)?\b|\.remaps\(""")
     @Test fun onlyTheListedFilesReadRemapRows() {
         val root = listOf("src/main/kotlin", "app/src/main/kotlin").map(::File).first { it.isDirectory }
-        val readers = root.walkTopDown().filter { it.extension == "kt" && reads.containsMatchIn(it.readText()) }.map { it.name }.toList()
-        assertEquals(listOf("Lineage.kt"), readers)
+        val readers = root.walkTopDown().filter { it.extension == "kt" && reads.containsMatchIn(it.readText()) }
+            .map { it.relativeTo(root).invariantSeparatorsPath.removePrefix("garden/vayne/chorus/") }.toSet()
+        assertEquals(setOf(
+            "data/Lineage.kt", // whose a record is: hands the rows to core
+            "data/Chorus.kt", // the remap screen's own list, from core's `remaps`
+            "data/Remap.kt", // the draft it hands to core's preview
+            "ui/RemapReview.kt", // the remap a conflict in that preview names
+        ), readers)
         for (bad in listOf("""rows("remap")""", """table("remap_entry")""", "lineageResolveMany(x)", "chorus.remaps()")) assertTrue(bad, reads.containsMatchIn(bad))
     }
 }

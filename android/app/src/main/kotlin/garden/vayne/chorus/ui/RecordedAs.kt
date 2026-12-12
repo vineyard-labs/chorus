@@ -20,7 +20,7 @@ import garden.vayne.chorus.designsystem.LocalChorusPalette
 /** Opens a member's profile from anywhere; null where there is nowhere to open it. */
 internal val LocalOpenProfile = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
-/** Opens Members › Remap at one remap. Null until the remap screen is here to open (slice I3c). */
+/** Opens the Remap list at one remap; null where there is nowhere to open it. */
 internal val LocalOpenRemap = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
 /** "recorded as Wren", small, under a name that reads as someone else (IDENTITY §4.2, §13.1). A tap

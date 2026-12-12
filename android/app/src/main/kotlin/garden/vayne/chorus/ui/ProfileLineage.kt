@@ -51,7 +51,7 @@ internal fun ProfileLineage(model: Model, memberId: String) {
         FormCard {
             lines.forEachIndexed { i, (remap, text) ->
                 if (i > 0) FormDivider()
-                Row(Modifier.fillMaxWidth().then(if (open == null) Modifier else Modifier.clickable(role = Role.Button) { open(remap) })
+                Row(Modifier.fillMaxWidth().then(if (open == null) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = "Open remap") { open(remap) })
                     .heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(text, color = p.ink, fontSize = 15.sp, lineHeight = 20.sp, modifier = Modifier.weight(1f))
                     if (open != null) Glyph(R.drawable.ic_chevron_right, p.ink3, 18.dp)
