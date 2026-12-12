@@ -267,6 +267,44 @@ class Chorus private constructor(private val ctx: Context) {
             out.getJSONObject("op").getString("id")
         }
 
+    internal suspend fun remapContext(includeHistory: Boolean = false) = withContext(dispatcher) {
+        val account = checkNotNull(device).accountId
+        val r = checkNotNull(replica)
+        val lineage = JSONObject(r.remaps(account))
+        if (!includeHistory) return@withContext RemapContext(account, lineage,
+            goneNames = projectionCache?.let { goneNames(it, account) }.orEmpty())
+        val histories = if (_model.value.namedFronts == null) emptyMap() else {
+            val own = JSONObject(r.frontSystemHistory(account))
+            own.getJSONObject("histories").keys().asSequence().associateWith { front ->
+                NamedHistory.parse(front, own, JSONObject()).saved
+            }
+        }
+        RemapContext(account, lineage, histories, remapExtras(checkNotNull(projectionCache), account))
+    }
+
+    /** The record-aware batch validates before mutation. Save once, before sending any frame. */
+    internal suspend fun saveRemap(owner: String, snapshot: Model, plan: (nextId: () -> String) -> List<RemapOp>) =
+        withContext(dispatcher) {
+            check(!signedOut && owner == editorOwner && _status.value != Status.StorageError)
+            check(!rebuildPending.get() && snapshot === _model.value) { RemapDraft.CHANGED }
+            val account = checkNotNull(device).accountId
+            val live = checkNotNull(replica)
+            val ops = plan(::newId)
+            val json = JSONArray(ops.map { it.json(account) })
+            val out = JSONObject(live.createBatch(json.toString(), deviceNow()))
+            try {
+                store.save(live.takeRecordChanges())
+            } catch (e: Exception) {
+                storageFailed(e)
+                throw e
+            }
+            rebuild()
+            refreshHeld(live)
+            sendAll(out.getJSONArray("frames"))
+            syncReady.value = false
+            SyncWork.enqueue(ctx)
+        }
+
     /** Import a `pk;export` file (D-005), safe to repeat → how many new items, and PluralKit
      * member id → our member id so avatars can follow. */
     suspend fun importPluralkit(exportJson: String): Pair<Int, Map<String, String>> =
@@ -825,6 +863,7 @@ class Chorus private constructor(private val ctx: Context) {
                     if (!current(n)) return@launch
                     val clock = JSONObject().put("wall", System.currentTimeMillis())
                         .put("mono", SystemClock.elapsedRealtime()).put("boot_id", bootId())
+                    r.setCaps(JSONArray().put("ident2").toString())
                     webSocket.send(r.connect(clock.toString(), device!!.session))
                 }
             }

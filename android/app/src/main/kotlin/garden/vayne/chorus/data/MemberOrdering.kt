@@ -21,7 +21,7 @@ object MemberOrdering {
         return members.sortedWith(compareBy<Member> { keys.getValue(it.id) }.thenBy { it.id })
     }
     fun eligible(members: List<Member>, account: String?, archived: Boolean = false): List<Member> =
-        ordered(members.filter { it.archived == archived && (it.createdByAccountId == null || it.createdByAccountId == account) })
+        ordered(members.filter { it.archived == archived && ownMember(it.createdByAccountId, account) })
 
     internal fun between(lower: String?, upper: String?): String {
         require(lower == null || upper == null || lower < upper)
