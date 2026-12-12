@@ -21,6 +21,8 @@ interface Queue {
   device: DeviceRecord;
   writable: boolean;
   welcome: boolean;
+  /** asked again while it was sending: the queue is read once more */
+  again?: boolean;
   running?: Promise<void>;
   retry?: ReturnType<typeof setTimeout>;
 }
@@ -151,7 +153,10 @@ export async function flushUploads(dev: DeviceRecord | null, mayWrite?: boolean)
     queue.writable = mayWrite;
     queue.welcome = mayWrite;
   }
-  if (queue.running) return queue.running;
+  if (queue.running) {
+    queue.again = true;
+    return queue.running;
+  }
   clearTimeout(queue.retry);
   queue.running = drain(queue, key);
   return queue.running;
@@ -160,6 +165,7 @@ export async function flushUploads(dev: DeviceRecord | null, mayWrite?: boolean)
 async function drain(queue: Queue, key: string): Promise<void> {
   try {
     do {
+      queue.again = false;
       const dev = queue.device;
       const fence = onBehalf('upload', { account: dev.account_id, device: dev.device_id });
       if (queue.welcome) {
@@ -192,7 +198,7 @@ async function drain(queue: Queue, key: string): Promise<void> {
         await keepBlob(upload.hash, upload.blob, upload.mime);
         await uploadedBlob(upload.hash, fence);
       }
-    } while (queue.writable && queue.welcome);
+    } while (queue.writable && (queue.welcome || queue.again));
   } catch (error) {
     console.warn('Blob upload paused; will retry', error);
     // a rate-limited chunk waits as long as the server asked, if that's longer
@@ -204,8 +210,8 @@ async function drain(queue: Queue, key: string): Promise<void> {
   }
 }
 
-/** Try a refused upload again (the person's Retry in Sync issues) and flush the queue. */
+/** Try a refused upload again (the person's Retry in Sync issues). Only the syncing tab sends:
+ * `sync.flushFiles` next. */
 export async function retryUpload(hash: string, dev: DeviceRecord | null): Promise<void> {
   await retryBlob(hash, onBehalf('upload', dev ? { account: dev.account_id } : {}));
-  await flushUploads(dev);
 }

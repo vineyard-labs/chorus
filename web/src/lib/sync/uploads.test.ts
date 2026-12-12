@@ -16,7 +16,7 @@ interface Upload {
 const uploaded: string[] = [];
 
 vi.mock('./persist', () => ({
-  pendingBlobs: async () => store.uploads,
+  pendingBlobs: async () => store.uploads.map((u) => ({ ...u })), // what a read of IndexedDB gives
   queueBlob: async () => {},
   uploadedBlob: async (hash: string) => {
     uploaded.push(hash);
@@ -52,7 +52,7 @@ vi.mock('../http', () => ({
   RateLimitedError: class RateLimitedError extends Error {},
 }));
 
-const { flushUploads } = await import('./uploads');
+const { flushUploads, retryUpload } = await import('./uploads');
 const persist = await import('./persist');
 
 const file = (hash: string): Upload => ({ hash, blob: new Blob([new Uint8Array(4)]), mime: 'image/png', account_id: 'a' });
@@ -89,6 +89,17 @@ describe('uploads the server refuses for good', () => {
     answers.push(new Response());
     await Promise.all([flushUploads(device), flushUploads(device, true)]);
     expect(uploaded).toEqual(['photo']);
+  });
+
+  it('a file retried while another is on its way goes in the same flush', async () => {
+    store.uploads = [file('photo'), { ...file('big'), blocked: { code: 'quota', message: 'full', at: 1 } }];
+    answers.push(new Response(), new Response());
+    const first = flushUploads(device);
+    for (let i = 0; i < 4; i++) await Promise.resolve(); // it has read the queue
+    await retryUpload('big', device);
+    void flushUploads(device);
+    await first;
+    expect(uploaded).toEqual(['photo', 'big']);
   });
 
   it('stops ordinary flushes too after a read-only welcome', async () => {

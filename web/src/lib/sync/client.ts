@@ -80,6 +80,7 @@ type BusMessage =
   | { t: 'typing-receive'; frame: TypingFrame; offset: number }
   | { t: 'read-receive'; frame: ReadFrame }
   | { t: 'hello' }
+  | { t: 'flush' }
   | { t: 'status'; status: Status }
   | { t: 'local'; v: 2; store: string; rows: SavedRow[] }
   | { t: 'changed'; commit: number }
@@ -773,6 +774,7 @@ export class SyncClient {
       if (m.t === 'typing-send') this.transmitTyping(m.frame);
       if (m.t === 'hello') this.bus?.postMessage({ t: 'status', status: this.status } satisfies BusMessage);
       if (m.t === 'ask') void this.answer(m);
+      if (m.t === 'flush') this.flushFiles();
       if (m.t === 'local' && m.rows.length) {
         // the sender posts only once its save committed: those very rows are in IndexedDB already
         const committed = new Map(m.rows.map((r) => [r.id, r.json]));
@@ -961,6 +963,12 @@ export class SyncClient {
     this.keepAll = on;
     this.emit();
     this.ws?.close();
+  }
+
+  /** Send the files that wait. Only the syncing tab is welcomed, so another tab asks it to. */
+  flushFiles(): void {
+    if (this.leader || !this.bus) void flushUploads(this.device);
+    else this.bus.postMessage({ t: 'flush' } satisfies BusMessage);
   }
 
   /** With "keep everything" on, fetch files into the offline cache once a session (keep.ts). */
