@@ -29,7 +29,7 @@
   const layerName = (id: string | null) => (id ? scene.all.find((l) => l.id === id)?.name ?? id : 'Away');
   const states = $derived(fd.customStates(projection.rows.custom_state));
   const current = $derived(fd.memberStatuses(projection.rows.pref, sync.accountId).get(who.id) ?? null);
-  const status = $derived(current && fd.statusShowing(current, entry ? since : null) ? fd.statusLine(current, states) : null);
+  const status = $derived(fd.statusLineFor(current, states, entry ? since : null));
   const time = (t: number) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   const frontName = $derived(here?.name ?? 'Body');
 

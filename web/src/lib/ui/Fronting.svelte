@@ -9,6 +9,7 @@
   import * as fd from '../fronting-display';
   import { frontingUi } from '../fronting-ui.svelte';
   import { ownMembers, whoKey, whoMap, type Who } from '../fronting-subjects';
+  import { statusLines, stretchStarts } from '../member-status-line';
   import LinkDevice from './LinkDevice.svelte';
   import Icon from './Icon.svelte';
   import Face from './Face.svelte';
@@ -22,8 +23,6 @@
 
   const configured = $derived(!!projection.front_systems?.[sync.accountId]);
   const display = $derived(fd.displayPrefs(projection.rows.pref, sync.accountId));
-  const statuses = $derived(fd.memberStatuses(projection.rows.pref, sync.accountId));
-  const customStates = $derived(fd.customStates(projection.rows.custom_state));
   const fronts = $derived(fd.ordered(frontList(projection, sync.accountId), sync.accountId, display));
   const tabs = $derived(fronts.filter((f) => f.body || !fd.front(display, f.id).hidden));
   const selected = $derived(fronts.find((f) => f.id === frontingUi.front) ?? fronts[0]);
@@ -34,14 +33,9 @@
   const own = $derived(ownMembers(projection));
   const scene = $derived(fd.scene(layers, selected?.entries ?? [], display, frontId, own.map((m) => m.id)));
   // when each subject arrived: the front's effective history, cached per front change (never per render)
-  const since = $derived.by(() => {
-    // a front delta (or the replica finishing its load) brings a new history to read
-    void projection.front_systems;
-    const out = new Map<string, number>();
-    const intervals = configured ? sync.frontHistory(frontId)?.effective.intervals ?? [] : projection.fronts[sync.accountId]?.intervals ?? [];
-    for (const i of intervals) if (i.end_at === null) out.set(i.subject_id, Math.min(out.get(i.subject_id) ?? Infinity, i.start_at));
-    return out;
-  });
+  const since = $derived(stretchStarts(projection, frontId));
+  // each member's state line while it still shows here (the one reader, IDENTITY §5.9)
+  const statuses = $derived(statusLines(projection, frontId, since));
   const note = $derived.by(() => {
     void projection.front_systems;
     if (view.preset !== 'complete') return null;
@@ -73,7 +67,7 @@
   function line(e: FrontPresence): string {
     const t = since.get(e.subject_id);
     const st = view.preset !== 'simple' && e.subject_type === 'member' ? statuses.get(e.subject_id) : undefined;
-    if (st && fd.statusShowing(st, t)) return fd.statusLine(st, customStates);
+    if (st) return st;
     return [whoOf(e)?.pronouns, t ? `since ${time(t)}` : null].filter(Boolean).join(' · ');
   }
   const took = (e: FrontPresence) => (view.showTime && since.has(e.subject_id) ? fd.duration(now - since.get(e.subject_id)!) : '');

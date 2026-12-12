@@ -1486,6 +1486,17 @@ The server never runs stage 5 and never reads a sealed field.
   clears on leave, has an audience) shown as one line beside the name on member rows, the front
   card, switcher rows and the profile header (agent's reading, kept). No new record. Friends see it
   only where states already reach them (the follower front view, D-159).
+  Built (web and Android): one reader per platform turns the member states and the front history into
+  the line (`member-status-line.ts` with `statusLineFor`; Android `rememberStatusLines` with
+  `FrontingDisplay.statusLineFor`), so the label and the clear-on-leave rule stay in the formatter;
+  *where it sits:* one quiet ellipsised line under the name, full text as the title / content
+  description. A member who is not in the front has no stretch to compare with, so their state shows
+  as set (`shown_own` with no `since`); the lists read Body's stretch. **Set status works for any
+  member** (owner's request, 2026-12-12), fronting or not: the one state editor opens from a member's
+  profile (web *Set status* beside Message / Edit profile; Android's profile menu) and from a row of
+  the member list (web ⋮ menu; Android long-press menu), as well as from the front rows as before. The
+  switcher's tiles have no menu (a long press there already takes someone out of the pick), so no entry
+  there. No friend-facing surface changed.
 
 ---
 

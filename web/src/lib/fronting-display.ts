@@ -148,6 +148,10 @@ export const statusChoices = (states: CustomState[], current: MemberStatus | nul
  * left and came back (a minute's slack for the clock of the device that set it). */
 export const statusShowing = (s: MemberStatus, since: number | null | undefined): boolean =>
   !s.clearOnLeave || since == null || since <= s.at + 60_000;
+/** The line a state shows right now, or null when it has cleared on leave or says nothing: the one
+ * place the label and the clear-on-leave rule meet (the status line beside a name, IDENTITY §5.9). */
+export const statusLineFor = (s: MemberStatus | null | undefined, states: CustomState[], since: number | null | undefined): string | null =>
+  s && statusShowing(s, since) ? statusLine(s, states) || null : null;
 
 export function status(value: unknown): MemberStatus | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
