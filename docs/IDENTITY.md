@@ -890,7 +890,7 @@ rewritten: every reference keeps the id it was written with and is read through 
 | Message-level `members` audiences | yes, the list only | Current | still matched against recorded presence; widened only by `see_messages` edges toward a listed member (D-265), never by `see` or `present`; a list whose members all ended reads as nobody (`Readers::Only([])`), never as unrestricted |
 | Relation ends | yes | Current | an end resolving to nobody makes the row inactive (listed in the preview); never the maintainer |
 | Composition parts | for time and overlap only | Current | attribution and the overlap prompt read heirs (§6.5); a blend's audience and announce operands are its recorded parts, never heirs, as `visibility` and `notify_policy` never move (§6.4); never the maintainer |
-| Group membership (effects: `@group`, Contains parts, chats listing a subsystem) | yes | Current | the preview offers to add heirs to the groups for display and D-126 handle paths (real ops) |
+| Group membership (effects: `@group`, Contains parts, chats listing a subsystem) | yes | Current | for every effect a group's members are its stored members read through lineage, active ones only (§5.3 step 3), so an heir is inside the subsystem without being written into it. The stored membership itself never changes: the preview offers to add heirs to the groups as real ops, for display and D-126 handle paths only |
 | Member lists (`list.*`) and feeds' `from:` | yes | Current | |
 | Sticky speakers (`autoproxy:` `member`/`members`), room speakers | yes | Current | |
 | `notify_member:<id>` rules | yes, as fallback | Current | the heir's own rule wins when set |
@@ -913,8 +913,8 @@ A reference is **dangling** when its Current reading is nobody (an `ended` entry
   instead (`Reason::Maintainer`). Relation ends and composition parts never do: a maintainer must
   not become someone's duality.
 - **Without one:**
-  - an internal members' chat (D-097) with no live listed member stays hidden for us, and Chat info
-    says "Kai is no longer present";
+  - an internal members' chat (D-097) that nobody of ours can see any more, listed or inside a
+    listed subsystem, stays hidden for us, and Chat info says "Kai is no longer present";
   - a D-098 chat whose kept set on our side becomes empty is **closed for us**: hidden, nobody of
     ours may speak (the server refuses), no pings. Its `member_ids` are never edited, because an
     empty list would make it an ordinary DM that the whole system sees (§0.12). Our timeline
@@ -937,7 +937,8 @@ pub struct Preview {
     pub swapped: Vec<String>,               // D-525: from-members that are also a to of this remap, sorted;
                                             // kept unless the sheet's answer (Inputs.archive_swapped) archives them
     pub gains: Vec<Gain>,                   // heir, what (chat, private chat, relation, list, group effect,
-                                            // notify rule, post-alert subscribers: a count), via which from-id
+                                            // notify rule, post-alert subscribers: a count), via which from-id;
+                                            // for chats, everyone who can see them, through subsystems too (D-110)
     pub losses: Vec<Loss>,                  // what dormant, ended or replaced members stop reaching now
     pub dangling: Vec<Dangling>,            // reference, fate: Maintainer(id) | NoLongerPresent | Inactive (relations)
     pub converging: Vec<Converging>,        // heir, from-ids, open polls: tallies merged vs split; reactions:
@@ -1233,7 +1234,8 @@ At time `at`:
    reserves M alone. M has one subsystem group, while any number of members may contain G (a dual's
    halves share one, §5.4.1); a part may be in many subsystems and a subsystem may itself be a part. Unknown creation seq is tentative until the complete prefix arrives.
    Now expand surviving ends in stored end order, members sorted by id within each group/state,
-   retaining first occurrences; groups use active direct memberships, Contains excludes its own
+   retaining first occurrences; a group gives its direct members read through lineage (Current,
+   §4.4), then the active ones of those; Contains excludes its own
    `from`. Empty expanded ends make the row inactive but do not restart exclusivity selection:
    claims depend on rows, never on group contents, so adding or removing a group member never
    changes which row holds an endpoint (the set-aside row shows in Advanced, and a remap that

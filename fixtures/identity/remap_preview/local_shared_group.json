@@ -3,7 +3,7 @@
   "cases": [
     {
       "name": "kai is recreated inside sol, whose group tia also contains",
-      "why": "§4.11 local scope; D-521 shared group → AlsoInside; §4.4 group membership read Current (the screen offers to add the heir)",
+      "why": "§4.11 local scope; D-521 shared group → AlsoInside; §4.4 a group is read through lineage for effects (both Contains rows reach kai2), and the screen offers to add the heir to the group",
       "call": "remap_preview",
       "input": {
         "config": {
@@ -58,10 +58,7 @@
             },
             "pal": {
               "id": "pal",
-              "directional": false,
-              "effects": {
-                "see": "both"
-              }
+              "directional": false
             }
           },
           "relations": [
@@ -274,6 +271,18 @@
           },
           {
             "heir": "kai2",
+            "what": "contains",
+            "id": "r-sol",
+            "via": "kai"
+          },
+          {
+            "heir": "kai2",
+            "what": "contains",
+            "id": "r-tia",
+            "via": "kai"
+          },
+          {
+            "heir": "kai2",
             "what": "group",
             "id": "g-sol",
             "via": "kai"
@@ -284,6 +293,16 @@
             "member": "kai",
             "what": "private_chat",
             "id": "c-dm"
+          },
+          {
+            "member": "kai",
+            "what": "contains",
+            "id": "r-sol"
+          },
+          {
+            "member": "kai",
+            "what": "contains",
+            "id": "r-tia"
           },
           {
             "member": "kai",

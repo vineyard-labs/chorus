@@ -3,7 +3,7 @@
   "cases": [
     {
       "name": "ember goes dormant while an older remap already reads kai as ember",
-      "why": "§4.1 dormant keeps ember as its own heir; kai reads as ember through r0, so both converge on ember (lineage::heirs, not a copy of the mode table); r0 touches ember too",
+      "why": "§4.1 dormant keeps ember as its own heir; kai reads as ember through r0, so both converge on ember (lineage::heirs, not a copy of the mode table); r0 touches ember too. ember is inside sol in kai's place (§4.4), so its archive takes it out",
       "call": "remap_preview",
       "input": {
         "config": {
@@ -55,10 +55,7 @@
             },
             "pal": {
               "id": "pal",
-              "directional": false,
-              "effects": {
-                "see": "both"
-              }
+              "directional": false
             }
           },
           "relations": [
@@ -268,7 +265,13 @@
         ],
         "swapped": [],
         "gains": [],
-        "losses": [],
+        "losses": [
+          {
+            "member": "ember",
+            "what": "contains",
+            "id": "r-sol"
+          }
+        ],
         "dangling": [],
         "converging": [
           {
@@ -352,10 +355,7 @@
             },
             "pal": {
               "id": "pal",
-              "directional": false,
-              "effects": {
-                "see": "both"
-              }
+              "directional": false
             }
           },
           "relations": [

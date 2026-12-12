@@ -25,8 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::access::{ChannelKind, Chats, SpaceKind};
-use super::expand::{self, RowView};
+use super::access::{self, ChannelKind, Chat, Chats, SpaceKind};
+use super::expand::{self, Counted, RowView};
 use super::lineage::{self, Counts, Handles, Lineage, Past, Reading, Remap, RemapMode, RemapScope};
 use super::{CONTAINS_RELTYPE, Config, EndKind, EndRole, Member, Moment, Reason, Settle};
 use crate::front::SubjectType;
@@ -136,7 +136,9 @@ pub enum What {
     NotifyRule,
 }
 
-/// A heir newly reached by a reference, and the `from` id it comes through.
+/// A heir newly reached by a reference, and the `from` id it comes through. A chat also reaches
+/// everyone inside a subsystem it lists (D-110): `via` is then the `from` id that brought them in,
+/// or, when no step of the remap did (a row another row had set aside), the listed member.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Gain {
     pub heir: String,
@@ -400,22 +402,70 @@ impl Diff<'_> {
 }
 
 /// A row's members: every expanded end, in stored end order, first positions kept, each with the
-/// recorded member end it came through (a group's parts come through themselves).
-fn row_members(row: &RowView, l: &Lineage, remap: &str, at: i64) -> Vec<(String, String)> {
+/// `from` id it came through ([`reach`]): of the member end, or of the group's stored member.
+fn row_members(cfg: &Config, row: &RowView, remap: &str, at: i64) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for (end, (_, ids)) in row.ends.iter().zip(&row.expanded) {
-        let through: Vec<(String, String)> = if end.kind == EndKind::Member {
-            reach(l, remap, std::slice::from_ref(&end.id), at)
-        } else {
-            ids.iter().map(|x| (x.clone(), x.clone())).collect()
+        let stored: &[String] = match end.kind {
+            EndKind::Member => std::slice::from_ref(&end.id),
+            EndKind::Group => cfg.groups.get(&end.id).map_or(&[], |g| g.members.as_slice()),
+            EndKind::State => &[],
         };
-        for (heir, via) in through.into_iter().filter(|(h, _)| ids.contains(h)) {
-            if !out.iter().any(|(h, _)| *h == heir) {
-                out.push((heir, via));
+        let through: BTreeMap<String, String> = sort::map(reach(&cfg.lineage, remap, stored, at));
+        for heir in ids {
+            if !out.iter().any(|(h, _)| h == heir) {
+                out.push((heir.clone(), through.get(heir).unwrap_or(heir).clone()));
             }
         }
     }
     out
+}
+
+/// One side of the comparison: the account before or after the remap, as stages 1 to 3 read it.
+struct Side<'a> {
+    cfg: &'a Config,
+    counted: &'a Counted,
+    /// Relation id → its members and what each came through ([`row_members`]).
+    rows: BTreeMap<&'a str, Vec<(String, String)>>,
+}
+
+impl Side<'_> {
+    /// Everyone of ours who can see `chat` (D-097, D-098): the members it lists and everyone inside
+    /// them, however deep (D-110). Stage 4 answers it (`ChatAccess.kept`); only the listed ids are
+    /// read through lineage here, because stage 4 reads them as stored until I3f gives it the moment.
+    /// TODO(I3f): then pass the chat as it is (a swap read twice would swap back).
+    fn seers(&self, chat: &Chat, remap: &str, at: i64) -> Vec<(String, String)> {
+        let Ok(stored) = &chat.listed else { return Vec::new() };
+        let listed = reach(&self.cfg.lineage, remap, stored, at);
+        let read = Chat { listed: Ok(listed.iter().map(|(h, _)| h.clone()).collect()), ..chat.clone() };
+        let chats = Chats::from([(chat.id.clone(), read)]);
+        let answer = access::chat(self.cfg, self.counted, &chats, &chat.id, None);
+        let via = |h: &String| self.came_through(h, &listed, &answer.why);
+        answer.kept.iter().map(|h| (h.clone(), via(h))).collect()
+    }
+
+    /// What brought `member` into a chat: walking stage 4's own edges toward the listed member, the
+    /// first step that reads through the remap, else that listed member.
+    fn came_through(&self, member: &String, listed: &[(String, String)], why: &[Reason]) -> String {
+        let mut node = member;
+        for _ in 0..=why.len() {
+            if let Some((_, via)) = listed.iter().find(|(h, _)| h == node) {
+                return via.clone();
+            }
+            let edge = why.iter().find_map(|w| match w {
+                Reason::Edge { relation, from, to, .. } if from == node => Some((relation, to)),
+                _ => None,
+            });
+            let Some((relation, to)) = edge else { break };
+            let row = self.rows.get(relation.as_str()).map_or(&[][..], Vec::as_slice);
+            let step = |x: &String| row.iter().find(|(h, via)| h == x && via != x).map(|(_, via)| via.clone());
+            if let Some(via) = step(node).or_else(|| step(to)) {
+                return via;
+            }
+            node = to;
+        }
+        node.clone()
+    }
 }
 
 fn round<T>(stage: u8, s: &Settle<T>) -> Round {
@@ -448,8 +498,26 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
     let mut dangling: Vec<Dangling> = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
 
-    // D-097/D-098 chat lists (§4.4 Current). Shared spaces never limit (D-155), threads follow
-    // their parent.
+    // The resolver on both sides (§1.6): `settled`, `rounds`, and who each chat reaches.
+    let moment = Moment { at, presence: m.presence, reader: None };
+    let resolved_before = super::resolve(cfg, &moment);
+    let resolved = super::resolve(&after, &moment);
+    let (rows_before, _) = expand::row_views(cfg, at);
+    let (rows_after, aside_after) = expand::row_views(&after, at);
+    let members_of = |cfg: &Config, r: &RowView| row_members(cfg, r, &remap.id, at);
+    let was = Side {
+        cfg,
+        counted: resolved_before.counted.value(),
+        rows: sort::map(rows_before.iter().map(|r| (r.id.as_str(), members_of(cfg, r)))),
+    };
+    let now_reads = Side {
+        cfg: &after,
+        counted: resolved.counted.value(),
+        rows: sort::map(rows_after.iter().map(|r| (r.id.as_str(), members_of(&after, r)))),
+    };
+
+    // D-097/D-098 chats (§4.4 Current): everyone who can see each one, through the subsystems it
+    // lists too. Shared spaces never limit (D-155), threads follow their parent.
     for (id, chat) in chats {
         if chat.deleted || chat.archived || chat.kind != ChannelKind::MemberDm {
             continue;
@@ -463,30 +531,28 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
         if listed.is_empty() {
             continue;
         }
-        let (before, after_ids) = diff.list(what, id, listed);
+        let had = was.seers(chat, &remap.id, at);
+        let has = now_reads.seers(chat, &remap.id, at);
+        let (before, after_ids) = diff.sets(what, id, &had, &has);
         if !before.is_empty() && after_ids.is_empty() {
             dangling.push(Dangling { what, id: id.clone(), members: before, fate: Fate::NoLongerPresent });
         }
     }
 
     // Relation rows, Contains first among them, through stage 3's own rows.
-    let (rows_before, _) = expand::row_views(cfg, at);
-    let (rows_after, aside_after) = expand::row_views(&after, at);
     let after_by_id: BTreeMap<&str, &RowView> = sort::map(rows_after.iter().map(|r| (r.id.as_str(), r)));
     let before_ids: BTreeSet<&str> = sort::set(rows_before.iter().map(|r| r.id.as_str()));
     for row in &rows_before {
         let what = if is_contains(cfg, &row.type_id) { What::Contains } else { What::Relation };
-        let had = row_members(row, &cfg.lineage, &remap.id, at);
+        let had = &was.rows[row.id.as_str()];
         let ends_before_ok = row.expanded.iter().all(|(_, ids)| !ids.is_empty());
         match after_by_id.get(row.id.as_str()) {
             Some(now) if now.expanded.iter().all(|(_, ids)| !ids.is_empty()) => {
-                let has = row_members(now, &after.lineage, &remap.id, at);
-                diff.sets(what, &row.id, &had, &has);
+                diff.sets(what, &row.id, had, &now_reads.rows[now.id.as_str()]);
             }
             Some(now) => {
                 if ends_before_ok {
-                    let has: BTreeSet<String> =
-                        sort::set(row_members(now, &after.lineage, &remap.id, at).into_iter().map(|(h, _)| h));
+                    let has: BTreeSet<&String> = sort::set(now_reads.rows[now.id.as_str()].iter().map(|(h, _)| h));
                     let gone = had.iter().map(|(h, _)| h.clone()).filter(|h| !has.contains(h)).collect();
                     dangling.push(Dangling { what, id: row.id.clone(), members: gone, fate: Fate::Inactive });
                 }
@@ -524,8 +590,7 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
             continue;
         }
         let what = if is_contains(cfg, &row.type_id) { What::Contains } else { What::Relation };
-        let has = row_members(row, &after.lineage, &remap.id, at);
-        diff.sets(what, &row.id, &[], &has);
+        diff.sets(what, &row.id, &[], &now_reads.rows[row.id.as_str()]);
     }
 
     for (id, ids) in &inputs.lists {
@@ -581,9 +646,6 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
         conflicts.extend(also_inside(cfg, &rows_before, root, remap));
     }
 
-    // The resolver re-run with the remap (§1.6), for `settled` and `rounds`.
-    let moment = Moment { at, presence: m.presence, reader: None };
-    let resolved = super::resolve(&after, &moment);
     let rounds = vec![round(2, &resolved.presence), round(3, &resolved.counted)];
     let settled = rounds.iter().all(|r| r.settled);
 

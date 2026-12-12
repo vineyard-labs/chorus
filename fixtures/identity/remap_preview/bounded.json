@@ -55,10 +55,7 @@
             },
             "pal": {
               "id": "pal",
-              "directional": false,
-              "effects": {
-                "see": "both"
-              }
+              "directional": false
             }
           },
           "relations": [
@@ -433,10 +430,7 @@
             },
             "pal": {
               "id": "pal",
-              "directional": false,
-              "effects": {
-                "see": "both"
-              }
+              "directional": false
             }
           },
           "relations": [
