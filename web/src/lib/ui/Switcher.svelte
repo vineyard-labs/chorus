@@ -34,8 +34,8 @@
   // the cycle: nested layers inner to outer, then the separately listed ones
   const cycle = $derived([...scene.all.filter((l) => !l.separate), ...scene.all.filter((l) => l.separate)]);
   const who = $derived(whoMap(projection));
-  // the status line under a member's name (IDENTITY §5.9), as it shows in the front being switched
-  const statuses = $derived(statusLines(projection, target));
+  // the status line under a member's name (IDENTITY §5.9)
+  const statuses = $derived(statusLines(projection));
   // a snapshot on open, deliberately not live
   const current: FrontPresence[] = untrack(() => frontView(projection, sync.accountId, front ?? sync.accountId).entries.map((e) => ({ ...e })));
   let add = $state(untrack(() => addTo !== undefined));

@@ -7,6 +7,7 @@ import { accountProjection, ids, signedIn, signedOut } from '../testing/status-l
 import Fronting from './Fronting.svelte';
 import MemberState from './MemberState.svelte';
 import Members from './Members.svelte';
+import PlaceSheet from './PlaceSheet.svelte';
 import Profile from './Profile.svelte';
 import ProfileHeader from './ProfileHeader.svelte';
 import StatusLine from './StatusLine.svelte';
@@ -66,7 +67,7 @@ it('profile header: the line for that member, Set status for any of ours, and no
 it('front card: the same line for a member in front, none once cleared on leave, none when away', () => {
   const body = html(Fronting, { projection: accountProjection({ kaiFronting: true }), dark: false, onswitch: () => {} });
   expect(body).toContain('Low spoons · Typing only'); // Kai fronts and his state still shows
-  expect(body).not.toContain('Busy'); // Rin left and came back after setting hers
+  expect(body).not.toContain('Busy'); // Rin left after setting theirs, and came back
   expect(html(Fronting, { projection: accountProjection(), dark: false, onswitch: () => {} })).not.toContain('Low spoons');
 });
 
@@ -78,4 +79,24 @@ it('the one state editor opens for a member who is not fronting, seeded from wha
   expect(ash).toContain('Clear when Ash stops fronting'); // it simply has nothing to clear until they leave a front
   const kai = html(MemberState, { projection, dark: false, who: who(ids.kai), onclose: () => {} });
   expect(kai).toContain('Typing only');
+});
+
+it('every screen gives the same answer for a member (D-527)', () => {
+  const screens = (projection: ReturnType<typeof accountProjection>) => {
+    const who = whoMap(projection).get(whoKey('member', ids.kai))!;
+    const base = { projection, dark: false, onclose: () => {} };
+    return [html(Members, base), html(Switcher, base), html(Profile, { ...base, id: ids.kai }),
+      html(PlaceSheet, { ...base, front: 'acct', who, since: null, onstate: () => {} })].map((body) => body.includes('Typing only'));
+  };
+  const at = Date.parse('2026-12-12T11:00:00Z');
+  expect(screens(accountProjection())).toEqual([true, true, true, true]); // set while away
+  expect(screens(accountProjection({ kaiFronting: true }))).toEqual([true, true, true, true]);
+  expect(screens(accountProjection({ kaiLeft: at + 600_000 }))).toEqual([false, false, false, false]); // left since
+  expect(screens(accountProjection({ kaiLeft: at - 600_000 }))).toEqual([true, true, true, true]); // left before it was set
+});
+
+it('an archived member is not offered a status', () => {
+  const projection = accountProjection({ archived: [ids.ash] });
+  expect(html(Profile, { projection, dark: false, id: ids.ash })).not.toContain('Set status'); // nothing of an archived member's is edited there
+  expect(html(Profile, { projection, dark: false, id: ids.kai })).toContain('Set status');
 });

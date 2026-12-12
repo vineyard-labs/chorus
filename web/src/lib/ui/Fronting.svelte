@@ -34,8 +34,8 @@
   const scene = $derived(fd.scene(layers, selected?.entries ?? [], display, frontId, own.map((m) => m.id)));
   // when each subject arrived: the front's effective history, cached per front change (never per render)
   const since = $derived(stretchStarts(projection, frontId));
-  // each member's state line while it still shows here (the one reader, IDENTITY §5.9)
-  const statuses = $derived(statusLines(projection, frontId, since));
+  // each member's state line while it still shows (the one reader, IDENTITY §5.9)
+  const statuses = $derived(statusLines(projection));
   const note = $derived.by(() => {
     void projection.front_systems;
     if (view.preset !== 'complete') return null;

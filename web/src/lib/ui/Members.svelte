@@ -52,7 +52,7 @@
   const n = $derived(counts(projection, account));
   const fronting = $derived(frontingIds(projection, account));
   const gs = $derived(groups(projection));
-  // the status line beside each name (IDENTITY §5.9) and the editor behind a row's menu: any member, fronting or not
+  // the status line beside each name (IDENTITY §5.9) and the editor behind a row's menu: any member, fronting or not, but not an archived one
   const statuses = $derived(statusLines(projection));
   const who = $derived(whoMap(projection));
   let rowMenu = $state<string | null>(null);
@@ -280,7 +280,7 @@
     <span class="end">
       {#if layer}<span class="layer">{layer}</span>{/if}
       {#if !selecting}
-        <button class="bar-icon" aria-label="{m.display_name ?? m.name} options" aria-haspopup="menu" onclick={() => (rowMenu = m.id)}><Icon name="more-vert" size={18} /></button>
+        {#if !m.archived || folders.length}<button class="bar-icon" aria-label="{m.display_name ?? m.name} options" aria-haspopup="menu" onclick={() => (rowMenu = m.id)}><Icon name="more-vert" size={18} /></button>{/if}
         <Icon name="chevron-right" size={18} />
       {/if}
     </span>
@@ -311,7 +311,7 @@
 {#if rowMenu && who.get(whoKey('member', rowMenu))}
   {@const w = who.get(whoKey('member', rowMenu))!}
   <MenuSheet title={w.name} onclose={() => (rowMenu = null)}>
-    <MenuRow icon="smile" label="Set status" onclick={() => { stating = rowMenu; rowMenu = null; }} />
+    {#if !archived.some((m) => m.id === rowMenu)}<MenuRow icon="smile" label="Set status" onclick={() => { stating = rowMenu; rowMenu = null; }} />{/if}
     {#if folders.length}<MenuRow icon="folder" label="Move to folder" onclick={() => { moving = [rowMenu!]; rowMenu = null; }} />{/if}
   </MenuSheet>
 {/if}

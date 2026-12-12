@@ -6,6 +6,7 @@
   import { frontLayers, frontList } from '../front-view';
   import * as fd from '../fronting-display';
   import type { Who } from '../fronting-subjects';
+  import { statusLines } from '../member-status-line';
   import { sync, type Projection } from '../sync/client';
   import Icon from './Icon.svelte';
   import Sheet from './Sheet.svelte';
@@ -27,9 +28,7 @@
   let choice = $state<string | null | undefined>(undefined);
   const chosen = $derived(choice === undefined ? entry?.layer_id ?? null : choice);
   const layerName = (id: string | null) => (id ? scene.all.find((l) => l.id === id)?.name ?? id : 'Away');
-  const states = $derived(fd.customStates(projection.rows.custom_state));
-  const current = $derived(fd.memberStatuses(projection.rows.pref, sync.accountId).get(who.id) ?? null);
-  const status = $derived(fd.statusLineFor(current, states, entry ? since : null));
+  const status = $derived(statusLines(projection).get(who.id) ?? null);
   const time = (t: number) => new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   const frontName = $derived(here?.name ?? 'Body');
 

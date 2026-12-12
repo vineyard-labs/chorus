@@ -144,14 +144,27 @@ export const statusLine = (s: MemberStatus, states: CustomState[] = []): string 
 /** What the state picker offers: the built-in states, the system's own, and any words this one already has. */
 export const statusChoices = (states: CustomState[], current: MemberStatus | null | undefined): string[] =>
   [...new Set([...BUILT_IN_STATUSES.map(([k]) => k), ...states.map((s) => `state:${s.id}`), ...(current?.tags ?? [])])];
-/** Whether a state still shows for someone here since `since`: one meant to clear stays gone once they
- * left and came back (a minute's slack for the clock of the device that set it). */
-export const statusShowing = (s: MemberStatus, since: number | null | undefined): boolean =>
-  !s.clearOnLeave || since == null || since <= s.at + 60_000;
+/** When someone last stopped fronting (core `member_state::last_leave`, D-527): the end of their newest
+ * stretch that nothing continues, or null when they never left. Intervals that touch or overlap are one
+ * stretch, so a layer move, or still being in another of the fronts given, is not a leave. */
+export function lastLeave(intervals: Iterable<readonly [start: number, end: number | null]>): number | null {
+  const spans = [...intervals].map(([start, end]) => [start, end ?? Infinity] as const).filter(([start, end]) => start < end).sort((a, b) => a[0] - b[0]);
+  let left: number | null = null;
+  let until: number | null = null;
+  for (const [start, end] of spans) {
+    if (until !== null && until < start) left = until;
+    until = until === null ? end : Math.max(until, end);
+  }
+  return until === Infinity ? left : until;
+}
+/** Whether a state still shows (core `member_state::shown_own`, D-527): one meant to clear is gone once they
+ * left (`lastLeave`) after it was set, with a minute's slack for the clock of the device that set it. */
+export const statusShowing = (s: MemberStatus, left: number | null | undefined): boolean =>
+  !s.clearOnLeave || left == null || left <= s.at + 60_000;
 /** The line a state shows right now, or null when it has cleared on leave or says nothing: the one
  * place the label and the clear-on-leave rule meet (the status line beside a name, IDENTITY §5.9). */
-export const statusLineFor = (s: MemberStatus | null | undefined, states: CustomState[], since: number | null | undefined): string | null =>
-  s && statusShowing(s, since) ? statusLine(s, states) || null : null;
+export const statusLineFor = (s: MemberStatus | null | undefined, states: CustomState[], left: number | null | undefined): string | null =>
+  s && statusShowing(s, left) ? statusLine(s, states) || null : null;
 
 export function status(value: unknown): MemberStatus | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
