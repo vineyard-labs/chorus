@@ -443,7 +443,7 @@ impl Replica {
         let mut ids = std::collections::BTreeSet::new();
         let mut ops = Vec::with_capacity(batch.len());
         for (id, n) in batch {
-            if id.is_empty() || self.store.ops.contains_key(&id) || !ids.insert(id.clone()) {
+            if id.is_empty() || self.store.holds(&id) || !ids.insert(id.clone()) {
                 return Err(OpError::BadPayload("each change needs an id of its own".into()));
             }
             ops.push(self.new_local(id, n, d)?);
@@ -519,10 +519,11 @@ impl Replica {
         crate::identity::lineage::from_projection(self.projection(), account).remaps
     }
 
-    /// The ops of `ids` this device holds, as `{id, kind, entity_id}`: what a remap's companions did.
+    /// The ops of `ids` this device may show and nobody refused ([`MemStore::shown`]), as `{id, kind,
+    /// entity_id}`: what a remap's companions did.
     pub fn op_lines(&self, ids: &[String]) -> Vec<Value> {
         ids.iter()
-            .filter_map(|id| self.store.ops.get(id))
+            .filter_map(|id| self.store.shown(id))
             .map(|o| serde_json::json!({"id": o.id, "kind": o.kind, "entity_id": o.entity_id}))
             .collect()
     }
@@ -2564,6 +2565,7 @@ mod tests {
         assert!(!serde_json::to_string(&issues).unwrap().contains("another account's words"));
         assert!(!r9_readable(&mut tab, &u), "nor readable anywhere else");
         assert_eq!(tab.op_status(&u.id), "unknown", "nor named in the Fixed list");
+        assert!(tab.op_lines(&[u.id.clone(), o.id.clone()]).is_empty(), "nor is either something a remap did");
         assert!(tab.held().iter().all(|h| h.id != u.id || h.entity_id.is_none()));
         assert!(tab.store.ops.contains_key(&u.id), "U stays on the device");
         assert!(!tab.take_changes().removed.contains(&u.id), "U is not deleted from the disk");

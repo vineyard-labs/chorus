@@ -55,7 +55,7 @@ pub struct Inputs {
     /// The person's own archive ticks (§4.11): member id → archived or not. A member without one
     /// keeps the default tick, and a member the preview offers no archive for is ignored, so the
     /// preview shows what confirming the ticks as they stand would do.
-    pub archive: BTreeMap<String, bool>,
+    pub archive: serde_json::Map<String, serde_json::Value>,
 }
 
 /// §4.6, step 1's subset plus `past_switches` (§4.11).
@@ -303,7 +303,7 @@ fn member_changes(cfg: &Config, remap: &Remap, inputs: &Inputs) -> Vec<MemberCha
                     .filter(|m| m.active())
                     .map(|m| {
                         let beyond = beyond_us(m);
-                        let ticked = inputs.archive.get(&m.id).copied().unwrap_or(!beyond);
+                        let ticked = inputs.archive.get(&m.id).and_then(serde_json::Value::as_bool).unwrap_or(!beyond);
                         Archive { member: m.id.clone(), ticked, beyond_us: beyond }
                     })
                     .collect(),

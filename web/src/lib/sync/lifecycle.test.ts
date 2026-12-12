@@ -34,13 +34,16 @@ vi.mock('./blobs', () => ({ keepStorage: async () => {}, loadBlob: async () => n
 vi.mock('./keep', () => ({ keepEverything: async () => false, fillFiles: async () => {} }));
 vi.mock('./snapshot', () => ({ readSnapshot: () => null }));
 const sessions: string[] = [];
+/** what the replica had been told when each hello was made */
+const caps: string[] = [];
+let stated = '';
 vi.mock('../core/pkg/chorus_wasm.js', () => ({
   newId: () => 'id',
   frameKind: (text: string) => String((JSON.parse(text) as { t: unknown }).t),
   WebReplica: {
     begin: () => ({
-      addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, disconnect() {},
-      connect: (_clock: string, session: string) => { sessions.push(session); return '{"t":"hello"}'; },
+      addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, setCaps: (caps: string) => { stated = caps; }, disconnect() {},
+      connect: (_clock: string, session: string) => { sessions.push(session); caps.push(stated); return '{"t":"hello"}'; },
       onFrameRecords: () => '[]', held: () => '[]', takeRecordChanges: () => '{"v":2,"ops":[],"removed":[],"hlc_last":"","local_ids":[]}',
       projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
     }),
@@ -81,6 +84,11 @@ async function live(serverAhead = 0) {
   expect(c.status).toBe('live');
   return c;
 }
+
+it('says in its hello that this build has the remap screens (IDENTITY §11.2)', async () => {
+  await live();
+  expect(caps.at(-1)).toBe('["ident2"]');
+});
 
 beforeEach(() => {
   vi.useFakeTimers();

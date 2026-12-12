@@ -164,7 +164,7 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
     }
     // Body is the account's own front: a caller reading its pools always finds the five, even on
     // an account whose front system has no Body entry at all.
-    present.entry(body.to_string()).or_insert_with(|| PURPOSES.iter().map(|p| (p.to_string(), Vec::new())).collect());
+    present.entry(body.to_string()).or_insert_with(|| sort::map(PURPOSES.iter().map(|p| (p.to_string(), Vec::new()))));
     let shown = reach(&here, Effect::Shown, edges.get(&Effect::Shown).map(Vec::as_slice).unwrap_or(&[]), Walk::Against);
     let closed = closed_cycles(&edges, &present_edges);
     Settle::Settled {
@@ -252,9 +252,9 @@ fn strongly_connected(edges: &[Edge]) -> Vec<Vec<String>> {
                         }
                     }
                     if component.len() > 1 {
-                        let set: BTreeSet<String> = component.iter().cloned().collect();
+                        let set: BTreeSet<String> = sort::set(component.iter().cloned());
                         if has_cycle_through_two_relations(edges, &set) {
-                            component.sort();
+                            sort::ord(&mut component);
                             out.push(component);
                         }
                     }
@@ -359,10 +359,10 @@ pub fn reach(seeds: &Pool, effect: Effect, edges: &[Edge], walk: Walk) -> Pool {
         };
         next.entry(key).or_default().push(e);
     }
-    let mut in_pool: BTreeSet<String> = out.iter().map(|e| e.member.clone()).collect();
+    let mut in_pool: BTreeSet<String> = sort::set(out.iter().map(|e| e.member.clone()));
     // A member can be reached without and with its one non-transitive edge; both states must be
     // walked, because only the second can go no further.
-    let mut seen: BTreeSet<(String, bool)> = seeds.iter().map(|e| (e.member.clone(), false)).collect();
+    let mut seen: BTreeSet<(String, bool)> = sort::set(seeds.iter().map(|e| (e.member.clone(), false)));
     let mut queue: std::collections::VecDeque<(String, bool, Vec<Reason>)> =
         seeds.iter().map(|e| (e.member.clone(), false, e.why.clone())).collect();
     while let Some((node, used, why)) = queue.pop_front() {
@@ -571,7 +571,7 @@ fn reciprocal_kept(cfg: &Config, at: i64, rows: &[Row]) -> BTreeSet<String> {
     let reciprocal = |r: &&Row| cfg.types.get(&r.type_id).is_some_and(|t| t.reciprocal);
     for row in rows.iter().filter(reciprocal) {
         let mut keys = end_keys(cfg, &row.ends, at);
-        keys.sort();
+        sort::ord(&mut keys);
         let expanded = expand_ends(cfg, row, at);
         let (froms, tos, peers) = roles(row, &expanded);
         let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
@@ -724,7 +724,7 @@ fn claim(out: &mut Vec<Claim>, row: &Row, effect: Effect, x: &str, y: &str, valu
 /// stable legacy link (§5.6, §3.6). Rows of unknown or deleted types are inactive.
 fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
     let links = containment_links(cfg);
-    let by_member: BTreeMap<&str, &Link> = links.iter().map(|l| (l.member.as_str(), l)).collect();
+    let by_member: BTreeMap<&str, &Link> = sort::map(links.iter().map(|l| (l.member.as_str(), l)));
     let mut out: Vec<Row> = Vec::new();
     let mut relations: Vec<&Relation> = cfg.relations.iter().collect();
     sort::by(&mut relations, |a, b| a.id.cmp(&b.id));
@@ -902,7 +902,7 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
     let mut out = Vec::new();
     // Only the stable legacy link competes with the pref (§3.6): an additional row of any type is
     // an ordinary row, even a member to group row of the Contains type at another id.
-    let by_id: BTreeMap<&str, &Relation> = cfg.relations.iter().map(|r| (r.id.as_str(), r)).collect();
+    let by_id: BTreeMap<&str, &Relation> = sort::map(cfg.relations.iter().map(|r| (r.id.as_str(), r)));
     let legacy = |member: &str| -> Option<&Relation> {
         by_id.get(super::legacy_contains_id(&cfg.account_id, member).as_str()).copied()
     };
@@ -915,7 +915,7 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
     // Every member the bridge could speak for: those with a pref write, and those whose stable
     // legacy row exists (even one whose ends no longer name it — it is inactive as a row, but it is
     // still the later link control).
-    let mut members: BTreeSet<String> = cfg.prefs.member_subsystem.keys().cloned().collect();
+    let mut members: BTreeSet<String> = sort::set(cfg.prefs.member_subsystem.keys().cloned());
     for r in &cfg.relations {
         if let Some(m) = member_of(r)
             && r.id == super::legacy_contains_id(&cfg.account_id, m)

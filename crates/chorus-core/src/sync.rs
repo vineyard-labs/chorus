@@ -2119,6 +2119,11 @@ impl MemStore {
         self.readable(id, Read::Content)
     }
 
+    /// Whether any copy of `id` is kept, shown or not: a new op may not take its id.
+    pub fn holds(&self, id: &str) -> bool {
+        self.ops.contains_key(id)
+    }
+
     /// The refused ops *Sync issues* may show, with why ([`MemStore::readable`] with [`Read::Issue`]).
     pub fn issues(&self) -> impl Iterator<Item = (&Op, &AckError)> {
         self.rejected.iter().filter_map(|(id, e)| self.readable(id, Read::Issue).map(|o| (o, e)))
