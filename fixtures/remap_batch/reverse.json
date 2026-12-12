@@ -1,0 +1,55 @@
+{
+  "description": "Reverse and Apply again (IDENTITY §4.7).",
+  "cases": [
+    {
+      "name": "reversed, nobody unarchived",
+      "why": "§4.7: one op; the created members and everything else stay",
+      "build": "reverse",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4"],
+        "unarchive": []
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "remap.reverse", "scope": "account:acct", "entity_id": "rm", "payload": {"reversed": true}}
+        ]
+      }
+    },
+    {
+      "name": "reversed, with two unarchived",
+      "why": "§4.7: unarchiving is ordinary ops after the reversal",
+      "build": "reverse",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4"],
+        "unarchive": ["wren", "kai"]
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "remap.reverse", "scope": "account:acct", "entity_id": "rm", "payload": {"reversed": true}},
+          {"id": "op-2", "kind": "member.unarchive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-3", "kind": "member.unarchive", "scope": "account:acct", "entity_id": "kai", "payload": {}}
+        ]
+      }
+    },
+    {
+      "name": "applied again",
+      "why": "§4.7: the same op with reversed false, nothing else",
+      "build": "apply_again",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4"],
+        "unarchive": []
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "remap.reverse", "scope": "account:acct", "entity_id": "rm", "payload": {"reversed": false}}
+        ]
+      }
+    }
+  ]
+}
