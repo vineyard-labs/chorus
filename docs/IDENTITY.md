@@ -1126,7 +1126,9 @@ judged again.
   `id`), which composes (§4.2). The remap list shows every remap in that order, each with Reverse.
 - **A date in the past** is allowed. The preview lists the switches recorded after `effective_at`
   that name a `from` member (a count per member, first and last time) with two choices: **Read
-  them as <heirs>** (default; the fold, §4.2) or **Move them to Trash** (a `front.change {action:
+  them as <heirs>** (default; the fold, §4.2: each switch as `Record` at its own time, seen now, so
+  when another remap also applies a member's switches are listed per set of heirs) or **Move them
+  to Trash** (a `front.change {action:
   retract}` per switch in the remap's batch; restorable with unretract, as §4.10's "apply up to").
   Messages, reactions and votes are never moved: they read through lineage (§4.10).
 - **A device that had not seen the remap** and writes with an old id after it: the op is stored

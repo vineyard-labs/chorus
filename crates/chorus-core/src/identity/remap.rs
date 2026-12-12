@@ -242,7 +242,8 @@ pub struct Expiry {
 }
 
 /// §4.11: switches recorded at or after `effective_at` (and before `until_at`) that name a `from`
-/// member: "<n> switches after <date> name Wren", read as `heirs` by default.
+/// member: "<n> switches after <date> name Wren", read as `heirs` by default. Another remap may
+/// make some of them read as someone else, so there is one row per member and set of heirs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PastSwitches {
     pub entry: String,
@@ -668,7 +669,7 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
         converging: converging(cfg, &after.lineage, remap, inputs, at),
         handles: handle_choices(remap, inputs),
         bounded: bounded(&after.lineage, remap, inputs),
-        past_switches: past_switches(&after.lineage, remap, inputs),
+        past_switches: past_switches(&after.lineage, remap, inputs, at),
         members,
         swapped: swapped(remap).into_iter().cloned().collect(),
         gains,
@@ -802,20 +803,31 @@ fn in_epoch(remap: &Remap, t: i64) -> bool {
     remap.effective_at <= t && remap.until_at.is_none_or(|u| t < u)
 }
 
-fn past_switches(after: &Lineage, remap: &Remap, inputs: &Inputs) -> Vec<PastSwitches> {
-    let mut out = Vec::new();
+/// Each switch reads as history will show it at `at`: `Record`, at its own time. Rows follow the
+/// entries, then each member's earliest switch.
+fn past_switches(after: &Lineage, remap: &Remap, inputs: &Inputs, at: i64) -> Vec<PastSwitches> {
+    let mut out: Vec<PastSwitches> = Vec::new();
     for (entry, x) in from_members(remap) {
-        let times: Vec<i64> =
+        let start = out.len();
+        let mut times: Vec<i64> =
             inputs.switches.get(x).into_iter().flatten().copied().filter(|t| in_epoch(remap, *t)).collect();
-        let (Some(first), Some(last)) = (times.iter().min(), times.iter().max()) else { continue };
-        out.push(PastSwitches {
-            entry: entry.to_string(),
-            member: x.to_string(),
-            heirs: lineage::resolve(after, x, 0, remap.effective_at, Reading::Current).ids,
-            count: u32::try_from(times.len()).unwrap_or(u32::MAX),
-            first: *first,
-            last: *last,
-        });
+        sort::ord(&mut times);
+        for t in times {
+            let heirs = lineage::resolve(after, x, t, at, Reading::Record).ids;
+            if let Some(row) = out[start..].iter_mut().find(|r| r.heirs == heirs) {
+                row.count = row.count.saturating_add(1);
+                row.last = t;
+            } else {
+                out.push(PastSwitches {
+                    entry: entry.to_string(),
+                    member: x.to_string(),
+                    heirs,
+                    count: 1,
+                    first: t,
+                    last: t,
+                });
+            }
+        }
     }
     out
 }
