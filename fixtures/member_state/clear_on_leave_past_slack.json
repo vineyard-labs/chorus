@@ -1,5 +1,5 @@
 {
-  "description": "D-138: not in the front (no open interval): the own view still shows it",
+  "description": "D-527: a leave more than a minute after the state was set clears it",
   "fn": "member_state_shown",
   "args": [
     {
@@ -12,12 +12,12 @@
     [
       [
         991000,
-        1005000
+        1060001
       ]
     ]
   ],
   "expect": {
-    "since": null,
-    "shown": true
+    "left": 1060001,
+    "shown": false
   }
 }

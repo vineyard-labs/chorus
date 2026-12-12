@@ -1,0 +1,23 @@
+{
+  "description": "D-527: set while fronting, then they left: it is cleared, and stays so while they are away",
+  "fn": "member_state_shown",
+  "args": [
+    {
+      "tags": [
+        "tired"
+      ],
+      "at": 1000000,
+      "clear_on_leave": true
+    },
+    [
+      [
+        991000,
+        1065000
+      ]
+    ]
+  ],
+  "expect": {
+    "left": 1065000,
+    "shown": false
+  }
+}

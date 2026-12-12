@@ -605,7 +605,7 @@ fn fold_events(account: &str, events: &[Event], collect_history: bool) -> FoldRe
     let mut histories = BTreeMap::new();
     let mut reviews = BTreeMap::new();
     for (id, changes) in changes {
-        let history = fold_own_mode(&id, &changes, collect_history);
+        let history = fold_own(&id, &changes, collect_history);
         if collect_history {
             let review = own_reviews(&changes, &history, front::DEFAULT_REVIEW_WINDOW_MS);
             if !review.is_empty() {
@@ -651,6 +651,13 @@ pub(crate) fn apply_layer(system: &mut System, clocks: &mut Clocks, p: &LayerPat
 }
 
 pub(crate) fn parse_events<'a>(account: &str, ops: impl IntoIterator<Item = &'a Op>) -> Vec<Event> {
+    parse_own(account, ops.into_iter().collect())
+}
+
+// not generic, so the web core carries one copy (NOTES.md, R25)
+fn parse_own(account: &str, mut ops: Vec<&Op>) -> Vec<Event> {
+    // a device's log is mostly messages: leave them out before sorting, not after
+    ops.retain(|o| o.kind.starts_with("front.") && o.scope.strip_prefix("account:") == Some(account));
     crate::model::dedupe(ops).into_iter().filter_map(|o| Event::from_op(account, o).ok().flatten()).collect()
 }
 
@@ -874,11 +881,19 @@ fn normalize_legacy_slots(entries: &mut Vec<Presence>) {
     *entries = merged;
 }
 
-pub(crate) fn fold_own(front_id: &str, events: &[&Event]) -> History {
-    fold_own_mode(front_id, events, true)
+/// One presence write of a front, as it reads after every correction.
+pub(crate) struct OwnStep<'a> {
+    pub event: &'a Event,
+    change: &'a Change,
+    amend: Option<&'a Action>,
+    pub at: i64,
+    pub retracted: bool,
 }
 
-fn fold_own_mode(front_id: &str, events: &[&Event], collect_history: bool) -> History {
+/// Run one front's presence writes in human time, giving `visit` each one with the front's own
+/// entries after it; the answer is the entries after the last. The one place amendments,
+/// retractions and their order are applied.
+pub(crate) fn own_steps(events: &[&Event], visit: &mut dyn FnMut(&OwnStep, &[Presence])) -> Vec<Presence> {
     let mut retracted = BTreeMap::new();
     let mut amendments = BTreeMap::new();
     // events are in canonical HLC/id order; targets are looked up only within this front.
@@ -909,9 +924,8 @@ fn fold_own_mode(front_id: &str, events: &[&Event], collect_history: bool) -> Hi
         })
         .collect();
     crate::sort::by(&mut items, |a, b| (a.3, a.0.hlc, &a.0.id).cmp(&(b.3, b.0.hlc, &b.0.id)));
-    let mut result = History::default();
-    let mut open: BTreeMap<Subject, Interval> = BTreeMap::new();
-    for (e, change, amend, at) in items {
+    let mut current = Vec::new();
+    for (event, change, amend, at) in items {
         let mut amended_change = None;
         if let Some(Action::Change(Change::Amend { entries, note, .. })) = amend
             && matches!(change, Change::Switch { .. })
@@ -928,23 +942,25 @@ fn fold_own_mode(front_id: &str, events: &[&Event], collect_history: bool) -> Hi
             amended_change = Some(next);
         }
         let change = amended_change.as_ref().unwrap_or(change);
-        let retracted = retracted.get(e.id.as_str()).copied().unwrap_or(false);
+        let retracted = retracted.get(event.id.as_str()).copied().unwrap_or(false);
         if !retracted {
-            apply_change(&mut result.current, e, change);
-            if collect_history {
-                transition_intervals(
-                    front_id,
-                    &result.current,
-                    at,
-                    &e.id,
-                    e.tz_offset_min,
-                    &mut open,
-                    &mut result.intervals,
-                );
-            }
+            apply_change(&mut current, event, change);
         }
+        visit(&OwnStep { event, change, amend, at, retracted }, &current);
+    }
+    current
+}
+
+fn fold_own(front_id: &str, events: &[&Event], collect_history: bool) -> History {
+    let mut result = History::default();
+    let mut open: BTreeMap<Subject, Interval> = BTreeMap::new();
+    let current = own_steps(events, &mut |step, current| {
+        let &OwnStep { event: e, change, amend, at, retracted } = step;
         if !collect_history {
-            continue;
+            return;
+        }
+        if !retracted {
+            transition_intervals(front_id, current, at, &e.id, e.tz_offset_min, &mut open, &mut result.intervals);
         }
         let base_note = match &change {
             Change::Switch { note, .. } => note.clone(),
@@ -971,14 +987,15 @@ fn fold_own_mode(front_id: &str, events: &[&Event], collect_history: bool) -> Hi
                 Change::Add { entry, .. } => vec![entry.clone()],
                 _ => vec![],
             },
-            resulting_front: result.current.clone(),
+            resulting_front: current.to_vec(),
             note,
             notify: change.notify(),
             retracted,
             amended: amend.is_some(),
         };
         result.switches.push(row);
-    }
+    });
+    result.current = current;
     result.intervals.extend(open.into_values());
     crate::sort::by(&mut result.intervals, |a, b| (a.start_at, &a.id).cmp(&(b.start_at, &b.id)));
     result

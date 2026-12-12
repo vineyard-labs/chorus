@@ -11,11 +11,13 @@
   import type { FrontPresence } from '../core/fronts';
   import * as fd from '../fronting-display';
   import { ownMembers, whoKey, whoMap, type Who } from '../fronting-subjects';
+  import { statusLines } from '../member-status-line';
   import { groups } from '../data';
   import { sync, type Projection } from '../sync/client';
   import Face from './Face.svelte';
   import Icon from './Icon.svelte';
   import Sheet from './Sheet.svelte';
+  import StatusLine from './StatusLine.svelte';
   import EmptyState from './kit/EmptyState.svelte';
   import FormCard from './kit/FormCard.svelte';
   import Segmented from './kit/Segmented.svelte';
@@ -32,6 +34,8 @@
   // the cycle: nested layers inner to outer, then the separately listed ones
   const cycle = $derived([...scene.all.filter((l) => !l.separate), ...scene.all.filter((l) => l.separate)]);
   const who = $derived(whoMap(projection));
+  // the status line under a member's name (IDENTITY §5.9)
+  const statuses = $derived(statusLines(projection));
   // a snapshot on open, deliberately not live
   const current: FrontPresence[] = untrack(() => frontView(projection, sync.accountId, front ?? sync.accountId).entries.map((e) => ({ ...e })));
   let add = $state(untrack(() => addTo !== undefined));
@@ -121,11 +125,12 @@
   {#if searching}<input class="search" bind:value={query} onkeydown={onkey} placeholder="Search {subjects.length} members" aria-label="Search members" autofocus />{/if}
   <div class="grid">
     {#each subjects as w (whoKey(w.type, w.id))}
-      {@const e = placedOf(w)}{@const l = e ? layerOf(e.layer_id) : undefined}
+      {@const e = placedOf(w)}{@const l = e ? layerOf(e.layer_id) : undefined}{@const st = w.type === 'member' ? statuses.get(w.id) : undefined}
       <button class="pick" class:on={!!l} style={l ? fd.inkVars(l.style, l.color) : ''} data-style={l?.style} onclick={() => tap(w)}
-        aria-label="{w.name}{l ? `, ${l.name}` : ''}">
+        aria-label="{w.name}{l ? `, ${l.name}` : ''}{st ? `, ${st}` : ''}">
         <span class="ring"><Face who={w} size={52} {dark} /></span>
         <span class="nm">{w.name}</span>
+        <StatusLine text={st} class="st" />
         {#if l}<span class="tag">{l.name}</span>{:else}<span class="tag empty"></span>{/if}
       </button>
     {:else}<div class="none"><EmptyState icon="members" label={query ? 'No one matches' : 'No members yet'} /></div>{/each}
@@ -151,13 +156,14 @@
   .icon-btn { width: 44px; height: 44px; display: grid; place-items: center; border: 0; background: none; color: var(--ink-2); border-radius: 50%; cursor: pointer; }
   .search { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-sm); padding: var(--s-3) 14px; }
   .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px 0; padding: var(--s-1) 0; max-height: 44vh; overflow: auto; }
-  .pick { display: grid; justify-items: center; gap: 6px; padding: 0; border: 0; background: none; color: var(--ink); font: inherit; cursor: pointer; min-width: 0; }
+  .pick { display: grid; align-content: start; justify-items: center; gap: 6px; padding: 0; border: 0; background: none; color: var(--ink); font: inherit; cursor: pointer; min-width: 0; }
   .ring { padding: 3px; border-radius: 50%; border: 2.5px solid transparent; display: grid; }
   .pick.on .ring { border-color: var(--l-ring); }
   .pick[data-style='faint'] .ring, .pick[data-style='dashed'] .ring { border-width: 2px; }
   .pick[data-style='plain'] .ring { background: var(--line); }
   .nm { max-width: 100%; font-size: var(--fs-sm); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pick.on .nm { font-weight: 600; }
+  .pick :global(.st) { max-width: 100%; text-align: center; }
   .tag { font-size: 10px; line-height: 13px; font-weight: 700; padding: 1px 7px; border-radius: 8px; background: var(--l-tag-fill); color: var(--l-tag-ink); border: 1px var(--l-dash) var(--l-tag-border); max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .tag.empty { visibility: hidden; height: 15px; padding: 0; border: 0; }
   .none { grid-column: 1 / -1; color: var(--ink-3); padding: var(--s-2); }

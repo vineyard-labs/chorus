@@ -1,0 +1,31 @@
+{
+  "description": "D-527: a presence change splits the stretch into touching intervals: one stretch, so it shows",
+  "fn": "member_state_shown",
+  "args": [
+    {
+      "tags": [
+        "tired"
+      ],
+      "at": 1000000,
+      "clear_on_leave": true
+    },
+    [
+      [
+        995000,
+        1300000
+      ],
+      [
+        1300000,
+        1500000
+      ],
+      [
+        1500000,
+        null
+      ]
+    ]
+  ],
+  "expect": {
+    "left": null,
+    "shown": true
+  }
+}

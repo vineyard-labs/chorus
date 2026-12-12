@@ -164,6 +164,8 @@ class Model(
     val lastAuthorsByChannel: Map<String, List<String>> = emptyMap(),
     val readMarks: Map<String, List<ReadMark>> = emptyMap(),
     val frontIntervals: List<FrontInterval> = emptyList(),
+    /** Our one timeline has arrived, empty or not. Not yet: [frontIntervals] says nothing about who fronted. */
+    val frontKnown: Boolean = false,
     val namedFronts: NamedFronts? = null,
     /** Polls on messages/posts, their published totals and this account's own votes (D-081). */
     val polls: PollState = PollState(),
@@ -540,7 +542,7 @@ class Model(
                 messageCounts, LocalProfileFields.fromProjection(p), LocalRelationships.types(p),
                 LocalRelationships.links(p), AccountPrefs.fromProjection(p, accountId), searchMessages, savedStages,
                 ChatSpeaker.preferences(p, accountId, channels), lastAuthorsByChannel,
-                ReadTracking.marks(p, accountId), frontIntervals, namedFronts, Polls.fromProjection(p), typingNames,
+                ReadTracking.marks(p, accountId), frontIntervals, fold != null, namedFronts, Polls.fromProjection(p), typingNames,
                 messageReactions = ChatReactions.fromProjection(p.optJSONObject("sets")), pinnedMessages = pinnedMessages,
                 profileDetails = ProfileDetails.parse(p),
                 spaceRoles = rows(p, "space_member").mapNotNull { (key, f) -> f.str("role")?.let { key to it } }.toMap(),

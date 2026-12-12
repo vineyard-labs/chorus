@@ -91,6 +91,9 @@ internal fun MemberProfile(chorus: Chorus, model: Model, memberId: String,
     var busy by remember(memberId) { mutableStateOf(false) }
     var removedHighlights by remember(memberId) { mutableStateOf<Set<String>>(emptySet()) }
     var subsystemOpen by remember(memberId) { mutableStateOf(false) }
+    // the status line under the name (IDENTITY §5.9), and "Set status": the state editor works for any member, fronting or not
+    var statusOpen by rememberSaveable(memberId) { mutableStateOf(false) }
+    val statuses = rememberStatusLines(chorus, model)
     var relationshipsOpen by rememberSaveable(memberId) { mutableStateOf(false) }
     if (relationshipsOpen && member != null) {
         BackHandler { relationshipsOpen = false }
@@ -160,12 +163,12 @@ internal fun MemberProfile(chorus: Chorus, model: Model, memberId: String,
     val list = rememberLazyListState()
     LazyColumn(Modifier.fillMaxSize().background(p.bg), state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
         item(key = "hero") {
-            ProfileHero(member, chorus, closeLabel, onClose, writeLabel, onWrite, onMessage = if (canMessage) ({ message() }) else null, onEdit = { editing = true },
+            ProfileHero(member, chorus, closeLabel, onClose, writeLabel, onWrite, onMessage = if (canMessage) ({ message() }) else null, onEdit = { editing = true }, onStatus = { statusOpen = true },
                 subsystemLabel = if (model.isPerson) null else if (Subsystems.groupOf(model, memberId) != null) "Who’s inside"
                     else "Make a subsystem", onSubsystem = { subsystemOpen = true })
         }
         item(key = "details") {
-            ProfileDetails(member, model, spans, error, onTab = { tab = it }, onInside = { subsystemOpen = true }, onOpenProfile = onOpenProfile,
+            ProfileDetails(member, model, spans, error, statuses[memberId], onTab = { tab = it }, onInside = { subsystemOpen = true }, onOpenProfile = onOpenProfile,
                 onRelationships = { relationshipsOpen = true })
         }
         stickyHeader(key = "tabs") { ProfileTabRow(tab) { tab = it } }
@@ -233,17 +236,19 @@ internal fun MemberProfile(chorus: Chorus, model: Model, memberId: String,
         }
     }
     if (subsystemOpen) SubsystemSheet(chorus, model, member) { subsystemOpen = false }
+    if (statusOpen) model.subject("member", member.id)?.let { MemberStatePage(chorus, model, it) { statusOpen = false } }
 }
 
 /** Our member's hero: the shared [ProfileHeroFrame] with Post / Edit profile and the `⋯` menu. */
 @Composable
 private fun ProfileHero(member: Member, chorus: Chorus, closeLabel: String, onClose: () -> Unit,
-    writeLabel: String?, onWrite: () -> Unit, onMessage: (() -> Unit)?, onEdit: () -> Unit, subsystemLabel: String?, onSubsystem: () -> Unit) {
+    writeLabel: String?, onWrite: () -> Unit, onMessage: (() -> Unit)?, onEdit: () -> Unit, onStatus: () -> Unit, subsystemLabel: String?, onSubsystem: () -> Unit) {
     val p = LocalChorusPalette.current
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     ProfileHeroFrame(chorus, member.bannerBlob, member.color, member.glyph, member.avatarBlob, closeLabel, onClose,
         menuTitle = member.shownName, menu = { close ->
             MenuRow("Edit profile", R.drawable.ic_edit) { close(); onEdit() }
+            if (!member.archived) MenuRow("Set status", R.drawable.ic_emoji) { close(); onStatus() }
             // Message takes the hero's first pill; the way into writing stays one tap away
             if (onMessage != null) MenuRow(writeLabel ?: "Post as ${member.shownName}", if (writeLabel == null) R.drawable.ic_edit else R.drawable.ic_journal) { close(); onWrite() }
             if (subsystemLabel != null) MenuRow(subsystemLabel, R.drawable.ic_layers) { close(); onSubsystem() }
@@ -333,7 +338,7 @@ internal fun ProfilePill(label: String, icon: Int?, filled: Boolean, description
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ProfileDetails(member: Member, model: Model, spans: List<FrontSpan>, error: String?, onTab: (String) -> Unit, onInside: () -> Unit,
+private fun ProfileDetails(member: Member, model: Model, spans: List<FrontSpan>, error: String?, status: String?, onTab: (String) -> Unit, onInside: () -> Unit,
     onOpenProfile: ((String) -> Unit)?, onRelationships: () -> Unit) {
     val p = LocalChorusPalette.current
     val counts = ProfilePresentation.counts(model, member.id)
@@ -341,6 +346,7 @@ private fun ProfileDetails(member: Member, model: Model, spans: List<FrontSpan>,
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(member.shownName, color = p.ink, fontWeight = FontWeight.Bold,
             style = MaterialTheme.typography.headlineSmall.copy(fontSize = 26.sp, lineHeight = 32.sp))
+        StatusLineText(status, fontSize = 14.sp)
         val secondary = member.name.takeIf { member.displayName != null && it != member.displayName }
         val sigils = member.sigils.filter(String::isNotBlank)
         val subsystem = Subsystems.groupOf(model, member.id)

@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { withPrimary, customStates, displayPrefs, duration, icon, memberStatuses, ordered, parse, scene, sharedStateLine, shortAbout, status, statusChoices, statusLine,
-  statusShowing, statusValue, story, toJson, type Settings } from './fronting-display';
+  lastLeave, statusShowing, statusValue, story, toJson, type Settings } from './fronting-display';
 import type { FrontPresence } from './core/fronts';
 
 const p = (id: string, layer_id: string, is_primary = false): FrontPresence => ({ subject_type: 'member', subject_id: id, layer_id, is_primary });
@@ -68,7 +68,7 @@ describe('fronting display (D-122, F3)', () => {
     expect(statusValue(null)).toBeNull();
     // choices: built-ins, the system's own, then the member's own words
     expect(statusChoices(states, s)).toEqual(['tired', 'nonverbal', 'busy', 'low_spoons', 'needs_quiet', 'out_and_about', 'state:s1', 'humming']);
-    // clear_on_leave: hidden once they came back after it was set
+    // clear_on_leave: hidden once they left after it was set (D-527)
     expect(statusShowing(s, 5)).toBe(true);
     expect(statusShowing(s, 10 + 60_000)).toBe(true);
     expect(statusShowing(s, 10 + 60_001)).toBe(false);
@@ -137,6 +137,16 @@ describe('member state fixtures', () => {
       const got = status(c.args[0]);
       if (c.expect === null) return expect(got).toBeNull();
       expect(got && { tags: got.tags, note: got.note, at: got.at, clear_on_leave: got.clearOnLeave, audience: got.audience }).toEqual(c.expect);
+    });
+  }
+  // D-527: when a state meant to clear is cleared
+  const clears = readdirSync(dir).filter((f) => f.startsWith('clear_on_leave_') && f.endsWith('.json')).sort();
+  it('has clear-on-leave vectors', () => expect(clears.length).toBeGreaterThan(10));
+  for (const file of clears) {
+    const c = JSON.parse(readFileSync(new URL(file, dir), 'utf8')) as { args: [unknown, [number, number | null][]]; expect: { left: number | null; shown: boolean } };
+    it(file, () => {
+      const left = lastLeave(c.args[1]);
+      expect({ left, shown: statusShowing(status(c.args[0])!, left) }).toEqual(c.expect);
     });
   }
 });
