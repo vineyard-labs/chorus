@@ -961,6 +961,10 @@ what returns to the original member for access then (chats, speakers, relations,
 screen says it in one line ("After 1 Mar, history written between 1 Dec and 1 Mar still reads
 as Kb; access goes back to Kit") beside the date field (D-270).
 
+The sheet's own answers go back in and it previews again: `Inputs.archive_swapped` (D-525) and
+`Inputs.archive`, the person's archive ticks (member id → bool, each over the default tick), so
+what it shows is what confirming would write (I3b).
+
 The remap screen is built from it and writes nothing until confirmed. If `settled` is false the
 remap is refused with the rounds shown as sentences (owner: "reject, roll back, and inform user,
 showing the result of each step"); nothing was written, so there is nothing to roll back. The
@@ -1138,6 +1142,13 @@ judged again.
   Wren before the remap reached this device"; several heirs: all of them, marked the same; an
   `ended` member: nobody, and history keeps it as recorded. I2 later holds such front ops
   (`lineage`, §4.10) from its watermark on.
+- **The batch** (I3b; `fixtures/remap_batch/`, the words in `docs/REMAP_SHEET.md`): creates,
+  archives, handle removals, handle additions, group additions, the `remap.create` naming them all
+  in `companion_ids`, then the retractions of switches moved to Trash (not companions). The device
+  checks every op before it adds the first (`Replica::create_batch`), so a refusal there leaves
+  nothing behind; the switches moved are exactly those the preview counted. An account without
+  named fronts writes the legacy `front.retract`. The server judges each op on its own: a remap it
+  refuses afterwards leaves the companions it already took, and *Sync issues* says so.
 - **Companions** are the ordinary ops they are, with today's timing. A `recreated` heir is created
   with audience only us ("Same people can see them" is not offered in step 1: R08, nothing new
   reaches a friend at the remap's real time). Archiving a `from` member who is visible beyond only

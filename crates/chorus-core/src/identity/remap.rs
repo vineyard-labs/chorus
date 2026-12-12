@@ -52,6 +52,10 @@ pub struct Inputs {
     pub reactions: BTreeMap<String, u32>,
     /// D-525: the sheet's answer to "Archive the swapped members?" (default no, keep them).
     pub archive_swapped: bool,
+    /// The person's own archive ticks (§4.11): member id → archived or not. A member without one
+    /// keeps the default tick, and a member the preview offers no archive for is ignored, so the
+    /// preview shows what confirming the ticks as they stand would do.
+    pub archive: BTreeMap<String, bool>,
 }
 
 /// §4.6, step 1's subset plus `past_switches` (§4.11).
@@ -281,11 +285,11 @@ fn swapped(remap: &Remap) -> BTreeSet<&String> {
     sort::set(remap.entries.iter().flat_map(|e| &e.from).filter(|x| to.contains(x)))
 }
 
-fn member_changes(cfg: &Config, remap: &Remap, archive_swapped: bool) -> Vec<MemberChange> {
+fn member_changes(cfg: &Config, remap: &Remap, inputs: &Inputs) -> Vec<MemberChange> {
     let mut created: BTreeSet<&str> = BTreeSet::new();
     // A swapped member goes on as the other's heir, so it is kept unless the sheet's answer is to
     // archive it (D-525); then it is an archive like any other (§4.11's tick rule).
-    let kept: BTreeSet<&String> = if archive_swapped { BTreeSet::new() } else { swapped(remap) };
+    let kept: BTreeSet<&String> = if inputs.archive_swapped { BTreeSet::new() } else { swapped(remap) };
     remap
         .entries
         .iter()
@@ -299,7 +303,8 @@ fn member_changes(cfg: &Config, remap: &Remap, archive_swapped: bool) -> Vec<Mem
                     .filter(|m| m.active())
                     .map(|m| {
                         let beyond = beyond_us(m);
-                        Archive { member: m.id.clone(), ticked: !beyond, beyond_us: beyond }
+                        let ticked = inputs.archive.get(&m.id).copied().unwrap_or(!beyond);
+                        Archive { member: m.id.clone(), ticked, beyond_us: beyond }
                     })
                     .collect(),
                 RemapMode::Recreated | RemapMode::Shared | RemapMode::Unknown => Vec::new(),
@@ -481,7 +486,7 @@ fn round<T>(stage: u8, s: &Settle<T>) -> Round {
 /// the future still shows what it will change.
 pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, remap: &Remap) -> Preview {
     let at = m.at.max(remap.effective_at);
-    let members = member_changes(cfg, remap, inputs.archive_swapped);
+    let members = member_changes(cfg, remap, inputs);
     let after = with_remap(cfg, remap, &members);
     let mut diff = Diff {
         remap: &remap.id,

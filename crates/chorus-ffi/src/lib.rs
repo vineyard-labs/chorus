@@ -200,6 +200,12 @@ pub fn remap_preview(input_json: String) -> Result<String, CoreError> {
     wrap(api::remap_preview(&input_json))
 }
 
+/// The `contains` row id a preview gives a member's own subsystem link (IDENTITY §3.6).
+#[uniffi::export]
+pub fn contains_row_id(account_id: String, member_id: String) -> String {
+    api::contains_row_id(&account_id, &member_id)
+}
+
 /// D-132: Notes' `#tags`, per message and as chips (`chorus_core::api::note_tags`).
 #[uniffi::export]
 pub fn note_tags(messages_json: String) -> Result<String, CoreError> {
@@ -900,6 +906,22 @@ impl CoreReplica {
         random: Vec<u8>,
     ) -> Result<String, CoreError> {
         wrap(self.lock().create_records(&new_op_json, &device_now_json, &random))
+    }
+
+    /// Ops that stand or fall together (`[{id, kind, scope, entity_id, payload}]`) →
+    /// `{"ids": […], "frames": [wire string, …]}`; an error means none was added.
+    pub fn create_batch(&self, ops_json: String, device_now_json: String) -> Result<String, CoreError> {
+        wrap(self.lock().create_batch(&ops_json, &device_now_json))
+    }
+
+    /// `{"remaps": […]}`: the account's remaps in order, each with its companion ops (IDENTITY §4.7).
+    pub fn remaps(&self, account_id: String) -> String {
+        self.lock().remaps(&account_id)
+    }
+
+    /// The capabilities the next hello states (JSON array of names, IDENTITY §11.2).
+    pub fn set_caps(&self, caps_json: String) -> Result<(), CoreError> {
+        self.lock().set_caps(&caps_json).map_err(|reason| CoreError::Invalid { reason })
     }
 
     /// `{"added": n, "frames": [wire string, …]}`. Safe to repeat.

@@ -1492,6 +1492,442 @@
       }
     },
     {
+      "name": "kai goes dormant and the person unticks the archive: nothing moves",
+      "why": "§4.11: the sheet's answer (inputs.archive) wins over the default tick, so the preview shows what will be written",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai"
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": true,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            }
+          ]
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-own": {
+            "id": "c-own",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "sol"
+            ]
+          },
+          "c-sol": {
+            "id": "c-sol",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "sol",
+              "not-ours"
+            ]
+          }
+        },
+        "inputs": {
+          "archive": {
+            "kai": false
+          }
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "local",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "kai"
+              ],
+              "to": [],
+              "mode": "dormant",
+              "past": "keep",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ],
+          "root": "sol"
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "kai"
+            ],
+            "to": [],
+            "mode": "dormant",
+            "past": "keep",
+            "past_default": "keep",
+            "archive": [
+              {
+                "member": "kai",
+                "ticked": false,
+                "beyond_us": false
+              }
+            ],
+            "create": []
+          }
+        ],
+        "swapped": [],
+        "gains": [],
+        "losses": [],
+        "dangling": [],
+        "converging": [],
+        "handles": [],
+        "conflicts": [],
+        "bounded": null,
+        "fronting": [],
+        "past_switches": [],
+        "export_first": true
+      }
+    },
+    {
+      "name": "a member friends can see, archived by the person's own tick: the chats through sol stop reaching kai",
+      "why": "§4.11: beyond_us stays true (the friends line shows), the tick is the person's; an answer for someone the preview offers no archive for (moss) is ignored",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": true,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            }
+          ]
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-own": {
+            "id": "c-own",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "sol"
+            ]
+          },
+          "c-sol": {
+            "id": "c-sol",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "sol",
+              "not-ours"
+            ]
+          }
+        },
+        "inputs": {
+          "archive": {
+            "kai": true,
+            "moss": true
+          }
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "local",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "kai"
+              ],
+              "to": [],
+              "mode": "dormant",
+              "past": "keep",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ],
+          "root": "sol"
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "kai"
+            ],
+            "to": [],
+            "mode": "dormant",
+            "past": "keep",
+            "past_default": "keep",
+            "archive": [
+              {
+                "member": "kai",
+                "ticked": true,
+                "beyond_us": true
+              }
+            ],
+            "create": []
+          }
+        ],
+        "swapped": [],
+        "gains": [],
+        "losses": [
+          {
+            "member": "kai",
+            "what": "chat",
+            "id": "c-own"
+          },
+          {
+            "member": "kai",
+            "what": "private_chat",
+            "id": "c-sol"
+          },
+          {
+            "member": "kai",
+            "what": "contains",
+            "id": "r-sol"
+          }
+        ],
+        "dangling": [],
+        "converging": [],
+        "handles": [],
+        "conflicts": [],
+        "bounded": null,
+        "fronting": [],
+        "past_switches": [],
+        "export_first": true
+      }
+    },
+    {
       "name": "kai ends: the chats lose kai but stay, because sol and moss can still see them",
       "why": "§4.5: a chat is no longer present only when nobody of ours is left",
       "call": "remap_preview",

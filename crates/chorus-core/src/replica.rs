@@ -431,7 +431,39 @@ impl Replica {
         Ok((added, self.engine.pump_with(&self.store, egress)))
     }
 
+    /// Several ops that stand or fall together, with ids the host made (a remap names its
+    /// companions, IDENTITY §4.11): every one is checked before the first is added, so a refusal
+    /// leaves this device exactly as it was. They go out in this order, as any local ops.
+    pub(crate) fn create_batch_with(
+        &mut self,
+        batch: Vec<(String, NewOp)>,
+        d: &DeviceNow,
+        egress: Egress,
+    ) -> Result<(Vec<String>, Vec<Outgoing>), OpError> {
+        let mut ids = std::collections::BTreeSet::new();
+        let mut ops = Vec::with_capacity(batch.len());
+        for (id, n) in batch {
+            if id.is_empty() || self.store.ops.contains_key(&id) || !ids.insert(id.clone()) {
+                return Err(OpError::BadPayload("each change needs an id of its own".into()));
+            }
+            ops.push(self.new_local(id, n, d)?);
+        }
+        let ids = ops.iter().map(|o| o.id.clone()).collect();
+        for o in ops {
+            self.store.add_local(o);
+        }
+        self.engine.now = d.now;
+        Ok((ids, self.engine.pump_with(&self.store, egress)))
+    }
+
     fn local_op(&mut self, id: String, n: NewOp, d: &DeviceNow) -> Result<Op, OpError> {
+        let o = self.new_local(id, n, d)?;
+        self.store.add_local(o.clone());
+        Ok(o)
+    }
+
+    /// A checked op of this device, not yet stored.
+    fn new_local(&mut self, id: String, n: NewOp, d: &DeviceNow) -> Result<Op, OpError> {
         let hlc = self.clock.tick(d.now.max(0) as u64);
         let seen = self.store.cursor(&n.scope);
         let o = Op {
@@ -456,7 +488,6 @@ impl Replica {
             received_at: None,
         };
         op::validate_new(&o)?;
-        self.store.add_local(o.clone());
         Ok(o)
     }
 
@@ -474,6 +505,26 @@ impl Replica {
     /// one. `None`: not fenced (one process, or a browser without Web Locks).
     pub fn set_fence(&mut self, fence: Option<u64>) {
         self.engine.fence = fence;
+    }
+
+    /// What this host can do, said in the next hello (`hello.caps`, IDENTITY §11.2, ENCRYPTION §9.1).
+    /// A host states `ident2` only in a build that has the screens for it.
+    pub fn set_caps(&mut self, caps: Vec<String>) {
+        self.engine.caps = caps;
+    }
+
+    /// The account's remaps in §4.2's total order, read by the one reader of their rows
+    /// (`lineage::from_projection`, D-443).
+    pub fn remaps(&mut self, account: &str) -> Vec<crate::identity::lineage::Remap> {
+        crate::identity::lineage::from_projection(self.projection(), account).remaps
+    }
+
+    /// The ops of `ids` this device holds, as `{id, kind, entity_id}`: what a remap's companions did.
+    pub fn op_lines(&self, ids: &[String]) -> Vec<Value> {
+        ids.iter()
+            .filter_map(|id| self.store.ops.get(id))
+            .map(|o| serde_json::json!({"id": o.id, "kind": o.kind, "entity_id": o.entity_id}))
+            .collect()
     }
 
     /// A frame from the server, and the frames to send back. The legacy contract: a

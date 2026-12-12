@@ -50,6 +50,8 @@ A case with `call` is JSON in, JSON out through the `chorus_core::api` function 
   row conflicts by relation id, then `also_inside` in entry order.
   A chat's gains and losses name everyone of ours who can see it, through the subsystems it lists
   too; `via` is the `from` id that brought the heir in, else the listed member it is reached through.
+  `inputs.archive` (member id → bool) is the person's own archive ticks: each wins over the default
+  `ticked`, and one for a member without an archive row is ignored.
   `past_switches` has one row per member and set of heirs, by earliest switch.
 
 ## A case
