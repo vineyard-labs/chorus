@@ -103,7 +103,7 @@ internal fun InsightsScreen(chorus: Chorus, model: Model, onClose: () -> Unit) {
     }
     LaunchedEffect(Unit) { while (true) { delay(60_000); now = System.currentTimeMillis() } }
     val calculationRequest = remember(history, layerId, own, range, now, model.systemZone,
-        if (configured) null else model.frontIntervals, if (configured) null else model.switches) { Any() }
+        if (configured) null else model.frontIntervals, if (configured) null else model.switches, model.lineage) { Any() }
     val calculation by key(calculationRequest) { produceState<Result<InsightsSnapshot>?>(null) {
         if (!configured || history != null) value = withContext(Dispatchers.Default) {
             runCatching { InsightsData.snapshot(model, range.days, now, history = history, layerId = layerId, own = own) }

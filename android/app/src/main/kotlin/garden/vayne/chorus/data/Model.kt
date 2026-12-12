@@ -123,6 +123,8 @@ data class JournalPost(
     /** `post.create` `quote.post_id`: the post a quote post embeds. */
     val quotePostId: String? = null,
     val audience: Audience = Audience(visibility),
+    /** Whose it is; null while it waits to sync. */
+    val accountId: String? = null,
 )
 
 data class MemberList(val id: String, val name: String, val description: String?, val memberIds: Set<String>)
@@ -211,6 +213,10 @@ class Model(
     val memberHandles: Map<String, MemberHandles> = emptyMap(),
     /** This account's handle (`account.set`), the `.system` part of every default. */
     val accountHandle: String? = null,
+    /** Who our records read as after a remap (IDENTITY §4.2); null when no remap is in the way. */
+    val lineage: Lineage? = null,
+    /** Our deleted members' names, for the lines a remap writes; empty when no remap is in the way. */
+    val goneNames: Map<String, String> = emptyMap(),
     /** Deleted things this account may restore (F9.5, D-053), newest first. */
     val trash: List<TrashItem> = emptyList(),
     /** Every live message with a `handover` (D-132), oldest first, however old: core's `handover_view` needs them all. */
@@ -234,6 +240,8 @@ class Model(
     internal val ownMemberIds by lazy { ownMembers.mapTo(HashSet()) { it.id } }
     internal val ownActive by lazy { ownMembers.filterNot { it.archived } }
     fun group(id: String) = groupById[id]
+    /** [frontIntervals] as they read after a remap, worked out once for every card that asks. */
+    internal val readIntervals by lazy { lineage?.fronts(frontIntervals) ?: frontIntervals }
 
     fun subject(type: String, id: String): Subject? = when (type) {
         "member" -> memberById[id]?.let { Subject("member", it.id, it.shownName, it.color, it.glyph, it.avatarBlob) }
@@ -388,7 +396,9 @@ class Model(
             p.put("opaque", d.optInt("opaque"))
         }
 
-        fun parse(p: JSONObject, accountId: String, typingNames: TypingNames = TypingNames(accountId)): Model {
+        /** [lineage]: the last model's, kept while its remaps stand. */
+        fun parse(p: JSONObject, accountId: String, typingNames: TypingNames = TypingNames(accountId), lineage: Lineage? = null,
+            now: Long = System.currentTimeMillis()): Model {
             val members = rows(p, "member")
                 .filter { (_, f) -> !f.present("deleted_at") }
                 .map { (id, f) ->
@@ -473,8 +483,12 @@ class Model(
             val messageRows = rows(p, "message")
                 .filter { (_, f) -> !f.present("deleted_at") && f.str("channel_id") in channelIds }
             val messageCounts = HashMap<String, Int>()
-            for ((_, fields) in messageRows) for (author in strings(fields.optJSONArray("authors"))) {
-                messageCounts[author] = (messageCounts[author] ?: 0) + 1
+            // each message counts for whoever it reads as, like front hours (IDENTITY §4.2)
+            val read = Lineage.of(p, accountId, now, lineage)
+            for ((_, fields) in messageRows) {
+                val authors = strings(fields.optJSONArray("authors"))
+                for (author in read?.byline(fields.str("account_id"), authors, fields.optLong("occurred_at"))?.ids ?: authors)
+                    messageCounts[author] = (messageCounts[author] ?: 0) + 1
             }
             val searchMessages = messageRows.map { (id, f) ->
                 val linked = strings(f.optJSONArray("attachments"))
@@ -519,7 +533,7 @@ class Model(
                     f.optJSONObject("visibility")?.str("mode") ?: "private", f.str("reply_to"),
                     f.str("mood"), strings(f.optJSONArray("tags")), postReactions[id].orEmpty(),
                     files(f.optJSONArray("attachments"), attachments), f.optJSONArray("entities")?.toString() ?: "[]",
-                    f.str("repost_of"), (f.opt("quote") as? JSONObject)?.str("post_id"), ProfileAudience.of(f.opt("visibility"))) }
+                    f.str("repost_of"), (f.opt("quote") as? JSONObject)?.str("post_id"), ProfileAudience.of(f.opt("visibility")), f.str("account_id")) }
                 .sortedWith(compareByDescending<JournalPost> { it.occurredAt }.thenByDescending { it.id })
             val listItems = HashMap<String, MutableSet<String>>()
             p.optJSONObject("sets")?.optJSONObject("member_list_item")?.let { set ->
@@ -572,6 +586,7 @@ class Model(
                 resolvedReviews = rows(p, "front_review").filter { it.second.present("resolution") }.mapTo(HashSet()) { it.first },
                 memberHandles = Handles.fromProjection(p, accountId),
                 accountHandle = rows(p, "account").firstOrNull { it.first == accountId }?.second?.str("handle"),
+                lineage = read, goneNames = if (read == null) emptyMap() else goneNames(p, accountId),
                 trash = Trash.items(p, accountId),
                 handoverMessages = messageRows.filter { (_, f) -> f.optJSONObject("handover") != null }
                     .map { (id, f) -> chatMessage(id, f, attachments, (messageTable?.optJSONObject(id)?.optInt("edits") ?: 0) > 0) }

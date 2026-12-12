@@ -1,0 +1,25 @@
+{
+  "description": "a custom state's tag keeps its whole id (42 characters); own words are still cut at 40",
+  "fn": "member_state_parse",
+  "args": [
+    {
+      "tags": [
+        "state:0192f8c2-0000-7000-8000-0000000000b1",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      ],
+      "at": 1
+    }
+  ],
+  "expect": {
+    "tags": [
+      "state:0192f8c2-0000-7000-8000-0000000000b1",
+      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    ],
+    "note": null,
+    "at": 1,
+    "clear_on_leave": false,
+    "audience": {
+      "mode": "private"
+    }
+  }
+}

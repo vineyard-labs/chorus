@@ -50,10 +50,9 @@
     : frontDaily(lineage ? lineage.spans(legacy) : legacy, from, now, timeZone)).filter((r) => r.subject_type === 'member' && r.level === layer));
   // who was here together: time that reads as several stays with who was recorded, so nobody is counted
   // as fronting beside their own lineage
-  const displayIntervals = $derived.by(() => {
-    const rows = system ? recorded.map((i) => ({ ...i, level: i.layer_id as string })) : legacy;
-    return lineage ? lineage.spans<(typeof rows)[number]>(rows, true) : rows;
-  });
+  const plain = $derived(system ? recorded.map((i) => ({ ...i, level: i.layer_id as string })) : legacy);
+  const displayIntervals = $derived(lineage ? lineage.spans<(typeof plain)[number]>(plain, true) : plain);
+  const credited = $derived(lineage ? lineage.spans<(typeof plain)[number]>(plain) : displayIntervals);
   const pairs = $derived(cofrontPairs(displayIntervals, from, now, layer));
   const changes = $derived(system ? savedView ? named?.saved.switches ?? [] :
     (named?.effective.changes ?? []).map((c) => ({ occurred_at: c.occurred_at, retracted: false })) : fold?.switches ?? []);
@@ -66,7 +65,7 @@
   const columns = $derived(insightColumns(daily, range, from, now, timeZone));
   const maxColumn = $derived(Math.max(1, ...columns.map((c) => c.total)));
   const order = $derived(memberOrder(daily));
-  const stats = $derived(insightStats(changes.filter((c) => !c.retracted).map((c) => c.occurred_at), displayIntervals as never, from, now, days, layer, timeZone));
+  const stats = $derived(insightStats(changes.filter((c) => !c.retracted).map((c) => c.occurred_at), displayIntervals as never, from, now, days, layer, timeZone, credited as never));
   const top = $derived(order[0]);
   const chartTitle = $derived((system ? 'Time by ' : 'Front time by ') + (range === 'week' ? 'day' : range === 'month' ? 'week' : 'month'));
   const patterns = $derived.by(() => {

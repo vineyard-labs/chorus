@@ -18,7 +18,7 @@ object ChatThreads {
         return threads.associate { thread ->
             val recent = model.chatMessages[thread.id].orEmpty()
             val repliers = LinkedHashSet<String>()
-            for (m in recent.asReversed()) { for (a in m.authors) repliers.add(a); if (repliers.size >= 3) break }
+            for (m in recent.asReversed()) { for (a in model.authorIds(m)) repliers.add(a); if (repliers.size >= 3) break }
             thread.parentMessageId!! to ThreadSummary(thread, counts[thread.id] ?: recent.size, repliers.take(3))
         }
     }

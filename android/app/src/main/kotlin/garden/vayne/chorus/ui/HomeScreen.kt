@@ -86,6 +86,8 @@ import garden.vayne.chorus.data.Spaces
 import garden.vayne.chorus.data.Status
 import garden.vayne.chorus.data.Subject
 import garden.vayne.chorus.data.TodayEvent
+import garden.vayne.chorus.data.authorIds
+import garden.vayne.chorus.data.readFront
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
 import garden.vayne.chorus.widget.WidgetPins
@@ -181,8 +183,8 @@ internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
     val handoverChat = remember(model.spaces, model.channels) { if (person) null else Special.channel(model, Special.HANDOVER) }
     val acknowledger = remember(model) { Handover.reader(model, accountId) }
     val handoverView = rememberHandoverView(chorus, model, handoverChat?.id, acknowledger?.id)
-    val handoverCard = remember(handoverView, model.handoverMessages, model.members) {
-        Handover.card(handoverView, model.handoverMessages) { model.member(it)?.shownName.orEmpty() }
+    val handoverCard = remember(handoverView, model.handoverMessages, model.members, model.lineage) {
+        Handover.card(handoverView, model.handoverMessages, model.lineage) { model.member(it)?.shownName ?: model.goneNames[it].orEmpty() }
     }
     var reading by remember { mutableStateOf(false) }
     val chatRows = remember(model, accountId, directory, privateCards) { chatListRows(model, null, accountId, directory, emptyMap(), privateCards) }
@@ -197,8 +199,11 @@ internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
         set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
     }.timeInMillis }
     val layerNames = FrontScene.layers(model).map { it.id to it.name }
-    val today = remember(model.switches, model.posts, history, dayStart, layerNames) {
-        HomeDashboard.today(if (named != null) history?.saved.orEmpty() else model.switches, model.posts, dayStart, layerNames,
+    val today = remember(model.switches, model.posts, history, dayStart, layerNames, model.lineage) {
+        val switches = if (named != null) history?.saved.orEmpty() else model.switches
+        // each read as whoever it belongs to at its own time (IDENTITY §4.2)
+        HomeDashboard.today(if (model.lineage == null) switches else switches.map { it.copy(resultingFront = model.readFront(it.resultingFront, it.occurredAt)) },
+            if (model.lineage == null) model.posts else model.posts.map { it.copy(authors = model.authorIds(it)) }, dayStart, layerNames,
             { e -> model.subject(e.subjectType, e.subjectId)?.name }, { ids -> ids.firstNotNullOfOrNull { model.member(it)?.shownName } })
     }
     val firstDay = HomeDashboard.firstDay(friends.follows.following.count { it.status != "declined" }, model.posts.size, self)

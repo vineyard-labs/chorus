@@ -347,6 +347,7 @@ private fun ProfileDetails(member: Member, model: Model, spans: List<FrontSpan>,
         Text(member.shownName, color = p.ink, fontWeight = FontWeight.Bold,
             style = MaterialTheme.typography.headlineSmall.copy(fontSize = 26.sp, lineHeight = 32.sp))
         StatusLineText(status, fontSize = 14.sp)
+        LineageMarker(model, member.id, 14.sp)
         val secondary = member.name.takeIf { member.displayName != null && it != member.displayName }
         val sigils = member.sigils.filter(String::isNotBlank)
         val subsystem = Subsystems.groupOf(model, member.id)
@@ -385,6 +386,7 @@ private fun ProfileDetails(member: Member, model: Model, spans: List<FrontSpan>,
             ProfileChip(ProfilePresentation.audienceLine(audience, model.isPerson),
                 if (audience == "server") R.drawable.ic_globe else R.drawable.ic_lock)
         }
+        ProfileLineage(model, member.id)
         if (error != null) Text(error, color = p.ink3, style = MaterialTheme.typography.bodySmall)
     }
 }

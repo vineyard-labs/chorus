@@ -151,7 +151,8 @@ object FrontingDisplay {
     fun status(value: Any?): MemberStatus? = (value as? JSONObject)?.let { o ->
         val raw = o.optJSONArray("tags")
         val tags = (0 until (raw?.length() ?: 0)).mapNotNull { raw!!.opt(it) as? String }.filter { it.isNotBlank() }
-            .map { it.take(MAX_STATUS_TAG) }.distinct().take(MAX_STATUS_TAGS)
+            // own words are cut, the id of one of our states never (core `tag_limit`)
+            .map { it.take(if (it.startsWith("state:")) 64 else MAX_STATUS_TAG) }.distinct().take(MAX_STATUS_TAGS)
         val note = (if (o.has("tags")) str(o, "note") else str(o, "text"))?.trim()?.take(MAX_STATUS_NOTE)
         val at = (o.opt("at") as? Number)?.takeIf { it is Int || it is Long }?.toLong() ?: 0L
         val extra = o.keys().asSequence().filter { it !in KNOWN_STATUS }.associateWith { o.opt(it) }

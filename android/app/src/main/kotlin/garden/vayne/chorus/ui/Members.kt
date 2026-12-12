@@ -387,6 +387,7 @@ private fun MemberRow(chorus: Chorus, model: Model, m: Member, layer: String?, s
                     Text(m.shownName, color = p.ink, fontSize = 16.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
                         overflow = TextOverflow.Ellipsis, style = shadow)
                     StatusLineText(status, fontSize = 13.sp, style = shadow)
+                    LineageMarker(model, m.id, 13.sp, shadow)
                     // inside a member who is a subsystem: "in Foxglove" rather than the group's name, and
                     // every one of them when several contain it (D-521): "in Foxglove and Ash"
                     val inside = Subsystems.parts(model, m.id).size.takeIf { Subsystems.groupOf(model, m.id) != null }

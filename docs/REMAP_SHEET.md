@@ -306,6 +306,7 @@ device's own locale and zone.
 ### Reply privately (in our own chats)
 - Writes to whoever the message reads as; of several, the first who is still here.
 - Not offered when that is the person speaking now, or someone who has become them.
+- The person who pressed it stays the speaker in the chat it opens. The line over the composer says who the message reads as: `Replying to Ember`.
 
 ### Switch history
 - A line's subject reads the same way at that switch's time: `Ember started fronting`, face Ember, under it `recorded as Wren`.
@@ -313,6 +314,8 @@ device's own locale and zone.
 - Several heirs: `Wren and Ember are present` (plural).
 - A switch from Wren to Ember when both read as Ember: `Ember started fronting`, never "Ember took over from Ember".
   Compare the ids read, not names: nobody takes over from, joins or "left" while someone who reads as them is still there.
+- When a shared lineage makes two entries read as some of the same people, name only who came or went (Wren's older switches read as both):
+  `Ember took over from Wren`, `Ember joined Wren`, `Wren joined Ember`, `Wren left`.
 - The Journal's "Violet fronting · 3h" rows read the same way, each person once.
 - Saved entries: names read the same way, one note line under the entry.
 - The lanes and Insights: a stretch is cut where a remap changes who it reads as (another member's remap is no cut); each part counts for whoever it reads as.

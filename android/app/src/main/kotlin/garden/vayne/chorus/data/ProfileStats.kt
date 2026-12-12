@@ -22,7 +22,10 @@ object ProfileMetrics {
         var weekMs = 0L
         var monthMs = 0L
         var last: Long? = null
-        for (span in spans) {
+        // their time is what reads as theirs (IDENTITY §4.2)
+        val read = model.lineage?.spans(spans, stretch = { Lineage.Stretch("member", it.memberId, it.startAt, it.endAt, "") },
+            part = { row, id, start, end -> row.copy(memberId = id, startAt = start, endAt = end) }) ?: spans
+        for (span in read) {
             if (span.memberId != memberId) continue
             val end = (span.endAt ?: now).coerceAtMost(now)
             if (end <= span.startAt) continue
