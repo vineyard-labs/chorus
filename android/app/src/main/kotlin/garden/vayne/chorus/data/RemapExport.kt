@@ -18,14 +18,22 @@ import org.json.JSONObject
 internal suspend fun Chorus.saveRemapExport(owner: String, resolver: ContentResolver, destination: Uri) {
     // CreateDocument returns a newly allocated URI, never a pre-existing backup.
     // A failed or cancelled transfer must not leave a plausible-looking zip behind.
+    withNewExportDocument(
+        remove = {
+            val deleted = runCatching { DocumentsContract.deleteDocument(resolver, destination) }.getOrDefault(false)
+            if (!deleted) runCatching { resolver.delete(destination, null, null) }
+        },
+        write = { writeRemapExport(owner, resolver, destination) },
+    )
+}
+
+internal suspend fun withNewExportDocument(remove: () -> Unit, write: suspend () -> Unit) {
+    var complete = false
     try {
-        writeRemapExport(owner, resolver, destination)
-    } catch (failure: Exception) {
-        withContext(NonCancellable + Dispatchers.IO) {
-            if (!runCatching { DocumentsContract.deleteDocument(resolver, destination) }.getOrDefault(false))
-                runCatching { resolver.delete(destination, null, null) }
-        }
-        throw failure
+        write()
+        complete = true
+    } finally {
+        if (!complete) withContext(NonCancellable + Dispatchers.IO) { remove() }
     }
 }
 

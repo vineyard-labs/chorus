@@ -1,5 +1,13 @@
 package garden.vayne.chorus.data
 
+import garden.vayne.chorus.ui.RemapSession
+import garden.vayne.chorus.ui.chatGains
+import garden.vayne.chorus.ui.reverseQuestion
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
@@ -13,6 +21,11 @@ class RemapTest {
     @Test fun onlyTheRemapBuilderWritesRemapsAndOnlyCorePreviewsThem() {
         val src = requireNotNull(File(requireNotNull(System.getProperty("chorus.manifest"))).parentFile).resolve("kotlin/garden/vayne/chorus")
         val files = src.walkTopDown().filter { it.extension == "kt" }.associate { it.relativeTo(src).invariantSeparatorsPath to it.readText() }
+        // A DM card can be looked up to describe a chat, but never offer the
+        // unfiltered directory as a source of candidates or preview members.
+        files.filterKeys { it.substringAfterLast('/').startsWith("Remap") }.forEach { (file, contents) ->
+            assertFalse(file, Regex("""\bmodel\.(members|active)\b""").containsMatchIn(contents))
+        }
         assertEquals(setOf("data/Remap.kt"), files.filterValues { it.contains("remapPreview(") }.keys)
         assertEquals(setOf("data/RemapDraft.kt", "data/SyncIssues.kt"), files.filterValues {
             it.contains("\"remap.create\"") || it.contains("\"remap.reverse\"")
@@ -141,5 +154,100 @@ class RemapTest {
             r.setCaps("""["ident2"]""")
             assertTrue(r.connect("""{"wall":1765000000000,"mono":null,"boot_id":null}""", "test").contains("ident2"))
         }
+    }
+
+    @Test fun projectedDmAndSharedSpaceCardsStayOutOfOurDirectoryAndPreview() {
+        val projection = JSONObject("""{"rows":{
+            "member":{
+                "old":{"exists":true,"fields":{"name":"Legacy"}},
+                "us":{"exists":true,"fields":{"name":"Wren","created_by_account_id":"ours"}},
+                "dm":{"exists":true,"fields":{"name":"Rose","created_by_account_id":"friend"}},
+                "shared":{"exists":true,"fields":{"name":"Mint","created_by_account_id":"friend"}},
+                "gone":{"exists":true,"fields":{"deleted_at":42,"created_by_account_id":"friend"}},
+                "retired":{"exists":true,"fields":{"deleted_at":42,"created_by_account_id":"ours"}}
+            },
+            "space":{
+                "a":{"exists":true,"fields":{"kind":"dm","name":"Conversation"}},
+                "b":{"exists":true,"fields":{"kind":"shared","name":"Garden"}}
+            },
+            "channel":{
+                "c":{"exists":true,"fields":{"space_id":"a","kind":"member_dm","member_ids":["us","dm"]}},
+                "d":{"exists":true,"fields":{"space_id":"b","kind":"member_dm","member_ids":["us","shared"]}}
+            }
+        }}""")
+        val model = Model.parse(projection, "ours")
+        assertEquals(setOf("old", "us", "dm", "shared"), model.members.map { it.id }.toSet())
+        assertEquals(setOf("dm", "shared"), model.channels.flatMap { it.memberIds }.toSet() - "us")
+        assertEquals(setOf("old", "us"), model.ownMemberIds)
+        assertEquals(model.ownMemberIds, MemberOrdering.eligible(model.members, "ours").map { it.id }.toSet())
+        val ctx = RemapContext("ours", JSONObject(), extra = remapExtras(projection, "ours"))
+        assertEquals(setOf("old", "us", "retired"), ctx.memberConfig(model).keys().asSequence().toSet())
+        val entry = RemapChange("e", listOf("us"), ChangeMode.replaced, listOf("old"))
+        val draft = RemapDraft("r", "full", changes = listOf(entry))
+        assertNull(draft.problem(model))
+        for (card in listOf("dm", "shared")) {
+            for (invalid in listOf(entry.copy(from = listOf(card)), entry.copy(to = listOf(card)))) {
+                assertEquals(RemapDraft.CHANGED, draft.withChanges(listOf(invalid)).problem(model))
+            }
+        }
+        val local = Model(model.members, listOf(Group("g", "Garden", "subsystem", null, null)),
+            mapOf("g" to setOf("us", "dm", "shared")), emptyList(), null, emptyList(),
+            accountPrefs = AccountPrefs(memberSubsystems = mapOf("old" to "g", "dm" to "g")), viewerAccountId = "ours")
+        assertEquals(listOf("us"), draft.copy(scope = "local", root = "old").inside(local))
+        assertEquals("Pick a subsystem.", draft.copy(scope = "local", root = "dm").problem(local))
+    }
+
+    @Test fun editsKeepSharedHeirsButRemoveUnusedNamesAndResetOnlyTemporaryInput() {
+        val first = RemapChange("1", listOf("Wren"), ChangeMode.replaced, listOf("Ember"), pass = "Ember")
+        val shared = first.withMode(ChangeMode.shared)
+        assertEquals(first.to, shared.to)
+        assertEquals("Ember", shared.pass)
+        assertEquals("both", shared.past)
+        assertEquals(listOf("keep" to "As recorded", "both" to "As Wren and Ember"), shared.pastChoices { it })
+        assertEquals("heirs", shared.withMode(ChangeMode.recreated).past)
+        assertNull(shared.withMode(ChangeMode.ended).pass)
+        val other = first.copy(id = "2", from = listOf("Kai"))
+        val draft = RemapDraft("r", changes = listOf(first, other), newNames = mapOf("Ember" to "Ember", "unused" to "Ash"))
+        assertEquals(setOf("Ember"), draft.withChanges(listOf(other)).newNames.keys)
+        assertTrue(draft.withChanges(listOf(other.withMode(ChangeMode.ended))).newNames.isEmpty())
+        val session = RemapSession()
+        session.exported = true
+        session.input = "Unfinished"
+        session.leaveHeirs()
+        assertEquals("", session.input)
+        assertTrue(session.exported)
+        session.forgetDraft()
+        assertFalse(session.exported)
+    }
+
+    @Test fun chatIsListedOncePerHeirAndReverseRechecksWhoWouldBecomeVisible() {
+        fun gain(heir: String, via: String) = JSONObject().put("heir", heir).put("via", via).put("id", "chat")
+        val rows = chatGains(listOf(gain("Ember", "Wren"), gain("Ember", "Kai"), gain("Ash", "Kai")))
+        assertEquals("Wren", rows.getValue("Ember").single().getString("via"))
+        assertEquals("Kai", rows.getValue("Ash").single().getString("via"))
+        val row = JSONObject("""{"companions":[{"kind":"member.archive","entity_id":"w"}]}""")
+        val wren = Member("w", "Wren", null, null, "", emptyList(), null, true)
+        fun ask(m: Member) = reverseQuestion(row, Model(listOf(m), emptyList(), emptyMap(), emptyList(), null, emptyList()))
+        val shown = ask(wren)
+        assertEquals(listOf("w"), shown.defaults())
+        val friends = ask(wren.copy(visibility = """{"mode":"friends"}"""))
+        assertNotEquals(shown, friends)
+        assertTrue(friends.defaults().isEmpty())
+        assertNotEquals(shown, ask(wren.copy(archived = false)))
+        row.put("reversed", true)
+        assertNotEquals(shown, ask(wren))
+    }
+
+    @Test fun incompleteExportDocumentsAreRemovedEvenOnCancellation() = runBlocking {
+        var removals = 0
+        val copy = launch(start = CoroutineStart.UNDISPATCHED) {
+            withNewExportDocument({ removals++ }) { awaitCancellation() }
+        }
+        copy.cancelAndJoin()
+        assertEquals(1, removals)
+        assertTrue(runCatching { withNewExportDocument({ removals++ }) { error("short write") } }.isFailure)
+        assertEquals(2, removals)
+        withNewExportDocument({ removals++ }) { }
+        assertEquals(2, removals)
     }
 }

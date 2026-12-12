@@ -24,6 +24,15 @@ internal class RemapContext(val account: String, val lineage: JSONObject,
     val histories: Map<String, List<SwitchRow>> = emptyMap(), val extra: JSONObject = JSONObject()) {
     val history = lineage.rowsOf("remaps")
 
+    internal fun memberConfig(model: Model): JSONObject {
+        val members = JSONObject(extra.optJSONObject("members")?.toString() ?: "{}")
+        model.ownMembers.forEach { m ->
+            members.put(m.id, JSONObject().put("id", m.id).put("archived", m.archived).put("is_self", m.isSelf)
+                .put("visibility", m.visibility?.let { JSONObject(it) }))
+        }
+        return members
+    }
+
     // Keep switch identities next to the exact snapshot supplied to core. More than one member
     // can name the same switch, and one member can have several rows with different heirs.
     fun preview(model: Model, draft: RemapDraft, now: Long): RemapPreview {
@@ -55,11 +64,7 @@ internal class RemapContext(val account: String, val lineage: JSONObject,
                 .filterValues { it.isNotEmpty() }))
             .put("handles", JSONObject(model.ownMembers.filter { it.handles.isNotEmpty() }.associate { it.id to it.handles }))
             .put("archive_swapped", draft.swapped)
-        val members = JSONObject(extra.optJSONObject("members")?.toString() ?: "{}")
-        model.ownMembers.forEach { m ->
-            members.put(m.id, JSONObject().put("id", m.id).put("archived", m.archived).put("is_self", m.isSelf)
-                .put("visibility", m.visibility?.let { JSONObject(it) }))
-        }
+        val members = memberConfig(model)
         val groups = extra.optJSONObject("groups") ?: JSONObject()
         model.groups.forEach { g ->
             groups.put(g.id, JSONObject().put("id", g.id).put("kind", if (g.isSubsystem) "subsystem" else "group")

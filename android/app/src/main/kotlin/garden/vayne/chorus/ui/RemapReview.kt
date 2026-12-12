@@ -1,51 +1,59 @@
 package garden.vayne.chorus.ui
 
 import androidx.compose.runtime.*
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import garden.vayne.chorus.data.*
 import org.json.JSONObject
 
 private fun <T> Set<T>.tick(item: T, on: Boolean) = if (on) this + item else this - item
 
-@Composable
-internal fun RemapReview(model: Model, d: RemapDraft, p: RemapPreview, update: (RemapDraft) -> Unit) {
+internal fun chatGains(rows: List<JSONObject>) = rows.groupBy { it.getString("heir") }
+    .mapValues { (_, gains) -> gains.distinctBy { it.getString("id") } }
+
+private fun LazyListScope.heading(text: String) = item { SectionLabel(text) }
+
+internal fun LazyListScope.remapReview(model: Model, d: RemapDraft, p: RemapPreview, update: (RemapDraft) -> Unit) {
     val r = p.result
     fun name(id: String) = d.name(model, id)
     fun names(ids: List<String>) = d.names(model, ids)
     if (!r.getBoolean("settled")) {
-        RemapText("This remap can't be recorded", true)
-        FormNote("Chorus can't work out who is who after it. Nothing was changed.", warning = true)
-        for (round in r.rowsOf("rounds")) {
-            val stage = if (round.getInt("stage") == 2) "Fronts" else "Subsystems and relationships"
-            val n = round.getInt("rounds")
-            RemapText(if (round.getBoolean("settled")) "$stage: settled." else
-                "$stage: still changing after $n ${if (n == 1) "round" else "rounds"}.")
-            val cycles = round.getJSONArray("closed")
-            for (i in 0 until cycles.length()) {
-                val ids = cycles.getJSONArray(i)
-                RemapText("These go round in a circle: " + List(ids.length()) { name(ids.getString(it)) }.joinToString() + ".")
+        block {
+            RemapText("This remap can't be recorded", true)
+            FormNote("Chorus can't work out who is who after it. Nothing was changed.", warning = true)
+            for (round in r.rowsOf("rounds")) {
+                val stage = if (round.getInt("stage") == 2) "Fronts" else "Subsystems and relationships"
+                val n = round.getInt("rounds")
+                RemapText(if (round.getBoolean("settled")) "$stage: settled." else
+                    "$stage: still changing after $n ${if (n == 1) "round" else "rounds"}.")
+                val cycles = round.getJSONArray("closed")
+                for (i in 0 until cycles.length()) {
+                    val ids = cycles.getJSONArray(i)
+                    RemapText("These go round in a circle: " + List(ids.length()) { name(ids.getString(it)) }.joinToString() + ".")
+                }
             }
         }
         return
     }
-    val shown = remember(model) { ChatOrganize.shown(model) }
-    val channels = remember(model) { model.channels.associateBy { it.id } }
+    val shown by lazy { ChatOrganize.shown(model) }
+    val channels by lazy { model.channels.associateBy { it.id } }
     fun chat(id: String): String {
         val c = channels[id] ?: return id
         return if (shown(id)) c.name else "A chat with ${names(c.memberIds.filter { model.member(it) != null })}"
     }
     fun chatRows(key: String) = r.rowsOf(key).filter { it.getString("what") in listOf("chat", "private_chat") }
         .sortedBy { it.getString("what") != "private_chat" }
-    FormNote("Nothing is changed yet.")
-    RemapText("Who changes", true)
-    d.changes.forEach { RemapText(it.line(::name)) }
-    p.created.forEach { RemapText("${name(it)} is new and starts visible to only us.") }
-    if (d.start > System.currentTimeMillis()) FormNote("This date is in the future. New members and archiving happen as soon as you confirm; the rest starts on ${remapDate(d.start)}.")
+    item { FormNote("Nothing is changed yet.") }
+    heading("Who changes")
+    remapRows(d.changes) { RemapText(it.line(::name)) }
+    remapRows(p.created) { RemapText("${name(it)} is new and starts visible to only us.") }
+    if (d.start > System.currentTimeMillis()) item { FormNote("This date is in the future. New members and archiving happen as soon as you confirm; the rest starts on ${remapDate(d.start)}.") }
     val losses = chatRows("losses").groupBy { it.getString("member") }
     val joins = chatRows("gains")
-    if (joins.isNotEmpty()) RemapText("Chats they join", true)
-    joins.groupBy { it.getString("heir") }.forEach { (id, rows) ->
+    if (joins.isNotEmpty()) heading("Chats they join")
+    remapRows(chatGains(joins).entries.toList()) { (id, rows) ->
         RemapText("${name(id)} will see:", true)
-        var all by remember(id) { mutableStateOf(false) }
+        var all by rememberSaveable(id) { mutableStateOf(false) }
         val short = rows.size > 6 && !all
         rows.take(if (short) 5 else rows.size).forEach { gain ->
             val via = gain.getString("via")
@@ -65,16 +73,16 @@ internal fun RemapReview(model: Model, d: RemapDraft, p: RemapPreview, update: (
     val leave = losses.filterKeys { it !in dormant }.mapValues { (_, rows) ->
         rows.filterNot { loss -> dangling.any { it.getString("id") == loss.getString("id") } }
     }.filterValues { it.isNotEmpty() }
-    if (leave.isNotEmpty() || dangling.isNotEmpty()) RemapText("Chats they leave", true)
-    leave.forEach { (id, rows) ->
+    if (leave.isNotEmpty() || dangling.isNotEmpty()) heading("Chats they leave")
+    remapRows(leave.entries.toList()) { (id, rows) ->
         RemapText("${name(id)} will stop seeing: " + rows.joinToString { "“${chat(it.getString("id"))}”" } + ".")
     }
-    dangling.forEach {
+    remapRows(dangling) {
         val ids = it.idsOf("members")
         RemapText("“${chat(it.getString("id"))}”: ${names(ids)} ${if (ids.size == 1) "is" else "are"} no longer present. Nobody here will see this chat.")
     }
-    if (p.archives.isNotEmpty()) RemapText("Archive", true)
-    p.archives.forEach { tick ->
+    if (p.archives.isNotEmpty()) heading("Archive")
+    remapRows(p.archives) { tick ->
         val id = tick.getString("member")
         val who = name(id)
         ToggleRow("Archive $who", id in p.archived) { update(d.copy(archive = d.archive + (id to it))) }
@@ -85,14 +93,16 @@ internal fun RemapReview(model: Model, d: RemapDraft, p: RemapPreview, update: (
     }
     val swaps = r.idsOf("swapped")
     if (swaps.isNotEmpty()) {
-        RemapText(names(swaps) + if (swaps.size == 2) " swap places, so each goes on as the other." else " trade places, so each goes on as another.")
-        RemapText("Archive the swapped members?", true)
-        RemapChoices(listOf("false" to "Keep them", "true" to "Archive them"), d.swapped.toString()) {
-            update(d.copy(swapped = it.toBoolean(), archive = d.archive - swaps.toSet()))
+        block {
+            RemapText(names(swaps) + if (swaps.size == 2) " swap places, so each goes on as the other." else " trade places, so each goes on as another.")
+            RemapText("Archive the swapped members?", true)
+            RemapChoices(listOf("false" to "Keep them", "true" to "Archive them"), d.swapped.toString()) {
+                update(d.copy(swapped = it.toBoolean(), archive = d.archive - swaps.toSet()))
+            }
         }
     }
-    if (p.past.isNotEmpty()) RemapText("Switches after the date", true)
-    p.past.groupBy { it.getString("member") }.forEach { (member, rows) ->
+    if (p.past.isNotEmpty()) heading("Switches after the date")
+    remapRows(p.past.groupBy { it.getString("member") }.entries.toList()) { (member, rows) ->
         rows.forEach { row ->
             val n = row.getInt("count")
             val who = name(member)
@@ -116,8 +126,8 @@ internal fun RemapReview(model: Model, d: RemapDraft, p: RemapPreview, update: (
         }
         if (member in d.trash) FormNote("You can bring them back in Front history, under Saved entries. A switch that names several people moves as a whole.")
     }
-    if (r.rowsOf("converging").isNotEmpty()) RemapText("Counting", true)
-    r.rowsOf("converging").forEach {
+    if (r.rowsOf("converging").isNotEmpty()) heading("Counting")
+    remapRows(r.rowsOf("converging")) {
         val from = it.idsOf("from")
         val heir = it.getString("heir")
         RemapText("${names(from)} ${if (from.size == 2) "both" else "all"} read as ${name(heir)} now.")
@@ -127,9 +137,9 @@ internal fun RemapReview(model: Model, d: RemapDraft, p: RemapPreview, update: (
         FormNote("Counts change when Chorus learns to count by lineage.")
     }
     r.optJSONObject("bounded")?.let { b ->
-        if (b.rowsOf("expires").isNotEmpty()) RemapText("When it ends", true)
+        if (b.rowsOf("expires").isNotEmpty()) heading("When it ends")
         val end = remapDate(b.getLong("until_at"))
-        b.rowsOf("expires").forEach { e ->
+        remapRows(b.rowsOf("expires")) { e ->
             val during = e.idsOf("during")
             val after = e.idsOf("after")
             val kept = b.rowsOf("kept").firstOrNull { it.getString("member") == e.getString("member") }?.idsOf("heirs") ?: during
@@ -138,9 +148,9 @@ internal fun RemapReview(model: Model, d: RemapDraft, p: RemapPreview, update: (
     }
     val front = r.idsOf("fronting")
     if (front.isNotEmpty() || r.rowsOf("conflicts").any { it.optString("kind") in listOf("overlap", "also_inside") })
-        RemapText("Good to know", true)
-    if (front.isNotEmpty()) RemapText("${names(front)} ${if (front.size == 1) "is" else "are"} fronting now. Friends see no change in the front.")
-    r.rowsOf("conflicts").forEach { c ->
+        heading("Good to know")
+    if (front.isNotEmpty()) item { RemapText("${names(front)} ${if (front.size == 1) "is" else "are"} fronting now. Friends see no change in the front.") }
+    remapRows(r.rowsOf("conflicts")) { c ->
         when (c.getString("kind")) {
             "overlap" -> p.history.firstOrNull { it.getString("id") == c.getString("remap") }?.let { other ->
                 val ids = c.idsOf("members")
@@ -156,8 +166,8 @@ internal fun RemapReview(model: Model, d: RemapDraft, p: RemapPreview, update: (
             "missing" -> FormNote("Still to name: ${names(c.idsOf("members"))}.", warning = true)
         }
     }
-    FormNote("Friends keep seeing the names as they were recorded.")
-    MoreRemap { OtherChanges(model, d, p, ::chat, update) }
+    item { FormNote("Friends keep seeing the names as they were recorded.") }
+    item { MoreRemap { OtherChanges(model, d, p, ::chat, update) } }
 }
 
 @Composable
