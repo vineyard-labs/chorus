@@ -741,6 +741,11 @@ impl CoreReplica {
         self.lock().effective_front_history(&account_id, &front_id)
     }
 
+    /// `{member id: ms}`: when each of our members last stopped fronting, over all our fronts (D-527).
+    pub fn last_leaves(&self, account_id: String) -> String {
+        self.lock().last_leaves(&account_id)
+    }
+
     /// After a `welcome` with `reconcile: true`: the blobs (hashes, JSON array) this device's
     /// restoring ops name. Upload the ones it has a copy of; the restored server lost newer files.
     pub fn restoring_blobs(&self) -> String {

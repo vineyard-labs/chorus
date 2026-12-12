@@ -122,6 +122,10 @@ fn call(f: &str, a: &[Value]) -> Result<String, String> {
             );
             Ok(json!({"left": left, "shown": member_state::shown_own(&st, left)}).to_string())
         }
+        "front_last_leaves" => {
+            let ops: Vec<chorus_core::op::Op> = serde_json::from_value(a[1].clone()).map_err(|e| e.to_string())?;
+            Ok(json!(chorus_core::front_effective::last_leaves(a[0].as_str().unwrap(), &ops)).to_string())
+        }
         "member_state_shared" => {
             Ok(json!(member_state::parse(&a[0]).map(|st| member_state::shared_part(&st))).to_string())
         }
