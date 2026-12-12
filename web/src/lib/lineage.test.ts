@@ -6,11 +6,16 @@ import { core, loadCore } from './core';
 import { andNames, authorIds, authorText, lineageOf, mentionReads, privateWith, recordedAs, type Lineage } from './lineage';
 import { quoteRead, quoteView } from './post-threads';
 import type { PostRow } from './posts';
-import { DAY, DEC1, ME, nameOf, NOW, projected, remapId, who, type RemapShape } from './testing/lineage-fixture';
+import { accountOps, DAY, DEC1, ME, nameOf, NOW, remapId, who, type Op, type RemapShape } from './testing/lineage-fixture';
+import { WebReplica } from './core/pkg/chorus_wasm.js';
+import type { Projection } from './sync/client';
 
 beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
 
 const { wren, ember, ash, kit, moss, kai } = who;
+/** This device's replica of the fixture's account, and what it projects. */
+const replicaOf = (remaps: RemapShape[], more: Op[] = []) => { const r = new WebReplica('fixture', 1); r.absorb(accountOps(remaps, more), '[]'); return r; };
+const projected = (remaps: RemapShape[], more: Op[] = []) => JSON.parse(replicaOf(remaps, more).projection()) as Projection;
 const BEFORE = DEC1 - DAY;
 const AFTER = DEC1 + DAY;
 const bind = (remaps: RemapShape[], now = NOW) => lineageOf(projected(remaps), ME, now)!;

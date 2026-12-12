@@ -8,7 +8,8 @@ import { dateText, lineageOf } from '../lineage';
 import { posts } from '../posts';
 import { lineageLine } from '../lineage-words';
 import { sync, type Projection } from '../sync/client';
-import { DAY, DEC1, ME, memberOps, nameOf, NOW, projected, remapId, remapOps, replicaOf, who, type Op, type RemapShape } from '../testing/lineage-fixture';
+import { accountOps, DAY, DEC1, ME, nameOf, NOW, remapId, who, type Op, type RemapShape } from '../testing/lineage-fixture';
+import { WebReplica } from '../core/pkg/chorus_wasm.js';
 import History from './History.svelte';
 import Insights from './Insights.svelte';
 import Members from './Members.svelte';
@@ -28,6 +29,9 @@ const BECAME: RemapShape = { changes: [{ from: ['wren'], to: ['ember'], mode: 'r
 // the device's own date words; noon UTC is the same day in the zone pinned below
 const [D1, D2] = [dateText(DEC1), dateText(DEC1 + DAY)];
 const END = DEC1 + 90 * DAY;
+/** This device's replica of the fixture's account, and what it projects. */
+const replicaOf = (remaps: RemapShape[], more: Op[] = []) => { const r = new WebReplica('fixture', 1); r.absorb(accountOps(remaps, more), '[]'); return r; };
+const projected = (remaps: RemapShape[], more: Op[] = []) => JSON.parse(replicaOf(remaps, more).projection()) as Projection;
 const LATE = ' before the remap reached this device';
 
 beforeAll(async () => loadCore(readFileSync(new URL('../core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
@@ -96,7 +100,7 @@ it('a post: the heir and the note; no note without a remap', () => {
 /** Wren fronts from five hours ago, then Moss; Wren became Ember three hours ago. */
 function fronting(remaps: RemapShape[]) {
   const presence = (subject_id: string) => ({ subject_type: 'member', subject_id, layer_id: 'front', is_primary: true });
-  const replica = replicaOf([...memberOps(), ...remapOps(remaps),
+  const replica = replicaOf(remaps, [
     [NOW - 5 * HOUR, 'front.change', ME, { action: 'switch', entries: [presence(wren)] }],
     [NOW - 2 * HOUR, 'front.change', ME, { action: 'switch', entries: [presence(moss)] }],
     [NOW - HOUR, 'front.change', ME, { action: 'switch', entries: [presence(wren)] }]]);
@@ -136,7 +140,7 @@ it('member list and profile: what a remap rests, apart from the status line', ()
 
 it('the profile’s Lineage: one line per remap that touches them, each opening it', () => {
   const remaps: RemapShape[] = [BECAME, { at: DEC1 + DAY, changes: [{ from: ['ember', 'ash'], to: ['kit'], mode: 'recreated' }] }, { at: DEC1 + 2 * DAY, changes: [{ from: ['moss'], mode: 'dormant' }] }];
-  const replica = replicaOf([...memberOps(), ...remapOps(remaps)]);
+  const replica = replicaOf(remaps);
   const p = JSON.parse(replica.projection()) as Projection;
   Object.assign(sync, { replica, cached: p });
   const block = (id: string) => html(ProfileLineage, { lineage: lineageOf(p), id, nameOf });
