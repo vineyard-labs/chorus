@@ -1,7 +1,7 @@
 <script lang="ts">
   // Members › Advanced › Remap (IDENTITY §4.7, §4.11; slice I3b): every remap in the order they
   // apply, Reverse and Apply again, and the way into a new one.
-  import { changeLine, names, reverseBatch } from '../remap';
+  import { changeLine, names, reverseBatch, STALE } from '../remap';
   import { ownMembers, type RecordedRemap } from '../remap-input';
   import { dateText, memberNames, spanText } from '../remap-words';
   import { sync, type Projection } from '../sync/client';
@@ -40,10 +40,20 @@
   function ask(r: RecordedRemap) {
     asking = r;
     error = '';
+    shown = asked(r);
     unarchive = r.reversed ? [] : stillArchived(r).filter((id) => !beyondUs(id));
   }
+  /** What the question said: who can be unarchived, and who friends would see again. */
+  const asked = (r: RecordedRemap) => JSON.stringify([r.reversed, stillArchived(r).map((id) => [id, beyondUs(id)])]);
+  let shown = '';
   function confirm() {
     if (!asking) return;
+    const now = remaps.find((r) => r.id === asking!.id) ?? asking;
+    if (asked(now) !== shown) { // another device changed it meanwhile: ask again, with fresh ticks
+      ask(now);
+      error = STALE;
+      return;
+    }
     try {
       const op_ids = Array.from({ length: unarchive.length + 1 }, () => sync.newId());
       sync.createBatch(reverseBatch({ account_id: sync.accountId, remap_id: asking.id, op_ids, unarchive: [...unarchive] }, !asking.reversed));
