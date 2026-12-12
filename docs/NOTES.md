@@ -5079,3 +5079,11 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   with no front sees the two disagree; `tests/access_callers.rs` puts Ash in front for that reason.
 - **Rows for surfaces inside `access/`** are keyed to their `access/` file: the call-site scan only
   tracks `access::read` callers outside `access/`, and its stale check exempts `access/` rows.
+
+## Android remap sheet (I3c, 2026-12-12)
+
+- The system document picker can pause the activity long enough for the sync socket to close.
+  On return the URI arrives before sync is ready. Wait for the pending writes to reach the server
+  before starting the full export. Checking once left an empty document on the emulator.
+- Back can hide a Material sheet before its dismiss callback. On Keep editing, mount the drawer
+  again with the retained step and draft so the selection stays visible.

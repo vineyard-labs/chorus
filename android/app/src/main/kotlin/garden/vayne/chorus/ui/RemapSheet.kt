@@ -16,6 +16,8 @@ import android.app.TimePickerDialog
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.time.Instant
@@ -219,17 +221,31 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
         RemapStep.Export -> exported || (online && !exporting)
         else -> true
     }
-    key(step) {
-        Drawer(::dismiss, "New remap", question, dismissible = !busy, footer = {
+    // Back and a swipe can hide the Material sheet before onDismissRequest. Recreate
+    // it on Keep editing, with the same draft and step.
+    if (!discard) key(step) {
+        val config = LocalConfiguration.current
+        val compact = config.screenWidthDp / LocalDensity.current.fontScale < 285 ||
+            config.screenHeightDp / LocalDensity.current.fontScale < 420
+        val actions: @Composable ColumnScope.() -> Unit = {
             error?.let { FormNote(it, warning = true) }
-            if (step == RemapStep.Export) DrawerButton("Continue without", { go(RemapStep.Confirm) }, ButtonKind.Neutral)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                DrawerButton(if (step == RemapStep.Scope) "Cancel" else "Back", ::back, ButtonKind.Quiet,
-                    enabled = !busy, modifier = Modifier.weight(1f))
-                if (step != RemapStep.Preview || enabled)
-                    DrawerButton(button, ::next, enabled = enabled && !busy, modifier = Modifier.weight(2f))
+            if (step == RemapStep.Export)
+                DrawerButton("Continue without", { go(RemapStep.Confirm) }, ButtonKind.Neutral, enabled = !exporting)
+            val previous = if (step == RemapStep.Scope) "Cancel" else "Back"
+            val showNext = step != RemapStep.Preview || enabled
+            if (compact) {
+                if (showNext) DrawerButton(button, ::next, enabled = enabled && !busy)
+                DrawerButton(previous, ::back, ButtonKind.Quiet, enabled = !busy)
+            } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                DrawerButton(previous, ::back, ButtonKind.Quiet, enabled = !busy, modifier = Modifier.weight(1f))
+                if (showNext) DrawerButton(button, ::next, enabled = enabled && !busy, modifier = Modifier.weight(2f))
             }
-        }) {
+        }
+        // Keep long member lists and large text out of the two-line header.
+        val inlineQuestion = compact || step == RemapStep.Mode
+        Drawer(::dismiss, "New remap", question.takeUnless { inlineQuestion }, dismissible = !busy,
+            footer = if (compact) null else actions) {
+            if (inlineQuestion) RemapText(question, true)
             when (step) {
                 RemapStep.Scope -> {
                     listOf(Triple("partial", "Some members", "One or more members changed."),
@@ -382,6 +398,7 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                     FormNote("You can reverse a remap later.")
                 }
             }
+            if (compact) actions()
         }
     }
     if (discard) Drawer({ discard = false }, "Discard this remap?") {

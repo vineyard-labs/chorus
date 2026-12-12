@@ -4,14 +4,19 @@ import android.content.ContentResolver
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Request
 import org.json.JSONObject
 
 /** D-068. Wait for the server's full export and stream the zip to the chosen document.
  * The short-lived download URL stays here, out of intents, logs and saved UI state. */
 internal suspend fun Chorus.saveRemapExport(owner: String, resolver: ContentResolver, destination: Uri) {
-    check(editorOwner == owner && upToDate.value)
+    // Returning from Android's document picker resumes the activity before the
+    // sync socket has necessarily caught up. Wait for pending local writes.
+    check(withTimeoutOrNull(30_000) { upToDate.first { it } } == true)
+    check(editorOwner == owner)
     val base = checkNotNull(device).base
     val id = authedCall("POST", "/exports", JSONObject().put("kind", "full")).getString("id")
     while (true) {
