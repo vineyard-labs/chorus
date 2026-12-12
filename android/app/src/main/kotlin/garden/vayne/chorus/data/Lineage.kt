@@ -286,6 +286,6 @@ fun Model.authorNames(post: JournalPost): String? = byline(post)?.names(this::me
 fun Model.readFront(entries: List<Entry>, at: Long): List<Entry> = lineage?.let { l -> entries
     .flatMap { e -> (l.subject(e.subjectType, e.subjectId, at)?.ids ?: listOf(e.subjectId)).map { e.copy(subjectId = it) } }
     .distinctBy { it.subjectType to it.subjectId } } ?: entries
-/** One switch subject's name at [at]: "Ember", or "Wren and Ember" for several heirs. */
-fun Model.subjectName(type: String, id: String, at: Long): String? =
-    lineage?.subject(type, id, at)?.names(this::memberName) ?: subject(type, id)?.name
+/** One switch subject's name at [at]: "Ember", or "Wren and Ember" for several heirs. [but]: who not to name again. */
+fun Model.subjectName(type: String, id: String, at: Long, but: Set<Pair<String, String>> = emptySet()): String? =
+    lineage?.subject(type, id, at)?.let { by -> Lineage.andNames(by.ids.filter { type to it !in but }.map(this::memberName)) } ?: subject(type, id)?.name

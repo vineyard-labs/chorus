@@ -220,7 +220,7 @@ class FrontingDisplayTest {
                 Entry("member", "vio", "present", false), Entry("member", "nai", "cocon", false))),
             FrontState("6", 600, listOf(Entry("member", "fox", "front", true))),
         )
-        val lines = FrontStory.lines(states, order, "present", { it }, { _, id, _ -> id.replaceFirstChar(Char::uppercase) })
+        val lines = FrontStory.lines(states, order, "present", { it }, { _, id, _, _ -> id.replaceFirstChar(Char::uppercase) })
         assertEquals(listOf("Ama started fronting", "Fox took over from Ama", "Vio came close", "Nai came close",
             "Ama joined Fox", "Nai moved inward", "Ama left", "Vio left", "Nai left"), lines.map { it.text })
         assertEquals(listOf("front", "front", "present", "present", "front", "cocon", null, null, null), lines.map { it.layerId })
@@ -233,13 +233,29 @@ class FrontingDisplayTest {
             at("4", 400, "ember" to "front", "wren" to "front", "fox" to "front", "pair" to "other"),
             at("5", 500, "fox" to "front", "wren" to "front"), at("6", 600, "ember" to "front", "kit" to "front"))
         val names = mapOf("wren" to "Ember", "ember" to "Ember", "kit" to "Kit", "fox" to "Fox", "pair" to "Wren and Ash")
-        val lines = FrontStory.lines(states, listOf("front", "present"), "present", { it }, { _, id, _ -> names.getValue(id) }) { _, id, _ ->
+        val lines = FrontStory.lines(states, listOf("front", "present"), "present", { it }, { _, id, _, _ -> names.getValue(id) }) { _, id, _ ->
             when (id) { "pair" -> listOf("wren2", "ash"); "wren" -> listOf("ember"); else -> listOf(id) }
         }
         assertEquals(listOf("Ember started fronting" to true, "Ember started fronting" to true, "Kit came close" to true,
             "Ember started fronting" to true, "Kit moved outward" to false, "Fox joined Ember" to true, "Wren and Ash are other" to true, "Kit left" to false,
             "Wren and Ash left" to false, // and not Ember, who is still here as Wren was recorded
             "Ember took over from Fox" to true, "Kit took over from Fox" to true), lines.map { it.text to it.came })
+    }
+
+    /** Web's cases (fronting-display.test.ts), one for one. */
+    @Test fun theStoryNamesOnlyWhoCameOrWentWhenASharedLineageReadsAsTwo() {
+        // Wren and Ember share a lineage, past both: what Wren did before it reads as both of them
+        val reads = { _: String, id: String, _: Long -> if (id == "wren") listOf("wren", "ember") else listOf(id) }
+        fun told(vararg fronts: List<String>) = FrontStory.lines(
+            fronts.mapIndexed { i, ids -> FrontState("$i", i.toLong(), ids.map { Entry("member", it, "front", false) }) },
+            listOf("front"), "front", { it }, { t, id, at, but ->
+                reads(t, id, at).filter { t to it !in but }.joinToString(" and ") { it.replaceFirstChar(Char::uppercase) }
+            }, reads).map { it.text }
+        assertEquals(listOf("Wren and Ember started fronting", "Ember took over from Wren"), told(listOf("wren"), listOf("ember")))
+        assertEquals(listOf("Wren and Ember started fronting", "Ember joined Wren"), told(listOf("wren"), listOf("wren", "ember")))
+        assertEquals(listOf("Ember started fronting", "Wren joined Ember"), told(listOf("ember"), listOf("ember", "wren")))
+        assertEquals(listOf("Wren and Ember started fronting", "Ember started fronting", "Wren left"), told(listOf("wren", "ember"), listOf("ember")))
+        assertEquals(listOf("Wren and Ember started fronting", "Fox took over from Wren and Ember"), told(listOf("wren"), listOf("fox")))
     }
 
     @Test fun leavingTheFrontGivesUpPrimaryAndAnEmptyFrontGainsOne() {

@@ -201,7 +201,7 @@ class LineageTest {
         fun switch(at: Long, vararg ids: String) = FrontState("$at", at, ids.map { Entry("member", it, "front", false) })
         val m = model(remap("recreated", wren, ember, at = NOW - 3 * HOUR))
         fun lines(m: Model) = FrontStory.lines(listOf(switch(NOW - 5 * HOUR, wren), switch(NOW - 2 * HOUR, moss), switch(NOW - HOUR, wren), switch(NOW, ember)),
-            listOf("front"), "front", { it }, { t, id, at -> m.subjectName(t, id, at) ?: "Someone" }) { t, id, at -> m.lineage?.subject(t, id, at)?.ids ?: listOf(id) }
+            listOf("front"), "front", { it }, { t, id, at, but -> m.subjectName(t, id, at, but) ?: "Someone" }) { t, id, at -> m.lineage?.subject(t, id, at)?.ids ?: listOf(id) }
         assertEquals(listOf("Ember started fronting" to "recorded as Wren", "Moss took over from Ember" to null, "Ember took over from Moss" to "recorded as Wren$late",
             "Ember started fronting" to null), lines(m).map { it.text to m.lineage!!.subject("member", it.subjectId, it.at)?.note(m::memberName) })
         assertEquals("Wren started fronting", lines(model()).first().text)

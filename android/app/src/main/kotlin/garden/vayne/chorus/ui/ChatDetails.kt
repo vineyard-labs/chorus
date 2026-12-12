@@ -46,6 +46,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import garden.vayne.chorus.data.marksRead
+import garden.vayne.chorus.data.asRead
 import garden.vayne.chorus.data.*
 import garden.vayne.chorus.data.authorIds
 import garden.vayne.chorus.designsystem.LocalChorusPalette
@@ -223,11 +225,13 @@ internal fun ChatInfoPane(chorus: Chorus, channel: ChatChannel, space: ChatSpace
             }
             else -> Column(Modifier.padding(16.dp)) {
                 if (space.kind == "internal" && !model.isPerson) {
-                    val marks = model.readMarks[channel.id].orEmpty()
+                    val marks = model.marksRead(channel.id)
+                    // whoever a message reads as wrote it: their own are never unread to them
+                    val read = remember(messages, model.lineage) { model.asRead(messages) }
                     for (member in members) {
                         val entry = presence.firstOrNull { it.subjectType == "member" && it.subjectId == member.id }
                         // what each member hasn't read here yet (F5.26): "caught up", or "12 unread"
-                        val unread = ReadTracking.unread(messages, marks, member.id)
+                        val unread = ReadTracking.unread(read, marks, member.id)
                         Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                             ChatAvatar(member, 36.dp)
                             Column(Modifier.weight(1f)) {

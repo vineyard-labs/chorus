@@ -123,6 +123,17 @@ class LineageScreensTest {
         assertEquals(Ticks.READ, tick(m.lineage!!.marks(marks + ReadMark(moss, BEFORE, "a"))))
     }
 
+    @Test fun aMessageThatReadsAsThemIsNotUnreadToThem() {
+        val list = listOf(message("a", wren, BEFORE))
+        fun unread(m: Model, id: String) = ReadTracking.unread(m.asRead(list), emptyList(), id)
+        assertEquals(1, unread(model(), ember))
+        val m = model(remap("recreated", wren, ember))
+        assertEquals(listOf(0, 1), listOf(unread(m, ember), unread(m, moss)))
+        val both = model(remap("shared", wren, ember, past = "both"))
+        assertEquals("Wren and Ember", both.subjectName("member", wren, BEFORE))
+        assertEquals("Wren", both.subjectName("member", wren, BEFORE, setOf("member" to ember)))
+    }
+
     @Test fun aScreenReaderSaysAMentionsReadingAfterTheName() {
         fun text(reads: String?) = androidx.compose.ui.text.buildAnnotatedString {
             append("hi @Wren, tea?")

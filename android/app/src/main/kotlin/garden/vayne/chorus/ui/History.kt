@@ -118,7 +118,7 @@ fun History(chorus: Chorus, model: Model, initialFront: String? = null, openRevi
     val layerOf = { id: String -> scene.all.firstOrNull { it.id == id } }
     // entries keep who was switched; each is read as whoever it belongs to at its own time (IDENTITY §4.2)
     val lineage = model.lineage
-    val name = { t: String, id: String, at: Long -> model.subjectName(t, id, at) ?: "Someone" }
+    val name = { t: String, id: String, at: Long, but: Set<Pair<String, String>> -> model.subjectName(t, id, at, but) ?: "Someone" }
     // only a line that brings someone in can come from a device the remap had not reached
     fun noteOf(line: StoryLine): Byline? = lineage?.subject(line.subjectType, line.subjectId, line.at)?.let { if (line.came) it else it.copy(late = false) }
     fun noteOf(row: SwitchRow): Byline? {
