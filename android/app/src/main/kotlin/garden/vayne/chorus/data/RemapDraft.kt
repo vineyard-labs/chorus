@@ -73,11 +73,14 @@ internal data class RemapDraft(
             archive = emptyMap(), groups = emptySet(), swapped = false, split = emptySet(), trash = emptySet())
     }
 
-    fun name(model: Model, id: String) = newNames[id] ?: model.member(id)?.shownName ?: id
+    fun name(model: Model, id: String) = newNames[id] ?: model.member(id)?.shownName ?: "Someone"
     fun names(model: Model, ids: List<String>) = namesOf(ids.map { name(model, it) })
     fun inside(model: Model) = Subsystems.including(model, listOfNotNull(root).filter { it in model.ownMemberIds }, model.ownMemberIds).drop(1)
     fun missing(model: Model) = if (scope != "full") emptyList() else
         model.ownActive.map { it.id } - changes.flatMap { it.from + it.to }.toSet()
+
+    /** Without the group ticks this preview no longer offers: the dates can change after a tick. */
+    fun offeredBy(preview: RemapPreview) = copy(groups = groups.filterTo(LinkedHashSet()) { it in preview.groupGains })
 
     fun problem(model: Model): String? {
         if (scope == "local" && (root == null || root !in model.ownMemberIds || Subsystems.groupOf(model, root) == null)) return "Pick a subsystem."

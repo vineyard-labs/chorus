@@ -16,28 +16,36 @@ import org.json.JSONObject
 /** D-068. Wait for the server's full export and stream the zip to the chosen document.
  * The short-lived download URL stays here, out of intents, logs and saved UI state. */
 internal suspend fun Chorus.saveRemapExport(owner: String, resolver: ContentResolver, destination: Uri) {
-    // CreateDocument returns a newly allocated URI, never a pre-existing backup.
-    // A failed or cancelled transfer must not leave a plausible-looking zip behind.
-    withNewExportDocument(
+    // The picker can also return an existing file ("Overwrite?"), perhaps an older good backup.
+    // An unknown size counts as existing.
+    val existing = withContext(Dispatchers.IO) {
+        runCatching { resolver.openFileDescriptor(destination, "r")?.use { it.statSize } }.getOrNull() != 0L
+    }
+    withExportDocument(existing,
         remove = {
             val deleted = runCatching { DocumentsContract.deleteDocument(resolver, destination) }.getOrDefault(false)
             if (!deleted) runCatching { resolver.delete(destination, null, null) }
         },
-        write = { writeRemapExport(owner, resolver, destination) },
+        write = { began -> writeRemapExport(owner, resolver, destination, began) },
     )
 }
 
-internal suspend fun withNewExportDocument(remove: () -> Unit, write: suspend () -> Unit) {
+/** A failed or cancelled transfer must not leave a plausible-looking zip behind, and must not
+ * delete a file that was there before and is still whole: `began` is called right before the
+ * first change to the document. */
+internal suspend fun withExportDocument(existing: Boolean, remove: () -> Unit, write: suspend (began: () -> Unit) -> Unit) {
+    var ours = !existing
     var complete = false
     try {
-        write()
+        write { ours = true }
         complete = true
     } finally {
-        if (!complete) withContext(NonCancellable + Dispatchers.IO) { remove() }
+        if (!complete && ours) withContext(NonCancellable + Dispatchers.IO) { remove() }
     }
 }
 
-private suspend fun Chorus.writeRemapExport(owner: String, resolver: ContentResolver, destination: Uri) {
+private suspend fun Chorus.writeRemapExport(owner: String, resolver: ContentResolver, destination: Uri,
+    began: () -> Unit) {
     // Returning from Android's document picker resumes the activity before the
     // sync socket has necessarily caught up. Wait for pending local writes.
     check(withTimeoutOrNull(30_000) { upToDate.first { it } } == true)
@@ -56,6 +64,7 @@ private suspend fun Chorus.writeRemapExport(owner: String, resolver: ContentReso
                     Api.http.newCall(Request.Builder().url(base + path).build()).execute().use { response ->
                         check(response.isSuccessful && editorOwner == owner)
                         val body = checkNotNull(response.body)
+                        began()
                         val copied = checkNotNull(resolver.openOutputStream(destination, "wt")).use { output ->
                             val input = body.byteStream()
                             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)

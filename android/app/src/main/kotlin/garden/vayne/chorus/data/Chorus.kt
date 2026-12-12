@@ -271,7 +271,8 @@ class Chorus private constructor(private val ctx: Context) {
         val account = checkNotNull(device).accountId
         val r = checkNotNull(replica)
         val lineage = JSONObject(r.remaps(account))
-        if (!includeHistory) return@withContext RemapContext(account, lineage)
+        if (!includeHistory) return@withContext RemapContext(account, lineage,
+            goneNames = projectionCache?.let { goneNames(it, account) }.orEmpty())
         val histories = if (_model.value.namedFronts == null) emptyMap() else {
             val own = JSONObject(r.frontSystemHistory(account))
             own.getJSONObject("histories").keys().asSequence().associateWith { front ->

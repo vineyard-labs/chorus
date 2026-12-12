@@ -69,11 +69,14 @@ internal fun RemapSheet(chorus: Chorus, model: Model, close: () -> Unit) {
     var creating by remember { mutableStateOf(session.owner == owner && session.draft != null) }
     var reversing by remember { mutableStateOf<JSONObject?>(null) }
     var history by remember { mutableStateOf<List<JSONObject>?>(null) }
+    var gone by remember { mutableStateOf(emptyMap<String, String>()) }
     var note by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(model, creating, reversing) {
         if (!creating && reversing == null) try {
-            history = chorus.remapContext().history
+            val context = chorus.remapContext()
+            gone = context.goneNames
+            history = context.history
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { error = "Nothing was changed. ${e.message}" }
     }
@@ -89,7 +92,7 @@ internal fun RemapSheet(chorus: Chorus, model: Model, close: () -> Unit) {
         ReverseRemap(chorus, owner, model, row) { reversing = null }
         return
     }
-    fun name(id: String) = model.member(id)?.shownName ?: id
+    fun name(id: String) = model.member(id)?.shownName ?: gone[id] ?: "Someone"
     Drawer(close, "Remap", footer = { DrawerButton("New remap", { session.forgetDraft(); creating = true }) }) {
         RemapText("Record when members change: who went dormant, who was created again, who took over. Nothing already written is changed.")
         note?.let { FormNote(it) }

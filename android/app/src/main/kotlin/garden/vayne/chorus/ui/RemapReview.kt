@@ -51,7 +51,7 @@ internal fun LazyListScope.remapReview(model: Model, d: RemapDraft, p: RemapPrev
     val losses = chatRows("losses").groupBy { it.getString("member") }
     val joins = chatRows("gains")
     if (joins.isNotEmpty()) heading("Chats they join")
-    remapRows(chatGains(joins).entries.toList()) { (id, rows) ->
+    remapRows(chatGains(joins).entries.toList(), { "joins:${it.key}" }) { (id, rows) ->
         RemapText("${name(id)} will see:", true)
         var all by rememberSaveable(id) { mutableStateOf(false) }
         val short = rows.size > 6 && !all
@@ -167,7 +167,7 @@ internal fun LazyListScope.remapReview(model: Model, d: RemapDraft, p: RemapPrev
         }
     }
     item { FormNote("Friends keep seeing the names as they were recorded.") }
-    item { MoreRemap { OtherChanges(model, d, p, ::chat, update) } }
+    item(key = "more") { MoreRemap { OtherChanges(model, d, p, ::chat, update) } }
 }
 
 @Composable

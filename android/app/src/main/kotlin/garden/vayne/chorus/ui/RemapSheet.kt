@@ -131,12 +131,15 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
         val source = chorus.remapContext(includeHistory = true)
         return withContext(Dispatchers.Default) { source.preview(snapshot, d, System.currentTimeMillis()) }
     }
+    // a rotation just after the save brings the draft back; its remap must not be sent twice
+    suspend fun alreadySaved() = chorus.remapContext().history.any { it.getString("id") == draft.id }
     LaunchedEffect(step, draft, retry) {
         if (step != RemapStep.Preview) return@LaunchedEffect
         val request = draft
         reviewedDraft = null
         failed = null
         try {
+            if (alreadySaved()) return@LaunchedEffect close(RECORDED)
             val checked = checkPreview(request, model)
             if (draft == request) {
                 preview = checked
@@ -152,17 +155,19 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
         scope.launch {
             try {
                 val connected = online
-                val current = chorus.model.value
-                val problem = draft.problem(current)
                 val reviewed = checkNotNull(preview)
-                val fresh = checkPreview(draft, current)
-                if (problem != null || !fresh.settled || !fresh.sameAs(reviewed, draft)) {
-                    go(RemapStep.Preview)
-                    error = RemapDraft.CHANGED
-                } else {
-                    chorus.saveRemap(owner, current) { next -> draft.batch(current, fresh, next) }
-                    close(if (connected) "Remap recorded." else "Remap recorded on this device. Your other devices get it when you're online.")
+                if (alreadySaved()) return@launch close(RECORDED)
+                // A message arriving meanwhile changes the model but not the answer: look again
+                // and go back only when the answer differs, or the model never holds still.
+                for (left in 3 downTo 0) {
+                    val current = chorus.model.value
+                    val fresh = checkPreview(draft, current)
+                    check(draft.problem(current) == null && fresh.settled && fresh.sameAs(reviewed, draft)) { RemapDraft.CHANGED }
+                    if (left > 0 && current !== chorus.model.value) continue
+                    chorus.saveRemap(owner, current) { next -> draft.offeredBy(fresh).batch(current, fresh, next) }
+                    break
                 }
+                close(if (connected) RECORDED else "Remap recorded on this device. Your other devices get it when you're online.")
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (e.message == RemapDraft.CHANGED) {
@@ -186,6 +191,8 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
             RemapStep.When -> {
                 if (now) draft = draft.copy(start = System.currentTimeMillis())
                 val problem = draft.problem(model)
+                // what to do with later switches was answered for the old date
+                draft = draft.copy(trash = emptySet())
                 if (problem == null) go(RemapStep.Preview) else error = problem
             }
             RemapStep.Preview -> go(RemapStep.Export)
@@ -237,6 +244,9 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
             config.screenHeightDp / LocalDensity.current.fontScale < 420
         val actions: @Composable ColumnScope.() -> Unit = {
             error?.let { FormNote(it, warning = true) }
+            // down here, so an answer does not push the rows under the finger
+            if (step == RemapStep.Preview && preview != null && failed == null && reviewedDraft != draft)
+                FormNote("Working out what changes…")
             if (step == RemapStep.Export)
                 DrawerButton("Continue without", { go(RemapStep.Confirm) }, ButtonKind.Neutral, enabled = !exporting)
             val previous = if (step == RemapStep.Scope) "Cancel" else "Back"
@@ -395,10 +405,7 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                                 FormNote(failed.orEmpty())
                             }
                             p == null -> item { FormNote("Working out what changes…") }
-                            else -> {
-                                if (reviewedDraft != draft) item { FormNote("Working out what changes…") }
-                                remapReview(model, draft, p) { draft = it }
-                            }
+                            else -> remapReview(model, draft, p) { draft = it }
                         }
                     }
                     RemapStep.Export -> block {
@@ -431,6 +438,8 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
     }
 }
 
+private const val RECORDED = "Remap recorded."
+
 private fun List<String>.toggle(id: String) = if (id in this) this - id else this + id
 
 @Composable
@@ -445,8 +454,9 @@ internal fun LazyListScope.block(content: @Composable ColumnScope.() -> Unit) {
     item { Column(verticalArrangement = Arrangement.spacedBy(10.dp), content = content) }
 }
 
-internal fun <T> LazyListScope.remapRows(rows: List<T>, content: @Composable (T) -> Unit) {
-    items(rows) { row -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { content(row) } }
+/** Rows that hold state (a "Show all") need a key: rows above them come and go with the answers. */
+internal fun <T> LazyListScope.remapRows(rows: List<T>, key: ((T) -> Any)? = null, content: @Composable (T) -> Unit) {
+    items(rows, key) { row -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { content(row) } }
 }
 
 private class MemberFilter {

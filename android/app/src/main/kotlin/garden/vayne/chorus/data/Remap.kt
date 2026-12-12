@@ -21,7 +21,9 @@ internal data class RemapOp(val id: String, val kind: String, val entity: String
 internal data class CountedSwitch(val id: String, val front: String?, val at: Long)
 
 internal class RemapContext(val account: String, val lineage: JSONObject,
-    val histories: Map<String, List<SwitchRow>> = emptyMap(), val extra: JSONObject = JSONObject()) {
+    val histories: Map<String, List<SwitchRow>> = emptyMap(), val extra: JSONObject = JSONObject(),
+    /** names of our deleted members: a remap still says who it was about */
+    val goneNames: Map<String, String> = emptyMap()) {
     val history = lineage.rowsOf("remaps")
 
     internal fun memberConfig(model: Model): JSONObject {
@@ -115,6 +117,8 @@ internal class RemapPreview(val result: JSONObject, private val switches: Map<St
     val created = result.rowsOf("members").flatMap { it.idsOf("create") }.distinct()
     val archived = archives.filter { ticks[it.getString("member")] ?: it.getBoolean("ticked") }.map { it.getString("member") }.distinct()
     val past = result.rowsOf("past_switches")
+    val groupGains = result.rowsOf("gains").filter { it.getString("what") == "group" }
+        .mapTo(LinkedHashSet()) { it.getString("id") to it.getString("heir") }
 
     fun sameAs(other: RemapPreview, draft: RemapDraft) = result.toString() == other.result.toString() &&
         countedSwitches(draft.trash) == other.countedSwitches(draft.trash)
@@ -129,6 +133,14 @@ internal class RemapPreview(val result: JSONObject, private val switches: Map<St
             }
         }.distinctBy { it.id }.sortedWith(compareBy({ it.at }, { it.id }))
 }
+
+internal fun goneNames(projection: JSONObject, account: String): Map<String, String> =
+    Model.rows(projection, "member").filter { (_, f) -> !f.isNull("deleted_at") &&
+        ownMember(f.optString("created_by_account_id").takeUnless { f.isNull("created_by_account_id") || it.isEmpty() }, account)
+    }.mapNotNull { (id, f) ->
+        listOf("display_name", "name").firstNotNullOfOrNull { k -> f.optString(k).takeUnless { f.isNull(k) || it.isBlank() } }
+            ?.let { id to it }
+    }.toMap()
 
 /** Rows deliberately absent from the ordinary active directory still matter to identity.
  * Copy just their preview fields while on the projection's dispatcher. */

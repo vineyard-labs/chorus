@@ -241,13 +241,39 @@ class RemapTest {
     @Test fun incompleteExportDocumentsAreRemovedEvenOnCancellation() = runBlocking {
         var removals = 0
         val copy = launch(start = CoroutineStart.UNDISPATCHED) {
-            withNewExportDocument({ removals++ }) { awaitCancellation() }
+            withExportDocument(false, { removals++ }) { awaitCancellation() }
         }
         copy.cancelAndJoin()
         assertEquals(1, removals)
-        assertTrue(runCatching { withNewExportDocument({ removals++ }) { error("short write") } }.isFailure)
+        assertTrue(runCatching { withExportDocument(false, { removals++ }) { error("short write") } }.isFailure)
         assertEquals(2, removals)
-        withNewExportDocument({ removals++ }) { }
+        withExportDocument(false, { removals++ }) { }
         assertEquals(2, removals)
+        // "Overwrite?" picked an older backup: it stays unless this export had begun to write it
+        assertTrue(runCatching { withExportDocument(true, { removals++ }) { error("offline") } }.isFailure)
+        assertEquals(2, removals)
+        assertTrue(runCatching { withExportDocument(true, { removals++ }) { began -> began(); error("short write") } }.isFailure)
+        assertEquals(3, removals)
+    }
+
+    @Test fun groupTicksTheLastPreviewNoLongerOffersAreNotWritten() {
+        val members = listOf("wren", "ember").map { Member(it, it, null, null, "", emptyList(), null, false) }
+        val model = Model(members, emptyList(), emptyMap(), emptyList(), null, emptyList())
+        val draft = RemapDraft("r", changes = listOf(RemapChange("c", listOf("wren"), ChangeMode.replaced, listOf("ember"))),
+            start = 1, groups = setOf("crew" to "ember", "old" to "ember"))
+        val result = JSONObject().put("gains", JSONArray().put(JSONObject().put("what", "group").put("id", "crew").put("heir", "ember")))
+        var n = 0
+        val preview = RemapPreview(result, emptyMap())
+        val ops = draft.offeredBy(preview).batch(model, preview) { "op${n++}" }
+        assertEquals(listOf("crew"), ops.filter { it.kind == "group.add_member" }.map { it.entity })
+    }
+
+    @Test fun aDeletedMemberKeepsTheirNameInTheRemapList() {
+        fun row(name: String, deleted: Boolean, by: String = "us") = JSONObject().put("exists", true).put("fields", JSONObject()
+            .put("name", name).put("deleted_at", if (deleted) 5 else JSONObject.NULL).put("created_by_account_id", by))
+        val p = JSONObject().put("rows", JSONObject().put("member", JSONObject()
+            .put("a", row("Wren", true)).put("b", row("Ash", false))
+            .put("c", row("Friend", true, "them"))))
+        assertEquals(mapOf("a" to "Wren"), goneNames(p, "us"))
     }
 }
