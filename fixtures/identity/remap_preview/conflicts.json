@@ -297,6 +297,7 @@
             "create": []
           }
         ],
+        "swapped": [],
         "gains": [
           {
             "heir": "moss",
@@ -681,6 +682,7 @@
             "create": []
           }
         ],
+        "swapped": [],
         "gains": [],
         "losses": [],
         "dangling": [],

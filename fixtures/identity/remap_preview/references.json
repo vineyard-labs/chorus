@@ -242,6 +242,7 @@
             ]
           }
         ],
+        "swapped": [],
         "gains": [
           {
             "heir": "sol2",
@@ -483,6 +484,7 @@
             "create": []
           }
         ],
+        "swapped": [],
         "gains": [],
         "losses": [
           {

@@ -1,9 +1,9 @@
 {
-  "description": "§4.2 swaps in the preview: A→B with B→A in one remap. Neither member is archived (each stays as the other's heir) and nothing converges.",
+  "description": "§4.2 swaps in the preview: A→B with B→A in one remap. D-525 (owner: \"Ask each time\"): `swapped` names both members so the sheet can ask; by default neither is archived (each goes on as the other's heir), and `archive_swapped` makes them archives like any other (§4.11's tick rule). Nothing converges.",
   "cases": [
     {
-      "name": "wren and ember swap",
-      "why": "§4.2 swaps (a permutation, applied once); §4.6 members: a from-member that is also a heir of the remap keeps its member",
+      "name": "wren and ember swap; by default neither is archived",
+      "why": "§4.2 swaps (a permutation, applied once); D-525: swapped lists both, kept by default",
       "call": "remap_preview",
       "input": {
         "config": {
@@ -266,6 +266,391 @@
             "archive": [],
             "create": []
           }
+        ],
+        "swapped": [
+          "ember",
+          "wren"
+        ],
+        "gains": [
+          {
+            "heir": "ember",
+            "what": "chat",
+            "id": "c-wren",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "private_chat",
+            "id": "c-dm",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "relation",
+            "id": "r-pal",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "list",
+            "id": "list-fav",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "sticky",
+            "id": "autoproxy:c-dm",
+            "via": "wren"
+          },
+          {
+            "heir": "ember",
+            "what": "notify_rule",
+            "id": "wren",
+            "via": "wren",
+            "count": 2
+          }
+        ],
+        "losses": [
+          {
+            "member": "wren",
+            "what": "chat",
+            "id": "c-wren"
+          },
+          {
+            "member": "wren",
+            "what": "private_chat",
+            "id": "c-dm"
+          },
+          {
+            "member": "wren",
+            "what": "relation",
+            "id": "r-pal"
+          },
+          {
+            "member": "wren",
+            "what": "list",
+            "id": "list-fav"
+          },
+          {
+            "member": "wren",
+            "what": "sticky",
+            "id": "autoproxy:c-dm"
+          }
+        ],
+        "dangling": [],
+        "converging": [],
+        "handles": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "handles": [
+              "wren"
+            ],
+            "choice": "keep"
+          }
+        ],
+        "conflicts": [],
+        "bounded": null,
+        "fronting": [
+          "wren"
+        ],
+        "past_switches": [
+          {
+            "entry": "e1",
+            "member": "wren",
+            "heirs": [
+              "ember"
+            ],
+            "count": 1,
+            "first": 250,
+            "last": 250
+          }
+        ],
+        "export_first": true
+      }
+    },
+    {
+      "name": "the same swap when the sheet answers archive",
+      "why": "D-525: archive_swapped makes both archives; §4.11 wren (friends can see her) is unticked, ember (only us) ticked",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai"
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": true,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false,
+              "effects": {
+                "see": "both"
+              }
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            }
+          ]
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {
+          "c-wren": {
+            "id": "c-wren",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "wren"
+            ]
+          },
+          "c-dm": {
+            "id": "c-dm",
+            "kind": "member_dm",
+            "space": "dm",
+            "listed": [
+              "wren",
+              "kai"
+            ]
+          },
+          "c-moss": {
+            "id": "c-moss",
+            "kind": "member_dm",
+            "space": "internal",
+            "listed": [
+              "moss"
+            ]
+          },
+          "c-open": {
+            "id": "c-open",
+            "kind": "text",
+            "space": "internal"
+          }
+        },
+        "inputs": {
+          "lists": {
+            "list-fav": [
+              "wren",
+              "moss"
+            ]
+          },
+          "sticky": {
+            "autoproxy:c-dm": [
+              "wren"
+            ]
+          },
+          "notify_rules": {
+            "wren": 2
+          },
+          "handles": {
+            "wren": [
+              "wren"
+            ]
+          },
+          "switches": {
+            "wren": [
+              50,
+              150,
+              250
+            ]
+          },
+          "polls": {
+            "wren": 1,
+            "ember": 2
+          },
+          "reactions": {
+            "wren": 3,
+            "ember": 1
+          },
+          "archive_swapped": true
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "partial",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "wren"
+              ],
+              "to": [
+                "ember"
+              ],
+              "mode": "replaced",
+              "past": "heirs",
+              "counts": "merged",
+              "handles": "keep"
+            },
+            {
+              "id": "e2",
+              "from": [
+                "ember"
+              ],
+              "to": [
+                "wren"
+              ],
+              "mode": "replaced",
+              "past": "heirs",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "wren"
+            ],
+            "to": [
+              "ember"
+            ],
+            "mode": "replaced",
+            "past": "heirs",
+            "past_default": "heirs",
+            "archive": [
+              {
+                "member": "wren",
+                "ticked": false,
+                "beyond_us": true
+              }
+            ],
+            "create": []
+          },
+          {
+            "entry": "e2",
+            "from": [
+              "ember"
+            ],
+            "to": [
+              "wren"
+            ],
+            "mode": "replaced",
+            "past": "heirs",
+            "past_default": "heirs",
+            "archive": [
+              {
+                "member": "ember",
+                "ticked": true,
+                "beyond_us": false
+              }
+            ],
+            "create": []
+          }
+        ],
+        "swapped": [
+          "ember",
+          "wren"
         ],
         "gains": [
           {

@@ -50,6 +50,8 @@ pub struct Inputs {
     pub polls: BTreeMap<String, u32>,
     /// A member's active reactions.
     pub reactions: BTreeMap<String, u32>,
+    /// D-525: the sheet's answer to "Archive the swapped members?" (default no, keep them).
+    pub archive_swapped: bool,
 }
 
 /// §4.6, step 1's subset plus `past_switches` (§4.11).
@@ -58,6 +60,10 @@ pub struct Preview {
     pub settled: bool,
     pub rounds: Vec<Round>,
     pub members: Vec<MemberChange>,
+    /// D-525: the `from` members that are also a `to` of this remap (a swap), sorted. Each goes on
+    /// as the other's heir, so it is not archived unless `Inputs::archive_swapped`; the sheet asks
+    /// when this is not empty.
+    pub swapped: Vec<String>,
     pub gains: Vec<Gain>,
     pub losses: Vec<Loss>,
     pub dangling: Vec<Dangling>,
@@ -266,11 +272,17 @@ fn is_contains(cfg: &Config, type_id: &str) -> bool {
     type_id == CONTAINS_RELTYPE || type_id == super::contains_type_id(&cfg.account_id)
 }
 
-fn member_changes(cfg: &Config, remap: &Remap) -> Vec<MemberChange> {
+/// D-525: the `from` members that are also a `to` of the same remap (A → B with B → A), sorted.
+fn swapped(remap: &Remap) -> BTreeSet<&String> {
+    let to: BTreeSet<&String> = sort::set(remap.entries.iter().flat_map(|e| &e.to));
+    sort::set(remap.entries.iter().flat_map(|e| &e.from).filter(|x| to.contains(x)))
+}
+
+fn member_changes(cfg: &Config, remap: &Remap, archive_swapped: bool) -> Vec<MemberChange> {
     let mut created: BTreeSet<&str> = BTreeSet::new();
-    // A `from` member that is also a heir of this remap (a swap, A → B with B → A) goes on as that
-    // heir, so it is never archived.
-    let heirs: BTreeSet<&String> = sort::set(remap.entries.iter().flat_map(|e| &e.to));
+    // A swapped member goes on as the other's heir, so it is kept unless the sheet's answer is to
+    // archive it (D-525); then it is an archive like any other (§4.11's tick rule).
+    let kept: BTreeSet<&String> = if archive_swapped { BTreeSet::new() } else { swapped(remap) };
     remap
         .entries
         .iter()
@@ -279,7 +291,7 @@ fn member_changes(cfg: &Config, remap: &Remap) -> Vec<MemberChange> {
                 RemapMode::Dormant | RemapMode::Replaced | RemapMode::Ended => e
                     .from
                     .iter()
-                    .filter(|x| !heirs.contains(x))
+                    .filter(|x| !kept.contains(x))
                     .filter_map(|x| cfg.members.get(x))
                     .filter(|m| m.active())
                     .map(|m| {
@@ -423,7 +435,7 @@ fn round<T>(stage: u8, s: &Settle<T>) -> Round {
 /// the future still shows what it will change.
 pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, remap: &Remap) -> Preview {
     let at = m.at.max(remap.effective_at);
-    let members = member_changes(cfg, remap);
+    let members = member_changes(cfg, remap, inputs.archive_swapped);
     let after = with_remap(cfg, remap, &members);
     let mut diff = Diff {
         remap: &remap.id,
@@ -601,6 +613,7 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
         bounded: bounded(&after.lineage, remap, inputs),
         past_switches: past_switches(&after.lineage, remap, inputs),
         members,
+        swapped: swapped(remap).into_iter().cloned().collect(),
         gains,
         losses,
         dangling,

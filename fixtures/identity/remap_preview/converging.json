@@ -266,6 +266,7 @@
             "create": []
           }
         ],
+        "swapped": [],
         "gains": [],
         "losses": [],
         "dangling": [],
@@ -542,6 +543,7 @@
             "create": []
           }
         ],
+        "swapped": [],
         "gains": [
           {
             "heir": "ember",

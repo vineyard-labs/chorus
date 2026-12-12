@@ -246,6 +246,7 @@
             "create": []
           }
         ],
+        "swapped": [],
         "gains": [
           {
             "heir": "ember",
@@ -596,6 +597,7 @@
             "create": []
           }
         ],
+        "swapped": [],
         "gains": [],
         "losses": [],
         "dangling": [],
@@ -871,6 +873,7 @@
             ]
           }
         ],
+        "swapped": [],
         "gains": [
           {
             "heir": "wren2",
@@ -1208,6 +1211,7 @@
             "create": []
           }
         ],
+        "swapped": [],
         "gains": [
           {
             "heir": "ember",
@@ -1527,6 +1531,7 @@
             "create": []
           }
         ],
+        "swapped": [],
         "gains": [],
         "losses": [],
         "dangling": [],
@@ -1802,6 +1807,7 @@
             "create": []
           }
         ],
+        "swapped": [],
         "gains": [],
         "losses": [
           {

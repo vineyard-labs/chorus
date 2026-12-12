@@ -42,7 +42,7 @@ A case with `call` is JSON in, JSON out through the `chorus_core::api` function 
 - `lineage_resolve_many`: `{rows, items: [{id, written_at?}], at, reading}` → one answer per item.
   `written_at` is optional and defaults to 0, a record from before every remap (`Current` ignores it).
 - `remap_preview`: `{config, at, presence, chats, inputs, remap}` → the preview
-  (`identity::remap::Preview`): `settled`, `rounds`, `members`, `gains`, `losses`, `dangling`,
+  (`identity::remap::Preview`): `settled`, `rounds`, `members`, `swapped`, `gains`, `losses`, `dangling`,
   `converging`, `handles`, `conflicts`, `bounded`, `fronting`, `past_switches`, `export_first`.
   Every key is always present (`bounded` is null without `until_at`); `gains` are sorted by
   (`what`, `id`, `heir`, `via`) and `losses` by (`what`, `id`, `member`), with `what` in the order
