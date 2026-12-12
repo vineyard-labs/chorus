@@ -342,24 +342,19 @@ fn with_remap(cfg: &Config, remap: &Remap, changes: &[MemberChange]) -> Config {
 }
 
 /// Every id `ids` reads as now (§4.2 `Current`), first positions kept, each with the id it came
-/// through: the `from` of this remap's last step, else the recorded id.
+/// through: the `from` of this remap's step on that heir's own path, else the recorded id.
 fn reach(l: &Lineage, remap: &str, ids: &[String], at: i64) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for id in ids {
-        let heirs = lineage::resolve(l, id, 0, at, Reading::Current);
-        let via = heirs
-            .why
-            .iter()
-            .rev()
-            .find_map(|w| match w {
-                Reason::Lineage { remap: r, from, .. } if r == remap => Some(from.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| id.clone());
-        for heir in heirs.ids {
-            if !out.iter().any(|(h, _)| *h == heir) {
-                out.push((heir, via.clone()));
+        for (heir, path) in lineage::paths(l, id, 0, at, Reading::Current) {
+            if out.iter().any(|(h, _)| *h == heir) {
+                continue;
             }
+            let via = path.into_iter().find_map(|w| match w {
+                Reason::Lineage { remap: r, from, .. } if r == remap => Some(from),
+                _ => None,
+            });
+            out.push((heir, via.unwrap_or_else(|| id.clone())));
         }
     }
     out

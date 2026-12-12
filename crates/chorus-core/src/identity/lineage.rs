@@ -170,42 +170,65 @@ pub(crate) fn heirs(e: &RemapEntry, x: &str) -> Vec<String> {
 
 /// §4.2: fold the applicable remaps in their total order, one substitution step each.
 pub fn resolve(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Reading) -> Heirs {
+    // No remap is every account today, and stage 3 asks this for each member of each group.
+    if l.remaps.is_empty() {
+        return Heirs::identity(id);
+    }
+    let (paths, why) = fold(l, id, written_at, at, reading);
+    let ids: Vec<String> = paths.into_iter().map(|(x, _)| x).collect();
+    let ended = ids.is_empty();
+    let recorded_as = (ids != [id.to_string()]).then(|| id.to_string());
+    Heirs { ids, recorded_as, ended, why }
+}
+
+/// Each heir of `resolve` (same ids, same order) with its own steps: two heirs of one split may have
+/// come through different members of a later remap, which `Heirs.why` lists together.
+pub(crate) fn paths(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Reading) -> Vec<(String, Vec<Reason>)> {
+    fold(l, id, written_at, at, reading).0
+}
+
+type Paths = Vec<(String, Vec<Reason>)>;
+
+/// The one fold behind [`resolve`] and [`paths`]: the heirs, each with its steps, and every step.
+fn fold(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Reading) -> (Paths, Vec<Reason>) {
     let mut remaps: Vec<&Remap> = l.remaps.iter().filter(|r| applicable(r, written_at, at, reading)).collect();
     remaps.sort_by(|a, b| {
         a.effective_at.cmp(&b.effective_at).then_with(|| a.hlc.cmp(&b.hlc)).then_with(|| a.id.cmp(&b.id))
     });
-    let mut ids = vec![id.to_string()];
+    let mut ids: Paths = vec![(id.to_string(), Vec::new())];
     let mut why = Vec::new();
     for r in remaps {
-        let mut next: Vec<String> = Vec::new();
-        for x in &ids {
+        let mut next: Paths = Vec::new();
+        for (x, path) in &ids {
             let Some(e) = r.entries.iter().find(|e| e.from.iter().any(|f| f == x)) else {
-                next.push(x.clone());
+                next.push((x.clone(), path.clone()));
                 continue;
             };
-            why.push(Reason::Lineage { remap: r.id.clone(), entry: e.id.clone(), from: x.clone() });
+            let step = Reason::Lineage { remap: r.id.clone(), entry: e.id.clone(), from: x.clone() };
+            why.push(step.clone());
+            let mut path = path.clone();
+            path.push(step);
+            let mut reads = |ids: Vec<String>| next.extend(ids.into_iter().map(|h| (h, path.clone())));
             // §4.2: `past` decides what a record written before this remap reads as; every other
             // record (and every Current question) reads the heirs.
             if reading == Reading::Record && written_at < r.effective_at {
                 match e.past {
-                    Past::Keep => next.push(x.clone()),
-                    Past::Heirs => next.extend(heirs(e, x)),
+                    Past::Keep => reads(vec![x.clone()]),
+                    Past::Heirs => reads(heirs(e, x)),
                     Past::Both => {
-                        next.push(x.clone());
-                        next.extend(heirs(e, x));
+                        reads(vec![x.clone()]);
+                        reads(heirs(e, x));
                     }
                 }
             } else {
-                next.extend(heirs(e, x));
+                reads(heirs(e, x));
             }
         }
         // One remap's entries replace all at once; repeats keep their first position.
         let mut seen = BTreeSet::new();
-        ids = next.into_iter().filter(|x| seen.insert(x.clone())).collect();
+        ids = next.into_iter().filter(|(x, _)| seen.insert(x.clone())).collect();
     }
-    let ended = ids.is_empty();
-    let recorded_as = (ids != [id.to_string()]).then(|| id.to_string());
-    Heirs { ids, recorded_as, ended, why }
+    (ids, why)
 }
 
 #[cfg(test)]

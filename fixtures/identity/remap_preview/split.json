@@ -1,0 +1,348 @@
+{
+  "description": "§4.6 gains after a split: each heir names the member it came through.",
+  "cases": [
+    {
+      "name": "wren already reads as ember and kai; each is recreated",
+      "why": "§4.2 composes the remaps; the list that names wren reaches ember2 through ember and kai2 through kai",
+      "call": "remap_preview",
+      "input": {
+        "config": {
+          "account_id": "acct",
+          "members": {
+            "wren": {
+              "id": "wren",
+              "visibility": {
+                "mode": "friends"
+              }
+            },
+            "ember": {
+              "id": "ember"
+            },
+            "kai": {
+              "id": "kai"
+            },
+            "moss": {
+              "id": "moss"
+            },
+            "sol": {
+              "id": "sol"
+            }
+          },
+          "groups": {
+            "g-sol": {
+              "id": "g-sol",
+              "kind": "subsystem",
+              "members": [
+                "kai",
+                "moss"
+              ]
+            }
+          },
+          "types": {
+            "contains": {
+              "id": "contains",
+              "directional": true,
+              "transitive": true,
+              "exclusive": true,
+              "priority": 0,
+              "effects": {
+                "see": "back",
+                "act": "back",
+                "one_shown": "off",
+                "side": "back",
+                "posts": "forward"
+              }
+            },
+            "pal": {
+              "id": "pal",
+              "directional": false
+            }
+          },
+          "relations": [
+            {
+              "id": "r-pal",
+              "type_id": "pal",
+              "ends": [
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "wren"
+                },
+                {
+                  "role": "peer",
+                  "kind": "member",
+                  "id": "moss"
+                }
+              ],
+              "created_seq": 2
+            },
+            {
+              "id": "r-sol",
+              "type_id": "contains",
+              "ends": [
+                {
+                  "role": "from",
+                  "kind": "member",
+                  "id": "sol"
+                },
+                {
+                  "role": "to",
+                  "kind": "group",
+                  "id": "g-sol"
+                }
+              ],
+              "created_seq": 1,
+              "link_clock": "000000000001-0000-00000001"
+            }
+          ],
+          "lineage": {
+            "remaps": [
+              {
+                "id": "r0",
+                "effective_at": 50,
+                "scope": "partial",
+                "entries": [
+                  {
+                    "id": "e0",
+                    "from": [
+                      "wren"
+                    ],
+                    "to": [
+                      "ember",
+                      "kai"
+                    ],
+                    "mode": "replaced",
+                    "past": "heirs",
+                    "counts": "merged",
+                    "handles": "keep"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "at": 300,
+        "presence": {
+          "layers": {},
+          "fronts": {
+            "acct": {
+              "id": "acct",
+              "name": "Body",
+              "own": [
+                {
+                  "subject_type": "member",
+                  "subject_id": "wren",
+                  "layer_id": "front",
+                  "is_primary": false
+                }
+              ],
+              "authorship_layers": null,
+              "notification_layers": null
+            }
+          }
+        },
+        "chats": {},
+        "inputs": {
+          "lists": {
+            "list-fav": [
+              "wren"
+            ]
+          }
+        },
+        "remap": {
+          "id": "rm",
+          "effective_at": 200,
+          "scope": "partial",
+          "entries": [
+            {
+              "id": "e1",
+              "from": [
+                "ember"
+              ],
+              "to": [
+                "ember2"
+              ],
+              "mode": "recreated",
+              "past": "heirs",
+              "counts": "merged",
+              "handles": "keep"
+            },
+            {
+              "id": "e2",
+              "from": [
+                "kai"
+              ],
+              "to": [
+                "kai2"
+              ],
+              "mode": "recreated",
+              "past": "heirs",
+              "counts": "merged",
+              "handles": "keep"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "settled": true,
+        "rounds": [
+          {
+            "stage": 2,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          },
+          {
+            "stage": 3,
+            "rounds": 0,
+            "settled": true,
+            "closed": []
+          }
+        ],
+        "members": [
+          {
+            "entry": "e1",
+            "from": [
+              "ember"
+            ],
+            "to": [
+              "ember2"
+            ],
+            "mode": "recreated",
+            "past": "heirs",
+            "past_default": "heirs",
+            "archive": [],
+            "create": [
+              "ember2"
+            ]
+          },
+          {
+            "entry": "e2",
+            "from": [
+              "kai"
+            ],
+            "to": [
+              "kai2"
+            ],
+            "mode": "recreated",
+            "past": "heirs",
+            "past_default": "heirs",
+            "archive": [],
+            "create": [
+              "kai2"
+            ]
+          }
+        ],
+        "swapped": [],
+        "gains": [
+          {
+            "heir": "kai2",
+            "what": "contains",
+            "id": "r-sol",
+            "via": "kai"
+          },
+          {
+            "heir": "ember2",
+            "what": "relation",
+            "id": "r-pal",
+            "via": "ember"
+          },
+          {
+            "heir": "kai2",
+            "what": "relation",
+            "id": "r-pal",
+            "via": "kai"
+          },
+          {
+            "heir": "ember2",
+            "what": "list",
+            "id": "list-fav",
+            "via": "ember"
+          },
+          {
+            "heir": "kai2",
+            "what": "list",
+            "id": "list-fav",
+            "via": "kai"
+          },
+          {
+            "heir": "kai2",
+            "what": "group",
+            "id": "g-sol",
+            "via": "kai"
+          }
+        ],
+        "losses": [
+          {
+            "member": "kai",
+            "what": "contains",
+            "id": "r-sol"
+          },
+          {
+            "member": "ember",
+            "what": "relation",
+            "id": "r-pal"
+          },
+          {
+            "member": "kai",
+            "what": "relation",
+            "id": "r-pal"
+          },
+          {
+            "member": "ember",
+            "what": "list",
+            "id": "list-fav"
+          },
+          {
+            "member": "kai",
+            "what": "list",
+            "id": "list-fav"
+          },
+          {
+            "member": "kai",
+            "what": "group",
+            "id": "g-sol"
+          }
+        ],
+        "dangling": [],
+        "converging": [
+          {
+            "heir": "ember2",
+            "from": [
+              "ember",
+              "wren"
+            ],
+            "polls": 0,
+            "reactions": 0,
+            "counts": "merged"
+          },
+          {
+            "heir": "kai2",
+            "from": [
+              "kai",
+              "wren"
+            ],
+            "polls": 0,
+            "reactions": 0,
+            "counts": "merged"
+          }
+        ],
+        "handles": [],
+        "conflicts": [
+          {
+            "kind": "overlap",
+            "remap": "r0",
+            "members": [
+              "ember",
+              "kai"
+            ]
+          }
+        ],
+        "bounded": null,
+        "fronting": [],
+        "past_switches": [],
+        "export_first": true
+      }
+    }
+  ]
+}
