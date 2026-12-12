@@ -6,7 +6,7 @@
 //! the client's; those options pass through in `render` untouched, except a custom theme's three
 //! colours, which core turns into a whole palette so both clients draw the same one.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

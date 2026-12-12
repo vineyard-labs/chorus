@@ -4,7 +4,7 @@
 //! projections must produce. It is not fast; it is obvious. Tests project shuffled op sets and
 //! compare, and the simulator compares every replica against it.
 
-use std::collections::BTreeMap;
+use crate::map::Map as BTreeMap;
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};

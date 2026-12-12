@@ -8,8 +8,9 @@
 //!   have. The convergence simulator runs clients against it; the real server is tested against
 //!   the same scenarios end to end.
 
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -3274,7 +3275,7 @@ mod tests {
         assert_eq!(sent.len(), BATCH_OPS * MAX_IN_FLIGHT, "every batch filled with independent ops");
         assert!(!sent.contains(&channel.id), "the held channel is not sent");
         assert!(!sent.iter().any(|id| blocked_ids.contains(id)), "no blocked op left");
-        assert_eq!(sent.iter().collect::<std::collections::BTreeSet<_>>().len(), sent.len(), "each op once");
+        assert_eq!(sent.iter().collect::<crate::map::Set<_>>().len(), sent.len(), "each op once");
         assert!(scanned <= MAX_IN_FLIGHT * PUMP_SCAN, "{scanned} ops examined for one call");
         // and the walk did step past the 600 blocked ones to fill the first batch
         assert!(scanned > 600);

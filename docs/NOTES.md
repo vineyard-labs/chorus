@@ -348,8 +348,9 @@ resource costs and versioned enrollment remain open.
   native agree.
 - Bump `PROJECTION_VERSION` when a projection's shape or behaviour changes (clients rebuild their
   cached UI snapshot from retained ops); the SQL front cache has its own version.
-- `chorus-core` must stay pure. For new sorts/collections in core use `chorus_core::sort`
-  (`by`, `by_key`, `map`, `set`): each std sort instantiation costs ~4 KB of wasm. Avoid serde
+- `chorus-core` must stay pure. For new sorts in core use `chorus_core::sort` (`by`, `by_key`,
+  `ord`): each std sort instantiation costs ~4 KB of wasm. Its ordered maps and sets are
+  `chorus_core::map`'s, never the std ones: see "Compact maps" below. Avoid serde
   internally tagged enums and `flatten` (use `tagged!`); with `#[serde(remote = "Self")]` call
   `<T as Deserialize>::deserialize`, not `T::deserialize`. `wasm-opt`, `opt-level = "s"` and fat
   LTO don't help gzip size. The core `editor` feature is enabled by `chorus-ffi` only.
@@ -362,10 +363,27 @@ resource costs and versioned enrollment remain open.
   identity code's std sorts and `collect()`ed maps and sets onto `chorus_core::sort` (-5 KB): 557.3 KB.
   I3u's upgrade recovery added 0.4 KB: 557.7 KB, 2.3 KB left. The gate builds the wasm but not its bindings: run `scripts/build-web-core.ps1` first,
   or its web tests and bundle line are about the old core. D1a's device `Config` builder shares this code, but measure every addition. To see
-  what is large, build with `CARGO_PROFILE_WASM_STRIP=none` and sum the code section by function name;
-  the row readers behind `lineageResolve` and the sorts in `handles.rs` and the ack map are next. Measure with
+  what is large, build with `CARGO_PROFILE_WASM_STRIP=none` and sum the code section by function name.
+  Measure with
   `cargo build -p chorus-wasm --target wasm32-unknown-unknown --profile wasm`, `wasm-bindgen`, then
   gzip -9 of `chorus_wasm_bg.wasm` (the gate's bundle line reads the same bytes after `npm run build`).
+- **Compact maps** (2026-12-12, for D-524's budget). In core write
+  `use crate::map::{Map as BTreeMap, Set as BTreeSet};` (inline: `crate::map::Map`), never
+  `std::collections::BTreeMap`; `tests/choke_points.rs` fails on it. Native builds cannot see the
+  difference (there `Map` *is* `BTreeMap`), but on wasm it is a `Vec` of entries plus one shared,
+  non-generic index, because every std B-tree key/value type cost 2-5 KB of code. The same maps took the
+  web core from 559.8 to 504.3 KB gz with the same output bytes, and 50k-op loads and projections are
+  as fast as before (a node bench over the real exports: 55k ops restored, projected, absorbed in
+  random pages). It has the `BTreeMap` methods core uses: if a new one is missing, the wasm build says
+  so; add it to `map/compact.rs` and to the property test there. Two differences: `range` with its
+  ends swapped is empty instead of a panic, and `iter_mut`/`retain`/`into_iter` first put the entries
+  themselves in key order, so do not call them per op on a large map. `access/reference` keeps the std
+  maps: it is never in the wasm. What is large now: deserializers from an owned `Value` (~295 KB raw,
+  one per type already; only `Op` and `MemStore` are also read from text, on the cold-start path) and
+  the hash maps in `projector.rs` and `sync.rs` (~36 KB raw, on hot paths).
+- **Sizing two checkouts with one Cargo target:** cargo compares file times, not trees, so the second
+  checkout's `wasm` build can be "Finished" in a second with the first one's code. Touch
+  `crates/*/src/lib.rs` first.
 - UniFFI: an error field named `message` clashes with `Throwable.message` (call it `reason`);
   `uniffi.toml` sets `disable_java_cleaner` for minSdk 29; `cargo ndk` needs `--lib`; the host
   bindgen must use the same profile as its DLL.
