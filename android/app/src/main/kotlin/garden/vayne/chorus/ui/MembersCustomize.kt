@@ -28,7 +28,8 @@ import org.json.JSONObject
  */
 @Composable
 internal fun MembersViewDrawer(chorus: Chorus, model: Model, onError: (String) -> Unit, onNewFolder: () -> Unit,
-    onSelect: (() -> Unit)?, onReorder: (() -> Unit)?, onImport: () -> Unit, onDismiss: () -> Unit) {
+    onSelect: (() -> Unit)?, onReorder: (() -> Unit)?, onRemap: () -> Unit, onImport: () -> Unit, onDismiss: () -> Unit) {
+    var advanced by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val settings = model.memberList
     val view = settings.view
@@ -70,7 +71,11 @@ internal fun MembersViewDrawer(chorus: Chorus, model: Model, onError: (String) -
             onSelect?.let { MenuRow("Select several", R.drawable.ic_check, onClick = it) }
             onReorder?.let { MenuRow("Reorder", R.drawable.ic_grip, onClick = it) }
             MenuRow("Import from PluralKit", R.drawable.ic_forward, onClick = onImport)
+            if (!model.isPerson) MenuRow("Advanced", R.drawable.ic_sliders) { advanced = true }
         }
+    }
+    if (advanced) Drawer({ advanced = false }, "Advanced") {
+        MenuRow("Remap", R.drawable.ic_forward, "When members change, or become someone else", onClick = onRemap)
     }
     ChoiceDrawer(choosingPills, "Roles", pillLabels, pillLabels.first { it.first == view.pills }, { it.second },
         { choosingPills = false; setView(view.copy(pills = it.first)) }, { choosingPills = false })

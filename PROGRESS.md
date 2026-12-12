@@ -22,8 +22,8 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
-- **Owner:** the orchestrator (claude-opus-5.5), 2026-12-12
-- **Next concrete step:** identity step 1 on integration: C1, I3a, I3p and ACCESS-1b merged; one full gate with Linux next; D1a (duals, groups of alternates, D-523) is being built on t3/identity-d1a, the status line on t3/status-line; then the remap screens I3b/I3c. Hosts must state ident2 in the same deploy as the remap screens.
+- **Owner:** GPT-6.3 Astra, 2026-12-12
+- **Next concrete step:** Build the Android remap list, preview and offline batch with I3b fixtures.
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md. Current orchestrator state, every lane and the merge plan live in F:/DunBuild/revisit-scratch/STATE.md (read with ORCHESTRATOR-README.md; ORCHESTRATOR-HANDOFF.md is the log).
 - **D7 notes:** D-496 is retired by D-516. D7 is the simplified model (D-515..D-517): self-contained snapshots with hard-linked attachments, one lock, an auto-adopted marker; first-deploy checks, the ns2 audit and the rehearsals are in F:/DunBuild/revisit-scratch/ (d7-simple-report.md, ns2-audit-20261207.txt, deploy2-rehearsal-report.md, deploy2-android-check-report.md). Preserve `.d7-round7-split/`.
 - **E2a notes:** migration 0040_key_root (reserved as 0041; renamed to 0040 when E2a merged before ACCESS-1b, which now takes 0041; a database an E2a-branch build migrated is refused, NOTES). Digest option B (RULE_VERSION stays 3; gated hello 97 ms at 50k ops, 396 ms at 200k). D-503 recorded (standing gate). Merge report: F:/DunBuild/revisit-scratch/merge-e2a-report.md.
@@ -167,6 +167,7 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 - [ ] I1 Resolver skeleton with containment; per-subsystem effect switches; a subsystem's profile lists its parts' posts; status line beside names.
 - [ ] I2 Version gate and the held list.
 - [ ] I3 Remap: lineage in core, preview, export prompt, maintainer, reverse, tallies.
+- [~] I3c Android remap sheet (I-S1, D-520, IDENTITY §4.11).
 - [~] I-S1 Identity step 1 (D-520, D-521, D-522; `docs/IDENTITY.md` §13.1; owner priority 2026-12-11: the system plans a remap soon): record remaps and duals accurately, web and Android together. Slices C1 (shared subsystem groups), I3a (remap records, migration 0042), I3p (preview and readers), I3b/I3c (remap sheet web/Android), I3d/I3e (lineage in history and lists web/Android), I3f (access through lineage), D1a (relations v2 + Dual template, migration 0043), D1b/D1c (duals web/Android). Briefs: `F:/DunBuild/revisit-scratch/reviews/briefs/identity-*.txt`; plan `F:/DunBuild/revisit-scratch/identity-step1-plan.md`. Owner questions Q68-Q73 (defaults stand meanwhile).
 - [ ] I4 Relations with effects, wired into the server.
 - [ ] I5 Blends.

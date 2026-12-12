@@ -283,7 +283,7 @@ class Model(
             f?.optJSONObject("terminology") ?: f?.str("terminology")?.let { runCatching { JSONObject(it) }.getOrNull() }
         private fun JSONObject.present(k: String) = has(k) && !isNull(k)
 
-        private fun rows(p: JSONObject, table: String): List<Pair<String, JSONObject>> {
+        internal fun rows(p: JSONObject, table: String): List<Pair<String, JSONObject>> {
             val t = p.optJSONObject("rows")?.optJSONObject(table) ?: return emptyList()
             return t.keys().asSequence().mapNotNull { id ->
                 val r = t.getJSONObject(id)

@@ -1,0 +1,40 @@
+package garden.vayne.chorus.data
+
+import android.content.ContentResolver
+import android.net.Uri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import org.json.JSONObject
+
+/** D-068. Wait for the server's full export and stream the zip to the chosen document.
+ * The short-lived download URL stays here, out of intents, logs and saved UI state. */
+internal suspend fun Chorus.saveRemapExport(owner: String, resolver: ContentResolver, destination: Uri) {
+    check(editorOwner == owner && upToDate.value)
+    val base = checkNotNull(device).base
+    val id = authedCall("POST", "/exports", JSONObject().put("kind", "full")).getString("id")
+    while (true) {
+        check(editorOwner == owner)
+        val job = authedCall("GET", "/jobs/$id")
+        when (job.getString("status")) {
+            "queued", "running" -> delay(2000)
+            "done" -> {
+                val path = job.getString("result_url")
+                check(path.startsWith("/api/v1/exports/$id/download?"))
+                withContext(Dispatchers.IO) {
+                    Api.http.newCall(Request.Builder().url(base + path).build()).execute().use { response ->
+                        check(response.isSuccessful && editorOwner == owner)
+                        val body = checkNotNull(response.body)
+                        val copied = checkNotNull(resolver.openOutputStream(destination, "wt")).use { output ->
+                            body.byteStream().copyTo(output)
+                        }
+                        check(copied > 0 && copied == job.getLong("bytes"))
+                    }
+                }
+                return
+            }
+            else -> error("export")
+        }
+    }
+}

@@ -86,6 +86,7 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
     var reordering by rememberSaveable { mutableStateOf(false) }
     var viewing by rememberSaveable { mutableStateOf(false) }
     var importing by rememberSaveable { mutableStateOf(false) }
+    var remapping by rememberSaveable { mutableStateOf(false) }
     var selecting by rememberSaveable { mutableStateOf(false) }
     var picked by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var rolesFor by rememberSaveable { mutableStateOf<String?>(null) }
@@ -272,7 +273,9 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
     if (viewing) MembersViewDrawer(chorus, model, onError = { error = it }, onNewFolder = { newFolderFor = emptyList() },
         onSelect = if (foldered) ({ viewing = false; selecting = true; picked = emptyList() }) else null,
         onReorder = if (counts.all > 1) ({ viewing = false; reordering = true }) else null,
+        onRemap = { viewing = false; remapping = true },
         onImport = { viewing = false; importing = true }) { viewing = false }
+    if (remapping) RemapSheet(chorus, model) { remapping = false }
     if (importing) PkImportSheet(chorus) { importing = false }
     rolesFor?.let { id -> model.member(id)?.let { RolesDialog(chorus, model, it) { rolesFor = null } } ?: run { rolesFor = null } }
     groupsFor?.let { id -> model.member(id)?.let { MemberGroupsDrawer(chorus, model, it) { groupsFor = null } } ?: run { groupsFor = null } }
