@@ -1,0 +1,18 @@
+{
+  "description": "D-527: set for someone who never fronted: there is no leave, so it shows",
+  "fn": "member_state_shown",
+  "args": [
+    {
+      "tags": [
+        "tired"
+      ],
+      "at": 1000000,
+      "clear_on_leave": true
+    },
+    []
+  ],
+  "expect": {
+    "left": null,
+    "shown": true
+  }
+}

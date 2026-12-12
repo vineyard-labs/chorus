@@ -114,13 +114,13 @@ fn call(f: &str, a: &[Value]) -> Result<String, String> {
         "member_state_parse" => Ok(json!(member_state::parse(&a[0])).to_string()),
         "member_state_shown" => {
             let st = member_state::parse(&a[0]).ok_or("no state")?;
-            let since = member_state::since(
+            let left = member_state::last_leave(
                 a[1].as_array()
                     .ok_or("intervals must be an array")?
                     .iter()
                     .map(|i| (i[0].as_i64().unwrap_or(0), i[1].as_i64())),
             );
-            Ok(json!({"since": since, "shown": member_state::shown_own(&st, since)}).to_string())
+            Ok(json!({"left": left, "shown": member_state::shown_own(&st, left)}).to_string())
         }
         "member_state_shared" => {
             Ok(json!(member_state::parse(&a[0]).map(|st| member_state::shared_part(&st))).to_string())

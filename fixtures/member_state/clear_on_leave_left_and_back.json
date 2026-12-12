@@ -1,5 +1,5 @@
 {
-  "description": "D-138: they left and came back after the state was set: it is cleared",
+  "description": "D-527: set while fronting, then they left and came back: it is cleared",
   "fn": "member_state_shown",
   "args": [
     {
@@ -12,16 +12,16 @@
     [
       [
         991000,
-        1005000
+        1065000
       ],
       [
-        1060001,
+        1200000,
         null
       ]
     ]
   ],
   "expect": {
-    "since": 1060001,
+    "left": 1065000,
     "shown": false
   }
 }

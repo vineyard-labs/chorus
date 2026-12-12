@@ -259,12 +259,15 @@ Rules:
    socket frame, never an op, SSE event, webhook, export, push or inbox item. Ticks between a
    system's own members need none of this: those marks already sync to the account's own devices.
    Receipts grant or bypass no follower-front access, delay or reveal rule.
-10. Member states (D-138, D-159) are front-adjacent: "Tired" next to a name says that member is
+10. Member states (D-138, D-159, D-527) are front-adjacent: "Tired" next to a name says that member is
    in the front. A state reaches a follower only on a shown member's entry in
    `follower_front_view`, and only at a reveal: the queued change snapshots, per follower, the
    states of the members it shows that are in each state's audience (the profile-part rule,
-   `profiles::Viewer`) and still showing (one that clears on leave is gone once the member's
-   stretch in that front began after it was set; a stretch the server can't place hides it).
+   `profiles::Viewer`) and still showing. One that clears on leave is gone once the member left
+   that front after it was set, as this follower is shown the front: only the layers it shares
+   and their ceiling lets through count, and no other front ever does, so neither a state that
+   goes nor one that stays says where else the member was; a stretch the server can't place
+   hides it. One set before the member came in goes out with their arrival's reveal.
    "Someone" entries carry nothing; only tags and note leave (`state:<id>` tags as the custom
    state's name), never `at` or the audience; history and stats never carry states. A state
    change, an audience change (bucket, follow either way, sharing policy) or a clear-on-leave

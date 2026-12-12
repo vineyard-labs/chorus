@@ -19,8 +19,8 @@ pub const KEY_PREFIX: &str = "member_status:";
 pub const MAX_TAGS: usize = 8;
 pub const MAX_TAG_CHARS: usize = 40;
 pub const MAX_NOTE_CHARS: usize = 200;
-/// A state set up to this long before the member's current stretch began still counts as set
-/// during it (the clock of the device that set it may be a little off).
+/// A leave up to this long after the state was set doesn't clear it (the clock of the device that
+/// set it may be a little off).
 pub const CLEAR_SLACK_MS: i64 = 60_000;
 /// The audience modes of profile parts and posts (D-101, D-129). Anything else is private.
 pub const AUDIENCE_MODES: &[&str] = &["private", "friends", "followers", "following", "buckets", "server"];
@@ -103,17 +103,32 @@ pub fn parse(value: &Value) -> Option<State> {
     })
 }
 
-/// When the member's current stretch in a front began, as Fronting computes it: the earliest
-/// start among their open intervals there (`(start_at, end_at)`); `None` when they aren't in it.
-pub fn since(intervals: impl IntoIterator<Item = (i64, Option<i64>)>) -> Option<i64> {
-    intervals.into_iter().filter(|(_, end)| end.is_none()).map(|(start, _)| start).min()
+/// When the member last stopped fronting (D-527): the end of their newest stretch that nothing
+/// continues, from their intervals `(start_at, end_at)` in the fronts being looked at; `None` when
+/// they never left. Intervals that touch or overlap are one stretch, so a presence change, a layer
+/// move, an edit that splits an interval, or still being in another of those fronts is not a leave.
+/// Give it effective history: a retracted or corrected switch then counts as it reads now.
+pub fn last_leave(intervals: impl IntoIterator<Item = (i64, Option<i64>)>) -> Option<i64> {
+    const OPEN: i64 = i64::MAX;
+    let mut spans: Vec<(i64, i64)> =
+        intervals.into_iter().map(|(start, end)| (start, end.unwrap_or(OPEN))).filter(|(s, e)| s < e).collect();
+    crate::sort::ord(&mut spans);
+    let (mut left, mut until) = (None, None::<i64>);
+    for (start, end) in spans {
+        if until.is_some_and(|u| u < start) {
+            left = until;
+        }
+        until = until.max(Some(end));
+    }
+    if until == Some(OPEN) { left } else { until }
 }
 
-/// Whether the state still shows, given [`since`] for the member in the front being shown. A
-/// state meant to clear when they stop fronting is gone once they left and came back after it was
-/// set; display only, so no op is written at switch time.
-pub fn shown_own(state: &State, since: Option<i64>) -> bool {
-    !state.clear_on_leave || since.is_none_or(|s| s <= state.at.saturating_add(CLEAR_SLACK_MS))
+/// Whether the state still shows, given [`last_leave`]. A state meant to clear when they stop
+/// fronting is gone once they left after it was set (D-527, amends D-159): not before, so one set
+/// while they are away stays through their next stretch, and not only until they leave, so it does
+/// not come back while they are away. Display only, so no op is written at switch time.
+pub fn shown_own(state: &State, last_leave: Option<i64>) -> bool {
+    !state.clear_on_leave || last_leave.is_none_or(|t| t <= state.at.saturating_add(CLEAR_SLACK_MS))
 }
 
 /// What may leave the account's devices: tags and note, never `at` or the audience.

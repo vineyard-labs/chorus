@@ -367,32 +367,41 @@ fn member_states(conn: &Connection, account: &str) -> anyhow::Result<BTreeMap<St
     Ok(out)
 }
 
-/// When each subject's current stretch in `front` began ('' = Body), as Fronting computes it
-/// (`member_state::since`): open intervals of the front's effective history, or the legacy table.
-fn front_since(
+/// One member's time in a front: `(layer, start_at, end_at)`.
+type Stay = (String, i64, Option<i64>);
+
+/// Where each member of `wanted` (member → when their state was set) has been in `front` alone
+/// (the account's own id = Body): its effective history, or the legacy table. Never another front's: a state
+/// disappearing must not tell a follower about a front they aren't shown (D-527). Only stays that
+/// could hold a leave after the state was set, or that are still open.
+fn front_stays(
     conn: &Connection,
     account: &str,
     front: &str,
     configured: bool,
-) -> anyhow::Result<BTreeMap<String, i64>> {
-    let mut intervals: Vec<(String, i64, Option<i64>)> = Vec::new();
+    wanted: &BTreeMap<&str, i64>,
+) -> anyhow::Result<BTreeMap<String, Vec<Stay>>> {
+    let mut out: BTreeMap<String, Vec<Stay>> = BTreeMap::new();
+    let mut add = |member: String, stay: Stay| {
+        if wanted.get(member.as_str()).is_some_and(|at| stay.2.is_none_or(|end| end > *at)) {
+            out.entry(member).or_default().push(stay);
+        }
+    };
     if configured {
         let ops = crate::fronts::account_ops(conn, account)?;
-        let selected = if front.is_empty() { account } else { front };
-        let history = chorus_core::front_effective::fold(account, selected, &ops);
-        intervals.extend(history.intervals.into_iter().map(|i| (i.subject_id, i.start_at, i.end_at)));
-    } else {
-        let mut st = conn.prepare_cached(
-            "SELECT subject_id, start_at, end_at FROM front_interval WHERE account_id = ?1 AND end_at IS NULL",
-        )?;
-        for r in st.query_map([account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
-            intervals.push(r?);
+        for i in chorus_core::front_effective::fold(account, front, &ops).intervals {
+            if i.subject_type == SubjectType::Member {
+                add(i.subject_id, (i.layer_id, i.start_at, i.end_at));
+            }
         }
-    }
-    let mut out = BTreeMap::new();
-    for (id, start, end) in intervals {
-        if let Some(s) = member_state::since([(start, end)]) {
-            out.entry(id).and_modify(|x: &mut i64| *x = (*x).min(s)).or_insert(s);
+    } else if let Some(earliest) = wanted.values().min() {
+        let mut st = conn.prepare_cached(
+            "SELECT subject_id, level, start_at, end_at FROM front_interval
+             WHERE account_id = ?1 AND subject_type = 'member' AND (end_at IS NULL OR end_at > ?2)",
+        )?;
+        for r in st.query_map(params![account, earliest], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))? {
+            let (member, stay) = r?;
+            add(member, stay);
         }
     }
     Ok(out)
@@ -401,34 +410,56 @@ fn front_since(
 /// What the account's member states show, for the follower front views of one change.
 struct StateCtx<'a> {
     states: BTreeMap<String, member_state::State>,
-    /// front id → member → since; filled per front only when a state clears on leave
-    since: BTreeMap<String, BTreeMap<String, i64>>,
+    /// front id → member → stays; filled per front only when a state clears on leave
+    stays: BTreeMap<String, BTreeMap<String, Vec<Stay>>>,
     account: &'a str,
-    configured: bool,
+    /// the account's named fronts; `None` = the legacy Body timeline
+    current: Option<&'a Current>,
 }
 
 impl<'a> StateCtx<'a> {
-    fn load(conn: &Connection, account: &'a str, configured: bool) -> anyhow::Result<Self> {
-        Ok(StateCtx { states: member_states(conn, account)?, since: BTreeMap::new(), account, configured })
+    fn load(conn: &Connection, account: &'a str, current: Option<&'a Current>) -> anyhow::Result<Self> {
+        Ok(StateCtx { states: member_states(conn, account)?, stays: BTreeMap::new(), account, current })
     }
 
     /// Every member state `viewer` may see on `front`: in its audience, and still showing. One
-    /// that clears on leave is gone once the member left the front, or left and came back after
-    /// it was set (the own view's rule, `member_state::shown_own`); with no stretch to go by it
-    /// is hidden, failing closed. `state:<id>` tags become the custom state's name.
-    fn visible(&mut self, conn: &Connection, front: &str, viewer: &crate::profiles::Viewer) -> anyhow::Result<States> {
+    /// that clears on leave is gone once the member left the front after it was set (the own
+    /// view's rule, `member_state::shown_own`), where the front is what this follower is shown of
+    /// it: this front only, and only the layers it shares that `ceiling` lets through, so neither
+    /// a state that goes nor one that stays says where else the member was (D-527). With no
+    /// stretch to go by it is hidden, failing closed. `state:<id>` tags become the custom state's
+    /// name.
+    fn visible(
+        &mut self,
+        conn: &Connection,
+        front: &str,
+        viewer: &crate::profiles::Viewer,
+        ceiling: &Ceiling,
+    ) -> anyhow::Result<States> {
+        let id = if front.is_empty() { self.account } else { front };
+        let layers = self.current.and_then(|c| c.system.fronts.get(id)).and_then(|f| f.notification_layers.as_ref());
+        let shares = |layer: &String| layers.is_none_or(|l| l.contains(layer)) && ceiling.allows_layer(layer);
         let mut out = States::new();
         for (member, s) in &self.states {
             if !viewer.allows(&s.audience) {
                 continue;
             }
             if s.clear_on_leave {
-                if !self.since.contains_key(front) {
-                    let since = front_since(conn, self.account, front, self.configured)?;
-                    self.since.insert(front.to_string(), since);
+                if !self.stays.contains_key(front) {
+                    let clears = self.states.iter().filter(|(_, s)| s.clear_on_leave);
+                    let wanted = clears.map(|(m, s)| (m.as_str(), s.at)).collect();
+                    let stays = front_stays(conn, self.account, id, self.current.is_some(), &wanted)?;
+                    self.stays.insert(front.to_string(), stays);
                 }
-                let since = self.since.get(front).and_then(|m| m.get(member)).copied();
-                if since.is_none() || !member_state::shown_own(s, since) {
+                let shown: Vec<(i64, Option<i64>)> = self.stays[front]
+                    .get(member)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(layer, ..)| shares(layer))
+                    .map(|(_, start, end)| (*start, *end))
+                    .collect();
+                let here = shown.iter().any(|(_, end)| end.is_none());
+                if !here || !member_state::shown_own(s, member_state::last_leave(shown)) {
                     continue;
                 }
             }
@@ -588,7 +619,7 @@ fn queue_front_change(
     };
     let policies = policies(conn, account)?;
     let groups = groups(conn, account)?;
-    let mut states = StateCtx::load(conn, account, current.is_some())?;
+    let mut states = StateCtx::load(conn, account, current.as_ref())?;
     let mut presence: BTreeMap<String, Vec<Presence>> = BTreeMap::new();
     for f in follows {
         let (ceiling, buckets) = ceiling_for(conn, account, &f)?;
@@ -600,7 +631,7 @@ fn queue_front_change(
                 let p = front_presence(conn, account, current.as_ref(), &front_id)?;
                 presence.insert(front_id.clone(), p);
             }
-            let visible = states.visible(conn, &front_id, &viewer)?;
+            let visible = states.visible(conn, &front_id, &viewer, &ceiling)?;
             let ctx =
                 FrontCtx { id: front_id, name: front_name, current: current.as_ref(), states: visible, only_states };
             let audience = Audience { ceiling: &ceiling, follower_buckets: &buckets, policies: &policies };
