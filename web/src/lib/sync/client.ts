@@ -18,6 +18,7 @@ import { TypingState, TypingThrottle, type TypingEntry, type TypingFrame, type T
 import { ReadReceipts, type ReadFrame, type Receipt } from '../read-receipts';
 import { apiFetch } from '../http';
 import type { CurrentFrontSystem } from '../core/fronts';
+import type { RecordedRemap } from '../remap-input';
 import { heartbeat, MOVES, signedOutBy, WELCOME_WITHIN_MS, wipeIn, type Status } from './lifecycle';
 
 export type { Status } from './lifecycle';
@@ -1194,6 +1195,23 @@ export class SyncClient {
     return out.op.id;
   }
 
+  /** Ops that stand or fall together, with ids made here (IDENTITY §4.11: a remap names its
+   * companions). One save and one send: if the core refuses any of them this throws and none is
+   * added, on this device or anywhere. */
+  createBatch(ops: { id: string; kind: string; scope: string; entity_id: string; payload: unknown }[]): void {
+    if (!this.replica) throw new Error('not set up');
+    this.writable();
+    const now = { now: Date.now(), tz_offset_min: -new Date().getTimezoneOffset() };
+    const out = JSON.parse(this.replica.createBatch(JSON.stringify(ops), JSON.stringify(now))) as { frames: string[] };
+    this.changed(out.frames);
+  }
+
+  /** Our remaps in order, each with its companion ops (IDENTITY §4.7); [] while opening. */
+  remaps(): RecordedRemap[] {
+    if (!this.replica || this.opening) return [];
+    return (JSON.parse(this.replica.remaps(this.accountId)) as { remaps: RecordedRemap[] }).remaps;
+  }
+
   /** A newer Chorus upgraded the storage and closed this tab's handle: an edit made here could never
    * be saved, so it is refused before anything is made, with the words that say to reload (r19). */
   private writable(): void {
@@ -1509,6 +1527,8 @@ export class SyncClient {
       this.replica!.setWindow(this.keepAll ? undefined : Date.now() - WINDOW_DAYS * 86_400_000);
       // the server keeps the newest generation it has seen for this device (D-481)
       this.replica!.setFence(this.fence && 'gen' in this.fence ? this.fence.gen : undefined);
+      // what this build's screens can show (IDENTITY §11.2): the remap sheet
+      this.replica!.setCaps(JSON.stringify(['ident2']));
       // like every frame: after the save of what connecting changed (what the window dropped leaves
       // storage too), through the fenced send
       this.changed([this.replica!.connect(JSON.stringify(clock), this.device!.session)]);

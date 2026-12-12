@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hlc::Hlc;
+use crate::sort;
 
 use super::Reason;
 
@@ -203,12 +204,15 @@ pub(crate) fn paths(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Re
 
 type Paths = Vec<(String, Vec<Reason>)>;
 
+/// §4.2's total order.
+fn in_order(a: &Remap, b: &Remap) -> std::cmp::Ordering {
+    a.effective_at.cmp(&b.effective_at).then_with(|| a.hlc.cmp(&b.hlc)).then_with(|| a.id.cmp(&b.id))
+}
+
 /// The one fold behind [`resolve`] and [`paths`]: the heirs, each with its steps, and every step.
 fn fold(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Reading) -> (Paths, Vec<Reason>) {
     let mut remaps: Vec<&Remap> = l.remaps.iter().filter(|r| applicable(r, written_at, at, reading)).collect();
-    remaps.sort_by(|a, b| {
-        a.effective_at.cmp(&b.effective_at).then_with(|| a.hlc.cmp(&b.hlc)).then_with(|| a.id.cmp(&b.id))
-    });
+    sort::by(&mut remaps, |a, b| in_order(a, b));
     let mut ids: Paths = vec![(id.to_string(), Vec::new())];
     let mut why = Vec::new();
     for r in remaps {
@@ -453,8 +457,10 @@ pub struct MemberRow {
     pub position: i64,
 }
 
+/// One stored word as its enum, read as JSON text: the reader a `Remap` from JSON already uses, not
+/// a second one per enum (wasm size, NOTES).
 fn word<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
-    serde_json::from_value(Value::String(s.to_string())).ok()
+    serde_json::from_str(&Value::from(s).to_string()).ok()
 }
 
 /// The account's [`Lineage`] from its projected remap rows: the one reader of `remap_entry` and
@@ -474,14 +480,14 @@ pub fn from_rows(remaps: &[RemapRow], entries: &[EntryRow], members: &[MemberRow
     }
     let ids = |remap: &str, entry: &str, side: &str| -> Vec<String> {
         let mut ms = by_entry.get(&(remap, entry, side)).cloned().unwrap_or_default();
-        ms.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.member_id.cmp(&b.member_id)));
+        sort::by(&mut ms, |a, b| a.position.cmp(&b.position).then_with(|| a.member_id.cmp(&b.member_id)));
         ms.into_iter().map(|m| m.member_id.clone()).collect()
     };
     let mut out = Vec::with_capacity(remaps.len());
     'remaps: for r in remaps {
         let Some(scope) = word::<RemapScope>(&r.scope) else { continue };
         let mut es = by_remap.get(r.id.as_str()).cloned().unwrap_or_default();
-        es.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.entry_id.cmp(&b.entry_id)));
+        sort::by(&mut es, |a, b| a.position.cmp(&b.position).then_with(|| a.entry_id.cmp(&b.entry_id)));
         let mut built = Vec::with_capacity(es.len());
         for e in es {
             let (Some(mode), Some(past), Some(counts), Some(handles)) =
@@ -513,9 +519,7 @@ pub fn from_rows(remaps: &[RemapRow], entries: &[EntryRow], members: &[MemberRow
             hlc: r.hlc,
         });
     }
-    out.sort_by(|a, b| {
-        a.effective_at.cmp(&b.effective_at).then_with(|| a.hlc.cmp(&b.hlc)).then_with(|| a.id.cmp(&b.id))
-    });
+    sort::by(&mut out, in_order);
     Lineage { remaps: out }
 }
 
@@ -543,11 +547,11 @@ pub fn from_projection(p: &crate::model::Projection, account: &str) -> Lineage {
                     .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                     .unwrap_or_default(),
                 reversed_at: int(f, "reversed_at"),
-                hlc: f.get("hlc").and_then(|h| serde_json::from_value(h.clone()).ok()).unwrap_or_default(),
+                hlc: f.get("hlc").and_then(Value::as_str).and_then(|h| h.parse().ok()).unwrap_or_default(),
             }
         })
         .collect();
-    let ours: BTreeSet<&str> = remaps.iter().map(|r| r.id.as_str()).collect();
+    let ours: BTreeSet<&str> = sort::set(remaps.iter().map(|r| r.id.as_str()));
     let entries: Vec<EntryRow> = table("remap_entry")
         .filter(|(_, r)| text(&r.fields, "remap_id").is_some_and(|id| ours.contains(id.as_str())))
         .map(|(_, r)| {

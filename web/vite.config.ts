@@ -19,6 +19,11 @@ export default defineConfig({
   },
   // one stylesheet: the lazy screens (lib/lazy-screens.ts) split the script, and their styles stay in the
   // order they always had
-  build: { target: 'es2022', cssCodeSplit: false },
+  build: {
+    target: 'es2022', cssCodeSplit: false,
+    // what opens the app is one script: without this every new lazy screen splits the modules it shares
+    // with the opening into files of their own, which compress worse (about 3 KB a screen, SPEC §9)
+    rolldownOptions: { output: { codeSplitting: { groups: [{ name: 'app', tags: ['$initial'] }] } } },
+  },
   test: { include: ['src/**/*.test.ts'], environment: 'node' },
 });

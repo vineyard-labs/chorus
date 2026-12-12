@@ -42,7 +42,7 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
       const n = ++replicas;
       let removed: string[] = [];
       return {
-        addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, disconnect() {}, free() {},
+        addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, setCaps() {}, disconnect() {}, free() {},
         connect: () => '{"t":"hello"}',
         onFrameRecords: () => '[]', held: () => JSON.stringify(held),
         tickRecords: () => { log.push(`tick#${n}`); return JSON.stringify([JSON.stringify({ t: 'push', batch: 'b2' })]); },

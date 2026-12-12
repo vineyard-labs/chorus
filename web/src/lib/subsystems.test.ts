@@ -79,6 +79,7 @@ it('every caller of "who is directly inside" gives the same one-level answer (D-
 const LINK_READERS: Record<string, string> = {
   'subsystems.ts': 'the choke point (subsystemParts)',
   'member-directory.ts': 'subsystemOf / subsystemOwners: which group a member is; partsOf delegates',
+  'remap-input.ts': "hands the links to core's remap preview, which answers who is inside itself",
   'ui/SubsystemSheet.svelte': 'the link editor (D-092)',
   'ui/MemberEditor.svelte': "shows the linked group's name",
 };

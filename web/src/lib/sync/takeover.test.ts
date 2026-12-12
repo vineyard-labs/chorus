@@ -44,7 +44,7 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
   WebReplica: {
     begin: () => ({
       ...(log.push('begin'), {}),
-      addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, disconnect() {}, free() {},
+      addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, setCaps() {}, disconnect() {}, free() {},
       connect: () => { log.push('hello'); return '{"t":"hello"}'; },
       onFrameRecords: () => '[]', held: () => '[]', tickRecords: () => '[]',
       takeRecordChanges: () => '{"v":2,"ops":[],"removed":[],"hlc_last":"","meta_json":"{}","local_ids":[]}',

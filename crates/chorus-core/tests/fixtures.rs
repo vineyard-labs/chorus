@@ -292,7 +292,9 @@ fn fixtures_pass() {
     let mut files = Vec::new();
     for area in std::fs::read_dir(root()).expect("fixtures dir") {
         let area = area.expect("entry").path();
-        if area.is_dir() && area.file_name().and_then(|n| n.to_str()) != Some("access") {
+        // `access` has its own runner; `remap_batch` is what the apps' remap sheets write
+        // (`tests/remap_batch.rs` gives its batches to core)
+        if area.is_dir() && !matches!(area.file_name().and_then(|n| n.to_str()), Some("access" | "remap_batch")) {
             for f in std::fs::read_dir(&area).expect("area dir") {
                 let f = f.expect("entry").path();
                 // `fixtures/keys/alg.json` (D-504) and `root.json` (D-508, D-511; ENCRYPTION §11.2) are

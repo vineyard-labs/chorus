@@ -1,0 +1,49 @@
+{
+  "description": "Two members who trade places, kept and archived (D-525).",
+  "cases": [
+    {
+      "name": "swap kept: nobody is archived",
+      "why": "D-525: the preview lists no archive for swapped members by default",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["ember"], "to": ["wren"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [], "create": []}, {"entry": "e2", "archive": [], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["ember"], "to": ["wren"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": []}}
+        ]
+      }
+    },
+    {
+      "name": "swap archived",
+      "why": "D-525: after \"Archive them\" the preview lists both",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["ember"], "to": ["wren"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [{"entry": "e1", "archive": [{"member": "wren", "ticked": true, "beyond_us": false}], "create": []}, {"entry": "e2", "archive": [{"member": "ember", "ticked": true, "beyond_us": false}], "create": []}], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "ops": [
+          {"id": "op-1", "kind": "member.archive", "scope": "account:acct", "entity_id": "wren", "payload": {}},
+          {"id": "op-2", "kind": "member.archive", "scope": "account:acct", "entity_id": "ember", "payload": {}},
+          {"id": "op-3", "kind": "remap.create", "scope": "account:acct", "entity_id": "rm", "payload": {"effective_at": 1764547200000, "scope": "partial", "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["ember"], "to": ["wren"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "visibility": {"mode": "private"}, "companion_ids": ["op-1", "op-2"]}}
+        ]
+      }
+    }
+  ]
+}

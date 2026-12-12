@@ -122,6 +122,8 @@ export const core = {
     JSON.parse(wasm.lineageResolveMany(JSON.stringify(rows), JSON.stringify(items), at, reading)),
   /** What a remap would change, before anything is written (IDENTITY §4.6; core `remap::preview`). */
   remapPreview: (input: Json): Json => JSON.parse(wasm.remapPreview(JSON.stringify(input))),
+  /** The id a preview's `contains` lines give a member's own subsystem link (IDENTITY §3.6). */
+  containsRowId: (accountId: string, memberId: string): string => wasm.containsRowId(accountId, memberId),
   feedParse: (q: string): Json => JSON.parse(wasm.feedParse(q)),
   /** Who the speaker chip shows before anyone picks (SPEC §5.2, D-074). */
   defaultSpeaker: (context: SpeakerContext): string[] => JSON.parse(wasm.defaultSpeaker(JSON.stringify(context))),
