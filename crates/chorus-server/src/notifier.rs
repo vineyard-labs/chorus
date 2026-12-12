@@ -371,9 +371,9 @@ fn member_states(conn: &Connection, account: &str) -> anyhow::Result<BTreeMap<St
 type Stay = (String, i64, Option<i64>);
 
 /// Where each member of `wanted` (member → when their state was set) has been in `front` alone
-/// (the account's own id = Body): its effective history, or the legacy table. Never another front's: a state
-/// disappearing must not tell a follower about a front they aren't shown (D-527). Only stays that
-/// could hold a leave after the state was set, or that are still open.
+/// (the account's own id = Body): its effective history, or the legacy table. Never another
+/// front's: a state disappearing must not tell a follower about a front they aren't shown
+/// (D-527). Only stays that could hold a leave after the state was set, or that are still open.
 fn front_stays(
     conn: &Connection,
     account: &str,

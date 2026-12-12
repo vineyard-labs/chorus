@@ -1482,7 +1482,7 @@ The server never runs stage 5 and never reads a sealed field.
   the viewer may read the post (`posts::readable_sql`) **and** the Contains row's audience reaches
   them with every end visible. By default the row is only us, so friends see exactly what they see
   today.
-- **The status line** is the existing member state note (D-122, D-138, D-159; ≤ 200 characters,
+- **The status line** is the existing member state note (D-122, D-138, D-159, D-527; ≤ 200 characters,
   clears on leave, has an audience) shown as one line beside the name on member rows, the front
   card, switcher rows and the profile header (agent's reading, kept). No new record. Friends see it
   only where states already reach them (the follower front view, D-159).
@@ -1490,11 +1490,16 @@ The server never runs stage 5 and never reads a sealed field.
   the line (`member-status-line.ts` with `statusLineFor`; Android `rememberStatusLines` with
   `FrontingDisplay.statusLineFor`), so the label and the clear-on-leave rule stay in the formatter;
   *where it sits:* one quiet ellipsised line under the name, full text as the title / content
-  description. A member who is not in the front has no stretch to compare with, so their state shows
-  as set (`shown_own` with no `since`); the lists read Body's stretch. **Set status works for any
-  member** (owner's request, 2026-12-12), fronting or not: the one state editor opens from a member's
-  profile (web *Set status* beside Message / Edit profile; Android's profile menu) and from a row of
-  the member list (web ⋮ menu; Android long-press menu), as well as from the front rows as before. The
+  description. *When it clears (D-527):* a state marked "Clear when X stops fronting" goes once X has
+  left after it was set (core `member_state::last_leave` and `shown_own`), not before and not only
+  until they leave: set while they are away, it stays through their next stretch. Every one of our
+  screens (member list, profile, switcher, front card, place sheet) asks over **all of our fronts
+  together**, whichever front it is showing, so a member has one answer everywhere and being in any
+  front counts as still fronting; a friend's view asks only about the front that friend is shown
+  (NOTIFICATIONS §5 rule 10). **Set status works for any member** who is not archived (owner's
+  request, 2026-12-12), fronting or not: the one state editor opens from a member's profile (web
+  *Set status* beside Message / Edit profile; Android's profile menu) and from a row of the member
+  list (web ⋮ menu; Android long-press menu), as well as from the front rows as before. The
   switcher's tiles have no menu (a long press there already takes someone out of the pick), so no entry
   there. No friend-facing surface changed.
 
