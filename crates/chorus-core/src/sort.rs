@@ -6,8 +6,8 @@
 //! server, Android) they are the standard `sort_by`: same order, no indirection on hot paths.
 //! Both are stable, so the result is the same everywhere.
 
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
 
 /// `v.sort_by(cmp)`.
 pub fn by<T>(v: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
@@ -27,32 +27,13 @@ pub fn ord<T: Ord>(v: &mut [T]) {
     by(v, T::cmp);
 }
 
-/// `iter.collect::<BTreeMap<_, _>>()`. `collect` sorts first, one more sort per key and value
-/// type; on wasm this inserts one by one instead (the last value for a key wins either way).
+/// `iter.collect::<BTreeMap<_, _>>()`: on wasm a [compact map](crate::map), which sorts nothing first.
 pub fn map<K: Ord, V>(iter: impl IntoIterator<Item = (K, V)>) -> BTreeMap<K, V> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let mut out = BTreeMap::new();
-        for (k, v) in iter {
-            out.insert(k, v);
-        }
-        out
-    }
-    #[cfg(not(target_arch = "wasm32"))]
     iter.into_iter().collect()
 }
 
 /// `iter.collect::<BTreeSet<_>>()`, the same way as [`map`].
 pub fn set<T: Ord>(iter: impl IntoIterator<Item = T>) -> BTreeSet<T> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let mut out = BTreeSet::new();
-        for t in iter {
-            out.insert(t);
-        }
-        out
-    }
-    #[cfg(not(target_arch = "wasm32"))]
     iter.into_iter().collect()
 }
 
@@ -63,19 +44,30 @@ fn by_index<T>(v: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
     }
     let mut order: Vec<u32> = (0..v.len() as u32).collect();
     sort_indices(&mut order, &mut |a, b| cmp(&v[a as usize], &v[b as usize]));
-    // order[i] is where the element for position i is now: follow each cycle once
+    for (a, b) in swaps(order) {
+        v.swap(a, b);
+    }
+}
+
+/// The swaps that bring each element to its place, for a list whose element for place `i` is now at
+/// `order[i]`. Shared by every element type, like the sort.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[inline(never)]
+pub(crate) fn swaps(mut order: Vec<u32>) -> Vec<(usize, usize)> {
+    let mut swaps = Vec::new();
+    // follow each cycle once
     for start in 0..order.len() {
         let mut at = start;
-        while order[at] as usize != at {
-            let next = order[at] as usize;
-            order[at] = at as u32;
+        loop {
+            let next = std::mem::replace(&mut order[at], at as u32) as usize;
             if next == start {
                 break;
             }
-            v.swap(at, next);
+            swaps.push((at, next));
             at = next;
         }
     }
+    swaps
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
