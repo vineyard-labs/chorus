@@ -1402,10 +1402,10 @@ value, the words it comes from, and the step that makes it act (§13.1):
   the draft must not be in a live dual the write does not name; otherwise nothing is written and the
   sheet says so. Bringing back is refused while a live dual holds one of its members.
 - **Dates are per person.** A profile dates each alternate by since when *they* have been an
-  alternate of that member: one interval over the rows that hold both, joined where they touch (two
-  who were never in one row, only in combined ones: since the later of their rows' starts). Someone
-  taken out is under Ended with their own dates; while a later dual of the same people goes on there
-  is nothing to bring back.
+  alternate of that member: one interval over the combined duals that hold both, joined where
+  they touch (so consolidating combined rows keeps the earlier start). Someone taken out is under
+  Ended with their own dates; while a continuing later dual of the same people goes on there is
+  nothing to bring back.
 - **What a number counts.** A number beside a list counts that list's rows, so a dual counts once
   (Members, Fronting, folders, groups, who is here, Away). Search, pickers, Select, Reorder, Quick
   switch and the switcher list and count everyone; so do the Members chips while searching or

@@ -91,6 +91,8 @@ describe('what each screen shows', () => {
     expect(page(out, kai)).toContain(`Ended Wren and Ember Dual ${dateText(D8)} to ${dateText(D10)}`);
     expect(page(out, wren)).toContain(`Ember Dual since ${dateText(DEC1)} Ended Kai Dual ${dateText(D8)} to ${dateText(D10)}`);
     expect(html(ProfileRelationships, { projection: projected(out), id: kai, own: true })).not.toContain('Edit the ended dual');
+    const outEnded = [dualRow(1, [wren, ember], { since_at: DEC1, until_at: D8 }), dualRow(2, [wren, ember, kai], { since_at: D8, until_at: D10, supersedes: rowId(1) }), dualRow(3, [wren, ember], { since_at: D10, until_at: NOW, supersedes: rowId(2) })];
+    expect(html(ProfileRelationships, { projection: projected(outEnded), id: kai, own: true })).toContain('Edit the ended dual with Wren and Ember');
   });
 
   it('the profile names an alternate who reads as them now by who was recorded, never nobody', () => {
@@ -118,13 +120,19 @@ const svelte = `${root}/node_modules/svelte/src`;
 let browser: Browser;
 let script: string;
 const mocks: Record<string, string> = {
-  client: `export const sync = { accountId: '${ME}', status: 'live', subscribe: () => () => {}, newId: () => 'new-' + window.saved.length, createBatch: (ops) => window.saved.push(ops) };`,
+  client: `export const sync = { accountId: '${ME}', status: 'live', subscribe: () => () => {}, newId: () => 'new-' + window.saved.length, createBatch: (ops) => window.saved.push(ops), create: (...a) => window.saved.push(a) };`,
+  http: `export class ApiError extends Error {} export const apiFetch = () => Promise.resolve(new Response('{"items":[]}', { status: 200 }));`,
+  lazy: `import DualSheet from '${root}/src/lib/ui/DualSheet.svelte';
+    import DualEnded from '${root}/src/lib/ui/DualEnded.svelte';
+    export const screens = { dual: () => Promise.resolve({ default: DualSheet }), dualEnded: () => Promise.resolve({ default: DualEnded }) };`,
   entry: `import { s } from 'test:state.svelte.js';
-    import { flushSync, mount } from '${svelte}/index-client.js';
+    import { flushSync, mount, unmount } from '${svelte}/index-client.js';
     import { loadCore } from '${root}/src/lib/core/index.ts';
     import { dualsOf } from '${root}/src/lib/duals.ts';
+    import ChatFolders from '${root}/src/lib/ui/ChatFolders.svelte';
     import DualSheet from '${root}/src/lib/ui/DualSheet.svelte';
     import DualSwap from '${root}/src/lib/ui/DualSwap.svelte';
+    import ProfileRelationships from '${root}/src/lib/ui/ProfileRelationships.svelte';
     ${existsSync(`${root}/src/lib/ui/DualEnded.svelte`) ? `import DualEnded from '${root}/src/lib/ui/DualEnded.svelte';` : 'const DualEnded = null;'}
     window.saved = []; window.closes = 0;
     window.start = (bytes) => loadCore(Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0)));
@@ -139,10 +147,26 @@ const mocks: Record<string, string> = {
       mount(DualEnded, { target: document.body, props: { get projection() { return s.projection; }, past: dualsOf(projection).past(id)[0], title: 'Dual', name, onclose: () => window.closes++ } });
       flushSync();
     };
+    window.profile = (projection, id) => {
+      s.projection = projection;
+      mount(ProfileRelationships, { target: document.body, props: { get projection() { return s.projection; }, id, own: true } });
+      flushSync();
+    };
+    window.folders = (settings, chats) => {
+      const btn = Object.assign(document.createElement('button'), { textContent: 'Manage folders' });
+      let app = null;
+      const openFolders = () => {
+        if (app) return;
+        app = mount(ChatFolders, { target: document.body, props: { settings, chats, person: true, onclose: () => { const cur = app; app = null; if (cur) unmount(cur); } } });
+      };
+      btn.onclick = openFolders;
+      document.body.append(btn);
+      flushSync();
+    };
     /** Another device's change reaches the open page. */
     window.update = (projection) => { s.projection = projection; flushSync(); };
     window.swap = (props) => { mount(DualSwap, { target: document.body, props: { ...props, dark: false, onpick: (w) => (window.picked = w.id) } }); flushSync(); };`,
-  'state.svelte.js': 'let projection = $state.raw(null); export const s = { get projection() { return projection; }, set projection(p) { projection = p; } };',
+  'state.svelte.js': 'let projection = $state.raw(null); let foldersOpen = $state(false); export const s = { get projection() { return projection; }, set projection(p) { projection = p; }, get foldersOpen() { return foldersOpen; }, set foldersOpen(v) { foldersOpen = v; } };',
 };
 beforeAll(async () => {
   const bundle = await rolldown({ input: 'test:entry', platform: 'browser', resolve: { conditionNames: ['browser', 'import', 'default'] }, onLog: () => {}, plugins: [{
@@ -150,6 +174,8 @@ beforeAll(async () => {
     resolveId(source) {
       if (source.startsWith('test:')) return source;
       if (source.endsWith('/sync/client')) return 'test:client';
+      if (source.endsWith('/http')) return 'test:http';
+      if (source.endsWith('/lazy-screens')) return 'test:lazy';
       if (source === 'svelte') return `${svelte}/index-client.js`;
       if (source === 'svelte/reactivity') return `${svelte}/reactivity/index-client.js`;
       if (source.startsWith('svelte/internal/')) return `${svelte}/internal/${source.slice('svelte/internal/'.length)}${source === 'svelte/internal/client' ? '/index.js' : '.js'}`;
@@ -366,4 +392,81 @@ describe('round 2', () => {
     await page.keyboard.press('Escape');
     expect(await page.evaluate(() => (window as any).closes)).toBe(1);
   })), 60_000);
+});
+
+describe('round 3', () => {
+  const T = NOW - 5 * DAY;
+  it('a synced predecessor edit does not re-tick Bring back or bypass the stale-write check', () => open(async (page) => {
+    const start = [dualRow(1, [wren, ember], { since_at: DAY0, until_at: T }), dualRow(2, [wren, ember, ash], { since_at: T, supersedes: rowId(1) })];
+    const synced = [dualRow(1, [ember, wren], { since_at: DAY0, until_at: T }), dualRow(2, [wren, ember, ash], { since_at: T, supersedes: rowId(1) })];
+    // unticked predecessor stays unticked after a synced edit to it, and is not brought back
+    await sheet(page, projected(start), wren, true);
+    await page.getByRole('button', { name: 'Remove it, it was a mistake' }).click();
+    const ask = page.getByRole('dialog', { name: 'Remove this dual?' });
+    const sw = ask.getByRole('switch').first();
+    await sw.click();
+    expect(await sw.getAttribute('aria-checked')).toBe('false');
+    await update(page, projected(synced));
+    expect([(await sw.textContent())?.trim(), await sw.getAttribute('aria-checked')]).toEqual(['Bring back the dual of Wren and Ember', 'false']);
+    await ask.getByRole('button', { name: 'Remove' }).click();
+    expect(await writes(page)).toEqual([[['relationship.delete', rowId(2), null]]]);
+  }).then(() => open(async (page) => {
+    // ticked predecessor keeps its offered snapshot and refuses when a synced edit changed it
+    const start = [dualRow(1, [wren, ember], { since_at: DAY0, until_at: T }), dualRow(2, [wren, ember, ash], { since_at: T, supersedes: rowId(1) })];
+    const synced = [dualRow(1, [ember, wren], { since_at: DAY0 + DAY, until_at: T }), dualRow(2, [wren, ember, ash], { since_at: T, supersedes: rowId(1) })];
+    await sheet(page, projected(start), wren, true);
+    await page.getByRole('button', { name: 'Remove it, it was a mistake' }).click();
+    const ask = page.getByRole('dialog', { name: 'Remove this dual?' });
+    await update(page, projected(synced));
+    await ask.getByRole('button', { name: 'Remove' }).click();
+    expect(await ask.getByRole('alert').innerText()).toBe('This dual changed on another device. Open it again.');
+    expect([await saved(page), await page.evaluate(() => (window as any).closes)]).toEqual([[], 0]);
+  })), 60_000);
+
+  it('replacing a menu with a confirmation keeps the chain that returns focus to the profile button', () => open(async (page) => {
+    await page.evaluate(([p, id]) => (window as any).profile(p, id), [projected([dualRow(1, [wren, ember], { since_at: DAY0, until_at: T })]), wren] as const);
+    await page.getByText('Ended', { exact: true }).click();
+    const trigger = page.getByRole('button', { name: 'Edit the ended dual with Ember' });
+    await trigger.focus();
+    await page.keyboard.press('Enter');
+    const menu = page.getByRole('dialog', { name: 'Dual with Ember' });
+    await menu.waitFor();
+    expect(await focusIn(page)).toBe('Dual with Ember');
+    await menu.getByRole('menuitem', { name: /Remove it, it was a mistake/ }).focus();
+    await page.keyboard.press('Enter');
+    const ask = page.getByRole('dialog', { name: 'Remove this dual?' });
+    await ask.waitFor();
+    expect(await focusIn(page)).toBe('Remove this dual?');
+    await page.keyboard.press('Escape');
+    expect(await ask.count()).toBe(0);
+    expect(await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))).toBe('Edit the ended dual with Ember');
+    // also Cancel
+    await page.keyboard.press('Enter');
+    await menu.waitFor();
+    await menu.getByRole('menuitem', { name: /Remove it, it was a mistake/ }).click();
+    await ask.waitFor();
+    await ask.getByRole('button', { name: 'Cancel' }).click();
+    expect(await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))).toBe('Edit the ended dual with Ember');
+  }), 30_000);
+
+  it('a non-dual sheet replacement (Chat folders) keeps the focus-return chain across swap and back', () => open(async (page) => {
+    await page.evaluate(() => (window as any).folders({ order: ['all'], hidden: [], custom: [], showHere: true, compact: false }, []));
+    const trigger = page.getByRole('button', { name: 'Manage folders' });
+    await trigger.focus();
+    await page.keyboard.press('Enter');
+    const list = page.getByRole('dialog', { name: 'Chat folders' });
+    await list.waitFor();
+    expect(await focusIn(page)).toBe('Chat folders');
+    await list.getByRole('button', { name: 'Create a folder' }).focus();
+    await page.keyboard.press('Enter');
+    const editor = page.getByRole('dialog', { name: 'New folder' });
+    await editor.waitFor();
+    expect(await focusIn(page)).toBe('New folder');
+    await editor.getByRole('button', { name: 'Cancel' }).click();
+    await list.waitFor();
+    expect(await focusIn(page)).toBe('Chat folders');
+    await page.keyboard.press('Escape');
+    expect(await list.count()).toBe(0);
+    expect(await page.evaluate(() => [document.activeElement?.tagName, document.activeElement?.textContent])).toEqual(['BUTTON', 'Manage folders']);
+  }), 30_000);
 });

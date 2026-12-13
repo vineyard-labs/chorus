@@ -2,6 +2,8 @@
   /** The open sheets, the one on top last, each with where focus goes back to when it closes: the
    *  control that opened it, or, when that was in a sheet that has gone since, what opened that one. */
   const open: { el: HTMLElement; layer: number; backs: HTMLElement[] }[] = [];
+  /** Return chain carried across a synchronous sheet replacement (e.g. a menu replaced by a confirm). */
+  let handoff: HTMLElement[] | null = null;
   /** The sheet on top: the highest layer, the last opened of those. */
   const top = () => open.reduce<(typeof open)[number] | undefined>((t, s) => (!t || s.layer >= t.layer ? s : t), undefined);
   const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
@@ -30,15 +32,20 @@
   $effect(() => {
     if (!el) return;
     const sheet = el;
-    const from = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+    const active = document.activeElement;
+    const from = active instanceof HTMLElement && active !== document.body && !sheet.contains(active) ? active : null;
     const under = from ? open.findLast((s) => s.el.contains(from)) : undefined;
-    const self = { el: sheet, layer: untrack(() => layer), backs: [...(from ? [from] : []), ...(under?.backs ?? [])] };
+    const inherited = handoff;
+    handoff = null;
+    const self = { el: sheet, layer: untrack(() => layer), backs: from ? [from, ...(under?.backs ?? [])] : (inherited ?? []) };
     me = self;
     open.push(self);
     queueMicrotask(() => { if (top() === self && !sheet.contains(document.activeElement)) sheet.focus(); });
     return () => {
       open.splice(open.indexOf(self), 1);
+      handoff = self.backs;
       queueMicrotask(() => {
+        if (handoff === self.backs) handoff = null;
         const now = document.activeElement;
         if (now && now !== document.body && now.isConnected && (!open.length || open.some((s) => s.el.contains(now)))) return;
         const over = top();

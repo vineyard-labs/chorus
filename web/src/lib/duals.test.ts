@@ -337,6 +337,62 @@ describe('round 2: the rows are the record', () => {
     expect(mid.with(mid.of(kai)[0], kai).map((w) => w.since)).toEqual([D8, D8]);
   });
 
+  it('consolidating combined rows keeps their continuous start date, and an earlier separate interval stays separate', () => {
+    const { kit } = who;
+    const D8 = DEC1 + 7 * DAY, D10 = DEC1 + 9 * DAY, D12 = DEC1 + 11 * DAY;
+    const base: Op[] = [
+      dualRow(10, [ash, kai], { since_at: DAY0, until_at: DAY0 + 2 * DAY }),
+      dualRow(1, [wren, ember], { since_at: DEC1, until_at: D8 }),
+      dualRow(2, [wren, ember, ash], { since_at: D8, until_at: D10, supersedes: rowId(1) }),
+      dualRow(3, [wren, ember, kai], { since_at: D8, until_at: D10, supersedes: rowId(1) }),
+    ];
+    // ended combined rows directly, with an older separate interval for Ash and Kai
+    const endedDirect = bind(base);
+    expect(endedDirect.past(ash).map((p) => [p.until, p.who.map((w) => [nameOf(w.end.id), w.since])])).toEqual([
+      [D10, [['Wren', D8], ['Ember', D8], ['Kai', D8]]],
+      [DAY0 + 2 * DAY, [['Kai', DAY0]]],
+    ]);
+    // consolidated on Dec 10 with Kit: Ash and Kai still start on Dec 8, Kit on Dec 10
+    const consolidated = bind([
+      ...base,
+      dualRow(4, [wren, ember, ash, kai, kit], { since_at: D10, supersedes: rowId(2) }),
+    ]);
+    expect(consolidated.with(consolidated.of(ash)[0], ash).map((w) => [nameOf(w.end.id), w.since])).toEqual([
+      ['Wren', D8], ['Ember', D8], ['Kai', D8], ['Kit', D10],
+    ]);
+    // ended on Dec 12: keeps Dec 8 for Wren, Ember, Kai, Dec 10 for Kit, plus the older Dec-era interval
+    const endedAll = bind([
+      ...base,
+      dualRow(4, [wren, ember, ash, kai, kit], { since_at: D10, until_at: D12, supersedes: rowId(2) }),
+    ]);
+    expect(endedAll.past(ash).map((p) => [p.until, p.who.map((w) => [nameOf(w.end.id), w.since])])).toEqual([
+      [D12, [['Wren', D8], ['Ember', D8], ['Kai', D8], ['Kit', D10]]],
+      [DAY0 + 2 * DAY, [['Kai', DAY0]]],
+    ]);
+  });
+
+  it('when a later dual ends, an earlier removed-person entry becomes actionable again', () => {
+    const D8 = DEC1 + 7 * DAY, D10 = DEC1 + 9 * DAY, D12 = DEC1 + 11 * DAY;
+    const endedLater = bind([
+      dualRow(1, [wren, ember], { since_at: DEC1, until_at: D8 }),
+      dualRow(2, [wren, ember, kai], { since_at: D8, until_at: D10, supersedes: rowId(1) }),
+      dualRow(3, [wren, ember], { since_at: D10, until_at: D12, supersedes: rowId(2) }),
+    ]);
+    expect(endedLater.past(kai).map((p) => [p.until, p.wentOn])).toEqual([[D10, false]]);
+    expect(endedLater.past(wren).map((p) => [p.until, p.who.map((w) => nameOf(w.end.id)), p.wentOn])).toEqual([
+      [D12, ['Ember'], false],
+      [D10, ['Kai'], false],
+    ]);
+    // if a live successor continues from that ended one, it still wentOn
+    const stillGoing = bind([
+      dualRow(1, [wren, ember], { since_at: DEC1, until_at: D8 }),
+      dualRow(2, [wren, ember, kai], { since_at: D8, until_at: D10, supersedes: rowId(1) }),
+      dualRow(3, [wren, ember], { since_at: D10, until_at: D12 - DAY, supersedes: rowId(2) }),
+      dualRow(4, [wren, ember, ash], { since_at: D12 - DAY, supersedes: rowId(3) }),
+    ]);
+    expect(stillGoing.past(kai).map((p) => [p.until, p.wentOn])).toEqual([[D10, true]]);
+  });
+
   it('never fewer than two ends, and Select and search count everyone', () => {
     expect(() => writeDual(writer(), draft({ ends: [wren] }))).toThrow('Pick at least one alternate.');
     vi.useFakeTimers({ now: NOW });

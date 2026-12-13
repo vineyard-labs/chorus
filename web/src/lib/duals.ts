@@ -38,7 +38,7 @@ export interface Dual {
 /** An alternate of one member, and since when they have been (null: as far as we know, always). */
 export interface With { end: End; since: number | null }
 /** Alternates of one member until `until`. */
-export interface Past { who: With[]; until: number; /** the rows that ended then */ dual: Dual; /** a dual of theirs went on from that moment, so there is nothing to bring back */ wentOn: boolean }
+export interface Past { who: With[]; until: number; /** the rows that ended then */ dual: Dual; /** a dual of theirs is still going on from that moment, so there is nothing to bring back */ wentOn: boolean }
 
 /** An alternate by name: who they are now, or who was recorded while the end rests. */
 export const endName = (e: End, name: (id: string) => string): string => andNames((e.twin || !e.now.length ? [e.id] : e.now).map(name));
@@ -109,16 +109,20 @@ export class Duals {
       ...shown.groups.map((g) => this.dual(g.rows.map((id) => byId.get(id)!), g.members)),
       ...current.filter((r) => !grouped.has(r.id)).map((r) => this.dual([r])),
     ];
-    const over = new Map<number, Row[][]>();
-    for (const r of rows) {
-      if (r.until === null || r.until > at) continue;
-      const sets = over.get(r.until) ?? [];
-      const mine = sets.filter((s) => s.some((x) => this.share(x, r)));
-      over.set(r.until, [...sets.filter((s) => !mine.includes(s)), [...mine.flat(), r]]);
-    }
-    this.ended = [...over].sort(([a], [b]) => b - a).flatMap(([, sets]) => sets.map((s) => this.dual(s)));
+    const byUntil = new Map<number, Row[]>();
+    for (const r of rows) if (r.until !== null && r.until <= at) (byUntil.get(r.until) ?? byUntil.set(r.until, []).get(r.until)!).push(r);
+    this.ended = [...byUntil].sort(([a], [b]) => b - a).flatMap(([, atUntil]) => this.cluster(atUntil).map((s) => this.dual(s)));
     const edges = rows.flatMap((r) => [r.since, r.until]).filter((t): t is number => t !== null && t > at);
     this.until = Math.min(Infinity, lineage?.until ?? Infinity, ...edges);
+  }
+
+  private cluster(rows: Row[]): Row[][] {
+    const groups: Row[][] = [];
+    for (const r of rows) {
+      const mine = groups.filter((g) => g.some((x) => this.share(x, r)));
+      groups.splice(0, groups.length, ...groups.filter((g) => !mine.includes(g)), [...mine.flat(), r]);
+    }
+    return groups;
   }
 
   private share(a: Held, b: Held): boolean {
@@ -141,10 +145,10 @@ export class Duals {
   /** Who the others in `d` are to `id`, and since when each has been their alternate. */
   with(d: Dual, id: string): With[] {
     const spans = this.spans(id);
-    return others(d, id).map((end) => {
-      const s = spans.get(this.who(end.id, id))?.find((x) => x.until > this.at);
-      return { end, since: s ? s.since : this.joint(d, id, end.id) };
-    });
+    return others(d, id).map((end) => ({
+      end,
+      since: spans.get(this.who(end.id, id))?.find((x) => x.until > this.at)?.since ?? null,
+    }));
   }
   /** Those who were alternates of `id` and stopped, latest first. */
   past(id: string): Past[] {
@@ -152,38 +156,52 @@ export class Duals {
     return this.ended.flatMap((dual): Past[] => {
       const until = dual.until!;
       const who = others(dual, id).flatMap((end): With[] => {
-        const list = spans.get(this.who(end.id, id));
-        if (!list) return [{ end, since: this.joint(dual, id, end.id) }];
-        const s = list.find((x) => x.until === until);
+        const s = spans.get(this.who(end.id, id))?.find((x) => x.until === until);
         return s ? [{ end, since: s.since }] : [];
       });
       if (!selfIn(dual, id) || !who.length) return [];
-      return [{ who, until, dual, wentOn: this.rows.some((r) => r.since === until && dual.rows.some((x) => x.id !== r.id && this.share(x, r))) }];
+      return [{ who, until, dual, wentOn: this.continues(dual) }];
     });
   }
-  /** Since when two who were never in one row have been in `d` together: its rows combined them. */
-  private joint(d: Dual, id: string, other: string): number | null {
-    const start = (has: (r: Held) => boolean) => Math.min(...d.rows.filter(has).map((r) => r.since ?? -Infinity));
-    const t = Math.max(start((r) => r.ends.some((e) => e === id || this.reads(e).includes(id))), start((r) => r.ends.includes(other)));
-    return Number.isFinite(t) ? t : null;
+  /** True while a successor starting where `dual` ended (or continuing from one) is still in force. */
+  private continues(dual: Dual): boolean {
+    const seen = new Set(dual.rows.map((r) => r.id));
+    const queue: { until: number; rows: Held[] }[] = [{ until: dual.until!, rows: dual.rows }];
+    while (queue.length) {
+      const { until, rows } = queue.shift()!;
+      for (const r of this.rows) {
+        if (seen.has(r.id) || r.since !== until || !rows.some((x) => this.share(x, r))) continue;
+        if ((r.until ?? Infinity) > this.at) return true;
+        seen.add(r.id);
+        if (r.until !== null) queue.push({ until: r.until, rows: [r] });
+      }
+    }
+    return false;
   }
   /** One key for a person across rows; an end that reads as `id` themselves goes by who was recorded. */
   private who(stored: string, id: string): string {
     const reads = this.reads(stored);
     return reads.includes(id) ? stored : [...reads].sort().join();
   }
-  /** When `id` and each other person were in one row, with rows that touch or overlap joined up. */
+  /** When `id` and each other person were alternates (in one row or combined rows), with touching intervals joined. */
   private spans(id: string): Map<string, { since: number | null; until: number }[]> {
     const out = new Map<string, { since: number | null; until: number }[]>();
     const start = (r: Row) => r.since ?? -Infinity;
-    for (const r of this.rows.filter((x) => start(x) <= this.at).sort((a, b) => start(a) - start(b))) {
-      const self = r.ends.includes(id) ? id : r.ends.find((e) => this.reads(e).includes(id));
-      if (!self) continue;
-      for (const key of new Set(r.ends.filter((e) => e !== self).map((e) => this.who(e, id)))) {
-        const list = out.get(key) ?? out.set(key, []).get(key)!;
-        const last = list.at(-1);
-        if (last && start(r) <= last.until) last.until = Math.max(last.until, r.until ?? Infinity);
-        else list.push({ since: r.since, until: r.until ?? Infinity });
+    const end = (r: Row) => r.until ?? Infinity;
+    const active = this.rows.filter((r) => start(r) <= this.at && start(r) < end(r));
+    const pts = [...new Set(active.flatMap((r) => [start(r), end(r)]))].sort((a, b) => a - b);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const t0 = pts[i], t1 = pts[i + 1];
+      for (const g of this.cluster(active.filter((r) => start(r) <= t0 && t1 <= end(r)))) {
+        const ends = [...new Set(g.flatMap((r) => r.ends))];
+        const self = ends.includes(id) ? id : ends.find((e) => this.reads(e).includes(id));
+        if (!self) continue;
+        for (const key of new Set(ends.filter((e) => e !== self).map((e) => this.who(e, id)))) {
+          const list = out.get(key) ?? out.set(key, []).get(key)!;
+          const last = list.at(-1);
+          if (last && t0 <= last.until) last.until = Math.max(last.until, t1);
+          else list.push({ since: t0 === -Infinity ? null : t0, until: t1 });
+        }
       }
     }
     return out;
