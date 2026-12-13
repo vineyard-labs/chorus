@@ -849,15 +849,35 @@ fn replicas_converge() {
         return;
     }
     let seeds: u64 = std::env::var("CHORUS_SIM_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
-    let mut failures = Vec::new();
-    for seed in 1..=seeds {
-        let steps = 200 + (seed as usize * 37) % 900;
-        if let Err(e) = run(seed, steps) {
-            failures.push(format!("seed {seed}: {e}"));
-            if failures.len() >= 5 {
-                break;
-            }
+    let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(4).clamp(1, 8);
+    let next_seed = std::sync::atomic::AtomicU64::new(1);
+    let fail_count = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::Mutex::new(Vec::<(u64, String)>::new());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    if fail_count.load(std::sync::atomic::Ordering::Relaxed) >= 5 {
+                        break;
+                    }
+                    let seed = next_seed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if seed > seeds {
+                        break;
+                    }
+                    let steps = 200 + (seed as usize * 37) % 900;
+                    if let Err(e) = run(seed, steps) {
+                        let mut guard = failures.lock().unwrap_or_else(|p| p.into_inner());
+                        if guard.len() < 5 {
+                            guard.push((seed, format!("seed {seed}: {e}")));
+                            fail_count.store(guard.len(), std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
         }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    });
+    let mut failures = failures.into_inner().unwrap_or_else(|p| p.into_inner());
+    failures.sort_by_key(|(seed, _)| *seed);
+    let msgs: Vec<String> = failures.into_iter().map(|(_, msg)| msg).collect();
+    assert!(msgs.is_empty(), "{}", msgs.join("\n"));
 }

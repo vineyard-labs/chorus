@@ -285,166 +285,285 @@ fn after_change(conn: &Connection, cutoff: Option<i64>, clock: u64) {
     check(conn, &[None, cutoff]);
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
-    #[test]
-    fn random_visibility_changes_always_equal_full_refolds(steps in prop::collection::vec((any::<u8>(), any::<u8>(), any::<bool>()), 1..48)) {
-        let mut conn = db::open_memory().unwrap();
-        db::migrate(&mut conn).unwrap();
-        setup(&conn);
-        prop_assert_eq!(warm(&conn, &[None, Some(CUTOFFS[0])]), 40);
-        check(&conn, &[None, Some(CUTOFFS[0])]);
-        let places: Vec<u8> = spaces().collect();
-        for (i, (kind, value, flag)) in steps.into_iter().enumerate() {
-            // Astra's two generator fixes: the space, the account and the clock are chosen
-            // independently of `flag` (so two opposing role definitions can land in one space),
-            // and the HLC is scrambled against the arrival order (an offline device syncing old
-            // clocks after new ones), with occasional ties.
-            let s = places[value as usize % places.len()];
-            let m = 40+value%4;
-            let a = ACCOUNTS[value as usize % ACCOUNTS.len()];
-            let clock = 10 + ((value as u64) * 37) % 53;
-            let cutoff = CUTOFFS[(i / 2) % CUTOFFS.len()];
-            // The device asks for this cutoff before the op arrives, so the window row the op has
-            // to update is warm — and the cutoff repeats on the next step, so it was asked for
-            // again rather than filled at comparison time.
-            prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
-            // Whole steps no single (kind, entity, payload) tuple can make: a rejoin of one
-            // account, an op in an `account:` or `server` scope, and a kind an older server does
-            // not know. One modulus, disjoint from the tuple arms below, so no step steals a kind
-            // from them (a shared modulus used to clip `attachment.set` and the new arms).
-            match kind % 44 {
-                40 => {
-                    // A leave followed by a join of the same account: the rejoin is what the
-                    // history rule hides earlier messages behind, and one step could never make it.
-                    let member = ACCOUNTS[(value as usize / 5) % ACCOUNTS.len()];
-                    apply_step(&conn, a, s, "space.leave", &id(s), json!({"account_id": id(member)}), clock, i as u64);
-                    apply_step(
-                        &conn,
-                        a,
-                        s,
-                        "space.join",
-                        &id(s),
-                        json!({"account_id": id(member)}),
-                        clock + 1,
-                        i as u64,
-                    );
-                    digests::verify(&conn).unwrap();
-                    prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
-                    check_warm(&conn, &[None, Some(cutoff)]);
-                    continue;
-                }
-                41 => {
-                    // A kind this build does not know, in a space: risky by default, so the
-                    // witness moves and every cached row goes - and the cache must still equal a
-                    // refold afterwards.
-                    apply_unknown(&conn, a, s, clock, i as u64);
-                    digests::verify(&conn).unwrap();
-                    prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
-                    check_warm(&conn, &[None, Some(cutoff)]);
-                    continue;
-                }
-                42 => {
-                    apply_in_step(
-                        &conn,
-                        a,
-                        &format!("account:{}", id(a)),
-                        "post.create",
-                        &fresh(400 + i as u64),
-                        json!({"text":"a post in my own account"}),
-                        clock,
-                        i as u64,
-                    );
-                    digests::verify(&conn).unwrap();
-                    prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
-                    check_warm(&conn, &[None, Some(cutoff)]);
-                    continue;
-                }
-                43 => {
-                    apply_in_step(
-                        &conn,
-                        a,
-                        "server",
-                        "emoji.create",
-                        &fresh(500 + i as u64),
-                        json!({"name":format!("e{i}"),"blob_hash":"a".repeat(64)}),
-                        clock,
-                        i as u64,
-                    );
-                    digests::verify(&conn).unwrap();
-                    prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
-                    check_warm(&conn, &[None, Some(cutoff)]);
-                    continue;
-                }
-                _ => {}
+fn check_random_visibility_steps(steps: Vec<(u8, u8, bool)>) -> Result<(), proptest::test_runner::TestCaseError> {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    prop_assert_eq!(warm(&conn, &[None, Some(CUTOFFS[0])]), 40);
+    check(&conn, &[None, Some(CUTOFFS[0])]);
+    let places: Vec<u8> = spaces().collect();
+    for (i, (kind, value, flag)) in steps.into_iter().enumerate() {
+        // Astra's two generator fixes: the space, the account and the clock are chosen
+        // independently of `flag` (so two opposing role definitions can land in one space),
+        // and the HLC is scrambled against the arrival order (an offline device syncing old
+        // clocks after new ones), with occasional ties.
+        let s = places[value as usize % places.len()];
+        let m = 40 + value % 4;
+        let a = ACCOUNTS[value as usize % ACCOUNTS.len()];
+        let clock = 10 + ((value as u64) * 37) % 53;
+        let cutoff = CUTOFFS[(i / 2) % CUTOFFS.len()];
+        // The device asks for this cutoff before the op arrives, so the window row the op has
+        // to update is warm — and the cutoff repeats on the next step, so it was asked for
+        // again rather than filled at comparison time.
+        prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
+        // Whole steps no single (kind, entity, payload) tuple can make: a rejoin of one
+        // account, an op in an `account:` or `server` scope, and a kind an older server does
+        // not know. One modulus, disjoint from the tuple arms below, so no step steals a kind
+        // from them (a shared modulus used to clip `attachment.set` and the new arms).
+        match kind % 44 {
+            40 => {
+                // A leave followed by a join of the same account: the rejoin is what the
+                // history rule hides earlier messages behind, and one step could never make it.
+                let member = ACCOUNTS[(value as usize / 5) % ACCOUNTS.len()];
+                apply_step(&conn, a, s, "space.leave", &id(s), json!({"account_id": id(member)}), clock, i as u64);
+                apply_step(&conn, a, s, "space.join", &id(s), json!({"account_id": id(member)}), clock + 1, i as u64);
+                digests::verify(&conn).unwrap();
+                prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
+                check_warm(&conn, &[None, Some(cutoff)]);
+                continue;
             }
-            let (k, e, p): (&str, String, Value) = match kind % 40 {
-                0 => ("message.edit",id(m),json!({"message_id":id(m),"text":"edit before send"})),
-                1 | 2 => ("message.send",id(m),json!({"channel_id":id(s+10),"text":"hi","visibility":{"mode":if flag {"all"} else {"system_only"}}})),
-                3 => ("message.forward",id(m),json!({"channel_id":id(s+10),"text":"forward","attachments":[id(60+value%2)]})),
-                4 => ("message.edit",id(m),json!({"visibility":{"mode":if flag {"all"} else {"system_only"}},"attachments":[id(60+value%2)]})),
-                5 => (if flag {"message.delete"} else {"message.restore"},id(m),json!({})),
-                6 => ("channel.create",id(30),json!({"space_id":id(s),"kind":"thread","parent_message_id":id(m)})),
-                7 => ("channel.set_permission",id(s+10),json!({"target_type":"account","target_id":if value%2==0 {id(2)} else {id(3)},"allow":if flag {json!(["view"])} else {json!([])},"deny":if flag {json!([])} else {json!(["view"])}})),
-                8 => ("space.set_permission",id(s),json!({"target_type":"role","target_id":"everyone","allow":if flag {json!(["history"])} else {json!([])},"deny":if flag {json!([])} else {json!(["history"])}})),
-                9 => (if flag {"space.join"} else {"space.leave"},id(s),json!({"account_id":if flag {id(2)} else {id(3)}})),
-                10 => ("space.set_role",id(s),json!({"account_id":id(2),"role":if flag {"custom"} else {"member"}})),
-                11 => ("space.set_roles",id(s),json!({"roles":[{"id":"custom","name":"Custom","perms":if flag {json!(["view","history"])} else {json!([])}}]})),
-                12 => ("attachment.create",id(60+value%2),json!({"blob_hash":"a".repeat(64),"name":"file"})),
-                13 => ("reaction.add",id(m),json!({"target_type":"message","target_id":id(m),"member_id":id(80),"emoji":"x"})),
-                14 => ("message.send",id(m),json!({"channel_id":id(30),"text":"thread child"})),
-                15 => (if flag {"channel.delete"} else {"channel.restore"},id(s+10),json!({})),
-                16 => ("channel.set",id(s+10),json!({"name":"renamed"})),
-                17 => (if flag {"space.create"} else {"space.set"},id(s),if flag {json!({"name":"renamed","kind":"shared"})} else {json!({"name":"renamed"})}),
-                18 => ("space.set_sharing",id(s),json!({"member_names":flag})),
-                19 => ("channel.create",id(31+value%3),json!({"space_id":id(s),"kind":"text","name":"late channel"})),
-                // names a message only through payload.message_id: its entity is another id
-                20 => ("message.edit",fresh(300+i as u64),json!({"message_id":id(m),"text":"payload-keyed edit"})),
-                // D-132: an ack or tick names its handover message in the entity and the payload
-                21 => (if flag {"handover.ack"} else {"checklist.set"},id(m),if flag {json!({"message_id":id(m),"member_id":id(80)})} else {json!({"message_id":id(m),"member_id":id(80),"item_id":"a","done":true})}),
-                // archive changes a view, not a visibility predicate: it must drop nothing
-                22 => (if flag {"channel.archive"} else {"channel.unarchive"},id(s+10),json!({})),
-                // A permission aimed at a role (or at the guest account), and one other than
-                // history: the rule table reads the target level, not just `view`.
-                23 => ("channel.set_permission",id(s+10),json!({"target_type":"role","target_id":if flag {"everyone"} else {"custom"},"allow":if flag {json!(["view"])} else {json!(["send"])},"deny":if flag {json!([])} else {json!(["view"])}})),
-                24 => ("space.set_permission",id(s),json!({"target_type":"account","target_id":if flag {id(2)} else {id(GUEST)},"allow":if flag {json!(["history"])} else {json!([])},"deny":if flag {json!([])} else {json!(["history"])}})),
-                25 => ("space.set_permission",id(s),json!({"target_type":"role","target_id":"everyone","allow":if flag {json!(["invite"])} else {json!([])},"deny":if flag {json!([])} else {json!(["invite"])}})),
-                // the settings/member_ids/category/topic a channel or space can carry: none is a
-                // visibility input, so each must keep the warm rows
-                26 => ("channel.set",id(s+10),json!({"settings":{"slow_mode_s":if flag {0} else {5}},"member_ids":[id(80)],"category":"a category","topic":"a topic","name":"renamed chat"})),
-                27 => ("space.set",id(s),json!({"settings":{"color":"x"},"description":"a description","name":"renamed room"})),
-                // an edit naming a structural field: `visibility` and `channel_id` are create-only
-                // (the model drops them on a revise), so these must change no visibility input
-                28 => ("message.edit",id(m),json!({"message_id":id(m),"visibility":{"mode":"all"},"text":"an edit naming a structural field"})),
-                29 => ("message.edit",id(m),json!({"message_id":id(m),"channel_id":id(s+11),"text":"an edit naming another channel"})),
-                // an empty file list is still the field that reaches an earlier `attachment.create`
-                30 => ("message.edit",id(m),json!({"message_id":id(m),"attachments":[],"text":"an edit with an empty file list"})),
-                31 => (if flag {"space.delete"} else {"space.restore"},id(s),json!({})),
-                32 => (if flag {"message.pin"} else {"message.unpin"},id(m),json!({})),
-                33 => (if flag {"message.poll_close"} else {"message.poll_tally"},id(m),if flag {json!({"channel_id":id(s+10)})} else {json!({"counts":{},"voters":0})}),
-                34 => ("reaction.remove",id(m),json!({"target_type":"message","target_id":id(m),"member_id":id(80),"emoji":"x"})),
-                35 => ("read.mark",id(m),json!({"channel_id":id(s+10),"message_id":id(m)})),
-                // SET with fields: `alt_text` and `is_spoiler` are not visibility inputs
-                36 => ("attachment.set",id(60+value%2),json!({"alt_text":"a label","is_spoiler":flag})),
-                // A SET of the read state: the pull-load traffic's most common op, and neither
-                // `read.mark` nor `read.set` moves a predicate input.
-                37 => ("read.set",id(m),json!({"channel_id":id(s+10),"message_id":id(m)})),
-                // A role for the guest, who never joins this fixture, and one other than "custom":
-                // the assignment has to survive until (and past) a join.
-                38 => ("space.set_role",id(s),json!({"account_id":id(GUEST),"role":if flag {"member"} else {"read_only"}})),
-                // A guest's channel override on one of the ids a late `channel.create` may make
-                // (arm 19) and its revoke: the allow can arrive before the channel exists.
-                39 => ("channel.set_permission",id(31+value%3),json!({"target_type":"account","target_id":id(GUEST),"allow":if flag {json!(["view"])} else {json!([])},"deny":if flag {json!([])} else {json!(["view"])}})),
-                _ => unreachable!("every arm of the generator's kind space is covered"),
-            };
-            apply_step(&conn, a, s, k, &e, p, clock, i as u64);
-            // Every row that survived the op, in every scope and for every account and cutoff,
-            // must still be a full refold: that is what a drop that is too narrow breaks.
-            digests::verify(&conn).unwrap();
-            // And every (scope, account) pair is compared with the reference after every op.
-            prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
-            check_warm(&conn, &[None, Some(cutoff)]);
+            41 => {
+                // A kind this build does not know, in a space: risky by default, so the
+                // witness moves and every cached row goes - and the cache must still equal a
+                // refold afterwards.
+                apply_unknown(&conn, a, s, clock, i as u64);
+                digests::verify(&conn).unwrap();
+                prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
+                check_warm(&conn, &[None, Some(cutoff)]);
+                continue;
+            }
+            42 => {
+                apply_in_step(
+                    &conn,
+                    a,
+                    &format!("account:{}", id(a)),
+                    "post.create",
+                    &fresh(400 + i as u64),
+                    json!({"text":"a post in my own account"}),
+                    clock,
+                    i as u64,
+                );
+                digests::verify(&conn).unwrap();
+                prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
+                check_warm(&conn, &[None, Some(cutoff)]);
+                continue;
+            }
+            43 => {
+                apply_in_step(
+                    &conn,
+                    a,
+                    "server",
+                    "emoji.create",
+                    &fresh(500 + i as u64),
+                    json!({"name":format!("e{i}"),"blob_hash":"a".repeat(64)}),
+                    clock,
+                    i as u64,
+                );
+                digests::verify(&conn).unwrap();
+                prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
+                check_warm(&conn, &[None, Some(cutoff)]);
+                continue;
+            }
+            _ => {}
         }
+        let (k, e, p): (&str, String, Value) = match kind % 40 {
+            0 => ("message.edit", id(m), json!({"message_id":id(m),"text":"edit before send"})),
+            1 | 2 => (
+                "message.send",
+                id(m),
+                json!({"channel_id":id(s+10),"text":"hi","visibility":{"mode":if flag {"all"} else {"system_only"}}}),
+            ),
+            3 => (
+                "message.forward",
+                id(m),
+                json!({"channel_id":id(s+10),"text":"forward","attachments":[id(60+value%2)]}),
+            ),
+            4 => (
+                "message.edit",
+                id(m),
+                json!({"visibility":{"mode":if flag {"all"} else {"system_only"}},"attachments":[id(60+value%2)]}),
+            ),
+            5 => (if flag { "message.delete" } else { "message.restore" }, id(m), json!({})),
+            6 => ("channel.create", id(30), json!({"space_id":id(s),"kind":"thread","parent_message_id":id(m)})),
+            7 => (
+                "channel.set_permission",
+                id(s + 10),
+                json!({"target_type":"account","target_id":if value%2==0 {id(2)} else {id(3)},"allow":if flag {json!(["view"])} else {json!([])},"deny":if flag {json!([])} else {json!(["view"])}}),
+            ),
+            8 => (
+                "space.set_permission",
+                id(s),
+                json!({"target_type":"role","target_id":"everyone","allow":if flag {json!(["history"])} else {json!([])},"deny":if flag {json!([])} else {json!(["history"])}}),
+            ),
+            9 => (
+                if flag { "space.join" } else { "space.leave" },
+                id(s),
+                json!({"account_id":if flag {id(2)} else {id(3)}}),
+            ),
+            10 => ("space.set_role", id(s), json!({"account_id":id(2),"role":if flag {"custom"} else {"member"}})),
+            11 => (
+                "space.set_roles",
+                id(s),
+                json!({"roles":[{"id":"custom","name":"Custom","perms":if flag {json!(["view","history"])} else {json!([])}}]}),
+            ),
+            12 => ("attachment.create", id(60 + value % 2), json!({"blob_hash":"a".repeat(64),"name":"file"})),
+            13 => (
+                "reaction.add",
+                id(m),
+                json!({"target_type":"message","target_id":id(m),"member_id":id(80),"emoji":"x"}),
+            ),
+            14 => ("message.send", id(m), json!({"channel_id":id(30),"text":"thread child"})),
+            15 => (if flag { "channel.delete" } else { "channel.restore" }, id(s + 10), json!({})),
+            16 => ("channel.set", id(s + 10), json!({"name":"renamed"})),
+            17 => (
+                if flag { "space.create" } else { "space.set" },
+                id(s),
+                if flag { json!({"name":"renamed","kind":"shared"}) } else { json!({"name":"renamed"}) },
+            ),
+            18 => ("space.set_sharing", id(s), json!({"member_names":flag})),
+            19 => ("channel.create", id(31 + value % 3), json!({"space_id":id(s),"kind":"text","name":"late channel"})),
+            // names a message only through payload.message_id: its entity is another id
+            20 => ("message.edit", fresh(300 + i as u64), json!({"message_id":id(m),"text":"payload-keyed edit"})),
+            // D-132: an ack or tick names its handover message in the entity and the payload
+            21 => (
+                if flag { "handover.ack" } else { "checklist.set" },
+                id(m),
+                if flag {
+                    json!({"message_id":id(m),"member_id":id(80)})
+                } else {
+                    json!({"message_id":id(m),"member_id":id(80),"item_id":"a","done":true})
+                },
+            ),
+            // archive changes a view, not a visibility predicate: it must drop nothing
+            22 => (if flag { "channel.archive" } else { "channel.unarchive" }, id(s + 10), json!({})),
+            // A permission aimed at a role (or at the guest account), and one other than
+            // history: the rule table reads the target level, not just `view`.
+            23 => (
+                "channel.set_permission",
+                id(s + 10),
+                json!({"target_type":"role","target_id":if flag {"everyone"} else {"custom"},"allow":if flag {json!(["view"])} else {json!(["send"])},"deny":if flag {json!([])} else {json!(["view"])}}),
+            ),
+            24 => (
+                "space.set_permission",
+                id(s),
+                json!({"target_type":"account","target_id":if flag {id(2)} else {id(GUEST)},"allow":if flag {json!(["history"])} else {json!([])},"deny":if flag {json!([])} else {json!(["history"])}}),
+            ),
+            25 => (
+                "space.set_permission",
+                id(s),
+                json!({"target_type":"role","target_id":"everyone","allow":if flag {json!(["invite"])} else {json!([])},"deny":if flag {json!([])} else {json!(["invite"])}}),
+            ),
+            // the settings/member_ids/category/topic a channel or space can carry: none is a
+            // visibility input, so each must keep the warm rows
+            26 => (
+                "channel.set",
+                id(s + 10),
+                json!({"settings":{"slow_mode_s":if flag {0} else {5}},"member_ids":[id(80)],"category":"a category","topic":"a topic","name":"renamed chat"}),
+            ),
+            27 => (
+                "space.set",
+                id(s),
+                json!({"settings":{"color":"x"},"description":"a description","name":"renamed room"}),
+            ),
+            // an edit naming a structural field: `visibility` and `channel_id` are create-only
+            // (the model drops them on a revise), so these must change no visibility input
+            28 => (
+                "message.edit",
+                id(m),
+                json!({"message_id":id(m),"visibility":{"mode":"all"},"text":"an edit naming a structural field"}),
+            ),
+            29 => (
+                "message.edit",
+                id(m),
+                json!({"message_id":id(m),"channel_id":id(s+11),"text":"an edit naming another channel"}),
+            ),
+            // an empty file list is still the field that reaches an earlier `attachment.create`
+            30 => (
+                "message.edit",
+                id(m),
+                json!({"message_id":id(m),"attachments":[],"text":"an edit with an empty file list"}),
+            ),
+            31 => (if flag { "space.delete" } else { "space.restore" }, id(s), json!({})),
+            32 => (if flag { "message.pin" } else { "message.unpin" }, id(m), json!({})),
+            33 => (
+                if flag { "message.poll_close" } else { "message.poll_tally" },
+                id(m),
+                if flag { json!({"channel_id":id(s+10)}) } else { json!({"counts":{},"voters":0}) },
+            ),
+            34 => (
+                "reaction.remove",
+                id(m),
+                json!({"target_type":"message","target_id":id(m),"member_id":id(80),"emoji":"x"}),
+            ),
+            35 => ("read.mark", id(m), json!({"channel_id":id(s+10),"message_id":id(m)})),
+            // SET with fields: `alt_text` and `is_spoiler` are not visibility inputs
+            36 => ("attachment.set", id(60 + value % 2), json!({"alt_text":"a label","is_spoiler":flag})),
+            // A SET of the read state: the pull-load traffic's most common op, and neither
+            // `read.mark` nor `read.set` moves a predicate input.
+            37 => ("read.set", id(m), json!({"channel_id":id(s+10),"message_id":id(m)})),
+            // A role for the guest, who never joins this fixture, and one other than "custom":
+            // the assignment has to survive until (and past) a join.
+            38 => {
+                ("space.set_role", id(s), json!({"account_id":id(GUEST),"role":if flag {"member"} else {"read_only"}}))
+            }
+            // A guest's channel override on one of the ids a late `channel.create` may make
+            // (arm 19) and its revoke: the allow can arrive before the channel exists.
+            39 => (
+                "channel.set_permission",
+                id(31 + value % 3),
+                json!({"target_type":"account","target_id":id(GUEST),"allow":if flag {json!(["view"])} else {json!([])},"deny":if flag {json!([])} else {json!(["view"])}}),
+            ),
+            _ => unreachable!("every arm of the generator's kind space is covered"),
+        };
+        apply_step(&conn, a, s, k, &e, p, clock, i as u64);
+        // Every row that survived the op, in every scope and for every account and cutoff,
+        // must still be a full refold: that is what a drop that is too narrow breaks.
+        digests::verify(&conn).unwrap();
+        // And every (scope, account) pair is compared with the reference after every op.
+        prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
+        check_warm(&conn, &[None, Some(cutoff)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn random_visibility_changes_always_equal_full_refolds() {
+    use proptest::test_runner::{Config as PropConfig, FileFailurePersistence, TestRunner};
+    let strategy = prop::collection::vec((any::<u8>(), any::<u8>(), any::<bool>()), 1..48);
+    let cfg = PropConfig {
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
+        source_file: Some(file!()),
+        ..PropConfig::with_cases(32)
+    };
+    let collected = std::cell::RefCell::new(Vec::with_capacity(cfg.cases as usize + 8));
+    TestRunner::new(cfg.clone())
+        .run(&strategy, |steps| {
+            collected.borrow_mut().push(steps);
+            Ok(())
+        })
+        .expect("generate incremental_digests cases");
+    let collected = collected.into_inner();
+    let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(4).clamp(1, 6);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                while !failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= collected.len() {
+                        break;
+                    }
+                    if check_random_visibility_steps(collected[idx].clone()).is_err() {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        TestRunner::new(cfg).run(&strategy, check_random_visibility_steps).unwrap();
     }
 }
 
