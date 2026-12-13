@@ -20,7 +20,8 @@ use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::data_locations::{self, FileErase, TargetKind};
 use chorus_server::{
-    api_data, backup, config::Config, db, export_job, exports, import, ingest, messages, purge, search_view,
+    access::read::CurrentView, api_data, backup, config::Config, db, export_job, exports, import, ingest, messages,
+    purge,
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -149,20 +150,29 @@ fn op(n: u8, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
 }
 
 fn session(who: &str, at: i64) -> ingest::Session {
+    session_from(who, "d", at)
+}
+
+fn session_from(who: &str, device: &str, at: i64) -> ingest::Session {
     ingest::Session {
         caps: Vec::new(),
         account_id: who.into(),
-        device_id: "d".into(),
+        device_id: device.into(),
         sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
     }
 }
 
 impl World {
     fn push(&mut self, who: &str, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
+        self.push_from(who, "d", kind, scope, entity, payload)
+    }
+
+    /// [`World::push`] from one named device of `who`'s.
+    fn push_from(&mut self, who: &str, device: &str, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
         self.n += 1;
         let o = op(self.n, kind, scope, entity, payload);
         let at = NOW + i64::from(self.n) * 1000;
-        let (r, _) = ingest::accept(&self.c, &session(who, at), o.clone(), at, false).unwrap();
+        let (r, _) = ingest::accept(&self.c, &session_from(who, device, at), o.clone(), at, false).unwrap();
         assert!(r.error.is_none(), "{kind}: {:?}", r.error);
         o
     }
@@ -223,10 +233,10 @@ fn world() -> World {
             "INSERT INTO account(id, kind, handle, display_name, is_admin, created_at) VALUES (?1,'system',?2,?3,?4,0)",
             params![id, handle, name, admin],
         );
-        ingest::grant(&c, id, &format!("account:{id}")).unwrap();
-        ingest::grant(&c, id, &format!("space:{SHARED}")).unwrap();
+        chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
+        chorus_server::access::scope::grant(&c, id, &format!("space:{SHARED}")).unwrap();
     }
-    ingest::grant(&c, A, &format!("space:{HOME_A}")).unwrap();
+    chorus_server::access::scope::grant(&c, A, &format!("space:{HOME_A}")).unwrap();
     let mut w = World {
         root,
         cfg,
@@ -630,8 +640,8 @@ fn backups_and_pre_migration_snapshots_carry_no_free_pages() {
     cfg.backup.dir = Some(w.scratch().join("pre"));
     {
         let old = db::open(&cfg.db_path()).unwrap();
-        for (_, sql) in &db::MIGRATIONS[..len - 1] {
-            old.execute_batch(sql).unwrap();
+        for (name, sql) in &db::MIGRATIONS[..len - 1] {
+            db::apply_bare(&old, name, sql).unwrap();
         }
         db::set_meta(&old, "schema_version", &(len - 1).to_string()).unwrap();
         db::set_meta(&old, "zqxjunk", &junk).unwrap();
@@ -2126,8 +2136,8 @@ fn account_row(w: &World, id: &str, handle: &str) {
         "INSERT INTO account(id, kind, handle, display_name, is_admin, created_at) VALUES (?1,'system',?2,?2,0,0)",
         params![id, handle],
     );
-    ingest::grant(&w.c, id, &format!("account:{id}")).unwrap();
-    ingest::grant(&w.c, id, &format!("space:{SHARED}")).unwrap();
+    chorus_server::access::scope::grant(&w.c, id, &format!("account:{id}")).unwrap();
+    chorus_server::access::scope::grant(&w.c, id, &format!("space:{SHARED}")).unwrap();
 }
 
 /// Finding 2: a thread's permissions are its parent message's channel's. Erasing the parent used to
@@ -2173,13 +2183,13 @@ fn a_thread_in_a_restricted_channel_stays_denied_after_its_parent_is_purged() {
         in_thread,
         json!({"channel_id": thread, "authors": [KAI], "text": "zqxcinthead", "entities": []}),
     );
-    assert!(!chorus_server::perms::can(&w.c, C, thread, "view").unwrap(), "the deny hides the thread before");
+    assert!(!chorus_server::access::rights::can(&w.c, C, thread, "view").unwrap(), "the deny hides the thread before");
     assert!(messages::one(&w.c, &api_data::Principal::owner(C), in_thread).unwrap().is_none());
 
     purge::run(&w.cfg, &mut w.c, &purge::Target::Message(parent.into()), "test").unwrap();
 
     assert!(
-        !chorus_server::perms::can(&w.c, C, thread, "view").unwrap(),
+        !chorus_server::access::rights::can(&w.c, C, thread, "view").unwrap(),
         "erasing the parent fell back to the thread's own id and opened the restricted channel"
     );
     let seen = messages::one(&w.c, &api_data::Principal::owner(C), in_thread).unwrap();
@@ -2242,7 +2252,7 @@ fn a_history_gated_thread_stays_hidden_after_its_parent_is_purged() {
     );
     let hidden = |w: &World| {
         assert!(messages::one(&w.c, &api_data::Principal::owner(C), in_thread).unwrap().is_none(), "REST");
-        assert!(!chorus_server::visibility::op_visible_to(&w.c, C, &inside).unwrap(), "sync");
+        assert!(!chorus_server::access::read::op_visible_to(&w.c, C, &inside).unwrap(), "sync");
         let listed = messages::channels(&w.c, &api_data::Principal::owner(C), SHARED).unwrap().unwrap();
         assert!(
             !listed["items"].as_array().unwrap().iter().any(|c| c["id"] == json!(thread)),
@@ -2258,7 +2268,7 @@ fn a_history_gated_thread_stays_hidden_after_its_parent_is_purged() {
     // because its `message` row is gone: the history rule reads the tombstone's receive time.
     let purged_parent = chorus_server::oplog::by_id(&w.c, &parent_op.id).unwrap().unwrap();
     assert!(
-        !chorus_server::visibility::op_visible_to(&w.c, C, &purged_parent).unwrap(),
+        !chorus_server::access::read::op_visible_to(&w.c, C, &purged_parent).unwrap(),
         "a pre-join tombstone leaked in sync: {purged_parent:?}"
     );
     // the author, who wrote it, still reads it
@@ -2300,7 +2310,7 @@ fn a_thread_under_a_purged_forwarded_aside_stays_hidden() {
     purge::run(&w.cfg, &mut w.c, &purge::Target::Op(forward.id.clone()), "test").unwrap();
     let seen = messages::one(&w.c, &api_data::Principal::owner(B), in_thread).unwrap();
     assert!(seen.is_none(), "erasing a forwarded aside made its thread public: {seen:?}");
-    assert!(!chorus_server::visibility::op_visible_to(&w.c, B, &inside).unwrap(), "sync served it");
+    assert!(!chorus_server::access::read::op_visible_to(&w.c, B, &inside).unwrap(), "sync served it");
     // the forward's tombstone keeps the mode the check reads
     let payload: String = w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&forward.id], |r| r.get(0)).unwrap();
     assert!(payload.contains("\"mode\":\"aside\""), "{payload}");
@@ -2342,13 +2352,13 @@ fn a_legacy_bare_tombstone_fails_closed_while_a_purged_public_parent_keeps_its_t
     );
     let listed = messages::channels(&w.c, &api_data::Principal::owner(B), SHARED).unwrap().unwrap();
     assert!(listed["items"].as_array().unwrap().iter().any(|c| c["id"] == json!(thread)), "{listed}");
-    assert!(chorus_server::visibility::op_visible_to(&w.c, B, &inside).unwrap(), "sync hid it");
+    assert!(chorus_server::access::read::op_visible_to(&w.c, B, &inside).unwrap(), "sync hid it");
     assert!(
-        chorus_server::visibility::op_visible_to(&w.c, B, &thread_create).unwrap(),
+        chorus_server::access::read::op_visible_to(&w.c, B, &thread_create).unwrap(),
         "sync withheld the thread's channel.create although it served the replies"
     );
     let b_principal = api_data::Principal::owner(B);
-    let mut view = search_view::CurrentView::new(&w.c, &b_principal).unwrap();
+    let mut view = CurrentView::new(&w.c, &b_principal).unwrap();
     assert!(view.channel_visible(thread).unwrap(), "search hid a thread under a purged public parent");
     assert!(view.message(in_thread).unwrap(), "search hid a reply under a purged public parent");
 
@@ -2358,8 +2368,8 @@ fn a_legacy_bare_tombstone_fails_closed_while_a_purged_public_parent_keeps_its_t
     assert!(seen.is_none(), "a legacy bare tombstone opened its thread: {seen:?}");
     let listed = messages::channels(&w.c, &api_data::Principal::owner(B), SHARED).unwrap().unwrap();
     assert!(!listed["items"].as_array().unwrap().iter().any(|c| c["id"] == json!(thread)), "{listed}");
-    assert!(!chorus_server::visibility::op_visible_to(&w.c, B, &inside).unwrap());
-    assert!(!chorus_server::visibility::op_visible_to(&w.c, B, &thread_create).unwrap());
+    assert!(!chorus_server::access::read::op_visible_to(&w.c, B, &inside).unwrap());
+    assert!(!chorus_server::access::read::op_visible_to(&w.c, B, &thread_create).unwrap());
 }
 
 /// Finding 2: `message_accessible` returned `true` when the parent had no row, so another account
@@ -2410,7 +2420,7 @@ fn writes_into_a_thread_under_an_erased_aside_are_refused() {
     let err_author = ack_author.error.as_ref().expect("D-271 refuses the author under an erased aside too");
     assert_eq!(
         (err_author.code.as_str(), err_author.message.as_str()),
-        (chorus_server::perms::READ_ONLY, "The message this thread belongs to was deleted")
+        (chorus_server::access::state::READ_ONLY, "The message this thread belongs to was deleted")
     );
     // and a legacy bare tombstone refuses a write too
     exec(&w.c, "UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1", [&aside_op.id]);
@@ -2513,11 +2523,11 @@ fn real_purge_of_public_thread_parent_enforces_d271_for_all_accounts_and_hides_r
             "0192f8c2-0000-7000-8000-000000000867",
             json!({"channel_id": t_open, "authors": [JUNE], "text": "zqxclateb", "entities": []}),
         ),
-        (chorus_server::perms::READ_ONLY.into(), RO_MSG.into()),
+        (chorus_server::access::state::READ_ONLY.into(), RO_MSG.into()),
     );
     assert_eq!(
         reject(B, "message.edit", r_b, json!({"message_id": r_b, "text": "zqxcbedit", "entities": []})),
-        (chorus_server::perms::READ_ONLY.into(), RO_MSG.into()),
+        (chorus_server::access::state::READ_ONLY.into(), RO_MSG.into()),
     );
     assert_eq!(
         reject(
@@ -2526,7 +2536,7 @@ fn real_purge_of_public_thread_parent_enforces_d271_for_all_accounts_and_hides_r
             r_b,
             json!({"target_type": "message", "target_id": r_b, "emoji": "💜", "member_id": JUNE}),
         ),
-        (chorus_server::perms::READ_ONLY.into(), RO_MSG.into()),
+        (chorus_server::access::state::READ_ONLY.into(), RO_MSG.into()),
     );
     assert_eq!(
         reject(
@@ -2535,7 +2545,7 @@ fn real_purge_of_public_thread_parent_enforces_d271_for_all_accounts_and_hides_r
             "0192f8c2-0000-7000-8000-000000000868",
             json!({"channel_id": t_open, "authors": [KAI], "text": "zqxclatea", "entities": []}),
         ),
-        (chorus_server::perms::READ_ONLY.into(), RO_MSG.into()),
+        (chorus_server::access::state::READ_ONLY.into(), RO_MSG.into()),
     );
     // D-480: C may not see `t_sec`'s restricted channel, so the send is the destination-channel
     // hold carrying the send text (the same answer a never-seen channel gets).
@@ -2953,7 +2963,7 @@ fn an_internal_thread_keeps_parent_channel_meta_after_parent_purge() {
 
     purge::run(&w.cfg, &mut w.c, &purge::Target::Message(parent.into()), "test").unwrap();
 
-    let meta = chorus_server::ancestry::thread_parent_meta(&w.c, thread).unwrap();
+    let meta = chorus_server::access::chain::thread_parent_meta(&w.c, thread).unwrap();
     assert_eq!(
         meta,
         Some((Some("Journal".into()), Some("book".into()), Some("#abcdef".into()), None)),
@@ -3133,8 +3143,13 @@ fn a_purged_root_leaves_the_account_unsealed() {
     root["self"]["by"] = json!(A);
     root["wraps"][0][0] = json!("device:dev-a");
     root["roster"][0][0] = json!("device:dev-a");
+    // the server verifies `self` (D-508), a statement of its own account: signed again for A
+    let scalar = chorus_core::seal::enc::unb64_arr::<32>(alg["root_sign_scalar"].as_str().unwrap(), "s").unwrap();
+    let key = chorus_core::keys::crypto::pkcs8(&chorus_core::keys::crypto::secret_from_scalar(&scalar).unwrap());
+    chorus_core::keys::records::sign_root(&mut root, A, &key, None).unwrap();
     let entity = new_id(NOW as u64, [222; 10]);
-    let root_op = w.push(A, "key.root", &format!("account:{A}"), &entity, root);
+    // written by the device it is wrapped to: a root's writer is an active device of the account (§4.8)
+    let root_op = w.push_from(A, "dev-a", "key.root", &format!("account:{A}"), &entity, root);
     let sealed = |c: &Connection| -> (Option<i64>, String, i64) {
         c.query_row(
             "SELECT sealed_at, needs, (SELECT count(*) FROM key_root) + (SELECT count(*) FROM key_recovery)

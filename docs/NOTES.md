@@ -107,14 +107,14 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   took 180 ms on the 150 ms 50k-search first screen (2026-11-07). A new timing assert should read it.
 - Budgets checked by `verify.py`: the web JS that opens the app ≤ 300 KB gz (D-116; since D-156 the
   entry script and its static imports, not every chunk; over budget, move a screen into
-  `web/src/lib/lazy-screens.ts`), wasm ≤ 500 KB gz (D-108). Notes or handoffs quoting 200 KB JS / 300 KB wasm predate those decisions.
-  Moving code behind `import()` can make the opening script *bigger*: rolldown (Vite 8) moves every
-  module that both the opening script and the new lazy file import into a shared chunk of its own,
-  and each extra chunk costs gzip overhead. Making AdvancedSharing lazy added 1.3 KB gz, and a
-  recovery.ts that imported journal.ts/persist.ts added 0.5 KB. What works (r18): a lazy file that
-  imports types only and gets what it needs passed in (`recovery.ts`'s `Host`), or a screen that
-  already sits in a shared chunk of its own (Trash, which the lazy Settings shell also imports:
-  -1.3 KB). Measure every try with `npm run build` and verify.py's `bundle_budgets` arithmetic.
+  `web/src/lib/lazy-screens.ts`), wasm ≤ 560 KB gz (D-108, raised by D-524). Notes or handoffs quoting 200 KB JS / 300 KB wasm predate those decisions.
+  Moving code behind `import()` used to make the opening script *bigger*: rolldown (Vite 8) put every
+  module that both the opening script and a lazy file import into a shared chunk of its own, and each
+  chunk costs gzip overhead (the remap screen alone: +3.1 KB for nothing new in the opening). Since
+  I3b `vite.config.ts` keeps everything the opening imports in one chunk (`codeSplitting.groups`,
+  tag `$initial`): 299.2 → 279.3 KB gz opening, 401 → 375 KB in all. The one stylesheet then has its
+  rules in import order, as `vite dev` always had; a screen-by-screen pixel comparison of both builds
+  showed no change. Measure with `npm run build` and verify.py's `bundle_budgets` arithmetic.
 - Several worktrees sharing `F:\DunBuild\chorus-target` can see each other's artifacts as fresh
   (clippy: `no profiles in the root` with the module present; CLI tests running another tree's
   `debug/chorus-server.exe`; `os error 32` on a test exe). `touch` the crate's `lib.rs`, serialize
@@ -348,11 +348,42 @@ resource costs and versioned enrollment remain open.
   native agree.
 - Bump `PROJECTION_VERSION` when a projection's shape or behaviour changes (clients rebuild their
   cached UI snapshot from retained ops); the SQL front cache has its own version.
-- `chorus-core` must stay pure. For new sorts/collections in core use `chorus_core::sort`
-  (`by`, `by_key`, `map`, `set`): each std sort instantiation costs ~4 KB of wasm. Avoid serde
+- `chorus-core` must stay pure. For new sorts in core use `chorus_core::sort` (`by`, `by_key`,
+  `ord`): each std sort instantiation costs ~4 KB of wasm. Its ordered maps and sets are
+  `chorus_core::map`'s, never the std ones: see "Compact maps" below. Avoid serde
   internally tagged enums and `flatten` (use `tagged!`); with `#[serde(remote = "Self")]` call
   `<T as Deserialize>::deserialize`, not `T::deserialize`. `wasm-opt`, `opt-level = "s"` and fat
   LTO don't help gzip size. The core `editor` feature is enabled by `chorus-ffi` only.
+- **The identity resolver costs the web core ~60 KB gz** (I3p, 2026-12-12). At 79ed89a1 the wasm
+  was 472.5 KB gz; the lineage readers add 7.6 KB, and anything that takes an `identity::Config`
+  from JSON adds ~25 KB for the parse alone and ~35 KB more for stages 2-3 and the preview: 540 KB
+  gz with `remapPreview`. That passed D-108's 500 KB, so the owner raised the budget to 560 KB
+  (D-524) and the preview ships in the one core. The real headroom was
+  ~3 KB (557.4 KB at bef03b18). I3b added the remaps reader and `create_batch` (+5 KB) and moved the
+  identity code's std sorts and `collect()`ed maps and sets onto `chorus_core::sort` (-5 KB): 557.3 KB.
+  I3u's upgrade recovery added 0.4 KB: 557.7 KB, 2.3 KB left. The gate builds the wasm but not its bindings: run `scripts/build-web-core.ps1` first,
+  or its web tests and bundle line are about the old core. D1a's device `Config` builder shares this code, but measure every addition. To see
+  what is large, build with `CARGO_PROFILE_WASM_STRIP=none` and sum the code section by function name.
+  Measure with
+  `cargo build -p chorus-wasm --target wasm32-unknown-unknown --profile wasm`, `wasm-bindgen`, then
+  gzip -9 of `chorus_wasm_bg.wasm` (the gate's bundle line reads the same bytes after `npm run build`).
+- **Compact maps** (2026-12-12, for D-524's budget). In core write
+  `use crate::map::{Map as BTreeMap, Set as BTreeSet};` (inline: `crate::map::Map`), never
+  `std::collections::BTreeMap`; `tests/choke_points.rs` fails on it. Native builds cannot see the
+  difference (there `Map` *is* `BTreeMap`), but on wasm it is a `Vec` of entries plus one shared,
+  non-generic index, because every std B-tree key/value type cost 2-5 KB of code. The same maps took the
+  web core from 559.8 to 504.3 KB gz with the same output bytes, and 50k-op loads and projections are
+  as fast as before (a node bench over the real exports: 55k ops restored, projected, absorbed in
+  random pages). It has the `BTreeMap` methods core uses: if a new one is missing, the wasm build says
+  so; add it to `map/compact.rs` and to the property test there. Two differences: `range` with its
+  ends swapped is empty instead of a panic, and `iter_mut`/`retain`/`into_iter` first put the entries
+  themselves in key order, so do not call them per op on a large map. `access/reference` keeps the std
+  maps: it is never in the wasm. What is large now: deserializers from an owned `Value` (~295 KB raw,
+  one per type already; only `Op` and `MemStore` are also read from text, on the cold-start path) and
+  the hash maps in `projector.rs` and `sync.rs` (~36 KB raw, on hot paths).
+- **Sizing two checkouts with one Cargo target:** cargo compares file times, not trees, so the second
+  checkout's `wasm` build can be "Finished" in a second with the first one's code. Touch
+  `crates/*/src/lib.rs` first.
 - UniFFI: an error field named `message` clashes with `Throwable.message` (call it `reason`);
   `uniffi.toml` sets `disable_java_cleaner` for minSdk 29; `cargo ndk` needs `--lib`; the host
   bindgen must use the same profile as its DLL.
@@ -1853,7 +1884,7 @@ window cutoffs beside it (a phone and a browser of one account usually ask with 
 Migration 0026 creates the disposable table and three narrow
 indexes (`op_target_ref`, `op_parent_ref`, `channel_parent_message`) used to detect late sends;
 migration 0027 adds `used_at`, the per-pair counter that orders those cutoffs. A miss refolds
-with the unchanged `visibility::visible_digest_in` reference, inside a savepoint on the writer.
+with the unchanged `crate::access::read::visible_digest_in` reference, inside a savepoint on the writer.
 A read-only snapshot can read or refold but never fill. Every row carries the scope's max seq:
 a stale watermark is a miss, never an answer. The SQLite integer count is checked when written
 and converted back to the core's u64 on read; the schema enforces a nonnegative count and a
@@ -2961,7 +2992,7 @@ catch-up lane.
 **The handoff is bounded (N1-3).** Under the writer: a tail of at most `HANDOFF_OPS` (2 048 ops,
 one 256 KiB page per scope); a `caught` digest per scope built from a **base computed outside the
 writer** (`paged::prepare` → `digests::digest_at`, a cached row or a refold in 1 000-op pages) plus
-a delta of at most `HANDOFF_OPS` (`visibility::digest_between`); a `scope` frame for a scope gained
+a delta of at most `HANDOFF_OPS` (`crate::access::read::digest_between`); a `scope` frame for a scope gained
 or lost since `welcome`; then the enqueue and `register`/unpause in the same hold. A tail that does
 not fit is **another segment** — the writer-held drain is gone (H-1). `digests::remember` stores the
 computed digest at the current end when the row is cold (and touches the window LRU, as the old
@@ -4884,7 +4915,7 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
 ## E2a: the version gate, the key records, and a shared target dir (2026-12-06, Claude Opus 5.5)
 
 - **A gated device's hello (digest option B).** A device below its sealed account's gate
-  (`visibility::Reader::gated`) never reads, stores, touches or extends a `scope_digest` row: its
+  (`crate::access::read::Reader::gated`) never reads, stores, touches or extends a `scope_digest` row: its
   digest is refolded from the log with the gate's filter at every hello, handoff and recheck
   (`digests::digest_for`), and it never takes `visible_digest_in`'s two `oplog::digest` shortcuts.
   So `digests::RULE_VERSION` stays `"3"` and no migration was needed. Measured
@@ -4897,7 +4928,7 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
 - **One choke point each.** "Does this op hold an envelope" is `chorus_core::seal::op::holds_envelope`
   (sealed paths of `seal::classes`, `looks_sealed`; a `$s` object in a payload it can't classify
   counts, so an old core is never sent what might be sealed). The device filter is
-  `visibility::receives(conn, Reader, op)`; the gate is `accounts::below_gate` over `accounts::needs`
+  `crate::access::read::receives(conn, Reader, op)`; the gate is `accounts::gate` over `accounts::needs`
   (the one reader of `account.needs`). Key-record checks are `chorus_core::keys::records`, asked by
   both the server (`keys::Sql`) and the access reference (`World::keys`), so the replay differential
   holds for every new refusal site.
@@ -4942,8 +4973,12 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   once for its checks; the projection parses it again, from the stored op, as a rebuild must.
   A permission change that rechecks a chat still refolds its digest once per (account, window) with a
   gated device online, the price of any cold digest there (2 µs an op, measured above).
-- **`alg.json` is a case table**, not a `fn` fixture: core's `tests/fixtures.rs` skips it by name;
-  `keys::records`' tests and the server's `keys_ops` run it.
+  The root's author check (D-508, 2026-12-08: revoked since the newest reset, holds the root below)
+  reads the `revoked` of every root since the newest reset (`json_each`, no index): on the same
+  2 000 rotations, `--release`, a rotation p50 1.3 ms (p99 19.0), the rest unchanged. Roots are rare;
+  if an account ever rotates far more, project the revoked names into a table keyed by name.
+- **`alg.json` and `root.json` are case tables**, not `fn` fixtures: core's `tests/fixtures.rs` skips
+  them by name; `keys::records`' tests and the server's `keys_ops` run them.
 - **Two test-environment traps seen in E2a r3 (2026-12-08, Fox).** Neither is from E2a's code; both
   are recorded so the next agent doesn't blame its own change.
   - `purge_stores` never removes its `purge-stores-*` worlds from `CARGO_TARGET_TMPDIR` (about 68 a
@@ -4999,3 +5034,74 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   `anyhow::Result<Result<(), Refused>>` like `keys::device_invite`, so the error keeps its source
   and goes through `failure::api`. D7's new `db::open_existing` (a writable `open_with_flags`) runs
   the same pragmas as `db::open`, so it begins IMMEDIATE too.
+
+## ACCESS-1b stage A: the access module's read side and the recorded root (2026-11-28)
+
+- **Where things went** (`docs/handoff/access-1b-plan.md` has the table): `ancestry.rs` is now
+  `access/chain.rs` whole, with the message-structure SQL (`message_meta_sql` family, erased vs never
+  seen) and `message_channel`; the permission evaluator is `access/rights.rs`; the item rule (asides,
+  the history window, `stored_public`) is `access/item.rs`; every read composition and the receive
+  rule (`op_recipients`, `op_visible_to`, the digest pages, `backfill_for_public_send`, the REST
+  `message_sql`, `readable_by`, `live_channel`) is `access/read.rs`; `subject::of` replaces
+  `perms::message_target`; `state::of` replaces `perms::read_only`. `visibility.rs` keeps only the
+  write half and `perms.rs` the write decisions until stage C. `CurrentView` (search's `find`) waits
+  for stage B with `access::identity`.
+- **Name-based guards follow file names.** `data_locations.rs`'s parent-channel scan keys on the
+  file name (`chain.rs`, `read.rs`; since Astra A-6 the path under `src/`, `access/chain.rs`), `ancestry_invariants` on `access/chain.rs` and on the list
+  of public items there (a new public fn in `chain.rs` must be classified one-hop or whole-chain), and
+  `access_choke_point` fails on a stale allow entry, so a move shows up as both a leak and a stale
+  entry until the lists are edited in the same commit.
+- **The recorded root is a fixpoint, not a walk.** `channel.root_channel_id`/`depth` place a root
+  channel at `(id, 0)` and a thread at its parent channel's root one deeper (same non-empty space,
+  ≤ 32); nothing else is placed. The projector re-places a channel after every `channel.*` op (a
+  `channel.set` payload may name the columns: the generic `.set` writes any payload key that is a
+  column) and settles the space's unplaced threads when a channel is placed or a waited-on message
+  arrives; a rebuild and the 0041 migration (reserved as 0040; E2a merged first) run `fill_roots` once. `tests/channel_root.rs` pins it
+  equal to `walk` after every op in 40 arrival orders, across a purge (the tombstone's `channel_id`),
+  a late root, the depth cap and a replayed migration. Readers still walk in stage A.
+- **Trap: Python on Windows writes CRLF** in text mode. Scripts that rewrite sources must open with
+  `newline=''` (`cargo fmt` turns most files back, not all).
+
+## ACCESS-1b: integration merged in (60da0ba6, 2026-12-08)
+
+- **Every rule integration changed in a function 1b had moved now lives in `access/`.** E2a's
+  version gate (`Reader`, `gate_passes`, `receives`, `visible_digest_for`, `Reader` on the digest
+  pages) is in `access::read`; Wave 11's G0 row shape (`message_row_shape_sql`) is in `access::item`
+  and `access::read`'s REST rules (`live_message_sql`, `message_in_verified_channel_sql`) apply it, so
+  `one`, `list`, `readable_by` and polls get it in one place; the roster release (`roster_for`) is in
+  `access::redact`; the r4-high-1 absent-parent text is `access::state::Closed::ParentUnknown`, worded
+  by `perms::closed_denial` (the sealed `WriteDenial` stays in `perms` until stage C). The notification
+  sender (`activity::ShownSender`) stays in `activity.rs`: it is payload rendering. (Stage B moved its
+  whole access question, shared space + not the author + `names_hidden`, into
+  `access::redact::SenderNames`.)
+- **A poll's parent message reads by the REST device rule *and* r12 #4.** `polls::readable` asks
+  `access::read::device_message_sql` (Astra A-4) and, for the author's own message, also
+  `access::read::channel_visible` (ACCESS-1a r12 #4, Wave 11 Hydrogen F4). REST keeps D-453's own-row
+  reading until slice 1c; the two answers differ there on purpose.
+- **Trap: building a database "one migration behind" with a bare `execute_batch`.** Since 0040 adds
+  columns in Rust (`db::key_root_columns`), a hand-run `MIGRATIONS[..n]` loop leaves them out and the
+  next rebuild fails on `account.sealed_at`. Use `db::apply_bare(conn, name, sql)` per migration
+  (`db::migrate_to` does). And never assert that a named migration is `MIGRATIONS.last()`: find its
+  position.
+
+## ACCESS-1b stage B: notify, export, redact, scope, blob and `find` in `access/` (2026-12-11)
+
+- **`find` is `access::read::CurrentView`.** `search_view.rs` is gone: the view and search's SQL filter
+  (`read::find_message_sql`) are in `access::read`, the clear-chat cutoff and the audience parse in
+  `access::item` (`every_cutoff` is the one `chat_hidden:` reader), the search card in
+  `access::redact`, the D-097/D-098 kept-chat predicate in `access::identity`. A struct defined in
+  `read.rs` with `impl` blocks in `item.rs` and `redact.rs`; its fields are `pub(in crate::access)`.
+- **`find` is not `fetch` for a `members` aside.** `find` (search, its cards, blob reads) shows a
+  `members` aside only while one of its listed members is in the reader's *current* front (D-114),
+  even to its own author; `fetch` (`messages::one`) shows an author its own aside always. A test world
+  with no front sees the two disagree; `tests/access_callers.rs` puts Ash in front for that reason.
+- **Rows for surfaces inside `access/`** are keyed to their `access/` file: the call-site scan only
+  tracks `access::read` callers outside `access/`, and its stale check exempts `access/` rows.
+
+## Android remap sheet (I3c, 2026-12-12)
+
+- The system document picker can pause the activity long enough for the sync socket to close.
+  On return the URI arrives before sync is ready. Wait for the pending writes to reach the server
+  before starting the full export. Checking once left an empty document on the emulator.
+- Back can hide a Material sheet before its dismiss callback. On Keep editing, mount the drawer
+  again with the retained step and draft so the selection stays visible.

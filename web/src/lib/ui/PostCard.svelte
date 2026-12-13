@@ -32,6 +32,9 @@
   import { longPress } from '../long-press';
   import { actors, frontingIds, type MemberChange } from '../many-members';
   import ManyMembersSheet from './ManyMembersSheet.svelte';
+  import { authorIds, authorText, lineageOf, mentionReads } from '../lineage';
+  import { quoteRead } from '../post-threads';
+  import RecordedAs from './RecordedAs.svelte';
 
   let { post, people, dark, reactions, speaker, compactEntry = false, onreply, onreact, projection, replyCount = 0, replyToNames, inThread = false, quote = null, social, saved, repostedBy, full = false, quoteCount = 0, onquotes, reactorNames }: {
     post: PostRow; people: Map<string, MemberRow>; dark: boolean;
@@ -82,10 +85,16 @@
   const whole = $derived(full || inThread);
   const previewing = $derived(!whole && !bodyExpanded && preview.truncated);
   const name = (id: string) => people.get(id)?.display_name ?? people.get(id)?.name ?? reactorNames?.get(id) ?? 'Someone';
-  const names = $derived(post.authors.map(name).join(' & ') || 'Someone');
-  const lead = $derived(people.get(post.authors[0] ?? ''));
+  // whose it is (IDENTITY §4.2): the heirs' names and face, with who was recorded under them
+  const lineage = $derived(projection ? lineageOf(projection) : null);
+  const by = $derived(lineage?.byline(post) ?? null);
+  const authors = $derived(authorIds(lineage, post));
+  const reads = $derived(lineage ? (id: string) => mentionReads(lineage, id, post.occurred_at, name) : undefined);
+  const quoted = $derived(quoteRead(quote, lineage, name));
+  const names = $derived(authorText(lineage, post, name) || 'Someone');
+  const lead = $derived(people.get(authors[0] ?? ''));
   // one author's handle beside their name, as Figma F6.3 (D-126); joint posts show only names
-  const handle = $derived(post.authors.length === 1 ? shownHandle(lead, projection ? memberHandles(projection, sync.accountId) : new Map()) : undefined);
+  const handle = $derived(authors.length === 1 ? shownHandle(lead, projection ? memberHandles(projection, sync.accountId) : new Map()) : undefined);
   const color = $derived(core.adaptColor(lead?.color ?? '#A09184', dark));
   const hearts = $derived(reactions.get(HEART) ?? []);
   const hearted = $derived(!!speaker && hearts.includes(speaker));
@@ -180,9 +189,9 @@
   onclick={(event) => { if (!full && !editing && opensPost(event)) router.go(`/journal/post/${encodeURIComponent(post.id)}`); }}>
   {#if repostedBy}<p class="reposted"><Icon name="repost" size={14} />{repostedBy} reposted</p>{/if}
   <div class="frame">
-    <a class="avatar" href="#/profile/{post.authors[0] ?? ''}" aria-label="{name(post.authors[0] ?? '')}’s profile"><AvatarImage hash={lead?.avatar_blob} glyph={lead?.sigils[0] ?? name(post.authors[0] ?? '')[0]} name={name(post.authors[0] ?? '')} /></a>
+    <a class="avatar" href="#/profile/{authors[0] ?? ''}" aria-label="{name(authors[0] ?? '')}’s profile"><AvatarImage hash={lead?.avatar_blob} glyph={lead?.sigils[0] ?? name(authors[0] ?? '')[0]} name={name(authors[0] ?? '')} /></a>
     <div class="identity">
-        <span class="authors">{#each post.authors as id, i (id)}{#if i} &amp; {/if}<a href="#/profile/{id}">{name(id)}</a>{/each}</span>
+        <span class="authors">{#each authors as id, i (id)}{#if i}{by?.seps[i] ?? ' & '}{/if}<a href="#/profile/{id}">{name(id)}</a>{/each}</span>
         {#if handle}<span class="handle">@{handle}</span>{/if}
         <span class="when">· <a href={threadHref} title={fullTimestamp(post.occurred_at)}><time datetime={new Date(post.occurred_at).toISOString()}>{shortAgo(post.occurred_at)}</time></a>{#if post.edited} · edited{/if}</span>
         {#if full}<Pill style="margin-left: auto">{audienceLabel}</Pill>{/if}
@@ -190,11 +199,12 @@
         {:else if post.visibility.mode === 'buckets'}{@const b = projection ? buckets(projection).find((x) => post.visibility.bucket_ids?.includes(x.id)) : undefined}<span class="audience"><BucketGlyph icon={b?.icon} color={b?.color} size={14} />{audienceLabel}</span>{/if}
     </div>
     <div class="main">
+      {#if by}<RecordedAs {by} nameOf={name} />{/if}
       {#if post.reply_to && !inThread}<a class="reply-ref" href="#/journal/post/{encodeURIComponent(post.reply_to)}">Replying to {replyToNames ?? 'a post'}</a>{/if}
       {#if post.cw}<button class="cw" aria-expanded={expanded} onclick={() => (expanded = !expanded)}><span>Content warning: {post.cw}</span><span class="cw-toggle">{expanded ? 'Hide' : 'Show'}</span></button>{/if}
       {#if !post.cw || expanded}
         {#if post.title}<h3 class="display">{post.title}</h3>{/if}
-        {#if post.text}<div class="body">{#if previewing}<RichText text={preview.text} entities={preview.entities} />…{:else}<RichText text={post.text} entities={post.entities} />{/if}</div>{/if}
+        {#if post.text}<div class="body">{#if previewing}<RichText text={preview.text} entities={preview.entities} {reads} />…{:else}<RichText text={post.text} entities={post.entities} {reads} />{/if}</div>{/if}
         {#if !whole && preview.truncated}
           {#if compactEntry && post.kind === 'entry' && !bodyExpanded}<a class="expand" href={threadHref}>Show more</a>
           {:else}<button class="expand" aria-expanded={bodyExpanded} onclick={() => (bodyExpanded = !bodyExpanded)}>{bodyExpanded ? 'Show less' : 'Show more'}</button>{/if}
@@ -205,7 +215,7 @@
         {#if post.kind !== 'entry' && post.tags.length}<p class="tags">{#each post.tags as tag (tag)}<span>#{tag}</span>{/each}</p>{/if}
         {#if post.attachments?.length}<PostMedia attachments={post.attachments} who={names} occurredAt={post.occurred_at} />{/if}
         {#if poll && projection}<PollCard {projection} parentId={post.id} {poll} member={speaker} internal={post.visibility.mode === 'private'} onclose={own ? () => closePost(post.id) : undefined} />{/if}
-        {#if quote}<QuoteEmbed {quote} />{/if}
+        {#if quoted}<QuoteEmbed quote={quoted} />{/if}
         {#if full}
           <p class="detail-time">{detailTime}</p>
           {#if replyCount || reposts || quoteCount || hearts.length}

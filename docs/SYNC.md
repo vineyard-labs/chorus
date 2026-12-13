@@ -806,6 +806,23 @@ may read, and an account resumed later gets its queued writes accepted on the ne
 answer `403 suspended`, uploads `403 suspended`, and a new sign-in `403 suspended`; exporting stays
 possible (D-167: read and export, no writes).
 
+**After an update (`upgrade_required`, IDENTITY §11.2, D-185, D-528).** A `welcome` without
+`read_only` says this device states everything its account needs. The engine then drops the refusals
+whose code is `upgrade_required`, and only those, puts their ops back in the outbox in `(HLC, id)`
+order, and sends them as they were written (`ClientStore::relist_upgraded`): the ids, payloads,
+times and `seen_seq` are the stored rows', so one that landed after all is answered as a duplicate.
+It is saved with the metadata, like any refusal. It reads saved refusals as well as the
+session's own, an older build's included. Under any `read_only` value nothing is dropped. Tests:
+`chorus-core/tests/upgrade_recovery.rs` (web and Android run the same cases) and the server's
+`version_gate::what_an_outdated_device_wrote_lands_once_after_it_updates`.
+
+On the web, the same writable welcome clears every upload refused for `upgrade_required` in
+one transaction for this device and account before sending files. A welcome during a flush
+waits its turn. A failed transaction retries, and a failed send leaves the other files ready.
+Other refusals still wait for Retry. A read-only welcome pauses sends, including timer retries.
+Only the syncing tab is welcomed, so only it sends: Retry in another tab asks it to (`flush` on the
+tabs' channel), and a file added or retried during a flush goes in that flush.
+
 **A dependent across batches (`unknown_parent`).** When the parent is not in the same batch, the
 device decides from what it knows of the op that creates the entity (`ClientStore::parent_state`):
 its own creating op still unconfirmed (held by slow mode, waiting for an upload, offline, or being
@@ -915,7 +932,7 @@ user action
   in `hello.window` (epoch ms). The digest problem — an evicted op mustn't look missing — is
   solved by both sides leaving the same ops out, so nothing evicted is remembered: for that
   connection the server skips those ops in catch-up, live fan-out and repair pulls, and
-  computes `caught` digests without them (`visibility::visible_digest_in`); the device drops
+  computes `caught` digests without them (`crate::access::read::visible_digest_in`); the device drops
   them at connect (`ClientStore::trim`, before the hello's digests are taken) and when an ack
   confirms one (`trim_ids`), reporting them in `Changes.removed`. It's by **received** time, not
   written time: a message written offline months ago that arrived today is newer than any
@@ -1084,7 +1101,7 @@ closes the window with `reconcile-close` or `POST /admin/reconcile/close`.
 Areas: `hlc`, `time`, `lww`, `set`, `groups_cycle`, `front`, `review`, `text_entities` (`fixtures/text/`, headings: `headings_*`, D-134),
 `speaker_parse`, `feed_query`, `visibility`, `digest`, `poll` (D-081/D-086; test-only helper
 adapters documented in `fixtures/poll/README.md`), `search` (message search: the web's word
-index runs these too, `web/src/lib/search.test.ts`). `ticks` (D-131: `ticks_for` and `ticks_upto`; the web and Android clients call the same core). `member_state` (D-138/D-159: reading a member's state, clear on leave, the shared part, and `validate_op` for its pref; test-only adapters in `fixtures/member_state/README.md`; the web and Android state parsers run the `parse_*` vectors). `perms` (D-133: `space_perms`, the permission rule with channel and space levels; the clients call the same core through wasm/UniFFI). `handover` (D-132: `handover_view`, delivery at the next switch, unread, checklist and "last fronted"; `fixtures/handover/README.md`), and `text/hashtags.json` (`note_tags`, Notes' tag chips); the clients call the same core through wasm/UniFFI. Rust runs all of them in CI. Any non-Rust
+index runs these too, `web/src/lib/search.test.ts`). `ticks` (D-131: `ticks_for` and `ticks_upto`; the web and Android clients call the same core). `member_state` (D-138/D-159/D-527: reading a member's state, clear on leave, the shared part, and `validate_op` for its pref; test-only adapters in `fixtures/member_state/README.md`; the web and Android state readers run the `parse_*` and `clear_on_leave_*` vectors, and the `last_leaves_*` ones through a replica). `perms` (D-133: `space_perms`, the permission rule with channel and space levels; the clients call the same core through wasm/UniFFI). `handover` (D-132: `handover_view`, delivery at the next switch, unread, checklist and "last fronted"; `fixtures/handover/README.md`), and `text/hashtags.json` (`note_tags`, Notes' tag chips); the clients call the same core through wasm/UniFFI. Rust runs all of them in CI. Any non-Rust
 reimplementation must run them too.
 
 ### 9.2 Convergence simulator
@@ -1145,7 +1162,7 @@ What a run does depends only on its seed; the timing is real. At quiescence (eve
 for 600 ms), per device against the final database:
 
 - its scopes are the account's (`ingest::scopes_of`); for each scope it holds exactly the ops
-  `visibility::op_visible_to` allows the account, with the server's stamps, and the same
+  `crate::access::read::op_visible_to` allows the account, with the server's stamps, and the same
   digest as `visible_digest`; nothing in scopes it doesn't have;
 - its outbox is empty; every rejected op has a code and a message;
 - a final `recheck` of every scope repairs nothing, and repairs stayed bounded (a repair per

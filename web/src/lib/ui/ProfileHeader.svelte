@@ -6,11 +6,16 @@
   import type { Snippet } from 'svelte';
   import { core } from '../core';
   import AvatarImage from './AvatarImage.svelte';
+  import StatusLine from './StatusLine.svelte';
 
-  let { banner, avatar, glyph, name, handle, color, subtitle = '', dark, actions, children }: {
+  let { banner, avatar, glyph, name, handle, color, status = null, marker = null, subtitle = '', dark, actions, children }: {
     banner?: string | null; avatar?: string | null; glyph: string; name: string;
     /** The shown handle, without the `@`: only ever one (the editor lists the rest). */
     handle?: string | null; color?: string | null;
+    /** The member's status line (IDENTITY §5.9), already checked against clear-on-leave; ours only. */
+    status?: string | null;
+    /** "dormant since 1 Dec 2026" (lineage.ts `marker`); ours only. */
+    marker?: string | null;
     subtitle?: string; dark: boolean; actions?: Snippet; children?: Snippet;
   } = $props();
   const tone = $derived(color ? core.adaptColor(color, dark) : null);
@@ -26,6 +31,8 @@
   </div>
   <h1 class="display" style="color: {tone?.name ?? 'inherit'}">{name}</h1>
   {#if handle}<p class="handle">@{handle}</p>{/if}
+  <StatusLine text={status} class="status" />
+  <StatusLine text={marker} class="status" />
   {#if subtitle}<p class="subtitle">{subtitle}</p>{/if}
   {@render children?.()}
 </header>
@@ -42,5 +49,6 @@
   .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--s-2); padding-bottom: var(--s-1); }
   h1 { margin: var(--s-1) 0 0; overflow-wrap: anywhere; }
   .subtitle { margin: 0; color: var(--ink-3); }
+  .profile-head :global(.status) { font-size: var(--fs-sm); }
   .handle { margin: calc(-1 * var(--s-1)) 0 0; color: var(--ink-2); overflow-wrap: anywhere; }
 </style>

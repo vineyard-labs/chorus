@@ -54,10 +54,19 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     // E2a (ENCRYPTION §4.8). Reserved as 0041 and renamed to 0040 when E2a merged before ACCESS-1b,
     // which now follows it (NUMBERS.md). Its columns: [`key_root_columns`].
     ("0040_key_root", include_str!("../migrations/0040_key_root.sql")),
+    // ACCESS-1b (ACCESS.md §4.6): every channel's recorded root and depth. Reserved as 0040, moved to
+    // 0041 because E2a merged first. Its late fill: [`crate::access::chain::fill_roots`].
+    ("0041_channel_root", include_str!("../migrations/0041_channel_root.sql")),
+    // IDENTITY §3.3 step 1 (I3a, D-520): `remap`, `remap_entry`, `remap_member`. Reserved in
+    // NUMBERS.md.
+    ("0042_identity_remap", include_str!("../migrations/0042_identity_remap.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.
 const KEY_ROOT: &str = "0040_key_root";
+
+/// The migration whose recorded roots [`crate::access::chain::fill_roots`] fills by the walk.
+const CHANNEL_ROOT: &str = "0041_channel_root";
 
 /// Run one migration's SQL and the steps it needs in Rust, in the caller's transaction.
 fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
@@ -70,6 +79,9 @@ fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
     }
     if name == KEY_ROOT {
         key_root_columns(tx)?;
+    }
+    if name == CHANNEL_ROOT {
+        crate::access::chain::fill_roots(tx)?;
     }
     Ok(())
 }
@@ -269,8 +281,21 @@ pub fn check_migratable(conn: &Connection) -> anyhow::Result<usize> {
 }
 
 /// Apply pending migrations, each in its own transaction. The caller backs up first when the
-/// database already holds data (OPS.md §5).
+/// database already holds data (OPS.md §5). Each applied migration is logged at INFO: an upgrade of a
+/// database that holds data is worth reading in the log.
 pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
+    migrate_logged(conn, false)
+}
+
+/// [`migrate`] for a database this process just created to fill itself (a rebuild's fresh file, an
+/// export's copy): every migration from the first is logged at DEBUG, not INFO. Such a build applies
+/// all of them each time, and forty INFO lines per automatic rebuild read like an upgrade that never
+/// happened (ns2, deploy 3).
+pub fn migrate_new(conn: &mut Connection) -> anyhow::Result<usize> {
+    migrate_logged(conn, true)
+}
+
+fn migrate_logged(conn: &mut Connection, quiet: bool) -> anyhow::Result<usize> {
     let from = check_migratable(conn)?;
     for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(from) {
         let tx = conn.transaction()?;
@@ -295,7 +320,11 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
             }
         }
         tx.commit()?;
-        tracing::info!(migration = name, "applied");
+        if quiet {
+            tracing::debug!(migration = name, "applied");
+        } else {
+            tracing::info!(migration = name, "applied");
+        }
     }
     // A database already at this build's schema still starts a new identity cache generation: an
     // in-process entry from any earlier run of this binary must never answer (D-448). A database the
@@ -306,6 +335,23 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
     Ok(MIGRATIONS.len() - from)
 }
 
+/// One migration's SQL and the schema steps it takes in Rust (`0040`'s [`key_root_columns`], `0041`'s
+/// root fill), without 0013's and 0018's data repairs, recording nothing: how a test builds a
+/// database "N migrations behind" (`for (name, sql) in &MIGRATIONS[..n]`). A bare `execute_batch`
+/// of the SQL is not enough since 0040 added columns in Rust: a later rebuild then fails on a
+/// missing `account.sealed_at` (the ACCESS-1b merge found five such loops).
+#[doc(hidden)]
+pub fn apply_bare(conn: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
+    conn.execute_batch(sql).with_context(|| format!("migration {name}"))?;
+    if name == KEY_ROOT {
+        key_root_columns(conn)?;
+    }
+    if name == CHANNEL_ROOT {
+        crate::access::chain::fill_roots(conn)?;
+    }
+    Ok(())
+}
+
 /// Apply migrations up to and including `name`, recording the schema version as `migrate` does
 /// (tests that must start from a pre-upgrade schema).
 #[cfg(test)]
@@ -314,11 +360,7 @@ pub(crate) fn migrate_to(conn: &mut Connection, name: &str) -> anyhow::Result<()
         MIGRATIONS.iter().position(|(n, _)| *n == name).ok_or_else(|| anyhow::anyhow!("no migration named {name}"))?;
     for (i, (migration, sql)) in MIGRATIONS.iter().enumerate().take(upto + 1) {
         let tx = conn.transaction()?;
-        // the SQL and the columns a migration adds in Rust, without 0013's and 0018's data repairs
-        tx.execute_batch(sql)?;
-        if *migration == KEY_ROOT {
-            key_root_columns(&tx)?;
-        }
+        apply_bare(&tx, migration, sql)?;
         tx.execute(
             "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -679,6 +721,54 @@ mod tests {
         let tx = c.transaction().unwrap();
         apply(&tx, name, sql).unwrap();
         tx.commit().unwrap();
+    }
+
+    /// IDENTITY I3a: `0042_identity_remap` on a database one migration behind (this line's previous
+    /// head is `0040_key_root`), its CHECKs, and the same SQL
+    /// run again on a rewound database leaving its rows alone.
+    #[test]
+    fn identity_remap_tables_arrive_once_and_replay() {
+        const REMAP: &str = "0042_identity_remap";
+        let mut c = open_memory().unwrap();
+        migrate_to(&mut c, "0040_key_root").unwrap();
+        set_meta(&c, "last_migration", "0040_key_root").unwrap();
+        let tables = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table'
+                 AND name IN ('remap', 'remap_entry', 'remap_member')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(tables(&c), 0);
+        assert!(migrate(&mut c).unwrap() >= 1);
+        assert_eq!(tables(&c), 3);
+        c.execute(
+            "INSERT INTO remap (id, account_id, effective_at, scope, op_id) VALUES ('r', 'a', 1, 'partial', 'o')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO remap_entry (remap_id, entry_id, position, mode, past, counts, handles)
+             VALUES ('r', 'e', 0, 'replaced', 'heirs', 'merged', 'keep')",
+            [],
+        )
+        .unwrap();
+        for bad in [
+            "INSERT INTO remap (id, account_id, scope) VALUES ('s', 'a', 'most')",
+            "INSERT INTO remap_entry (remap_id, entry_id, position, mode, past, counts, handles)
+             VALUES ('r', 'f', 1, 'merged', 'heirs', 'merged', 'keep')",
+            "INSERT INTO remap_member (remap_id, entry_id, side, member_id, position) VALUES ('r', 'e', 'up', 'm', 0)",
+        ] {
+            assert!(c.execute(bad, []).is_err(), "{bad}");
+        }
+        let (name, sql) = MIGRATIONS.iter().find(|(n, _)| *n == REMAP).unwrap();
+        let tx = c.transaction().unwrap();
+        apply(&tx, name, sql).unwrap();
+        tx.commit().unwrap();
+        let rows: i64 = c.query_row("SELECT count(*) FROM remap_entry", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "a replay keeps the rows");
     }
 
     #[test]

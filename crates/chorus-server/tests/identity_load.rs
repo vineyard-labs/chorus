@@ -9,7 +9,6 @@ mod common;
 
 use chorus_core::identity::access::ChannelKind;
 use chorus_core::identity::access::Malformed;
-use chorus_server::identity_load;
 use common::identity::{World, dm};
 use serde_json::json;
 
@@ -24,7 +23,7 @@ fn nested_subsystems_load_their_groups_members_and_pref_clocks() {
     w.group_member(&a, &moss_group, &fern);
     let at = w.at();
 
-    let loaded = identity_load::load(&w.c, &a, at).unwrap();
+    let loaded = chorus_server::access::identity::load(&w.c, &a, at).unwrap();
     assert_eq!(loaded.config.account_id, a);
     assert_eq!(loaded.config.groups[&garden_group].kind, chorus_core::identity::GroupKind::Subsystem);
     assert_eq!(loaded.config.groups[&garden_group].members, vec![moss.clone()]);
@@ -55,7 +54,7 @@ fn an_archived_part_keeps_its_flag_and_its_group_membership() {
     w.delete(&a, &deleted);
     let at = w.at();
 
-    let loaded = identity_load::load(&w.c, &a, at).unwrap();
+    let loaded = chorus_server::access::identity::load(&w.c, &a, at).unwrap();
     assert!(loaded.config.members[&moss].archived);
     assert!(!loaded.config.members[&moss].deleted);
     assert!(loaded.config.members[&deleted].deleted);
@@ -77,7 +76,7 @@ fn a_malformed_stored_member_list_loads_as_malformed() {
     w.c.execute("UPDATE channel SET member_ids = ?2 WHERE id = ?1", rusqlite::params![chat, r#"{"a": 1}"#]).unwrap();
     let at = w.at();
 
-    let loaded = identity_load::load(&w.c, &a, at).unwrap();
+    let loaded = chorus_server::access::identity::load(&w.c, &a, at).unwrap();
     assert_eq!(loaded.chats[&chat].listed, Err(Malformed));
     assert_eq!(loaded.chats[&general].listed, Ok(Vec::new()), "an absent list is unrestricted");
 }
@@ -96,7 +95,7 @@ fn a_deleted_channel_loads_with_its_flag_and_a_thread_with_its_parent() {
     let thread = w.channel(&a, &space, "thread", "Thread", json!({"parent_message_id": message}));
     let at = w.at();
 
-    let loaded = identity_load::load(&w.c, &a, at).unwrap();
+    let loaded = chorus_server::access::identity::load(&w.c, &a, at).unwrap();
     assert!(loaded.chats[&gone].deleted, "channel.delete sets deleted_at");
     assert!(!loaded.chats[&gone].archived);
     assert_eq!(loaded.chats[&thread].kind, ChannelKind::Thread);
@@ -127,7 +126,7 @@ fn a_named_front_with_configured_layers_loads_as_stage_2_reads_it() {
     );
     let at = w.at();
 
-    let loaded = identity_load::load(&w.c, &a, at).unwrap();
+    let loaded = chorus_server::access::identity::load(&w.c, &a, at).unwrap();
     let body = &loaded.presence.system.fronts[&a];
     assert_eq!(body.authorship_layers, Some(chorus_core::sort::set(["quiet".to_string()])), "configured");
     assert_eq!(body.purpose_layers.get("mentions"), Some(&Some(std::collections::BTreeSet::new())));
@@ -145,7 +144,7 @@ fn a_named_front_with_configured_layers_loads_as_stage_2_reads_it() {
 #[test]
 fn every_statement_is_a_lookup_or_a_bounded_read() {
     let w = World::new();
-    for (name, sql) in identity_load::statements() {
+    for (name, sql) in chorus_server::access::identity::statements() {
         let mut st = w.c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let count = st.parameter_count();
         let bound: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text("acct".into()); count];
@@ -177,8 +176,8 @@ fn every_statement_is_a_lookup_or_a_bounded_read() {
 /// list, and the source may spell it out only once (the `front_ops_where!` macro).
 #[test]
 fn the_front_op_predicate_is_written_once() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/identity_load.rs");
-    let src = std::fs::read_to_string(&path).expect("read identity_load.rs");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/access/identity.rs");
+    let src = std::fs::read_to_string(&path).expect("read access/identity.rs");
     let lexed = common::source_scan::lex(&src);
     let spelled: Vec<String> = lexed
         .strings
@@ -188,7 +187,7 @@ fn the_front_op_predicate_is_written_once() {
         .collect();
     assert_eq!(spelled.len(), 1, "the front-op predicate is spelled {} times: {spelled:?}", spelled.len());
 
-    let statements = identity_load::statements();
+    let statements = chorus_server::access::identity::statements();
     let sql = |name: &str| {
         statements.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name} is in statements()")).1.clone()
     };

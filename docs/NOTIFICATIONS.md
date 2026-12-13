@@ -94,14 +94,40 @@ Stored as JSON: defaults on the account, per-bucket (`bucket.ceiling`), per-foll
 (`follow.ceiling`). Effective value per field: follow override → most permissive among the
 follower's buckets → account default.
 
-**Policy changes apply to what is still pending (D-115).** A reveal is planned when the front
-changes, under the policy of that moment. When the policy changes before it is revealed (a
-bucket's ceiling, who is in a bucket, a deleted bucket, a follow override, the account default,
-a member's `notify_policy`), every pending reveal of that account is planned again from the same
-switch time under the new rules (`notifier::on_policy_change`): a stricter rule makes it later,
-smaller or silent, a looser one may make it sooner. Nothing already revealed changes. Under
-`sequence` stacking the states in between are no longer revealed one by one, only the current
-one. A bucket's name and icon are presentation only and never re-plan.
+**While a switch is waiting (D-115, D-529, D-531).** A waiting reveal keeps what was planned at its
+switch: who it shows, its time, its delay and whether it alerts. Each friend and front has its own.
+When it falls due we ask once more what this friend may see *now*, and show only that part. The
+friend's follow and front access, the sharing rules, the front's own notification layers, each status's audience, and whether a member,
+group, custom state or tag was deleted (or a member archived) all count. This can take someone out, turn
+a name into “Someone”, or drop a status. It never adds anyone, gives a name back to “Someone”, or
+shows anything sooner. If nothing new is left, nothing is told, not even that something waited.
+
+So the order of edits before the due time doesn't matter: someone hidden and then allowed again
+still appears at the original time. An edit that makes the delay longer moves the reveal later at
+once; nothing moves it earlier, and an edit that doesn't concern it leaves it alone. The delay is
+the owner's: a member's extra delay counts for everyone new in the reveal, whatever the friend
+chose to be alerted about.
+
+**Who can appear, and when.** Someone a friend hasn't been shown, and who wasn't part of the
+switch that is waiting, appears only with a real switch on that front, with that switch's time
+and delay. If that switch is told late (a typed earlier time, a phone that was offline) and
+sharing was edited after its time, it counts from when we were told. Undoing a switch, answering
+a review card or correcting an old switch never brings them in or gives them a time or an alert.
+Moving someone to or from a layer the friend sees, or making a front follow another, counts as a switch
+for those people only. So does a member made offline who reaches us after the switch that named
+them: they come in alone, from then on.
+
+**One after another, or only the latest.** With `collapse`, a new switch replaces what waits. With
+`sequence` it joins the end of the line, also when it goes back to who the friend already sees.
+
+**Undo.** The friend is left with what they would have had without the mistaken switch: a reveal
+it had replaced waits again as it was, with its time, delay and alert. If the mistake was already
+shown, the friend goes back to who they knew, after the usual delay and without an alert. Taking away
+access to a front, or deleting it, ends this for good: an undo never brings back something from before.
+
+**A status that waits (D-138)** has its own delay, and holds back the reveal it joins. Made private,
+changed or cleared before the friend saw it, the old one is never shown. One the friend
+already sees goes after the usual delay. Already revealed history stays as it was.
 
 Each bucket (D-115) has a name, an icon (one of the shared set in `fixtures/ui_bucket_controls.json`
 or its own emoji), a colour and its ceiling. Basic shows the presets; Advanced shows every field below, each inherited until
@@ -259,12 +285,15 @@ Rules:
    socket frame, never an op, SSE event, webhook, export, push or inbox item. Ticks between a
    system's own members need none of this: those marks already sync to the account's own devices.
    Receipts grant or bypass no follower-front access, delay or reveal rule.
-10. Member states (D-138, D-159) are front-adjacent: "Tired" next to a name says that member is
+10. Member states (D-138, D-159, D-527) are front-adjacent: "Tired" next to a name says that member is
    in the front. A state reaches a follower only on a shown member's entry in
    `follower_front_view`, and only at a reveal: the queued change snapshots, per follower, the
    states of the members it shows that are in each state's audience (the profile-part rule,
-   `profiles::Viewer`) and still showing (one that clears on leave is gone once the member's
-   stretch in that front began after it was set; a stretch the server can't place hides it).
+   `profiles::Viewer`) and still showing. One that clears on leave is gone once the member left
+   that front after it was set, as this follower is shown the front: only the layers it shares
+   and their ceiling lets through count, and no other front ever does, so neither a state that
+   goes nor one that stays says where else the member was; a stretch the server can't place
+   hides it. One set before the member came in goes out with their arrival's reveal.
    "Someone" entries carry nothing; only tags and note leave (`state:<id>` tags as the custom
    state's name), never `at` or the audience; history and stats never carry states. A state
    change, an audience change (bucket, follow either way, sharing policy) or a clear-on-leave
@@ -273,7 +302,8 @@ Rules:
    states differ from the ones before it is due no sooner than settle + the ceiling's delay after
    the server accepted the change (`states_due`), so a state set as someone switches in never
    shows early, and joining a reveal already planned keeps that reveal's ping and never makes it
-   sooner. Not shown anywhere else: not on member profiles (`/accounts/{id}/members`), not in a DM
+   sooner. A snapshot still waiting is judged again when it is due (§3): a state no longer shared,
+   cleared or changed by then is left out unless the follower already sees it. Not shown anywhere else: not on member profiles (`/accounts/{id}/members`), not in a DM
    with another account, not in shared feeds' `fronting:`.
 
 11. **Fronting status shared with a space** (D-133, `space_fronts.rs`) is a sharing path of its
@@ -351,7 +381,7 @@ never imply eligibility. Raw front/purpose metadata remains private to the ownin
   internal space hears about mentions there like any other account.
 - **Only what sync would send (D-147).** Another account is notified of a message (any kind
   above: `dm`, `mention`, `reply`, `message`, `member_dm`) only if sync would send it that
-  message (`visibility::op_visible_to`): public, in a channel it may view, and not in a thread
+  message (`crate::access::read::op_visible_to`): public, in a channel it may view, and not in a thread
   under a message it can't see. A thread is as private as its parent, so a thread under a
   system-only aside notifies nobody outside the account, whatever is said in it.
 - **Forwards (D-151).** A `message.forward` notifies exactly like a `message.send` (every rule

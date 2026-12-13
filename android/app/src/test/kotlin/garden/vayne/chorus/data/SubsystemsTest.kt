@@ -27,12 +27,55 @@ class SubsystemsTest {
         assertEquals(listOf("moss"), Subsystems.parts(m, "wren").map { it.id })
         assertEquals(emptyList<String>(), Subsystems.parts(m, "fox").map { it.id })
         assertEquals(listOf("garden"), Subsystems.containers(m, "wren").map { it.id })
-        assertEquals("garden", Subsystems.memberOf(m, "g")?.id)
-        assertNull(Subsystems.memberOf(m, "s"))
+        assertEquals(listOf("garden"), Subsystems.holders(m, "g").map { it.id })
+        assertEquals(emptyList<String>(), Subsystems.holders(m, "s").map { it.id })
         // a link to a plain group or a missing group isn't a subsystem
         assertNull(Subsystems.groupOf(model(links = mapOf("fox" to "t")), "fox"))
         assertNull(Subsystems.groupOf(model(links = mapOf("fox" to "gone")), "fox"))
-        assertEquals(listOf("s", "s2"), Subsystems.unlinkedGroups(m).map { it.id })
+        assertEquals(listOf("g" to listOf("garden"), "w" to listOf("wren"), "s" to emptyList(), "s2" to emptyList()),
+            Subsystems.subsystemGroups(m).map { (g, holders) -> g.id to holders.map { it.id } })
+    }
+
+    // D-521: foxglove and santiago (a dual's halves) both contain subsystem group d, with ivy inside;
+    // ash is a subsystem with juniper inside
+    private fun shared(alsoInside: Set<String> = emptySet(), current: List<Entry> = emptyList(),
+                       links: Map<String, String> = mapOf("san" to "d", "fox" to "d", "old" to "d", "ash" to "a")) = Model(
+        listOf(Member("fox", "Foxglove", null, null, "#aaaaaa", emptyList(), null, false),
+            Member("san", "San Tiago", null, null, "#aaaaaa", emptyList(), null, false),
+            member("ivy"), member("ash"), member("juniper"), member("old", archived = true)),
+        listOf(Group("d", "Shared", "subsystem", null, null), Group("a", "Ash", "subsystem", null, null),
+            Group("p", "Plain", "group", null, null)),
+        mapOf("d" to setOf("ivy") + alsoInside, "a" to setOf("juniper")),
+        current, null, emptyList(),
+        accountPrefs = AccountPrefs(memberSubsystems = links))
+
+    @Test fun anyNumberOfMembersMayContainOneGroupD521() {
+        val m = shared()
+        assertEquals(listOf("fox", "san"), Subsystems.holders(m, "d").map { it.id })
+        assertEquals(emptyList<String>(), Subsystems.holders(m, "p").map { it.id })
+        assertEquals("Foxglove and San Tiago", Subsystems.nameList(Subsystems.holders(m, "d")))
+        assertEquals("Foxglove", Subsystems.nameList(Subsystems.holders(m, "d").take(1)))
+        assertEquals("", Subsystems.nameList(emptyList()))
+        assertEquals("Ash, Ivy and Juniper", Subsystems.nameList(listOf(m.member("ash")!!, m.member("ivy")!!, m.member("juniper")!!)))
+        // each container brings the parts; never the other container, never upward
+        assertEquals(listOf("ivy"), Subsystems.parts(m, "fox").map { it.id })
+        assertEquals(listOf("ivy"), Subsystems.parts(m, "san").map { it.id })
+        assertEquals(listOf("fox", "san"), MemberOrdering.ordered(Subsystems.containers(m, "ivy")).map { it.id })
+        assertEquals(listOf("san", "ivy"), Subsystems.including(m, listOf("san")))
+        assertEquals(listOf("ivy"), Subsystems.including(m, listOf("ivy")))
+        // "Existing" lists every subsystem group with who already is it
+        assertEquals(listOf("d" to listOf("fox", "san"), "a" to listOf("ash")),
+            Subsystems.subsystemGroups(m).map { (g, holders) -> g.id to holders.map { it.id } })
+    }
+
+    @Test fun aSharedGroupFrontingAsAUnitLeavesOutEveryHolderD521() {
+        val m = shared(alsoInside = setOf("fox", "san"), current = listOf(Entry("group", "d", "front", true)))
+        assertEquals(listOf("ivy"), Subsystems.expand(m, m.current).entries.drop(1).map { it.subjectId })
+        // and the switcher offers it as a unit only while no live member contains it
+        assertEquals(emptyList<String>(), garden.vayne.chorus.ui.switchSubjects(m, "", "acc", emptyList()).filter { it.type == "group" }.map { it.id })
+        val unheld = shared(links = mapOf("ash" to "a", "old" to "d"))
+        // an archived holder does not hold it
+        assertEquals(listOf("d"), garden.vayne.chorus.ui.switchSubjects(unheld, "", "acc", emptyList()).filter { it.type == "group" }.map { it.id })
     }
 
     @Test fun aChatWithASubsystemIncludesEveryoneInsideButNotUpward() {
@@ -58,6 +101,17 @@ class SubsystemsTest {
         assertTrue(Subsystems.wouldLoop(m, "wren", "garden"))
         assertTrue(Subsystems.wouldLoop(m, "moss", "garden"))
         assertFalse(Subsystems.wouldLoop(m, "garden", "fox"))
+    }
+
+    @Test fun linkingAGroupCannotPutAMemberInsideThemselves() {
+        val m = model()
+        // wren is in g and already holds moss
+        assertTrue(Subsystems.linkLoops(m, "moss", "g"))
+        // being in the group themselves is fine: nobody is their own part
+        assertFalse(Subsystems.linkLoops(m, "moss", "w"))
+        // garden is in g as well, and holds kai
+        assertTrue(Subsystems.linkLoops(m, "kai", "g"))
+        assertFalse(Subsystems.linkLoops(m, "fox", "g"))
     }
 
     @Test fun aFrontingSubsystemMemberBringsEveryoneInsideAtItsLayer() {

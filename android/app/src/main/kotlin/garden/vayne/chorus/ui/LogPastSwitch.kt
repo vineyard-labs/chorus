@@ -45,6 +45,7 @@ import garden.vayne.chorus.data.FrontingDisplay
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.NamedHistory
 import garden.vayne.chorus.data.Subject
+import garden.vayne.chorus.data.memberName
 import garden.vayne.chorus.designsystem.HankenGrotesk
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
@@ -151,15 +152,20 @@ fun LogPastSwitch(chorus: Chorus, model: Model, initialFront: String, history: N
             SectionLabel("Who was there")
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.surface)) {
                 who.forEachIndexed { i, e -> androidx.compose.runtime.key(e.subjectType, e.subjectId) {
-                    // no early return here: a labelled return out of key {} can't be dexed in release builds
-                    val s = model.subject(e.subjectType, e.subjectId)
-                    if (s != null) {
+                    // every choice keeps its row and its Remove, also one whose member is gone: Save writes them all
+                    val by = model.lineage?.subject(e.subjectType, e.subjectId, from)?.copy(late = false)
+                    val s = (by?.ids.orEmpty() + e.subjectId).firstNotNullOfOrNull { model.subject(e.subjectType, it) }
+                    val name = by?.names(model::memberName) ?: s?.name ?: model.memberName(e.subjectId)
                     val layer = layers.firstOrNull { it.id == e.level }
                     var open by remember(e.subjectId) { mutableStateOf(false) }
                     Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Avatar(s.glyph, s.color, 40.dp, avatarBlob = s.avatarBlob, ring = false)
-                        Text(s.name, color = p.ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                        Avatar(s?.glyph ?: "?", s?.color ?: "#A09184", 40.dp, avatarBlob = s?.avatarBlob, ring = false)
+                        Column(Modifier.weight(1f)) {
+                            Text(name, color = p.ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            // not a link: leaving would lose what is being filled in
+                            by?.let { RecordedAs(it, model, open = null) }
+                        }
                         Box {
                             val ink = layerInk(layer?.style ?: FrontingDisplay.Style.Faint, parseHex(layer?.color), p)
                             Row(Modifier.clip(RoundedCornerShape(8.dp)).background(if (layer?.style == FrontingDisplay.Style.Solid) p.accentSoft else p.surface)
@@ -169,13 +175,12 @@ fun LogPastSwitch(chorus: Chorus, model: Model, initialFront: String, history: N
                                 Text(layer?.name ?: e.level, color = ink.label, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                 Glyph(R.drawable.ic_chevron_down, ink.label, 14.dp)
                             }
-                            ChoiceDrawer(open, "Where ${s.name} was", layers, layer, { it.name },
+                            ChoiceDrawer(open, "Where $name was", layers, layer, { it.name },
                                 { l -> who[i] = e.copy(level = l.id); open = false }, { open = false }, describe = { it.about })
                         }
-                        BarIcon(R.drawable.ic_close, "Remove ${s.name}", p.ink3, 18.dp) { who.removeAt(i) }
+                        BarIcon(R.drawable.ic_close, "Remove $name", p.ink3, 18.dp) { who.removeAt(i) }
                     }
                     Spacer(Modifier.fillMaxWidth().height(1.dp).background(p.line))
-                    }
                 } }
                 Row(Modifier.fillMaxWidth().clickable { picking = true }.padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {

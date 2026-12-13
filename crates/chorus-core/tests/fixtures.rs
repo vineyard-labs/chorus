@@ -114,13 +114,17 @@ fn call(f: &str, a: &[Value]) -> Result<String, String> {
         "member_state_parse" => Ok(json!(member_state::parse(&a[0])).to_string()),
         "member_state_shown" => {
             let st = member_state::parse(&a[0]).ok_or("no state")?;
-            let since = member_state::since(
+            let left = member_state::last_leave(
                 a[1].as_array()
                     .ok_or("intervals must be an array")?
                     .iter()
                     .map(|i| (i[0].as_i64().unwrap_or(0), i[1].as_i64())),
             );
-            Ok(json!({"since": since, "shown": member_state::shown_own(&st, since)}).to_string())
+            Ok(json!({"left": left, "shown": member_state::shown_own(&st, left)}).to_string())
+        }
+        "front_last_leaves" => {
+            let ops: Vec<chorus_core::op::Op> = serde_json::from_value(a[1].clone()).map_err(|e| e.to_string())?;
+            Ok(json!(chorus_core::front_effective::last_leaves(a[0].as_str().unwrap(), &ops)).to_string())
         }
         "member_state_shared" => {
             Ok(json!(member_state::parse(&a[0]).map(|st| member_state::shared_part(&st))).to_string())
@@ -288,12 +292,21 @@ fn fixtures_pass() {
     let mut files = Vec::new();
     for area in std::fs::read_dir(root()).expect("fixtures dir") {
         let area = area.expect("entry").path();
-        if area.is_dir() && area.file_name().and_then(|n| n.to_str()) != Some("access") {
+        // `access` has its own runner; `remap_batch` is what the apps' remap sheets write
+        // (`tests/remap_batch.rs` gives its batches to core); `upgrade_recovery` is an older build's
+        // saved state (`tests/upgrade_recovery.rs`)
+        let own_runner =
+            matches!(area.file_name().and_then(|n| n.to_str()), Some("access" | "remap_batch" | "upgrade_recovery"));
+        if area.is_dir() && !own_runner {
             for f in std::fs::read_dir(&area).expect("area dir") {
                 let f = f.expect("entry").path();
-                // `fixtures/keys/alg.json` (D-504, ENCRYPTION §11.2) is a table of cases over base
-                // records, not one `fn` call: `keys::records`' tests and the server's `keys_ops` run it
-                if f.extension().is_some_and(|e| e == "json") && !f.ends_with("keys/alg.json") {
+                // `fixtures/keys/alg.json` (D-504) and `root.json` (D-508, D-511; ENCRYPTION §11.2) are
+                // tables of cases over base records, not one `fn` call: `keys::records`' tests and the
+                // server's `keys_ops` run them
+                if f.extension().is_some_and(|e| e == "json")
+                    && !f.ends_with("keys/alg.json")
+                    && !f.ends_with("keys/root.json")
+                {
                     files.push(f);
                 }
             }

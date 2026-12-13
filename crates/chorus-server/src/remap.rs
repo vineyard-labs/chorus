@@ -1,0 +1,207 @@
+//! Remap records on the server (IDENTITY §3.2, §3.3; step 1 slice I3a, D-520).
+//!
+//! Three things, each the one place it happens:
+//! - [`project`]: `remap.create` and `remap.reverse` into `remap`, `remap_entry` and `remap_member`
+//!   (migration 0042), and the account's needs gain `ident2` (§11.1, through `accounts::add_need`);
+//! - [`load`]: those rows for one account, handed to `chorus_core::identity::lineage::from_rows`, the
+//!   one reader of the remap tables on devices and here (D-443; `tests/access_choke_point.rs` guards
+//!   it). Nothing reads lineage yet: `identity_load` fills `Config.lineage` from it in I3f;
+//! - [`refusal`]: what ingest refuses beyond `op::validate_new` (`ingest::foreign_reference` asks it):
+//!   another account's member or companion op, a `scope: full` remap leaving out a live member, a
+//!   second create for the same id.
+
+use chorus_core::identity::lineage::{self, EntryRow, Lineage, MemberRow, Remap, RemapRow};
+use chorus_core::op::Op;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+
+/// The refusal of a second `remap.create` for an id (§3.2: immutable once made, like a message).
+pub const ALREADY_EXISTS: &str = "that remap already exists";
+/// The refusal of a remap whose companion manifest names another account's op (§3.2).
+pub const FOREIGN_COMPANION: &str = "This remap names a change of another account.";
+
+/// Project a `remap.create` or `remap.reverse` (`project::project_insert` dispatches here). A create
+/// fills its row once: ingest refuses a second, so a replay of the log meets one. A reversal is LWW by
+/// canonical (HLC, id) on the row, and may arrive before its create (an offline device): its row then
+/// waits with no create, which [`load`] leaves out.
+pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    let Some(id) = o.entity() else { return Ok(()) };
+    let Some(account) = o.scope.strip_prefix("account:") else { return Ok(()) };
+    if o.kind == "remap.reverse" {
+        let reversed = o.payload.get("reversed").and_then(Value::as_bool).unwrap_or(false);
+        conn.prepare_cached(
+            "INSERT INTO remap (id, account_id, reversed_at, reversed_hlc, reversed_op) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET reversed_at = excluded.reversed_at,
+               reversed_hlc = excluded.reversed_hlc, reversed_op = excluded.reversed_op
+             WHERE remap.reversed_hlc IS NULL OR excluded.reversed_hlc > remap.reversed_hlc
+               OR (excluded.reversed_hlc = remap.reversed_hlc AND excluded.reversed_op < remap.reversed_op)",
+        )?
+        .execute(params![id, account, reversed.then(|| o.time()), o.hlc.to_string(), o.id])?;
+        return crate::accounts::add_need(conn, account, chorus_core::sync::CAP_IDENT2);
+    }
+    // `validate_new` checked the payload at ingest; a stored op that does not parse projects nothing
+    let Ok(r) = serde_json::from_value::<Remap>(o.payload.clone()) else { return Ok(()) };
+    let word = |v: Value| v.as_str().unwrap_or_default().to_string();
+    let made = conn
+        .prepare_cached(
+            "INSERT INTO remap (id, account_id, effective_at, until_at, scope, root_id, maintainer_id, visibility,
+               companion_ids, created_at, hlc, op_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET effective_at = excluded.effective_at, until_at = excluded.until_at,
+               scope = excluded.scope, root_id = excluded.root_id, maintainer_id = excluded.maintainer_id,
+               visibility = excluded.visibility, companion_ids = excluded.companion_ids,
+               created_at = excluded.created_at, hlc = excluded.hlc, op_id = excluded.op_id
+             WHERE remap.op_id IS NULL",
+        )?
+        .execute(params![
+            id,
+            account,
+            r.effective_at,
+            r.until_at,
+            word(serde_json::to_value(r.scope)?),
+            r.root,
+            r.maintainer,
+            r.visibility.as_ref().filter(|v| !v.is_null()).map(Value::to_string),
+            serde_json::to_string(&r.companion_ids)?,
+            o.time(),
+            o.hlc.to_string(),
+            o.id,
+        ])?;
+    if made == 0 {
+        return Ok(());
+    }
+    let mut entry = conn.prepare_cached(
+        "INSERT OR IGNORE INTO remap_entry (remap_id, entry_id, position, mode, past, counts, handles)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    let mut member = conn.prepare_cached(
+        "INSERT OR IGNORE INTO remap_member (remap_id, entry_id, side, member_id, position) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (position, e) in r.entries.iter().enumerate() {
+        entry.execute(params![
+            id,
+            e.id,
+            position as i64,
+            word(serde_json::to_value(e.mode)?),
+            word(serde_json::to_value(e.past)?),
+            word(serde_json::to_value(e.counts)?),
+            word(serde_json::to_value(e.handles)?),
+        ])?;
+        for (side, ids) in [("from", &e.from), ("to", &e.to)] {
+            for (position, m) in ids.iter().enumerate() {
+                member.execute(params![id, e.id, side, m, position as i64])?;
+            }
+        }
+    }
+    crate::accounts::add_need(conn, account, chorus_core::sync::CAP_IDENT2)
+}
+
+/// The account's lineage from its remap rows: the server's one SQL read of `remap_entry` and
+/// `remap_member`, handed to `lineage::from_rows` (D-443). A row whose create has not arrived is
+/// left out.
+pub fn load(conn: &Connection, account: &str) -> anyhow::Result<Lineage> {
+    let remaps: Vec<RemapRow> = conn
+        .prepare_cached(
+            "SELECT id, effective_at, until_at, scope, root_id, maintainer_id, visibility, companion_ids,
+               reversed_at, hlc
+             FROM remap WHERE account_id = ?1 AND op_id IS NOT NULL",
+        )?
+        .query_map([account], |r| {
+            let json = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            Ok(RemapRow {
+                id: r.get(0)?,
+                effective_at: r.get::<_, Option<i64>>(1)?.unwrap_or_default(),
+                until_at: r.get(2)?,
+                scope: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                root_id: r.get(4)?,
+                maintainer_id: r.get(5)?,
+                visibility: json(r.get(6)?),
+                companion_ids: json(r.get(7)?).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
+                reversed_at: r.get(8)?,
+                hlc: r.get::<_, Option<String>>(9)?.and_then(|h| h.parse().ok()).unwrap_or_default(),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let entries: Vec<EntryRow> = conn
+        .prepare_cached(
+            "SELECT e.remap_id, e.entry_id, e.position, e.mode, e.past, e.counts, e.handles
+             FROM remap_entry e JOIN remap r ON r.id = e.remap_id WHERE r.account_id = ?1",
+        )?
+        .query_map([account], |r| {
+            Ok(EntryRow {
+                remap_id: r.get(0)?,
+                entry_id: r.get(1)?,
+                position: r.get(2)?,
+                mode: r.get(3)?,
+                past: r.get(4)?,
+                counts: r.get(5)?,
+                handles: r.get(6)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let members: Vec<MemberRow> = conn
+        .prepare_cached(
+            "SELECT m.remap_id, m.entry_id, m.side, m.member_id, m.position
+             FROM remap_member m JOIN remap r ON r.id = m.remap_id WHERE r.account_id = ?1",
+        )?
+        .query_map([account], |r| {
+            Ok(MemberRow {
+                remap_id: r.get(0)?,
+                entry_id: r.get(1)?,
+                side: r.get(2)?,
+                member_id: r.get(3)?,
+                position: r.get(4)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(lineage::from_rows(&remaps, &entries, &members))
+}
+
+/// What ingest refuses in a `remap.create` beyond `op::validate_new` (§3.2; D-119), in this order:
+/// a member of another account anywhere in it (`from`, `to`, `root`, `maintainer`); a companion op
+/// that exists and belongs to another account; a second create for the id; a `scope: full` remap
+/// that leaves out a live member the server knows (not deleted, not archived), named in some entry's
+/// `from` or `to`. Ids the server does not know yet pass (made offline, still on their way).
+pub fn refusal(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<String>> {
+    if o.kind != "remap.create" {
+        return Ok(None);
+    }
+    let Ok(r) = serde_json::from_value::<Remap>(o.payload.clone()) else { return Ok(None) };
+    let mut named: Vec<&str> =
+        r.entries.iter().flat_map(|e| e.from.iter().chain(e.to.iter())).map(String::as_str).collect();
+    named.extend(r.root.as_deref());
+    named.extend(r.maintainer.as_deref());
+    let mut owner = conn.prepare_cached("SELECT account_id FROM member WHERE id = ?1")?;
+    for id in &named {
+        let whose: Option<String> = owner.query_row([id], |r| r.get(0)).optional()?;
+        if whose.is_some_and(|a| a != author) {
+            return Ok(Some(lineage::FOREIGN_MEMBER.into()));
+        }
+    }
+    let mut op_owner = conn.prepare_cached("SELECT account_id FROM op WHERE id = ?1")?;
+    for id in &r.companion_ids {
+        let whose: Option<String> = op_owner.query_row([id], |r| r.get(0)).optional()?;
+        if whose.is_some_and(|a| a != author) {
+            return Ok(Some(FOREIGN_COMPANION.into()));
+        }
+    }
+    if let Some(id) = o.entity()
+        && conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM remap WHERE id = ?1 AND op_id IS NOT NULL)")?
+            .query_row([id], |r| r.get::<_, bool>(0))?
+    {
+        return Ok(Some(ALREADY_EXISTS.into()));
+    }
+    if r.scope == lineage::RemapScope::Full {
+        let live: Vec<String> = conn
+            .prepare_cached(
+                "SELECT id FROM member WHERE account_id = ?1 AND deleted_at IS NULL AND archived_at IS NULL",
+            )?
+            .query_map([author], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        if live.iter().any(|m| !named.contains(&m.as_str())) {
+            return Ok(Some(lineage::FULL_NAMES_EVERY_MEMBER.into()));
+        }
+    }
+    Ok(None)
+}

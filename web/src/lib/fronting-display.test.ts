@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { withPrimary, customStates, displayPrefs, duration, icon, memberStatuses, ordered, parse, scene, sharedStateLine, shortAbout, status, statusChoices, statusLine,
-  statusShowing, statusValue, story, toJson, type Settings } from './fronting-display';
+  lastLeave, statusShowing, statusValue, story, toJson, type Settings } from './fronting-display';
 import type { FrontPresence } from './core/fronts';
 
 const p = (id: string, layer_id: string, is_primary = false): FrontPresence => ({ subject_type: 'member', subject_id: id, layer_id, is_primary });
@@ -68,7 +68,7 @@ describe('fronting display (D-122, F3)', () => {
     expect(statusValue(null)).toBeNull();
     // choices: built-ins, the system's own, then the member's own words
     expect(statusChoices(states, s)).toEqual(['tired', 'nonverbal', 'busy', 'low_spoons', 'needs_quiet', 'out_and_about', 'state:s1', 'humming']);
-    // clear_on_leave: hidden once they came back after it was set
+    // clear_on_leave: hidden once they left after it was set (D-527)
     expect(statusShowing(s, 5)).toBe(true);
     expect(statusShowing(s, 10 + 60_000)).toBe(true);
     expect(statusShowing(s, 10 + 60_001)).toBe(false);
@@ -117,6 +117,37 @@ describe('fronting display (D-122, F3)', () => {
       'Ama joined Fox', 'Nai moved inward', 'Ama left', 'Vio left', 'Nai left']);
   });
 
+  it('names people as a remap reads them: no taking over from themselves, and a plural for two (I3d)', () => {
+    const states = [
+      { id: '1', at: 100, entries: [p('wren', 'front', true)] },
+      { id: '2', at: 200, entries: [p('ember', 'front', true), p('kit', 'present')] },
+      { id: '3', at: 300, entries: [p('ember', 'front', true), p('wren', 'front'), p('kit', 'other')] },
+      { id: '4', at: 400, entries: [p('ember', 'front', true), p('wren', 'front'), p('fox', 'front'), p('pair', 'other')] },
+      { id: '5', at: 500, entries: [p('fox', 'front', true), p('wren', 'front')] },
+      { id: '6', at: 600, entries: [p('ember', 'front', true), p('kit', 'front')] },
+    ];
+    const names: Record<string, string> = { wren: 'Ember', ember: 'Ember', kit: 'Kit', fox: 'Fox', pair: 'Wren and Ash' };
+    const lines = story(states, ['front', 'present'], 'present', (id) => id, (_, id) => names[id], (_, id) => (id === 'pair' ? ['wren2', 'ash'] : id === 'wren' ? ['ember'] : [id]));
+    expect(lines.map((l) => [l.text, l.came])).toEqual([['Ember started fronting', true], ['Ember started fronting', true], ['Kit came close', true],
+      ['Ember started fronting', true], ['Kit moved outward', false], ['Fox joined Ember', true], ['Wren and Ash are other', true], ['Kit left', false],
+      ['Wren and Ash left', false], // and not Ember, who is still here as Wren was recorded
+      ['Ember took over from Fox', true], ['Kit took over from Fox', true]]);
+  });
+
+  it('names only who came or went when a shared lineage reads as two (D-530)', () => {
+    // Wren and Ember share a lineage, past both: what Wren did before it reads as both of them
+    const reads = (_: string, id: string) => (id === 'wren' ? ['wren', 'ember'] : [id]);
+    const name = (t: string, id: string, _at: number, but?: ReadonlySet<string>) =>
+      reads(t, id).filter((x) => !but?.has(`${t}:${x}`)).map((x) => x[0].toUpperCase() + x.slice(1)).join(' and ');
+    const told = (...fronts: string[][]) => story(fronts.map((ids, i) => ({ id: `${i}`, at: i, entries: ids.map((id) => p(id, 'front')) })),
+      ['front'], 'front', (id) => id, name, reads).map((l) => l.text);
+    expect(told(['wren'], ['ember'])).toEqual(['Wren and Ember started fronting', 'Ember took over from Wren']);
+    expect(told(['wren'], ['wren', 'ember'])).toEqual(['Wren and Ember started fronting', 'Ember joined Wren']);
+    expect(told(['ember'], ['ember', 'wren'])).toEqual(['Ember started fronting', 'Wren joined Ember']);
+    expect(told(['wren', 'ember'], ['ember'])).toEqual(['Wren and Ember started fronting', 'Ember started fronting', 'Wren left']);
+    expect(told(['wren'], ['fox'])).toEqual(['Wren and Ember started fronting', 'Fox took over from Wren and Ember']);
+  });
+
   it('gives up primary when leaving the front, and gives it to the first into an empty one', () => {
     const current = [p('fox', 'front', true), p('nai', 'cocon')];
     type Move = { type: string; id: string; layer: string | null; primary?: boolean };
@@ -137,6 +168,16 @@ describe('member state fixtures', () => {
       const got = status(c.args[0]);
       if (c.expect === null) return expect(got).toBeNull();
       expect(got && { tags: got.tags, note: got.note, at: got.at, clear_on_leave: got.clearOnLeave, audience: got.audience }).toEqual(c.expect);
+    });
+  }
+  // D-527: when a state meant to clear is cleared
+  const clears = readdirSync(dir).filter((f) => f.startsWith('clear_on_leave_') && f.endsWith('.json')).sort();
+  it('has clear-on-leave vectors', () => expect(clears.length).toBeGreaterThan(10));
+  for (const file of clears) {
+    const c = JSON.parse(readFileSync(new URL(file, dir), 'utf8')) as { args: [unknown, [number, number | null][]]; expect: { left: number | null; shown: boolean } };
+    it(file, () => {
+      const left = lastLeave(c.args[1]);
+      expect({ left, shown: statusShowing(status(c.args[0])!, left) }).toEqual(c.expect);
     });
   }
 });

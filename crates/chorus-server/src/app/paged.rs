@@ -266,13 +266,13 @@ fn write_record(file: &mut std::fs::File, text: &str) -> std::io::Result<()> {
 
 fn visible(
     conn: &Connection,
-    reader: crate::visibility::Reader<'_>,
+    reader: crate::access::read::Reader<'_>,
     window: Option<i64>,
     ops: Vec<Op>,
 ) -> anyhow::Result<Vec<Op>> {
     ops.into_iter()
         .filter(|o| !chorus_core::sync::outside_window(o, window))
-        .filter_map(|o| match crate::visibility::receives(conn, reader, &o) {
+        .filter_map(|o| match crate::access::read::receives(conn, reader, &o) {
             Ok(true) => Some(Ok(o)),
             Ok(false) => None,
             Err(error) => Some(Err(error)),
@@ -355,8 +355,8 @@ impl Catchup {
     }
 
     /// The version gate's reader for this catch-up.
-    pub(super) fn reader(&self) -> crate::visibility::Reader<'_> {
-        crate::visibility::Reader { account: &self.account, gated: self.gated }
+    pub(super) fn reader(&self) -> crate::access::read::Reader<'_> {
+        crate::access::read::Reader { account: &self.account, gated: self.gated }
     }
 
     /// The scopes the catch-up is responsible for right now.
@@ -495,7 +495,7 @@ pub(super) fn publish(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &
     }
     // The version gate, under the same writer hold as the enqueue: these pages were filtered by the
     // answer of the hello (or the pull), and a root may have been applied since.
-    if !c.gated && crate::accounts::below_gate(conn, &c.account, &c.caps)? {
+    if !c.gated && crate::accounts::gate_of(conn, &c.account, &c.caps)? == crate::accounts::Gate::Seal {
         return Ok(Fate::BelowGate);
     }
     match &c.only {
@@ -592,7 +592,7 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
             if oplog::scope_after(conn, scope, *base_at, HANDOFF_OPS + 1)?.len() > HANDOFF_OPS {
                 return Ok(Fate::NeedDigest);
             }
-            let delta = crate::visibility::digest_between(conn, c.reader(), scope, c.window, *base_at, *last)?;
+            let delta = crate::access::read::digest_between(conn, c.reader(), scope, c.window, *base_at, *last)?;
             for (total, part) in digest.xor.iter_mut().zip(delta.xor) {
                 *total ^= part;
             }
@@ -928,7 +928,7 @@ mod tests {
             let conn = s.db.read(Class::Other);
             let at = visible(
                 &conn,
-                crate::visibility::Reader::capable(&id(2)),
+                crate::access::read::Reader::capable(&id(2)),
                 window,
                 oplog::scope_after(&conn, &scope, 0, 20_000).unwrap(),
             )
@@ -1095,7 +1095,7 @@ mod tests {
                     let conn = s.db.read(Class::Other);
                     let all = oplog::scope_after(&conn, &scope(10), 0, 20_000).unwrap();
                     let visible_now: std::collections::BTreeSet<String> =
-                        visible(&conn, crate::visibility::Reader::capable(&id(2)), window, all.clone())
+                        visible(&conn, crate::access::read::Reader::capable(&id(2)), window, all.clone())
                             .unwrap()
                             .into_iter()
                             .map(|o| o.id)
@@ -1453,7 +1453,7 @@ mod tests {
             })
             .expect("the handoff ends with the scope's digest");
         let conn = s.db.read(Class::Other);
-        let want = crate::visibility::visible_digest_in(&conn, &id(2), &scope(10), None).unwrap();
+        let want = crate::access::read::visible_digest_in(&conn, &id(2), &scope(10), None).unwrap();
         drop(conn);
         assert_eq!(to, last);
         assert_eq!(digest, want, "the bounded delta still gives the exact digest");
@@ -1567,7 +1567,7 @@ mod tests {
             let conn = s.db.read(Class::Other);
             visible(
                 &conn,
-                crate::visibility::Reader::capable(&id(2)),
+                crate::access::read::Reader::capable(&id(2)),
                 None,
                 oplog::scope_after(&conn, &scope(10), 0, 100_000).unwrap(),
             )

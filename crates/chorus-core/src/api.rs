@@ -4,7 +4,7 @@
 //! wire shapes are exactly the documented JSON (DATA_MODEL.md). Errors are `Err(String)` with a
 //! human-readable message (feed errors are JSON `{pos, message}` for the editor).
 
-use std::collections::BTreeMap;
+use crate::map::Map as BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -432,6 +432,81 @@ pub fn handover_view(input_json: &str) -> Result<String, String> {
     Ok(js(&crate::handover::view(&input)))
 }
 
+// ─── Identity: lineage and the remap preview (IDENTITY §4.2, §4.6, §11.5) ────────────────────
+
+/// The account's projected remap rows, `{remaps, entries, members}` from `remap`, `remap_entry` and
+/// `remap_member` (§3.3), read by `identity::lineage::from_rows`, their one reader (D-443).
+fn lineage_rows(rows_json: &str) -> Result<crate::identity::lineage::Lineage, String> {
+    use crate::identity::lineage::{EntryRow, MemberRow, RemapRow, from_rows};
+    #[derive(Deserialize)]
+    struct Rows {
+        remaps: Vec<RemapRow>,
+        entries: Vec<EntryRow>,
+        members: Vec<MemberRow>,
+    }
+    let r: Rows = parse("remap rows", rows_json)?;
+    Ok(from_rows(&r.remaps, &r.entries, &r.members))
+}
+
+fn reading(s: &str) -> Result<crate::identity::lineage::Reading, String> {
+    serde_json::from_value(Value::String(s.to_string())).map_err(|_| format!("bad reading {s:?}: record or current"))
+}
+
+/// §4.2: what the member id `id`, recorded at `written_at`, reads as at `at` → `{ids, recorded_as,
+/// ended, why}`. `reading` is `record` (authorship, history, reactions, votes; honours `past`) or
+/// `current` (who is this now: access, presence).
+pub fn lineage_resolve(rows_json: &str, id: &str, written_at: i64, at: i64, reading_s: &str) -> Result<String, String> {
+    let l = lineage_rows(rows_json)?;
+    Ok(js(&crate::identity::lineage::resolve(&l, id, written_at, at, reading(reading_s)?)))
+}
+
+/// [`lineage_resolve`] for a screen of records in one call: `[{id, written_at}]` → one answer per
+/// item, in order.
+pub fn lineage_resolve_many(rows_json: &str, items_json: &str, at: i64, reading_s: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Item {
+        id: String,
+        #[serde(default)]
+        written_at: i64,
+    }
+    let l = lineage_rows(rows_json)?;
+    let items: Vec<Item> = parse("lineage items", items_json)?;
+    let r = reading(reading_s)?;
+    let out: Vec<_> = items.iter().map(|i| crate::identity::lineage::resolve(&l, &i.id, i.written_at, at, r)).collect();
+    Ok(js(&out))
+}
+
+/// §4.6: `{config, at, presence?, chats?, inputs?, remap}` → the preview (`identity::remap::Preview`).
+/// `config` is `identity::Config` with the account's applied remaps in `lineage`, `presence` the
+/// folded front system, `chats` the account's channels, `inputs` what `Config` does not hold
+/// (`identity::remap::Inputs`), `remap` the `remap.create` payload with its id.
+pub fn remap_preview(input_json: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct In {
+        config: crate::identity::Config,
+        #[serde(default)]
+        at: i64,
+        #[serde(default)]
+        presence: crate::front_system::System,
+        #[serde(default)]
+        chats: crate::identity::access::Chats,
+        #[serde(default)]
+        inputs: crate::identity::remap::Inputs,
+        remap: crate::identity::lineage::Remap,
+    }
+    let i: In = parse("remap preview", input_json)?;
+    let resolved = i.presence.resolve();
+    let presence = crate::front_projection::Current { system: i.presence, resolved };
+    let moment = crate::identity::Moment { at: i.at, presence: &presence, reader: None };
+    Ok(js(&crate::identity::remap::preview(&i.config, &moment, &i.chats, &i.inputs, &i.remap)))
+}
+
+/// The id the resolver gives a member's `member_subsystem:` link when it reads it as a Contains row
+/// (§3.6): how a screen says whose subsystem a preview's `contains` line is about.
+pub fn contains_row_id(account_id: &str, member_id: &str) -> String {
+    crate::identity::legacy_contains_id(account_id, member_id)
+}
+
 /// Notes' tag chips (D-132, `text::hashtags`): `[{text, entities}]` → `{tags: [[tag]] per
 /// message, chips: [{tag, count}]}`, chips most used first, then by tag.
 pub fn note_tags(messages_json: &str) -> Result<String, String> {
@@ -443,7 +518,7 @@ pub fn note_tags(messages_json: &str) -> Result<String, String> {
             crate::text::hashtags(m.get("text").and_then(Value::as_str).unwrap_or(""), entities)
         })
         .collect();
-    let mut counts: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+    let mut counts: crate::map::Map<&str, u32> = crate::map::Map::new();
     for t in tags.iter().flatten() {
         *counts.entry(t.as_str()).or_default() += 1;
     }
@@ -620,7 +695,7 @@ pub fn frame_kind(json: &str) -> Result<String, String> {
         return Err("bad frame JSON: a frame is an object".into());
     }
     let fields = object_spans(json).map_err(|e| format!("bad frame JSON: {e}"))?;
-    let mut keys = std::collections::BTreeSet::new();
+    let mut keys = crate::map::Set::new();
     let mut kind = None;
     for (key, raw) in &fields {
         if !keys.insert(key.as_str()) {
@@ -955,6 +1030,46 @@ impl JsonReplica {
         Ok(js(&serde_json::json!({"op": o, "frames": wire_list(&out)})))
     }
 
+    /// Several new ops that stand or fall together (a remap and its companions): a JSON array of
+    /// `{id, kind, scope, entity_id, payload}` with ids the host made → `{"ids": […], "frames":
+    /// ["<frame>", …]}`. An error means none of them was added.
+    pub fn create_batch(&mut self, ops_json: &str, device_now_json: &str) -> Result<String, String> {
+        let rows: Vec<Value> = parse("new ops", ops_json)?;
+        let d: crate::replica::DeviceNow = parse("device now", device_now_json)?;
+        let mut batch = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = row.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            // back through text: `create`'s own reader, not a second one (wasm size, NOTES)
+            batch.push((id, parse("new ops", &js(&row))?));
+        }
+        let (ids, out) = self.0.create_batch_with(batch, &d, self.1.egress).map_err(|e| e.to_string())?;
+        Ok(js(&serde_json::json!({"ids": ids, "frames": wire_list(&out)})))
+    }
+
+    /// The account's remaps in their total order (IDENTITY §4.2), each with the `companions` this
+    /// device holds (`[{id, kind, entity_id}]`): `{"remaps": […]}`, which is also a `Config`'s
+    /// `lineage` as it stands.
+    pub fn remaps(&mut self, account_id: &str) -> String {
+        let mut out = String::from("{\"remaps\":[");
+        for (i, r) in self.0.remaps(account_id).iter().enumerate() {
+            // Joined as text: one serializer for a remap, the preview's (wasm size, NOTES).
+            let remap = js(r);
+            out.push_str(if i == 0 { "" } else { "," });
+            out.push_str(remap.strip_suffix('}').unwrap_or("{"));
+            out.push_str(",\"companions\":");
+            out.push_str(&js(&self.0.op_lines(&r.companion_ids)));
+            out.push('}');
+        }
+        out.push_str("]}");
+        out
+    }
+
+    /// The capabilities the next hello states (JSON array of names).
+    pub fn set_caps(&mut self, caps_json: &str) -> Result<(), String> {
+        self.0.set_caps(parse("caps", caps_json)?);
+        Ok(())
+    }
+
     /// [`JsonReplica::import_pluralkit`] for a record-aware host: `{"added": n, "frames": ["<frame>", …]}`.
     pub fn import_pluralkit_records(
         &mut self,
@@ -1108,6 +1223,12 @@ impl JsonReplica {
     /// amend/retract targets. Raw sources/causes are private owner data, never a follower view.
     pub fn effective_front_history(&self, account_id: &str, front_id: &str) -> String {
         js(&crate::front_effective::fold(account_id, front_id, self.0.store.visible()))
+    }
+
+    /// `{member id: ms}`: when each of our members last stopped fronting, over all of our fronts
+    /// (D-527), in one pass: cheap enough to ask again on every front change.
+    pub fn last_leaves(&self, account_id: &str) -> String {
+        js(&crate::front_effective::last_leaves(account_id, self.0.store.visible()))
     }
 
     /// Blobs to upload again after a reconcile (JSON array of hashes; SYNC.md §7.3).
@@ -1463,7 +1584,7 @@ pub fn seal_op_open_finish(op_json: &str, created_json: &str, slots_json: &str) 
 /// §3.1). Any failure delivers nothing (§8.3).
 #[cfg(feature = "seal")]
 pub fn seal_op_open(op_json: &str, created_json: &str, keys_json: &str) -> Result<String, String> {
-    use std::collections::BTreeMap;
+    use crate::map::Map as BTreeMap;
     let (o, payload) = op_and_payload(op_json)?;
     let kind = class_kind(&o)?.to_string();
     let created = created_op(created_json)?;

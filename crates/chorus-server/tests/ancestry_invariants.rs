@@ -1,10 +1,10 @@
-//! Single-choke-point invariants for thread ancestry (`crates/chorus-server/src/ancestry.rs`, D-442, D-273, D-443).
+//! Single-choke-point invariants for thread ancestry (`crates/chorus-server/src/access/chain.rs`, D-442, D-273, D-443).
 //!
 //! 1. Source-scan guard: fails if any source file under `crates/chorus-server/src/` other than
-//!    `ancestry.rs` (the whole allow-list) contains a recursive CTE (`WITH RECURSIVE`) or a thread
+//!    `access/chain.rs` (the whole allow-list) contains a recursive CTE (`WITH RECURSIVE`) or a thread
 //!    parent-walk over `channel`/`message` (SQL in any line layout, a Rust loop, a recursive fn).
 //!    Whole files are scanned; only inline `#[cfg(test)] mod … { … }` blocks are removed, by
-//!    parsing. A loop around any one-hop reader `ancestry.rs` exports is a walk too; every public
+//!    parsing. A loop around any one-hop reader `access/chain.rs` exports is a walk too; every public
 //!    item there is classified as one-hop or whole-chain. Planted fixtures prove a walk in
 //!    `app/sync.rs` / `app/paged.rs`, and a loop over `ancestry::channel_structure`, are caught.
 //! 2. D-442 nesting cap: creating a thread at depth 32 succeeds; depth 33 is refused with code
@@ -23,9 +23,7 @@ use chorus_core::hlc::Hlc;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::api_data::Principal;
-use chorus_server::{
-    app, digests, identity_load, ingest, messages, perms, polls, receipts, search_view, spaces, visibility,
-};
+use chorus_server::{access::read::CurrentView, app, digests, ingest, messages, perms, polls, receipts};
 use common::identity::World;
 use common::source_scan::{block_end, collect_rs_files, is_ident, keyword_at, lex, skip_ws, test_module_ranges};
 use serde_json::{Value, json};
@@ -77,20 +75,41 @@ fn filters_one_id(sql: &str) -> bool {
 }
 
 /// Names that read one thread hop: the parent link column, the core resolver's one-hop field, and
-/// every one-hop reader `ancestry.rs` exports ([`ONE_HOP_READERS`]). A loop around any of them
-/// outside ancestry.rs is a second walk.
+/// every one-hop reader `access/chain.rs` exports ([`ONE_HOP_READERS`]). A loop around any of them
+/// outside access/chain.rs is a second walk.
 const PARENT_TOKENS: [&str; 4] = ["parent_message_id", "parent_channel", "parent_meta", "thread_parent"];
 
-/// The public functions and statements of `ancestry.rs` that read ONE hop of a thread chain (a
+/// The public functions and statements of `access/chain.rs` that read ONE hop of a thread chain (a
 /// parent link, or what sits one hop up). Calling one in a loop elsewhere walks the chain again.
-const ONE_HOP_READERS: [&str; 5] =
-    ["thread_parent_meta", "thread_parent_id", "channel_structure", "account_chats", "account_chats_in_space"];
+const ONE_HOP_READERS: [&str; 9] = [
+    "thread_parent_meta",
+    "thread_parent_id",
+    "channel_structure",
+    "account_chats",
+    "account_chats_in_space",
+    "message_meta_sql",
+    "message_channel_sql",
+    "message_channel",
+    // the projector's before/after snapshot of one entity's structural links (Astra A-2)
+    "structure_of",
+];
 
-/// The rest of `ancestry.rs`'s public items: whole-chain answers (a walk, or a bounded SQL walk)
+/// The rest of `access/chain.rs`'s public items: whole-chain answers (a walk, or a bounded SQL walk)
 /// and plain values. Every public item there is in exactly one of the two lists
 /// (`every_public_ancestry_item_is_classified`), so a new one-hop reader can't slip past the loop
 /// rule unnamed.
-const WHOLE_CHAIN_OR_VALUE: [&str; 24] = [
+const WHOLE_CHAIN_OR_VALUE: [&str; 33] = [
+    "placement_probes_on_this_thread",
+    "Structure",
+    // the recorded root (migration 0041, ACCESS.md §4.6): placement from the parent's recorded root
+    "place_channel",
+    "place_waiting_on",
+    "fill_roots",
+    "recorded_root",
+    "message_known_sql",
+    "message_erased_sql",
+    "message_erased",
+    "message_account_sql",
     "MAX_THREAD_DEPTH",
     "TOO_DEEP_CODE",
     "TOO_DEEP_MESSAGE",
@@ -104,7 +123,6 @@ const WHOLE_CHAIN_OR_VALUE: [&str; 24] = [
     "has_purged_parent",
     "walk",
     "chain_admits",
-    "stored_public",
     "NewThreadRefusal",
     "check_new_thread_depth",
     "channel_space",
@@ -206,7 +224,7 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
     violations
 }
 
-/// D-443 choke-point guard: NO file under `crates/chorus-server/src/` except `ancestry.rs` may
+/// D-443 choke-point guard: NO file under `crates/chorus-server/src/` except `access/chain.rs` may
 /// contain a recursive CTE or a thread parent-walk over `message`/`channel`.
 #[test]
 fn no_second_ancestry_walk_outside_ancestry_module() {
@@ -227,16 +245,16 @@ fn no_second_ancestry_walk_outside_ancestry_module() {
         violations.extend(scan_source(&rel, &full));
     }
 
-    assert!(found_ancestry, "crates/chorus-server/src/ancestry.rs must exist as the single ancestry choke point");
+    assert!(found_ancestry, "crates/chorus-server/src/access/chain.rs must exist as the single ancestry choke point");
     assert!(
         violations.is_empty(),
-        "Found ancestry walks outside crates/chorus-server/src/ancestry.rs:\n{}",
+        "Found ancestry walks outside crates/chorus-server/src/access/chain.rs:\n{}",
         violations.join("\n")
     );
 }
 
 /// The one file the guard allows a walk in (D-443: the allow-list names only the module).
-const ALLOWED: &str = "ancestry.rs";
+const ALLOWED: &str = "access/chain.rs";
 
 /// A planted second walk in the sync socket file, after a `#[cfg(test)]` module at its top (the
 /// real `app/sync.rs` opens with `#[cfg(test)] pub(crate) mod test_hooks`). Fixture text, not code.
@@ -325,7 +343,7 @@ fn guard_catches_a_planted_walk_in_app_paged() {
 
 /// A planted walk through the one-hop helper the r9 guard missed (r9 Opus 5):
 /// `ancestry::channel_structure` returns a channel's `parent_message_id`, and its SQL lives in
-/// ancestry.rs, so only the loop around it shows the walk. Fixture text, not code.
+/// access/chain.rs, so only the loop around it shows the walk. Fixture text, not code.
 const PLANTED_ONE_HOP: &str = r##"use crate::ancestry;
 
 pub fn root_of(conn: &rusqlite::Connection, start: &str) -> rusqlite::Result<String> {
@@ -350,7 +368,7 @@ fn guard_catches_a_loop_over_a_one_hop_ancestry_helper() {
     );
 }
 
-/// Every public item of `ancestry.rs` is classified as a one-hop reader (the loop rule names it) or
+/// Every public item of `access/chain.rs` is classified as a one-hop reader (the loop rule names it) or
 /// as a whole-chain answer or value (D3 r10, r9 Opus 5).
 #[test]
 fn every_public_ancestry_item_is_classified() {
@@ -376,14 +394,14 @@ fn every_public_ancestry_item_is_classified() {
     }
     assert!(names.len() > 10, "found only {names:?}");
     let both: Vec<&str> = ONE_HOP_READERS.iter().copied().filter(|n| WHOLE_CHAIN_OR_VALUE.contains(n)).collect();
-    assert!(both.is_empty(), "public items of ancestry.rs classified as BOTH one-hop and whole-chain: {both:?}");
+    assert!(both.is_empty(), "public items of access/chain.rs classified as BOTH one-hop and whole-chain: {both:?}");
     let unclassified: Vec<&String> = names
         .iter()
         .filter(|n| !ONE_HOP_READERS.contains(&n.as_str()) && !WHOLE_CHAIN_OR_VALUE.contains(&n.as_str()))
         .collect();
     assert!(
         unclassified.is_empty(),
-        "public items of ancestry.rs not classified as one-hop readers or whole-chain answers: {unclassified:?}"
+        "public items of access/chain.rs not classified as one-hop readers or whole-chain answers: {unclassified:?}"
     );
 }
 
@@ -410,7 +428,7 @@ fn depth_cap_definitions(files: &[(String, String)]) -> Vec<(String, usize)> {
 }
 
 /// ACCESS-core-cap (D-442, D-443): "how deep do threads nest" has ONE definition, in
-/// `chorus_core::identity::access`, which `ancestry.rs` re-exports. A second `const` (in the same
+/// `chorus_core::identity::access`, which `access/chain.rs` re-exports. A second `const` (in the same
 /// file) or a `static` anywhere else under `crates/*/src` is a second answer, even if it holds the
 /// same number today.
 fn the_one_depth_cap(definitions: &[(String, usize)]) -> Result<(), String> {
@@ -423,7 +441,7 @@ fn the_one_depth_cap(definitions: &[(String, usize)]) -> Result<(), String> {
     match definitions.first() {
         Some((rel, _)) if rel == CORE_DEPTH_CAP => Ok(()),
         Some((rel, _)) => Err(format!(
-            "the D-442 depth cap is defined in {rel}, not {CORE_DEPTH_CAP}; `crates/chorus-server/src/ancestry.rs` re-exports it"
+            "the D-442 depth cap is defined in {rel}, not {CORE_DEPTH_CAP}; `crates/chorus-server/src/access/chain.rs` re-exports it"
         )),
         None => unreachable!("one definition was counted above"),
     }
@@ -759,19 +777,23 @@ fn per_site_ancestry_matrix() {
 
         let bob_p = Principal::owner(&bob);
 
-        // 1. perms::can (root view permission — aside/history still have root view, broken/cap+1 do not)
+        // 1. chorus_server::access::rights::can (root view permission — aside/history still have root view, broken/cap+1 do not)
         let expect_perm_view = expect_open_policy;
-        assert_eq!(perms::can(&w.c, &bob, &leaf_ch, "view").unwrap(), expect_perm_view, "{case}: perms::can(view)");
-
-        // 2. sync visibility (`visibility::op_visible_to`)
         assert_eq!(
-            visibility::op_visible_to(&w.c, &bob, &leaf_op).unwrap(),
+            chorus_server::access::rights::can(&w.c, &bob, &leaf_ch, "view").unwrap(),
+            expect_perm_view,
+            "{case}: chorus_server::access::rights::can(view)"
+        );
+
+        // 2. sync visibility (`chorus_server::access::read::op_visible_to`)
+        assert_eq!(
+            chorus_server::access::read::op_visible_to(&w.c, &bob, &leaf_op).unwrap(),
             expect_bob_visible,
-            "{case}: visibility::op_visible_to"
+            "{case}: chorus_server::access::read::op_visible_to"
         );
 
         // 3. digests agree with reference visibility
-        let ref_d = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
+        let ref_d = chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap();
         let cached_d = digests::digest_in(&w.c, &bob, &scope, None).unwrap();
         assert_eq!(cached_d, ref_d, "{case}: digests::digest_in matches visible_digest");
 
@@ -790,8 +812,8 @@ fn per_site_ancestry_matrix() {
             "{case}: messages::one"
         );
 
-        // 5. search_view::CurrentView
-        let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+        // 5. access::read::CurrentView
+        let mut view = CurrentView::new(&w.c, &bob_p).unwrap();
         assert_eq!(view.channel_visible(&leaf_ch).unwrap(), expect_bob_visible, "{case}: search_view::channel_visible");
         assert_eq!(view.message(&leaf_msg_id).unwrap(), expect_bob_visible, "{case}: search_view::message");
 
@@ -831,15 +853,19 @@ fn per_site_ancestry_matrix() {
 
         // 8. identity_load: chat_policy (its no-resolve shortcut here) equals the full resolve
         let at = w.at();
-        let pol = identity_load::chat_policy(&w.c, &bob, at, &leaf_ch).unwrap();
-        assert_eq!(pol.kept != perms::Kept::Closed, expect_open_policy, "{case}: identity_load::chat_policy");
+        let pol = chorus_server::access::identity::policy(&w.c, &bob, &leaf_ch, at).unwrap();
+        assert_eq!(
+            pol.kept != perms::Kept::Closed,
+            expect_open_policy,
+            "{case}: chorus_server::access::identity::chat_policy"
+        );
         assert_eq!(
             pol,
-            identity_load::resolved(&w.c, &bob, at, &leaf_ch).unwrap(),
-            "{case}: identity_load::chat_policy's shortcut against the full resolve"
+            chorus_server::access::identity::resolved(&w.c, &bob, at, &leaf_ch).unwrap(),
+            "{case}: chorus_server::access::identity::chat_policy's shortcut against the full resolve"
         );
 
-        // 9. perms::read_only + ingest write for Bob
+        // 9. access::state::of + ingest write for Bob
         let send_t = w.at();
         let send_bob = make_op(
             w.id(),
@@ -851,9 +877,9 @@ fn per_site_ancestry_matrix() {
             json!({"channel_id": leaf_ch, "authors": [pat], "text": "reply", "entities": []}),
         );
         assert_eq!(
-            perms::read_only(&w.c, &send_bob).unwrap().is_none(),
+            chorus_server::access::state::of(&w.c, &send_bob).unwrap().is_none(),
             expect_open_policy,
-            "{case}: perms::read_only"
+            "{case}: access::state::of"
         );
         let (_, accepted) = ingest::accept(&w.c, &session(&bob, send_t), send_bob, send_t, false).unwrap();
         assert_eq!(accepted.is_some(), expect_bob_visible, "{case}: ingest send by Bob");
@@ -876,7 +902,7 @@ fn per_site_ancestry_matrix() {
 
         // 11. spaces::authors (check Kai visibility when only leaf_msg exists under hidden/broken ancestor; skip cases where Alice also wrote visible M0 in root)
         if matches!(case, "private_aside_ancestor" | "prejoin_history_ancestor") {
-            let authors = spaces::authors(&w.c, &bob, &space).unwrap();
+            let authors = chorus_server::access::redact::authors(&w.c, &bob, &space).unwrap();
             let has_kai = authors["members"].as_array().unwrap().iter().any(|m| m["id"] == kai);
             assert!(!has_kai, "{case}: spaces::authors must not expose Kai through hidden ancestor thread");
         }
@@ -884,7 +910,7 @@ fn per_site_ancestry_matrix() {
 }
 
 /// Opus 1 / Hydrogen 2: a 5,000-hop nested thread chain on a 2 MiB stack thread must NEVER
-/// overflow the stack in `search_view::CurrentView::message` or `selection`, and fails closed
+/// overflow the stack in `access::read::CurrentView::message` or `selection`, and fails closed
 /// cleanly under D-442.
 #[test]
 fn search_view_walk_survives_5000_deep_chain_on_2mib_stack() {
@@ -925,7 +951,7 @@ fn search_view_walk_survives_5000_deep_chain_on_2mib_stack() {
             tx.commit().unwrap();
 
             let p = Principal::owner(&alice);
-            let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+            let mut view = CurrentView::new(&w.c, &p).unwrap();
             assert!(!view.message(&prev_msg).unwrap(), "5000-deep chain exceeds D-442 cap and fails closed");
             let (allowed_json, _, _) = view.selection().unwrap();
             let allowed: Vec<String> = serde_json::from_str(&allowed_json).unwrap();
@@ -938,7 +964,7 @@ fn search_view_walk_survives_5000_deep_chain_on_2mib_stack() {
     handle.join().expect("2 MiB stack thread must not panic or overflow");
 }
 
-/// D3 merge (review finding 1): the REST kept-chat check (`search_view::CurrentView::kept_chat_visible`)
+/// D3 merge (review finding 1): the REST kept-chat check (`access::read::CurrentView::kept_chat_visible`)
 /// once walked thread parents in a loop of its own capped at 8, so a thread 8 or more levels deep
 /// vanished from `messages::list` / `messages::one` / receipts while sync still sent it. Every depth
 /// up to D-442's 32 must read, and 33 must not; all mismatches are reported together.
@@ -1007,9 +1033,9 @@ fn a_null_space_kind_keeps_the_internal_kept_chat_rule_in_search() {
     let kept = w.private_channel(&alice, &space, "Kept", &[&kai]);
     let answers = |w: &World, channel: &str| -> (bool, bool) {
         let p = Principal::owner(&bob);
-        let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+        let mut view = CurrentView::new(&w.c, &p).unwrap();
         let visible = view.channel_visible(channel).unwrap();
-        let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+        let mut view = CurrentView::new(&w.c, &p).unwrap();
         (visible, view.kept_chat_visible(channel).unwrap())
     };
     // bob reads the chat's non-kept channel first: the denials below are the kept-chat rule, not a
@@ -1018,7 +1044,7 @@ fn a_null_space_kind_keeps_the_internal_kept_chat_rule_in_search() {
     let kind: Option<String> = w.c.query_row("SELECT kind FROM space WHERE id = ?1", [&space], |r| r.get(0)).unwrap();
     assert!(kind.is_none(), "the space must have a NULL kind for this test");
     let bob_p = Principal::owner(&bob);
-    let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+    let mut view = CurrentView::new(&w.c, &bob_p).unwrap();
     assert!(view.channel_visible(&general).unwrap(), "bob must still reach the space's ordinary channel");
     let null = answers(&w, &kept);
     w.c.execute("UPDATE space SET kind = 'internal' WHERE id = ?1", [&space]).unwrap();
@@ -1071,11 +1097,11 @@ fn deep_chain_32_hot_paths_stay_bounded() {
     let reader = &others[0];
     let started = std::time::Instant::now();
     for o in &deep_ops {
-        assert!(visibility::op_visible_to(&w.c, reader, o).unwrap());
+        assert!(chorus_server::access::read::op_visible_to(&w.c, reader, o).unwrap());
     }
     digests::clear(&w.c).unwrap();
     let d_cold = digests::digest_in(&w.c, reader, &scope, None).unwrap();
-    let d_ref = visibility::visible_digest(&w.c, reader, &scope).unwrap();
+    let d_ref = chorus_server::access::read::visible_digest(&w.c, reader, &scope).unwrap();
     assert_eq!(d_cold, d_ref);
     let page = messages::list(
         &w.c,
@@ -1157,7 +1183,7 @@ fn deleted_root_channel_closes_reads_and_live_while_preserving_sync() {
     assert!(messages::one(&w.c, &alice_p, &leaf_alice_id).unwrap().is_some());
     assert!(messages::one(&w.c, &alice_tok, &leaf_alice_id).unwrap().is_some());
     assert!(messages::one(&w.c, &bob_p, &leaf_alice_id).unwrap().is_some());
-    assert!(search_view::CurrentView::new(&w.c, &bob_p).unwrap().channel_visible(&t2).unwrap());
+    assert!(CurrentView::new(&w.c, &bob_p).unwrap().channel_visible(&t2).unwrap());
 
     // Deleting `root` leaves `t1`/`t2` rows non-deleted, yet closes all Fetch/Find/Live/Notify paths.
     w.op(&alice, "channel.delete", &scope, &root, json!({}));
@@ -1177,7 +1203,7 @@ fn deleted_root_channel_closes_reads_and_live_while_preserving_sync() {
             !chs["items"].as_array().unwrap().iter().any(|c| c["id"] == t1 || c["id"] == t2),
             "messages::channels must omit threads under deleted root for {acct}"
         );
-        let mut view = search_view::CurrentView::new(&w.c, p).unwrap();
+        let mut view = CurrentView::new(&w.c, p).unwrap();
         assert!(!view.channel_visible(&t2).unwrap(), "search_view channel_visible must deny {acct}");
         assert!(!view.message(&leaf_alice_id).unwrap(), "search_view message must deny {acct}");
     }
@@ -1209,12 +1235,12 @@ fn deleted_root_channel_closes_reads_and_live_while_preserving_sync() {
 
     // Sync (`Action::Receive`) keeps seeing `leaf_alice_op` and digests keep agreeing.
     assert!(
-        visibility::op_visible_to(&w.c, &bob, &leaf_alice_op).unwrap(),
+        chorus_server::access::read::op_visible_to(&w.c, &bob, &leaf_alice_op).unwrap(),
         "sync Receive must preserve deleted root thread op"
     );
     assert_eq!(
         digests::digest_in(&w.c, &bob, &scope, None).unwrap(),
-        visibility::visible_digest(&w.c, &bob, &scope).unwrap(),
+        chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap(),
         "sync digest must preserve deleted root agreement"
     );
 
@@ -1237,5 +1263,5 @@ fn deleted_root_channel_closes_reads_and_live_while_preserving_sync() {
     assert!(messages::one(&w.c, &alice_p, &r2_msg_id).unwrap().is_none());
     assert!(messages::one(&w.c, &bob_p, &r2_msg_id).unwrap().is_none());
     assert!(messages::list(&w.c, &alice_p, &r2, &messages::Page::default()).unwrap().is_none());
-    assert!(visibility::op_visible_to(&w.c, &bob, &r2_op).unwrap());
+    assert!(chorus_server::access::read::op_visible_to(&w.c, &bob, &r2_op).unwrap());
 }

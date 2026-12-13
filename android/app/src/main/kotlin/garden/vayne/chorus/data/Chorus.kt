@@ -267,6 +267,44 @@ class Chorus private constructor(private val ctx: Context) {
             out.getJSONObject("op").getString("id")
         }
 
+    internal suspend fun remapContext(includeHistory: Boolean = false) = withContext(dispatcher) {
+        val account = checkNotNull(device).accountId
+        val r = checkNotNull(replica)
+        val lineage = JSONObject(r.remaps(account))
+        if (!includeHistory) return@withContext RemapContext(account, lineage,
+            goneNames = projectionCache?.let { goneNames(it, account) }.orEmpty())
+        val histories = if (_model.value.namedFronts == null) emptyMap() else {
+            val own = JSONObject(r.frontSystemHistory(account))
+            own.getJSONObject("histories").keys().asSequence().associateWith { front ->
+                NamedHistory.parse(front, own, JSONObject()).saved
+            }
+        }
+        RemapContext(account, lineage, histories, remapExtras(checkNotNull(projectionCache), account))
+    }
+
+    /** The record-aware batch validates before mutation. Save once, before sending any frame. */
+    internal suspend fun saveRemap(owner: String, snapshot: Model, plan: (nextId: () -> String) -> List<RemapOp>) =
+        withContext(dispatcher) {
+            check(!signedOut && owner == editorOwner && _status.value != Status.StorageError)
+            check(!rebuildPending.get() && snapshot === _model.value) { RemapDraft.CHANGED }
+            val account = checkNotNull(device).accountId
+            val live = checkNotNull(replica)
+            val ops = plan(::newId)
+            val json = JSONArray(ops.map { it.json(account) })
+            val out = JSONObject(live.createBatch(json.toString(), deviceNow()))
+            try {
+                store.save(live.takeRecordChanges())
+            } catch (e: Exception) {
+                storageFailed(e)
+                throw e
+            }
+            rebuild()
+            refreshHeld(live)
+            sendAll(out.getJSONArray("frames"))
+            syncReady.value = false
+            SyncWork.enqueue(ctx)
+        }
+
     /** Import a `pk;export` file (D-005), safe to repeat → how many new items, and PluralKit
      * member id → our member id so avatars can follow. */
     suspend fun importPluralkit(exportJson: String): Pair<Int, Map<String, String>> =
@@ -479,6 +517,16 @@ class Chorus private constructor(private val ctx: Context) {
             { r.frontSystemHistory(account) }, { r.effectiveFrontHistory(account, it) })
     }
 
+    /** When each member last stopped fronting, over all of this account's named fronts (a deleted one too: its
+     * history still says when they left it), for "clear when they stop fronting" (D-527). Null when there are
+     * no named fronts. One core pass that builds no history, once per front change. */
+    suspend fun lastLeaves(): Map<String, Long>? = withContext(dispatcher) {
+        val r = replica ?: return@withContext null
+        val account = device?.accountId ?: return@withContext null
+        if (_model.value.namedFronts == null) return@withContext null
+        frontHistories.lastLeaves(account, _frontHistoryRevision.value) { r.lastLeaves(account) }
+    }
+
     /** Coalesced: at most one pending rebuild of the typed model. */
     private fun rebuild() {
         if (!rebuildPending.compareAndSet(false, true)) return
@@ -500,14 +548,28 @@ class Chorus private constructor(private val ctx: Context) {
                 cached.also { Model.applyDelta(it, d) }
             }
             projectionCache = p
-            val next = Model.parse(p, dev.accountId, typingNames)
+            val next = Model.parse(p, dev.accountId, typingNames, _model.value.lineage)
             _model.value = next
+            wakeForLineage(next.lineage)
             if (cached == null || d.optBoolean("full") ||
                 d.optJSONObject("front_systems")?.has(dev.accountId) == true ||
                 d.optJSONObject("fronts")?.has(dev.accountId) == true) {
                 _frontHistoryRevision.value += 1
             }
             onModel?.invoke(next)
+        }
+    }
+
+    private var lineageTimer: Job? = null // store thread only
+
+    /** A remap dated later starts, or one ends, with no op to say so: read everyone again then. */
+    private fun wakeForLineage(lineage: Lineage?) {
+        lineageTimer?.cancel()
+        val at = lineage?.until?.takeIf { it != Long.MAX_VALUE }
+        lineageTimer = if (at == null) null else scope.launch {
+            // in short steps: a delay stands still while the phone sleeps
+            while (true) delay((at - System.currentTimeMillis()).takeIf { it > 0 }?.coerceAtMost(10 * 60_000L) ?: break)
+            rebuild()
         }
     }
 
@@ -719,6 +781,7 @@ class Chorus private constructor(private val ctx: Context) {
     fun setForeground(active: Boolean) {
         main.post {
             foreground = active
+            if (active) _model.value.lineage?.let { if (it.until <= System.currentTimeMillis()) rebuild() }
             transition(SyncLink.Event.Wanted(foreground || workLeases > 0))
         }
     }
@@ -815,6 +878,7 @@ class Chorus private constructor(private val ctx: Context) {
                     if (!current(n)) return@launch
                     val clock = JSONObject().put("wall", System.currentTimeMillis())
                         .put("mono", SystemClock.elapsedRealtime()).put("boot_id", bootId())
+                    r.setCaps(JSONArray().put("ident2").toString())
                     webSocket.send(r.connect(clock.toString(), device!!.session))
                 }
             }

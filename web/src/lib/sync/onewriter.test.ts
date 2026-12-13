@@ -30,7 +30,7 @@ vi.mock('./persist', async (importOriginal) => ({
   onStorageWait: () => () => {},
 }));
 vi.mock('./erase', () => ({ eraseKeptCopy: async () => {}, erasedHere: () => false, forgetErased() {}, forgetTab() {} }));
-vi.mock('./uploads', () => ({ flushUploads: async () => {}, stageBlob: async () => {} }));
+vi.mock('./uploads', () => ({ flushUploads: async (_: unknown, mayWrite?: boolean) => { if (mayWrite === undefined) log.push('flush'); }, stageBlob: async () => {} }));
 vi.mock('./blobs', () => ({ keepStorage: async () => {}, loadBlob: async () => null }));
 vi.mock('./keep', () => ({ keepEverything: async () => false, fillFiles: async () => {} }));
 vi.mock('./snapshot', () => ({ readSnapshot: () => null }));
@@ -42,7 +42,7 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
       const n = ++replicas;
       let removed: string[] = [];
       return {
-        addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, disconnect() {}, free() {},
+        addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, setCaps() {}, disconnect() {}, free() {},
         connect: () => '{"t":"hello"}',
         onFrameRecords: () => '[]', held: () => JSON.stringify(held),
         tickRecords: () => { log.push(`tick#${n}`); return JSON.stringify([JSON.stringify({ t: 'push', batch: 'b2' })]); },
@@ -123,6 +123,18 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+// Only the syncing tab is welcomed, so only it sends files: Retry in another tab asks it to.
+it('a file retried in another tab is sent by the syncing tab', async () => {
+  const { leader, follower } = await twoTabs();
+  log.length = 0;
+  follower.flushFiles();
+  expect(log).toEqual([]);
+  await settle();
+  expect(log).toEqual(['flush']);
+  leader.flushFiles();
+  expect(log).toEqual(['flush', 'flush']);
 });
 
 async function twoTabs() {

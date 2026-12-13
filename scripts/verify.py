@@ -180,13 +180,18 @@ def list_of(entry):
     return 'TIMING_TESTS' if entry in TIMING_TESTS else 'LOAD_SENSITIVE_TESTS'
 
 
+# D-108 set 500 KB; D-524 (owner, 2026-12-12) raised it so the identity tools ship in the one core.
+WASM_BUDGET_KB = 560
+
+
 def bundle_budgets(dist):
-    """SPEC §9: the JS that opens the app ≤ 300 KB gz (D-116, D-156), wasm ≤ 500 KB gz (D-108).
+    """SPEC §9: the JS that opens the app ≤ 300 KB gz (D-116, D-156), wasm ≤ 560 KB gz (D-108, D-524).
 
     The opening JS is index.html's script and everything it imports statically, followed through the
     chunks; screens behind `import()` (web/src/lib/lazy-screens.ts) are fetched later and only counted
     in the total, which is printed so its growth stays visible."""
     import gzip
+    import json
     import re
     assets = os.path.join(dist, 'assets')
     sizes, sources = {}, {}
@@ -214,9 +219,16 @@ def bundle_budgets(dist):
     total = sum(size for name, size in sizes.items() if name.endswith('.js'))
     wasm = sum(size for name, size in sizes.items() if name.endswith('.wasm'))
     print(f'\nbundle: opening JS {js / 1024:.0f} KB gz (≤ 300) in {len(opening)} of {len(sources)} files, '
-          f'all JS {total / 1024:.0f} KB gz, wasm {wasm / 1024:.0f} KB gz (≤ 500)')
-    if js > 300 * 1024 or wasm > 500 * 1024:
+          f'all JS {total / 1024:.0f} KB gz, wasm {wasm / 1024:.0f} KB gz (≤ {WASM_BUDGET_KB})')
+    if js > 300 * 1024 or wasm > WASM_BUDGET_KB * 1024:
         print('\n✗ failed: SPEC §9 bundle budget', file=sys.stderr)
+        sys.exit(1)
+    # the service worker's addAll takes every file it names or none, so a name with no file stops the app updating
+    with open(os.path.join(dist, 'sw.js'), encoding='utf-8') as f:
+        named = json.loads(re.search(r'^const ASSETS = (.*);$', f.read(), re.M).group(1))
+    missing = [a for a in named if a != '/' and not os.path.exists(os.path.join(dist, a.lstrip('/')))]
+    if missing:
+        print(f'\n✗ failed: sw.js precaches files the build did not write: {missing}', file=sys.stderr)
         sys.exit(1)
 
 

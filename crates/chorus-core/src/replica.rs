@@ -156,50 +156,9 @@ impl Replica {
     /// memory is added: what is saved is the truth (r9 A).
     fn settle_saved(&mut self) {
         self.store.settle_restore_markers();
-        self.relist_unsent();
+        self.store.relist_unsent(false);
         let store = &self.store;
         self.engine.held.retain(|id, _| store.ops.get(id).is_some_and(|o| store.wants(o)));
-    }
-
-    /// Unconfirmed ops of this device that the metadata doesn't list go back in the outbox, in
-    /// the order they were made (HLC). A browser's tabs share one store, and a tab that saved the
-    /// metadata last didn't know another tab's new ops (SYNC §6.1): without this a message
-    /// written there and never sent was lost (R29). A protected row (a receipt, or a server copy
-    /// claiming server authority) is server history, never a write of this device (D-488): it is a
-    /// restore copy or nothing.
-    fn relist_unsent(&mut self) {
-        let listed =
-            crate::sort::set(self.store.local_order.iter().map(String::as_str).chain(self.store.restoring.iter()));
-        let mut unsent: Vec<(crate::hlc::Hlc, String)> = self
-            .store
-            .ops
-            .values()
-            .filter(|r| !crate::sync::protected_record(r))
-            .filter(|o| !listed.contains(o.id.as_str()) && self.store.wants(o))
-            .map(|o| (o.hlc, o.id.clone()))
-            .collect();
-        if unsent.is_empty() {
-            return;
-        }
-        crate::sort::ord(&mut unsent);
-        self.store.local_order.extend(unsent.into_iter().map(|(_, id)| id));
-        // Show the outbox in the order the ops were made (by clock), not "whatever was listed, then
-        // the rest" - another tab's saved list need not name this tab's ops. **Safety does
-        // not depend on this**: the engine holds a dependent behind the op that creates what it
-        // names wherever it sits (`ClientEngine::fill_batch`); the order is for the person reading
-        // the queue.
-        let mut order = std::mem::take(&mut self.store.local_order);
-        {
-            let ops = &self.store.ops;
-            order.sort_by(|a, b| match (ops.get(a), ops.get(b)) {
-                (Some(x), Some(y)) => (x.hlc, x.id.as_str()).cmp(&(y.hlc, y.id.as_str())),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            });
-        }
-        self.store.local_order = order;
-        self.store.meta_dirty = true;
     }
 
     /// Ops another tab of this browser made (sent over, SYNC §6.1): into this replica's outbox
@@ -431,7 +390,39 @@ impl Replica {
         Ok((added, self.engine.pump_with(&self.store, egress)))
     }
 
+    /// Several ops that stand or fall together, with ids the host made (a remap names its
+    /// companions, IDENTITY §4.11): every one is checked before the first is added, so a refusal
+    /// leaves this device exactly as it was. They go out in this order, as any local ops.
+    pub(crate) fn create_batch_with(
+        &mut self,
+        batch: Vec<(String, NewOp)>,
+        d: &DeviceNow,
+        egress: Egress,
+    ) -> Result<(Vec<String>, Vec<Outgoing>), OpError> {
+        let mut ids = crate::map::Set::new();
+        let mut ops = Vec::with_capacity(batch.len());
+        for (id, n) in batch {
+            if id.is_empty() || self.store.holds(&id) || !ids.insert(id.clone()) {
+                return Err(OpError::BadPayload("each change needs an id of its own".into()));
+            }
+            ops.push(self.new_local(id, n, d)?);
+        }
+        let ids = ops.iter().map(|o| o.id.clone()).collect();
+        for o in ops {
+            self.store.add_local(o);
+        }
+        self.engine.now = d.now;
+        Ok((ids, self.engine.pump_with(&self.store, egress)))
+    }
+
     fn local_op(&mut self, id: String, n: NewOp, d: &DeviceNow) -> Result<Op, OpError> {
+        let o = self.new_local(id, n, d)?;
+        self.store.add_local(o.clone());
+        Ok(o)
+    }
+
+    /// A checked op of this device, not yet stored.
+    fn new_local(&mut self, id: String, n: NewOp, d: &DeviceNow) -> Result<Op, OpError> {
         let hlc = self.clock.tick(d.now.max(0) as u64);
         let seen = self.store.cursor(&n.scope);
         let o = Op {
@@ -456,7 +447,6 @@ impl Replica {
             received_at: None,
         };
         op::validate_new(&o)?;
-        self.store.add_local(o.clone());
         Ok(o)
     }
 
@@ -474,6 +464,27 @@ impl Replica {
     /// one. `None`: not fenced (one process, or a browser without Web Locks).
     pub fn set_fence(&mut self, fence: Option<u64>) {
         self.engine.fence = fence;
+    }
+
+    /// What this host can do, said in the next hello (`hello.caps`, IDENTITY §11.2, ENCRYPTION §9.1).
+    /// A host states `ident2` only in a build that has the screens for it.
+    pub fn set_caps(&mut self, caps: Vec<String>) {
+        self.engine.caps = caps;
+    }
+
+    /// The account's remaps in §4.2's total order, read by the one reader of their rows
+    /// (`lineage::from_projection`, D-443).
+    pub fn remaps(&mut self, account: &str) -> Vec<crate::identity::lineage::Remap> {
+        crate::identity::lineage::from_projection(self.projection(), account).remaps
+    }
+
+    /// The ops of `ids` this device may show and nobody refused ([`MemStore::shown`]), as `{id, kind,
+    /// entity_id}`: what a remap's companions did.
+    pub fn op_lines(&self, ids: &[String]) -> Vec<Value> {
+        ids.iter()
+            .filter_map(|id| self.store.shown(id))
+            .map(|o| serde_json::json!({"id": o.id, "kind": o.kind, "entity_id": o.entity_id}))
+            .collect()
     }
 
     /// A frame from the server, and the frames to send back. The legacy contract: a
@@ -702,7 +713,7 @@ impl Replica {
     }
 
     /// The refusals *Sync issues* may show, by op id ([`MemStore::issues`]).
-    pub fn refusals(&self) -> std::collections::BTreeMap<String, crate::sync::AckError> {
+    pub fn refusals(&self) -> crate::map::Map<String, crate::sync::AckError> {
         self.store.issues().map(|(o, e)| (o.id.clone(), e.clone())).collect()
     }
 
@@ -912,7 +923,7 @@ mod tests {
         meta.meta_dirty = false;
         let r2 = Replica::restore("dev", 7, Some(meta), vec![parent.clone(), dependent.clone()], None);
         let order: Vec<String> =
-            r2.store.pending(&std::collections::BTreeSet::new(), 10, false).iter().map(|o| o.id.clone()).collect();
+            r2.store.pending(&crate::map::Set::new(), 10, false).iter().map(|o| o.id.clone()).collect();
         assert_eq!(order, vec![parent.id.clone(), dependent.id.clone()], "by clock, the parent first");
     }
 
@@ -1301,7 +1312,7 @@ mod tests {
         r.store.local_order.clear();
         r.store.ops.insert(o.id.clone(), crate::server_auth::test_record(o, false));
         r.store.demote_for_restore(&space);
-        let none = std::collections::BTreeSet::new();
+        let none = crate::map::Set::new();
         assert!(r.store.pending(&none, usize::MAX, true).is_empty(), "the legacy queue leaves it out");
         assert_eq!(r.store.pending_records(true).count(), 1);
         assert_eq!(r.restoring_blobs(), vec![hash]);
@@ -2369,7 +2380,7 @@ mod tests {
             deletes.extend(d482_deletes(&leader.tick(60_000)));
             deletes.extend(d482_deletes(&leader.on_frame(r9_welcome(&scopes, "e2", true), 61_000)));
             deletes.extend(d482_deletes(&leader.tick(120_000)));
-            let ids: std::collections::BTreeSet<&str> = deletes.iter().map(|(id, _)| id.as_str()).collect();
+            let ids: crate::map::Set<&str> = deletes.iter().map(|(id, _)| id.as_str()).collect();
             assert_eq!(ids.len(), 1, "{reload:?}: one delete op, never a second: {deletes:?}");
             assert!(deletes.iter().all(|(_, e)| *e == entity), "{reload:?}: only M is deleted: {deletes:?}");
         }
@@ -2513,6 +2524,7 @@ mod tests {
         assert!(!serde_json::to_string(&issues).unwrap().contains("another account's words"));
         assert!(!r9_readable(&mut tab, &u), "nor readable anywhere else");
         assert_eq!(tab.op_status(&u.id), "unknown", "nor named in the Fixed list");
+        assert!(tab.op_lines(&[u.id.clone(), o.id.clone()]).is_empty(), "nor is either something a remap did");
         assert!(tab.held().iter().all(|h| h.id != u.id || h.entity_id.is_none()));
         assert!(tab.store.ops.contains_key(&u.id), "U stays on the device");
         assert!(!tab.take_changes().removed.contains(&u.id), "U is not deleted from the disk");
@@ -2629,7 +2641,7 @@ mod tests {
                 crate::server_auth::parse_record(&serde_json::to_string(r).unwrap(), serde_json::from_str).unwrap()
             })
             .collect();
-        assert_eq!(meta.awaiting_canonical, std::collections::BTreeSet::from([foreign.id.clone(), own.id.clone()]));
+        assert_eq!(meta.awaiting_canonical, crate::map::Set::from([foreign.id.clone(), own.id.clone()]));
 
         let mut reopened = Replica::restore("dev", 1, Some(meta.clone()), rows.clone(), Some(saved.hlc_last));
         assert_eq!(reopened.store.awaiting_canonical, meta.awaiting_canonical);
@@ -2653,7 +2665,7 @@ mod tests {
             })
             .collect();
         let mut reopened = Replica::restore("dev", 1, Some(broken), disk, Some(saved.hlc_last));
-        assert_eq!(reopened.store.awaiting_canonical, std::collections::BTreeSet::from([foreign.id.clone()]));
+        assert_eq!(reopened.store.awaiting_canonical, crate::map::Set::from([foreign.id.clone()]));
         assert_eq!(reopened.store.restoring.iter().collect::<Vec<_>>(), vec![own.id.as_str()]);
         assert!(reopened.store.local_order.is_empty(), "a protected copy is never a fresh write");
         assert!(reopened.take_record_changes().meta.is_some(), "the checked markers are saved");
@@ -2700,7 +2712,7 @@ mod tests {
 
     /// The words a search over the message rows of `tab`'s projection can find (what the web
     /// SearchIndex and Android's search cards index from the rows the deltas carry).
-    fn d488_words(tab: &mut Replica) -> std::collections::BTreeSet<String> {
+    fn d488_words(tab: &mut Replica) -> crate::map::Set<String> {
         let rows = tab.projection().rows.get("message").cloned().unwrap_or_default();
         rows.values()
             .filter(|m| m.exists)
@@ -2868,8 +2880,7 @@ mod tests {
 
         // a cold open from the disk: the old snapshot is not adopted, the new one is
         let changes = tab.take_record_changes();
-        let mut rows: std::collections::BTreeMap<String, Record> =
-            saved.ops.into_iter().map(|r| (r.id.clone(), r)).collect();
+        let mut rows: crate::map::Map<String, Record> = saved.ops.into_iter().map(|r| (r.id.clone(), r)).collect();
         rows.extend(changes.ops.into_iter().map(|r| (r.id.clone(), r)));
         let meta = changes.meta.or(saved.meta);
         for (snapshot, adopted) in [(before, false), (after, true)] {

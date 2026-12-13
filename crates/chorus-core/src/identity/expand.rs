@@ -10,7 +10,7 @@
 //! Deterministic: rows are visited in a documented order, edges are sorted, and every pool keeps
 //! recorded seeds first and then breadth-first discovery order (§1.3).
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::Serialize;
 
@@ -22,8 +22,8 @@ use crate::sort;
 use super::lineage::{self, Reading};
 use super::presence::Fronts;
 use super::{
-    Config, Directed, Effect, Effects, End, EndKind, EndRole, GroupKind, PresentValue, Reason, RelType, Relation,
-    Settle,
+    Config, Directed, Effect, Effects, End, EndKind, EndRole, Exclusive, GroupKind, PresentValue, Reason, RelType,
+    Relation, Settle,
 };
 
 /// §1.3's pool entry: the member, the front layer(s) it is recorded in (none for an inferred
@@ -164,7 +164,7 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
     }
     // Body is the account's own front: a caller reading its pools always finds the five, even on
     // an account whose front system has no Body entry at all.
-    present.entry(body.to_string()).or_insert_with(|| PURPOSES.iter().map(|p| (p.to_string(), Vec::new())).collect());
+    present.entry(body.to_string()).or_insert_with(|| sort::map(PURPOSES.iter().map(|p| (p.to_string(), Vec::new()))));
     let shown = reach(&here, Effect::Shown, edges.get(&Effect::Shown).map(Vec::as_slice).unwrap_or(&[]), Walk::Against);
     let closed = closed_cycles(&edges, &present_edges);
     Settle::Settled {
@@ -252,9 +252,9 @@ fn strongly_connected(edges: &[Edge]) -> Vec<Vec<String>> {
                         }
                     }
                     if component.len() > 1 {
-                        let set: BTreeSet<String> = component.iter().cloned().collect();
+                        let set: BTreeSet<String> = sort::set(component.iter().cloned());
                         if has_cycle_through_two_relations(edges, &set) {
-                            component.sort();
+                            sort::ord(&mut component);
                             out.push(component);
                         }
                     }
@@ -359,10 +359,10 @@ pub fn reach(seeds: &Pool, effect: Effect, edges: &[Edge], walk: Walk) -> Pool {
         };
         next.entry(key).or_default().push(e);
     }
-    let mut in_pool: BTreeSet<String> = out.iter().map(|e| e.member.clone()).collect();
+    let mut in_pool: BTreeSet<String> = sort::set(out.iter().map(|e| e.member.clone()));
     // A member can be reached without and with its one non-transitive edge; both states must be
     // walked, because only the second can go no further.
-    let mut seen: BTreeSet<(String, bool)> = seeds.iter().map(|e| (e.member.clone(), false)).collect();
+    let mut seen: BTreeSet<(String, bool)> = sort::set(seeds.iter().map(|e| (e.member.clone(), false)));
     let mut queue: std::collections::VecDeque<(String, bool, Vec<Reason>)> =
         seeds.iter().map(|e| (e.member.clone(), false, e.why.clone())).collect();
     while let Some((node, used, why)) = queue.pop_front() {
@@ -415,7 +415,7 @@ struct Row {
     ends: Vec<End>,
     effects: Effects,
     priority: i32,
-    exclusive: bool,
+    exclusive: Exclusive,
     symmetric: bool,
     directional: bool,
     transitive: bool,
@@ -427,10 +427,15 @@ struct Row {
 /// last by (creation HLC, row id). An accepted row's clock does not take part, and a pending one
 /// has no seq.
 impl Row {
-    /// This row's unexpanded endpoint keys, member ends read through lineage (§5.3 step 2).
+    /// The unexpanded endpoint keys this row claims and is tested on (§5.3 step 2): the ends of
+    /// the roles its type's `exclusive` names (every end for `true`, one role's for `"from"` or
+    /// `"to"`, D-521), member ends read through lineage.
     fn keys(&self, cfg: &Config, at: i64) -> Vec<(EndKind, String)> {
         let mut out = Vec::new();
-        for (kind, ids) in end_keys(cfg, &self.ends, at) {
+        for (end, (kind, ids)) in self.ends.iter().zip(end_keys(cfg, &self.ends, at)) {
+            if !self.exclusive.claims(end.role) {
+                continue;
+            }
             for id in ids {
                 out.push((kind, id));
             }
@@ -566,7 +571,7 @@ fn reciprocal_kept(cfg: &Config, at: i64, rows: &[Row]) -> BTreeSet<String> {
     let reciprocal = |r: &&Row| cfg.types.get(&r.type_id).is_some_and(|t| t.reciprocal);
     for row in rows.iter().filter(reciprocal) {
         let mut keys = end_keys(cfg, &row.ends, at);
-        keys.sort();
+        sort::ord(&mut keys);
         let expanded = expand_ends(cfg, row, at);
         let (froms, tos, peers) = roles(row, &expanded);
         let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
@@ -719,7 +724,7 @@ fn claim(out: &mut Vec<Claim>, row: &Row, effect: Effect, x: &str, y: &str, valu
 /// stable legacy link (§5.6, §3.6). Rows of unknown or deleted types are inactive.
 fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
     let links = containment_links(cfg);
-    let by_member: BTreeMap<&str, &Link> = links.iter().map(|l| (l.member.as_str(), l)).collect();
+    let by_member: BTreeMap<&str, &Link> = sort::map(links.iter().map(|l| (l.member.as_str(), l)));
     let mut out: Vec<Row> = Vec::new();
     let mut relations: Vec<&Relation> = cfg.relations.iter().collect();
     sort::by(&mut relations, |a, b| a.id.cmp(&b.id));
@@ -809,6 +814,32 @@ fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
     out
 }
 
+/// One row stage 3 keeps at `at` (§5.3 steps 1–2: pref links folded in, conditions, lineage and
+/// exclusivity applied), with its ends expanded (step 3). What the remap preview compares before
+/// and after a remap (§4.6); it reads the same rows the resolver does, never its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowView {
+    pub id: String,
+    pub type_id: String,
+    pub ends: Vec<End>,
+    pub expanded: Vec<(EndRole, Vec<String>)>,
+}
+
+/// §5.3 steps 1–3 as rows: the rows kept, sorted by id, and the ids exclusivity set aside.
+pub fn row_views(cfg: &Config, at: i64) -> (Vec<RowView>, Vec<String>) {
+    let (rows, aside) = exclusivity(cfg, at, live_rows(cfg, at));
+    let views = rows
+        .iter()
+        .map(|row| RowView {
+            id: row.id.clone(),
+            type_id: row.type_id.clone(),
+            ends: row.ends.clone(),
+            expanded: expand_ends(cfg, row, at),
+        })
+        .collect();
+    (views, aside)
+}
+
 /// The member a row's `from` end names, when it has one.
 fn member_of(r: &Relation) -> Option<&str> {
     r.ends.iter().find(|e| e.role == EndRole::From && e.kind == EndKind::Member).map(|e| e.id.as_str())
@@ -871,7 +902,7 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
     let mut out = Vec::new();
     // Only the stable legacy link competes with the pref (§3.6): an additional row of any type is
     // an ordinary row, even a member to group row of the Contains type at another id.
-    let by_id: BTreeMap<&str, &Relation> = cfg.relations.iter().map(|r| (r.id.as_str(), r)).collect();
+    let by_id: BTreeMap<&str, &Relation> = sort::map(cfg.relations.iter().map(|r| (r.id.as_str(), r)));
     let legacy = |member: &str| -> Option<&Relation> {
         by_id.get(super::legacy_contains_id(&cfg.account_id, member).as_str()).copied()
     };
@@ -884,7 +915,7 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
     // Every member the bridge could speak for: those with a pref write, and those whose stable
     // legacy row exists (even one whose ends no longer name it — it is inactive as a row, but it is
     // still the later link control).
-    let mut members: BTreeSet<String> = cfg.prefs.member_subsystem.keys().cloned().collect();
+    let mut members: BTreeSet<String> = sort::set(cfg.prefs.member_subsystem.keys().cloned());
     for r in &cfg.relations {
         if let Some(m) = member_of(r)
             && r.id == super::legacy_contains_id(&cfg.account_id, m)
@@ -922,8 +953,9 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
     out
 }
 
-/// §5.3 step 2: an exclusive type's unexpanded endpoints are claimed by at most one live row.
-/// Groups claim their own keys, never their parts, so adding or removing a group member never
+/// §5.3 step 2: an exclusive type's unexpanded endpoints in a claimed role are claimed by at most
+/// one live row. Contains claims its `from` only (D-521): one group per subsystem member, while
+/// any number of members may contain one group. Groups claim their own keys, never their parts, so adding or removing a group member never
 /// changes which row holds an endpoint. Member ends are read through lineage (stage 1), so a remap
 /// that makes two rows collide is decided here and needs no change in I3.
 fn exclusivity(cfg: &Config, at: i64, rows: Vec<Row>) -> (Vec<Row>, Vec<String>) {
@@ -935,7 +967,7 @@ fn exclusivity(cfg: &Config, at: i64, rows: Vec<Row>) -> (Vec<Row>, Vec<String>)
     let mut aside = Vec::new();
     for (_, mut group) in by_type {
         sort::by(&mut group, |a, b| a.order.cmp(&b.order));
-        if !group.iter().any(|r| r.exclusive) {
+        if !group.iter().any(|r| r.exclusive.is_on()) {
             keep.extend(group);
             continue;
         }
@@ -957,8 +989,11 @@ fn exclusivity(cfg: &Config, at: i64, rows: Vec<Row>) -> (Vec<Row>, Vec<String>)
 /// §5.3 step 3: expand surviving ends in stored end order, members sorted by id within each
 /// group, retaining first occurrences.
 ///
-/// I1: a group end expands a live group's active members (D-110, today's `with_parts`); a `state`
-/// end never expands, because blend-state presence is I6, so a row that only has one is inactive.
+/// A group end expands a live group's members as they read now (§4.4: a group's members are read
+/// through lineage, `Current`, for every effect), active ones only (D-110). With no remap that is
+/// today's `with_parts`. The stored membership is not changed: adding an heir to the group is a
+/// real op the remap sheet offers, for display and handle paths. A `state` end never expands,
+/// because blend-state presence is I6, so a row that only has one is inactive.
 fn expand_ends(cfg: &Config, row: &Row, at: i64) -> Vec<(EndRole, Vec<String>)> {
     let mut out: Vec<(EndRole, Vec<String>)> = Vec::new();
     for end in &row.ends {
@@ -967,10 +1002,11 @@ fn expand_ends(cfg: &Config, row: &Row, at: i64) -> Vec<(EndRole, Vec<String>)> 
             EndKind::Member => ids.extend(lineage::resolve(&cfg.lineage, &end.id, 0, at, Reading::Current).ids),
             EndKind::Group => {
                 if let Some(group) = cfg.groups.get(&end.id).filter(|g| !g.deleted) {
-                    let mut members: Vec<&String> =
-                        group.members.iter().filter(|m| cfg.members.get(*m).is_some_and(|mb| mb.active())).collect();
-                    sort::ord(&mut members);
-                    ids.extend(members.into_iter().cloned());
+                    for m in &group.members {
+                        ids.extend(lineage::resolve(&cfg.lineage, m, 0, at, Reading::Current).ids);
+                    }
+                    ids.retain(|m| cfg.members.get(m).is_some_and(|mb| mb.active()));
+                    sort::ord(&mut ids);
                 }
             }
             EndKind::State => {}

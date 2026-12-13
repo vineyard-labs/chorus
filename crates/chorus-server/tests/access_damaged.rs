@@ -17,10 +17,9 @@ use chorus_core::access::reference::{
 };
 use chorus_core::op::Op;
 use chorus_server::{
+    access::read::CurrentView,
     api_data::{self, Principal as ServerPrincipal},
-    exports, ingest, messages, purge, receipts, reconcile,
-    search_view::CurrentView,
-    spaces,
+    exports, ingest, messages, purge, receipts, reconcile, spaces,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -87,7 +86,7 @@ impl FixtureWorld {
             let c = seed_account(conn, &charlie, "system", "charlie", false, t0);
             let d = seed_account(conn, &delta, "person", "delta", false, t0);
             for id in [&alpha, &bravo, &charlie, &delta] {
-                ingest::grant(conn, id, &format!("account:{id}")).unwrap();
+                chorus_server::access::scope::grant(conn, id, &format!("account:{id}")).unwrap();
             }
             (a.0, a.1, b.0, b.1, c.0, c.1, d.0, d.1)
         });
@@ -188,9 +187,9 @@ impl FixtureWorld {
         let sp = w.sp_shared.clone();
         let sc = w.sc_shared.clone();
         db_op(&w.env, |conn| {
-            ingest::grant(conn, &a, &sc).unwrap();
-            ingest::grant(conn, &b, &sc).unwrap();
-            ingest::grant(conn, &c, &sc).unwrap();
+            chorus_server::access::scope::grant(conn, &a, &sc).unwrap();
+            chorus_server::access::scope::grant(conn, &b, &sc).unwrap();
+            chorus_server::access::scope::grant(conn, &c, &sc).unwrap();
         });
         w.must_op(&a, "space.create", &sc, Some(&sp), json!({"kind": "shared", "name": "Club"}));
         w.must_op(&a, "space.join", &sc, Some(&sp), json!({"account_id": a}));
@@ -622,9 +621,9 @@ fn damaged_db_fails_closed_without_panic_and_preserves_healthy_siblings() {
         for viewer in [&w.alpha, &w.bravo, &w.charlie, &w.delta] {
             let p = ServerPrincipal::owner(viewer);
             let _ = spaces::list(conn, viewer).unwrap();
-            let _ = spaces::authors(conn, viewer, &sp_bad_roles);
-            let _ = spaces::authors(conn, viewer, &sp_bad_perm);
-            let _ = spaces::authors(conn, viewer, &sp_soft_del);
+            let _ = chorus_server::access::redact::authors(conn, viewer, &sp_bad_roles);
+            let _ = chorus_server::access::redact::authors(conn, viewer, &sp_bad_perm);
+            let _ = chorus_server::access::redact::authors(conn, viewer, &sp_soft_del);
             for cid in &damaged_channels {
                 let page = messages::list(
                     conn,
@@ -1073,8 +1072,8 @@ fn reg_r7_subsystem_exclusions_and_member_names() {
     );
     let _ = m_a1;
     db_op(&w.env, |conn| {
-        assert!(spaces::names_hidden(conn, &a, &sp).unwrap());
-        assert!(!spaces::names_hidden(conn, &b, &sp).unwrap());
+        assert!(chorus_server::access::redact::names_hidden(conn, &a, &sp).unwrap());
+        assert!(!chorus_server::access::redact::names_hidden(conn, &b, &sp).unwrap());
     });
 }
 
@@ -1236,7 +1235,7 @@ fn reg_q_history_floors_q48_q49_q54() {
         Some(&mid_msg),
         json!({"channel_id": ch, "authors": [m_a1], "text": "between leaves", "entities": [], "attachments": []}),
     );
-    db_op(&w.env, |conn| ingest::grant(conn, &b, &sc).unwrap());
+    db_op(&w.env, |conn| chorus_server::access::scope::grant(conn, &b, &sc).unwrap());
     w.must_op(&a, "space.join", &sc, Some(&sp), json!({"account_id": b}));
 
     let world = w.world();
@@ -1846,7 +1845,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     let sp2 = w.next_id(904);
     let sc2 = format!("space:{sp2}");
     let ch2 = w.next_id(905);
-    db_op(&w.env, |conn| ingest::grant(conn, &b, &sc2).unwrap());
+    db_op(&w.env, |conn| chorus_server::access::scope::grant(conn, &b, &sc2).unwrap());
     w.must_op(&b, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Other"}));
     w.must_op(&b, "space.join", &sc2, Some(&sp2), json!({"account_id": b}));
     w.must_op(&b, "space.join", &sc2, Some(&sp2), json!({"account_id": a}));
@@ -1878,8 +1877,8 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     let sp_dm = w.next_id(911);
     let sc_dm = format!("space:{sp_dm}");
     db_op(&w.env, |conn| {
-        ingest::grant(conn, &a, &sc_dm).unwrap();
-        ingest::grant(conn, &b, &sc_dm).unwrap();
+        chorus_server::access::scope::grant(conn, &a, &sc_dm).unwrap();
+        chorus_server::access::scope::grant(conn, &b, &sc_dm).unwrap();
     });
     w.must_op(&a, "space.create", &sc_dm, Some(&sp_dm), json!({"kind": "dm", "name": "dm"}));
     w.must_op(&a, "space.join", &sc_dm, Some(&sp_dm), json!({"account_id": a}));
@@ -1908,8 +1907,16 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     let (e_kshape, e_kauthor, e_kref, e_kstale, e_kconflict) =
         (w.next_id(960), w.next_id(961), w.next_id(962), w.next_id(963), w.next_id(964));
     let alg: Value = serde_json::from_str(include_str!("../../../fixtures/keys/alg.json")).unwrap();
+    // D-508: the server verifies a root's `self` and `chain`, statements of their own account, so a
+    // root built from the base for another account or epoch is signed again with the base's key
+    let sign_as = |account: &str, r: &mut Value| {
+        let scalar =
+            chorus_core::seal::enc::unb64_arr::<32>(alg["root_sign_scalar"].as_str().unwrap(), "scalar").unwrap();
+        let key = chorus_core::keys::crypto::pkcs8(&chorus_core::keys::crypto::secret_from_scalar(&scalar).unwrap());
+        chorus_core::keys::records::sign_root(r, account, &key, Some(&key)).unwrap();
+    };
     let mut root1 = alg["bases"]["key.root"].clone();
-    root1["self"]["by"] = json!(c);
+    sign_as(&c, &mut root1);
     let mut root2 = root1.clone();
     // named by a real device of another account: a replay takes one the server has no row for on trust
     let (a_acc, a_dev) = (w.alpha.clone(), w.dev_alpha.clone());
@@ -1930,6 +1937,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     root2["chain"] = json!({"by": c, "e": 1, "s": "A".repeat(86)});
     root2["self"]["e"] = json!(2);
     root2["recovery"][0]["epoch"] = json!(2);
+    sign_as(&c, &mut root2);
     let bad_wrap = json!({"kid": "A".repeat(22), "to": "nobody", "c": "A"});
     // ENCRYPTION §9.1: Delta's account is sealed (its device registered a seal key, a root applied),
     // and Delta's sessions here state no caps: below the gate
@@ -1962,9 +1970,22 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
         delta_root["wraps"] = json!([wraps[1], wraps[0]]);
         delta_root["roster"] = json!([roster[1], roster[0]]);
     }
+    sign_as(&d, &mut delta_root);
     w.must_op(&d, "key.root", &format!("account:{d}"), None, delta_root);
     let m_d = w.m_d.clone();
     let e_gate = w.next_id(965);
+    // IDENTITY §11.2 (I3u): Echo's account needs an identity level its device does not state
+    let echo = w.next_id(966);
+    let e_level = w.next_id(967);
+    let sc_e = format!("account:{echo}");
+    db_op(&w.env, |conn| {
+        conn.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'system', 0)", [&echo]).unwrap();
+        chorus_server::access::scope::grant(conn, &echo, &sc_e).unwrap();
+        chorus_server::accounts::add_need(conn, &echo, chorus_core::sync::CAP_IDENT2).unwrap();
+    });
+    let mut echo_facts = w.reflog.accounts[&a].clone();
+    (echo_facts.id, echo_facts.is_admin, echo_facts.needs_ident_level) = (echo.clone(), false, 2);
+    w.reflog.accounts.insert(echo.clone(), echo_facts);
     let shape_text = chorus_core::keys::records::shape("key.wrap", &c, &bad_wrap).unwrap_err().message;
     let replay_ids: Vec<String> = (0..40).map(|_| w.next_id(950)).collect();
     let mut next_replay = replay_ids.into_iter();
@@ -2396,6 +2417,24 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                 ("upgrade_required".into(), chorus_core::sync::UPGRADE_REQUIRED_TEXT.into(), false),
                 None,
             ),
+            RefusalSite::LevelGate => vec![RefusalRow {
+                label: "level_gate: a device below its account's identity level writes an account-wide pref",
+                who: "echo",
+                op: make_op(
+                    e_level.clone(),
+                    "pref.set",
+                    &sc_e,
+                    None,
+                    now,
+                    1,
+                    46,
+                    json!({"device": "", "key": "theme", "value": "dark"}),
+                ),
+                live: ("upgrade_required".into(), chorus_core::sync::UPGRADE_LEVEL_TEXT.into(), false),
+                drift: None,
+                owner_question: None,
+                device: Some("dev_echo"),
+            }],
             RefusalSite::KeyShape => one(
                 "key_shape: a key.wrap to a name that is no recipient",
                 "charlie",
@@ -2476,7 +2515,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
             rows.push((*site, row));
         }
     }
-    assert_eq!(RefusalSite::ALL.len(), 30, "the classified sites changed; update this count and §2.2's report");
+    assert_eq!(RefusalSite::ALL.len(), 31, "the classified sites changed; update this count and §2.2's report");
     assert!(
         RefusalSite::ALL.iter().filter(|s| s.stands()).count() == 18,
         "the standing/live split changed; update ACCESS.md §2.2 and the report"
@@ -2491,6 +2530,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
             "alpha" => a.clone(),
             "charlie" => c.clone(),
             "delta" => w.delta.clone(),
+            "echo" => echo.clone(),
             _ => b.clone(),
         };
         let dev = row.device.unwrap_or_else(|| w.dev_for(&who)).to_string();
@@ -2554,7 +2594,7 @@ fn reg_r9_restore_replay_hidden_foreign_channel_is_refused() {
     // Bravo's own space, which he may write
     let sp2 = w.next_id(770);
     let sc2 = format!("space:{sp2}");
-    db_op(&w.env, |conn| ingest::grant(conn, &b, &sc2).unwrap());
+    db_op(&w.env, |conn| chorus_server::access::scope::grant(conn, &b, &sc2).unwrap());
     w.must_op(&b, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Bravo"}));
     w.must_op(&b, "space.join", &sc2, Some(&sp2), json!({"account_id": b}));
 
@@ -3535,7 +3575,7 @@ fn reg_q51_and_o3_foreign_space_hidden_target() {
 
     // O3 case 2: Bravo's own projected space `sp2` trying to create channel with `space_id: sp`
     // or thread pointing to hidden `sec_msg` in `sp`
-    db_op(&w.env, |conn| ingest::grant(conn, &b, &other_sc).unwrap());
+    db_op(&w.env, |conn| chorus_server::access::scope::grant(conn, &b, &other_sc).unwrap());
     w.must_op(&b, "space.create", &other_sc, Some(&other_sp), json!({"kind": "shared", "name": "B2"}));
     w.must_op(&b, "space.join", &other_sc, Some(&other_sp), json!({"account_id": b}));
     for (i, payload) in [
@@ -3644,7 +3684,7 @@ fn foreign_public_read_mark_answers_as_unknown(tag: &str, owner_reads: bool) {
     // a second shared space, owned by Delta, that the reader never joins
     let sp2 = w.next_id(820);
     let sc2 = format!("space:{sp2}");
-    db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());
+    db_op(&w.env, |conn| chorus_server::access::scope::grant(conn, &d, &sc2).unwrap());
     w.must_op(&d, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Elsewhere"}));
     w.must_op(&d, "space.join", &sc2, Some(&sp2), json!({"account_id": d}));
     let ch2 = w.next_id(821);
@@ -3701,7 +3741,7 @@ fn reg_r5_owner_channel_only_read_set_foreign_and_unknown_answer_alike() {
     // a second shared space, owned by Delta, that Alpha (the op space's owner) never joins
     let sp2 = w.next_id(840);
     let sc2 = format!("space:{sp2}");
-    db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());
+    db_op(&w.env, |conn| chorus_server::access::scope::grant(conn, &d, &sc2).unwrap());
     w.must_op(&d, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Elsewhere"}));
     w.must_op(&d, "space.join", &sc2, Some(&sp2), json!({"account_id": d}));
     let ch2 = w.next_id(841);
@@ -3762,7 +3802,7 @@ fn reg_r6_owner_send_to_foreign_and_unknown_channel_answer_alike() {
     // a space and channel of Delta's that Alpha (the op space's owner) never joins
     let sp2 = w.next_id(860);
     let sc2 = format!("space:{sp2}");
-    db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());
+    db_op(&w.env, |conn| chorus_server::access::scope::grant(conn, &d, &sc2).unwrap());
     w.must_op(&d, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Elsewhere"}));
     w.must_op(&d, "space.join", &sc2, Some(&sp2), json!({"account_id": d}));
     let ch2 = w.next_id(861);
@@ -3914,7 +3954,7 @@ fn reg_r7_owner_channel_op_on_a_foreign_spaces_channel_is_refused() {
     let sc = w.sc_shared.clone();
     let sp2 = w.next_id(890);
     let sc2 = format!("space:{sp2}");
-    db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());
+    db_op(&w.env, |conn| chorus_server::access::scope::grant(conn, &d, &sc2).unwrap());
     w.must_op(&d, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Elsewhere"}));
     w.must_op(&d, "space.join", &sc2, Some(&sp2), json!({"account_id": d}));
     let ch2 = w.next_id(891);
@@ -4345,7 +4385,7 @@ fn forged_server_device_poll_tally_and_follow_prefs_replay_refused_by_both() {
     let sp2 = w.next_id(1040);
     let sc2 = format!("space:{sp2}");
     let ch2 = w.next_id(1041);
-    db_op(&w.env, |conn| ingest::grant(conn, &b, &sc2).unwrap());
+    db_op(&w.env, |conn| chorus_server::access::scope::grant(conn, &b, &sc2).unwrap());
     w.must_op(&b, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "BravoSpace"}));
     w.must_op(&b, "space.join", &sc2, Some(&sp2), json!({"account_id": b}));
     w.must_op(&b, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "gen"}));

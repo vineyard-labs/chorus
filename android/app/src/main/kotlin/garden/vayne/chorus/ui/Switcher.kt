@@ -44,6 +44,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -90,6 +91,8 @@ fun Switcher(chorus: Chorus, model: Model, frontId: String? = null, addTo: Strin
     val named = model.namedFronts
     val accountId = chorus.device?.accountId.orEmpty()
     val target = frontId ?: named?.bodyId
+    // the status line under a member's name (IDENTITY §5.9)
+    val statuses = rememberStatusLines(chorus, model)
     val frontLabel = frontName(target?.let { named?.fronts?.get(it) })
     val scene = FrontScene.build(model, target ?: accountId, if (named != null && target != null) named.entries(target) else model.current, accountId)
     // the cycle: nested layers inner to outer, then the separately listed ones
@@ -191,7 +194,7 @@ fun Switcher(chorus: Chorus, model: Model, frontId: String? = null, addTo: Strin
             items(subjects, key = { "${it.type}:${it.id}" }) { s ->
                 val e = placed.firstOrNull { it.subjectType == s.type && it.subjectId == s.id }
                 val layer = e?.let(layerOf)
-                PickFace(s, layer, e?.level, Modifier.combinedClickable(onClickLabel = "Place ${s.name}", onLongClick = {
+                PickFace(s, layer, e?.level, statuses.takeIf { s.type == "member" }?.get(s.id), Modifier.combinedClickable(onClickLabel = "Place ${s.name}", onLongClick = {
                     placed.removeAll { it.subjectType == s.type && it.subjectId == s.id }
                 }) { tap(s) })
             }
@@ -233,7 +236,8 @@ internal fun switchSubjects(model: Model, query: String, accountId: String, pins
     val own = model.active.filter { it.createdByAccountId == null || it.createdByAccountId == accountId }
     val members = own.map { Subject("member", it.id, it.shownName, it.color, it.glyph, it.avatarBlob) to
         listOfNotNull(it.name, it.displayName, it.pronouns, *it.sigils.toTypedArray()).joinToString(" ") }
-    val groups = model.groups.filter { it.isSubsystem && Subsystems.memberOf(model, it.id) == null }
+    // a subsystem group is offered as a unit only while no live member contains it (D-521)
+    val groups = model.groups.filter { it.isSubsystem && Subsystems.holders(model, it.id).isEmpty() }
         .map { Subject("group", it.id, it.name, it.color ?: "#A09184", "◌") to it.name }
     val states = model.states.map { Subject("state", it.id, it.name, it.color ?: "#A39E92", it.icon ?: "?") to it.name }
     val rank = { s: Subject -> pins.indexOf(s.id).takeIf { it >= 0 } ?: (1_000 + recents.indexOf(s.id).let { if (it < 0) 10_000 else it }) }
@@ -243,10 +247,10 @@ internal fun switchSubjects(model: Model, query: String, accountId: String, pins
 
 /** A face in the switch grid, ringed and tagged with the layer it's placed on (F3.2). */
 @Composable
-private fun PickFace(s: Subject, layer: SceneLayer?, layerId: String?, modifier: Modifier) {
+private fun PickFace(s: Subject, layer: SceneLayer?, layerId: String?, status: String?, modifier: Modifier) {
     val p = LocalChorusPalette.current
     val ink = layer?.let { layerInk(it.style, parseHex(it.color), p) }
-    Column(modifier.clip(RoundedCornerShape(12.dp)).semantics { contentDescription = s.name + (layer?.let { ", ${it.name}" } ?: layerId?.let { ", $it" } ?: "") },
+    Column(modifier.clip(RoundedCornerShape(12.dp)).semantics { contentDescription = s.name + (layer?.let { ", ${it.name}" } ?: layerId?.let { ", $it" } ?: "") + (status?.let { ", $it" } ?: "") },
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         val ring = Modifier.size(62.dp).clip(CircleShape).then(when {
             ink == null -> Modifier
@@ -260,17 +264,20 @@ private fun PickFace(s: Subject, layer: SceneLayer?, layerId: String?, modifier:
         }
         Text(s.name, color = p.ink, fontSize = 13.sp, fontWeight = if (layer != null) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+        // the tile's own description already says it
+        StatusLineText(status, Modifier.fillMaxWidth().clearAndSetSemantics {}, fontSize = 11.sp, textAlign = TextAlign.Center)
         if (layer != null && ink != null) LayerTag(layer.name, ink) else Spacer(Modifier.height(15.dp))
     }
 }
 
 /**
  * Where one member is (Figma F3.3): their place in this front as nested choices, Away, the
- * separately listed layers, the other fronts they're also in, and their state (F3.10).
+ * separately listed layers, the other fronts they're also in, and their state (F3.10): [status] is
+ * their line as every screen shows it ([rememberStatusLines]).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun PlaceSheet(chorus: Chorus, model: Model, frontId: String, s: Subject, since: Long?, onState: () -> Unit, onClose: () -> Unit) {
+fun PlaceSheet(chorus: Chorus, model: Model, frontId: String, s: Subject, since: Long?, status: String?, onState: () -> Unit, onClose: () -> Unit) {
     val p = LocalChorusPalette.current
     val actions = rememberCoroutineScope()
     val named = model.namedFronts
@@ -316,8 +323,7 @@ fun PlaceSheet(chorus: Chorus, model: Model, frontId: String, s: Subject, since:
             ChoiceBox(l.name, l.about ?: "listed separately", choice == l.id, hidden = l.hidden) { choice = l.id }
         }
         if (s.type == "member") {
-            val status = model.accountPrefs.memberStatus[s.id]?.takeIf { (here != null && FrontingDisplay.statusShowing(it, since)) || !it.clearOnLeave }
-            FormCard { FormValueRow("State", status?.line(model.states) ?: "None", onClick = onState) }
+            FormCard { FormValueRow("State", status ?: "None", onClick = onState) }
         }
         val others = named?.fronts?.values?.filter { !it.deleted && it.id != frontId }.orEmpty()
         if (others.isNotEmpty()) {

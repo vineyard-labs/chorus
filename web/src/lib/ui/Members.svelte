@@ -9,6 +9,9 @@
   import { sync, type Projection } from '../sync/client';
   import { counts, eligible, frontingIds, groupLine, groupMembers, layerName, names } from '../member-directory';
   import { orderedMembers } from '../member-order';
+  import { statusLines } from '../member-status-line';
+  import { lineageOf } from '../lineage';
+  import { whoKey, whoMap } from '../fronting-subjects';
   import { addFolder, bioLine, FOLDER_OF, FOLDERS, memberListPrefs, memberSections, pillsFor, roleField, rolesOf, VIEW, type MembersView } from '../member-list';
   import AvatarImage from './AvatarImage.svelte';
   import MemberBanner from './MemberBanner.svelte';
@@ -19,14 +22,18 @@
   import CustomFronts from './CustomFronts.svelte';
   import CustomFields from './CustomFields.svelte';
   import MemberReorder from './MemberReorder.svelte';
+  import MemberState from './MemberState.svelte';
+  import StatusLine from './StatusLine.svelte';
   import GroupTile from './GroupTile.svelte';
+  import Lazy from './Lazy.svelte';
+  import { screens } from '../lazy-screens';
   import EmptyState from './kit/EmptyState.svelte';
   import MenuRow from './kit/MenuRow.svelte';
   import MenuSheet from './kit/MenuSheet.svelte';
   import SectionLabel from './kit/SectionLabel.svelte';
   import UnderlineTabs from './kit/UnderlineTabs.svelte';
 
-  let { projection, dark, tab }: { projection: Projection; dark: boolean; tab?: string } = $props();
+  let { projection, dark, tab, remapAt }: { projection: Projection; dark: boolean; tab?: string; remapAt?: string } = $props();
 
   type Tab = 'members' | 'groups' | 'fronts' | 'fields';
   const current = $derived<Tab>(tab === 'groups' || tab === 'fronts' || tab === 'fields' ? tab : 'members');
@@ -36,6 +43,7 @@
   let searching = $state(false);
   let filter = $state<'all' | 'fronting' | 'archived'>('all');
   let menu = $state(false);
+  let advanced = $state(false);
   let customizing = $state(false);
   let importing = $state(false);
   let creatingGroup = $state(false);
@@ -48,6 +56,13 @@
   const n = $derived(counts(projection, account));
   const fronting = $derived(frontingIds(projection, account));
   const gs = $derived(groups(projection));
+  // the status line beside each name (IDENTITY §5.9) and the editor behind a row's menu: any member, fronting or not, but not an archived one
+  const statuses = $derived(statusLines(projection));
+  const who = $derived(whoMap(projection));
+  // "dormant since 1 Dec 2026" under a member a remap rests, beside their own status (IDENTITY §4.1)
+  const lineage = $derived(lineageOf(projection));
+  let rowMenu = $state<string | null>(null);
+  let stating = $state<string | null>(null);
 
   // list settings and folders (D-100): account prefs, so every device of the system agrees
   const prefs = $derived(memberListPrefs((projection.rows.pref ?? {}) as never, account));
@@ -160,6 +175,8 @@
 
 {#if tab === 'reorder'}
   <MemberReorder {projection} {dark} />
+{:else if tab === 'remap'}
+  <Lazy load={screens.remap} {projection} {dark} at={remapAt} />
 {:else}
 <section class="page">
   <header class="title">
@@ -271,7 +288,7 @@
     <span class="end">
       {#if layer}<span class="layer">{layer}</span>{/if}
       {#if !selecting}
-        {#if foldered && folders.length}<button class="bar-icon" aria-label="Move {m.display_name ?? m.name} to a folder" onclick={() => (moving = [m.id])}><Icon name="folder" size={18} /></button>{/if}
+        {#if !m.archived || folders.length}<button class="bar-icon" aria-label="{m.display_name ?? m.name} options" aria-haspopup="menu" onclick={() => (rowMenu = m.id)}><Icon name="more-vert" size={18} /></button>{/if}
         <Icon name="chevron-right" size={18} />
       {/if}
     </span>
@@ -280,6 +297,8 @@
     <span class="avatar" aria-hidden="true"><AvatarImage hash={m.avatar_blob} glyph={m.sigils[0] ?? m.name[0]} name={m.name} /></span>
     <span class="info">
       <strong>{m.display_name ?? m.name}</strong>
+      <StatusLine text={statuses.get(m.id)} />
+      <StatusLine text={lineage?.marker(m.id)} />
       {#if line}<span class="sub">{line}</span>{/if}
       {#if bio}<span class="sub">{bio}</span>{/if}
     </span>
@@ -294,10 +313,24 @@
     <MenuRow label="Customize" icon="sliders" onclick={() => { menu = false; customizing = true; }} />
     <MenuRow label="Reorder" icon="grip" href="#/members/reorder" onclick={() => (menu = false)} />
     <MenuRow label="Import from PluralKit" icon="user-plus" onclick={() => { menu = false; importing = true; }} />
+    <MenuRow label="Advanced" icon="sliders" onclick={() => { menu = false; advanced = true; }} />
+  </MenuSheet>
+{/if}
+{#if advanced}
+  <MenuSheet title="Advanced" onclose={() => (advanced = false)}>
+    <MenuRow label="Remap" icon="swap" sub="When members change, or become someone else" href="#/members/remap" onclick={() => (advanced = false)} />
   </MenuSheet>
 {/if}
 {#if customizing}<MembersViewSheet {projection} onclose={() => (customizing = false)} />{/if}
 {#if importing}<PkImport onclose={() => (importing = false)} />{/if}
+{#if rowMenu && who.get(whoKey('member', rowMenu))}
+  {@const w = who.get(whoKey('member', rowMenu))!}
+  <MenuSheet title={w.name} onclose={() => (rowMenu = null)}>
+    {#if !archived.some((m) => m.id === rowMenu)}<MenuRow icon="smile" label="Set status" onclick={() => { stating = rowMenu; rowMenu = null; }} />{/if}
+    {#if folders.length}<MenuRow icon="folder" label="Move to folder" onclick={() => { moving = [rowMenu!]; rowMenu = null; }} />{/if}
+  </MenuSheet>
+{/if}
+{#if stating && who.get(whoKey('member', stating))}<MemberState {projection} {dark} who={who.get(whoKey('member', stating))!} onclose={() => (stating = null)} />{/if}
 {#if moving}
   <MenuSheet title="Move to" onclose={() => (moving = null)}>
     {#each folders as f (f.id)}

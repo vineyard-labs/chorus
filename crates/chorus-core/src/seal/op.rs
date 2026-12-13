@@ -865,11 +865,11 @@ pub fn finish(
         .collect();
     let mut seen: Vec<&str> = sealed.iter().map(|(path, _)| path.as_str()).collect();
     // one sorted pass names a duplicate, rather than comparing every name with every other (A1)
-    seen.sort_unstable();
+    crate::sort::ord(&mut seen);
     if let Some(pair) = seen.windows(2).find(|pair| pair[0] == pair[1]) {
         return Err(format!("{kind}: {} is sealed twice", pair[0]));
     }
-    want.sort_unstable();
+    crate::sort::ord(&mut want);
     if !same_paths(&seen, &want) {
         // no per-path scan of the other list: a stale list missing one of many paths answers at
         // once, and a same-length list costs one comparison per path (laneB E1 fix-r4 F4)
@@ -1046,18 +1046,18 @@ pub fn open_finish(
     if let Some(failure) = verdict.failures.iter().min_by(|a, b| a.path.cmp(&b.path)) {
         return Err(failure.error(kind));
     }
-    let newer: std::collections::BTreeSet<&str> = verdict.newer.iter().map(|(path, _)| path.as_str()).collect();
+    let newer: crate::map::Set<&str> = verdict.newer.iter().map(|(path, _)| path.as_str()).collect();
     let mut seen: Vec<&str> = Vec::with_capacity(opened.len());
     for (path, _) in opened {
         seen.push(path);
     }
-    seen.sort_unstable();
+    crate::sort::ord(&mut seen);
     if let Some(pair) = seen.windows(2).find(|pair| pair[0] == pair[1]) {
         return Err(format!("{kind}: {} is opened twice", pair[0]));
     }
     let mut expected: Vec<&str> =
         verdict.fields.iter().map(|field| field.path.as_str()).chain(newer.iter().copied()).collect();
-    expected.sort_unstable();
+    crate::sort::ord(&mut expected);
     if !same_paths(&seen, &expected) {
         // as `finish`: a length difference answers at once, a same-length one in one pass (F4)
         return Err(format!("{kind}: slots do not match the sealed paths"));
@@ -1327,19 +1327,19 @@ fn id_of(value: &Value) -> Option<&str> {
 struct IdIndex {
     /// Each array's id text to its element position. The texts are copied, so the index never
     /// borrows the payload: one built over a clone can be used while the clone is written in place.
-    arrays: std::collections::BTreeMap<usize, std::collections::BTreeMap<String, usize>>,
+    arrays: crate::map::Map<usize, crate::map::Map<String, usize>>,
 }
 
 impl IdIndex {
     /// Every array of `root` that has an `id`-bearing element, in one pass over the payload and
     /// with no recursion, so a deeply nested value cannot overflow the stack.
     fn new(root: &Value) -> Self {
-        let mut arrays = std::collections::BTreeMap::new();
+        let mut arrays = crate::map::Map::new();
         let mut stack: Vec<(&Value, usize)> = vec![(root, 0)];
         while let Some((value, depth)) = stack.pop() {
             match value {
                 Value::Array(items) => {
-                    let mut by_id = std::collections::BTreeMap::new();
+                    let mut by_id = crate::map::Map::new();
                     for (position, item) in items.iter().enumerate() {
                         if let Some(id) = id_of(item) {
                             note_id_visit();
@@ -3187,7 +3187,7 @@ mod tests {
     /// distinct non-empty id on every element are sealed, and those round trip.
     #[test]
     fn element_names_are_unambiguous_for_two_and_three_element_arrays() {
-        use std::collections::BTreeSet;
+        use crate::map::Set as BTreeSet;
         const IDS: &[Option<&str>] = &[None, Some("0"), Some("1"), Some("2"), Some("a")];
         for n in 2..=3usize {
             let mut combos: Vec<Vec<Option<&str>>> = vec![Vec::new()];
@@ -4682,7 +4682,11 @@ mod open_tests {
                         {
                             true
                         }
-                        ("crates/chorus-core/src/front_effective.rs", "serde_json::to_vec(") if func == "fold" => true,
+                        ("crates/chorus-core/src/front_effective.rs", "serde_json::to_vec(")
+                            if func == "fold_events" =>
+                        {
+                            true
+                        }
                         ("crates/chorus-core/src/front_history.rs", "serde_json::to_vec(") if func == "interval_id" => {
                             true
                         }

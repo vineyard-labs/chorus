@@ -5,7 +5,8 @@
   import { core, type Tick } from '../core';
   import { ownTicks } from '../ticks';
   import { chatMembers } from '../subsystems';
-  import { channels, latestMessage, memberMarks, members, readPerMember, shareReads, spaces, unread, fuzzy, type ChannelRow, type MemberRow, type MessageRow, type SpaceRow } from '../data';
+  import { channels, latestMessage, members, readPerMember, shareReads, spaces, unread, fuzzy, type ChannelRow, type MemberRow, type MessageRow, type SpaceRow } from '../data';
+  import { asRead, lineageOf, readMarks } from '../lineage';
   import { ARCHIVED, chatPrefs, chatTime, discColor, dmFace, folderOf, groupsInto, HIDDEN, isSpaceEntry, movePin, orderChats, PINS, previewOf, privateVisible, stillArchived, togglePin, withSpaces, type Folder, type SpaceEntry } from '../chat-list';
   import { contains, holds, PREF as FOLDERS_PREF, setChat, toJson, withCustom, type Settings as FolderSettings } from '../chat-folders';
   import Lazy from './Lazy.svelte';
@@ -65,6 +66,7 @@
      * chat with someone isn't mistaken for another's */
     whose: string | null;
   }
+  const lineage = $derived(lineageOf(projection));
   // other accounts' reads come in on the sync socket (D-131); the list is derived, so it follows a counter
   let receiptsRevision = $state(sync.receiptsVersion);
   onDestroy(sync.subscribe(() => { receiptsRevision = sync.receiptsVersion; }));
@@ -72,9 +74,9 @@
   function tickOf(c: ChannelRow, last: MessageRow | undefined, space: SpaceRow | undefined): Tick | undefined {
     if (!last || last.deleted || (last.account_id && last.account_id !== sync.accountId)) return undefined;
     if (!last.account_id) return 'pending';
-    const members = readPerMember(projection, sync.accountId) ? memberMarks(projection, c.id, sync.accountId) : [];
+    const members = readPerMember(projection, sync.accountId) ? readMarks(projection, c.id, sync.accountId) : [];
     const accounts = shareReads(projection, sync.accountId) && space && space.kind !== 'internal' ? sync.receipts(c.id) : [];
-    return members.length || accounts.length ? ownTicks([last], sync.accountId, members, accounts).get(last.id) : 'saved';
+    return members.length || accounts.length ? ownTicks(asRead(lineage, [last]), sync.accountId, members, accounts).get(last.id) : 'saved';
   }
   const organize = $derived(chatPrefs(projection.rows.pref ?? {}, sync.accountId));
   const rows: Row[] = $derived.by(() => {
@@ -112,7 +114,7 @@
         : c.name;
       const latest = latestMessage(projection, c.id);
       // a DM between two of our own members already says who: show only the words
-      const preview = previewOf(latest, (id) => (people.has(id) ? nameOf(id) : ''), c.kind !== 'member_dm');
+      const preview = previewOf(latest, (id) => (people.has(id) ? nameOf(id) : ''), c.kind !== 'member_dm', lineage);
       const notify = (prefs[`${sync.accountId}||notify_channel:${c.id}`] ?? prefs[`||notify_channel:${c.id}`])?.fields.value;
       const partner = c.kind === 'member_dm' && !sides ? people.get(c.member_ids?.[0] ?? '')
         : sides?.theirs.length ? cards.get(sides.theirs[0])

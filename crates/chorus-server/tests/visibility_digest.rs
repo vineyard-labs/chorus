@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use chorus_core::sync::Digest;
-use chorus_server::{db, oplog, visibility};
+use chorus_server::{db, oplog};
 use rusqlite::{Connection, params};
 use serde_json::json;
 
@@ -72,12 +72,12 @@ fn batched_digest_matches_individual_visibility_across_pages() {
     tx.commit().unwrap();
     let mut baseline = Digest::default();
     for op in oplog::scope_after(&conn, "space:s", 0, 2_000).unwrap() {
-        if visibility::op_visible_to(&conn, "alice", &op).unwrap() {
+        if chorus_server::access::read::op_visible_to(&conn, "alice", &op).unwrap() {
             baseline.add(&op.id);
         }
     }
-    assert_eq!(visibility::visible_digest(&conn, "alice", "space:s").unwrap(), baseline);
-    assert_eq!(visibility::visible_digest(&conn, "bob", "space:s").unwrap().count, 1_061);
+    assert_eq!(chorus_server::access::read::visible_digest(&conn, "alice", "space:s").unwrap(), baseline);
+    assert_eq!(chorus_server::access::read::visible_digest(&conn, "bob", "space:s").unwrap().count, 1_061);
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn own_authored_scope_digest_50k() {
     )
     .unwrap();
     let start = Instant::now();
-    let digest = visibility::visible_digest(&conn, "alice", "space:s").unwrap();
+    let digest = chorus_server::access::read::visible_digest(&conn, "alice", "space:s").unwrap();
     let elapsed = start.elapsed();
     assert_eq!(digest.count, 50_000);
     assert_eq!(digest, oplog::digest(&conn, "space:s").unwrap());
@@ -113,7 +113,7 @@ fn own_authored_scope_digest_50k() {
     )
     .unwrap();
     let start = Instant::now();
-    let mixed = visibility::visible_digest(&conn, "alice", "space:s").unwrap();
+    let mixed = chorus_server::access::read::visible_digest(&conn, "alice", "space:s").unwrap();
     let elapsed = start.elapsed();
     assert_eq!(mixed, oplog::digest(&conn, "space:s").unwrap());
     eprintln!("50k mixed-author digest: {elapsed:?}");

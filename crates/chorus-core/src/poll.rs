@@ -2,7 +2,7 @@
 //! a member's vote, and the counts-only tally. Votes are account-scoped; nothing here names a
 //! voter in its output.
 
-use std::collections::BTreeMap;
+use crate::map::Map as BTreeMap;
 
 use serde_json::{Map, Value, json};
 

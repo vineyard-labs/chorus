@@ -21,11 +21,12 @@ use chorus_core::access::reference::{
 use chorus_core::op::Op;
 use chorus_core::sync::AckResult;
 use chorus_server::{
+    access,
+    access::read::CurrentView,
     api_data::{self, Principal as ServerPrincipal},
     app, exports, follows, ingest, messages, oplog, project, purge, receipts, reconcile,
     search::{self, MessageQuery},
-    search_view::CurrentView,
-    spaces, visibility,
+    spaces,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{
@@ -173,7 +174,7 @@ fn planted_ack(conn: &rusqlite::Connection, op: &Op, mut ack: AckResult) -> AckR
         Plant::ErasedTextForAll => {
             let mut targets = reference_ids(op);
             targets.extend(chorus_core::op::message_subject(op));
-            if targets.iter().any(|t| visibility::message_erased(conn, t).unwrap())
+            if targets.iter().any(|t| access::chain::message_erased(conn, t).unwrap())
                 && (err.message == "no such message" || err.code == "unknown_parent")
             {
                 err.code = "forbidden".into();
@@ -232,6 +233,18 @@ struct InitConfig {
     /// negative control for review r4 high 4: a device-standing refusal filed as D-454).
     identity_level: bool,
 }
+
+/// One op asked of a device below its account's identity level (`WorldHarness::below_level_answers`).
+struct BelowLevel {
+    op: Op,
+    may_push: bool,
+    below: AckResult,
+    at_level: AckResult,
+    reference: Answer,
+}
+
+/// How many of those the gate let through and refused.
+static LEVEL_PROBES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 #[derive(Clone, Copy, Debug)]
 enum MsgVis {
@@ -1011,7 +1024,7 @@ impl WorldHarness {
         // Grant account scopes
         db_op(&self.env, |conn| {
             for id in [&a_id, &b_id, &c_id, &d_id] {
-                ingest::grant(conn, id, &format!("account:{id}")).unwrap();
+                chorus_server::access::scope::grant(conn, id, &format!("account:{id}")).unwrap();
             }
             for (id, name) in [(&b_id, "bravo"), (&d_id, "delta")] {
                 chorus_server::auth::ensure_self_member(conn, id, name, BASE_TIME_MS).unwrap();
@@ -1072,7 +1085,7 @@ impl WorldHarness {
         // Internal space for Alpha
         let sp_int = self.next_id(30);
         let sc_int = format!("space:{sp_int}");
-        db_op(&self.env, |c| ingest::grant(c, &a_id, &sc_int).unwrap());
+        db_op(&self.env, |c| chorus_server::access::scope::grant(c, &a_id, &sc_int).unwrap());
         self.apply_seed_op(0, "space.create", &sc_int, Some(&sp_int), json!({"kind": "internal", "name": "Internal"}));
         let ch_int = self.next_id(31);
         self.apply_seed_op(
@@ -1099,10 +1112,10 @@ impl WorldHarness {
         let sp_shared = self.next_id(30);
         let sc_shared = format!("space:{sp_shared}");
         db_op(&self.env, |c| {
-            ingest::grant(c, &a_id, &sc_shared).unwrap();
-            ingest::grant(c, &b_id, &sc_shared).unwrap();
+            chorus_server::access::scope::grant(c, &a_id, &sc_shared).unwrap();
+            chorus_server::access::scope::grant(c, &b_id, &sc_shared).unwrap();
             if init.has_guest_c {
-                ingest::grant(c, &c_id, &sc_shared).unwrap();
+                chorus_server::access::scope::grant(c, &c_id, &sc_shared).unwrap();
             }
         });
         self.apply_seed_op(0, "space.create", &sc_shared, Some(&sp_shared), json!({"kind": "shared", "name": "Club"}));
@@ -1166,8 +1179,8 @@ impl WorldHarness {
         let sp_dm = self.next_id(30);
         let sc_dm = format!("space:{sp_dm}");
         db_op(&self.env, |c| {
-            ingest::grant(c, &a_id, &sc_dm).unwrap();
-            ingest::grant(c, &b_id, &sc_dm).unwrap();
+            chorus_server::access::scope::grant(c, &a_id, &sc_dm).unwrap();
+            chorus_server::access::scope::grant(c, &b_id, &sc_dm).unwrap();
         });
         self.apply_seed_op(0, "space.create", &sc_dm, Some(&sp_dm), json!({"kind": "dm", "name": "DM"}));
         self.apply_seed_op(0, "space.join", &sc_dm, Some(&sp_dm), json!({"account_id": a_id}));
@@ -1187,7 +1200,7 @@ impl WorldHarness {
         // owner naming a target outside the space it owns (review r4 Opus high 1).
         let sp_d_int = self.next_id(30);
         let sc_d_int = format!("space:{sp_d_int}");
-        db_op(&self.env, |c| ingest::grant(c, &d_id, &sc_d_int).unwrap());
+        db_op(&self.env, |c| chorus_server::access::scope::grant(c, &d_id, &sc_d_int).unwrap());
         self.apply_seed_op(
             3,
             "space.create",
@@ -2369,12 +2382,15 @@ impl WorldHarness {
         let mode = if restore_flag { Mode::Replay } else { Mode::Live };
         let ref_ans = judge_write(&w, &subj, &op, mode, now);
 
+        // asked of the state the op meets, so before it is stored
+        let before = self.below_level_answers(&w, &subj, &op, mode);
         let (ack, accepted) = db_op(&self.env, |conn| {
             let s = make_session(&acct, &dev_id, now, 0);
             let (ack, accepted) = ingest::accept(conn, &s, op.clone(), now, restore_flag).unwrap();
             (planted_ack(conn, &op, ack), accepted)
         });
         self.compare_answers(&w, &subj, &op, &ack, &ref_ans, "write", mode, step_idx)?;
+        self.probe_below_level(before, step_idx)?;
 
         if let Some(acc) = accepted {
             // Only record in RefLog if not already present (idempotent retry doesn't duplicate op seq).
@@ -2385,6 +2401,72 @@ impl WorldHarness {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// IDENTITY §11.2 (I3u): every op a case pushes is also asked of a device below its account's
+    /// identity level, as is a pref of that device's own and one of another device's, on both sides:
+    /// the account needs `ident2` in a savepoint, and the same world with the level raised. Each
+    /// entry: the op, the server's answer, the reference's, and the server's to a device at the level.
+    fn below_level_answers(&self, w: &World, subj: &Subject, op: &Op, mode: Mode) -> Vec<BelowLevel> {
+        let Principal::Device { device_id, .. } = &subj.principal else { return Vec::new() };
+        let (now, acct) = (self.now, &subj.account);
+        let mut asked = vec![op.clone()];
+        if op.kind == "pref.set" {
+            for device in [device_id.as_str(), "another-device"] {
+                let mut own = op.clone();
+                own.payload["device"] = json!(device);
+                asked.push(own);
+            }
+        }
+        let mut raised = w.clone();
+        raised.accounts.get_mut(acct).expect("the author's account").needs_ident_level = 2;
+        asked
+            .into_iter()
+            .map(|op| {
+                let reference = judge_write(&raised, subj, &op, mode, now);
+                let (below, at_level) = db_op(&self.env, |conn| {
+                    let ask = |caps: &[&str]| {
+                        with_savepoint(conn, "below_level_sp", || {
+                            chorus_server::accounts::add_need(conn, acct, chorus_core::sync::CAP_IDENT2).unwrap();
+                            let mut s = make_session(acct, device_id, now, 0);
+                            s.caps = caps.iter().map(|c| c.to_string()).collect();
+                            ingest::accept(conn, &s, op.clone(), now, mode == Mode::Replay).unwrap().0
+                        })
+                    };
+                    (ask(&[]), ask(&[chorus_core::sync::CAP_IDENT2]))
+                });
+                BelowLevel {
+                    may_push: chorus_server::accounts::below_level_may_push(&op, device_id),
+                    op,
+                    below,
+                    at_level,
+                    reference,
+                }
+            })
+            .collect()
+    }
+
+    /// The two sides agree about each of [`Self::below_level_answers`]; a refusal of the level gate is
+    /// each side's exact answer, never a drift; what the gate lets through is answered as it is for a
+    /// device at the level; and of the kinds it lets through, it refuses only what that one is refused
+    /// for good.
+    fn probe_below_level(&self, answers: Vec<BelowLevel>, step_idx: usize) -> Result<(), TestCaseError> {
+        let refused: Sig = ("upgrade_required".into(), chorus_core::sync::UPGRADE_LEVEL_TEXT.into(), false, None);
+        for BelowLevel { op, may_push, below, at_level, reference } in answers {
+            let (srv, rf) = (ack_sig(&below), ref_sig(&reference));
+            let gated = srv == refused || rf == refused;
+            let refused_anyway = at_level.error.as_ref().is_some_and(|e| !e.retry);
+            let fails = if gated { srv != rf || (may_push && !refused_anyway) } else { srv != ack_sig(&at_level) };
+            if fails {
+                return Err(TestCaseError::fail(format!(
+                    "BELOW THE LEVEL seed={} step={step_idx}: srv={srv:?} ref={rf:?} at the level={:?}\nop={op:?}",
+                    self.seed,
+                    ack_sig(&at_level)
+                )));
+            }
+            LEVEL_PROBES[usize::from(gated)].fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Tier A.1 / A.3: the server's answer equals `judge_write`'s, code, text and retry
@@ -3686,7 +3768,7 @@ ref={ref_ans:#?}",
                             }
                         }
                     }
-                    if let Ok(authors_val) = spaces::authors(c, acct, &self.sp_shared) {
+                    if let Ok(authors_val) = chorus_server::access::redact::authors(c, acct, &self.sp_shared) {
                         let is_member = w
                             .spaces
                             .get(&self.sp_shared)
@@ -3870,7 +3952,7 @@ ref={ref_ans:#?}",
                 })?;
             }
             4 => {
-                // visibility::op_visible_to + scope_access vs reference receives() for sample ops
+                // chorus_server::access::read::op_visible_to + scope_access vs reference receives() for sample ops
                 db_op(&self.env, |c| -> Result<(), TestCaseError> {
                     // every op in the log, not a sample (1a review r3 high 7)
                     for op in self.reflog.ops.iter() {
@@ -3942,7 +4024,7 @@ ref={ref_ans:#?}",
                 db_op(&self.env, |c| -> Result<(), TestCaseError> {
                     let scopes = ingest::scopes_of(c, acct).unwrap();
                     let sc_shared = format!("space:{}", self.sp_shared);
-                    let _ = visibility::visible_digest_in(c, acct, &sc_shared, None).unwrap();
+                    let _ = chorus_server::access::read::visible_digest_in(c, acct, &sc_shared, None).unwrap();
                     for sc in scopes {
                         if let Some(sid) = sc.strip_prefix("space:")
                             && !can(&w, &subj, Action::Exist, &Object::Space(sid.into()), self.now).is_allowed()
@@ -4044,7 +4126,7 @@ ref={ref_ans:#?}",
             for a in &self.accounts {
                 let p = ServerPrincipal::owner(&a.id);
                 out.push(spaces::list(c, &a.id).unwrap());
-                out.push(spaces::authors(c, &a.id, &self.sp_shared).unwrap_or(Value::Null));
+                out.push(chorus_server::access::redact::authors(c, &a.id, &self.sp_shared).unwrap_or(Value::Null));
                 out.push(messages::channels(c, &p, &self.sp_shared).unwrap().unwrap_or(Value::Null));
                 for (cid, _) in &self.channels {
                     out.push(
@@ -4190,6 +4272,15 @@ fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
         ("*", "space_id", "the place a channel is made in, judged by the same-space rule"),
         ("*", "member_ids", "own members put in one's own channel (D-119)"),
         ("*", "type_id", "the account's own relationship type (D-119)"),
+        // IDENTITY §3.2 (I3a): a remap names only the author's own members and ops (D-119, first
+        // scope; `remap::refusal`), never a G2–G4 target
+        ("remap.create", "entity", "the remap row is the author's own (D-119, first scope)"),
+        ("remap.create", "root", "the author's own member (D-119)"),
+        ("remap.create", "maintainer", "the author's own member (D-119)"),
+        ("remap.create", "entries[].from[]", "the author's own members (D-119)"),
+        ("remap.create", "entries[].to[]", "the author's own members (D-119)"),
+        ("remap.create", "companion_ids[]", "the author's own ops, §3.2's manifest (D-119)"),
+        ("remap.create", "companion_ids", "the author's own ops, §3.2's manifest (D-119)"),
         // Round 8's reader-driven rule: ids the readers read that are not separate objects.
         ("handover.ack", "message_id", "the message a handover keys on: its entity (`op::message_subject`, D-132)"),
         (
@@ -4587,7 +4678,7 @@ fn server_receives(c: &rusqlite::Connection, w: &World, acct: &str, op: &Op) -> 
     if plant() == Plant::SyncErasedToAll && subject_id(op).is_some_and(|id| w.erased.contains_key(&id)) {
         return true;
     }
-    visibility::op_visible_to(c, acct, op).unwrap()
+    chorus_server::access::read::op_visible_to(c, acct, op).unwrap()
 }
 
 /// D-454 (Q49/Q54): the earliest applicable history floor (guest let-in, or member join) hides
@@ -5150,8 +5241,7 @@ fn access_differential_catches_planted_leaks() {
     // Review r4 high 4, negative control 1, asked of the classifier itself (1a review r4 Opus low
     // 2): a level-1 device whose account needs identity level 2 is refused `upgrade_required` by
     // the reference, and an acceptance of it is nobody's listed entry. The acceptance is
-    // synthesized, not today's ingest: the control used to run the server and passed only because
-    // the server has no version gate yet, so the gate's arrival would have blamed the classifier.
+    // synthesized, not today's ingest, which refuses it too since I3u (asked below).
     {
         let mut h = WorldHarness::new(&InitConfig {
             seed: 0x000A_CCE5_51A0_0006,
@@ -5185,6 +5275,9 @@ fn access_differential_catches_planted_leaks() {
         let device_subject = h.device_subject(0, 0);
         let rf = ref_sig(&judge_write(&w, &device_subject, &send, Mode::Live, now));
         assert_eq!(rf.0, "upgrade_required", "the reference refuses the device below its level: {rf:?}");
+        let below = h.below_level_answers(&w, &device_subject, &send, Mode::Live);
+        assert_eq!(ack_sig(&below[0].below), rf, "the server refuses it in the same words");
+        assert_eq!(below[0].at_level.error, None, "and takes it from a device at the level");
         let accepted: Sig = ("ok".into(), String::new(), false, None);
         assert_eq!(
             classify_answer_drift(&w, &device_subject, &send, &accepted, &rf, now, Mode::Live),
@@ -5284,6 +5377,9 @@ fn access_differential_matches_reference() {
     if let Err(e) = res {
         panic!("access_differential failed (ACCESS_SEED={seed}): {e}");
     }
+    let probes = LEVEL_PROBES.each_ref().map(|n| n.load(Ordering::Relaxed));
+    eprintln!("access_differential: level probes passed={} refused={}", probes[0], probes[1]);
+    assert!(probes.iter().all(|n| *n > 0), "the level gate was asked of both kinds of op: {probes:?}");
     // The stale-entry check is the default seed's contract (the gate and `--quick` runs); another
     // seed (the nightly's) samples other worlds and need not meet every listed difference.
     if seed_override().is_none()

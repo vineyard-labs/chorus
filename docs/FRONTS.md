@@ -155,6 +155,11 @@ object; Android uses a front-only revision counter on its store worker. A past c
 invalidate that cache even when today's presence/configuration compares equal. Member/chat
 changes retain it. Restore/rejection/removal and actual wasm/JNI cache tests cover that boundary.
 
+`lastLeaves` (D-527) is the one whole-log front read that runs after every front change, so it is not
+a history: `front_effective::last_leaves` parses the front operations once, runs every front's own
+writes and walks all of them together, resolving who supplies whom only when a control changes. A
+property test holds it to `member_state::last_leave` over every front's effective fold.
+
 Both History screens select an existing front (including deleted fronts with retained history),
 show effective changes by default and separate editable Saved entries. Custom layers display their
 own names. Time edits and undo/redo target original saved IDs through `front.change`; they never
@@ -232,7 +237,8 @@ Display choices are account prefs, so no server change and no new op kinds:
 - `member_status:<member id>` = `{tags, note, at, clear_on_leave, text}` or null: a member's states while here
   (F3.10). `tags` are built-in keys (`tired`, `nonverbal`, `busy`, `low_spoons`, `needs_quiet`, `out_and_about`),
   `state:<custom state id>` or the member's own words; `text` is the joined line, kept for older readers. An
-  older `{text, at}` reads as a note. With `clear_on_leave` the state stops showing once they left and came back.
+  older `{text, at}` reads as a note. With `clear_on_leave` the state stops showing
+  once they left after it was set (D-527), over all the account's own fronts together.
 
 Parsers: Android `data/FrontingDisplay.kt` (with `FrontScene`, `FrontStory`), web
 `lib/fronting-display.ts`; both have matching unit tests (`FrontingDisplayTest`,

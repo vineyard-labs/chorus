@@ -210,7 +210,7 @@
   const shownName = $derived(m?.display_name ?? m?.name ?? '');
 
   function switchIn() {
-    if (person) return;
+    if (person || m?.archived) return;
     sync.create('front.switch', sync.accountScope, sync.newId(), {
       entries: [{ subject_type: 'member', subject_id: id, level: 'front', is_primary: true }],
     });
@@ -263,7 +263,8 @@
         <ValueRow icon="smile" label="Sigils and proxy tags" value={sigilText} onclick={() => (speaking = true)} />
         <ValueRow icon="bell" label="Chat notifications" onclick={() => (notifying = true)} />
         <ValueRow icon="folder" label="Folder" value={folderName} onclick={() => (filing = true)} />
-        <ValueRow icon="front" label="Switch in" onclick={switchIn} />
+        <!-- friends are never shown an archived member (D-531): restore them first -->
+        {#if !m.archived}<ValueRow icon="front" label="Switch in" onclick={switchIn} />{/if}
       {/if}
       <ValueRow icon="user" label="View profile" href="#/profile/{id}" />
     </FormCard>

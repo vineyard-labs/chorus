@@ -5,13 +5,13 @@
 //! This is an on-demand history read, not the current-state render/composer path. Never expose
 //! these source IDs, causes or intervals as a follower view (D-016, D-084).
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::front::Subject;
-use crate::front_history::{self, Action, Event, HistoryRow, Interval};
+use crate::front::{Subject, SubjectType};
+use crate::front_history::{self, Action, Event, Interval};
 use crate::front_system::{FollowIssue, FollowState, Front, Presence, ResolvedFront, System};
 use crate::lww::Clocks;
 use crate::op::Op;
@@ -68,11 +68,37 @@ impl From<&ResolvedFront> for Snapshot {
     }
 }
 
-struct Point<'a> {
+struct Point {
     at: i64,
     event: usize,
     /// None is the event's record-time control; Some is a corrected own-presence snapshot.
-    own: Option<&'a HistoryRow>,
+    own: Option<Vec<Presence>>,
+}
+
+/// Every control and every standing own-presence write of all the fronts, in the order they
+/// take effect.
+fn points(events: &[Event]) -> Vec<Point> {
+    let mut by_front: BTreeMap<&str, Vec<&Event>> = BTreeMap::new();
+    let mut by_id = BTreeMap::new();
+    let mut points = Vec::new();
+    for (index, e) in events.iter().enumerate() {
+        by_id.insert(e.id.as_str(), index);
+        if matches!(e.action, Action::Change(_)) {
+            by_front.entry(&e.front_id).or_default().push(e);
+        }
+        if !matches!(e.action, Action::Layer(_)) {
+            points.push(Point { at: e.recorded_at, event: index, own: None });
+        }
+    }
+    for events in by_front.values() {
+        front_history::own_steps(events, &mut |step, own| {
+            if !step.retracted {
+                points.push(Point { at: step.at, event: by_id[step.event.id.as_str()], own: Some(own.to_vec()) });
+            }
+        });
+    }
+    crate::sort::by(&mut points, |a, b| (a.at, a.event, a.own.is_some()).cmp(&(b.at, b.event, b.own.is_some())));
+    points
 }
 
 /// Raw reachable chain, including missing/deleted sources and all cycle edges. Watching only
@@ -130,59 +156,65 @@ impl Controls {
     }
 }
 
+/// The account's fronts as they stood, point by point.
+struct Replay<'a> {
+    account: &'a str,
+    events: &'a [Event],
+    system: System,
+    controls: BTreeMap<&'a str, Controls>,
+}
+
+impl<'a> Replay<'a> {
+    fn new(account: &'a str, events: &'a [Event]) -> Self {
+        Self { account, events, system: System::legacy(account, vec![]), controls: BTreeMap::new() }
+    }
+
+    fn front(&mut self, id: &str) -> &mut Front {
+        self.system.fronts.entry(id.into()).or_insert_with(|| empty_front(self.account, id))
+    }
+
+    fn control(&mut self, event: usize) {
+        let id = &self.events[event].front_id;
+        let f = self.system.fronts.entry(id.clone()).or_insert_with(|| empty_front(self.account, id));
+        self.controls.entry(id).or_default().insert(self.account, f, event, self.events);
+    }
+}
+
 /// Derive one front's effective history, using the full account log so followed changes retain
 /// their real causes. Unknown, malformed, purged and foreign-scope operations stay unprojected.
 pub fn fold<'a>(account: &str, selected: &str, ops: impl IntoIterator<Item = &'a Op>) -> History {
-    let events = front_history::parse_events(account, ops);
-    let mut by_front: BTreeMap<&str, Vec<&Event>> = BTreeMap::new();
-    let mut by_id = BTreeMap::new();
-    let mut points = Vec::new();
-    for (index, e) in events.iter().enumerate() {
-        by_id.insert(e.id.as_str(), index);
-        if matches!(e.action, Action::Change(_)) {
-            by_front.entry(&e.front_id).or_default().push(e);
-        }
-        if !matches!(e.action, Action::Layer(_)) {
-            points.push(Point { at: e.recorded_at, event: index, own: None });
-        }
-    }
-    let own: Vec<_> = by_front.iter().map(|(id, events)| front_history::fold_own(id, events)).collect();
-    for h in &own {
-        for row in h.switches.iter().filter(|row| !row.retracted) {
-            points.push(Point { at: row.occurred_at, event: by_id[row.id.as_str()], own: Some(row) });
-        }
-    }
-    crate::sort::by(&mut points, |a, b| (a.at, a.event, a.own.is_some()).cmp(&(b.at, b.event, b.own.is_some())));
-    let mut system = System::legacy(account, vec![]);
-    let mut controls: BTreeMap<&str, Controls> = BTreeMap::new();
-    let mut result = History { current: system.resolve().remove(selected), ..Default::default() };
+    fold_events(account, selected, &front_history::parse_events(account, ops))
+}
+
+// not generic, like `leaves_of`, so the web core carries one copy (NOTES.md, R25)
+fn fold_events(account: &str, selected: &str, events: &[Event]) -> History {
+    let mut points = points(events);
+    let mut replay = Replay::new(account, events);
+    let mut result = History { current: replay.system.resolve().remove(selected), ..Default::default() };
     let mut previous = result.current.as_ref().map(Snapshot::from);
-    let mut watched = chain(&system, selected);
+    let mut watched = chain(&replay.system, selected);
     let mut open: BTreeMap<Subject, Interval> = BTreeMap::new();
     let mut start = 0;
     while start < points.len() {
         let at = points[start].at;
         let end = start + points[start..].partition_point(|p| p.at == at);
-        let batch = &points[start..end];
+        let batch = &mut points[start..end];
         let relevant = batch.iter().any(|p| watched.contains(&events[p.event].front_id));
-        for p in batch {
-            let e = &events[p.event];
-            let f = system.fronts.entry(e.front_id.clone()).or_insert_with(|| empty_front(account, &e.front_id));
-            if let Some(row) = p.own {
-                f.own = row.resulting_front.clone();
-            } else {
-                controls.entry(&e.front_id).or_default().insert(account, f, p.event, &events);
+        for p in batch.iter_mut() {
+            match &mut p.own {
+                Some(own) => replay.front(&events[p.event].front_id).own = std::mem::take(own),
+                None => replay.control(p.event),
             }
         }
         if relevant {
-            let after = chain(&system, selected);
-            result.current = system.resolve().remove(selected);
+            let after = chain(&replay.system, selected);
+            result.current = replay.system.resolve().remove(selected);
             let snapshot = result.current.as_ref().map(Snapshot::from);
             if snapshot != previous {
                 // Fronts are tombstoned, never physically removed, so a changed snapshot exists.
                 if let Some(s) = &snapshot {
                     let mut causes: BTreeMap<usize, Cause> = BTreeMap::new();
-                    for p in batch {
+                    for p in batch.iter() {
                         let e = &events[p.event];
                         if watched.contains(&e.front_id) || after.contains(&e.front_id) {
                             let cause = causes.entry(p.event).or_insert_with(|| Cause {
@@ -229,6 +261,72 @@ pub fn fold<'a>(account: &str, selected: &str, ops: impl IntoIterator<Item = &'a
     result.intervals.extend(open.into_values());
     crate::sort::by(&mut result.intervals, |a, b| (a.start_at, &a.id).cmp(&(b.start_at, &b.id)));
     result
+}
+
+/// When each member last stopped fronting, over all of the account's fronts together (D-527), a
+/// deleted one's past included: [`crate::member_state::last_leave`] of every front's [`fold`]
+/// intervals put together, in one pass. No entry for someone who never left.
+///
+/// The clients ask on every front change, so this keeps no ids or intervals, and works out which
+/// fronts' own entries show somewhere only when a control may have changed that.
+pub fn last_leaves<'a>(account: &str, ops: impl IntoIterator<Item = &'a Op>) -> BTreeMap<String, i64> {
+    leaves_of(account, &front_history::parse_events(account, ops))
+}
+
+fn leaves_of(account: &str, events: &[Event]) -> BTreeMap<String, i64> {
+    let points = points(events);
+    let mut replay = Replay::new(account, events);
+    let mut own: BTreeMap<&str, usize> = BTreeMap::new(); // front -> the point that says who is in it
+    let mut left = BTreeMap::new();
+    // the fronts whose own entries show in some front, and the members in them
+    let (mut sources, mut here) = (Vec::<String>::new(), Vec::<&str>::new());
+    let mut stale = false;
+    for (i, p) in points.iter().enumerate() {
+        let id = events[p.event].front_id.as_str();
+        let f = replay.front(id);
+        if f.own.is_empty() {
+            // the front's ID stands in for its entries, so the resolver says who supplies whom
+            let (subject_type, subject_id) = (SubjectType::Member, id.into());
+            f.own.push(Presence { subject_type, subject_id, layer_id: String::new(), is_primary: false });
+            stale = true;
+        }
+        if p.own.is_some() {
+            own.insert(id, i);
+        } else {
+            // a link's clock names its write, so this is all the resolver goes by
+            let links = |f: &Front| (f.deleted, f.overridden, f.follow.as_ref().map(|l| l.clock));
+            let before = links(f);
+            replay.control(p.event);
+            stale |= before != links(replay.front(id));
+        }
+        if points.get(i + 1).is_some_and(|next| next.at == p.at) {
+            continue;
+        }
+        if stale {
+            stale = false;
+            sources.clear();
+            for f in replay.system.resolve().values() {
+                for e in &Snapshot::from(f).entries {
+                    sources.push(e.subject_id.clone());
+                }
+            }
+        }
+        let mut now = Vec::new();
+        for id in &sources {
+            for e in own.get(id.as_str()).and_then(|&i| points[i].own.as_ref()).into_iter().flatten() {
+                if e.subject_type == SubjectType::Member {
+                    now.push(e.subject_id.as_str());
+                }
+            }
+        }
+        for member in here {
+            if !now.contains(&member) {
+                left.insert(member.into(), p.at);
+            }
+        }
+        here = now;
+    }
+    left
 }
 
 #[cfg(test)]
@@ -568,6 +666,17 @@ mod tests {
         changes
     }
 
+    /// What [`last_leaves`] must say: [`crate::member_state::last_leave`] over every front's [`fold`].
+    fn leaves_of_every_fold(ops: &[Op]) -> BTreeMap<String, i64> {
+        let mut stays: BTreeMap<String, Vec<(i64, Option<i64>)>> = BTreeMap::new();
+        for id in front_history::fold(BODY, ops).system.fronts.keys() {
+            for iv in fold(BODY, id, ops).intervals.into_iter().filter(|iv| iv.subject_type == SubjectType::Member) {
+                stays.entry(iv.subject_id).or_default().push((iv.start_at, iv.end_at));
+            }
+        }
+        stays.into_iter().filter_map(|(id, own)| Some((id, crate::member_state::last_leave(own)?))).collect()
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
         #[test]
@@ -597,12 +706,32 @@ mod tests {
             let actual:Vec<_>=result.changes.iter().map(|c|(c.occurred_at,Snapshot{entries:c.entries.clone(),source:c.source.clone(),state:c.state,issue:c.issue,deleted:c.deleted})).collect();
             prop_assert_eq!(actual,reference(BODY,selected,&ops));
             prop_assert_eq!(&result.current,&front_history::fold(BODY,&ops).resolved.remove(selected));
+            prop_assert_eq!(last_leaves(BODY,&ops),leaves_of_every_fold(&ops));
             ops.reverse();
+            prop_assert_eq!(last_leaves(BODY,&ops),leaves_of_every_fold(&ops));
             prop_assert_eq!(fold(BODY,selected,&ops),result.clone());
             prop_assert!(result.intervals.iter().all(|iv|iv.end_at.is_none_or(|end|end>iv.start_at)));
             let keys:BTreeSet<_>=result.changes.iter().map(|c|&c.id).collect();
             prop_assert_eq!(keys.len(),result.changes.len());
         }
+    }
+
+    /// Every front's fold would be read for this otherwise: one pass costs less than any one of them.
+    #[test]
+    #[ignore = "release performance check"]
+    fn last_leaves_of_six_fronts_is_one_cheap_pass() {
+        let fronts: Vec<_> = (0..6).map(|i| crate::id::new_id(1, [i + 1; 10])).collect();
+        let mut ops: Vec<_> = (1..6).map(|i| define(i as u64, &fronts[i], (i % 2 == 0).then_some(BODY))).collect();
+        ops.extend((6..=5_005).map(|i| {
+            let front = if i % 3 == 0 { &fronts[i as usize / 3 % 6] } else { BODY };
+            switch(i, front, &format!("m{}", i % 40))
+        }));
+        let start = std::time::Instant::now();
+        let left = last_leaves(BODY, &ops);
+        let elapsed = start.elapsed();
+        eprintln!("last leaves: 5,000 switches over 6 fronts in {elapsed:?}");
+        assert_eq!(left, leaves_of_every_fold(&ops));
+        assert!(elapsed < std::time::Duration::from_millis(100));
     }
 
     #[test]

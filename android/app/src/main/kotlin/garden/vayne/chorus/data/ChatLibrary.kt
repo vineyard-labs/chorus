@@ -54,7 +54,7 @@ object ChatLibrary {
     fun covered(item: ChatFileItem): Boolean = item.attachment.spoiler || item.message.cw != null
 
     fun who(message: ChatMessage, model: Model): String =
-        message.authors.joinToString(" & ") { model.member(it)?.shownName ?: "Someone" }.ifEmpty { "Someone" }
+        model.authorText(message, model::memberName).ifEmpty { "Someone" }
 
     fun size(bytes: Long): String = when {
         bytes < 1024 -> "$bytes B"

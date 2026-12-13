@@ -169,6 +169,43 @@ pub fn handover_view(input_json: String) -> Result<String, CoreError> {
     wrap(api::handover_view(&input_json))
 }
 
+/// IDENTITY §4.2: what a recorded member id reads as (`chorus_core::api::lineage_resolve`).
+/// `reading` is `record` or `current`; times are milliseconds.
+#[uniffi::export]
+pub fn lineage_resolve(
+    rows_json: String,
+    id: String,
+    written_at: i64,
+    at: i64,
+    reading: String,
+) -> Result<String, CoreError> {
+    wrap(api::lineage_resolve(&rows_json, &id, written_at, at, &reading))
+}
+
+/// IDENTITY §4.2 for a screen of records in one call: `[{id, written_at}]` → one answer each.
+#[uniffi::export]
+pub fn lineage_resolve_many(
+    rows_json: String,
+    items_json: String,
+    at: i64,
+    reading: String,
+) -> Result<String, CoreError> {
+    wrap(api::lineage_resolve_many(&rows_json, &items_json, at, &reading))
+}
+
+/// IDENTITY §4.6: what a remap would change, before anything is written
+/// (`chorus_core::api::remap_preview`).
+#[uniffi::export]
+pub fn remap_preview(input_json: String) -> Result<String, CoreError> {
+    wrap(api::remap_preview(&input_json))
+}
+
+/// The `contains` row id a preview gives a member's own subsystem link (IDENTITY §3.6).
+#[uniffi::export]
+pub fn contains_row_id(account_id: String, member_id: String) -> String {
+    api::contains_row_id(&account_id, &member_id)
+}
+
 /// D-132: Notes' `#tags`, per message and as chips (`chorus_core::api::note_tags`).
 #[uniffi::export]
 pub fn note_tags(messages_json: String) -> Result<String, CoreError> {
@@ -741,6 +778,11 @@ impl CoreReplica {
         self.lock().effective_front_history(&account_id, &front_id)
     }
 
+    /// `{member id: ms}`: when each of our members last stopped fronting, over all our fronts (D-527).
+    pub fn last_leaves(&self, account_id: String) -> String {
+        self.lock().last_leaves(&account_id)
+    }
+
     /// After a `welcome` with `reconcile: true`: the blobs (hashes, JSON array) this device's
     /// restoring ops name. Upload the ones it has a copy of; the restored server lost newer files.
     pub fn restoring_blobs(&self) -> String {
@@ -869,6 +911,22 @@ impl CoreReplica {
         random: Vec<u8>,
     ) -> Result<String, CoreError> {
         wrap(self.lock().create_records(&new_op_json, &device_now_json, &random))
+    }
+
+    /// Ops that stand or fall together (`[{id, kind, scope, entity_id, payload}]`) →
+    /// `{"ids": […], "frames": [wire string, …]}`; an error means none was added.
+    pub fn create_batch(&self, ops_json: String, device_now_json: String) -> Result<String, CoreError> {
+        wrap(self.lock().create_batch(&ops_json, &device_now_json))
+    }
+
+    /// `{"remaps": […]}`: the account's remaps in order, each with its companion ops (IDENTITY §4.7).
+    pub fn remaps(&self, account_id: String) -> String {
+        self.lock().remaps(&account_id)
+    }
+
+    /// The capabilities the next hello states (JSON array of names, IDENTITY §11.2).
+    pub fn set_caps(&self, caps_json: String) -> Result<(), CoreError> {
+        self.lock().set_caps(&caps_json).map_err(|reason| CoreError::Invalid { reason })
     }
 
     /// `{"added": n, "frames": [wire string, …]}`. Safe to repeat.

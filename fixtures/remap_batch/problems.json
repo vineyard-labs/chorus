@@ -1,0 +1,214 @@
+{
+  "description": "What the sheet refuses before anything is written; the first problem found, in this order: the subsystem, then each change in turn (who, what, heirs, names), then who is left, the dates, the handles, the size.",
+  "cases": [
+    {
+      "name": "no change at all",
+      "why": "§3.2: 1 to 500 entries",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "error": "Add a change first."
+      }
+    },
+    {
+      "name": "nobody picked",
+      "why": "",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": [], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "error": "Pick who changed."
+      }
+    },
+    {
+      "name": "no mode",
+      "why": "",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": null, "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "error": "Choose what happened to Wren."
+      }
+    },
+    {
+      "name": "no heir where the mode needs one",
+      "why": "§3.2: to is empty exactly for dormant, unknown and ended",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": [], "mode": "shared", "past": "both", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "error": "Pick who takes over, or name a new member."
+      }
+    },
+    {
+      "name": "a new member without a name",
+      "why": "",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["n1"], "mode": "recreated", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": [{"id": "n1", "name": "  "}]},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "error": "Give the new member a name."
+      }
+    },
+    {
+      "name": "one member in two changes",
+      "why": "§3.2: a member is in at most one from",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["wren"], "to": [], "mode": "ended", "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "error": "Wren is in two changes. Keep one."
+      }
+    },
+    {
+      "name": "taking over from themselves",
+      "why": "§4.1",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["ember", "wren"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "error": "Wren can't take over from themselves. Choose “Partly replaced” instead."
+      }
+    },
+    {
+      "name": "an archived heir",
+      "why": "",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["old"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "error": "Old Oak is archived. Unarchive them first."
+      }
+    },
+    {
+      "name": "everyone, with some left out",
+      "why": "§4.1: Foxglove is named as an heir, Old Oak is archived",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "full", "root": null, "effective_at": 1764547200000, "until_at": null, "entries": [{"id": "e1", "from": ["wren", "kai"], "to": ["fox"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}, {"id": "e2", "from": ["ash", "tiago"], "to": [], "mode": "unknown", "past": "keep", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "error": "Still to name: Moss and Ember."
+      }
+    },
+    {
+      "name": "no date",
+      "why": "",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": null, "until_at": null, "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "error": "Choose a date and time."
+      }
+    },
+    {
+      "name": "an end before the start",
+      "why": "§3.2: until_at is after effective_at",
+      "build": "record",
+      "input": {
+        "account_id": "acct",
+        "remap_id": "rm",
+        "op_ids": ["op-1", "op-2", "op-3", "op-4", "op-5", "op-6", "op-7", "op-8", "op-9", "op-10"],
+        "members": {"wren": {"name": "Wren", "active": true}, "kai": {"name": "Kai", "active": true}, "moss": {"name": "Moss", "active": true}, "ember": {"name": "Ember", "active": true}, "ash": {"name": "Ash", "active": true}, "fox": {"name": "Foxglove", "active": true}, "tiago": {"name": "San Tiago", "active": true}, "old": {"name": "Old Oak", "active": false}},
+        "draft": {"scope": "partial", "root": null, "effective_at": 1764547200000, "until_at": 1764547200000, "entries": [{"id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}], "new_members": []},
+        "answers": {"archive": {}, "groups": [], "trash": []},
+        "preview": {"members": [], "past_switches": []},
+        "handles": {},
+        "switches": {}
+      },
+      "expect": {
+        "error": "“Ends on” must be after the start."
+      }
+    }
+  ]
+}

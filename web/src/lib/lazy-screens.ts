@@ -13,6 +13,8 @@ export const screens = {
   channelEditor: () => import('./ui/ChannelEditor.svelte'),
   chatFolders: () => import('./ui/ChatFolders.svelte'),
   trash: () => import('./ui/Trash.svelte'),
+  lineage: () => import('./ui/ProfileLineage.svelte'),
+  remap: () => import('./ui/RemapList.svelte'),
 };
 
 /**

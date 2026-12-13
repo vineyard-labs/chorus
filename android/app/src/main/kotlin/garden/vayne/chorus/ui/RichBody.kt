@@ -1,6 +1,10 @@
 package garden.vayne.chorus.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
@@ -12,7 +16,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
@@ -20,7 +27,9 @@ import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Popup
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -57,13 +66,23 @@ internal fun spoilerPreview(text: String): AnnotatedString {
     }
 }
 
+/** What a screen reader says in place of [text]: each mention a remap reads as someone else, with
+ * that after its name, "@Wren (Reads as Ember)". Null when there is none. */
+internal fun spokenMentions(text: AnnotatedString): String? {
+    val mentions = text.getStringAnnotations("mention", 0, text.length).sortedByDescending { it.end }.ifEmpty { return null }
+    return mentions.fold(text.text) { said, m -> said.replaceRange(m.end, m.end, " (${m.item})") }
+}
+
 /** Render the core's entities rather than reparsing Markdown. Hidden spoiler characters are
  * replaced before accessibility/selection sees them; links inside hidden spoilers cannot open. */
 @Composable
 internal fun RichBody(text: String, entities: String, modifier: Modifier = Modifier,
     maxLines: Int = Int.MAX_VALUE, onOverflow: (Boolean) -> Unit = {},
     style: TextStyle = MaterialTheme.typography.bodyLarge, onPlainClick: () -> Unit = {},
-    onLongClick: (() -> Unit)? = null, onDoubleClick: (() -> Unit)? = null) {
+    onLongClick: (() -> Unit)? = null, onDoubleClick: (() -> Unit)? = null,
+    /** "Reads as Ember" for a mention of someone a remap reads as someone else (IDENTITY §4.2), else null.
+     * The words stay as written; a tap on the mention shows it, and a screen reader says it after the name. */
+    reads: ((String) -> String?)? = null) {
     val p = LocalChorusPalette.current
     val uri = LocalUriHandler.current
     // our own posts and messages open in the app (D-109)
@@ -85,7 +104,7 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
             }
         }
     }
-    val annotated = remember(prepared, emojiRuns, p) {
+    val annotated = remember(prepared, emojiRuns, p, reads) {
         val ranges = prepared.spans
         buildAnnotatedString {
             var at = 0
@@ -119,6 +138,7 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
                         addStringAnnotation("quote", "", r.start, r.end)
                         addStyle(ParagraphStyle(textIndent = TextIndent(14.sp, 14.sp)), r.start, r.end)
                     }
+                    if (r.type == "mention" && reads != null) r.memberId?.let(reads)?.let { addStringAnnotation("mention", it, r.start, r.end) }
                     if (r.type == "url" || r.type == "text_link") {
                         val link = if (r.type == "url") text.substring(r.start, r.end) else r.url.orEmpty()
                         if (link.startsWith("https://") || link.startsWith("http://") || link.startsWith("mailto:"))
@@ -132,16 +152,20 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
     val longClick by rememberUpdatedState(onLongClick)
     val doubleClick by rememberUpdatedState(onDoubleClick)
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val spoken = remember(annotated) { spokenMentions(annotated) }
+    var hint by remember(annotated) { mutableStateOf<AnnotatedString.Range<String>?>(null) }
     fun activate(offset: Int) {
             val spoiler = annotated.getStringAnnotations("spoiler", offset, offset).firstOrNull()?.item?.toIntOrNull()
             if (spoiler != null) revealed = if (spoiler in revealed) revealed - spoiler else revealed + spoiler
             else {
                 val link = annotated.getStringAnnotations("link", offset, offset).firstOrNull()
-                if (link != null) { if (!openOwn(link.item)) runCatching { uri.openUri(link.item) } } else plainClick()
+                val mention = annotated.getStringAnnotations("mention", offset, offset).firstOrNull()
+                if (link != null) { if (!openOwn(link.item)) runCatching { uri.openUri(link.item) } }
+                else if (mention != null) hint = mention else plainClick()
             }
     }
     val rule = p.accent
-    BasicText(annotated, modifier = modifier.drawBehind {
+    @Composable fun Body() = BasicText(annotated, modifier = modifier.drawBehind {
         val l = layout ?: return@drawBehind
         for (q in annotated.getStringAnnotations("quote", 0, annotated.length)) {
             if (q.end <= q.start || q.end > l.layoutInput.text.length) continue
@@ -149,12 +173,13 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
             drawLine(rule, androidx.compose.ui.geometry.Offset(1.5.dp.toPx(), top), androidx.compose.ui.geometry.Offset(1.5.dp.toPx(), bottom), 3.dp.toPx())
         }
     }.semantics {
+        spoken?.let { contentDescription = it }
         if (onLongClick != null) {
             onClick("Message actions") { plainClick(); true }
             onLongClick("Message actions") { longClick?.invoke(); true }
         }
-        customActions = annotated.getStringAnnotations(0, annotated.length).distinctBy { it.tag to it.item }.map { annotation ->
-            CustomAccessibilityAction(if (annotation.tag == "spoiler") "Reveal or hide spoiler" else "Open ${annotation.item}") {
+        customActions = annotated.getStringAnnotations(0, annotated.length).filter { it.tag != "mention" }.distinctBy { it.tag to it.item }.map { annotation ->
+            CustomAccessibilityAction(when (annotation.tag) { "spoiler" -> "Reveal or hide spoiler"; else -> "Open ${annotation.item}" }) {
                 activate(annotation.start); true
             }
         }
@@ -163,4 +188,17 @@ internal fun RichBody(text: String, entities: String, modifier: Modifier = Modif
             onTap = { position -> layout?.let { activate(it.getOffsetForPosition(position)) } })
     }, style = style.copy(color = p.ink), maxLines = maxLines, overflow = TextOverflow.Ellipsis, inlineContent = inlineEmoji,
         onTextLayout = { layout = it; onOverflow(it.hasVisualOverflow) })
+    if (reads == null) { Body(); return }
+    Box {
+        Body()
+        val shown = hint
+        val at = layout
+        if (shown != null && at != null && shown.start < at.layoutInput.text.length) {
+            val box = at.getBoundingBox(shown.start)
+            Popup(offset = IntOffset(box.left.toInt(), box.bottom.toInt()), onDismissRequest = { hint = null }) {
+                BasicText(shown.item, style = MaterialTheme.typography.bodySmall.copy(color = p.ink), modifier = Modifier.padding(top = 4.dp)
+                    .background(p.surface3, RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp).semantics { liveRegion = LiveRegionMode.Polite })
+            }
+        }
+    }
 }

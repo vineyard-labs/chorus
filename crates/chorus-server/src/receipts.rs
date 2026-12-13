@@ -5,7 +5,7 @@
 //! accounts). What crosses is one fact: "this account has read up to your message X", and only when
 //!
 //! - the channel is in a `shared` or `dm` space (never `internal`) that both accounts can still
-//!   reach and whose channel both can view now (`perms::can`, `scope_access`);
+//!   reach and whose channel both can view now (`access::rights::can`, `scope_access`);
 //! - **both** accounts have `share_reads` on (account pref, `device_id = ''`, default off); and
 //! - the reader's mark was made **after** both accounts' latest switch-on of it, so turning it on
 //!   later never reveals earlier reading, and turning either off hides everything again (the next
@@ -33,23 +33,10 @@ fn opted_in(conn: &Connection, account: &str) -> Option<String> {
     (serde_json::from_str::<Value>(&value).ok()? == json!(true)).then_some(hlc)
 }
 
-/// The space of `channel` when receipts may flow in it for `account` right now.
-/// Uses the shared bounded thread-ancestry visibility check (`visibility::channel_visible`, D-443)
-/// so hidden ancestors (private asides, pre-join history, broken/over-deep chains) never leak live
-/// read receipts.
+/// The space of `channel` when receipts may flow in it for `account` right now: the `live` read
+/// rule (`access::read::live_channel`, D-443), in a shared or DM space.
 pub fn eligible_space(conn: &Connection, account: &str, channel: &str) -> Option<String> {
-    if !crate::visibility::channel_visible(conn, account, channel).unwrap_or(false) {
-        return None;
-    }
-    let (space, kind): (String, Option<String>) = conn
-        .query_row(
-            "SELECT s.id, s.kind FROM channel c JOIN space s ON s.id=c.space_id
-             WHERE c.id=?1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL",
-            [channel],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .ok()??;
+    let (space, kind) = crate::access::read::live_channel(conn, account, channel)?;
     // an unknown kind fails closed: only shared and DM spaces
     if !matches!(kind.as_deref(), Some("shared" | "dm")) {
         return None;
@@ -98,7 +85,7 @@ pub(crate) fn upto_for(conn: &Connection, viewer: &str, reader: &str, channel: &
          WHERE m.channel_id=?1 AND m.account_id=?2 AND m.deleted_at IS NULL AND (m.occurred_at, m.id) <= (?3, ?4)
            AND {}
          ORDER BY m.occurred_at DESC, m.id DESC LIMIT 1",
-        crate::visibility::visible_message_sql("?5")
+        crate::access::read::shared_message_sql("?5")
     );
     let own: Vec<(i64, String)> = conn
         .prepare_cached(&sql)
@@ -117,13 +104,13 @@ pub fn reads(conn: &Connection, p: &Principal, channel: &str) -> Result<Option<V
     if !p.allows("read:messages") {
         return Err(DataError::Scope("read:messages"));
     }
-    let viewable = crate::visibility::channel_visible(conn, &p.account_id, channel).unwrap_or(false);
+    let viewable = crate::access::read::channel_visible(conn, &p.account_id, channel).unwrap_or(false);
     if !viewable {
         return Ok(None);
     }
     // D-098: a chat kept to members none of whom front is not there for this reader. A 200 here
     // (where every message read of the chat is a 404) would say the chat exists and is active.
-    if !crate::search_view::CurrentView::new(conn, p)?.kept_chat_visible(channel)? {
+    if !crate::access::read::CurrentView::new(conn, p)?.kept_chat_visible(channel)? {
         return Ok(None);
     }
     let mut rows = Vec::new();

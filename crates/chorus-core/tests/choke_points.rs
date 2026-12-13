@@ -1,0 +1,224 @@
+//! D-443: one choke point per question, guarded by a scan of the source.
+//!
+//! **What does a remapped id read as?** `identity::lineage` answers it: `heirs` turns an entry's
+//! mode into heirs (§4.1's table) and `resolve` folds the remaps (§4.2). Every reader asks
+//! `lineage::resolve`, and `remap::preview` asks `lineage::heirs` for the ids a remap makes
+//! something read as, so the preview and the fold cannot disagree (I3p review). This scan fails
+//! when core outside `lineage.rs` matches a remap's mode or folds its `past` itself.
+//!
+//! Two other columns of §4.1's table are their own questions and have their own one function:
+//! the default `past` (`remap::past_default`) and the companions a mode ticks
+//! (`remap::member_changes`). Those two may name modes; nothing else may. Test code is not
+//! scanned: tests build remaps by naming modes.
+
+use std::path::{Path, PathBuf};
+
+/// The one module that turns modes into heirs.
+const LINEAGE: &str = "identity/lineage.rs";
+
+/// (file, function) that may name a mode, each for a column of §4.1 that is not heirs.
+const OTHER_COLUMNS: &[(&str, &str)] =
+    &[("identity/remap.rs", "past_default"), ("identity/remap.rs", "member_changes")];
+
+const MODES: &[&str] = &["Dormant", "Recreated", "Replaced", "Shared", "Unknown", "Ended"];
+const PASTS: &[&str] = &["Keep", "Heirs", "Both"];
+
+/// Every line of `source` that answers the lineage question, as `line: text`. `file` is the path
+/// relative to `src/` with forward slashes.
+fn lineage_answers(file: &str, source: &str) -> Vec<String> {
+    if file == LINEAGE {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut function = String::new();
+    for (number, line) in source.lines().enumerate() {
+        if line.trim_start().starts_with("#[cfg(test)]") {
+            break;
+        }
+        let code = line.split("//").next().unwrap_or_default();
+        if let Some(name) = fn_name(code) {
+            function = name;
+        }
+        let allowed = OTHER_COLUMNS.iter().any(|(f, name)| *f == file && *name == function);
+        let names_mode = MODES.iter().any(|m| code.contains(&format!("RemapMode::{m}")));
+        // `past` is folded where a `Past` value is tested (a pattern or a comparison); naming one
+        // as a value, as `past_default` returns it, answers nothing.
+        let tests_past = PASTS.iter().any(|p| {
+            let v = format!("Past::{p}");
+            code.contains(&format!("{v} =>"))
+                || code.contains(&format!("{v} |"))
+                || code.contains(&format!("| {v}"))
+                || code.contains(&format!("== {v}"))
+                || code.contains(&format!("!= {v}"))
+                || (code.contains("matches!") && code.contains(&v))
+        });
+        if (names_mode && !allowed) || tests_past {
+            found.push(format!("{}: {}", number + 1, line.trim()));
+        }
+    }
+    found
+}
+
+/// The function a line declares, if it declares one.
+fn fn_name(code: &str) -> Option<String> {
+    let at = code.find("fn ")?;
+    if at > 0 && code.as_bytes()[at - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let name: String = code[at + 3..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+    (!name.is_empty()).then_some(name)
+}
+
+fn sources(at: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(at).expect("module dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            sources(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn only_lineage_turns_remap_modes_into_heirs() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&src, &mut files);
+    files.sort();
+    let mut seen_lineage = false;
+    let mut offenders = Vec::new();
+    for path in &files {
+        let rel = path.strip_prefix(&src).expect("under src").to_string_lossy().replace('\\', "/");
+        // a module's test file is test code, like a `#[cfg(test)]` block
+        if rel.ends_with("/tests.rs") {
+            continue;
+        }
+        seen_lineage |= rel == LINEAGE;
+        let text = std::fs::read_to_string(path).expect("read");
+        for site in lineage_answers(&rel, &text) {
+            offenders.push(format!("src/{rel}:{site}"));
+        }
+    }
+    assert!(seen_lineage, "the scan did not find {LINEAGE}");
+    assert!(
+        offenders.is_empty(),
+        "these answer what a remapped id reads as outside identity::lineage; ask lineage::heirs or \
+         lineage::resolve instead (D-443):\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn the_lineage_scan_catches_each_way_the_rule_is_broken() {
+    let file = "identity/remap.rs";
+    for source in [
+        // the hand copy the I3p review found
+        "fn converging() {\n    RemapMode::Recreated | RemapMode::Replaced => e.to.iter().collect(),\n}",
+        "fn heirs_of(e: &RemapEntry) {\n    if e.mode == RemapMode::Shared { out.extend(&e.from) }\n}",
+        "fn fold() {\n    match e.past {\n        Past::Heirs => next.extend(to),\n    }\n}",
+        "fn fold() {\n    if e.past == Past::Both { next.push(x) }\n}",
+        "fn fold() {\n    if matches!(e.past, Past::Keep) { next.push(x) }\n}",
+        // the allowed functions answer their own column only
+        "fn past_default(mode: RemapMode) -> Past {\n    match e.past { Past::Heirs | Past::Both => 1 }\n}",
+    ] {
+        assert!(!lineage_answers(file, source).is_empty(), "{source} was not caught");
+    }
+    for source in [
+        "fn past_default(mode: RemapMode) -> Past {\n    match mode {\n        RemapMode::Shared => Past::Both,\n    }\n}",
+        "fn member_changes() {\n    let archive = match e.mode {\n        RemapMode::Dormant => archive(),\n    };\n}",
+        "fn converging() {\n    let heirs = e.from.iter().flat_map(|x| lineage::heirs(e, x));\n}",
+        "// RemapMode::Shared is lineage's question\nfn f() {}",
+        "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { let m = RemapMode::Replaced; }\n}",
+    ] {
+        assert!(lineage_answers(file, source).is_empty(), "{source} was caught");
+    }
+    // the same mode match is lineage's own answer inside lineage.rs
+    assert!(lineage_answers(LINEAGE, "fn heirs() {\n    RemapMode::Shared => from,\n}").is_empty());
+    // and is not allowed in another file under an allowed function's name
+    assert!(!lineage_answers("api.rs", "fn past_default() {\n    RemapMode::Shared => 1,\n}").is_empty());
+}
+
+// ---- the ordered maps of core come from `chorus_core::map` -------------------------------------
+//
+// On wasm the standard library's B-tree costs several KB per key and value type, so core's ordered
+// maps and sets are `crate::map`'s: compact there, the standard ones everywhere else (D-524,
+// NOTES.md). Native builds cannot tell the two apart; this scan does. Test code is scanned too, or
+// it would stop compiling where a test is ever built for wasm.
+
+/// Where the standard collections may be named: the module that chooses, and the access reference,
+/// which is never in the web core.
+const STANDARD_MAPS: &[&str] = &["map.rs", "map/", "access/reference/"];
+
+/// Every path in `source` to a standard ordered collection, as `line: path`.
+fn standard_maps(file: &str, source: &str) -> Vec<String> {
+    if STANDARD_MAPS.iter().any(|allowed| file.starts_with(allowed)) {
+        return Vec::new();
+    }
+    let code: String = source.lines().map(|l| l.split("//").next().unwrap_or_default().to_string() + "\n").collect();
+    let mut found = Vec::new();
+    // another name for the whole module would hide every later use from the scan below
+    for (at, alias) in code.match_indices("collections as ") {
+        found.push(format!("{}: {alias}", code[..at].matches('\n').count() + 1));
+    }
+    for (at, module) in code.match_indices("collections::") {
+        let rest = &code[at + module.len()..];
+        // the whole list of a `use`, or the one path that follows
+        let path = match rest.strip_prefix('{') {
+            Some(list) => list.split('}').next().unwrap_or_default(),
+            None => rest.split(|c: char| !(c.is_alphanumeric() || "_:*".contains(c))).next().unwrap_or_default(),
+        };
+        if ["BTreeMap", "BTreeSet", "btree_map", "btree_set", "*"].iter().any(|name| path.contains(name)) {
+            found.push(format!("{}: {module}{}", code[..at].matches('\n').count() + 1, path.trim()));
+        }
+    }
+    found
+}
+
+#[test]
+fn core_names_no_standard_ordered_collection() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&src, &mut files);
+    files.sort();
+    assert!(files.iter().any(|f| f.ends_with("map.rs")), "the scan did not find map.rs");
+    let mut offenders = Vec::new();
+    for path in &files {
+        let rel = path.strip_prefix(&src).expect("under src").to_string_lossy().replace('\\', "/");
+        let text = std::fs::read_to_string(path).expect("read");
+        offenders.extend(standard_maps(&rel, &text).into_iter().map(|site| format!("src/{rel}:{site}")));
+    }
+    assert!(
+        offenders.is_empty(),
+        "these name the standard BTreeMap/BTreeSet, which cost the web core its size budget; write \
+         `use crate::map::{{Map as BTreeMap, Set as BTreeSet}};` (or `crate::map::Map` inline) instead:\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn the_map_scan_catches_each_way_the_rule_is_broken() {
+    for source in [
+        "use std::collections::BTreeMap;",
+        "use std::collections::{BTreeMap, BTreeSet, HashMap};",
+        "use std::collections::{\n    HashMap,\n    BTreeSet,\n};",
+        "use std::collections::btree_map::Entry;",
+        "use std::collections::*;",
+        "    let mut seen = std::collections::BTreeSet::new();",
+        "pub struct Clocks(pub std::collections::BTreeMap<String, Hlc>);",
+        "use std::{collections::BTreeMap, fmt};",
+        "use alloc::collections::BTreeMap;",
+        "use std::collections as c;\nfn f() { let m = c::BTreeMap::<u8, u8>::new(); }",
+    ] {
+        assert!(!standard_maps("sync.rs", source).is_empty(), "{source} was not caught");
+        assert!(standard_maps("access/reference/world.rs", source).is_empty(), "{source} in the reference");
+    }
+    for source in [
+        "use crate::map::{Map as BTreeMap, Set as BTreeSet};\nlet m: BTreeMap<String, i64> = BTreeMap::new();",
+        "use std::collections::{HashMap, HashSet};\nlet m: BTreeMap<String, i64> = BTreeMap::new();",
+        "let mut q: std::collections::VecDeque<String> =\n    BTreeSet::new().into_iter().collect();",
+        "// std::collections::BTreeMap is what this was",
+    ] {
+        assert!(standard_maps("sync.rs", source).is_empty(), "{source} was caught");
+    }
+}

@@ -525,6 +525,13 @@ pub static CATALOGUE: &[KindSpec] = &[
     k!("reltype.delete", "relationship_type", Account, Delete),
     k!("relationship.set", "relationship", Account, Set, REL_FIELDS),
     k!("relationship.delete", "relationship", Account, Delete),
+    // IDENTITY §3.2 (I3a, D-520): a remap is made once, immutable like a message (a second create
+    // for its id is refused at ingest); changing it is a reversal plus a new remap. The reversal is
+    // LWW by canonical (HLC, id) on the remap row, keyed by the op's entity.
+    // Append kinds carry no allowlist here (the seal tables read one as leaf paths, and `entries`
+    // is a list); `lineage::create_problem` refuses a key outside `CREATE_FIELDS` instead.
+    k!("remap.create", "remap", Account, Append),
+    k!("remap.reverse", "remap", Account, Special),
     k!("list.set", "member_list", Account, Set, LIST_FIELDS),
     k!("list.delete", "member_list", Account, Delete),
     k!("list.add", "member_list_item", Account, SetAdd),
@@ -593,6 +600,8 @@ pub fn home_table(spec: &KindSpec) -> Option<&'static str> {
             "post.poll_close" | "post.poll_tally" => Some("post"),
             "space.set_role" | "space.set_roles" | "space.set_permission" | "space.set_sharing" => Some("space"),
             "channel.set_permission" => Some("channel"),
+            // a reversal changes the remap row its own account made (IDENTITY §3.2)
+            "remap.reverse" => Some("remap"),
             // ENCRYPTION §4.8: a key record's row is keyed by its payload (an epoch, `kid|to`, a
             // device, a rid), not by an entity made in some scope, and lives only in the owning
             // account's own scope, which `keys::records::author` checks: no entity row to compare.
@@ -900,6 +909,20 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
             }
             typed("by_member_id", Value::is_string, "text")?;
         }
+        // IDENTITY §3.2 (I3a): the record's own rules; the server adds what needs its tables
+        "remap.create" => {
+            if let Some(why) = crate::identity::lineage::create_problem(p) {
+                return bad(&why);
+            }
+        }
+        "remap.reverse" => {
+            if op.entity_id.is_none() {
+                return Err(OpError::MissingEntity);
+            }
+            if let Some(why) = crate::identity::lineage::reverse_problem(p) {
+                return bad(&why);
+            }
+        }
         "field.define" | "field.set_def" => one_of("type", FIELD_TYPES, false)?,
         "member.create" | "member.set" => {
             if let Some(why) = p.get("handles").and_then(crate::handles::claims_problem) {
@@ -1013,7 +1036,7 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
                         if items.len() > 16 {
                             return bad("identity.fronting_layers takes at most 16 layer ids");
                         }
-                        let mut seen = std::collections::BTreeSet::new();
+                        let mut seen = crate::map::Set::new();
                         for item in items {
                             let Some(id) = item.as_str().filter(|id| !id.is_empty()) else {
                                 return bad("every identity.fronting_layers entry must be a layer id");
@@ -1096,6 +1119,9 @@ pub const FIELD_RULES: &[(&str, &str, &[Rule])] = {
         ("message", "handover", &[Json]),
         ("post", "poll", &[Json]),
         ("relationship", "visibility", &[Json, NotNull]),
+        // IDENTITY §3.3 (I3a); the rest of a remap is checked by `lineage::create_problem`
+        ("remap", "scope", &[OneOf(&["full", "partial", "local"])]),
+        ("remap", "companion_ids", &[Json, NotNull]),
         ("relationship_type", "is_symmetric", &[Bool, NotNull]),
         ("space", "kind", &[OneOf(&["internal", "shared", "dm"])]),
         ("space", "settings", &[Json, NotNull]),
@@ -1674,5 +1700,108 @@ mod tests {
         // Post poll close flags mismatched message_id or post_id
         let pc = op("post.poll_close", &acct(), json!({"message_id": other}));
         assert!(subject_mismatch(&pc).is_some());
+    }
+
+    /// IDENTITY §3.2 (I3a): one valid remap, and each of `validate_new`'s refusals on its own.
+    #[test]
+    fn a_remap_is_checked_one_rule_at_a_time() {
+        use crate::identity::lineage::{FULL_NAMES_EVERY_MEMBER, SHARING_LATER};
+        let base = json!({
+            "effective_at": 100, "scope": "partial",
+            "entries": [
+                {"id": "e1", "from": ["a"], "to": ["b"], "mode": "replaced", "past": "heirs"},
+                {"id": "e2", "from": ["c"], "to": [], "mode": "dormant", "past": "keep"},
+            ],
+        });
+        let check = |payload: &Value| validate_new(&op("remap.create", &acct(), payload.clone()));
+        assert!(matches!(check(&base), Ok(Known::Yes(_))), "{:?}", check(&base));
+        let with = |path: &[&str], v: Value| {
+            let mut p = base.clone();
+            let mut at = &mut p;
+            for k in &path[..path.len() - 1] {
+                at = match k.parse::<usize>() {
+                    Ok(i) => &mut at[i],
+                    Err(_) => &mut at[*k],
+                };
+            }
+            at[path[path.len() - 1]] = v;
+            p
+        };
+        let refused = |payload: Value, why: &str| match check(&payload) {
+            Err(OpError::BadPayload(m)) => assert!(m.contains(why), "{why}: got {m}"),
+            other => panic!("{why}: expected a refusal, got {other:?}"),
+        };
+        // the shape of the record itself
+        refused(with(&["colour"], json!("red")), "colour is not a remap field");
+        refused(with(&["effective_at"], json!("soon")), "effective_at must be a time");
+        refused(with(&["until_at"], json!(100)), "until_at must be a time after effective_at");
+        refused(with(&["until_at"], json!(50)), "until_at must be a time after effective_at");
+        assert!(check(&with(&["until_at"], json!(101))).is_ok());
+        refused(with(&["scope"], json!("most")), "scope must be one of");
+        refused(with(&["scope"], json!("local")), "a local remap names the member it is inside");
+        assert!(check(&with(&["scope"], json!("local"))).is_err());
+        let mut local = with(&["scope"], json!("local"));
+        local["root"] = json!("r");
+        assert!(check(&local).is_ok(), "local with a root");
+        refused(with(&["maintainer"], json!(7)), "maintainer must be a member id");
+        // step 1 (§4.11): only us, no note
+        refused(with(&["visibility"], json!({"mode": "friends"})), SHARING_LATER);
+        refused(with(&["visibility"], json!({"mode": "private", "bucket_ids": []})), SHARING_LATER);
+        assert!(check(&with(&["visibility"], json!({"mode": "private"}))).is_ok());
+        assert!(check(&with(&["visibility"], Value::Null)).is_ok());
+        refused(with(&["note"], json!("for us")), "note comes in a later update");
+        // companions: unique ids, at most 5,000
+        refused(with(&["companion_ids"], json!(["x", "x"])), "companion_ids must be a list of different op ids");
+        let many: Vec<String> = (0..=crate::identity::lineage::MAX_COMPANIONS).map(|i| format!("op{i}")).collect();
+        refused(with(&["companion_ids"], json!(many)), "at most 5000 companion ops");
+        assert!(check(&with(&["companion_ids"], json!(["x", "y"]))).is_ok());
+        // entries: 1 to 500, each with its own id
+        refused(with(&["entries"], json!([])), "1 to 500 entries");
+        let lots: Vec<Value> = (0..=crate::identity::lineage::MAX_ENTRIES)
+            .map(|i| json!({"id": format!("e{i}"), "from": [format!("m{i}")], "to": [], "mode": "unknown", "past": "keep"}))
+            .collect();
+        refused(with(&["entries"], json!(lots)), "1 to 500 entries");
+        refused(with(&["entries", "1", "id"], json!("e1")), "each entry needs its own id");
+        refused(with(&["entries", "1", "colour"], json!(1)), "colour is not an entry field");
+        // a member in at most one `from`, and once in it
+        refused(with(&["entries", "1", "from"], json!(["a"])), "a member is in at most one entry's from");
+        refused(with(&["entries", "0", "from"], json!(["a", "a"])), "from must be a list of different member ids");
+        refused(with(&["entries", "0", "from"], json!([])), "from must be a list of different member ids");
+        // modes, and `to` empty exactly for dormant, unknown and ended, whose `past` is keep
+        refused(with(&["entries", "0", "mode"], json!("merged")), "mode must be one of");
+        refused(with(&["entries", "0", "past"], json!("all")), "past must be one of");
+        refused(with(&["entries", "0", "to"], json!([])), "to is empty exactly for dormant, unknown and ended");
+        refused(with(&["entries", "1", "to"], json!(["d"])), "to is empty exactly for dormant, unknown and ended");
+        refused(with(&["entries", "1", "past"], json!("heirs")), "past is keep for dormant, unknown and ended");
+        let mut ended = with(&["entries", "1", "mode"], json!("ended"));
+        assert!(check(&ended).is_ok(), "ended with keep");
+        ended["entries"][1]["past"] = json!("both");
+        refused(ended, "past is keep for dormant, unknown and ended");
+        // entries sharing an heir count it alike (§4.9)
+        let mut shared = base.clone();
+        shared["entries"][1] =
+            json!({"id": "e2", "from": ["c"], "to": ["b"], "mode": "replaced", "past": "heirs", "counts": "split"});
+        refused(shared.clone(), "entries that share an heir count it the same way");
+        shared["entries"][1]["counts"] = json!("merged");
+        assert!(check(&shared).is_ok(), "merged is the default, so the two agree");
+        refused(with(&["entries", "0", "handles"], json!("give")), "handles must be one of keep, pass");
+        // the server's texts are core's, so web, Android and the server say the same
+        assert_eq!(FULL_NAMES_EVERY_MEMBER, "A full remap must name every member.");
+        // a reversal: its remap, and exactly `{reversed: bool}`
+        let reverse = |payload: Value| validate_new(&op("remap.reverse", &acct(), payload));
+        assert!(matches!(reverse(json!({"reversed": true})), Ok(Known::Yes(_))));
+        assert!(reverse(json!({"reversed": false})).is_ok());
+        for bad in [json!({}), json!({"reversed": "yes"}), json!({"reversed": true, "at": 1})] {
+            assert!(matches!(reverse(bad.clone()), Err(OpError::BadPayload(_))), "{bad}");
+        }
+        let mut no_entity = op("remap.reverse", &acct(), json!({"reversed": true}));
+        no_entity.entity_id = None;
+        assert_eq!(validate_new(&no_entity), Err(OpError::MissingEntity));
+        let mut no_entity = op("remap.create", &acct(), base.clone());
+        no_entity.entity_id = None;
+        assert_eq!(validate_new(&no_entity), Err(OpError::MissingEntity));
+        // an account's record: never in a space
+        let space = format!("space:{}", new_id(1, [6; 10]));
+        assert!(matches!(validate_new(&op("remap.create", &space, base)), Err(OpError::WrongScope { .. })));
     }
 }

@@ -15,7 +15,11 @@
   }
   const PHASE = { ops: 'Your history', csv: 'Tables', blobs: 'Files', zip: 'Finishing' } as const;
 
+  /** `startNow`: begin a fresh one at once (the remap sheet offers one first). `onstate` says how it
+   *  goes; `saved` once the file was taken. */
+  let { startNow = false, onstate }: { startNow?: boolean; onstate?: (s: 'running' | 'ready' | 'saved' | 'failed') => void } = $props();
   let job = $state<Job | null>(null);
+  let taken = $state(false);
   let error = $state('');
   let timer: ReturnType<typeof setTimeout> | null = null;
   const running = $derived(job?.status === 'queued' || job?.status === 'running');
@@ -42,7 +46,16 @@
     }
   }
 
+  $effect(() => {
+    if (error && !job) onstate?.('failed');
+    else if (job) onstate?.(running ? 'running' : job.status !== 'done' ? 'failed' : taken ? 'saved' : 'ready');
+  });
+
   onMount(() => {
+    if (startNow) {
+      start().catch((e) => { error = e instanceof Error ? e.message : String(e); });
+      return () => { if (timer) clearTimeout(timer); };
+    }
     void api('/exports/latest').then(async (r) => {
       if (r.status !== 200) return;
       job = await r.json();
@@ -76,7 +89,7 @@
     {#if running}
       <Button size="sm" class="pill" onclick={stop}>Cancel</Button>
     {:else if job?.status === 'done' && job.result_url}
-      <Button variant="primary" size="sm" href={`${location.origin}${job.result_url}`} download={job.file_name ?? 'chorus-export.zip'}>Download</Button>
+      <Button variant="primary" size="sm" href={`${location.origin}${job.result_url}`} download={job.file_name ?? 'chorus-export.zip'} onclick={() => (taken = true)}>Download</Button>
     {:else}
       <Button size="sm" class="pill" onclick={start} disabled={sync.status !== 'live'}>Export</Button>
     {/if}

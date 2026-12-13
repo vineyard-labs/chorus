@@ -169,8 +169,8 @@ fn setup() -> (Connection, String, String, String) {
     c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'system', 0)", [&a]).unwrap();
     let acct = format!("account:{a}");
     let space = format!("space:{}", new_id(1, [201; 10]));
-    ingest::grant(&c, &a, &acct).unwrap();
-    ingest::grant(&c, &a, &space).unwrap();
+    chorus_server::access::scope::grant(&c, &a, &acct).unwrap();
+    chorus_server::access::scope::grant(&c, &a, &space).unwrap();
     (c, a, acct, space)
 }
 
@@ -396,8 +396,8 @@ fn a_file_rebuild_is_identical_and_keeps_its_indexes() {
         c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'system', 0)", [&a]).unwrap();
         let acct = format!("account:{a}");
         let space = format!("space:{}", new_id(1, [201; 10]));
-        ingest::grant(&c, &a, &acct).unwrap();
-        ingest::grant(&c, &a, &space).unwrap();
+        chorus_server::access::scope::grant(&c, &a, &acct).unwrap();
+        chorus_server::access::scope::grant(&c, &a, &space).unwrap();
         (c, a, acct, space)
     };
     let s = ingest::Session {
@@ -461,8 +461,8 @@ fn a_swapped_rebuild_equals_an_in_place_one() {
         c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'system', 0)", [&a]).unwrap();
         let acct = format!("account:{a}");
         let space = format!("space:{}", new_id(1, [201; 10]));
-        ingest::grant(&c, &a, &acct).unwrap();
-        ingest::grant(&c, &a, &space).unwrap();
+        chorus_server::access::scope::grant(&c, &a, &acct).unwrap();
+        chorus_server::access::scope::grant(&c, &a, &space).unwrap();
         let s = ingest::Session {
             caps: Vec::new(),
             account_id: a,
@@ -1531,7 +1531,7 @@ fn an_early_override_does_not_share_a_special_or_thread_channel() {
     let mine = new_id(1, [15; 10]);
     let mine_scope = format!("space:{mine}");
     // Space access before the create, as the API and enrolment do theirs.
-    ingest::grant(&c, &owner, &mine_scope).unwrap();
+    chorus_server::access::scope::grant(&c, &owner, &mine_scope).unwrap();
     ingest::server_op(
         &c,
         &owner,
@@ -1583,7 +1583,7 @@ fn an_early_override_does_not_share_a_special_or_thread_channel() {
     // override on that channel.
     let room = new_id(1, [16; 10]);
     let room_scope = format!("space:{room}");
-    ingest::grant(&c, &owner, &room_scope).unwrap();
+    chorus_server::access::scope::grant(&c, &owner, &room_scope).unwrap();
     let base = new_id(1, [238; 10]);
     ingest::server_op(
         &c,

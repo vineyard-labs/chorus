@@ -78,7 +78,8 @@ it('every caller of "who is directly inside" gives the same one-level answer (D-
 // D-443: reading the member→subsystem link is where "who is inside" starts; only these may read it
 const LINK_READERS: Record<string, string> = {
   'subsystems.ts': 'the choke point (subsystemParts)',
-  'member-directory.ts': 'subsystemOf / subsystemOwner: which group a member is; partsOf delegates',
+  'member-directory.ts': 'subsystemOf / subsystemOwners: which group a member is; partsOf delegates',
+  'remap-input.ts': "hands the links to core's remap preview, which answers who is inside itself",
   'ui/SubsystemSheet.svelte': 'the link editor (D-092)',
   'ui/MemberEditor.svelte': "shows the linked group's name",
 };
@@ -98,4 +99,30 @@ it('only the listed modules read member_subsystem links (D-443)', () => {
   expect(readers.filter((f) => !(f in LINK_READERS))).toEqual([]);
   // partsOf must not answer it again
   expect(readFileSync(join(root, 'member-directory.ts'), 'utf8')).toMatch(/export function partsOf[^}]*subsystemParts\(/);
+});
+
+// D-521: Foxglove and San Tiago both contain subsystem group `d`, with Ivy inside.
+const dualWith = (inside: string[]) => ({
+  opaque: 0, fronts: {},
+  rows: {
+    member: Object.fromEntries([['fox', 'Foxglove'], ['san', 'San Tiago'], ['ivy', 'Ivy']].map(([id, name]) => [id, row({ name })])),
+    member_group: { d: row({ name: 'Shared', kind: 'subsystem' }) },
+    pref: { 'acct||member_subsystem:fox': row({ value: 'd' }), 'acct||member_subsystem:san': row({ value: 'd' }) },
+  },
+  sets: { group_membership: Object.fromEntries(inside.map((m) => [`d|${JSON.stringify({ member_id: m })}`, true])) },
+}) as unknown as Projection;
+
+it('a group several members contain fronts as a unit without any of them (D-521)', () => {
+  // Even when both halves are also listed in the group, the unit brings only Ivy.
+  expect(expandFront(dualWith(['ivy', 'fox', 'san']), 'acct', [e('group', 'd', 'front', true)]).entries.slice(1).map((x) => x.subject_id)).toEqual(['ivy']);
+});
+
+it('every container of a shared group brings its parts, never the other container (D-521)', () => {
+  const dual = dualWith(['ivy']);
+  const parts = subsystemParts(dual, 'acct');
+  expect(parts('fox')).toEqual(['ivy']);
+  expect(parts('san')).toEqual(['ivy']);
+  expect(expandFront(dual, 'acct', [e('member', 'san', 'front', true)]).entries.map((x) => x.subject_id)).toEqual(['san', 'ivy']);
+  expect(chatMembers(dual, 'acct')(['fox'])).toEqual(['fox', 'ivy']);
+  expect(chatMembers(dual, 'acct')(['ivy'])).toEqual(['ivy']);
 });

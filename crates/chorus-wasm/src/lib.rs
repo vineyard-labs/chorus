@@ -163,6 +163,32 @@ pub fn handover_view(input_json: &str) -> Result<String, JsError> {
     wrap(api::handover_view(input_json))
 }
 
+/// IDENTITY §4.2: what a recorded member id reads as (see `chorus_core::api::lineage_resolve`).
+/// `reading` is `record` or `current`; times are milliseconds.
+#[wasm_bindgen(js_name = lineageResolve)]
+pub fn lineage_resolve(rows_json: &str, id: &str, written_at: f64, at: f64, reading: &str) -> Result<String, JsError> {
+    wrap(api::lineage_resolve(rows_json, id, written_at as i64, at as i64, reading))
+}
+
+/// IDENTITY §4.2 for a screen of records in one call: `[{id, written_at}]` → one answer each.
+#[wasm_bindgen(js_name = lineageResolveMany)]
+pub fn lineage_resolve_many(rows_json: &str, items_json: &str, at: f64, reading: &str) -> Result<String, JsError> {
+    wrap(api::lineage_resolve_many(rows_json, items_json, at as i64, reading))
+}
+
+/// IDENTITY §4.6: what a remap would change, before anything is written
+/// (see `chorus_core::api::remap_preview`). It brings the identity resolver into the web core (D-524).
+#[wasm_bindgen(js_name = remapPreview)]
+pub fn remap_preview(input_json: &str) -> Result<String, JsError> {
+    wrap(api::remap_preview(input_json))
+}
+
+/// The `contains` row id a preview gives a member's own subsystem link (IDENTITY §3.6).
+#[wasm_bindgen(js_name = containsRowId)]
+pub fn contains_row_id(account_id: &str, member_id: &str) -> String {
+    api::contains_row_id(account_id, member_id)
+}
+
 /// D-132: Notes' `#tags`, per message and as chips (see `chorus_core::api::note_tags`).
 #[wasm_bindgen(js_name = noteTags)]
 pub fn note_tags(messages_json: &str) -> Result<String, JsError> {
@@ -280,6 +306,17 @@ impl WebReplica {
         self.0.set_fence(fence.filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64));
     }
 
+    /// The capabilities the next hello states (JSON array of names, IDENTITY §11.2).
+    #[wasm_bindgen(js_name = setCaps)]
+    pub fn set_caps(&mut self, caps_json: &str) -> Result<(), JsError> {
+        self.0.set_caps(caps_json).map_err(|m| JsError::new(&m))
+    }
+
+    /// `{"remaps": […]}`: the account's remaps in order, each with its companion ops (§4.7).
+    pub fn remaps(&mut self, account_id: &str) -> String {
+        self.0.remaps(account_id)
+    }
+
     pub fn connect(&mut self, clock_json: &str, token: &str) -> Result<String, JsError> {
         wrap(self.0.connect(clock_json, token))
     }
@@ -317,6 +354,12 @@ impl WebReplica {
     #[wasm_bindgen(js_name = effectiveFrontHistory)]
     pub fn effective_front_history(&self, account_id: &str, front_id: &str) -> String {
         self.0.effective_front_history(account_id, front_id)
+    }
+
+    /// `{member id: ms}`: when each of our members last stopped fronting, over all our fronts (D-527).
+    #[wasm_bindgen(js_name = lastLeaves)]
+    pub fn last_leaves(&self, account_id: &str) -> String {
+        self.0.last_leaves(account_id)
     }
 
     /// After a `welcome` with `reconcile: true`: blobs (JSON array of hashes) named by the ops
@@ -726,6 +769,13 @@ impl WebReplica {
         random: &[u8],
     ) -> Result<String, JsError> {
         wrap(self.0.create_records(new_op_json, device_now_json, random))
+    }
+
+    /// Ops that stand or fall together (`[{id, kind, scope, entity_id, payload}]`) →
+    /// `{ids, frames: [wire string, …]}`; an error means none was added.
+    #[wasm_bindgen(js_name = createBatch)]
+    pub fn create_batch(&mut self, ops_json: &str, device_now_json: &str) -> Result<String, JsError> {
+        wrap(self.0.create_batch(ops_json, device_now_json))
     }
 
     /// Another tab's `local_ids` rows (saved-row JSON array) → wire strings to send.

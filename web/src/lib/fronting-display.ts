@@ -107,6 +107,8 @@ export function displayPrefs(prefs: PrefRows | undefined, accountId: string): Se
 export interface MemberStatus { tags: string[]; note: string | null; at: number; clearOnLeave: boolean; audience: Audience; extra?: Record<string, unknown> }
 export interface CustomState { id: string; name: string }
 export const MAX_STATUS_TAG = 40;
+/** A stored tag as it counts: own words are cut, the id of one of our states never (core `tag_limit`). */
+const cutTag = (t: string) => t.slice(0, t.startsWith('state:') ? 64 : MAX_STATUS_TAG);
 export const MAX_STATUS_NOTE = 200;
 export const MAX_STATUS_TAGS = 8;
 export const BUILT_IN_STATUSES: [string, string][] = [['tired', 'Tired'], ['nonverbal', 'Nonverbal'], ['busy', 'Busy'],
@@ -144,16 +146,33 @@ export const statusLine = (s: MemberStatus, states: CustomState[] = []): string 
 /** What the state picker offers: the built-in states, the system's own, and any words this one already has. */
 export const statusChoices = (states: CustomState[], current: MemberStatus | null | undefined): string[] =>
   [...new Set([...BUILT_IN_STATUSES.map(([k]) => k), ...states.map((s) => `state:${s.id}`), ...(current?.tags ?? [])])];
-/** Whether a state still shows for someone here since `since`: one meant to clear stays gone once they
- * left and came back (a minute's slack for the clock of the device that set it). */
-export const statusShowing = (s: MemberStatus, since: number | null | undefined): boolean =>
-  !s.clearOnLeave || since == null || since <= s.at + 60_000;
+/** When someone last stopped fronting (core `member_state::last_leave`, D-527): the end of their newest
+ * stretch that nothing continues, or null when they never left. Intervals that touch or overlap are one
+ * stretch, so a layer move, or still being in another of the fronts given, is not a leave. */
+export function lastLeave(intervals: Iterable<readonly [start: number, end: number | null]>): number | null {
+  const spans = [...intervals].map(([start, end]) => [start, end ?? Infinity] as const).filter(([start, end]) => start < end).sort((a, b) => a[0] - b[0]);
+  let left: number | null = null;
+  let until: number | null = null;
+  for (const [start, end] of spans) {
+    if (until !== null && until < start) left = until;
+    until = until === null ? end : Math.max(until, end);
+  }
+  return until === Infinity ? left : until;
+}
+/** Whether a state still shows (core `member_state::shown_own`, D-527): one meant to clear is gone once they
+ * left (`lastLeave`) after it was set, with a minute's slack for the clock of the device that set it. */
+export const statusShowing = (s: MemberStatus, left: number | null | undefined): boolean =>
+  !s.clearOnLeave || left == null || left <= s.at + 60_000;
+/** The line a state shows right now, or null when it has cleared on leave or says nothing: the one
+ * place the label and the clear-on-leave rule meet (the status line beside a name, IDENTITY §5.9). */
+export const statusLineFor = (s: MemberStatus | null | undefined, states: CustomState[], left: number | null | undefined): string | null =>
+  s && statusShowing(s, left) ? statusLine(s, states) || null : null;
 
 export function status(value: unknown): MemberStatus | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const o = value as Record<string, unknown>;
   const raw = Array.isArray(o.tags) ? o.tags.filter((t): t is string => typeof t === 'string' && !!t.trim()) : [];
-  const tags = [...new Set(raw.map((t) => t.slice(0, MAX_STATUS_TAG)))].slice(0, MAX_STATUS_TAGS);
+  const tags = [...new Set(raw.map(cutTag))].slice(0, MAX_STATUS_TAGS);
   const note = str('tags' in o ? o.note : o.text)?.trim().slice(0, MAX_STATUS_NOTE) || null;
   if (!tags.length && !note) return null;
   const extra = Object.fromEntries(Object.entries(o).filter(([k]) => !KNOWN_STATUS.has(k)));
@@ -280,12 +299,17 @@ export function withPrimary<M extends { type: string; id: string; layer: string 
   });
 }
 
-export interface StoryLine { changeId: string; at: number; subjectType: string; subjectId: string; text: string; layerId: string | null }
+export interface StoryLine { changeId: string; at: number; subjectType: string; subjectId: string; text: string; layerId: string | null;
+  /** They came in with this change (else they moved, or left). */
+  came: boolean }
 export interface FrontState { id: string; at: number; entries: FrontPresence[] }
 
-/** Successive front states as plain sentences (F3.7; Android FrontStory). */
+/** Successive front states as plain sentences (F3.7; Android FrontStory). A name is asked for at the
+ * change's own time, since a remap can read it as someone else from then on (IDENTITY §4.2);
+ * `reads`: the ids it names, so nobody takes over from, joins or leaves themselves. With a shared
+ * lineage two entries can read as some of the same people: `but` is who not to name again. */
 export function story(states: FrontState[], order: string[], outermost: string | null, layerName: (id: string) => string,
-  name: (type: string, id: string) => string): StoryLine[] {
+  name: (type: string, id: string, at: number, but?: ReadonlySet<string>) => string, reads: (type: string, id: string, at: number) => string[] = (_, id) => [id]): StoryLine[] {
   const inner = order[0];
   const out: StoryLine[] = [];
   let prev: FrontPresence[] = [];
@@ -293,28 +317,36 @@ export function story(states: FrontState[], order: string[], outermost: string |
   for (const s of [...states].sort((a, b) => a.at - b.at)) {
     const before = new Map(prev.map((e) => [key(e), e]));
     const after = new Map(s.entries.map((e) => [key(e), e]));
-    const leftFront = prev.filter((e) => e.layer_id === inner && after.get(key(e))?.layer_id !== inner);
+    const people = (e: FrontPresence) => reads(e.subject_type, e.subject_id, s.at).map((id) => `${e.subject_type}:${id}`);
+    const all = (list: FrontPresence[]) => new Set(list.flatMap(people));
+    const within = (e: FrontPresence, here: ReadonlySet<string>) => people(e).every((id) => here.has(id));
+    const fronts = all(s.entries.filter((e) => e.layer_id === inner));
+    const here = all(s.entries);
+    const say = (e: FrontPresence, but?: ReadonlySet<string>) => name(e.subject_type, e.subject_id, s.at, but);
+    const leftFront = prev.filter((e) => e.layer_id === inner && after.get(key(e))?.layer_id !== inner && !within(e, fronts));
     const stayed = s.entries.filter((e) => e.layer_id === inner && before.get(key(e))?.layer_id === inner);
     const mentioned = new Set<string>();
     for (const e of s.entries) {
       const was = before.get(key(e));
-      const who = name(e.subject_type, e.subject_id);
+      const who = say(e);
+      const from = leftFront[0];
+      const beside = stayed.find((x) => !within(x, all([e])) || !within(e, all([x])));
       let text: string | null;
       if (was?.layer_id === e.layer_id) text = null;
-      else if (e.layer_id === inner && !was && leftFront.length) { mentioned.add(key(leftFront[0])); text = `${who} took over from ${name(leftFront[0].subject_type, leftFront[0].subject_id)}`; }
-      else if (e.layer_id === inner && !was && stayed.length) text = `${who} joined ${name(stayed[0].subject_type, stayed[0].subject_id)}`;
+      else if (e.layer_id === inner && !was && from) { mentioned.add(key(from)); text = `${who} took over from ${say(from, fronts)}`; }
+      else if (e.layer_id === inner && !was && beside) text = within(e, all([beside])) ? `${who} joined ${say(beside, all([e]))}` : `${say(e, all([beside]))} joined ${say(beside)}`;
       else if (!was && e.layer_id === inner) text = `${who} started fronting`;
       else if (!was && e.layer_id === outermost) text = `${who} came close`;
-      else if (!was) text = `${who} is ${layerName(e.layer_id).toLowerCase()}`;
+      else if (!was) text = `${who} ${people(e).length > 1 ? 'are' : 'is'} ${layerName(e.layer_id).toLowerCase()}`;
       else {
         const rank = (id: string) => (order.indexOf(id) < 0 ? Infinity : order.indexOf(id));
         text = rank(e.layer_id) < rank(was.layer_id) ? `${who} moved inward` : `${who} moved outward`;
       }
-      if (text) out.push({ changeId: s.id, at: s.at, subjectType: e.subject_type, subjectId: e.subject_id, text, layerId: e.layer_id });
+      if (text) out.push({ changeId: s.id, at: s.at, subjectType: e.subject_type, subjectId: e.subject_id, text, layerId: e.layer_id, came: !was });
     }
     for (const e of prev) {
-      if (after.has(key(e)) || mentioned.has(key(e))) continue;
-      out.push({ changeId: s.id, at: s.at, subjectType: e.subject_type, subjectId: e.subject_id, text: `${name(e.subject_type, e.subject_id)} left`, layerId: null });
+      if (after.has(key(e)) || mentioned.has(key(e)) || within(e, here)) continue;
+      out.push({ changeId: s.id, at: s.at, subjectType: e.subject_type, subjectId: e.subject_id, text: `${say(e, here)} left`, layerId: null, came: false });
     }
     prev = s.entries;
   }

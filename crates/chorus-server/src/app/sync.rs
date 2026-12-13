@@ -175,7 +175,7 @@ impl Drop for Signed {
 fn close_below_gate(s: &AppState, account: &str, needs: &[String]) {
     let sockets = s.sockets();
     for socket in sockets.by_account.get(account).into_iter().flatten() {
-        if !socket.told && crate::accounts::below(&socket.caps, needs) {
+        if !socket.told && crate::accounts::gate(&socket.caps, needs) == crate::accounts::Gate::Seal {
             socket.close.below_gate();
         }
     }
@@ -425,11 +425,11 @@ impl SocketSession {
                         // Listed first, checked after: a root applied since the welcome either finds
                         // this socket listed and closes it, or is seen here (ENCRYPTION §9.1).
                         if !gated
-                            && crate::accounts::below_gate(
+                            && crate::accounts::gate_of(
                                 &s.db.read(crate::metrics::current_class()),
                                 &session.account_id,
                                 &session.caps,
-                            )?
+                            )? == crate::accounts::Gate::Seal
                         {
                             send(queue, gate_frame());
                             return Ok(SocketStep::Close);
@@ -1306,10 +1306,14 @@ fn hello_start(
     }
     // D-167: the account may not write while suspended, and the socket says so once - the device
     // has authenticated, so this tells only the account itself. `upgrade_required` (ENCRYPTION
-    // §9.1, D-487): the device states less than its sealed account needs; it wins over a suspension.
+    // §9.1, D-487; IDENTITY §11.2): the device states less than its account needs; it wins over a
+    // suspension. Only a missing seal capability withholds anything (`gated`): a device below its
+    // identity level receives every op.
     let suspended = crate::accounts::suspended(&conn, &who.account_id)?;
-    let gated = crate::accounts::below_gate(&conn, &who.account_id, &h.caps)?;
-    let read_only = chorus_core::sync::read_only_value(gated, suspended).map(str::to_string);
+    let gate = crate::accounts::gate_of(&conn, &who.account_id, &h.caps)?;
+    let gated = gate == crate::accounts::Gate::Seal;
+    let read_only =
+        chorus_core::sync::read_only_value(gate != crate::accounts::Gate::Met, suspended).map(str::to_string);
     // the device's latest caps, which its REST writes are judged by (`accounts::device_caps`)
     conn.execute(
         "UPDATE device SET clock_offset_ms = ?2, caps = ?3 WHERE id = ?1",
@@ -1398,7 +1402,8 @@ fn hello_start(
 /// session exists - a device still cooling down after a slow-consumer close (A5).
 #[allow(clippy::large_enum_variant)] // one value per hello; boxing the catch-up would only add indirection
 enum HelloStart {
-    /// `gated`: the welcome said `upgrade_required`.
+    /// `gated`: the device lacks a seal capability its account needs (`accounts::Gate::Seal`), so
+    /// the welcome said `upgrade_required` and ops holding envelopes are left out.
     Ready {
         session: ingest::Session,
         gated: bool,
@@ -1483,7 +1488,7 @@ fn pull_start(
     }
     drop(peers);
     let epoch = s.epoch(&conn);
-    let gated = crate::accounts::below_gate(&conn, &sess.account_id, &sess.caps)?;
+    let gated = crate::accounts::gate_of(&conn, &sess.account_id, &sess.caps)? == crate::accounts::Gate::Seal;
     drop(conn);
     let mut catchup = super::paged::Catchup::new(
         &sess.account_id,
@@ -1678,7 +1683,7 @@ pub(crate) fn fan_out(
     }
     let mut deliver: BTreeMap<i64, Op> = fresh.iter().filter_map(|o| o.seq.map(|seq| (seq, o.clone()))).collect();
     for o in fresh {
-        for earlier in crate::visibility::backfill_for_public_send(conn, o)? {
+        for earlier in crate::access::read::backfill_for_public_send(conn, o)? {
             if let Some(seq) = earlier.seq {
                 deliver.entry(seq).or_insert(earlier);
             }
@@ -1747,7 +1752,7 @@ pub(crate) fn fan_out(
             Some(n) => n,
             None => needs.entry(p.account.clone()).or_insert(crate::accounts::needs(conn, &p.account)?),
         };
-        Ok(crate::accounts::below(&p.caps, n))
+        Ok(crate::accounts::gate(&p.caps, n) == crate::accounts::Gate::Seal)
     };
     let mut gates: HashMap<String, bool> = HashMap::new();
     let mut seen: HashMap<(String, bool, i64), bool> = HashMap::new();
@@ -1755,7 +1760,7 @@ pub(crate) fn fan_out(
         let Some(p) = peers.get(device) else { continue };
         let gated = gated_of(conn, p)?;
         gates.insert(device.clone(), gated);
-        let reader = crate::visibility::Reader { account: &p.account, gated };
+        let reader = crate::access::read::Reader { account: &p.account, gated };
         let mut by_scope: BTreeMap<&str, Vec<Op>> = BTreeMap::new();
         for o in deliver.values().filter(|o| {
             (skip != Some(device.as_str()) || o.device_id.as_deref() != skip)
@@ -1767,7 +1772,7 @@ pub(crate) fn fan_out(
             let visible = match seen.get(&key) {
                 Some(visible) => *visible,
                 None => {
-                    let visible = crate::visibility::receives(conn, reader, o)?;
+                    let visible = crate::access::read::receives(conn, reader, o)?;
                     seen.insert(key, visible);
                     visible
                 }
@@ -1799,7 +1804,7 @@ pub(crate) fn fan_out(
             let digest = match digests.get(&key) {
                 Some(digest) => *digest,
                 None => {
-                    let reader = crate::visibility::Reader { account: &p.account, gated };
+                    let reader = crate::access::read::Reader { account: &p.account, gated };
                     let digest = crate::digests::digest_for(conn, reader, scope, p.window)?;
                     digests.insert(key, digest);
                     digest
@@ -1864,7 +1869,7 @@ fn fan_out_reference(
     emit_live_events(s, conn, fresh);
     let mut deliver: BTreeMap<i64, Op> = fresh.iter().filter_map(|o| o.seq.map(|seq| (seq, o.clone()))).collect();
     for o in fresh {
-        for earlier in crate::visibility::backfill_for_public_send(conn, o)? {
+        for earlier in crate::access::read::backfill_for_public_send(conn, o)? {
             if let Some(seq) = earlier.seq {
                 deliver.entry(seq).or_insert(earlier);
             }
@@ -1892,8 +1897,8 @@ fn fan_out_reference(
             p.queue.frame(Frame::Scope { add, remove });
         }
         // the version gate (ENCRYPTION §9.1), as the indexed fan-out decides it
-        let gated = crate::accounts::below_gate(conn, &p.account, &p.caps)?;
-        let reader = crate::visibility::Reader { account: &p.account, gated };
+        let gated = crate::accounts::gate_of(conn, &p.account, &p.caps)? == crate::accounts::Gate::Seal;
+        let reader = crate::access::read::Reader { account: &p.account, gated };
         let mut by_scope: BTreeMap<&str, Vec<Op>> = BTreeMap::new();
         for o in deliver.values().filter(|o| {
             (skip != Some(device.as_str()) || o.device_id.as_deref() != skip)
@@ -1901,7 +1906,7 @@ fn fan_out_reference(
                 && !p.paused.contains(&o.scope)
                 && !chorus_core::sync::outside_window(o, p.window)
         }) {
-            if crate::visibility::receives(conn, reader, o)? {
+            if crate::access::read::receives(conn, reader, o)? {
                 by_scope.entry(o.scope.as_str()).or_default().push(o.clone());
             }
         }
@@ -1962,7 +1967,7 @@ mod tests {
                 // As auth does at enrolment: an account holds its own `account:` scope, so an
                 // `account:` op has a scope to be delivered in.
                 for a in accounts {
-                    ingest::grant(&conn, &id(*a), &format!("account:{}", id(*a))).unwrap();
+                    crate::access::scope::grant(&conn, &id(*a), &format!("account:{}", id(*a))).unwrap();
                 }
                 for (account, device) in devices {
                     // two devices of each account, all holding the same scopes as their account
@@ -2019,7 +2024,7 @@ mod tests {
         /// it is visible to the fan-out on the next scope-changing op.
         fn grant(&self, account: u8, at: &str) {
             let conn = self.s.db.write(Class::Other);
-            ingest::grant(&conn, &id(account), at).unwrap();
+            crate::access::scope::grant(&conn, &id(account), at).unwrap();
         }
 
         /// One device's per-device delivery state. Neither field touches the scope index; both
@@ -2469,7 +2474,7 @@ mod tests {
             let conn = s.db.write(Class::Ingest);
             apply(&conn, 1, 10, "space.create", &id(10), json!({"name": "Club", "kind": "shared"}));
             apply(&conn, 1, 10, "channel.create", &id(20), json!({"space_id": id(10), "kind": "text", "name": "chat"}));
-            ingest::grant(&conn, &id(1), &scope(10)).unwrap();
+            crate::access::scope::grant(&conn, &id(1), &scope(10)).unwrap();
             // A long scope, inserted without projection: the build only has to read and filter it
             // (a message whose row is not projected yet is visible to the space's members), which
             // keeps the pagination long enough for the sign-out to land inside it.
@@ -2926,7 +2931,7 @@ mod tests {
         {
             let conn = s.db.write(Class::Ingest);
             let now = now_ms();
-            ingest::grant(&conn, &account, &scope(10)).unwrap();
+            crate::access::scope::grant(&conn, &account, &scope(10)).unwrap();
             ingest::server_op(
                 &conn,
                 &account,
@@ -3583,7 +3588,7 @@ mod tests {
         {
             apply(&conn, 1, 10, "space.create", &id(10), json!({"name": "Club", "kind": "shared"}));
             apply(&conn, 1, 10, "channel.create", &id(20), json!({"space_id": id(10), "kind": "text", "name": "chat"}));
-            ingest::grant(&conn, &id(1), &scope(10)).unwrap();
+            crate::access::scope::grant(&conn, &id(1), &scope(10)).unwrap();
             // A page is capped at 256 KiB: ~1 KiB messages make the first segment spill and leave
             // a second page for another segment.
             conn.execute_batch("SAVEPOINT big_scope").unwrap();

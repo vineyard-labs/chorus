@@ -9,6 +9,11 @@
 //!
 //! The same files are the cross-language contract: a Kotlin or TypeScript reimplementation must
 //! pass them too, so they name no Rust type.
+//!
+//! A case with a `call` (`lineage_resolve`, `lineage_resolve_many`, `remap_preview`) is a JSON-in /
+//! JSON-out case instead: its `input` goes through the `chorus_core::api` function the wasm and
+//! UniFFI bindings wrap, and the answer must equal `expect`. The web (`web/src/lib/core/identity.test.ts`)
+//! and Android (`IdentityConformanceTest`) runners run exactly these cases through their bridges.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,6 +32,10 @@ fn root() -> PathBuf {
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
         let path = entry.expect("entry").path();
+        // `lineage/records/` holds op-level record fixtures with their own runner (`remap_records.rs`)
+        if path.is_dir() && path.file_name().is_some_and(|n| n == "records") {
+            continue;
+        }
         if path.is_dir() {
             collect(&path, out);
         } else if path.extension().is_some_and(|e| e == "json") {
@@ -39,7 +48,17 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
 struct File {
     #[allow(dead_code)]
     description: String,
-    cases: Vec<Case>,
+    cases: Vec<Value>,
+}
+
+/// A JSON-in / JSON-out case (IDENTITY §11.5): one `chorus_core::api` call.
+#[derive(Deserialize)]
+struct Call {
+    name: String,
+    why: String,
+    call: String,
+    input: Value,
+    expect: Value,
 }
 
 #[derive(Deserialize)]
@@ -100,7 +119,16 @@ fn identity_fixtures_pass() {
         let text = std::fs::read_to_string(path).expect("read");
         let file: File = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         for case in &file.cases {
-            if let Err(why) = run(case) {
+            if case.get("call").is_some() {
+                let c: Call =
+                    serde_json::from_value(case.clone()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                if let Err(why) = run_call(&c) {
+                    failures.push(format!("{}: {}\n  pins: {}\n{why}", path.display(), c.name, c.why));
+                }
+                continue;
+            }
+            let case: Case = serde_json::from_value(case.clone()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            if let Err(why) = run(&case) {
                 failures.push(format!("{}: {}\n  pins: {}\n{why}", path.display(), case.name, case.why));
             }
         }
@@ -156,6 +184,66 @@ fn run(case: &Case) -> Result<(), String> {
                 pretty(&got)
             ));
         }
+    }
+    Ok(())
+}
+
+/// D-521, §3.2/§5.1: `exclusive` is `false`, `true` (every end) or one role. The wire accepts the
+/// bool and the role string (and `"all"`/null, the I1 column's spellings); a role belongs on a
+/// directional type only.
+#[test]
+fn exclusive_reads_a_bool_or_a_role_d521() {
+    use identity::{EndRole, Exclusive, RelType};
+    let read = |v: Value| serde_json::from_value::<Exclusive>(v);
+    assert_eq!(read(json!(false)).unwrap(), Exclusive::Off);
+    assert_eq!(read(json!(null)).unwrap(), Exclusive::Off);
+    assert_eq!(read(json!(true)).unwrap(), Exclusive::All);
+    assert_eq!(read(json!("all")).unwrap(), Exclusive::All);
+    assert_eq!(read(json!("from")).unwrap(), Exclusive::Role(EndRole::From));
+    assert_eq!(read(json!("to")).unwrap(), Exclusive::Role(EndRole::To));
+    for bad in [json!("peer"), json!("both"), json!(1), json!(["from"])] {
+        assert!(read(bad.clone()).is_err(), "{bad} is not an exclusive value");
+    }
+    for value in [Exclusive::Off, Exclusive::All, Exclusive::Role(EndRole::From), Exclusive::Role(EndRole::To)] {
+        assert_eq!(read(serde_json::to_value(value).unwrap()).unwrap(), value, "round trip");
+    }
+    assert_eq!(serde_json::to_value(Exclusive::All).unwrap(), json!(true), "today's types still write a bool");
+    // A type with no `exclusive` field is not exclusive.
+    let ty: RelType = serde_json::from_value(json!({"id": "t"})).unwrap();
+    assert_eq!(ty.exclusive, Exclusive::Off);
+
+    // The shipped Contains template claims its `from` only: one group per subsystem member, any
+    // number of members per group.
+    let contains = RelType::contains();
+    assert_eq!(contains.exclusive, Exclusive::Role(EndRole::From));
+    assert!(contains.exclusive.claims(EndRole::From) && !contains.exclusive.claims(EndRole::To));
+    assert!(contains.exclusive_valid());
+    let peer = RelType { directional: false, is_symmetric: true, ..contains.clone() };
+    assert!(!peer.exclusive_valid(), "a role on a symmetric type names no end");
+    assert!(RelType { exclusive: Exclusive::All, ..peer }.exclusive_valid());
+}
+
+fn text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn run_call(c: &Call) -> Result<(), String> {
+    use chorus_core::api;
+    let i = &c.input;
+    let int = |k: &str| i.get(k).and_then(Value::as_i64).unwrap_or(0);
+    let s = |k: &str| i.get(k).map(text).unwrap_or_default();
+    let got = match c.call.as_str() {
+        "lineage_resolve" => api::lineage_resolve(&s("rows"), &s("id"), int("written_at"), int("at"), &s("reading")),
+        "lineage_resolve_many" => api::lineage_resolve_many(&s("rows"), &s("items"), int("at"), &s("reading")),
+        "remap_preview" => api::remap_preview(&i.to_string()),
+        other => return Err(format!("unknown call {other:?}")),
+    }?;
+    let got: Value = serde_json::from_str(&got).map_err(|e| e.to_string())?;
+    if got != c.expect {
+        return Err(format!("{}: expected\n{}\n got\n{}", c.call, pretty(&c.expect), pretty(&got)));
     }
     Ok(())
 }

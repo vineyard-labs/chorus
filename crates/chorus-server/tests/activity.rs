@@ -6,7 +6,7 @@ use chorus_core::hlc::Hlc;
 use chorus_core::id::new_id;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
-use chorus_server::{api_data, db, ingest, messages, notifier, posts, search, spaces};
+use chorus_server::{api_data, db, ingest, messages, notifier, posts, search};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -43,8 +43,8 @@ impl W {
                 [id, &h.to_string()],
             )
             .unwrap();
-            ingest::grant(&c, id, &format!("account:{id}")).unwrap();
-            ingest::grant(&c, id, &space).unwrap();
+            chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
+            chorus_server::access::scope::grant(&c, id, &space).unwrap();
         }
         let mut w =
             W { c, a: a.clone(), b: b.clone(), space: space.clone(), n: 0, last_op: String::new(), written: None };
@@ -227,7 +227,7 @@ fn own_internal_chat_follows_each_members_rule() {
     let acct = format!("account:{a}");
     let home_id = new_id(1, [4; 10]);
     let home = format!("space:{home_id}");
-    ingest::grant(&w.c, &a, &home).unwrap();
+    chorus_server::access::scope::grant(&w.c, &a, &home).unwrap();
     w.push(&a, "space.create", &home, &home_id, json!({"kind": "internal", "name": "Home"}));
     let kai = new_id(NOW as u64, [40; 10]);
     let june = new_id(NOW as u64, [41; 10]);
@@ -535,7 +535,7 @@ fn every_kind_of_mention_reaches_whom_it_names() {
     // A's internal space: `@front` is who was fronting when the message was written
     let home_id = new_id(1, [4; 10]);
     let home = format!("space:{home_id}");
-    ingest::grant(&w.c, &a, &home).unwrap();
+    chorus_server::access::scope::grant(&w.c, &a, &home).unwrap();
     w.push(&a, "space.create", &home, &home_id, json!({"kind": "internal", "name": "Home"}));
     let (general, news) = (new_id(NOW as u64, [31; 10]), new_id(NOW as u64, [32; 10]));
     for (c, name) in [(&general, "general"), (&news, "news")] {
@@ -600,7 +600,7 @@ fn channel_front_purposes_drive_front_mentions_and_fronting_alerts() {
     }
     let home_id = new_id(1, [4; 10]);
     let home = format!("space:{home_id}");
-    ingest::grant(&w.c, &a, &home).unwrap();
+    chorus_server::access::scope::grant(&w.c, &a, &home).unwrap();
     w.push(&a, "space.create", &home, &home_id, json!({"kind": "internal", "name": "Home"}));
     let (general, news) = (new_id(NOW as u64, [31; 10]), new_id(NOW as u64, [32; 10]));
     for (c, name) in [(&general, "general"), (&news, "news")] {
@@ -788,7 +788,7 @@ fn chat_and_sender_icons_follow_space_channel_and_dm_rules() {
     assert_eq!(items[0]["chat"]["direct"], false);
 }
 
-/// A thread is as private as its parent (`visibility::PUBLIC_MESSAGE_SQL`): what the Stars say in a
+/// A thread is as private as its parent (`chorus_server::access::item::PUBLIC_MESSAGE_SQL`): what the Stars say in a
 /// thread under their own system-only aside never reaches Alex's account, as sync never sends it.
 #[test]
 fn a_thread_under_a_private_aside_notifies_nobody_else() {
@@ -865,7 +865,7 @@ fn shared_chat_author_cards_carry_pronouns_only_under_the_profile_rule() {
     w.push(&a, "member.create", &format!("account:{a}"), &kai, json!({"name": "Kai", "pronouns": "they/them"}));
     w.push(&a, "message.send", &space, &new_id(NOW as u64, [50; 10]), msg("hello", &[&kai], json!([])));
     let card = |w: &W| -> Value {
-        let all = spaces::authors(&w.c, &b, &space_id).unwrap();
+        let all = chorus_server::access::redact::authors(&w.c, &b, &space_id).unwrap();
         all["members"].as_array().unwrap().iter().find(|m| m["id"] == kai.as_str()).cloned().unwrap()
     };
     // a private profile (the default): the card is there, its pronouns aren't
@@ -1066,7 +1066,7 @@ fn forwards_notify_like_messages() {
     // in the system's own space, under each member's rule like a message
     let home_id = new_id(1, [4; 10]);
     let home = format!("space:{home_id}");
-    ingest::grant(&w.c, &a, &home).unwrap();
+    chorus_server::access::scope::grant(&w.c, &a, &home).unwrap();
     w.push(&a, "space.create", &home, &home_id, json!({"kind": "internal", "name": "Home"}));
     let rin = new_id(NOW as u64, [42; 10]);
     w.push(&a, "member.create", &format!("account:{a}"), &rin, json!({"name": "Rin"}));
@@ -1169,7 +1169,7 @@ fn only_a_dm_has_private_chats() {
             json!({"space_id": space_id, "kind": "member_dm", "name": "Kai", "member_ids": [kai, rin]}),
         );
         // titled before anyone writes, in a DM only
-        let cards = spaces::authors(&w.c, &b, &space_id).unwrap();
+        let cards = chorus_server::access::redact::authors(&w.c, &b, &space_id).unwrap();
         let carded = cards["members"].as_array().unwrap().iter().any(|m| m["id"] == kai.as_str());
         assert_eq!(carded, dm, "{kind}: kept-to members' cards");
 
@@ -1297,8 +1297,8 @@ fn a_message_builds_its_sender_once_whatever_its_recipient_count() {
             [&acct, &format!("reader{k}")],
         )
         .unwrap();
-        ingest::grant(&w.c, &acct, &format!("account:{acct}")).unwrap();
-        ingest::grant(&w.c, &acct, &space).unwrap();
+        chorus_server::access::scope::grant(&w.c, &acct, &format!("account:{acct}")).unwrap();
+        chorus_server::access::scope::grant(&w.c, &acct, &space).unwrap();
         w.push(&a, "space.join", &space, &space_id, json!({"account_id": acct}));
         readers.push(acct);
     }

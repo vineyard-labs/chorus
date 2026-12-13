@@ -1,0 +1,69 @@
+{
+  "description": "D-527: the switch that ended the first one's time was undone, so they never left; nor did the one it named, who was never there",
+  "fn": "front_last_leaves",
+  "args": [
+    "0192f8c2-0000-7000-8000-0000000000a1",
+    [
+      {
+        "id": "0192f8c2-0000-7000-8000-000000000001",
+        "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+        "kind": "front.define",
+        "entity_id": "0192f8c2-0000-7000-8000-0000000000a2",
+        "hlc": "0000000003e8-0000-00000001",
+        "device_at": 1000,
+        "payload": {
+          "name": "Work"
+        }
+      },
+      {
+        "id": "0192f8c2-0000-7000-8000-000000000002",
+        "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+        "kind": "front.change",
+        "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+        "hlc": "0000000007d0-0000-00000001",
+        "device_at": 2000,
+        "payload": {
+          "action": "switch",
+          "entries": [
+            {
+              "subject_type": "member",
+              "subject_id": "0192f8c2-0000-7000-8000-0000000000b1",
+              "layer_id": "front"
+            }
+          ]
+        }
+      },
+      {
+        "id": "0192f8c2-0000-7000-8000-000000000003",
+        "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+        "kind": "front.change",
+        "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+        "hlc": "000000000bb8-0000-00000001",
+        "device_at": 3000,
+        "payload": {
+          "action": "switch",
+          "entries": [
+            {
+              "subject_type": "member",
+              "subject_id": "0192f8c2-0000-7000-8000-0000000000b2",
+              "layer_id": "front"
+            }
+          ]
+        }
+      },
+      {
+        "id": "0192f8c2-0000-7000-8000-000000000004",
+        "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+        "kind": "front.change",
+        "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+        "hlc": "000000000fa0-0000-00000001",
+        "device_at": 4000,
+        "payload": {
+          "action": "retract",
+          "target_op_id": "0192f8c2-0000-7000-8000-000000000003"
+        }
+      }
+    ]
+  ],
+  "expect": {}
+}

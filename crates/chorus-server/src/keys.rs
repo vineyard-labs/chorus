@@ -4,7 +4,8 @@
 //! **Server checks use plain fields only** (§4.8, "Server checks use plain fields only"): every
 //! check is core's [`chorus_core::keys::records`] — the access reference asks the same functions —
 //! against [`Sql`], this module's view of what the server has applied and registered. MACs,
-//! signatures and anything that needs a private key are the devices' (§4.11). Each refusal becomes a
+//! signatures and anything that needs a private key are the devices' (§4.11), but for a root's `self`
+//! and `chain`, public statements checked with public keys (§4.8, §8.2, D-508). Each refusal becomes a
 //! `perms::WriteDenial` from a declared site (`perms::refusal_sites!`): shape `KeyShape` (G0),
 //! author `KeyAuthor` (G1), references, `stale_key` and `conflict` `KeyReference`, `KeyStale`,
 //! `KeyConflict` (G5). All stand in a restore replay too.
@@ -66,6 +67,13 @@ impl KeyState for Sql<'_> {
             r.get(0)
         })
     }
+    fn root_sign_public(&self, account: &str, epoch: u32) -> Option<String> {
+        self.one(
+            "SELECT sign_public FROM key_root WHERE account_id = ?1 AND epoch = ?2",
+            params![account, epoch],
+            |r| r.get(0),
+        )
+    }
     fn root_kid(&self, account: &str, kid: &str) -> bool {
         self.one("SELECT 1 FROM key_root WHERE account_id = ?1 AND kid = ?2", params![account, kid], |_| Ok(()))
             .is_some()
@@ -103,12 +111,36 @@ impl KeyState for Sql<'_> {
             |r| Ok(RecoveryView { alg: r.get(0)?, public: r.get(1)? }),
         )
     }
+    fn revoked_since_reset(&self, account: &str, name: &str) -> bool {
+        // the roots from the newest reset up (from 1 when there is none), each `revoked` a JSON array
+        self.one(
+            "SELECT 1 FROM key_root r, json_each(r.revoked) j
+             WHERE r.account_id = ?1 AND j.value = ?2
+               AND r.epoch >= (SELECT coalesce(max(epoch), 1) FROM key_root WHERE account_id = ?1 AND reason = 'reset')
+             LIMIT 1",
+            params![account, name],
+            |_| Ok(()),
+        )
+        .is_some()
+    }
+    fn holds(&self, account: &str, device: &str, epoch: u32) -> bool {
+        self.one(
+            "SELECT 1 FROM key_roster WHERE account_id = ?1 AND to_name = 'device:' || ?2 AND epoch = ?3
+             UNION ALL
+             SELECT 1 FROM key_device WHERE account_id = ?1 AND device_id = ?2 AND epoch = ?3
+             LIMIT 1",
+            params![account, device, epoch],
+            |_| Ok(()),
+        )
+        .is_some()
+    }
 }
 
 /// G0: the record alone (D-504's algorithm fields first), parsed once for [`against`]. `None` for any
 /// other kind.
 pub fn shape(o: &Op) -> Result<Option<Record>, WriteDenial> {
-    records::parse(&o.kind, o.scope.strip_prefix("account:").unwrap_or(""), &o.payload).map_err(WriteDenial::key_record)
+    records::parse_checked(&o.kind, o.scope.strip_prefix("account:").unwrap_or(""), &o.payload)
+        .map_err(WriteDenial::key_record)
 }
 
 /// G1: a device session of the owning account, in its own scope (§4.8). `devices` are the session's
@@ -153,7 +185,7 @@ pub fn admitted_records(conn: &Connection, account: &str) -> anyhow::Result<Vec<
     let after: i64 = after.parse().context("server_meta key_records_after_seq")?;
     let mut st = conn.prepare(&format!(
         "SELECT id, kind FROM op WHERE {} AND seq > ?2 AND kind LIKE 'key.%' AND NOT {} ORDER BY seq",
-        crate::exports::AUTHORED_OPS,
+        crate::access::export::AUTHORED_OPS,
         crate::data_locations::is_purged_sql("op")
     ))?;
     let rows = st.query_map(params![account, after], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;

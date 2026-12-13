@@ -1,0 +1,31 @@
+{
+  "description": "D-527: a stretch in one front inside a longer one in another, given out of order: it ends with the longer one",
+  "fn": "member_state_shown",
+  "args": [
+    {
+      "tags": [
+        "tired"
+      ],
+      "at": 1000000,
+      "clear_on_leave": true
+    },
+    [
+      [
+        1100000,
+        1200000
+      ],
+      [
+        990000,
+        1700000
+      ],
+      [
+        1700001,
+        null
+      ]
+    ]
+  ],
+  "expect": {
+    "left": 1700000,
+    "shown": false
+  }
+}

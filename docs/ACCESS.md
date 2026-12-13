@@ -232,12 +232,13 @@ channel of another space is refused "in another space", as the reference's
 | `ScopeWritable` | standing G1 | `can_write`/`can_access` | `g1_write_standing` |
 | `ServerOnlyFollow` | standing G1 | `follow.request`/`set_prefs` from a device | `g1_write_standing` |
 | `ServerOnlyTally` | standing G1 | a poll tally from a device | `g1_write_standing` |
-| `SealGate` | standing G1 | `accounts::below_gate` in `ingest::accept_op`, first after a suspension's hold (ENCRYPTION §9.1, D-487, D-503) | `g1_seal_gate`, top of `eval_write` |
+| `SealGate` | standing G1 | `accounts::gate_of` (`Gate::Seal`) in `ingest::accept_op`, first after a suspension's hold (ENCRYPTION §9.1, D-487, D-503) | `g1_seal_gate`, top of `eval_write` |
 | `KeyAuthor` | standing G1 | `keys::author` (a key record from the server, a token, or another scope) | `g1_write_standing` `key_author` (core `keys::records::author`) |
 | `ForeignScope` | standing G5 | `ingest::foreign_scope` (raw in a replay) | `check_foreign_scope` |
 | `ForeignSpace` | standing G5 | `perms::foreign_space` via `replay_refusal` (raw in a replay) | `g5_replay_checks` `check_foreign_space` |
 | `ReferPrivate` | standing G5 | `perms::replay_refusal` | `g5_replay_checks` `refer_private` |
 | `KeyReference`, `KeyStale`, `KeyConflict` | standing G5 | `keys::against` (a name not the account's or not live, a record against the registered seal key; `stale_key`; `conflict`) | `g5_keys` (core `keys::records::against` over `World::keys`, folded from the log's admitted key records (`Facts::key_records_after_seq`) and `Facts::devices`) |
+| `LevelGate` | live | `accounts::gate_of` (`Gate::Level`) and `accounts::below_level_may_push` in `ingest::accept_op`, beside `SealGate` (IDENTITY §11.2, D-185, D-528) | `below_level`, `below_level_may_write`, top of `eval_write` |
 | `SubjectMismatch` | live | `op::subject_mismatch` | `g0_write_shape`, `!preserved` |
 | `SelfMember` | live | D-003 self member | `d003_self_member`, `!preserved` |
 | `ForeignItem` | live | `ingest::foreign_item` | `check_foreign_item_owner`, `!preserved` |
@@ -334,7 +335,10 @@ G0 reads the payload and the op's own scope; it never looks at a message or chan
 - The session or token is valid; a token reaches only its scopes, and `own_only` marks every read
   as "own items only, ancestors included" (G3, G4).
 - Writes: `suspended` (D-167); `upgrade_required` below the account's identity level except read
-  marks and the device's own prefs (D-185); `SERVER_DEVICE`-only kinds (`*.poll_tally`,
+  marks and the device's own prefs (D-185), asked right after the `seal1` gate and before any shape
+  check, live only (`LevelGate`). Those exceptions are then judged as any device's are, and a
+  final refusal of one is answered `upgrade_required` too, whichever rule gave it (D-528; a hold
+  stays a hold); `SERVER_DEVICE`-only kinds (`*.poll_tally`,
   `follow.request`, `follow.set_prefs`); the `server` scope only for `is_admin`; the op's scope must
   be writable and accessible to the session (`can_write`, `can_access`).
 - The `seal1` version gate (ENCRYPTION §9.1, D-487, D-503; E2a): a device of a sealed account whose
@@ -538,7 +542,7 @@ stored now**, never by its payload's `channel_id` or `visibility` (r7 Opus 4).
 
 Object-level `can` is not enough where one row names another object. One function,
 `access::redact`, scrubs output rows: a `reply_to` / `forward_of_id` / `reply_to_channel_id` the
-reader may not `fetch` is removed (`messages.rs`, `search_view.rs` today); author cards and avatars
+reader may not `fetch` is removed (`access::redact`: `link_replies`, `CurrentView::card`); author cards and avatars
 for an account with `space.set_sharing.member_names = false` (D-133, `spaces::authors`,
 `author_avatar_visible`); poll voter identities except the reader's own (D-086); pronouns by the
 profile rule (D-147 point 3); on journal rows, `reply_to`/`repost_of` and reaction names (D-154,
@@ -756,14 +760,6 @@ Every name in the right column exists on D3 merge `d859c6f6`:
 | Item visibility, leaf or ancestor | `item::sql`, `item::ok` | `visibility::PUBLIC_MESSAGE_SQL`, `visible_message_sql`, `history_sql`, `history_cutoff`; `CurrentView`'s `audience`, `cutoff` |
 | Read a message, channel, space, attachment, blob | `read::message_sql`, `channel_sql`, `space_sql`, `attachment_sql`, `blob::can_read` | `messages::readable`, `visibility::channel_visible`, `visible_attachment_sql`, `CurrentView::message`/`channel_visible`, `blobs::can_read`, `receipts::eligible_space`, `app/typing::channel` |
 | Does this op reach this reader? | `read::receives` (Rust, per op) and `read::receives_sql` (batched): one rule, two forms | `visibility::op_recipients` with `Chains`, `op_visible_to`, `visible_page`, `visible_digest_in`, `filtered_digest` |
-
-The version gate (ENCRYPTION §9.1, E2a) is **not an access rule**: it is a filter on the reading
-*device*, applied beside the access answer. Today `visibility::Reader { account, gated }` carries it
-and `visibility::receives(conn, reader, op)` = `gate_passes(reader, op)` (no op holding an envelope,
-core `seal::op::holds_envelope`, for a gated reader) and `op_visible_to`; every sync reader (per-op
-delivery, pages, digests, the fan-out and its two memos, the backfill) takes a `Reader`. When
-`read::receives` lands it keeps the account-level answer and the `Reader` keeps the device filter,
-one call per site.
 | Chat closed, kept, who may speak? | `identity::policy(conn, account, channel, now)` (§4.3) | `identity_load::chat_policy`, `chat_policy_after`, `perms::kept_answer`, `private_chat`, `attribution`, `chat_target` |
 | Chain state | `state::of` | `perms::read_only` |
 | May this write be accepted? | `write::judge(conn, session, op, mode, now)` | `perms::write_decision`, `foreign_space`, `special_denied`, `visibility::related_write_allowed`, `channel_accessible`, `message_accessible`, `polls::vote_denied`, `close_denied`, `nudge_denied`, the access parts of `ingest::accept` |
@@ -771,6 +767,14 @@ one call per site.
 | Export contents | `export::set` | the filters in `exports.rs`, `export_job.rs` |
 | Field scrubbing | `redact::row` | `messages::link_replies`, `CurrentView::card`, `spaces::names_hidden`, `author_avatar_visible`, `authors` |
 | Scopes held | `scope::refresh`, the only writer of `space:*` `scope_access` | `project.rs` space access, `perms::refresh_guest` |
+
+The version gate (ENCRYPTION §9.1, E2a) is **not an access rule**: it is a filter on the reading
+*device*, applied beside the access answer. Since the ACCESS-1b merge (2026-12-08) it lives in
+`access::read`: `Reader { account, gated }` carries it and `receives(conn, reader, op)` =
+`gate_passes(reader, op)` (no op holding an envelope, core `seal::op::holds_envelope`, for a gated
+reader) and `op_visible_to`; every sync reader (per-op delivery, pages, digests, the fan-out and its
+two memos, the backfill) takes a `Reader`. The batched `read::receives_sql` form, when it lands,
+keeps the account-level answer and the `Reader` keeps the device filter, one call per site.
 
 **One rule, two forms.** Sync and fan-out need a per-op answer in Rust; digest pages and REST need it
 in SQL. They are one rule written twice inside `access/`, declared so, and pinned by D3's
@@ -830,10 +834,17 @@ G7 goes through one function, `identity::policy(conn, account, channel, now)` (s
      accept_op` or `Db::read()` (`BEGIN DEFERRED`). The LRU keys on `(generation, account_id, config_seq,
      config_op_id, presence_seq, presence_op_id)` and stores `(Config, Presence, Resolution)` with
      `[valid_from, valid_until)`. Each `*_op_id` is a **chained revision id**, `rev = H(prev_rev ‖
-     digest(op as stored))` (`chained_rev`/`stored_op_digest` in `identity_load.rs`), not the op id:
+     digest(op as stored))` (`chained_rev`/`stored_op_digest` in `access/identity.rs`, formerly `identity_load.rs`), not the op id:
      the key names the counter's whole history, so a fill can only ever be reused by the same
-     history. The digest covers the stored row — `id`, `kind`, `v`, `scope`, `entity_id`,
-     `member_id`, `hlc`, `occurred_at`, `device_at` and the canonical payload, not `seq` — because an
+     history. The digest covers every field of the stored row a counter's reader folds — `id`, `kind`,
+     `v`, `scope`, `entity_id`, `member_id`, `hlc`, `occurred_at`, `device_at`, `account_id` (the pref
+     projection keys on it) and the canonical payload — and leaves out, because no such reader folds
+     them (ACCESS-0 r4 N1): `seq` (a rolled-back rowid is reused), `received_at` (readers order by
+     `occurred_at`/`hlc`), `device_id` (a device pref names its device in the payload), `tz_offset_min`,
+     `mono`, `boot_id`, `time_source`, `time_suspect` (clock evidence already folded into
+     `occurred_at`), `seen_seq` (never projected) and `restored` (a replay stores the op as first
+     written); a reader that starts folding another op column must add it to the digest. It is
+     computed once per bump, once for all the spaces a late parent message bumps (N2). It is needed because an
      op id alone does **not** determine a stored row: the server re-stamps `occurred_at` on every
      attempt (`ingest::accept` → `time::correct`, from the receive time and the session's clock
      sample), and a client outbox can resend a queued id with a coalesced payload, so the same id can
@@ -1160,7 +1171,7 @@ points; each row is replaced in 1b by the module function as its reader moves:
 
 | (action, object kind) | Entry point in 1a (D3 merge `d859c6f6`) | In 1b |
 | --- | --- | --- |
-| `receive` | `visibility::op_visible_to` (`pub`, wraps `pub(crate)` `op_recipients`); `visible_digest_in` (`pub`) | `read::receives`, `receives_sql` |
+| `receive` | `crate::access::read::op_visible_to` (`pub`, wraps `pub(crate)` `op_recipients`); `visible_digest_in` (`pub`) | `read::receives`, `receives_sql` |
 | `exist`/`fetch` (channel, message) | `messages::channels`, `list`, `one`, `thread`, `revisions` (`pub`) | `read::channel_sql`, `message_sql` |
 | `exist` (space) | `spaces::list`, `spaces::authors` (`pub`) | `read::space_sql` |
 | `find` | `CurrentView::message`, `channel_visible`, `card` (`pub`); `search::messages` (`pub`) | `read::message_sql(find)` |
@@ -1482,9 +1493,9 @@ shape, which an alias or a wrapper would get past:
 | Pattern | Allowed in |
 | --- | --- |
 | `channel_permission`, `space_permission` in a read; `space_member` with `is_present`/`joined_at`/`role` in a read | `access/`; `project.rs` (writes); `spaces.rs` membership writes; migrations |
-| message `visibility` / `'$.mode'`, `received_at` compared with a join or let-in | `access/item.rs` |
+| message `visibility` / `'$.mode'`, `received_at` compared with a join or let-in; `chat_hidden:` (`find`'s clear-chat cutoff, `CurrentView::cutoff`) | `access/item.rs` |
 | `parent_message_id` walks, `WITH RECURSIVE` over channels | `access/chain.rs`, the reference |
-| `server_chat_policy`, `may_speak`, `Kept::`, `Speakers::`, `chat_exclude:`, `chat_hidden:`, `excluded_on_chain`, `identity_cache` | `access/identity.rs`, `identity_load.rs`, `identity/` (seq writes: `project.rs`; rebuild skip: `backup.rs`) |
+| `server_chat_policy`, `may_speak`, `Kept::`, `Speakers::`, `chat_exclude:`, `excluded_on_chain`, `identity_cache` | `access/identity.rs` (formerly `identity_load.rs`), `access/notify.rs` (a closed chat cancels, a kept chat names its members), `identity/` (seq writes: `project.rs`; rebuild skip: `backup.rs`) |
 | `scope_access` writes | `access/scope.rs` |
 | `restore::allowed`, `subject_mismatch`, `message_subject` | `access/write.rs`, `access/subject.rs`, core |
 | `audience_sql`, `bucket_assignment` in a read | `posts.rs`, `profiles.rs` until slice 4, then `access/journal.rs` |
@@ -1773,7 +1784,7 @@ those the round-2 re-review reopened, which the next table answers: Neon 3 and 4
 | 5 guest who joins space (Q54) | Q54 filed (`NUMBERS.md`, `OPEN_QUESTIONS.md`, §8) with earliest-applicable-floor default inside G4; §4.4 fixed for `J < G` leave case; `reg_q54_guest_joins_keeps_earlier_floor`, `reg_q49_member_before_grant_leaves_loses_pre_grant` (§2.7, §4.4, §6.6, §8, D-454) |
 | 6 load-run gate rows | G3b NOTES figures quoted (319/658 ops/s, 6.3–13.1 ms/op, 55.2 s reconnect p95); load run gated on `1b ≤ 1a + 5%`; §5 tables triggered only when an `access::*` timer blames access (§4.7, D-448) |
 | 7 step budget & shrinking | A.4 rotates every 4 steps (`≈ 50` dry runs/step, step total 80 ms); 1a full read matrix every 3rd step, touched every step; `max_shrink_time = 60_000` ms + `RngSeed::Fixed` pre-shrink seed (§6.1, §6.2, D-450) |
-| 8 three 1a entry points | `visibility::op_visible_to`, `receipts::eligible_space` (or `#[doc(hidden)] pub visibility::channel_visible`), `GET /blobs/{hash}` (§6.1 table) |
+| 8 three 1a entry points | `crate::access::read::op_visible_to`, `receipts::eligible_space` (or `#[doc(hidden)] pub visibility::channel_visible`), `GET /blobs/{hash}` (§6.1 table) |
 | 9 purged root details | purged parent's `channel_id` read from purged op row (`TOMBSTONE_KEYS`, D-463); late-fill cascade covers late thread `channel.create`; pre-D-463 purges (`forbidden` instead of D-271 text) listed in §6.3; `reg_r3_pre_d463_purged_parent_is_forbidden`, `reg_r3_late_thread_create_fills_subtree` (§1.3, §2.8, §4.6, §6.3, §6.6) |
 | 10 wall clock in 3 paths | 1a synthetic clock stays before wall clock (`perms.rs:626,:734`, `activity.rs:485`); 1b threads `now` through `identity::policy`; `reg_r3_policy_uses_passed_now` (§4.1, §4.3, §6.1, §6.6, §7) |
 | 11 precision gaps | 4c includes 4b's `excluded_on_chain`; §2.11 runs G2–G4 on §2.3 targets (not new `message.send`/`channel.create` ids); `refer` in G5 only; D-454 channel `history` scoped to guest floor; all concrete board rows added to `PROGRESS.md` (§2.7, §2.9, §2.10, §2.11, §4.3, §4.4, §6.6, §7, `PROGRESS.md`) |
@@ -1835,7 +1846,7 @@ those the round-2 re-review reopened, which the next table answers: Neon 3 and 4
 | `app/sync.rs` (fan-out, catch-up, `welcome`, `scope`), `visibility.rs`, `digests.rs` | `read::receives` | 1b |
 | `messages.rs`, `api_data.rs`, `api_reads.rs` | `read::message_sql(fetch)`, `channel_sql`, `redact` | 1b |
 | `spaces.rs` (`list`, `accounts_in`, `authors`) | `read::space_sql`, `redact` | 1b |
-| `search.rs`, `search_view.rs` | `read::message_sql(find)`, `redact` | 1b |
+| `search.rs`, `search_view.rs` (moved into `access::read`, stage B) | `read::message_sql(find)`, `redact` | 1b |
 | `blobs.rs` | `blob::can_read` (chat branch `find`; others moved as is) | 1b, 4 |
 | `receipts.rs`, `app/reads.rs`, `app/typing.rs` | `read::channel_sql(live)` | 1b |
 | `activity.rs`, `handover.rs`, `post_alerts.rs` | `notify::may(..., now)`, `notify::payload` | 1b |

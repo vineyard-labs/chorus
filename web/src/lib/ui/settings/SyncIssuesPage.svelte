@@ -8,7 +8,7 @@
   import ConfirmSheet from '../kit/ConfirmSheet.svelte';
   import EmptyState from '../kit/EmptyState.svelte';
   import PageHeader from '../kit/PageHeader.svelte';
-  import { issueText, issueTitle } from '../../sync-issues';
+  import { issueNote, issueText, issueTitle } from '../../sync-issues';
   import { sync, type Projection, type SyncIssue } from '../../sync/client';
   import { blockedBlobs } from '../../sync/persist';
   import { retryUpload } from '../../sync/uploads';
@@ -29,6 +29,7 @@
   });
   const retry = async (hash: string) => {
     await retryUpload(hash, sync.device);
+    sync.flushFiles();
     await load();
   };
   const copy = (issue: SyncIssue) => void navigator.clipboard?.writeText(issueText(issue));
@@ -52,7 +53,7 @@
     <div class="card">
       <div class="head">
         <span class="tile"><Icon name="target" size={20} /></span>
-        <div class="titles"><strong>{issueTitle(issue)}</strong><span>{issue.message}</span></div>
+        <div class="titles"><strong>{issueTitle(issue)}</strong><span>{issue.message}</span>{#if issueNote(issue)}<span>{issueNote(issue)}</span>{/if}</div>
       </div>
       {#if issueText(issue)}<blockquote>{issueText(issue)}</blockquote>{/if}
       <div class="actions">

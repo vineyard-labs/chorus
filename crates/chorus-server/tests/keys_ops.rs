@@ -35,6 +35,21 @@ fn keys() -> (String, String) {
     )
 }
 
+/// Sign a root as its writing device does (D-508: the server verifies `self` and `chain`): both by
+/// the key of the fixture's `root_sign_scalar`, the base root's signing key, which every root here
+/// keeps; `account` is whose statement it is.
+fn sign_for(account: &str, r: &mut Value) {
+    let scalar = chorus_core::seal::enc::unb64_arr::<32>(fixture()["root_sign_scalar"].as_str().unwrap(), "s").unwrap();
+    let key = chorus_core::keys::crypto::pkcs8(&chorus_core::keys::crypto::secret_from_scalar(&scalar).unwrap());
+    chorus_core::keys::records::sign_root(r, account, &key, Some(&key)).unwrap();
+}
+
+/// [`sign_for`] Alpha.
+fn sign(mut r: Value) -> Value {
+    sign_for(A, &mut r);
+    r
+}
+
 fn kid(spki_b64: &str) -> String {
     kid_public(&unb64(spki_b64, "spki").unwrap()).unwrap()
 }
@@ -56,7 +71,7 @@ fn world_on(c: Connection) -> World {
     let (good, good2) = keys();
     for a in [A, B] {
         c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'system', 0)", [a]).unwrap();
-        ingest::grant(&c, a, &format!("account:{a}")).unwrap();
+        chorus_server::access::scope::grant(&c, a, &format!("account:{a}")).unwrap();
     }
     for (id, account, seal, revoked) in [
         ("dev_alpha", A, Some(good.as_str()), None),
@@ -158,7 +173,7 @@ fn next_root(epoch: u32) -> Value {
     r["recovery"] = json!([]);
     r["wraps"] = json!([["device:dev_alpha", "A".repeat(167)]]);
     r["roster"] = json!([["device:dev_alpha", kid(&keys().0)]]);
-    r
+    sign(r)
 }
 
 fn with(mut v: Value, f: impl FnOnce(&mut Value)) -> Value {
@@ -632,6 +647,88 @@ fn the_alg_fixture_answers_at_ingest() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// `base` with each `{path, value}` of a fixture case's `set` applied (`{"$missing": true}` removes).
+fn patched(base: &Value, sets: &Value) -> Value {
+    let mut payload = base.clone();
+    for set in sets.as_array().unwrap() {
+        let path = set["path"].as_array().unwrap();
+        let mut at = &mut payload;
+        for step in &path[..path.len() - 1] {
+            at = match step {
+                Value::String(k) => &mut at[k.as_str()],
+                n => &mut at[n.as_u64().unwrap() as usize],
+            };
+        }
+        let last = path.last().unwrap();
+        if set["value"] == json!({"$missing": true}) {
+            at.as_object_mut().unwrap().remove(last.as_str().unwrap());
+        } else {
+            match last {
+                Value::String(k) => at[k.as_str()] = set["value"].clone(),
+                n => at[n.as_u64().unwrap() as usize] = set["value"].clone(),
+            }
+        }
+    }
+    payload
+}
+
+/// The stage 1 amendments to `key.root`'s checks (`fixtures/keys/root.json`; D-508, D-511, §4.8)
+/// through ingest: the shape cases on a plain account, the "against" cases after the base root and
+/// each `before` root, pushed by the case's device. The fixture's devices are this world's.
+#[test]
+fn the_root_fixture_answers_at_ingest() {
+    let fx: Value = serde_json::from_str(include_str!("../../../fixtures/keys/root.json")).unwrap();
+    assert_eq!(fx["account"], json!(A));
+    let probe = world();
+    for d in fx["devices"].as_array().unwrap() {
+        let (active, seal): (bool, String) = probe
+            .c
+            .query_row(
+                "SELECT revoked_at IS NULL, seal_key FROM device WHERE id = ?1 AND account_id = ?2",
+                params![d["id"].as_str().unwrap(), A],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((json!(active), json!(seal)), (d["active"].clone(), d["seal_key"].clone()), "{}", d["id"]);
+    }
+    let alg = fixture();
+    let base = base("key.root");
+    let mut failures = Vec::new();
+    for case in fx["cases"].as_array().unwrap() {
+        let desc = case["description"].as_str().unwrap();
+        let shape = case["phase"] == "shape";
+        let mut w = if shape { world() } else { sealed() };
+        for b in case["before"].as_array().into_iter().flatten() {
+            let kind = b["kind"].as_str().unwrap_or("key.root");
+            let mut r = patched(&alg["bases"][kind], &b["set"]);
+            if kind == "key.root" {
+                r = sign(r);
+            }
+            assert_eq!(w.push_as(A, b["device"].as_str().unwrap(), kind, r), "ok", "{desc}: a {kind} before it");
+        }
+        let device = case["device"].as_str().unwrap_or("dev_alpha");
+        // signed as its device signs it, but for what `unsigned` names (root.json)
+        let r = patched(&base, &case["set"]);
+        let mut signed = sign(r.clone());
+        for name in case["unsigned"].as_array().into_iter().flatten() {
+            signed[name.as_str().unwrap()] = r[name.as_str().unwrap()].clone();
+        }
+        let got = w.push_as(A, device, "key.root", signed);
+        let expect = case["expect"].as_str().unwrap();
+        if got != expect {
+            failures.push(format!("{desc}: expected {expect}, got {got}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{}",
+        failures.join(
+            "
+"
+        )
+    );
+}
+
 /// The projection (§4.8, §5.2 step 6, §9.1): an applied root seals the account (`sealed_at`, `needs`
 /// = `["seal1"]`), projects its `recovery` entries and marks the account's pending Links expired in
 /// the same transaction (a redeemed one stays redeemed; another account's is untouched); an
@@ -981,12 +1078,12 @@ fn a_restore_replay_brings_back_roots_whose_registrations_were_lost() {
     assert_eq!(w.push_as(A, "dev_beta", "key.device", device("dev_beta")), "ok");
     assert_eq!(w.push("key.device", approved), "ok");
     let root = |epoch: u32, kid_of: &str, names: &[(&str, &str)], revoked: Value| {
-        with(next_root(epoch), |r| {
+        sign(with(next_root(epoch), |r| {
             r["kid"] = json!(format!("{}A", kid_of.repeat(21)));
             r["wraps"] = names.iter().map(|(n, _)| json!([format!("device:{n}"), "A".repeat(167)])).collect();
             r["roster"] = names.iter().map(|(n, k)| json!([format!("device:{n}"), kid(k)])).collect();
             r["revoked"] = revoked;
-        })
+        }))
     };
     // the third device signs `dev_alpha` out, is signed out itself, and the last one goes on
     let two = root(2, "B", &[("dev_beta", &good2), ("dev_new", &good2)], json!(["device:dev_alpha"]));
@@ -1078,13 +1175,14 @@ fn measure_key_checks_on_a_long_history() {
         r["kid"] = json!(chorus_core::seal::enc::b64(&[&epoch.to_be_bytes()[..], &[0; 12]].concat()));
         r["wraps"] = names.iter().map(|n| json!([format!("device:{n}"), "A".repeat(167)])).collect();
         r["roster"] = names.iter().map(|n| json!([format!("device:{n}"), kid(&good2)])).collect();
-        r
+        sign(r)
     };
     w.c.execute_batch("BEGIN").unwrap();
     let rows: Vec<Value> = (1..=epochs + 200).map(root).collect();
     let built = Instant::now();
+    // each root is written by a device of the roster below it (§4.8, D-508)
     for r in &rows[..epochs as usize] {
-        assert_eq!(w.push("key.root", r.clone()), "ok");
+        assert_eq!(w.push_as(A, "dev_r10", "key.root", r.clone()), "ok");
     }
     let built = built.elapsed();
     w.c.execute_batch("COMMIT").unwrap();
@@ -1132,7 +1230,7 @@ fn measure_key_checks_on_a_long_history() {
                 if next < rows.len() {
                     let mut w = w.lock().unwrap();
                     let t = Instant::now();
-                    assert_eq!(w.push("key.root", rows[next].clone()), "ok");
+                    assert_eq!(w.push_as(A, "dev_r10", "key.root", rows[next].clone()), "ok");
                     roots.push(t.elapsed());
                     next += 1;
                 }

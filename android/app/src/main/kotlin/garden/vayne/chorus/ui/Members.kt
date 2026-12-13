@@ -86,6 +86,7 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
     var reordering by rememberSaveable { mutableStateOf(false) }
     var viewing by rememberSaveable { mutableStateOf(false) }
     var importing by rememberSaveable { mutableStateOf(false) }
+    var remapping by rememberSaveable { mutableStateOf(false) }
     var selecting by rememberSaveable { mutableStateOf(false) }
     var picked by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var rolesFor by rememberSaveable { mutableStateOf<String?>(null) }
@@ -162,6 +163,9 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
         .filter { s -> s.folder != null || s.members.isNotEmpty() || settings.folders.isEmpty() }
         else listOf(garden.vayne.chorus.data.MemberSection(null, searched ?: MemberOrdering.ordered(filtered)))
     val shownCount = sections.sumOf { it.members.size }
+    // the status line under each name (IDENTITY §5.9); "Set status" in a row's menu works for any member, fronting or not
+    val statuses = rememberStatusLines(chorus, model)
+    var statusFor by rememberSaveable { mutableStateOf<String?>(null) }
     val list = rememberLazyListState()
     val systemName = model.systemName?.takeIf { it.isNotBlank() }
 
@@ -227,7 +231,7 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
                     Box(Modifier.animateItem(fadeInSpec = if (motion) ChorusMotion.tween(true) else null,
                         placementSpec = if (motion) ChorusMotion.settle() else null,
                         fadeOutSpec = if (motion) ChorusMotion.tween(true, ChorusMotion.Quick) else null)) {
-                    MemberRow(chorus, model, m, layers[m.id],
+                    MemberRow(chorus, model, m, layers[m.id], statuses[m.id], onStatus = { statusFor = m.id },
                         selecting = selecting, picked = m.id in picked, foldered = foldered,
                         onOpen = { if (selecting) picked = if (m.id in picked) picked - m.id else picked + m.id else profile = m.id },
                         onMove = { file(listOf(m.id), it) }, onNewFolder = { newFolderFor = listOf(m.id) },
@@ -272,8 +276,11 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
     if (viewing) MembersViewDrawer(chorus, model, onError = { error = it }, onNewFolder = { newFolderFor = emptyList() },
         onSelect = if (foldered) ({ viewing = false; selecting = true; picked = emptyList() }) else null,
         onReorder = if (counts.all > 1) ({ viewing = false; reordering = true }) else null,
+        onRemap = { viewing = false; remapping = true },
         onImport = { viewing = false; importing = true }) { viewing = false }
+    if (remapping) RemapSheet(chorus, model) { remapping = false }
     if (importing) PkImportSheet(chorus) { importing = false }
+    statusFor?.let { id -> model.subject("member", id)?.let { MemberStatePage(chorus, model, it) { statusFor = null } } ?: run { statusFor = null } }
     rolesFor?.let { id -> model.member(id)?.let { RolesDialog(chorus, model, it) { rolesFor = null } } ?: run { rolesFor = null } }
     groupsFor?.let { id -> model.member(id)?.let { MemberGroupsDrawer(chorus, model, it) { groupsFor = null } } ?: run { groupsFor = null } }
     newFolderFor?.let { ids ->
@@ -359,7 +366,7 @@ internal fun TileRow(tile: @Composable () -> Unit, title: String, subtitle: Stri
 
 @Composable
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
-private fun MemberRow(chorus: Chorus, model: Model, m: Member, layer: String?, selecting: Boolean, picked: Boolean, foldered: Boolean,
+private fun MemberRow(chorus: Chorus, model: Model, m: Member, layer: String?, status: String?, onStatus: () -> Unit, selecting: Boolean, picked: Boolean, foldered: Boolean,
     onOpen: () -> Unit, onMove: (String?) -> Unit, onNewFolder: () -> Unit, onRoles: () -> Unit, onGroups: () -> Unit,
     onSelect: () -> Unit, onRestore: () -> Unit) {
     val p = LocalChorusPalette.current
@@ -379,10 +386,13 @@ private fun MemberRow(chorus: Chorus, model: Model, m: Member, layer: String?, s
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(m.shownName, color = p.ink, fontSize = 16.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
                         overflow = TextOverflow.Ellipsis, style = shadow)
-                    // inside a member who is a subsystem: "in Foxglove" rather than the group's name
+                    StatusLineText(status, fontSize = 13.sp, style = shadow)
+                    LineageMarker(model, m.id, 13.sp, shadow)
+                    // inside a member who is a subsystem: "in Foxglove" rather than the group's name, and
+                    // every one of them when several contain it (D-521): "in Foxglove and Ash"
                     val inside = Subsystems.parts(model, m.id).size.takeIf { Subsystems.groupOf(model, m.id) != null }
-                    val within = model.membership.filter { m.id in it.value }.keys.firstNotNullOfOrNull { id ->
-                        Subsystems.memberOf(model, id)?.takeIf { it.id != m.id }?.let { "in ${it.shownName}" } }
+                    val within = Subsystems.containers(model, m.id).takeIf { it.isNotEmpty() }
+                        ?.let { "in ${Subsystems.nameList(MemberOrdering.ordered(it))}" }
                     // "first only" reads as F4.1's grey "pronouns · role"; "all" keeps the coloured pills (D-100)
                     val role = settings.pills(m.id).takeIf { view.pills == "first" }?.firstOrNull()
                     val sub = listOfNotNull(m.pronouns, role, inside?.let { "$it inside" }, within).joinToString(" · ")
@@ -403,6 +413,7 @@ private fun MemberRow(chorus: Chorus, model: Model, m: Member, layer: String?, s
         MenuDrawer(menu, { menu = false }, m.shownName, m.pronouns, leading = { Avatar(m.glyph, m.color, 40.dp, avatarBlob = m.avatarBlob, ring = false) }) {
             if (m.archived) MenuRow("Restore", R.drawable.ic_history) { menu = false; onRestore() }
             else {
+                MenuRow("Set status", R.drawable.ic_emoji) { menu = false; onStatus() }
                 MenuRow("Groups", R.drawable.ic_users) { menu = false; onGroups() }
                 MenuRow("Roles", R.drawable.ic_members) { menu = false; onRoles() }
                 if (foldered) MenuRow("Select several", R.drawable.ic_check) { menu = false; onSelect() }

@@ -399,7 +399,7 @@ fn with_parts(cfg: &Config, links: &BTreeMap<String, Option<String>>, listed: &[
 fn containment_account() -> impl Strategy<Value = (Config, BTreeMap<String, Option<String>>, Vec<String>, Vec<String>)>
 {
     let membership = proptest::collection::vec(proptest::collection::vec(any::<bool>(), 5), 15);
-    let modes = proptest::collection::vec(0u8..7, 5);
+    let modes = proptest::collection::vec(0u8..8, 5);
     let active = proptest::collection::vec((any::<bool>(), any::<bool>()), 5);
     let listed = proptest::collection::vec(any::<bool>(), 5);
     let fronting = proptest::collection::vec(any::<bool>(), 5);
@@ -466,6 +466,15 @@ fn containment_account() -> impl Strategy<Value = (Config, BTreeMap<String, Opti
                         .member_subsystem
                         .insert(who.into(), (Some(group.clone()), Hlc::new(2, 0, 1), String::new()));
                     expected.insert(who.into(), Some(other.clone()));
+                }
+                7 => {
+                    // D-521: a pref naming the first member's subsystem group, which that member
+                    // may name too: any number of members may contain one group, so both act
+                    let shared = group_name(0, 0);
+                    cfg.prefs
+                        .member_subsystem
+                        .insert(who.into(), (Some(shared.clone()), Hlc::new(1, 0, 1), String::new()));
+                    expected.insert(who.into(), Some(shared));
                 }
                 _ => {
                     // the legacy row and a second ordinary row: exclusivity keeps the first, and

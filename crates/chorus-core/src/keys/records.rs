@@ -3,13 +3,14 @@
 //!
 //! **Server checks use plain fields only** (§4.8): shapes, lengths, references to what the server
 //! has applied, and first-wins epochs. MACs, signatures and anything that needs a private key are
-//! the devices' business (§4.11). One module, so the server (`chorus-server/src/keys.rs`, over SQL)
+//! the devices' business (§4.11), with one exception: a `key.root`'s `self` and `chain`, public
+//! statements the server verifies with public keys (§4.8, §8.2; stage 4 amendment of stage 1, D-508). One module, so the server (`chorus-server/src/keys.rs`, over SQL)
 //! and the access reference (`access::reference`, over its world) ask the same questions and give
 //! the same answers; each answer carries the gate class it belongs to (`ACCESS.md` §2.2):
 //!
 //! - [`shape`]: the record alone (G0, both modes). D-504's ordered check comes first: every
 //!   algorithm field of the record malformed → `bad_request`, then unknown → `unsupported_alg`,
-//!   then each key by its algorithm → `bad_point`.
+//!   then each key by its algorithm → `bad_point`; a root's `self` last.
 //! - [`author`]: who wrote it (G1, both modes): a device session of the owning account, in that
 //!   account's own scope, never the server or a token.
 //! - [`against`]: the record against the account's applied state ([`KeyState`]; G5, both modes):
@@ -20,16 +21,20 @@
 //!
 //! Wrap and signature lengths come from the recipient's or signer's algorithm (§4.9), which is
 //! always `p256`'s 167 and 86 today. `token:` names are refused until E8 (no content token exists);
-//! recovery with friends (`kind: shares`) until E7.
+//! recovery with friends (`kind: shares`) until E7, and with it every `friends` root (D-508, D-511):
+//! its reason is checked as §4.8 states, but before E7 it has no split to make or turn off.
 //!
 //! Pure: no IO, no clock, no randomness.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde_json::{Map, Value};
 
 use super::alg::{Alg, Slot};
 use super::code::kid_public;
+#[cfg(feature = "seal")]
+use super::root::RootRecord;
+use super::root::Signer;
 use crate::hlc::Hlc;
 use crate::seal::enc::unb64;
 use crate::seal::error::Error;
@@ -42,11 +47,32 @@ pub fn is_key_record(kind: &str) -> bool {
     KINDS.contains(&kind)
 }
 
-/// A root's `reason` (§4.8): six values, `code` a new recovery code made on its own (§5.7).
-///
-/// TODO(D-508, pending its two reviews; orchestrator to confirm): add the revoking reason `friends`
-/// (lane E `925f06a3`, §4.8's `key.root` row) as a seventh value, in its own commit.
+/// A root's six plain `reason`s (§4.8), `code` a new recovery code made on its own (§5.7). The
+/// seventh form is [`FRIENDS_PREFIX`] and a tag ([`reason_ok`]).
 pub const REASONS: [&str; 6] = ["setup", "signout", "token", "recovery", "code", "reset"];
+
+/// A `friends` root's reason (stage 4, D-508, D-511; §4.8, §5.8): `friends:` and a 43-character tag of
+/// canonical base64url (32 bytes), the new split's `rid` or, turning recovery with friends off, a
+/// random tag (§4.9 "The split's id").
+pub const FRIENDS_PREFIX: &str = "friends:";
+
+/// The characters of a `friends` root's tag: canonical base64url of 32 bytes (§4.9).
+const FRIENDS_TAG_LEN: usize = 43;
+
+/// Whether `reason` is one of [`REASONS`] or `friends:` and a 43-character tag of canonical base64url
+/// (§4.8, E0e r11): another length, a character outside the alphabet or a last symbol with spare bits
+/// set is no tag.
+pub fn reason_ok(reason: &str) -> bool {
+    match reason.strip_prefix(FRIENDS_PREFIX) {
+        Some(tag) => tag.len() == FRIENDS_TAG_LEN && crate::seal::enc::unb64_arr::<32>(tag, "tag").is_ok(),
+        None => REASONS.contains(&reason),
+    }
+}
+
+/// Whether a root's reason makes it a `friends` root (stage 4, D-508).
+pub fn is_friends(reason: &str) -> bool {
+    reason.starts_with(FRIENDS_PREFIX)
+}
 
 /// The pseudo-device of server-made ops (`SERVER_DEVICE`): never the author of a key record.
 const SERVER_DEVICE: &str = crate::server_auth::SERVER_DEVICE;
@@ -136,6 +162,9 @@ pub trait KeyState {
     fn latest_epoch(&self, account: &str) -> u32;
     /// The signing algorithm of the account's applied root of `epoch`, if applied.
     fn root_sign_alg(&self, account: &str, epoch: u32) -> Option<String>;
+    /// The signing key (`sign_public`, base64url SPKI) of the account's applied root of `epoch`: what
+    /// the next root's `chain` verifies by (§4.8, §8.2).
+    fn root_sign_public(&self, account: &str, epoch: u32) -> Option<String>;
     /// Whether an applied root of the account has this `kid`.
     fn root_kid(&self, account: &str, kid: &str) -> bool;
     /// Whether any applied root of the account names `name` in its roster.
@@ -147,6 +176,12 @@ pub trait KeyState {
     fn key_device(&self, account: &str, device_id: &str) -> bool;
     /// The account's recovery key `rid`, if one was applied.
     fn recovery(&self, account: &str, rid: &str) -> Option<RecoveryView>;
+    /// Whether an applied root of the account since its newest `reset` (that reset included; since
+    /// its setup if it has none) names `name` in its `revoked` (§4.8, D-508).
+    fn revoked_since_reset(&self, account: &str, name: &str) -> bool;
+    /// Whether `device` holds the account's root of `epoch` as the server can tell (§4.8, D-508):
+    /// named in that root's roster, or added under it by an applied `key.device` of that epoch.
+    fn holds(&self, account: &str, device: &str, epoch: u32) -> bool;
 }
 
 // ─── shape (G0) ──────────────────────────────────────────────────────────────
@@ -155,7 +190,21 @@ pub trait KeyState {
 /// account whose scope the record is in: a root's signatures name it (`by`, §4.9). `Ok` for a kind
 /// that is not a key record.
 pub fn shape(kind: &str, account: &str, payload: &Value) -> Checked<()> {
-    parse(kind, account, payload).map(|_| ())
+    parse_checked(kind, account, payload).map(|_| ())
+}
+
+/// [`parse`], then a root's `self` verified by its own `sign_public` (§4.8, stage 4 amendment of stage
+/// 1, E0e r10, r11: a public statement the server checks with a public key, last, once everything it
+/// covers is well formed): what a push is asked (G0). [`parse`] alone is the projection's and the
+/// reference fold's, which replay stored records and never judge them again.
+pub fn parse_checked(kind: &str, account: &str, payload: &Value) -> Checked<Option<Record>> {
+    let record = parse(kind, account, payload)?;
+    if let Some(Record::Root(r)) = &record
+        && !verifies(r, account, Signer::SelfKey, &r.sign_public, &r.self_sig)
+    {
+        return Err(Refusal::bad("key.root: self does not verify by the record's sign_public"));
+    }
+    Ok(record)
 }
 
 /// A name a root or wrap addresses (§4.2).
@@ -207,8 +256,10 @@ pub struct Root {
     pub sign_public: String,
     pub reason: String,
     pub at: String,
-    /// `chain.e`/`chain.s`, when the root has a root below it.
+    /// `chain.s`, when the root has a root below it (`chain.e` is that root's epoch).
     pub chain: Option<String>,
+    /// `self.s`, by the root's own signing key.
+    pub self_sig: String,
     pub wraps: Vec<(String, Name, String)>,
     pub roster: Vec<(String, String)>,
     pub revoked: Vec<(String, Name)>,
@@ -399,8 +450,15 @@ fn root(o: &Map<String, Value>, account: &str) -> Checked<Root> {
     wrapped(K, "exchange_private", text(K, o, "exchange_private")?, exchange_alg.pkcs8_min())?;
     wrapped(K, "sign_private", text(K, o, "sign_private")?, sign_alg.pkcs8_min())?;
     let reason = text(K, o, "reason")?;
-    if !REASONS.contains(&reason) {
-        return Err(Refusal::bad(format!("key.root: reason must be one of {}", REASONS.join(", "))));
+    if !reason_ok(reason) {
+        return Err(Refusal::bad(format!(
+            "key.root: reason must be one of {} or {FRIENDS_PREFIX} and 43 characters of base64url",
+            REASONS.join(", ")
+        )));
+    }
+    // §4.8 (E0e r9): the account's first root is its setup, and only the first
+    if (reason == "setup") != (epoch == 1) {
+        return Err(Refusal::bad("key.root: reason is setup at epoch 1 and only there"));
     }
     let at = text(K, o, "at")?;
     if at.parse::<Hlc>().is_err() {
@@ -472,7 +530,10 @@ fn root(o: &Map<String, Value>, account: &str) -> Checked<Root> {
         recovery.push(r);
     }
     ascending(K, "recovery", recovery.iter().map(|r| r.rid.as_str()))?;
-    Ok(Root {
+    if is_friends(reason) {
+        friends_shape(&revoked, &recovery)?;
+    }
+    let root = Root {
         epoch,
         kid: kid.into(),
         p: p.into(),
@@ -483,11 +544,99 @@ fn root(o: &Map<String, Value>, account: &str) -> Checked<Root> {
         reason: reason.into(),
         at: at.into(),
         chain,
+        self_sig: own,
         wraps: wrap_names,
         roster,
         revoked,
         recovery,
-    })
+    };
+    Ok(root)
+}
+
+/// Whether `sig` is the root's `self` or `chain` (`signer`) by `signing_spki` (base64url SPKI), over
+/// the root fields of §4.9 in `account`'s frame. These two signatures are the only ones the server
+/// verifies (§8.2): public statements, checked with public keys. A record whose keys or signature do
+/// not even parse does not verify.
+#[cfg(feature = "seal")]
+fn verifies(r: &Root, account: &str, signer: Signer, signing_spki: &str, sig: &str) -> bool {
+    let (Ok(x), Ok(g)) = (unb64(&r.exchange_public, "exchange_public"), unb64(&r.sign_public, "sign_public")) else {
+        return false;
+    };
+    let record = RootRecord {
+        account,
+        epoch: r.epoch,
+        kid: &r.kid,
+        p: &r.p,
+        exchange_spki: &x,
+        sign_spki: &g,
+        reason: &r.reason,
+        at: &r.at,
+    };
+    record.sig_verifies(signer, signing_spki, sig).unwrap_or(false)
+}
+
+/// Without the ciphers no signature can be checked, as no point is (`Alg::parse_key`): core's default
+/// build frames records only. The server always builds with `seal`.
+#[cfg(not(feature = "seal"))]
+fn verifies(_: &Root, _: &str, _: Signer, _: &str, _: &str) -> bool {
+    true
+}
+
+/// Sign a root payload as its writing device does (§4.9): `self` by `own`, the PKCS#8 of the root's
+/// signing key (whose public half is the payload's `sign_public`), and, when the payload's `chain` is
+/// set, `chain` by `below`, the root below's. For tests and tools that build records; a device signs
+/// with its platform's own code.
+#[cfg(feature = "seal")]
+pub fn sign_root(payload: &mut Value, account: &str, own: &[u8], below: Option<&[u8]>) -> Result<(), Error> {
+    let field = |k: &str| {
+        payload
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| Error::BadInput(format!("the root payload has no text {k}")))
+    };
+    let epoch = payload
+        .get("epoch")
+        .and_then(Value::as_u64)
+        .and_then(|e| u32::try_from(e).ok())
+        .ok_or_else(|| Error::BadInput("epoch".into()))?;
+    let (kid, p, reason, at) = (field("kid")?, field("p")?, field("reason")?, field("at")?);
+    let x = unb64(&field("exchange_public")?, "exchange_public")?;
+    let g = unb64(&field("sign_public")?, "sign_public")?;
+    let record =
+        RootRecord { account, epoch, kid: &kid, p: &p, exchange_spki: &x, sign_spki: &g, reason: &reason, at: &at };
+    let signed = |signer: Signer, key: &[u8]| -> Result<Value, Error> {
+        Ok(serde_json::json!({"by": account, "e": signer.epoch(epoch)?, "s": record.sign(signer, key)?}))
+    };
+    let own_sig = signed(Signer::SelfKey, own)?;
+    let chain = match (payload.get("chain").is_some_and(|c| !c.is_null()), below) {
+        (true, Some(key)) => Some(signed(Signer::Previous, key)?),
+        (true, None) => return Err(Error::BadInput("a root with a chain needs the key of the root below".into())),
+        (false, _) => None,
+    };
+    payload["self"] = own_sig;
+    if let Some(chain) = chain {
+        payload["chain"] = chain;
+    }
+    Ok(())
+}
+
+/// A `friends` root alone (§4.8, D-508, D-511): its `revoked` names the previous root's split, if
+/// there is one, and nothing else (no device, token or code key); its `recovery` holds a new split
+/// and no `kind: code` entry; with no new split it must have one to revoke. A split (`kind: shares`)
+/// is refused until E7 ([`recovery`]), so here a `friends` root can only turn a split off, and
+/// [`root_against`] finds none to turn off: no `friends` root applies before E7.
+fn friends_shape(revoked: &[(String, Name)], recovery: &[Recovery]) -> Checked<()> {
+    if let Some((name, _)) = revoked.iter().find(|(_, n)| !matches!(n, Name::Recovery(_))) {
+        return Err(Refusal::bad(format!("key.root: a friends root revokes only the previous split, not {name}")));
+    }
+    if !recovery.is_empty() {
+        return Err(Refusal::bad("key.root: a friends root carries no recovery code"));
+    }
+    if revoked.is_empty() {
+        return Err(Refusal::bad("key.root: a friends root makes a new split or turns the current one off"));
+    }
+    Ok(())
 }
 
 /// A JSON array of `[text, text]` pairs.
@@ -638,7 +787,7 @@ pub struct Push<'a> {
     pub replay: bool,
 }
 
-/// [`parse`], then [`record_against`].
+/// [`parse`], then [`record_against`] (the caller asked [`shape`] first).
 pub fn against(kind: &str, payload: &Value, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
     match parse(kind, push.account, payload)? {
         Some(record) => record_against(&record, push, state),
@@ -706,10 +855,6 @@ fn wrap_len_ok(what: &str, c: &str, alg: Option<Alg>) -> Checked<()> {
 
 fn root_against(r: &Root, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
     let account = push.account;
-    // TODO(D-508, pending its two reviews; orchestrator to confirm): a root other than `setup` or
-    // `reset` whose author device is revoked or does not hold the root below is refused `conflict`
-    // (lane E `925f06a3`, §4.8). It needs the writing device here and a `KeyState` question "does this
-    // device hold root e − 1" (in its roster or added under it); its own commit, server and reference.
     let latest = state.latest_epoch(account);
     if u64::from(r.epoch) != u64::from(latest) + 1 {
         return Err(Refusal::new(
@@ -718,11 +863,22 @@ fn root_against(r: &Root, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
             format!("epoch {} is not the next root of the account (first wins)", r.epoch),
         ));
     }
+    root_author(r, push, state)?;
     if let Some(s) = &r.chain {
         let alg = state.root_sign_alg(account, r.epoch - 1).and_then(|a| Alg::named(&a).ok()).unwrap_or(Alg::P256);
         if s.len() != alg.sig_len() || unb64(s, "s").is_err() {
             // its signer is the root below, so this is a check against state (G5), not shape
             return Err(Refusal::mismatch(format!("key.root: chain.s must be {} characters", alg.sig_len())));
+        }
+        // §4.8 (stage 4 amendment of stage 1, E0e r10, r11): the root below's signing key authorized
+        // this root's public statement. It shows nothing about the pushing device, nor that the MAC,
+        // roster, wraps or recovery are right: those are outside both signatures, and the devices'.
+        let below = state.root_sign_public(account, r.epoch - 1);
+        if !below.is_some_and(|g| verifies(r, account, Signer::Previous, &g, s)) {
+            return Err(Refusal::mismatch(format!(
+                "key.root: chain does not verify by the signing key of the root of epoch {}",
+                r.epoch - 1
+            )));
         }
     }
     let own: BTreeMap<&str, &Recovery> = r.recovery.iter().map(|e| (e.rid.as_str(), e)).collect();
@@ -771,11 +927,42 @@ fn root_against(r: &Root, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
         if !known {
             return Err(Refusal::forbidden(format!("revoked names {name}, which is not the account's")));
         }
+        // §4.8 (D-508): a friends root revokes only the previous root's split. Every recovery key the
+        // server holds before E7 is a code key (`key_recovery.kind`), so none is a split to turn off.
+        if is_friends(&r.reason) && matches!(parsed, Name::Recovery(_)) {
+            return Err(Refusal::mismatch(format!(
+                "a friends root revokes only a split, and {name} is a recovery code"
+            )));
+        }
     }
     for e in &r.recovery {
         if state.recovery(account, &e.rid).is_some() {
             return Err(Refusal::new(Class::Conflict, "conflict", format!("recovery:{} is already used", e.rid)));
         }
+    }
+    Ok(())
+}
+
+/// Who may write a root (§4.8, stage 4 amendment of stage 1, D-508, E0e r9): the pushing device is
+/// active and named in no applied root's `revoked` since the newest reset (that reset's own
+/// included), and, other than at `setup` and `reset`, holds the root below. Else `conflict`: from the
+/// moment a root that revokes a device applies, before its session ends (D-307), that device writes
+/// no root, a reset included. A restore replay asks the log's part as ever (revocations, rosters,
+/// `key.device`s) and takes the device's registration on the record's word ([`Push::replay`]).
+fn root_author(r: &Root, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
+    let refused = |why: &str| Refusal::new(Class::Conflict, "conflict", format!("device:{} {why}", push.device));
+    let active =
+        state.device(push.device).map_or(push.replay, |d| d.account == push.account && (d.active || push.replay));
+    if !active {
+        return Err(refused("is not an active device of the account, so it writes no root"));
+    }
+    let name = format!("device:{}", push.device);
+    if state.revoked_since_reset(push.account, &name) {
+        return Err(refused("was revoked by a root since the newest reset, so it writes no root"));
+    }
+    // `chain` is set exactly when the root has a root below: neither at setup nor at a reset
+    if r.chain.is_some() && !state.holds(push.account, push.device, r.epoch - 1) {
+        return Err(refused(&format!("does not hold the root of epoch {}", r.epoch - 1)));
     }
     Ok(())
 }
@@ -838,12 +1025,16 @@ fn device_against(d: &DeviceRecord, push: Push<'_>, state: &dyn KeyState) -> Che
 
 // ─── an in-memory state ──────────────────────────────────────────────────────
 
-/// An applied root as [`KeyBook`] keeps it: its kid, its signing algorithm and its roster's names.
+/// An applied root as [`KeyBook`] keeps it: its kid, its signing algorithm, its reason and the names
+/// of its roster and its `revoked`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BookRoot {
     pub kid: String,
     pub sign_alg: String,
+    pub sign_public: String,
+    pub reason: String,
     pub roster: BTreeSet<String>,
+    pub revoked: BTreeSet<String>,
 }
 
 /// [`KeyState`] folded from key ops in server order, plus the devices the server registered: the
@@ -858,8 +1049,8 @@ pub struct BookRoot {
 pub struct KeyBook {
     /// account → epoch → its applied root
     pub roots: BTreeMap<String, BTreeMap<u32, BookRoot>>,
-    /// (account, device id)
-    pub key_devices: BTreeSet<(String, String)>,
+    /// (account, device id) → the epoch of its newest `key.device` (a later epoch replaces it)
+    pub key_devices: BTreeMap<(String, String), u32>,
     /// (account, rid) → view
     pub recoveries: BTreeMap<(String, String), RecoveryView>,
     /// device id → view
@@ -877,10 +1068,16 @@ impl KeyBook {
                     return;
                 }
                 let names = r.wraps.iter().map(|(to, _, _)| to.clone()).collect();
-                self.roots
-                    .entry(account.into())
-                    .or_default()
-                    .insert(r.epoch, BookRoot { kid: r.kid, sign_alg: r.sign_alg.name().into(), roster: names });
+                let revoked = r.revoked.iter().map(|(n, _)| n.clone()).collect();
+                let root = BookRoot {
+                    kid: r.kid,
+                    sign_alg: r.sign_alg.name().into(),
+                    sign_public: r.sign_public,
+                    reason: r.reason,
+                    roster: names,
+                    revoked,
+                };
+                self.roots.entry(account.into()).or_default().insert(r.epoch, root);
                 for e in r.recovery {
                     self.recoveries
                         .entry((account.into(), e.rid))
@@ -890,7 +1087,8 @@ impl KeyBook {
             Record::Wrap(_) => {}
             Record::Device(d) => {
                 if self.root_sign_alg(account, d.epoch).is_some() {
-                    self.key_devices.insert((account.into(), d.device_id));
+                    let epoch = self.key_devices.entry((account.into(), d.device_id)).or_insert(d.epoch);
+                    *epoch = (*epoch).max(d.epoch);
                 }
             }
             Record::Recovery(r) => {
@@ -916,6 +1114,9 @@ impl KeyState for KeyBook {
     fn root_sign_alg(&self, account: &str, epoch: u32) -> Option<String> {
         self.roots.get(account)?.get(&epoch).map(|r| r.sign_alg.clone())
     }
+    fn root_sign_public(&self, account: &str, epoch: u32) -> Option<String> {
+        self.roots.get(account)?.get(&epoch).map(|r| r.sign_public.clone())
+    }
     fn root_kid(&self, account: &str, kid: &str) -> bool {
         self.roots.get(account).is_some_and(|r| r.values().any(|root| root.kid == kid))
     }
@@ -926,10 +1127,24 @@ impl KeyState for KeyBook {
         self.devices.get(device_id).cloned()
     }
     fn key_device(&self, account: &str, device_id: &str) -> bool {
-        self.key_devices.contains(&(account.to_string(), device_id.to_string()))
+        self.key_devices.contains_key(&(account.to_string(), device_id.to_string()))
     }
     fn recovery(&self, account: &str, rid: &str) -> Option<RecoveryView> {
         self.recoveries.get(&(account.to_string(), rid.to_string())).cloned()
+    }
+    fn revoked_since_reset(&self, account: &str, name: &str) -> bool {
+        let Some(roots) = self.roots.get(account) else { return false };
+        let newest_reset =
+            roots.iter().rev().find(|(_, r)| r.reason == super::root::RESET_REASON).map_or(1, |(e, _)| *e);
+        roots.range(newest_reset..).any(|(_, r)| r.revoked.contains(name))
+    }
+    fn holds(&self, account: &str, device: &str, epoch: u32) -> bool {
+        let in_roster = self
+            .roots
+            .get(account)
+            .and_then(|r| r.get(&epoch))
+            .is_some_and(|r| r.roster.contains(&format!("device:{device}")));
+        in_roster || self.key_devices.get(&(account.to_string(), device.to_string())) == Some(&epoch)
     }
 }
 
@@ -1019,6 +1234,196 @@ mod tests {
         assert!(ran > 50, "the fixture ran ({ran} cases)");
     }
 
+    fn root_fixture() -> Value {
+        serde_json::from_str(include_str!("../../../../fixtures/keys/root.json")).unwrap()
+    }
+
+    /// `root.json`'s world: its devices registered and alg.json's base root applied.
+    fn root_book(fx: &Value, alg: &Value) -> KeyBook {
+        let mut book = KeyBook::default();
+        for d in fx["devices"].as_array().unwrap() {
+            book.devices.insert(
+                d["id"].as_str().unwrap().into(),
+                DeviceView {
+                    account: ACCOUNT.into(),
+                    active: d["active"].as_bool().unwrap(),
+                    seal: Some((d["seal_alg"].as_str().unwrap().into(), d["seal_key"].as_str().unwrap().into())),
+                },
+            );
+        }
+        book.apply(ACCOUNT, "key.root", &alg["bases"]["key.root"]);
+        book
+    }
+
+    /// `fixtures/keys/root.json` (D-508, D-511; §4.8, §11.2): the stage 1 amendments to `key.root`'s
+    /// server checks answer as written, every `before` root accepted and applied first.
+    #[test]
+    fn the_root_fixture_answers_as_written() {
+        let (fx, alg) = (root_fixture(), fixture());
+        assert_eq!(fx["account"], alg["account"]);
+        let base = &alg["bases"]["key.root"];
+        let mut ran = 0;
+        for case in fx["cases"].as_array().unwrap() {
+            let desc = case["description"].as_str().unwrap();
+            if !cfg!(feature = "seal") && case.get("unsigned").is_some() {
+                continue; // without the ciphers no signature is checked
+            }
+            let mut book = root_book(&fx, &alg);
+            for b in case["before"].as_array().into_iter().flatten() {
+                let kind = b["kind"].as_str().unwrap_or("key.root");
+                let mut r = with(&alg["bases"][kind], &b["set"]);
+                if kind == "key.root" {
+                    signed(&mut r, &alg, &json!([]));
+                }
+                let device = b["device"].as_str().unwrap();
+                let got = answer(shape(kind, ACCOUNT, &r).and_then(|()| against(kind, &r, live(device), &book)));
+                assert_eq!(got, "ok", "{desc}: a {kind} before it");
+                book.apply(ACCOUNT, kind, &r);
+            }
+            let mut r = with(base, &case["set"]);
+            signed(&mut r, &alg, &case["unsigned"]);
+            let got = match case["phase"].as_str().unwrap() {
+                "shape" => answer(shape("key.root", ACCOUNT, &r)),
+                _ => {
+                    let device = case["device"].as_str().unwrap();
+                    answer(shape("key.root", ACCOUNT, &r).and_then(|()| against("key.root", &r, live(device), &book)))
+                }
+            };
+            assert_eq!(got, case["expect"].as_str().unwrap(), "{desc}");
+            ran += 1;
+        }
+        assert!(ran >= 29, "the fixture ran ({ran} cases)");
+    }
+
+    /// §4.8, §8.2 (D-508, E0e r10, r11): the server verifies a root's `self` by its own `sign_public`
+    /// and its `chain` by the applied root below's, with real keys that differ from epoch to epoch: a
+    /// chain by the new root's own key, or a self by the key below, is refused. The projection's parse
+    /// never judges a stored record again, so it reads a root whose `self` does not verify.
+    #[cfg(feature = "seal")]
+    #[test]
+    fn the_server_verifies_self_and_chain_with_public_keys() {
+        use super::super::crypto;
+        use crate::seal::enc::b64;
+        let (fx, alg) = (root_fixture(), fixture());
+        let key = |n: u8| crypto::secret_from_scalar(&[n; 32]).unwrap();
+        let (g1, g2) = (key(31), key(32));
+        let (p1, p2) = (crypto::pkcs8(&g1), crypto::pkcs8(&g2));
+        let mut setup = alg["bases"]["key.root"].clone();
+        setup["sign_public"] = json!(b64(&crypto::spki(&g1.public_key())));
+        sign_root(&mut setup, ACCOUNT, &p1, None).unwrap();
+        let mut book = root_book(&fx, &alg);
+        book.roots.clear();
+        book.recoveries.clear();
+        assert_eq!(answer(shape("key.root", ACCOUNT, &setup)), "ok");
+        book.apply(ACCOUNT, "key.root", &setup);
+        assert!(book.sealed(ACCOUNT));
+        let mut next = setup.clone();
+        next["epoch"] = json!(2);
+        next["reason"] = json!("signout");
+        next["prev"] = json!("A".repeat(80));
+        next["chain"] = json!({"by": ACCOUNT, "e": 1, "s": ""});
+        next["recovery"] = json!([]);
+        next["wraps"] = json!([["device:dev_alpha", "A".repeat(167)]]);
+        next["roster"] = json!([["device:dev_alpha", alg["bases"]["key.root"]["roster"][0][1]]]);
+        next["sign_public"] = json!(b64(&crypto::spki(&g2.public_key())));
+        let judged = |own: &[u8], below: &[u8]| {
+            let mut r = next.clone();
+            sign_root(&mut r, ACCOUNT, own, Some(below)).unwrap();
+            let code = shape("key.root", ACCOUNT, &r)
+                .and_then(|()| against("key.root", &r, live("dev_alpha"), &book))
+                .map_err(|e| (e.class, e.code));
+            (code, r)
+        };
+        assert_eq!(judged(&p2, &p1).0, Ok(()), "self by its own key, chain by the root below's");
+        assert_eq!(judged(&p2, &p2).0, Err((Class::Reference, "bad_request")), "a chain by its own new key");
+        let (code, by_below) = judged(&p1, &p1);
+        assert_eq!(code, Err((Class::Shape, "bad_request")), "a self by the key below");
+        assert!(matches!(parse("key.root", ACCOUNT, &by_below), Ok(Some(Record::Root(_)))), "the projection reads it");
+    }
+
+    /// A root signed as its writing device signs it (`root.json`): `self` and, when set, `chain` by the
+    /// key of alg.json's `root_sign_scalar`, but for the signatures `unsigned` names. Without the
+    /// ciphers nothing is signed (nor checked).
+    fn signed(r: &mut Value, alg: &Value, unsigned: &Value) {
+        #[cfg(feature = "seal")]
+        {
+            let scalar = crate::seal::enc::unb64_arr::<32>(alg["root_sign_scalar"].as_str().unwrap(), "s").unwrap();
+            let key = super::super::crypto::pkcs8(&super::super::crypto::secret_from_scalar(&scalar).unwrap());
+            let kept = r.clone();
+            sign_root(r, ACCOUNT, &key, Some(&key)).unwrap();
+            for name in unsigned.as_array().into_iter().flatten() {
+                let name = name.as_str().unwrap();
+                r[name] = kept[name].clone();
+            }
+        }
+        #[cfg(not(feature = "seal"))]
+        let _ = (r, alg, unsigned);
+    }
+
+    /// §4.8 (D-508, E0e r9): the writing device must be an active device of the account. Live, one
+    /// signed out or unknown is `conflict`; a restore replay takes an unknown or signed-out device on the
+    /// record's word (`Push::replay`) but still refuses another account's, and asks the log's part
+    /// (rosters, revocations) as ever.
+    #[test]
+    fn a_root_is_written_by_an_active_device_that_holds_the_root_below() {
+        let (fx, alg) = (root_fixture(), fixture());
+        let mut book = root_book(&fx, &alg);
+        let mut rotation = alg["bases"]["key.root"].clone();
+        rotation["epoch"] = json!(2);
+        rotation["reason"] = json!("signout");
+        rotation["prev"] = json!("A".repeat(80));
+        rotation["chain"] = json!({"by": ACCOUNT, "e": 1, "s": "A".repeat(86)});
+        rotation["self"]["e"] = json!(2);
+        rotation["recovery"] = json!([]);
+        rotation["wraps"] = json!([["device:dev_alpha", "A".repeat(167)]]);
+        rotation["roster"] = json!([["device:dev_alpha", alg["bases"]["key.root"]["roster"][0][1]]]);
+        signed(&mut rotation, &alg, &json!([]));
+        fn push(device: &str, replay: bool) -> Push<'_> {
+            Push { account: ACCOUNT, device, replay }
+        }
+        let refused =
+            |book: &KeyBook, p: Push<'_>| against("key.root", &rotation, p, book).err().map(|e| (e.class, e.code));
+        let conflict = Some((Class::Conflict, "conflict"));
+        assert_eq!(refused(&book, push("dev_alpha", false)), None);
+        for replay in [false, true] {
+            assert_eq!(refused(&book, push("dev_beta", replay)), conflict, "not in the roster of epoch 1");
+        }
+        book.devices.get_mut("dev_alpha").unwrap().active = false;
+        assert_eq!(refused(&book, push("dev_alpha", false)), conflict, "signed out");
+        assert_eq!(refused(&book, push("dev_alpha", true)), None, "a replay: signed out since");
+        book.devices.remove("dev_alpha");
+        assert_eq!(refused(&book, push("dev_alpha", false)), conflict, "unknown");
+        assert_eq!(refused(&book, push("dev_alpha", true)), None, "a replay: a registration the restore lost");
+        book.devices.insert("dev_alpha".into(), DeviceView { account: "another".into(), active: true, seal: None });
+        assert_eq!(refused(&book, push("dev_alpha", true)), conflict, "another account's device");
+    }
+
+    /// §4.8 (E0e r11): a `friends` root's tag is 43 characters of canonical base64url, and the six plain
+    /// reasons are exact.
+    #[test]
+    fn reasons_are_the_six_or_friends_and_a_tag() {
+        let tag = format!("{}A", "Ff".repeat(21));
+        for ok in ["setup", "signout", "token", "recovery", "code", "reset"] {
+            assert!(reason_ok(ok), "{ok}");
+        }
+        assert!(reason_ok(&format!("friends:{tag}")));
+        assert!(reason_ok(&format!("friends:{}", crate::seal::enc::b64(&[0xff; 32]))), "any 32 bytes");
+        for bad in [
+            String::new(),
+            "friends".into(),
+            "friends:".into(),
+            format!("friends:{}", &tag[..42]),
+            format!("friends:{tag}A"),
+            format!("friends:{}B", &tag[..42]),
+            format!("friends:={}", &tag[1..]),
+            format!("friends: {}", &tag[1..]),
+            format!("FRIENDS:{tag}"),
+            "Setup".into(),
+        ] {
+            assert!(!reason_ok(&bad), "{bad:?}");
+        }
+    }
+
     /// §4.9 "Where it is bound": the algorithm field is in no statement. A root parsed with its
     /// fields present builds E1's root-fields vector byte for byte.
     #[test]
@@ -1104,6 +1509,7 @@ mod tests {
                 r["prev"] = json!("A".repeat(80));
                 r["chain"] = json!({"by": ACCOUNT, "e": epoch - 1, "s": "A".repeat(86)});
             }
+            signed(&mut r, &fx, &json!([]));
             r
         };
         for (name, root, other) in [
@@ -1266,6 +1672,7 @@ mod tests {
         short["chain"] = json!({"by": ACCOUNT, "e": 1, "s": "A".repeat(80)});
         short["self"]["e"] = json!(2);
         short["recovery"] = json!([]);
+        signed(&mut short, &fx, &json!(["chain"]));
         assert_eq!(answer(shape("key.root", ACCOUNT, &short)), "ok");
         assert_eq!(refused(against("key.root", &short, live(device), &book)), Some((Class::Reference, "bad_request")));
         // a recovery record under an epoch with no applied root

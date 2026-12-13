@@ -1,0 +1,4013 @@
+{
+  "description": "Stage 1 amendments to key.root's server checks (D-508, D-511; ENCRYPTION §4.8 key.root row, §11.2 vectors; E0e r9 to r12). Each record is fixtures/keys/alg.json's base key.root with `set` applied (as alg.json: a path and a value, {\"$missing\": true} removing the field). `phase` \"shape\": the record alone (chorus_core::keys::records::shape). \"against\": pushed into `account`'s scope by `device` to a server holding alg.json's base root (epoch 1, roster dev_alpha and recovery:r1) and the `devices` below, after each of `before` (built the same way from the base of its `kind`, key.root unless named, pushed by its own `device`, each accepted). Every key.root (a case's and each `before` one) is signed after `set`, as its writing device does (§4.9): `self` with its own signing key and, when `chain` is set, `chain` with the root below's; every root here keeps alg.json's base `sign_public`, so both are by the key of alg.json's `root_sign_scalar`. A signature named in `unsigned` is left as `set` leaves it (ECDSA signatures are never compared, only verified). `expect` is the wire code. A `friends` root's tag is 43 characters of canonical base64url; before E7 no split exists, so no friends root applies.",
+  "account": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+  "devices": [
+    {
+      "id": "dev_alpha",
+      "active": true,
+      "seal_alg": "p256",
+      "seal_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q"
+    },
+    {
+      "id": "dev_beta",
+      "active": true,
+      "seal_alg": "p256",
+      "seal_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q"
+    }
+  ],
+  "cases": [
+    {
+      "description": "the base setup root is accepted",
+      "phase": "shape",
+      "set": [],
+      "expect": "ok"
+    },
+    {
+      "description": "a sign-out at epoch 2 by a device in the roster of the root below is accepted",
+      "phase": "against",
+      "device": "dev_alpha",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "description": "reason: an unknown reason",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "rotate"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "reason: friends with no tag",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "friends"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "reason: friends with an empty tag",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "friends:"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "reason: a 42-character tag",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "friends:FfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFf"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "reason: a 44-character tag",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "friends:FfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfAA"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "reason: a tag with a character outside base64url",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "friends:+fFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfA"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "reason: a tag whose last symbol has spare bits set (not canonical)",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "friends:FfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfB"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "reason: Friends capitalised",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "Friends:FfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfA"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "reason: a reason with a trailing space",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout "
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "reason: setup above epoch 1",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "setup"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "reason: a sign-out at epoch 1",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "reason: a reset at epoch 1",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "reset"
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "a friends root with a well-formed tag, no new split and none to revoke",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "friends:FfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfA"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "a friends root revoking a device",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "friends:FfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfA"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": [
+            "device:dev_beta"
+          ]
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "a friends root carrying a recovery code",
+      "phase": "shape",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "friends:FfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfA"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": [
+            {
+              "rid": "r9",
+              "kind": "code",
+              "alg": "p256",
+              "public": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q",
+              "private": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw",
+              "epoch": 2,
+              "mac": "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg"
+            }
+          ]
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ],
+            [
+              "recovery:r9",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ],
+            [
+              "recovery:r9",
+              "3AzmM9vMkT2vr6S4msRNjA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": [
+            "recovery:r1"
+          ]
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "a friends root turning off a split that is a recovery code (no split before E7)",
+      "phase": "against",
+      "device": "dev_alpha",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "friends:FfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfFfA"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": [
+            "recovery:r1"
+          ]
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "author: a sign-out at epoch 2 by dev_beta, in no roster and with no key.device",
+      "phase": "against",
+      "device": "dev_beta",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "conflict"
+    },
+    {
+      "description": "author: a reset at epoch 2 by dev_beta (a reset needs no root below)",
+      "phase": "against",
+      "device": "dev_beta",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "reset"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "description": "author: a sign-out at epoch 2 by dev_beta once its key.device under epoch 1 is applied",
+      "phase": "against",
+      "before": [
+        {
+          "kind": "key.device",
+          "device": "dev_beta",
+          "set": [
+            {
+              "path": [
+                "device_id"
+              ],
+              "value": "dev_beta"
+            },
+            {
+              "path": [
+                "seal_public"
+              ],
+              "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q"
+            }
+          ]
+        }
+      ],
+      "device": "dev_beta",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "description": "author: a sign-out at epoch 3 by dev_beta, named in the roster of epoch 2",
+      "phase": "against",
+      "before": [
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "signout"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "DDDDDDDDDDDDDDDDDDDDDA"
+            },
+            {
+              "path": [
+                "prev"
+              ],
+              "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            },
+            {
+              "path": [
+                "chain"
+              ],
+              "value": {
+                "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+                "e": 1,
+                "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ],
+                [
+                  "device:dev_beta",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ],
+                [
+                  "device:dev_beta",
+                  "3AzmM9vMkT2vr6S4msRNjA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": []
+            }
+          ]
+        }
+      ],
+      "device": "dev_beta",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 3
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "EEEEEEEEEEEEEEEEEEEEEA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 2,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 3
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "description": "author: a sign-out at epoch 3 by dev_beta, left out of the roster of epoch 2",
+      "phase": "against",
+      "before": [
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "signout"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "DDDDDDDDDDDDDDDDDDDDDA"
+            },
+            {
+              "path": [
+                "prev"
+              ],
+              "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            },
+            {
+              "path": [
+                "chain"
+              ],
+              "value": {
+                "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+                "e": 1,
+                "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": []
+            }
+          ]
+        }
+      ],
+      "device": "dev_beta",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 3
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "EEEEEEEEEEEEEEEEEEEEEA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 2,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 3
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "conflict"
+    },
+    {
+      "description": "author: dev_beta, in the roster of epoch 2 but not of epoch 3, at epoch 4",
+      "phase": "against",
+      "before": [
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "signout"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "DDDDDDDDDDDDDDDDDDDDDA"
+            },
+            {
+              "path": [
+                "prev"
+              ],
+              "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            },
+            {
+              "path": [
+                "chain"
+              ],
+              "value": {
+                "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+                "e": 1,
+                "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ],
+                [
+                  "device:dev_beta",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ],
+                [
+                  "device:dev_beta",
+                  "3AzmM9vMkT2vr6S4msRNjA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": []
+            }
+          ]
+        },
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 3
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "signout"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "EEEEEEEEEEEEEEEEEEEEEA"
+            },
+            {
+              "path": [
+                "prev"
+              ],
+              "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            },
+            {
+              "path": [
+                "chain"
+              ],
+              "value": {
+                "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+                "e": 2,
+                "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 3
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": []
+            }
+          ]
+        }
+      ],
+      "device": "dev_beta",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 4
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "FFFFFFFFFFFFFFFFFFFFFA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 3,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 4
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "conflict"
+    },
+    {
+      "description": "author: a sign-out by a device a root revoked (its session not yet ended)",
+      "phase": "against",
+      "before": [
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "signout"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "DDDDDDDDDDDDDDDDDDDDDA"
+            },
+            {
+              "path": [
+                "prev"
+              ],
+              "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            },
+            {
+              "path": [
+                "chain"
+              ],
+              "value": {
+                "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+                "e": 1,
+                "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ],
+                [
+                  "device:dev_beta",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ],
+                [
+                  "device:dev_beta",
+                  "3AzmM9vMkT2vr6S4msRNjA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": []
+            }
+          ]
+        },
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 3
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "signout"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "EEEEEEEEEEEEEEEEEEEEEA"
+            },
+            {
+              "path": [
+                "prev"
+              ],
+              "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            },
+            {
+              "path": [
+                "chain"
+              ],
+              "value": {
+                "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+                "e": 2,
+                "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 3
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": [
+                "device:dev_beta"
+              ]
+            }
+          ]
+        }
+      ],
+      "device": "dev_beta",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 4
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "FFFFFFFFFFFFFFFFFFFFFA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 3,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 4
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "conflict"
+    },
+    {
+      "description": "author: a reset by a device a root since the newest reset revoked",
+      "phase": "against",
+      "before": [
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "signout"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "DDDDDDDDDDDDDDDDDDDDDA"
+            },
+            {
+              "path": [
+                "prev"
+              ],
+              "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            },
+            {
+              "path": [
+                "chain"
+              ],
+              "value": {
+                "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+                "e": 1,
+                "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ],
+                [
+                  "device:dev_beta",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ],
+                [
+                  "device:dev_beta",
+                  "3AzmM9vMkT2vr6S4msRNjA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": []
+            }
+          ]
+        },
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 3
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "signout"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "EEEEEEEEEEEEEEEEEEEEEA"
+            },
+            {
+              "path": [
+                "prev"
+              ],
+              "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            },
+            {
+              "path": [
+                "chain"
+              ],
+              "value": {
+                "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+                "e": 2,
+                "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 3
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": [
+                "device:dev_beta"
+              ]
+            }
+          ]
+        }
+      ],
+      "device": "dev_beta",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 4
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "reset"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "FFFFFFFFFFFFFFFFFFFFFA"
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 4
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "conflict"
+    },
+    {
+      "description": "author: a reset by a device revoked only before the newest reset (invited again, §5.9)",
+      "phase": "against",
+      "before": [
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "signout"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "DDDDDDDDDDDDDDDDDDDDDA"
+            },
+            {
+              "path": [
+                "prev"
+              ],
+              "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            },
+            {
+              "path": [
+                "chain"
+              ],
+              "value": {
+                "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+                "e": 1,
+                "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ],
+                [
+                  "device:dev_beta",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ],
+                [
+                  "device:dev_beta",
+                  "3AzmM9vMkT2vr6S4msRNjA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": []
+            }
+          ]
+        },
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 3
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "signout"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "EEEEEEEEEEEEEEEEEEEEEA"
+            },
+            {
+              "path": [
+                "prev"
+              ],
+              "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            },
+            {
+              "path": [
+                "chain"
+              ],
+              "value": {
+                "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+                "e": 2,
+                "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 3
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": [
+                "device:dev_beta"
+              ]
+            }
+          ]
+        },
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 4
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "reset"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "FFFFFFFFFFFFFFFFFFFFFA"
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 4
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": []
+            }
+          ]
+        }
+      ],
+      "device": "dev_beta",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 5
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "reset"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "GGGGGGGGGGGGGGGGGGGGGA"
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 5
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "description": "author: a reset by a device the newest reset's own revoked names",
+      "phase": "against",
+      "before": [
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "signout"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "DDDDDDDDDDDDDDDDDDDDDA"
+            },
+            {
+              "path": [
+                "prev"
+              ],
+              "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            },
+            {
+              "path": [
+                "chain"
+              ],
+              "value": {
+                "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+                "e": 1,
+                "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ],
+                [
+                  "device:dev_beta",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ],
+                [
+                  "device:dev_beta",
+                  "3AzmM9vMkT2vr6S4msRNjA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": []
+            }
+          ]
+        },
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 3
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "reset"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "EEEEEEEEEEEEEEEEEEEEEA"
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 3
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": [
+                "device:dev_beta"
+              ]
+            }
+          ]
+        }
+      ],
+      "device": "dev_beta",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 4
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "reset"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "FFFFFFFFFFFFFFFFFFFFFA"
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 4
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "conflict"
+    },
+    {
+      "description": "author: the device that wrote a revocation of another still writes the next root",
+      "phase": "against",
+      "before": [
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "signout"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "DDDDDDDDDDDDDDDDDDDDDA"
+            },
+            {
+              "path": [
+                "prev"
+              ],
+              "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            },
+            {
+              "path": [
+                "chain"
+              ],
+              "value": {
+                "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+                "e": 1,
+                "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 2
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ],
+                [
+                  "device:dev_beta",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ],
+                [
+                  "device:dev_beta",
+                  "3AzmM9vMkT2vr6S4msRNjA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": []
+            }
+          ]
+        },
+        {
+          "device": "dev_alpha",
+          "set": [
+            {
+              "path": [
+                "epoch"
+              ],
+              "value": 3
+            },
+            {
+              "path": [
+                "reason"
+              ],
+              "value": "signout"
+            },
+            {
+              "path": [
+                "kid"
+              ],
+              "value": "EEEEEEEEEEEEEEEEEEEEEA"
+            },
+            {
+              "path": [
+                "prev"
+              ],
+              "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            },
+            {
+              "path": [
+                "chain"
+              ],
+              "value": {
+                "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+                "e": 2,
+                "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            },
+            {
+              "path": [
+                "self",
+                "e"
+              ],
+              "value": 3
+            },
+            {
+              "path": [
+                "recovery"
+              ],
+              "value": []
+            },
+            {
+              "path": [
+                "wraps"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "roster"
+              ],
+              "value": [
+                [
+                  "device:dev_alpha",
+                  "XNJS-wzokyQ2-vjM0QQJgQ"
+                ]
+              ]
+            },
+            {
+              "path": [
+                "revoked"
+              ],
+              "value": [
+                "device:dev_beta"
+              ]
+            }
+          ]
+        }
+      ],
+      "device": "dev_alpha",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 4
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "FFFFFFFFFFFFFFFFFFFFFA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 3,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 4
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "description": "signatures: a reset carries self only; signed, it is accepted",
+      "phase": "against",
+      "device": "dev_alpha",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "reset"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "description": "signatures: a chain that verifies while the MAC and wraps are ones no device accepts is applied (the server checks the statement's authorization, not a usable record)",
+      "phase": "against",
+      "device": "dev_alpha",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "mac"
+          ],
+          "value": "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"
+            ]
+          ]
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "description": "signatures: a setup whose self is not a signature of its statement",
+      "phase": "shape",
+      "unsigned": [
+        "self"
+      ],
+      "set": [
+        {
+          "path": [
+            "self",
+            "s"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "signatures: a setup whose at changed after self was made",
+      "phase": "shape",
+      "unsigned": [
+        "self"
+      ],
+      "set": [
+        {
+          "path": [
+            "at"
+          ],
+          "value": "019a1b2c3d4e-0007-00000002"
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "signatures: a reset whose self is not a signature of its statement",
+      "phase": "against",
+      "unsigned": [
+        "self"
+      ],
+      "device": "dev_alpha",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "reset"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "self",
+            "s"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "signatures: a sign-out whose chain is not a signature by the root below",
+      "phase": "against",
+      "unsigned": [
+        "chain"
+      ],
+      "device": "dev_alpha",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "signatures: a sign-out whose chain is the root below signing another epoch (self.s of the base)",
+      "phase": "against",
+      "unsigned": [
+        "chain"
+      ],
+      "device": "dev_alpha",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "chain",
+            "s"
+          ],
+          "value": "yc7HZC04pQHLWy_os9Dijh9wJFa9e3mwbQK7-FRyI3GfBDnzyk-y1cWuLfIqSl3sU3hke2uF4oLcAPFwDL4Bqw"
+        }
+      ],
+      "expect": "bad_request"
+    },
+    {
+      "description": "signatures: a device holding the root below by its key.device but no chain by that root cannot take the epoch",
+      "phase": "against",
+      "unsigned": [
+        "chain"
+      ],
+      "before": [
+        {
+          "kind": "key.device",
+          "device": "dev_beta",
+          "set": [
+            {
+              "path": [
+                "device_id"
+              ],
+              "value": "dev_beta"
+            },
+            {
+              "path": [
+                "seal_public"
+              ],
+              "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q"
+            }
+          ]
+        }
+      ],
+      "device": "dev_beta",
+      "set": [
+        {
+          "path": [
+            "epoch"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "reason"
+          ],
+          "value": "signout"
+        },
+        {
+          "path": [
+            "kid"
+          ],
+          "value": "DDDDDDDDDDDDDDDDDDDDDA"
+        },
+        {
+          "path": [
+            "prev"
+          ],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "path": [
+            "chain"
+          ],
+          "value": {
+            "by": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
+            "e": 1,
+            "s": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        },
+        {
+          "path": [
+            "self",
+            "e"
+          ],
+          "value": 2
+        },
+        {
+          "path": [
+            "recovery"
+          ],
+          "value": []
+        },
+        {
+          "path": [
+            "wraps"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "roster"
+          ],
+          "value": [
+            [
+              "device:dev_alpha",
+              "XNJS-wzokyQ2-vjM0QQJgQ"
+            ]
+          ]
+        },
+        {
+          "path": [
+            "revoked"
+          ],
+          "value": []
+        }
+      ],
+      "expect": "bad_request"
+    }
+  ]
+}

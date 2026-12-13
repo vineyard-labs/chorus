@@ -2494,7 +2494,7 @@ mod tests {
         const ATT: &str = "0192f8c2-0000-7000-8000-0000000004e1";
         const MSG: &str = "0192f8c2-0000-7000-8000-0000000003e1";
         let scope = format!("space:{SPACE}");
-        crate::ingest::grant(&conn, "alice", &scope).unwrap();
+        crate::access::scope::grant(&conn, "alice", &scope).unwrap();
         crate::ingest::server_op(
             &conn,
             "alice",
@@ -2636,8 +2636,8 @@ mod tests {
         let old_ver = db::MIGRATIONS.len() - 1;
         {
             let conn = db::open(&cfg.db_path()).unwrap();
-            for (_, sql) in &db::MIGRATIONS[..old_ver] {
-                conn.execute_batch(sql).unwrap();
+            for (name, sql) in &db::MIGRATIONS[..old_ver] {
+                db::apply_bare(&conn, name, sql).unwrap();
             }
             db::set_meta(&conn, "schema_version", &old_ver.to_string()).unwrap();
             db::set_meta(&conn, "instance_id", "inst-ours").unwrap();
@@ -2731,7 +2731,7 @@ mod tests {
         const ATT: &str = "0192f8c2-0000-7000-8000-000000000401";
         const MSG: &str = "0192f8c2-0000-7000-8000-000000000301";
         let scope = format!("space:{SPACE}");
-        crate::ingest::grant(&conn, "alice", &scope).unwrap();
+        crate::access::scope::grant(&conn, "alice", &scope).unwrap();
         crate::ingest::server_op(
             &conn,
             "alice",
@@ -3050,8 +3050,8 @@ mod tests {
         let now = 1_790_000_000_000i64;
         let space = chorus_core::id::new_id(now as u64, [7; 10]);
         let scope = format!("space:{space}");
-        crate::ingest::grant(&conn, "alice", "account:alice").unwrap();
-        crate::ingest::grant(&conn, "alice", &scope).unwrap();
+        crate::access::scope::grant(&conn, "alice", "account:alice").unwrap();
+        crate::access::scope::grant(&conn, "alice", &scope).unwrap();
         crate::ingest::server_op(
             &conn,
             "alice",
@@ -3154,13 +3154,16 @@ mod tests {
         let (cfg, conn) = init_server(&root.0);
         drop(conn);
         let snap = create(&cfg, None).unwrap();
-        assert_eq!(db::MIGRATIONS.last().unwrap().0, "0040_key_root", "this test needs the schema before 0040");
+        // the schema before 0040 (ACCESS-1b's 0041 follows it; a test must not assume 0040 is last)
+        let previous = db::MIGRATIONS
+            .iter()
+            .position(|(n, _)| *n == "0040_key_root")
+            .expect("this test needs the schema before 0040");
         let older = root.0.join("older.db");
         {
             let conn = db::open(&older).unwrap();
-            let previous = db::MIGRATIONS.len() - 1;
-            for (_, sql) in &db::MIGRATIONS[..previous] {
-                conn.execute_batch(sql).unwrap();
+            for (name, sql) in &db::MIGRATIONS[..previous] {
+                db::apply_bare(&conn, name, sql).unwrap();
             }
             db::set_meta(&conn, "schema_version", &previous.to_string()).unwrap();
             store_setup_root(&conn);

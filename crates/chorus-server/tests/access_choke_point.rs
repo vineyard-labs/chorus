@@ -47,6 +47,9 @@ enum MatchKind {
     CodePath(&'static str),
     /// Code line contains both whole words `a` and `b` in non-test executable Rust code.
     CodeLineBoth(&'static str, &'static str),
+    /// A non-test function definition `fn <name>` (any visibility): who *answers* a question, not
+    /// who asks it (slice 1b: a read answered outside `access/` fails).
+    FnDef(&'static str),
     /// A string literal that is exactly `second`, with one that is exactly any of `first` starting
     /// within `within` characters of it: a list of these field names (e.g. `["reply_to",
     /// "forward_of_id"]`), not one field read on its own.
@@ -76,21 +79,93 @@ struct Rule {
 
 const RULES: &[Rule] = &[
     Rule {
+        name: "D-531: no raw notification reads in exports, sync or other follower surfaces",
+        patterns: &[
+            MatchKind::StringSqlPhrase(&["FROM", "notification"]),
+            MatchKind::StringSqlPhrase(&["JOIN", "notification"]),
+        ],
+        allow: &[
+            AllowEntry { file: "crates/chorus-server/src/notifier.rs", reason: "queue and explicit follower DTOs" },
+            AllowEntry { file: "crates/chorus-server/src/activity.rs", reason: "non-switch deliveries" },
+            AllowEntry { file: "crates/chorus-server/src/health.rs", reason: "queue depth only" },
+            AllowEntry { file: "crates/chorus-server/src/data_locations.rs", reason: "purge" },
+        ],
+        fn_allow: &[],
+    },
+    Rule {
+        name: "D-531: what of a waiting reveal a follower may see now is answered in the notifier only",
+        patterns: &[
+            MatchKind::FnDef("seen_now"),
+            MatchKind::CodePath("notify::narrow"),
+            MatchKind::CodePath("notify::plan"),
+        ],
+        allow: &[AllowEntry {
+            file: "crates/chorus-server/src/notifier.rs",
+            reason: "Sharing::seen_now, the one judgement of a waiting row",
+        }],
+        fn_allow: &[],
+    },
+    // Slice 1b stage A (ACCESS.md §4.1, §6.5): the read side's answers are defined in `access/` only.
+    // A caller may name them (`access::read::op_visible_to`), never define a second one.
+    Rule {
+        name: "read-side access answers defined outside access/",
+        fn_allow: &[],
+        patterns: &[
+            MatchKind::FnDef("op_recipients"),
+            MatchKind::FnDef("op_visible_to"),
+            MatchKind::FnDef("visible_page"),
+            MatchKind::FnDef("visible_digest"),
+            MatchKind::FnDef("visible_digest_in"),
+            MatchKind::FnDef("digest_between"),
+            MatchKind::FnDef("filtered_digest"),
+            MatchKind::FnDef("chain_admits"),
+            MatchKind::FnDef("live_channel"),
+            MatchKind::FnDef("readable_by"),
+            MatchKind::FnDef("visible_channel_sql"),
+            MatchKind::FnDef("visible_channel_expr_sql"),
+            MatchKind::FnDef("shared_message_sql"),
+            MatchKind::FnDef("message_visible_sql"),
+            MatchKind::FnDef("history_sql"),
+            MatchKind::FnDef("history_cutoff"),
+            MatchKind::FnDef("can_sql"),
+            MatchKind::FnDef("can_space_sql"),
+            MatchKind::FnDef("is_member"),
+            MatchKind::FnDef("message_sql"),
+            MatchKind::FnDef("channel_visible"),
+        ],
+        allow: &[
+            AllowEntry { file: "crates/chorus-server/src/access/read.rs", reason: "the read answers (§4.1 `read`)" },
+            AllowEntry { file: "crates/chorus-server/src/access/item.rs", reason: "the item rule (§4.1 `item`)" },
+            AllowEntry {
+                file: "crates/chorus-server/src/access/chain.rs",
+                reason: "the chain's two forms (§4.1 `chain`)",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/access/rights.rs",
+                reason: "the permission evaluator (§4.1 `rights`)",
+            },
+        ],
+    },
+    Rule {
         name: "channel_permission / space_permission SQL access or projection",
         fn_allow: &[],
         patterns: &[MatchKind::StringWord("channel_permission"), MatchKind::StringWord("space_permission")],
         allow: &[
             AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
-                reason: "Slice 1a channel/space permission evaluator & guest refresh until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/rights.rs",
+                reason: "the one channel/space permission evaluator (`can_sql`, `can_space_sql`, ACCESS.md §4.1)",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/access/scope.rs",
+                reason: "`scope::refresh`: a guest holds a space while a channel override lets it `view`",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/project.rs",
                 reason: "projector writes & `refresh_channel_guests` table maintenance",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/spaces.rs",
-                reason: "`spaces::list` guest channel-override membership check until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/read.rs",
+                reason: "`read::SPACE_SQL`: a guest of one of a space's channels may know the space exists (§2.6)",
             },
             AllowEntry { file: "crates/chorus-core/src/model.rs", reason: "pure core op projection model table map" },
             AllowEntry { file: "crates/chorus-core/src/op.rs", reason: "op kind catalogue table names" },
@@ -105,12 +180,12 @@ const RULES: &[Rule] = &[
         }],
         allow: &[
             AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
-                reason: "Slice 1a membership/role permission SQL until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/rights.rs",
+                reason: "the membership and role joins of the one permission evaluator, `is_member`, `role`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/visibility.rs",
-                reason: "Slice 1a join-history floor SQL until Slice 1b `access/item.rs`",
+                file: "crates/chorus-server/src/access/item.rs",
+                reason: "the item rule's join-history floor (D-133, ACCESS.md §2.7 item 3)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/project.rs",
@@ -118,7 +193,11 @@ const RULES: &[Rule] = &[
             },
             AllowEntry {
                 file: "crates/chorus-server/src/spaces.rs",
-                reason: "membership writes & Slice 1a `list`/`accounts_in`/`authors`/`existing_dm` until Slice 1b `access/`",
+                reason: "membership writes & `present`/`accounts_in`/`existing_dm` until Slice 1b `access/`",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/access/redact.rs",
+                reason: "DM-member authors of author cards and avatars (`public_author_source`, `space_author_source`, `author_avatar_visible`, moved from `spaces.rs`)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/digests.rs",
@@ -129,8 +208,8 @@ const RULES: &[Rule] = &[
                 reason: "`chat_visual` DM peer handle/avatar UI lookup (non-access metadata)",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/blobs.rs",
-                reason: "shared-space member avatar access check until Slice 4 `access/`",
+                file: "crates/chorus-server/src/access/blob.rs",
+                reason: "shared-space member avatar access check (blobs::can_read moved to access/blob.rs; Slice 4 splits journal/profile branches)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/space_fronts.rs",
@@ -143,20 +222,20 @@ const RULES: &[Rule] = &[
         ],
     },
     // D-443, review r2 finding 3 and r3 medium 2: "is this account a member of the space" (its
-    // owner, or present in it) has one answer, `perms::is_member`. The wider `space_member` rule
+    // owner, or present in it) has one answer, `access::rights::is_member`. The wider `space_member` rule
     // above allows whole files, so this rule names the predicate itself and allows it only in
     // named functions: a second copy anywhere else, the permissions file included, fails.
     Rule {
-        name: "space membership predicate (owner OR present member): only `perms::is_member`",
+        name: "space membership predicate (owner OR present member): only `access::rights::is_member`",
         fn_allow: &[
-            FnAllow { file: "crates/chorus-server/src/perms.rs", func: "is_member", reason: "the one answer" },
+            FnAllow { file: "crates/chorus-server/src/access/rights.rs", func: "is_member", reason: "the one answer" },
             FnAllow {
-                file: "crates/chorus-server/src/perms.rs",
+                file: "crates/chorus-server/src/access/rights.rs",
                 func: "one_sql",
                 reason: "the channel-permission SQL generator: the owner has every permission, a present member its role's",
             },
             FnAllow {
-                file: "crates/chorus-server/src/perms.rs",
+                file: "crates/chorus-server/src/access/rights.rs",
                 func: "can_space_sql",
                 reason: "the space-permission SQL generator: the owner has every permission, a present member its role's",
             },
@@ -175,9 +254,9 @@ const RULES: &[Rule] = &[
         allow: &[],
     },
     // r3 medium 2: membership rebuilt in Rust from the role row (`role(..).is_some()`, `role.is_none()`)
-    // instead of asking `perms::is_member`. The reference evaluator keeps its own (§3).
+    // instead of asking `access::rights::is_member`. The reference evaluator keeps its own (§3).
     Rule {
-        name: "space membership from a role lookup: ask `perms::is_member`",
+        name: "space membership from a role lookup: ask `access::rights::is_member`",
         fn_allow: &[],
         patterns: &[MatchKind::CodeLineBoth("role", "is_some"), MatchKind::CodeLineBoth("role", "is_none")],
         allow: &[AllowEntry {
@@ -185,12 +264,12 @@ const RULES: &[Rule] = &[
             reason: "the reference evaluator's own G8 role and membership reading (ACCESS.md §3)",
         }],
     },
-    // r3 medium 2: the space's account roster is released in one function (`spaces::roster_for`).
+    // r3 medium 2: the space's account roster is released in one function (`access::redact::roster_for`).
     Rule {
-        name: "space account roster release: only `spaces::roster_for`",
+        name: "space account roster release: only `access::redact::roster_for`",
         fn_allow: &[
             FnAllow {
-                file: "crates/chorus-server/src/spaces.rs",
+                file: "crates/chorus-server/src/access/redact.rs",
                 func: "roster_for",
                 reason: "the one release decision (owner or present member)",
             },
@@ -220,36 +299,16 @@ const RULES: &[Rule] = &[
         ],
         allow: &[
             AllowEntry {
-                file: "crates/chorus-server/src/ancestry.rs",
-                reason: "Slice 1a bounded chain visibility & ancestor history cutoff until Slice 1b `access/chain.rs`",
+                file: "crates/chorus-server/src/access/item.rs",
+                reason: "the item rule itself: `PUBLIC_MESSAGE_SQL`, `history_sql`, the history floor (ACCESS.md §2.7)",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/visibility.rs",
-                reason: "Slice 1a `PUBLIC_MESSAGE_SQL`, `visible_message_sql`, and `history_sql` until Slice 1b `access/item.rs`",
+                file: "crates/chorus-server/src/access/chain.rs",
+                reason: "the bounded chain CTE applies the item rule at every ancestor (G3, ACCESS.md §2.8)",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/search_view.rs",
-                reason: "Slice 1a search message audience & history SQL until Slice 1b/Row 4 `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/messages.rs",
-                reason: "Slice 1a message REST read path using `visibility` helpers until Slice 1b `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/activity.rs",
-                reason: "Slice 1a notification fan-out & delivery recheck using `visible_message_sql` until Slice 1b `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/polls.rs",
-                reason: "Slice 1a poll target read check using `visible_message_sql` until Slice 1b `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/receipts.rs",
-                reason: "Slice 1a read receipt message filter using `visible_message_sql` until Slice 1b `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/spaces.rs",
-                reason: "Slice 1a author cards / avatar visibility using `visible_message_sql` until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/read.rs",
+                reason: "the read compositions over the item rule (`shared_message_sql`, `message_sql`, the receive rule)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/posts.rs",
@@ -271,7 +330,7 @@ const RULES: &[Rule] = &[
         patterns: &[MatchKind::StringSqlPhrase(&["WITH", "RECURSIVE"]), MatchKind::StringWord("parent_message_id")],
         allow: &[
             AllowEntry {
-                file: "crates/chorus-server/src/ancestry.rs",
+                file: "crates/chorus-server/src/access/chain.rs",
                 reason: "sole bounded thread-ancestry CTE and iterative walk until Slice 1b `access/chain.rs`",
             },
             AllowEntry {
@@ -279,7 +338,7 @@ const RULES: &[Rule] = &[
                 reason: "digest invalidation check for threads targeting a message",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/identity_load.rs",
+                file: "crates/chorus-server/src/access/identity.rs",
                 reason: "ACCESS-0: `BUMP_CHATS_BY_PARENT` finds a waiting thread's parent through `channel(parent_message_id)` for the `Chats` revision, not a visibility walk",
             },
             AllowEntry {
@@ -297,7 +356,11 @@ const RULES: &[Rule] = &[
             },
             AllowEntry {
                 file: "crates/chorus-server/src/visibility.rs",
-                reason: "`related_write_allowed` & `visible_with` payload field extraction until Slice 1b",
+                reason: "`related_write_allowed` payload field extraction until slice 1b stage C (`access::write`)",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/access/subject.rs",
+                reason: "`subject::thread_parent`: the one read of a `channel.*` op's `parent_message_id` key (K1)",
             },
             AllowEntry { file: "crates/chorus-core/src/op.rs", reason: "core op schema field & thread validation" },
             AllowEntry {
@@ -328,12 +391,16 @@ const RULES: &[Rule] = &[
         ],
         allow: &[
             AllowEntry {
-                file: "crates/chorus-server/src/identity_load.rs",
-                reason: "single server identity loader / `chat_policy` / `chat_policy_after` wrapper until `access/identity.rs`",
+                file: "crates/chorus-server/src/access/identity.rs",
+                reason: "`access::identity`: the one loader and chat policy (`policy`, `policy_walked`, `kept`, `speaker_denial`, ACCESS.md §4.3)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/activity.rs",
                 reason: "notification fan-out & delivery recheck consuming `Kept::*`",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/access/notify.rs",
+                reason: "`notify::may`/`payload`: a closed chat cancels, a kept chat names its members (D-098, D-449)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/backup.rs",
@@ -344,16 +411,12 @@ const RULES: &[Rule] = &[
                 reason: "ACCESS-0: the migration catalogue names `0039_identity_cache` and `rotate_generation` owns `server_meta.generation`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
-                reason: "write gate speaker policy consuming `Speakers::*` until Slice 1b",
-            },
-            AllowEntry {
                 file: "crates/chorus-server/src/project.rs",
                 reason: "ACCESS-0: `DERIVED` lists `identity_cache` as a table the rebuild clears",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/search_view.rs",
-                reason: "clear-chat cutoff `chat_hidden:` pref reader until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/item.rs",
+                reason: "`find`'s clear-chat cutoff (`chat_hidden:`): the one reader, for `CurrentView::cutoff` and `selection`",
             },
             AllowEntry {
                 file: "crates/chorus-core/src/identity/access.rs",
@@ -377,24 +440,10 @@ const RULES: &[Rule] = &[
         name: "scope_access writes",
         fn_allow: &[],
         patterns: &[MatchKind::ScopeAccessWrite],
-        allow: &[
-            AllowEntry {
-                file: "crates/chorus-server/src/ingest.rs",
-                reason: "`ingest::grant` on account/space enrollment until Slice 1b `access/scope.rs`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
-                reason: "`perms::refresh_guest` guest `scope_access` maintenance until Slice 1b `access/scope.rs`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/project.rs",
-                reason: "`project::space_access` membership grant/revoke until Slice 1b `access/scope.rs`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/data_locations.rs",
-                reason: "purge r6 `Table` purge table `scope_access` erase rule (D-443 r4 f5), not a grant path",
-            },
-        ],
+        allow: &[AllowEntry {
+            file: "crates/chorus-server/src/access/scope.rs",
+            reason: "`access::scope`, the one writer: `grant`, `revoke`, `refresh` and the purge's `ERASE_ACCOUNT_SQL` (§4.1)",
+        }],
     },
     Rule {
         name: "scope_access SQL reads",
@@ -402,16 +451,16 @@ const RULES: &[Rule] = &[
         patterns: &[MatchKind::StringWord("scope_access")],
         allow: &[
             AllowEntry {
-                file: "crates/chorus-server/src/activity.rs",
-                reason: "notification recipient reach & delivery check until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/notify.rs",
+                reason: "`notify::recipients` (the accounts holding the scope) and the delivery recheck's reach",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/ancestry.rs",
+                file: "crates/chorus-server/src/access/chain.rs",
                 reason: "ancestry reader scope check until Slice 1b `access/`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/identity_load.rs",
-                reason: "loader space scope enumeration until `access/identity.rs`",
+                file: "crates/chorus-server/src/access/identity.rs",
+                reason: "`access::identity`: the loader reads the chats of the spaces in the account's scopes",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/ingest.rs",
@@ -422,16 +471,8 @@ const RULES: &[Rule] = &[
                 reason: "message/channel REST reach check until Slice 1b `access/`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
-                reason: "`refresh_guest` grant/delete until Slice 1b `access/scope.rs`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/polls.rs",
-                reason: "poll vote readability scope check until Slice 1b `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/project.rs",
-                reason: "`space_access` grant/delete until Slice 1b `access/scope.rs`",
+                file: "crates/chorus-server/src/access/scope.rs",
+                reason: "the one `scope_access` writer (`grant`, `revoke`, `refresh`)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/data_locations.rs",
@@ -446,16 +487,12 @@ const RULES: &[Rule] = &[
                 reason: "message search scope filter until Slice 1b `access/`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/search_view.rs",
-                reason: "`CurrentView` scope filter until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/redact.rs",
+                reason: "author/avatar read scope check (`access::redact`, moved from `spaces.rs`)",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/spaces.rs",
-                reason: "space/author/avatar read scope check until Slice 1b `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/visibility.rs",
-                reason: "`channel_visible` SQL scope check until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/read.rs",
+                reason: "the read rule's reach (`channel_visible`, `message_sql`, `readable_channel_space`)",
             },
         ],
     },
@@ -490,11 +527,11 @@ const RULES: &[Rule] = &[
             },
             AllowEntry {
                 file: "crates/chorus-server/src/perms.rs",
-                reason: "`message_target` wrapper over `op::message_subject` until Slice 1b `access/`",
+                reason: "`write_decision` calling `restore::allowed` until slice 1b stage C (`access::write`)",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/visibility.rs",
-                reason: "`related_write_allowed` & `visible_with` calling `op::message_subject` until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/subject.rs",
+                reason: "`subject::of`, the server's one caller of `op::message_subject` (ACCESS.md §4.1, K1)",
             },
         ],
     },
@@ -560,12 +597,12 @@ const RULES: &[Rule] = &[
         allow: &[],
     },
     // Whether a stored message row is well formed (author, a known mode) is asked through
-    // `visibility::message_row_shape_sql`; a reader that lists the modes itself can keep a row
+    // `access::item::message_row_shape_sql`; a reader that lists the modes itself can keep a row
     // the rest of the server treats as damaged once a mode is added or retired.
     Rule {
-        name: "message row shape (the list of modes): only `visibility::message_row_shape_sql`",
+        name: "message row shape (the list of modes): only `access::item::message_row_shape_sql`",
         fn_allow: &[FnAllow {
-            file: "crates/chorus-server/src/visibility.rs",
+            file: "crates/chorus-server/src/access/item.rs",
             func: "message_row_shape_sql",
             reason: "the one G0 shape rule for a stored message row",
         }],
@@ -576,23 +613,23 @@ const RULES: &[Rule] = &[
         }],
     },
     // Whether an exclusion lies on a chat's chain has one answer, `exclusion_on_chain`, for the
-    // fan-out shortcut and search. The identity rule above allows all of `identity_load.rs`, so
+    // fan-out shortcut and search. The identity rule above allows all of `access/identity.rs`, so
     // this one names the function and the statement it reads.
     Rule {
-        name: "exclusion on a chat's chain: only `identity_load::exclusion_on_chain`",
+        name: "exclusion on a chat's chain: only `access::identity::exclusion_on_chain`",
         fn_allow: &[
             FnAllow {
-                file: "crates/chorus-server/src/identity_load.rs",
+                file: "crates/chorus-server/src/access/identity.rs",
                 func: "exclusion_on_chain",
                 reason: "the one answer",
             },
             FnAllow {
-                file: "crates/chorus-server/src/identity_load.rs",
+                file: "crates/chorus-server/src/access/identity.rs",
                 func: "EXCLUDED_CHANNELS",
                 reason: "the statement `exclusion_on_chain` reads",
             },
             FnAllow {
-                file: "crates/chorus-server/src/identity_load.rs",
+                file: "crates/chorus-server/src/access/identity.rs",
                 func: "statements",
                 reason: "the plan test's list of loader statements (not a decision)",
             },
@@ -676,7 +713,7 @@ const RULES: &[Rule] = &[
     },
     // ── E2a (ENCRYPTION §9.1, §4.8, D-443): the version gate's and the key records' one places ──
     // `account.needs` and `account.sealed_at` are read and written through `accounts` only
-    // (`needs`, `sealed_at`, `below_gate`, `mark_sealed`, `reset_sealed`).
+    // (`needs`, `sealed_at`, `gate_of`, `mark_sealed`, `reset_sealed`).
     Rule {
         name: "account.needs / account.sealed_at SQL: only `accounts`",
         fn_allow: &[],
@@ -690,11 +727,11 @@ const RULES: &[Rule] = &[
         }],
     },
     // "Does this op hold an envelope" is core's `seal::op::holds_envelope`; the server asks it only
-    // through `visibility::gate_passes` (the version gate's device filter).
+    // through `access::read::gate_passes` (the version gate's device filter).
     Rule {
-        name: "an op holding an envelope: only `seal::op::holds_envelope`, asked by `visibility::gate_passes`",
+        name: "an op holding an envelope: only `seal::op::holds_envelope`, asked by `access::read::gate_passes`",
         fn_allow: &[FnAllow {
-            file: "crates/chorus-server/src/visibility.rs",
+            file: "crates/chorus-server/src/access/read.rs",
             func: "gate_passes",
             reason: "the version gate's one device filter (ENCRYPTION §9.1)",
         }],
@@ -713,11 +750,11 @@ const RULES: &[Rule] = &[
     },
     // The comparison of a device's caps with its account's needs.
     Rule {
-        name: "caps against needs: only `accounts::below` (core `sync::gates_met`)",
+        name: "caps against needs: only `accounts::gate` (core `sync::gates_met`)",
         fn_allow: &[FnAllow {
             file: "crates/chorus-server/src/accounts.rs",
-            func: "below",
-            reason: "the server's one comparison (E2a)",
+            func: "gate",
+            reason: "the server's one comparison (E2a, I3u)",
         }],
         patterns: &[MatchKind::CodeWord("gates_met")],
         allow: &[
@@ -726,6 +763,20 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-core/src/access/reference/gates.rs",
                 reason: "the reference's independent `g1_seal_gate` (§3.3: the reference reimplements nothing of the server)",
             },
+        ],
+    },
+    // IDENTITY §11.2 (I3u): what a device below its account's identity level may still push.
+    Rule {
+        name: "what a device below its level may push: `accounts::below_level_may_push`, asked by ingest",
+        fn_allow: &[FnAllow {
+            file: "crates/chorus-server/src/ingest.rs",
+            func: "accept_op",
+            reason: "the one place that asks it: no REST write is a read mark or an own-device pref",
+        }],
+        patterns: &[MatchKind::CodeWord("below_level_may_push"), MatchKind::CodeWord("LevelGate")],
+        allow: &[
+            AllowEntry { file: "crates/chorus-server/src/accounts.rs", reason: "defines the answer" },
+            AllowEntry { file: "crates/chorus-server/src/perms.rs", reason: "declares the refusal site" },
         ],
     },
     // The key tables and the Links are written by `keys` alone (its projection, the seal-key route,
@@ -748,6 +799,40 @@ const RULES: &[Rule] = &[
                 reason: "the purge's erase rules for an account's Links (D-457)",
             },
         ],
+    },
+    // IDENTITY §3.3 (I3a): what a remap says is read in one place, `lineage::from_rows`; only the
+    // projectors write the rows and only the two loaders hand them to it.
+    Rule {
+        name: "remap_entry / remap_member: only `lineage::from_rows` reads them (D-443)",
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-core/src/model.rs",
+                func: "remap_rows",
+                reason: "the device projector writes the rows",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/identity/lineage.rs",
+                func: "from_projection",
+                reason: "hands a device's rows to `from_rows`",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "project",
+                reason: "the server projector writes the rows",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "load",
+                reason: "hands the SQL rows to `from_rows`",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/project.rs",
+                func: "DERIVED",
+                reason: "a rebuild clears every projection (data_locations)",
+            },
+        ],
+        patterns: &[MatchKind::StringWord("remap_entry"), MatchKind::StringWord("remap_member")],
+        allow: &[],
     },
 ];
 
@@ -882,6 +967,18 @@ fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
             }
             out
         }
+        MatchKind::FnDef(name) => keyword_at(&src.prod_chars, "fn")
+            .into_iter()
+            .filter(|&at| {
+                let mut k = at + 2;
+                while src.prod_chars.get(k).is_some_and(|c| c.is_whitespace()) {
+                    k += 1;
+                }
+                let end =
+                    (k..src.prod_chars.len()).find(|&j| !is_ident(src.prod_chars[j])).unwrap_or(src.prod_chars.len());
+                k < end && src.prod_chars[k..end].iter().collect::<String>() == name
+            })
+            .collect(),
     }
 }
 
@@ -1080,6 +1177,14 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
             "fn q() -> WriteDenial { WriteDenial { code: \"forbidden\", message: String::new(), retry_after_ms: None } }",
         ),
         ("crates/chorus-server/src/api_rogue_aud.rs", "fn q() -> &'static str { \"SELECT 1 FROM bucket_assignment\" }"),
+        // a second read answer defined outside `access/` (slice 1b stage A)
+        (
+            "crates/chorus-server/src/api_rogue_read.rs",
+            "pub(crate) fn op_visible_to(c: &C, a: &str, o: &Op) -> bool { true }",
+        ),
+        // ... and `find`'s query back in a module of its own (stage B moved `search_view.rs` into
+        // `access::read`, and Astra A-6's one-name exceptions went with it)
+        ("crates/chorus-server/src/search_view.rs", "pub fn message_sql() -> String { String::new() }"),
         // A fourth copy of "member of the space" inside files the wider `space_member` rule allows.
         (
             "crates/chorus-server/src/spaces.rs",
@@ -1116,10 +1221,20 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
             "fn q() -> &'static str { \"SELECT 1 FROM message m WHERE json_extract(m.visibility, '$.mode') IN ('all', 'members')\" }",
         ),
         (
-            "crates/chorus-server/src/identity_load.rs",
+            "crates/chorus-server/src/access/identity.rs",
             "fn exclusion_on_chain() -> bool { true }
              fn second_exclusion(c: &C) -> bool { c.prepare_cached(EXCLUDED_CHANNELS).is_ok() }
              fn third_exclusion() -> &'static str { \"SELECT 1 FROM pref WHERE key >= 'chat_exclude:'\" }",
+        ),
+        // I3a: a second reader of a remap's entries, and one inside the loader's file but outside `load`
+        (
+            "crates/chorus-server/src/api_rogue_remap.rs",
+            "fn heirs() -> &'static str { \"SELECT member_id FROM remap_member WHERE side = 'to'\" }",
+        ),
+        (
+            "crates/chorus-server/src/remap.rs",
+            "pub fn load() {}
+fn shortcut() -> &'static str { \"SELECT mode FROM remap_entry\" }",
         ),
         // Non-access / comment / test module mentions must NEVER falsely fail
         (
@@ -1135,7 +1250,7 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
                 fn fixture() {
                     let _ = "SELECT 1 FROM channel_permission";
                     let _ = "INSERT INTO scope_access VALUES (?1, ?2)";
-                    let _ = crate::identity_load::server_chat_policy;
+                    let _ = crate::access::identity::server_chat_policy;
                 }
             }
             "#,
@@ -1153,17 +1268,21 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         "api_rogue_scope.rs",
         "api_rogue_subj.rs",
         "api_rogue_aud.rs",
-        "membership predicate (owner OR present member): only `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/spaces.rs`",
-        "membership predicate (owner OR present member): only `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/visibility.rs`",
-        "membership predicate (owner OR present member): only `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/perms.rs` (fn `fallback_member`)",
-        "from a role lookup: ask `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_role.rs`",
-        "roster release: only `spaces::roster_for`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_roster.rs`",
+        "api_rogue_read.rs",
+        "read-side access answers defined outside access/] pattern leaked outside allow-list in `crates/chorus-server/src/search_view.rs`",
+        "membership predicate (owner OR present member): only `access::rights::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/spaces.rs`",
+        "membership predicate (owner OR present member): only `access::rights::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/visibility.rs`",
+        "membership predicate (owner OR present member): only `access::rights::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/perms.rs` (fn `fallback_member`)",
+        "from a role lookup: ask `access::rights::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_role.rs`",
+        "roster release: only `access::redact::roster_for`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_roster.rs`",
         "reference keys: only `op::REFERENCE_KEYS`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_refs.rs` (fn `KEYS`)",
-        "(the list of modes): only `visibility::message_row_shape_sql`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_shape.rs`",
-        "chain: only `identity_load::exclusion_on_chain`] pattern leaked outside allow-list in `crates/chorus-server/src/identity_load.rs` (fn `second_exclusion`)",
-        "chain: only `identity_load::exclusion_on_chain`] pattern leaked outside allow-list in `crates/chorus-server/src/identity_load.rs` (fn `third_exclusion`)",
+        "(the list of modes): only `access::item::message_row_shape_sql`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_shape.rs`",
+        "chain: only `access::identity::exclusion_on_chain`] pattern leaked outside allow-list in `crates/chorus-server/src/access/identity.rs` (fn `second_exclusion`)",
+        "chain: only `access::identity::exclusion_on_chain`] pattern leaked outside allow-list in `crates/chorus-server/src/access/identity.rs` (fn `third_exclusion`)",
         "declares its class: only `perms::WriteDenial::standing|live`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_denial.rs`",
         "refusal ack on the write path: only `ingest::denial_ack`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_refusal.rs`",
+        "api_rogue_remap.rs",
+        "only `lineage::from_rows` reads them (D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/remap.rs` (fn `shortcut`)",
     ] {
         assert!(
             violations.iter().any(|v| v.contains(expected_file)),
@@ -1174,4 +1293,56 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         !violations.iter().any(|v| v.contains("innocent_clean.rs")),
         "comments / test modules / plain space_member count must not false-positive: {violations:?}"
     );
+}
+
+/// IDENTITY §3.3 (I3a, D-443): the web and Android clients read a remap only through core
+/// (`lineage::from_rows`, through the bridges), never from the projection's `remap_entry` or
+/// `remap_member` rows themselves. One module per client may hand those rows to core's
+/// `lineage_resolve_many` (I3d's brief), as the server's loader hands its SQL rows to `from_rows`:
+/// `Replica::remaps` answers nothing while the app opens from its snapshot.
+#[test]
+fn clients_never_read_the_remap_rows_themselves() {
+    const LOADERS: &[&str] = &[
+        "web/src/lib/lineage.ts",
+        // Android's (I3e): it only hands the rows to core, once per change of them
+        "android/app/src/main/kotlin/garden/vayne/chorus/data/Lineage.kt",
+    ];
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n == "node_modules" || n == "build" || n == "generated") {
+                    continue;
+                }
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| ["ts", "js", "svelte", "kt"].iter().any(|k| x == *k)) {
+                out.push(p);
+            }
+        }
+    }
+    let root = workspace_root();
+    let mut files = Vec::new();
+    walk(&root.join("web/src"), &mut files);
+    walk(&root.join("android/app/src/main"), &mut files);
+    assert!(!files.is_empty(), "no client sources found under web/src or android/app/src/main");
+    let readers: Vec<(String, String)> = files
+        .iter()
+        .map(|p| {
+            let name = p.strip_prefix(&root).unwrap_or(p).display().to_string().replace('\\', "/");
+            (name, std::fs::read_to_string(p).unwrap_or_default())
+        })
+        .filter(|(name, text)| {
+            !name.ends_with(".test.ts") && (text.contains("remap_entry") || text.contains("remap_member"))
+        })
+        .collect();
+    for loader in LOADERS {
+        let text = readers.iter().find(|(name, _)| name == loader).map(|(_, text)| text);
+        assert!(
+            text.is_some_and(|t| t.contains("lineageResolveMany")),
+            "{loader} no longer hands remap rows to core: take it off the list"
+        );
+    }
+    let hits: Vec<&String> = readers.iter().map(|(name, _)| name).filter(|n| !LOADERS.contains(&n.as_str())).collect();
+    assert!(hits.is_empty(), "read a remap through core's lineage, not its rows: {hits:?}");
 }

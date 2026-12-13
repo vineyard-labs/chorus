@@ -42,7 +42,7 @@
 //!
 //! Nothing here is IO, clock or randomness: these are tables and pure functions.
 
-use std::collections::BTreeMap;
+use crate::map::Map as BTreeMap;
 use std::rc::Rc;
 
 use serde_json::{Map, Value};
@@ -392,6 +392,9 @@ pub const SEALED: &[(&str, &str, KeyRule)] = {
         ("reltype.set", "icon", Private),
         ("relationship.set", "to_label", Audience("visibility")),
         ("relationship.set", "note", Audience("visibility")),
+        // IDENTITY §3.2 remap.create: the note is the one sealed field (Private); step 1 refuses
+        // it (§4.11) until E3 seals it
+        ("remap.create", "note", Private),
         ("list.set", "name", Audience("visibility")),
         ("list.set", "description", Audience("visibility")),
         // §2.2 feed.set; query_ast is a tree, so its patterns match at any depth (§6.7). An `in:`
@@ -726,6 +729,22 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("relationship.set", "to_id"),
     ("relationship.set", "type_id"),
     ("relationship.set", "visibility"),
+    // IDENTITY §3.2 remap.create / remap.reverse: every field the server's stages read is plain
+    ("remap.create", "effective_at"),
+    ("remap.create", "until_at"),
+    ("remap.create", "scope"),
+    ("remap.create", "root"),
+    ("remap.create", "entries.*.id"),
+    ("remap.create", "entries.*.from"),
+    ("remap.create", "entries.*.to"),
+    ("remap.create", "entries.*.mode"),
+    ("remap.create", "entries.*.past"),
+    ("remap.create", "entries.*.counts"),
+    ("remap.create", "entries.*.handles"),
+    ("remap.create", "maintainer"),
+    ("remap.create", "visibility"),
+    ("remap.create", "companion_ids"),
+    ("remap.reverse", "reversed"),
     ("list.set", "visibility"),
     ("list.add", "member_id"),
     ("list.remove", "member_id"),
@@ -908,12 +927,12 @@ pub struct Classified {
     pub plain: Vec<String>,
     /// The typed segments of every path above, keyed by its text. Private so it cannot drift from
     /// the paths: [`Classified::seal`] and [`Classified::mark_plain`] are the only writers.
-    segments: std::collections::BTreeMap<String, Vec<Segment>>,
+    segments: crate::map::Map<String, Vec<Segment>>,
     /// Each sealed path's rule, keyed by its text, for the same reason `segments` is private: one
     /// writer. It answers "is this path sealed, and under which rule" in a lookup rather than a
     /// scan of every sealed path, so N sealed fields do not cost N comparisons each (laneB E1
     /// fix-r2 F3).
-    rules: std::collections::BTreeMap<String, KeyRule>,
+    rules: crate::map::Map<String, KeyRule>,
 }
 
 impl Classified {
@@ -1341,7 +1360,7 @@ fn walk_array(kind: &str, path: &Path, items: &[Value], prefs: PrefClass, out: &
     let is_copy_array = copy_parent(&path.segments)
         .is_some_and(|(_, tail)| matches!(tail, [Segment::Key(key)] if key == "attachments"));
     let by_id = !is_copy_array && id_addressed(kind, path.text());
-    let mut ids: std::collections::BTreeSet<ElementId> = std::collections::BTreeSet::new();
+    let mut ids: crate::map::Set<ElementId> = crate::map::Set::new();
     for (index, child) in items.iter().enumerate() {
         let (key, segment) = if by_id {
             let id = child
@@ -1931,9 +1950,9 @@ pub fn bound_values(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::map::{Map as BTreeMap, Set as BTreeSet};
     use crate::op::CATALOGUE;
     use serde_json::json;
-    use std::collections::{BTreeMap, BTreeSet};
 
     /// A realistic payload of every kind in the catalogue, as the clients write them (the web
     /// `sync.create` sites, Android `data/`, DATA_MODEL §3). Every path the tables say can occur
@@ -2289,6 +2308,14 @@ mod tests {
                 "type_id":"rel_partner","note":"Since spring.","visibility":{"mode":"friends"}}),
             ),
             ("relationship.delete", json!({})),
+            (
+                "remap.create",
+                json!({"effective_at":100,"until_at":200,"scope":"local","root":"mem_kai",
+                "entries":[{"id":"ent_1","from":["mem_june"],"to":["mem_wren"],"mode":"replaced",
+                "past":"heirs","counts":"merged","handles":"keep"}],"maintainer":"mem_kai",
+                "visibility":{"mode":"private"},"note":"env9","companion_ids":["op_1"]}),
+            ),
+            ("remap.reverse", json!({"reversed":true})),
             (
                 "list.set",
                 json!({"name":"Close friends","description":"People we trust.","visibility":{"mode":"private"}}),
@@ -3112,6 +3139,7 @@ mod tests {
     /// limit of the derivation: a shape `payload_shape` accepts and this list misses is not
     /// caught, so a change to `op.rs`'s kind-specific arms must update it in the same commit.
     const SHAPE_FIELDS: &[(&str, &[&str])] = &[
+        ("remap.reverse", &["reversed"]),
         (
             "attachment.create",
             &[

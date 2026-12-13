@@ -3,6 +3,7 @@
   import { onMount } from 'svelte';
   import { members } from '../data';
   import { cofrontPairs, csv, frontDaily, localDay, namedFrontDays, switchesPerDay, windowStart } from '../insights';
+  import { lineageOf } from '../lineage';
   import { sync, type Projection } from '../sync/client';
   import { duration, insightColumns, insightStats, memberOrder, RANGES, share, switchDelta, type InsightRange } from '../insights-view';
   import Segmented from './kit/Segmented.svelte';
@@ -32,7 +33,12 @@
   const loading = $derived(!!system && !named);
   const frontName = $derived(system?.fronts[front]?.name ?? 'Body');
   const layerName = $derived(system?.layers[selectedLayer]?.name ?? selectedLayer);
-  const sourceIntervals = $derived((savedView ? named?.saved.intervals : named?.effective.intervals) ?? []);
+  // time counts for whoever it reads as (IDENTITY §4.2 Record): before a remap by its entry's `past`,
+  // from it on the heirs'
+  const lineage = $derived(lineageOf(projection));
+  const recorded = $derived((savedView ? named?.saved.intervals : named?.effective.intervals) ?? []);
+  const sourceIntervals = $derived(lineage ? lineage.spans(recorded) : recorded);
+  const legacy = $derived(fold?.intervals ?? []);
   const layers = $derived.by(() => {
     const ids = new Set([...Object.keys(system?.layers ?? {}), ...sourceIntervals.map((i) => i.layer_id), selectedLayer]);
     return [...ids].map((id) => system?.layers[id] ?? { id, name: id, level: 2147483647, deleted: false })
@@ -41,8 +47,12 @@
   const layer = $derived(system ? selectedLayer : 'front');
   const people = $derived(new Map(members(projection).map((m) => [m.id, m])));
   const daily = $derived((system ? namedFrontDays(sourceIntervals, front, layer, from, now, timeZone)
-    : frontDaily(fold?.intervals ?? [], from, now, timeZone)).filter((r) => r.subject_type === 'member' && r.level === layer));
-  const displayIntervals = $derived(system ? sourceIntervals.map((i) => ({ ...i, level: i.layer_id })) : fold?.intervals ?? []);
+    : frontDaily(lineage ? lineage.spans(legacy) : legacy, from, now, timeZone)).filter((r) => r.subject_type === 'member' && r.level === layer));
+  // who was here together: time that reads as several stays with who was recorded, so nobody is counted
+  // as fronting beside their own lineage
+  const plain = $derived(system ? recorded.map((i) => ({ ...i, level: i.layer_id as string })) : legacy);
+  const displayIntervals = $derived(lineage ? lineage.spans<(typeof plain)[number]>(plain, true) : plain);
+  const credited = $derived(lineage ? lineage.spans<(typeof plain)[number]>(plain) : displayIntervals);
   const pairs = $derived(cofrontPairs(displayIntervals, from, now, layer));
   const changes = $derived(system ? savedView ? named?.saved.switches ?? [] :
     (named?.effective.changes ?? []).map((c) => ({ occurred_at: c.occurred_at, retracted: false })) : fold?.switches ?? []);
@@ -55,7 +65,7 @@
   const columns = $derived(insightColumns(daily, range, from, now, timeZone));
   const maxColumn = $derived(Math.max(1, ...columns.map((c) => c.total)));
   const order = $derived(memberOrder(daily));
-  const stats = $derived(insightStats(changes.filter((c) => !c.retracted).map((c) => c.occurred_at), displayIntervals as never, from, now, days, layer, timeZone));
+  const stats = $derived(insightStats(changes.filter((c) => !c.retracted).map((c) => c.occurred_at), displayIntervals as never, from, now, days, layer, timeZone, credited as never));
   const top = $derived(order[0]);
   const chartTitle = $derived((system ? 'Time by ' : 'Front time by ') + (range === 'week' ? 'day' : range === 'month' ? 'week' : 'month'));
   const patterns = $derived.by(() => {

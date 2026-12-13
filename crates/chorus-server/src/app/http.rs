@@ -541,8 +541,8 @@ fn who_lazy(
 }
 
 /// The check every REST write makes (`accounts::write_bar`, the one answer): a suspended account's
-/// devices and tokens read and export and write nothing (D-167), and a device below its sealed
-/// account's version gate writes nothing (ENCRYPTION §9.1, D-487), each with a code an app can
+/// devices and tokens read and export and write nothing (D-167), and a device below its account's
+/// version gate writes nothing (ENCRYPTION §9.1, D-487; IDENTITY §11.2), each with a code an app can
 /// recognise. `device` is the calling device, `None` for an API token. The op path has its own
 /// answers in `ingest`.
 fn may_write(conn: &rusqlite::Connection, account: &str, device: Option<&str>) -> Result<(), ApiError> {
@@ -553,8 +553,8 @@ fn may_write(conn: &rusqlite::Connection, account: &str, device: Option<&str>) -
             "suspended",
             "this account is suspended: it can read and export, but not write".into(),
         )),
-        Some(crate::accounts::Bar::UpgradeRequired) => {
-            Err(ApiError(StatusCode::FORBIDDEN, "upgrade_required", chorus_core::sync::UPGRADE_REQUIRED_TEXT.into()))
+        Some(crate::accounts::Bar::UpgradeRequired(text)) => {
+            Err(ApiError(StatusCode::FORBIDDEN, "upgrade_required", text.into()))
         }
     }
 }
@@ -1502,8 +1502,7 @@ async fn search_message(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
         lazy_repair(s, &headers, writer, |conn, p| {
-            let message = crate::search_view::CurrentView::new(conn, p)?
-                .card(&id)?
+            let message = crate::search::message_by_id(conn, p, &id)?
                 .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "message unavailable".into()))?;
             Ok(Json(message))
         })
@@ -1933,7 +1932,9 @@ async fn spaces_authors(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
-        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::spaces::authors(conn, &me.account_id, &id)?)))
+        session_repair(s, &headers, writer, |conn, me| {
+            Ok(Json(crate::access::redact::authors(conn, &me.account_id, &id)?))
+        })
     })
     .await
 }

@@ -4,7 +4,7 @@
   import { onDestroy, tick, untrack } from 'svelte';
   import { core, type Composed, type Entity } from '../core';
   import RichText from './RichText.svelte';
-  import { messages as allMessages, channels, contentWarningsAutoExpand, customEmojis, lastRead, latestMessage, memberMarks, members, messageById, messagePage, pinnedMessages, reactions, readPerMember, segmentParsing, shareReads, spaces, threadSummaries, unread, type MessageRow, type QuoteValue, type SnapshotItem, type TextRange } from '../data';
+  import { messages as allMessages, channels, contentWarningsAutoExpand, customEmojis, lastRead, latestMessage, members, messageById, messagePage, pinnedMessages, reactions, readPerMember, segmentParsing, shareReads, spaces, threadSummaries, unread, type MessageRow, type QuoteValue, type SnapshotItem, type TextRange } from '../data';
   import { activeViewers, memberVisible } from '../hidden';
   import { router } from '../router.svelte';
   import { quoteForTarget, snapshot } from '../selection';
@@ -51,6 +51,7 @@
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
   import { chatShown, privacyChannel } from '../chat-visible';
+  import { andNames, asRead, authorIds, authorText, lineageOf, privateWith, readMarks, subjectLine } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
   import { editDraft, inputDraft, markupDraft, parseComposer, updateDraft, mentionAt, mentionChoices, replaceSelection, unicodeEmoji, type MentionChoice, type ComposerDraft } from '../chat-composer';
   import { groups } from '../data';
@@ -486,7 +487,11 @@
     olderDone = false;
     olderError = '';
     // a reply started elsewhere ("Reply in…", "Reply privately") lands here
-    if (current) replyTo = takeReply(current.id, current.space_id);
+    const carried = current && takeReply(current.id, current.space_id);
+    if (carried) {
+      replyTo = carried.message;
+      if (carried.speaker && ownSenders.some((m) => m.id === carried.speaker)) chosen = carried.speaker;
+    }
   });
   $effect(() => { const value = draftProvenance; const isEditing = editing; untrack(() => { if (activeChannelId && !isEditing) saveDraft(activeChannelId, value); }); });
 
@@ -578,8 +583,8 @@
   async function replyPrivately(m: MessageRow) {
     if (!current || !space) return;
     if (space.kind === 'internal') {
-      const author = m.authors[0];
-      if (!speaker || !author || author === speaker) return;
+      const author = privateWith(lineage, m, speaker, (id) => ownIds.has(id));
+      if (!speaker || !author) return;
       const pair = [speaker, author];
       let dm = allChannels.find((c) => c.space_id === space.id && c.kind === 'member_dm' && !c.archived
         && c.member_ids?.length === 2 && pair.every((id) => c.member_ids?.includes(id)));
@@ -588,7 +593,7 @@
         const name = pair.map((id) => people.get(id)?.name ?? '?').join(' & ');
         sync.create('channel.create', scope, target, { space_id: space.id, kind: 'member_dm', name, member_ids: pair });
       }
-      carryReply(m, target);
+      carryReply(m, target, speaker);
       location.hash = `#/chat/${target}`;
     } else if (m.account_id && m.account_id !== sync.accountId) {
       const dm = await openDm(m.account_id);
@@ -941,6 +946,8 @@
   // the front exactly as switched (D-102: subsystems expand only for which side a bubble sits on)
   const shownFront = $derived({ entries: fronting, via: new Map<string, string>() });
   // the conversation's face and words (Figma F5.21 header and info)
+  // whose each of our records is (IDENTITY §4.2); null without a remap
+  const lineage = $derived(lineageOf(projection));
   const nameOf = (id: string) => { const m = people.get(id); return m?.display_name ?? m?.name ?? 'Someone'; };
   const systemName = $derived(String(projection.rows.system?.[sync.accountId]?.fields.name ?? 'your system'));
   const roomTitle = $derived(lockedOut ? 'Private chat' : current?.kind === 'thread' ? 'Thread'
@@ -1007,8 +1014,9 @@
       const a = directory.get(space?.id ?? '')?.accounts.find((x) => x.id === m.account_id);
       return a?.display_name ?? (a?.handle ? `@${a.handle}` : undefined);
     }
-    if (m.authors.length !== 1) return undefined;
-    const e = shownFront.entries.find((f) => f.subject_type === 'member' && f.subject_id === m.authors[0]);
+    const authors = authorIds(lineage, m);
+    if (authors.length !== 1) return undefined;
+    const e = shownFront.entries.find((f) => f.subject_type === 'member' && f.subject_id === authors[0]);
     return e && e.level !== innermost ? layerNames.get(e.level)?.toLowerCase() : undefined;
   }
   // members by where they are now (innermost layer first), with how far behind each one reads
@@ -1016,11 +1024,13 @@
     const order = frontLayers(projection, sync.accountId).map((l) => l.id);
     const marks = new Map(marksHere.map((x) => [x.member, x.at]));
     const inRoom = current?.member_ids?.length ? roomMembers.filter((m) => current.member_ids?.includes(m.id)) : roomMembers;
+    // whoever a message reads as wrote it: their own are never unread to them
+    const read = perMember ? asRead(lineage, visibleMsgs) : visibleMsgs;
     return inRoom.map((m) => {
       const e = shownFront.entries.find((f) => f.subject_type === 'member' && f.subject_id === m.id);
       const via = shownFront.via.get(m.id);
       const mark = perMember ? marks.get(m.id) : undefined;
-      const behind = mark === undefined ? 0 : visibleMsgs.filter((x) => !x.deleted && x.occurred_at > mark && !x.authors.includes(m.id)).length;
+      const behind = mark === undefined ? 0 : read.filter((x) => !x.deleted && x.occurred_at > mark && !x.authors.includes(m.id)).length;
       return { m, rank: (e ? order.indexOf(e.level) : 99) * 2 + (via ? 1 : 0), layer: e ? `${layerNames.get(e.level)?.toLowerCase() ?? ''}${via ? ` with ${via}` : ''}` : undefined, unread: behind };
     }).sort((a, b) => a.rank - b.rank || nameOf(a.m.id).localeCompare(nameOf(b.m.id)));
   });
@@ -1061,7 +1071,7 @@
     shownMsgs.map((m, j) => {
       const prev = shownMsgs[j - 1];
       const cont =
-        !!prev && !prev.deleted && prev.authors.join() === m.authors.join() && m.occurred_at - prev.occurred_at < 300_000 && m.segments.length === 1;
+        !!prev && !prev.deleted && prev.authors.join() === m.authors.join() && (!lineage || lineage.byline(prev) === lineage.byline(m)) && m.occurred_at - prev.occurred_at < 300_000 && m.segments.length === 1;
       return { m, cont };
     }),
   );
@@ -1070,7 +1080,10 @@
   type Line = { kind: 'msg'; key: string; m: MessageRow; cont: boolean; last: boolean } | { kind: 'day' | 'event' | 'since'; key: string; text: string };
   const fronts = $derived(space?.kind === 'internal' && !homeHidden && current?.special !== 'notes' && grouped.length
     ? frontEvents(projection.fronts[sync.accountId]?.intervals ?? [], grouped[0].m.occurred_at, Date.now(),
-      (type, id) => (type === 'member' ? (people.get(id)?.display_name ?? people.get(id)?.name) : undefined), (l) => layerNames.get(l))
+      (type, id, at) => {
+        const by = subjectLine(lineage, type, id, at);
+        return by ? andNames(by.ids.map(nameOf)) : type === 'member' ? (people.get(id)?.display_name ?? people.get(id)?.name) : undefined;
+      }, (l) => layerNames.get(l))
     : []);
   // the Handover chat adds who took a handover, and where the speaker's last stretch ended (F5.15)
   const frontLines = $derived.by((): { at: number; text: string; since?: boolean }[] => {
@@ -1179,13 +1192,13 @@
     }
   });
   const perMember = $derived(readPerMember(projection, sync.accountId));
-  const marksHere = $derived(current ? memberMarks(projection, current.id, sync.accountId) : []);
+  const marksHere = $derived(current ? readMarks(projection, current.id, sync.accountId) : []);
   const unseenBy = (m: MessageRow): string[] => perMember && marksHere.length ? core.readUnseenBy(m.occurred_at, m.id, marksHere) : [];
   // ticks on our messages (D-131): other accounts' reads only with our switch on and in a shared or direct chat
   const receiptsOn = $derived(shareReads(projection, sync.accountId) && !!current && !!space && space.kind !== 'internal');
   const ticks = $derived.by(() => {
     void receiptsRevision; // other accounts' reads arrive on the sync client's socket
-    return ownTicks(visibleMsgs, sync.accountId, perMember ? marksHere : [], receiptsOn && current ? sync.receipts(current.id) : []);
+    return ownTicks(asRead(lineage, visibleMsgs), sync.accountId, perMember ? marksHere : [], receiptsOn && current ? sync.receipts(current.id) : []);
   });
   $effect(() => {
     const id = current?.id;
@@ -1499,7 +1512,7 @@
     {#if showPins}
       <div class="pinned">
         {#each pinned as p (p.id)}
-          <div class="pin"><strong>{p.authors.map((a) => people.get(a)?.name ?? '?').join(' & ')}</strong> {p.cw ? `Content warning: ${p.cw}` : p.text.slice(0, 140)}</div>
+          <div class="pin"><strong>{authorText(lineage, p, (a) => people.get(a)?.name ?? '?')}</strong> {p.cw ? `Content warning: ${p.cw}` : p.text.slice(0, 140)}</div>
         {:else}
           <p class="muted">Nothing pinned yet.</p>
         {/each}
@@ -1510,7 +1523,7 @@
       <div class="thread-origin">
         <span>Original message</span>
         {#if threadParent && memberVisible(threadParent, space?.kind, activeMembers, viewingAs)}
-          <strong>{threadParent.authors.map((a) => people.get(a)?.name ?? 'Someone').join(' & ')}</strong>
+          <strong>{authorText(lineage, threadParent, (a) => people.get(a)?.name ?? 'Someone')}</strong>
           <p>{threadParent.deleted ? 'Message deleted' : threadParent.cw ? `Content warning: ${threadParent.cw}` : threadParent.text.slice(0, 240)}</p>
         {:else}
           <p>Original message unavailable</p>
@@ -1527,7 +1540,7 @@
         {#if history && memberVisible(history, ss.find((s) => s.id === history?.space_id)?.kind, activeMembers, viewingAs)}
           <article class="history-message" data-message-id={history.id}>
             <span class="hint">From server history · {new Date(history.occurred_at).toLocaleString()}</span>
-            <strong>{history.authors.map((id) => people.get(id)?.name ?? 'Someone').join(' & ')}</strong>
+            <strong>{authorText(lineage, history, (id) => people.get(id)?.name ?? 'Someone')}</strong>
             {#if history.cw && !historyRevealed}
               <button onclick={() => (historyRevealed = true)}>Content warning: {history.cw} · Show content</button>
             {:else}<p>{history.text}</p>{/if}
@@ -1545,7 +1558,7 @@
       {/if}
       {#each lockedOut ? [] : older as o (o.id)}
         <article class="older">
-          <span class="who">{o.authors.map((id) => people.get(id)?.name ?? 'Someone').join(' & ')}</span>
+          <span class="who">{authorText(lineage, o, (id) => people.get(id)?.name ?? 'Someone')}</span>
           <time>{new Date(o.occurred_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</time>
           {#if o.cw}<div class="hint">Content warning: {o.cw}</div>{:else}<p><RichText text={o.text} entities={o.entities} emoji={emojiById} /></p>{/if}
         </article>
@@ -1568,6 +1581,7 @@
         {#if m.id === firstUnread && boundary > 0}<div class="service unread-divider"><span>{pendingUnread} unread{readerName ? ` for ${readerName}` : ''}</span></div>{/if}
         <Message
           {m}
+          {lineage}
           handleOf={(id) => shownHandle(people.get(id), ownHandles)}
           cont={line.cont}
           last={line.last}
@@ -1577,12 +1591,12 @@
           {dark}
           lookup={(id) => { const found = messageById(projection, id); return found && memberVisible(found, space?.kind, activeMembers, viewingAs) ? found : undefined; }}
           mine={m.account_id === sync.accountId}
-          right={alignsRight(m, sync.accountId, alignedIds)}
+          right={alignsRight(asRead(lineage, [m])[0], sync.accountId, alignedIds)}
           onreply={() => { replyTo = m; quoting = null; editing = null; editingParts = null; box?.focus(); }}
           onreplyin={() => (replyIn = m)}
           unseen={unseenBy(m).map((id) => people.get(id)?.name ?? '?')}
           tick={ticks.get(m.id)}
-          onreplyprivately={(space?.kind === 'internal' ? !homeHidden && m.authors[0] !== speaker : m.account_id !== sync.accountId) ? () => void replyPrivately(m) : undefined}
+          onreplyprivately={(space?.kind === 'internal' ? !homeHidden && !!privateWith(lineage, m, speaker, (id) => ownIds.has(id)) : m.account_id !== sync.accountId) ? () => void replyPrivately(m) : undefined}
           onquote={(q) => { quoting = q; forwarding = null; quoteSourceSpaceId = current?.space_id ?? ''; quoteSourceChannelId = current?.id ?? ''; quoteSensitive = !!privacyRoot?.member_ids?.length || !!m.visibility && m.visibility.mode !== 'all'; replyTo = m; editing = null; editingParts = null; box?.focus(); }}
           onedit={() => startEdit(m)}
           ondelete={() => sync.create('message.delete', scope, m.id, {}, { memberId: speaker ?? undefined })}
@@ -1640,7 +1654,7 @@
     {#if slowMode && !canManage}<p class="hint slow">Slow mode: one message every {slowLabel(slowMode)} here.</p>{/if}
     {#if retainedAllowed && (replyTo || quoting || editing)}
       <div class="bar">
-        {#if editing}Editing message{:else if quoting}Quoting {#if 'items' in quoting}{quoting.items.length} {quoting.items.length === 1 ? 'message' : 'messages'}{:else}“{quoting.text.slice(0, 60)}”{/if}{:else if replyTo}Replying to {replyTo.authors.map((a) => people.get(a)?.name ?? '?').join(' & ')}{/if}
+        {#if editing}Editing message{:else if quoting}Quoting {#if 'items' in quoting}{quoting.items.length} {quoting.items.length === 1 ? 'message' : 'messages'}{:else}“{quoting.text.slice(0, 60)}”{/if}{:else if replyTo}Replying to {authorText(lineage, replyTo, (a) => people.get(a)?.name ?? '?')}{/if}
         {#if quoting}
           <button onclick={() => (quoteIn = true)}>Quote in…</button>
         {/if}

@@ -1,5 +1,5 @@
 {
-  "description": "D-138: here since before the state was set: it shows",
+  "description": "D-527: set while fronting, still the same stretch: it shows",
   "fn": "member_state_shown",
   "args": [
     {
@@ -17,7 +17,7 @@
     ]
   ],
   "expect": {
-    "since": 995000,
+    "left": null,
     "shown": true
   }
 }

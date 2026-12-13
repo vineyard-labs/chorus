@@ -26,7 +26,8 @@
 //! | `Config.prefs.hide_private` | `pref` key `chat.hide_private`: `false` turns it off, anything else leaves it on (§9.6) |
 //! | `Config.prefs.fronting_layers` | `pref` key `identity.fronting_layers`, device `''`: the layer ids (D-260); absent means Fronting and Co-conscious |
 //! | `Config.prefs.chat_exclude` | `pref` keys `chat_exclude:<channel>` (§5.7; I1 never applies them) |
-//! | `Config.lineage`, `.layer_follow`, `.locks`, `.held` | none today: empty (I2/I3/I6) |
+//! | `Config.lineage` | empty today. The rows exist from I3a (`remap`, `remap_entry`, `remap_member`, migration 0042; `remap::load` hands them to `lineage::from_rows`); this loader fills `Config.lineage` from `remap::load` in I3f, because reading it changes access |
+//! | `.layer_follow`, `.locks`, `.held` | none today: empty (I2/I6) |
 //! | `Moment.presence` | a configured account: `front_system_cache` through `fronts::current_readonly`, refolded up to `at` from the account's front ops when any came later; a legacy account: `front_interval` rows live at `at`, as `System::legacy` |
 //! | `Chats` | `channel` of the spaces in the account's `scope_access`: `kind`, `space.kind`, `member_ids` exactly as stored, `parent_message_id` resolved to the parent message's channel, `archived_at`, `deleted_at` |
 //!
@@ -82,8 +83,8 @@ pub struct Loaded {
 /// recipient of a message (outside a DM only for recipients it notifies; the worst case is that
 /// cost × those recipients); the delivery worker once per chat notification it delivers; a write
 /// once when it needs the speaker rule.
-pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
-    chat_policy_after(conn, account, at, channel, &crate::ancestry::walk(conn, channel)?)
+pub fn policy(conn: &Connection, account: &str, channel: &str, now: i64) -> anyhow::Result<access::ChatPolicy> {
+    policy_walked(conn, account, channel, &crate::access::chain::walk(conn, channel)?, now)
 }
 
 /// [`chat_policy`] with `channel`'s ancestry already walked: a fan-out walks it once per op and
@@ -115,32 +116,32 @@ pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> 
 /// `member` row, archived or deleted included, keeps the limit (`Kept::Members`/`Speakers::Members`),
 /// a malformed one is indeterminate (closed), and an exclusion on the chain narrows the speakers
 /// (`Speakers::Except`), so none of them shortcuts.
-pub fn chat_policy_after(
+pub fn policy_walked(
     conn: &Connection,
     account: &str,
-    at: i64,
     channel: &str,
-    walk: &crate::ancestry::WalkOutcome,
+    walk: &crate::access::chain::WalkOutcome,
+    now: i64,
 ) -> anyhow::Result<access::ChatPolicy> {
-    policy(conn, account, at, channel, walk, true)
+    policy_on(conn, account, now, channel, walk, true)
 }
 
 /// [`chat_policy`] without its shortcut: always a cold load and resolve once the chain reaches its
 /// root. Public only so the tests can compare the shortcut with it; nothing else calls it.
 #[doc(hidden)]
 pub fn resolved(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
-    policy(conn, account, at, channel, &crate::ancestry::walk(conn, channel)?, false)
+    policy_on(conn, account, at, channel, &crate::access::chain::walk(conn, channel)?, false)
 }
 
-fn policy(
+fn policy_on(
     conn: &Connection,
     account: &str,
     at: i64,
     channel: &str,
-    walk: &crate::ancestry::WalkOutcome,
+    walk: &crate::access::chain::WalkOutcome,
     shortcut: bool,
 ) -> anyhow::Result<access::ChatPolicy> {
-    let crate::ancestry::WalkOutcome::Root { space_id, hops } = walk else {
+    let crate::access::chain::WalkOutcome::Root { space_id, hops } = walk else {
         return Ok(CLOSED);
     };
     if !shortcut {
@@ -175,7 +176,7 @@ fn policy(
 
 /// The answer 4b and 4c agree on: open when the space is readable and no hop is archived or
 /// deleted, closed otherwise.
-fn shortcut_answer(readable: bool, hops: &[crate::ancestry::ChainStep]) -> access::ChatPolicy {
+fn shortcut_answer(readable: bool, hops: &[crate::access::chain::ChainStep]) -> access::ChatPolicy {
     let open = readable && !hops.iter().any(|h| h.channel.archived || h.channel.deleted);
     if open { OPEN } else { CLOSED }
 }
@@ -188,7 +189,7 @@ fn shortcut_answer(readable: bool, hops: &[crate::ancestry::ChainStep]) -> acces
 fn dm_lists_none_of_ours(
     conn: &Connection,
     account: &str,
-    hops: &[crate::ancestry::ChainStep],
+    hops: &[crate::access::chain::ChainStep],
 ) -> anyhow::Result<bool> {
     for hop in hops {
         let Some(raw) = hop.channel.member_ids.as_deref() else { continue };
@@ -227,13 +228,13 @@ impl ChatReader {
     /// Stage 4 for `channel`, whose `Root` walk the caller already has (`hops`). `None` when no
     /// `chat_exclude:` row of the account lies on the chain: then stage 4 reads nothing an
     /// exclusion changes, and the caller's own rules (liveness, and D-098's kept chats from the
-    /// recorded front in `search_view`) stand. Otherwise `Some(visible)`, after at most one load
+    /// recorded front in `read::CurrentView`) stand. Otherwise `Some(visible)`, after at most one load
     /// and resolve per reader, so search pays the resolve only for an excluded chat (SPEC §9).
     pub fn visible(
         &mut self,
         conn: &Connection,
         channel: &str,
-        hops: &[crate::ancestry::ChainStep],
+        hops: &[crate::access::chain::ChainStep],
     ) -> anyhow::Result<Option<bool>> {
         if !exclusion_on_chain(conn, &self.account, hops, &mut self.excluded)? {
             return Ok(None);
@@ -1024,7 +1025,11 @@ fn classified(kind: &str) -> Option<Touch> {
 
         // everything else, kind by kind
         // (E2a: stage 1's key records change no identity configuration and no chat)
-        "key.root"
+        // (I3a: `Config.lineage` does not read the remap rows yet; I3f fills it from
+        // `remap::load` and moves these two to `Config`)
+        "remap.create"
+        | "remap.reverse"
+        | "key.root"
         | "key.wrap"
         | "key.device"
         | "key.recovery"
@@ -1166,10 +1171,25 @@ pub fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
 /// The chain below names a sequence of stored rows, and an op id does not determine one: a rolled-back
 /// batch is resent with the same client-assigned id, while the server re-stamps `occurred_at` on every
 /// attempt (`ingest::accept` → `time::correct`, from the receive time and the session's clock sample),
-/// and a client's outbox may resent a queued id with a coalesced payload. `seq` is deliberately absent
-/// (a rolled-back rowid is handed out again); everything the presence/config/chats readers fold goes
-/// in, so two stored rows with the same id but a different time, HLC or payload are two revisions
-/// (Opus, ACCESS-0 r4 finding M1′).
+/// and a client's outbox may resent a queued id with a coalesced payload. Everything the
+/// presence/config/chats readers fold goes in, so two stored rows with the same id but a different
+/// time, HLC or payload are two revisions (Opus, ACCESS-0 r4 finding M1′).
+///
+/// In: `id`, `kind`, `v`, `scope`, `entity_id`, `member_id`, `hlc`, `occurred_at`, `device_at`, the
+/// canonical payload, and `account_id` (the pref projection keys a `pref.set` on it, not on its scope).
+/// Left out, each because no reader of these counters folds it (ACCESS-0 r4 N1):
+///
+/// - `seq`: a SQLite rowid; a rolled-back one is handed out again, so it would name no history;
+/// - `received_at`: the server's receive stamp; the readers order by `occurred_at`/`hlc` (time rules,
+///   fronts) and never by when the server got the op;
+/// - `device_id`: a device pref names its device in the payload (`device`), which is in;
+/// - `tz_offset_min`, `mono`, `boot_id`, `time_source`, `time_suspect`: clock evidence `time::correct`
+///   already turned into `occurred_at`, which is in;
+/// - `seen_seq`: the sender's sync cursor, never projected;
+/// - `restored`: a restore replay stores the op as first written; the flag changes no folded field.
+///
+/// **A reader that starts folding another op column must add it here**, or two different histories
+/// could share a revision and a cache entry.
 fn stored_op_digest(o: &Op) -> String {
     fn field(b: &mut Vec<u8>, bytes: &[u8]) {
         b.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -1190,8 +1210,11 @@ fn stored_op_digest(o: &Op) -> String {
     field(&mut b, &o.occurred_at.unwrap_or_default().to_le_bytes());
     b.push(u8::from(o.occurred_at.is_some()));
     field(&mut b, &o.device_at.to_le_bytes());
+    opt_field(&mut b, o.account_id.as_deref());
     // the payload exactly as the projector reads it: `serde_json` prints one `Value` the same way
-    // every time, and these payloads are small (a message's text is not on a bumping op)
+    // every time. Config and presence ops carry small payloads; a `message.send`/`forward` that is a
+    // waiting thread's late parent (`Touch::ChatsIfParent`) carries the whole message, text included,
+    // so `bump_chats` digests it once for all the spaces it bumps (ACCESS-0 r4 N2).
     field(&mut b, &serde_json::to_vec(&o.payload).unwrap_or_default());
     crate::hex(&Sha256::digest(&b)[..16])
 }
@@ -1207,11 +1230,11 @@ fn stored_op_digest(o: &Op) -> String {
 /// same history yields the same id, and the same history yields the same answer — whether the fill
 /// happened in a committed op, a `SAVEPOINT accept_op` that rolled back, or a whole batch that did
 /// (Opus, ACCESS-0 r3 finding M1, r4 finding M1′).
-fn chained_rev(prev: &str, o: &Op) -> String {
+fn chained_rev(prev: &str, digest: &str) -> String {
     let mut h = Sha256::new();
     h.update(prev.as_bytes());
     h.update([0u8]);
-    h.update(stored_op_digest(o).as_bytes());
+    h.update(digest.as_bytes());
     crate::hex(&h.finalize()[..16])
 }
 
@@ -1222,14 +1245,14 @@ fn stored_rev(conn: &Connection, sql: &str, key: &str) -> anyhow::Result<String>
 }
 
 fn bump_presence(conn: &Connection, account: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
-    let rev = chained_rev(&stored_rev(conn, PRESENCE_REV, account)?, o);
-    conn.prepare_cached(BUMP_PRESENCE)?.execute(params![account, seq, rev])?;
+    let rev = chained_rev(&stored_rev(conn, PRESENCE_REV, account)?, &stored_op_digest(o));
+    conn.prepare_cached(BUMP_PRESENCE)?.execute(params![account, seq, rev, chorus_core::identity::CONFIG_VERSION])?;
     Ok(())
 }
 
 fn bump_config(conn: &Connection, account: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
-    let rev = chained_rev(&stored_rev(conn, CONFIG_REV, account)?, o);
-    conn.prepare_cached(BUMP_CONFIG)?.execute(params![account, seq, rev])?;
+    let rev = chained_rev(&stored_rev(conn, CONFIG_REV, account)?, &stored_op_digest(o));
+    conn.prepare_cached(BUMP_CONFIG)?.execute(params![account, seq, rev, chorus_core::identity::CONFIG_VERSION])?;
     Ok(())
 }
 
@@ -1241,8 +1264,13 @@ fn bump_chats(conn: &Connection, finder: &str, key: &str, seq: i64, o: &Op) -> a
         .prepare_cached(finder)?
         .query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
+    if spaces.is_empty() {
+        return Ok(());
+    }
+    // one digest of the op for every space it bumps (a late parent's payload is a whole message)
+    let digest = stored_op_digest(o);
     for (space, prev) in spaces {
-        conn.prepare_cached(BUMP_CHATS)?.execute(params![seq, chained_rev(&prev, o), space])?;
+        conn.prepare_cached(BUMP_CHATS)?.execute(params![seq, chained_rev(&prev, &digest), space])?;
     }
     Ok(())
 }
@@ -1274,7 +1302,7 @@ pub fn loads_on_this_thread() -> u64 {
 fn exclusion_on_chain(
     conn: &Connection,
     account: &str,
-    hops: &[crate::ancestry::ChainStep],
+    hops: &[crate::access::chain::ChainStep],
     cache: &mut Option<std::collections::HashSet<String>>,
 ) -> anyhow::Result<bool> {
     if cache.is_none() {
@@ -1435,7 +1463,7 @@ fn listed(raw: &str) -> Result<Vec<String>, Malformed> {
     Ok(ids)
 }
 
-/// One chat row of [`crate::ancestry::ACCOUNT_CHATS`] as the core resolver reads it; the thread
+/// One chat row of [`crate::access::chain::ACCOUNT_CHATS`] as the core resolver reads it; the thread
 /// parent channel (one hop) is resolved by that statement, inside the ancestry module (D-443).
 fn chat(
     id: String,
@@ -1566,10 +1594,11 @@ const SPACE_FOR_POLICY: &str = "SELECT s.kind, s.deleted_at IS NULL
 /// The account's own spaces come from `scope_access` (primary key `(account_id, scope)`); each
 /// thread's parent channel is one primary-key hop, resolved in the ancestry module (D-443). The
 /// statement is built once (it names the message-channel choke point) and cached.
-static CHANNELS: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::ancestry::account_chats);
+static CHANNELS: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::access::chain::account_chats);
 
 /// [`CHANNELS`] for one space (`?2`): stage 4's `Chats` for the space the answered chain is in.
-static CHATS_IN_SPACE: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::ancestry::account_chats_in_space);
+static CHATS_IN_SPACE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(crate::access::chain::account_chats_in_space);
 
 /// The account's invalidation counters and the database's generation token, one statement (the
 /// generation is a single `server_meta` row; the counters a primary-key lookup). `?2` is
@@ -1646,11 +1675,16 @@ const CONFIG_REV: &str = "SELECT coalesce(config_op_id, '') FROM identity_cache 
 
 const PRESENCE_REV: &str = "SELECT coalesce(presence_op_id, '') FROM identity_cache WHERE account_id = ?1";
 
-const BUMP_CONFIG: &str = "INSERT INTO identity_cache(account_id, config_seq, config_op_id) VALUES (?1, ?2, ?3)
-        ON CONFLICT(account_id) DO UPDATE SET config_seq = excluded.config_seq, config_op_id = excluded.config_op_id";
+/// Each bump also stamps `version`, the `Config` shape a stored `config` follows
+/// (`identity::CONFIG_VERSION`, IDENTITY §3.4); `config` itself stays NULL (ACCESS §4.3).
+const BUMP_CONFIG: &str =
+    "INSERT INTO identity_cache(account_id, config_seq, config_op_id, version) VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT(account_id) DO UPDATE SET config_seq = excluded.config_seq, config_op_id = excluded.config_op_id,
+            version = excluded.version";
 
-const BUMP_PRESENCE: &str = "INSERT INTO identity_cache(account_id, presence_seq, presence_op_id) VALUES (?1, ?2, ?3)
-        ON CONFLICT(account_id) DO UPDATE SET presence_seq = excluded.presence_seq, presence_op_id = excluded.presence_op_id";
+const BUMP_PRESENCE: &str = "INSERT INTO identity_cache(account_id, presence_seq, presence_op_id, version) VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT(account_id) DO UPDATE SET presence_seq = excluded.presence_seq, presence_op_id = excluded.presence_op_id,
+            version = excluded.version";
 
 /// A `channel.*` op's space: through the channel row it just projected (primary key). Stage 4 is the
 /// only reader of the revision.
@@ -1700,9 +1734,230 @@ pub fn statements() -> Vec<(&'static str, String)> {
     ]
 }
 
+// ─── G7 for writes and notifications (formerly in `perms.rs`) ────────────────────────────────
+
+/// D-098's notification rule at `now`, including closed chats and hard exclusions (formerly
+/// `perms::kept_answer`, which read the wall clock). Read-only.
+pub fn kept(conn: &Connection, account: &str, channel: &str, now: i64) -> anyhow::Result<access::Kept> {
+    Ok(policy(conn, account, channel, now)?.kept)
+}
+
+/// A chat with a member who is a subsystem (D-092) includes everyone inside them, recursively
+/// (owner, 2026-11-02): the `member_subsystem:<id>` account pref names their subsystem group, and
+/// its present, active members are inside. One with someone inside never reaches the subsystem.
+pub(crate) fn with_parts(conn: &Connection, account: &str, mut ids: Vec<String>) -> rusqlite::Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(ids);
+    }
+    let mut inside = conn.prepare_cached(
+        "SELECT gm.member_id FROM pref p
+         JOIN member_group g ON g.id = json_extract(p.value, '$') AND g.account_id = ?1
+              AND g.kind = 'subsystem' AND g.deleted_at IS NULL
+         JOIN group_membership gm ON gm.group_id = g.id AND gm.is_present
+         JOIN member m ON m.id = gm.member_id AND m.account_id = ?1 AND m.archived_at IS NULL AND m.deleted_at IS NULL
+         WHERE p.account_id = ?1 AND p.device_id = '' AND p.key = 'member_subsystem:' || ?2
+         ORDER BY gm.member_id",
+    )?;
+    let mut i = 0;
+    while i < ids.len() {
+        let found: Vec<String> =
+            inside.query_map(params![account, ids[i]], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for id in found {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        i += 1;
+    }
+    Ok(ids)
+}
+
+/// D-097/D-098: a channel whose `member_ids` name the reader's own members is a kept chat; only a
+/// reader whose current front includes one of them may see it — in the system's own space or a DM
+/// (in a shared space `member_ids` has no such effect, D-155). Search always uses the recorded
+/// current front, regardless of the chat-list toggle.
+pub(crate) fn kept_chat_rule(
+    conn: &Connection,
+    account: &str,
+    kind: &str,
+    space_kind: &str,
+    listed: &[String],
+    front: &std::collections::HashSet<String>,
+) -> rusqlite::Result<bool> {
+    let internal_private = space_kind == "internal" && (kind == "member_dm" || !listed.is_empty());
+    let own: Vec<String> = listed
+        .iter()
+        .filter(|id| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM member WHERE id=?1 AND account_id=?2)",
+                params![id, account],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    if !(internal_private || (space_kind == "dm" && !own.is_empty())) {
+        return Ok(true);
+    }
+    let included = with_parts(conn, account, own)?;
+    Ok(included.iter().any(|m| front.contains(m)))
+}
+
+fn member_account(conn: &Connection, member: &str) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached("SELECT account_id FROM member WHERE id = ?1")?
+        .query_row([member], |r| r.get(0))
+        .optional()
+        .map(Option::flatten)
+}
+
+fn string_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// D-098, private chats in a DM space (D-155): an account whose members a chat is kept
+/// to (`member_ids`) speaks there only as them; `member_ids` names only members of the space's
+/// accounts; and only an account changes which of its own members are listed, so the other side
+/// can't open someone's private chat to the rest of their system. `Some(reason)`: refused. G7 for a
+/// write (ACCESS.md §2.10), judged at `now` (formerly `perms::private_chat`).
+pub(crate) fn speaker_denial(
+    conn: &Connection,
+    author: &str,
+    o: &Op,
+    space: &str,
+    kind: Option<&str>,
+    now: i64,
+) -> anyhow::Result<Option<String>> {
+    let p = &o.payload;
+    let k = o.kind.as_str();
+    if matches!(k, "channel.create" | "channel.set") {
+        // D-155: `member_ids` has no effect outside a DM space, so this half runs only there.
+        if kind != Some("dm") {
+            return Ok(None);
+        }
+        let Some(listed) = p.get("member_ids") else { return Ok(None) };
+        let listed = string_list(Some(listed));
+        for id in &listed {
+            // a member not projected yet is left alone, like any early reference
+            if let Some(account) = member_account(conn, id)?
+                && !crate::access::rights::is_member(conn, &account, space)?
+            {
+                return Ok(Some("a private chat can only name members of the accounts in it".into()));
+            }
+        }
+        if let Some(channel) = o.entity() {
+            let before: Option<Option<String>> = conn
+                .prepare_cached("SELECT member_ids FROM channel WHERE id = ?1")?
+                .query_row([channel], |r| r.get(0))
+                .optional()?;
+            // Create is a field-level LWW upsert too. A fresh op id targeting an existing
+            // channel must preserve the peer's entries exactly as a set would. A first create
+            // may still name either side, and an omitted list does not write this field.
+            let Some(before) = before else { return Ok(None) };
+            let before = string_list(before.and_then(|s| serde_json::from_str::<Value>(&s).ok()).as_ref());
+            let others = |ids: &[String]| -> rusqlite::Result<std::collections::BTreeSet<String>> {
+                let mut out = std::collections::BTreeSet::new();
+                for id in ids {
+                    if member_account(conn, id)?.as_deref() != Some(author) {
+                        out.insert(id.clone());
+                    }
+                }
+                Ok(out)
+            };
+            if others(&before)? != others(&listed)? {
+                return Ok(Some("only an account changes which of its members a private chat is kept to".into()));
+            }
+        }
+        return Ok(None);
+    }
+    let Some(channel) = crate::access::state::chat_target(conn, o)? else { return Ok(None) };
+    let dm = kind == Some("dm");
+    // D-155/D-264: a shared chat has no speaker rule but an exclusion's. `chat_policy` answers a
+    // shared chat for an author without exclusions from the walk alone (D3 r10: this was the
+    // write path's own shortcut; it is now the one copy, shared with fan-out and delivery).
+    let policy = policy(conn, author, &channel, now)?;
+    if matches!(policy.speakers, access::Speakers::Closed) {
+        // A truly unprojected channel is an early reference. An existing channel whose policy
+        // is closed (including a broken thread or a deleted space) refuses every write here.
+        // Outside a DM, `read_only` answered every chat that is not available first (D-271);
+        // what is left is a chain `read_only` could not read, which is closed too.
+        let exists: bool = conn
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM channel WHERE id = ?1)")?
+            .query_row([&channel], |r| r.get(0))?;
+        return Ok(exists.then(|| refusal(dm)));
+    }
+    let units = attribution(conn, o)?;
+    let allowed = if units.is_empty() {
+        policy.speakers.allows(None)
+    } else {
+        units.iter().all(|unit| match unit.as_slice() {
+            [] => policy.speakers.allows(None),
+            speakers => speakers.iter().all(|speaker| policy.speakers.allows(Some(speaker))),
+        })
+    };
+    Ok((!allowed).then(|| refusal(dm)))
+}
+
+/// Who the record `o` projects speaks as, read from the pure core fold (`chorus_core::model::fold_message`)
+/// for messages and from `member_id` for reactions (D3 r5 Astra 2, Opus M2, D3 r7 Group C):
+///
+/// - For `message.send`, `message.forward`, and `message.edit`: folds all existing applied ops
+///   for the message entity together with `o` through `chorus_core::model::project`, respecting
+///   per-field LWW clocks (so an offline edit whose `segments` lose LWW while `text` wins is judged
+///   against the surviving stored speakers). An edit can't change a message's `authors` or
+///   `attachments` (D-227, ENCRYPTION §3.3: sealed fields bind the creating op's values), so the fold
+///   keeps the creating op's `authors` and the implicit segment made from them; an edit attributes
+///   words only through `segments`. Empty author strings are filtered out so `""` counts as
+///   unattributed (D-272).
+/// - For `reaction.add` / `reaction.remove`: `payload.member_id`.
+fn attribution(conn: &Connection, o: &Op) -> anyhow::Result<Vec<Vec<String>>> {
+    let p = &o.payload;
+    Ok(match o.kind.as_str() {
+        "message.send" | "message.forward" | "message.edit" => {
+            let id = crate::access::subject::of(o).unwrap_or_default();
+            let existing = if id.is_empty() { Vec::new() } else { crate::oplog::for_entity(conn, id)? };
+            chorus_core::model::fold_message(existing.iter(), o, id).attribution
+        }
+        "reaction.add" | "reaction.remove" => {
+            vec![
+                p.get("member_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .into_iter()
+                    .collect(),
+            ]
+        }
+        _ => Vec::new(),
+    })
+}
+
+/// The refusal text. In a DM it is D-098's (§5.7 reuses it for an exclusion there): the chat is
+/// kept to some of the author's members, or cannot be read at all. Outside a DM the only speaker
+/// rule is D-264's exclusion, and a shared room is not a private chat, so D-098's sentence would be
+/// false there (D3 r3 finding 6).
+fn refusal(dm: bool) -> String {
+    if dm {
+        "this private chat is kept to some of your members: only they can speak here".into()
+    } else {
+        "this chat is closed to some of your members: they can't speak here".into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The revision a bump of `o` chains onto `prev` (production digests the op once per bump).
+    fn chained_rev(prev: &str, o: &Op) -> String {
+        super::chained_rev(prev, &stored_op_digest(o))
+    }
     use chorus_core::hlc::Hlc;
     use serde_json::json;
 
@@ -2014,7 +2269,7 @@ mod tests {
         assert!(config.is_none(), "the row's `config` is the writer's alone (NULL in slice 0)");
         let version: i64 =
             c.query_row("SELECT version FROM identity_cache WHERE account_id = 'a'", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 0);
+        assert_eq!(version, chorus_core::identity::CONFIG_VERSION, "a bump stamps the Config shape (IDENTITY §3.4)");
     }
 
     /// ACCESS-0 (Opus r4 M1′): the chain names the op **as stored**. An op id does not determine a
@@ -2035,11 +2290,15 @@ mod tests {
         rehlc.hlc = Hlc::new(2, 0, 9);
         let mut rekinded = base.clone();
         rekinded.kind = "front.define".into();
+        // the pref projection keys on the op's account, not its scope (ACCESS-0 r4 N1)
+        let mut reaccounted = base.clone();
+        reaccounted.account_id = Some("another".into());
         for (why, other) in [
             ("a re-stamped time", &restamped),
             ("a changed payload", &repayloaded),
             ("another HLC", &rehlc),
             ("another kind", &rekinded),
+            ("another account", &reaccounted),
         ] {
             assert_ne!(stored_op_digest(&base), stored_op_digest(other), "{why} must be another digest");
             assert_ne!(chained_rev("", &base), chained_rev("", other), "{why} must be another revision");

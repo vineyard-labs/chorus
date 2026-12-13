@@ -98,15 +98,76 @@ class FrontingDisplayTest {
         }
     }
 
-    @Test fun aStateMeantToClearStaysGoneOnceTheyLeftAndCameBack() {
+    /** The core's clear-on-leave vectors (D-527): the same leave, and the same answer. */
+    @Test fun clearsAStateAsTheCoreDoes() {
+        val dir = java.io.File(System.getProperty("chorus.fixtures"), "member_state")
+        val cases = dir.listFiles { f -> f.name.startsWith("clear_on_leave_") && f.name.endsWith(".json") }.orEmpty().sortedBy { it.name }
+        assertTrue(cases.size > 10)
+        for (file in cases) {
+            val case = JSONObject(file.readText())
+            val status = FrontingDisplay.status(case.getJSONArray("args").getJSONObject(0))!!
+            val intervals = case.getJSONArray("args").getJSONArray(1)
+            val left = FrontingDisplay.lastLeave((0 until intervals.length()).map { intervals.getJSONArray(it) }
+                .map { it.getLong(0) to (if (it.isNull(1)) null else it.getLong(1)) })
+            val expect = case.getJSONObject("expect")
+            assertEquals(file.name, if (expect.isNull("left")) null else expect.getLong("left"), left)
+            assertEquals(file.name, expect.getBoolean("shown"), FrontingDisplay.statusShowing(status, left))
+        }
+    }
+
+    /** One pass in core over all the fronts per front change, and no front's history read for it (D-527). */
+    @Test fun lastLeavesAreAskedForOncePerFrontChange() {
+        var asked = 0
+        val cache = NamedHistoryCache()
+        fun read(revision: Long) = cache.lastLeaves("acct", revision) { asked++; """{"ama":30}""" }
+        repeat(20) { assertEquals(mapOf("ama" to 30L), read(1)) }
+        assertEquals(1, asked)
+        read(2)
+        assertEquals(2, asked)
+    }
+
+    /** No front has arrived at all: not "nobody ever left", so a state that may have cleared waits. */
+    @Test fun noFrontAtAllIsUnknownNotNeverLeft() {
+        assertNull(FrontingDisplay.legacyLeaves(Model.parse(JSONObject("""{"rows":{},"sets":{},"fronts":{}}"""), "acct")))
+        fun left(intervals: String) = FrontingDisplay.legacyLeaves(Model.parse(
+            JSONObject("""{"rows":{},"sets":{},"fronts":{"acct":{"current":[],"switches":[],"intervals":$intervals}}}"""), "acct"))
+        assertEquals(emptyMap<String, Long>(), left("[]"))
+        assertEquals(mapOf("fox" to 20L), left("""[{"id":"i","subject_type":"member","subject_id":"fox","level":"front","start_at":10,"end_at":20}]"""))
+    }
+
+    @Test fun aStateMeantToClearIsGoneOnceTheyLeftAfterItWasSet() {
         val clears = MemberStatus(listOf("tired"), null, 1_000_000, true)
         assertTrue(FrontingDisplay.statusShowing(clears, 900_000))
-        assertTrue("a slow clock isn't a return", FrontingDisplay.statusShowing(clears, 1_030_000))
+        assertTrue("a slow clock isn't a leave", FrontingDisplay.statusShowing(clears, 1_030_000))
         assertFalse(FrontingDisplay.statusShowing(clears, 2_000_000))
         assertTrue(FrontingDisplay.statusShowing(clears, null))
         assertTrue(FrontingDisplay.statusShowing(clears.copy(clearOnLeave = false), 2_000_000))
         assertEquals("tired", FrontingDisplay.statusChoices(emptyList(), null).first())
         assertTrue("On a walk" in FrontingDisplay.statusChoices(emptyList(), MemberStatus(listOf("On a walk"))))
+    }
+
+    @Test fun theStatusLineIsTheLabelWhileItStillShows() {
+        val states = listOf(CustomState("b1", "Blurry", null, null, null))
+        val clears = MemberStatus(listOf("low_spoons"), "Typing only", 1_000_000, true)
+        assertEquals("Low spoons · Typing only", FrontingDisplay.statusLineFor(clears, states, 900_000))
+        assertEquals("never left: nothing to clear yet", "Low spoons · Typing only", FrontingDisplay.statusLineFor(clears, states, null))
+        assertNull("left after setting it", FrontingDisplay.statusLineFor(clears, states, 2_000_000))
+        assertEquals("Blurry", FrontingDisplay.statusLineFor(MemberStatus(listOf("state:b1")), states, 2_000_000))
+        assertNull(FrontingDisplay.statusLineFor(null, states, 5))
+        assertNull(FrontingDisplay.statusLineFor(MemberStatus(), states, null))
+    }
+
+    @Test fun eachMemberGetsTheLineThatStillShowsAndNobodyElse() {
+        val statuses = mapOf(
+            "fox" to MemberStatus(listOf("busy"), null, 1_000_000, true),                // left after it was set: gone
+            "ama" to MemberStatus(listOf("tired"), "slow day", 1_000_000, true),         // never left: shown
+            "nai" to MemberStatus(listOf("needs_quiet"), null, 1_000_000, false),        // never clears
+            "vio" to MemberStatus(listOf("busy"), null, 1_000_000, true))                // left as it was set, within the slack: shown
+        val lines = FrontingDisplay.statusLines(statuses, emptyList(), mapOf("fox" to 2_000_000L, "vio" to 1_000_000L, "nai" to 2_000_000L))
+        assertEquals(mapOf("ama" to "Tired · slow day", "nai" to "Needs quiet", "vio" to "Busy"), lines)
+        assertTrue("sab has no state", "sab" !in lines)
+        assertEquals("the history isn't read yet: only what never clears", mapOf("nai" to "Needs quiet"), FrontingDisplay.statusLines(statuses, emptyList(), null))
+        assertTrue(FrontingDisplay.statusLines(emptyMap(), emptyList(), emptyMap()).isEmpty())
     }
 
     @Test fun sceneSortsEntriesIntoNestedSeparateAndAway() {
@@ -159,10 +220,42 @@ class FrontingDisplayTest {
                 Entry("member", "vio", "present", false), Entry("member", "nai", "cocon", false))),
             FrontState("6", 600, listOf(Entry("member", "fox", "front", true))),
         )
-        val lines = FrontStory.lines(states, order, "present", { it }, { _, id -> id.replaceFirstChar(Char::uppercase) })
+        val lines = FrontStory.lines(states, order, "present", { it }, { _, id, _, _ -> id.replaceFirstChar(Char::uppercase) })
         assertEquals(listOf("Ama started fronting", "Fox took over from Ama", "Vio came close", "Nai came close",
             "Ama joined Fox", "Nai moved inward", "Ama left", "Vio left", "Nai left"), lines.map { it.text })
         assertEquals(listOf("front", "front", "present", "present", "front", "cocon", null, null, null), lines.map { it.layerId })
+    }
+
+    @Test fun theStoryNamesPeopleAsARemapReadsThem() {
+        fun at(id: String, t: Long, vararg e: Pair<String, String>) = FrontState(id, t, e.map { (who, layer) -> Entry("member", who, layer, false) })
+        val states = listOf(at("1", 100, "wren" to "front"), at("2", 200, "ember" to "front", "kit" to "present"),
+            at("3", 300, "ember" to "front", "wren" to "front", "kit" to "other"),
+            at("4", 400, "ember" to "front", "wren" to "front", "fox" to "front", "pair" to "other"),
+            at("5", 500, "fox" to "front", "wren" to "front"), at("6", 600, "ember" to "front", "kit" to "front"))
+        val names = mapOf("wren" to "Ember", "ember" to "Ember", "kit" to "Kit", "fox" to "Fox", "pair" to "Wren and Ash")
+        val lines = FrontStory.lines(states, listOf("front", "present"), "present", { it }, { _, id, _, _ -> names.getValue(id) }) { _, id, _ ->
+            when (id) { "pair" -> listOf("wren2", "ash"); "wren" -> listOf("ember"); else -> listOf(id) }
+        }
+        assertEquals(listOf("Ember started fronting" to true, "Ember started fronting" to true, "Kit came close" to true,
+            "Ember started fronting" to true, "Kit moved outward" to false, "Fox joined Ember" to true, "Wren and Ash are other" to true, "Kit left" to false,
+            "Wren and Ash left" to false, // and not Ember, who is still here as Wren was recorded
+            "Ember took over from Fox" to true, "Kit took over from Fox" to true), lines.map { it.text to it.came })
+    }
+
+    /** Web's cases (fronting-display.test.ts), one for one. */
+    @Test fun theStoryNamesOnlyWhoCameOrWentWhenASharedLineageReadsAsTwo() {
+        // Wren and Ember share a lineage, past both: what Wren did before it reads as both of them
+        val reads = { _: String, id: String, _: Long -> if (id == "wren") listOf("wren", "ember") else listOf(id) }
+        fun told(vararg fronts: List<String>) = FrontStory.lines(
+            fronts.mapIndexed { i, ids -> FrontState("$i", i.toLong(), ids.map { Entry("member", it, "front", false) }) },
+            listOf("front"), "front", { it }, { t, id, at, but ->
+                reads(t, id, at).filter { t to it !in but }.joinToString(" and ") { it.replaceFirstChar(Char::uppercase) }
+            }, reads).map { it.text }
+        assertEquals(listOf("Wren and Ember started fronting", "Ember took over from Wren"), told(listOf("wren"), listOf("ember")))
+        assertEquals(listOf("Wren and Ember started fronting", "Ember joined Wren"), told(listOf("wren"), listOf("wren", "ember")))
+        assertEquals(listOf("Ember started fronting", "Wren joined Ember"), told(listOf("ember"), listOf("ember", "wren")))
+        assertEquals(listOf("Wren and Ember started fronting", "Ember started fronting", "Wren left"), told(listOf("wren", "ember"), listOf("ember")))
+        assertEquals(listOf("Wren and Ember started fronting", "Fox took over from Wren and Ember"), told(listOf("wren"), listOf("fox")))
     }
 
     @Test fun leavingTheFrontGivesUpPrimaryAndAnEmptyFrontGainsOne() {

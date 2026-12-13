@@ -1,0 +1,23 @@
+{
+  "description": "D-527: the same member as a friend who is shown only the front they left reads it: cleared there",
+  "fn": "member_state_shown",
+  "args": [
+    {
+      "tags": [
+        "tired"
+      ],
+      "at": 1000000,
+      "clear_on_leave": true
+    },
+    [
+      [
+        990000,
+        1400000
+      ]
+    ]
+  ],
+  "expect": {
+    "left": 1400000,
+    "shown": false
+  }
+}

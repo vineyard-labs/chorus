@@ -20,11 +20,19 @@
   import { openMemberDm } from '../member-dm';
   import { memberHandles } from '../handles';
   import { bodyAuthors } from '../front-view';
+  import { statusLines } from '../member-status-line';
+  import { authorIds, lineageOf } from '../lineage';
+  import { whoKey, whoMap } from '../fronting-subjects';
+  import MemberState from './MemberState.svelte';
 
   let { projection, id, dark }: { projection: Projection; id: string; dark: boolean } = $props();
   const people = $derived(new Map(members(projection).map((m) => [m.id, m] as [string, MemberRow])));
   const member = $derived(people.get(id));
   const handle = $derived(memberHandles(projection, sync.accountId).get(id)?.shown);
+  // the status line (IDENTITY §5.9) and "Set status": the state editor works for any of our members, fronting or not
+  const status = $derived(statusLines(projection).get(id) ?? null);
+  const who = $derived(whoMap(projection).get(whoKey('member', id)));
+  let stating = $state(false);
   const own = $derived(canWriteAs(projection, id, sync.accountId));
   const writeAs = $derived(own ? id : members(projection).find((m) => canWriteAs(projection, m.id, sync.accountId))?.id ?? null);
   // Message: our chat with this member, written from whoever fronts (else another of ours)
@@ -50,23 +58,25 @@
   })).filter((field) => field.value !== undefined && field.value !== null && field.value !== '' && !(Array.isArray(field.value) && !field.value.length)));
   const shownValue = (value: unknown) => Array.isArray(value) ? value.join(', ') : typeof value === 'boolean' ? (value ? 'Yes' : 'No') : String(value);
   const now = Date.now();
+  const lineage = $derived(lineageOf(projection));
   const timeZone = $derived(typeof projection.rows.system?.[sync.accountId]?.fields.timezone === 'string' ? projection.rows.system[sync.accountId].fields.timezone as string : undefined);
   // Body's Fronting layer by its exact ID; a configured account reads its canonical history
   const configured = $derived(!!projection.front_systems?.[sync.accountId]);
   const named = $derived.by(() => { projection.front_systems; return configured ? sync.frontHistory() : null; });
-  const intervals = $derived(configured
+  const stretches = $derived(configured
     ? (named?.effective.intervals ?? []).filter((i) => i.layer_id === 'front').map((i) => ({ ...i, level: i.layer_id }))
     : (projection.fronts[sync.accountId]?.intervals ?? []).filter((i) => i.level === 'front'));
+  const intervals = $derived(lineage ? lineage.spans<(typeof stretches)[number]>(stretches) : stretches);
   const mine = $derived(intervals.filter((row) => row.subject_type === 'member' && row.subject_id === id));
   const hours = (from: number) => ((configured
-    ? namedFrontDays(named?.effective.intervals ?? [], sync.accountId, 'front', from, now, timeZone)
+    ? namedFrontDays(lineage ? lineage.spans(named?.effective.intervals ?? []) : named?.effective.intervals ?? [], sync.accountId, 'front', from, now, timeZone)
     : frontDaily(mine, from, now, timeZone)
   ).filter((row) => row.subject_type === 'member' && row.subject_id === id && row.level === 'front')
     .reduce((total, row) => total + row.seconds, 0) / 3600).toFixed(1);
   const monthHours = $derived(hours(windowStart(now, 28, timeZone)));
   const weekHours = $derived(hours(windowStart(now, 7, timeZone)));
   const lastFront = $derived(mine.reduce((latest, row) => Math.max(latest, row.end_at ?? now), 0));
-  const messageCount = $derived(channels(projection).reduce((count, channel) => count + messages(projection, channel.id).filter((message) => message.authors.includes(id) && !message.deleted).length, 0));
+  const messageCount = $derived(channels(projection).reduce((count, channel) => count + messages(projection, channel.id).filter((message) => !message.deleted && authorIds(lineage, message).includes(id)).length, 0));
   function pin(postId: string | null) {
     if (own) sync.create('member.set', sync.accountScope, id, { pinned_post_id: postId });
   }
@@ -83,8 +93,8 @@
 <section class="profile">
   {#if member}
     <ProfileHeader banner={member.banner_blob} avatar={member.avatar_blob} glyph={member.sigils[0] ?? member.name[0]} name={member.display_name ?? member.name}
-      {handle} color={member.color} subtitle={[member.pronouns, member.sigils.join(' ')].filter(Boolean).join(' · ')} {dark}>
-      {#snippet actions()}{#if own}{#if dmFrom}<button class="action" onclick={() => openMemberDm(projection, dmFrom, id)}>Message</button>{/if}<a class="action" href="#/members/{id}">Edit profile</a>{/if}{/snippet}
+      {handle} color={member.color} {status} marker={lineage?.marker(id)} subtitle={[member.pronouns, member.sigils.join(' ')].filter(Boolean).join(' · ')} {dark}>
+      {#snippet actions()}{#if own}{#if dmFrom}<button class="action" onclick={() => openMemberDm(projection, dmFrom, id)}>Message</button>{/if}{#if who}<button class="action" onclick={() => (stating = true)}>Set status</button>{/if}<a class="action" href="#/members/{id}">Edit profile</a>{/if}{/snippet}
       {#if member.description}<p class="bio">{member.description}</p>{/if}
       {#if custom.length}<dl class="fields">{#each custom as field (field.name)}<div><dt>{field.name}</dt><dd>{shownValue(field.value)}</dd></div>{/each}</dl>{/if}
     </ProfileHeader>
@@ -93,6 +103,7 @@
       <span>{lastFront ? `Last fronted ${new Date(lastFront).toLocaleDateString()}` : 'No front recorded'}</span>
       <span>{messageCount} messages</span>
     </div>
+    {#if lineage?.touching(id).length}<Lazy load={screens.lineage} {lineage} {id} nameOf={memberName} />{/if}
     {#if pinned}<section class="pinned"><h2>Pinned post</h2><PostCard {projection} post={pinned} quote={quoteView(pinned.quote_post_id, postById, memberName)} {people} {dark} reactions={reacts.get(pinned.id) ?? new Map()} speaker={writeAs} {social} {saved} replyCount={social.replies.get(pinned.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(pinned.id)}`)} onreact={(emoji, add, as) => react(pinned, emoji, add, as)} />{#if own}<button onclick={() => pin(null)}>Unpin post</button>{/if}</section>{/if}
     {#if writeAs}
       <Lazy load={screens.composer} c={composerFor('main')} {projection} {dark} surface="quick" authors={[writeAs]} onexpand={() => openComposer({ inline: true })} />
@@ -102,6 +113,7 @@
     {:else}<div class="list">{#each shown as post (post.id)}<PostCard {projection} {post} quote={quoteView(post.quote_post_id, postById, memberName)} {people} {dark} reactions={reacts.get(post.id) ?? new Map()} speaker={writeAs} {social} {saved} replyCount={social.replies.get(post.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} onreact={(emoji, add, as) => react(post, emoji, add, as)} />{#if own}<div class="post-tools">{#if member.pinned_post_id !== post.id}<button onclick={() => pin(post.id)}>Pin to profile</button>{/if}<button onclick={() => highlight(post.id)}>{highlighted.has(post.id) ? 'Remove highlight' : 'Highlight post'}</button></div>{/if}{:else}<EmptyState icon="journal" label="Nothing yet" />{/each}</div>{/if}
   {:else}<p>This member is unavailable.</p>{/if}
 </section>
+{#if stating && who}<MemberState {projection} {dark} {who} onclose={() => (stating = false)} />{/if}
 
 <style>
   .profile { max-width: 760px; margin: 0 auto; display: grid; gap: var(--s-4); }

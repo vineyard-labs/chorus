@@ -1,0 +1,27 @@
+{
+  "description": "D-527: our own view, in two fronts at once: leaving one is still fronting, so it shows",
+  "fn": "member_state_shown",
+  "args": [
+    {
+      "tags": [
+        "tired"
+      ],
+      "at": 1000000,
+      "clear_on_leave": true
+    },
+    [
+      [
+        990000,
+        1400000
+      ],
+      [
+        995000,
+        null
+      ]
+    ]
+  ],
+  "expect": {
+    "left": null,
+    "shown": true
+  }
+}
