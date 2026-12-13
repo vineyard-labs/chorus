@@ -914,19 +914,15 @@ struct ParsedSource<'a> {
     prod_chars: Vec<char>,
     prod_text: String,
     fns: Vec<(usize, usize, String)>,
+    live_strings: Vec<(usize, String)>,
+    fn_defs: Vec<(usize, String)>,
 }
 
 /// Where `kind` hits in `src`: the start of each matching string literal, of each matching code
 /// word, or of each matching code line (`CodePath` hits report position 0: whole-file only).
 fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
     let lit_hits = |pred: &dyn Fn(&str) -> bool| -> Vec<usize> {
-        src.lexed
-            .strings
-            .iter()
-            .filter(|&&(st, _)| !in_ranges(st, &src.test_ranges))
-            .filter(|&&(st, en)| pred(&src.lexed.chars[st..en].iter().collect::<String>()))
-            .map(|&(st, _)| st)
-            .collect()
+        src.live_strings.iter().filter(|(_, text)| pred(text)).map(|(st, _)| *st).collect()
     };
     match kind {
         MatchKind::StringWord(w) => lit_hits(&|s| contains_word_ci(s, w, false)),
@@ -943,22 +939,15 @@ fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
                     || contains_sql_phrase(s, &["DELETE", "FROM", "scope_access"])
                     || contains_sql_phrase(s, &["UPDATE", "scope_access"]))
         }),
-        MatchKind::StringsNear { first, second, within } => {
-            let live: Vec<(usize, String)> = src
-                .lexed
-                .strings
-                .iter()
-                .filter(|&&(st, _)| !in_ranges(st, &src.test_ranges))
-                .map(|&(st, en)| (st, src.lexed.chars[st..en].iter().collect()))
-                .collect();
-            live.iter()
-                .filter(|(_, text)| text == second)
-                .filter(|(at, _)| {
-                    live.iter().any(|(other, t)| first.contains(&t.as_str()) && other.abs_diff(*at) <= within)
-                })
-                .map(|(at, _)| *at)
-                .collect()
-        }
+        MatchKind::StringsNear { first, second, within } => src
+            .live_strings
+            .iter()
+            .filter(|(_, text)| text == second)
+            .filter(|(at, _)| {
+                src.live_strings.iter().any(|(other, t)| first.contains(&t.as_str()) && other.abs_diff(*at) <= within)
+            })
+            .map(|(at, _)| *at)
+            .collect(),
         MatchKind::ModeInList => lit_hits(&|s| {
             s.match_indices("'$.mode')").any(|(at, m)| {
                 let rest = s[at + m.len()..].trim_start();
@@ -978,18 +967,7 @@ fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
             }
             out
         }
-        MatchKind::FnDef(name) => keyword_at(&src.prod_chars, "fn")
-            .into_iter()
-            .filter(|&at| {
-                let mut k = at + 2;
-                while src.prod_chars.get(k).is_some_and(|c| c.is_whitespace()) {
-                    k += 1;
-                }
-                let end =
-                    (k..src.prod_chars.len()).find(|&j| !is_ident(src.prod_chars[j])).unwrap_or(src.prod_chars.len());
-                k < end && src.prod_chars[k..end].iter().collect::<String>() == name
-            })
-            .collect(),
+        MatchKind::FnDef(name) => src.fn_defs.iter().filter(|(_, n)| n == name).map(|(at, _)| *at).collect(),
     }
 }
 
@@ -1051,7 +1029,24 @@ fn audit_files(files: &[(&str, &str)], check_stale: bool) -> Vec<String> {
             let prod_chars = prod_code_chars(&lexed, &test_ranges);
             let prod_text: String = prod_chars.iter().collect();
             let fns = fn_ranges(&lexed.code);
-            ParsedSource { rel, lexed, test_ranges, prod_chars, prod_text, fns }
+            let live_strings: Vec<(usize, String)> = lexed
+                .strings
+                .iter()
+                .filter(|&&(st, _)| !in_ranges(st, &test_ranges))
+                .map(|&(st, en)| (st, lexed.chars[st..en].iter().collect()))
+                .collect();
+            let fn_defs: Vec<(usize, String)> = keyword_at(&prod_chars, "fn")
+                .into_iter()
+                .filter_map(|at| {
+                    let mut k = at + 2;
+                    while prod_chars.get(k).is_some_and(|c| c.is_whitespace()) {
+                        k += 1;
+                    }
+                    let end = (k..prod_chars.len()).find(|&j| !is_ident(prod_chars[j])).unwrap_or(prod_chars.len());
+                    (k < end).then(|| (at, prod_chars[k..end].iter().collect()))
+                })
+                .collect();
+            ParsedSource { rel, lexed, test_ranges, prod_chars, prod_text, fns, live_strings, fn_defs }
         })
         .collect();
 

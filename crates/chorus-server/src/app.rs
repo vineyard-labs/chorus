@@ -351,6 +351,7 @@ pub struct Shared {
     /// a hash between its first writer phase and its last, so two requests cannot write the same part
     /// file (D-167 finding 3; per account since D1's second review, finding 3).
     pub(crate) open_uploads: Mutex<std::collections::HashSet<(String, String)>>,
+    pub(crate) blob_sweep: blobs::SweepState,
 }
 
 pub type AppState = Arc<Shared>;
@@ -401,6 +402,7 @@ impl Shared {
             spools,
             cooldowns,
             open_uploads: Mutex::new(std::collections::HashSet::new()),
+            blob_sweep: blobs::SweepState::default(),
         }))
     }
 

@@ -152,6 +152,14 @@ fn unremoved_gone(hash: &str) {
     }
 }
 
+/// Per-server cursor state for background upload expiry and cleanup sweeps, so concurrent test
+/// servers do not race on process-global cursors.
+#[derive(Default)]
+pub struct SweepState {
+    expiry: std::sync::Mutex<Option<(i64, String, String)>>,
+    cleanup: std::sync::Mutex<Option<(i64, String, String, String)>>,
+}
+
 /// Drop uploads that were started and abandoned: their rows and their part files, so their declared
 /// bytes stop holding quota. An upload whose complete file is already in place (a crash after the
 /// verified rename, before SQLite was updated) is finished instead of dropped. At most `EXPIRY_MAX`
@@ -163,6 +171,30 @@ pub fn expire_uploads(
     max_age_ms: i64,
     open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 ) -> anyhow::Result<usize> {
+    expire_uploads_cursors(conn, cfg, now, max_age_ms, open, &EXPIRY_CURSOR, &CLEANUP_CURSOR)
+}
+
+/// Same as [`expire_uploads`], with caller-owned cursor state.
+pub fn expire_uploads_with(
+    conn: &rusqlite::Connection,
+    cfg: &crate::config::Config,
+    now: i64,
+    max_age_ms: i64,
+    open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    sweep: &SweepState,
+) -> anyhow::Result<usize> {
+    expire_uploads_cursors(conn, cfg, now, max_age_ms, open, &sweep.expiry, &sweep.cleanup)
+}
+
+fn expire_uploads_cursors(
+    conn: &rusqlite::Connection,
+    cfg: &crate::config::Config,
+    now: i64,
+    max_age_ms: i64,
+    open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    expiry_cursor: &std::sync::Mutex<Option<(i64, String, String)>>,
+    cleanup_cursor: &std::sync::Mutex<Option<(i64, String, String, String)>>,
+) -> anyhow::Result<usize> {
     const EXPIRY_MAX: usize = 200;
     // Non-blocking shared lock: `run_notifier` calls us while holding `db.write`, so we must never
     // block behind an exclusive purge lock (which acquires SQLite IMMEDIATE after the lock).
@@ -170,9 +202,9 @@ pub fn expire_uploads(
         return Ok(0);
     };
     repair_orphan_promotions(conn, cfg, open).map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
-    sweep_cleanup(conn, cfg, open, EXPIRY_MAX)?;
+    sweep_cleanup_cursor(conn, cfg, open, EXPIRY_MAX, cleanup_cursor)?;
     let cutoff = now.saturating_sub(max_age_ms);
-    let after = EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let after = expiry_cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut st = conn.prepare_cached(
         "SELECT hash, account_id, stored_at FROM blob_upload
          WHERE stored_at < ?1 AND (?2 = 0 OR (stored_at, hash, account_id) > (?3, ?4, ?5))
@@ -228,7 +260,7 @@ pub fn expire_uploads(
         };
         recover_upload(conn, cfg, open, &probe, now).map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
     }
-    *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    *expiry_cursor.lock().unwrap_or_else(|e| e.into_inner()) = next;
     Ok(stale.len())
 }
 
@@ -1032,7 +1064,17 @@ fn sweep_cleanup(
     open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
     max: usize,
 ) -> anyhow::Result<()> {
-    let after = CLEANUP_CURSOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sweep_cleanup_cursor(conn, cfg, open, max, &CLEANUP_CURSOR)
+}
+
+fn sweep_cleanup_cursor(
+    conn: &rusqlite::Connection,
+    cfg: &crate::config::Config,
+    open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    max: usize,
+    cleanup_cursor: &std::sync::Mutex<Option<(i64, String, String, String)>>,
+) -> anyhow::Result<()> {
+    let after = cleanup_cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut st = conn.prepare_cached(
         "SELECT at, hash, account_id, name FROM blob_cleanup
          WHERE ?1 = 0 OR (at, hash, account_id, name) > (?2, ?3, ?4, ?5)
@@ -1125,7 +1167,7 @@ fn sweep_cleanup(
             Err(_) => {}
         }
     }
-    *CLEANUP_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    *cleanup_cursor.lock().unwrap_or_else(|e| e.into_inner()) = next;
     Ok(())
 }
 
@@ -4681,11 +4723,12 @@ mod tests {
         std::fs::create_dir_all(victim_part.parent().unwrap()).unwrap();
         std::fs::write(&victim_part, vec![1u8; 8]).unwrap();
         let open = std::sync::Mutex::new(std::collections::HashSet::from_iter(hashes));
+        let sweep = SweepState::default();
 
-        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open).unwrap(), 0, "all in flight");
+        assert_eq!(expire_uploads_with(&conn, &cfg, now, UPLOAD_TTL_MS, &open, &sweep).unwrap(), 0, "all in flight");
         assert!(victim_part.exists());
         assert_eq!(
-            expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open).unwrap(),
+            expire_uploads_with(&conn, &cfg, now, UPLOAD_TTL_MS, &open, &sweep).unwrap(),
             1,
             "the sweep moved past the page in flight"
         );
@@ -5017,15 +5060,20 @@ mod tests {
         let victim_part = sharded(&cfg.blob_dir(), &victim).with_extension("a.part");
         std::fs::write(&victim_part, vec![1u8; 8]).unwrap();
 
-        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap(), 200, "the stuck head");
+        let sweep = SweepState::default();
         assert_eq!(
-            expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap(),
+            expire_uploads_with(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set(), &sweep).unwrap(),
+            200,
+            "the stuck head"
+        );
+        assert_eq!(
+            expire_uploads_with(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set(), &sweep).unwrap(),
             1,
             "the row behind them is reached"
         );
         assert!(!victim_part.exists(), "and swept");
         assert_eq!(
-            expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap(),
+            expire_uploads_with(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set(), &sweep).unwrap(),
             200,
             "the pass after it starts over"
         );
@@ -5136,9 +5184,9 @@ mod tests {
         // the file it recorded.
         {
             let conn = s.db.write(crate::metrics::Class::Other);
-            *CLEANUP_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let sweep = SweepState::default();
             let open = open_set();
-            sweep_cleanup(&conn, &cfg, &open, 200).unwrap();
+            sweep_cleanup_cursor(&conn, &cfg, &open, 200, &sweep.cleanup).unwrap();
             assert!(dest.exists(), "another account's row still claims the bytes");
             conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = 'b'", [&hash]).unwrap();
             // the failed takeover left A's own upload row (and its part) behind: a live claim is a
@@ -5146,8 +5194,8 @@ mod tests {
             // record (round 3 finding 3), so retire it as its expiry would
             conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = 'a'", [&hash]).unwrap();
             let _ = std::fs::remove_file(sharded(&cfg.blob_dir(), &hash).with_extension("a.part"));
-            sweep_cleanup(&conn, &cfg, &open, 200).unwrap();
-            sweep_cleanup(&conn, &cfg, &open, 200).unwrap();
+            sweep_cleanup_cursor(&conn, &cfg, &open, 200, &sweep.cleanup).unwrap();
+            sweep_cleanup_cursor(&conn, &cfg, &open, 200, &sweep.cleanup).unwrap();
             let left: i64 =
                 conn.query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
             assert_eq!(left, 0, "the sweep could not remove the tracked destination");
@@ -5466,9 +5514,10 @@ mod tests {
         .unwrap();
 
         let now = 10 * 86_400_000;
-        expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+        let sweep = SweepState::default();
+        expire_uploads_with(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set(), &sweep).unwrap();
         assert!(victim_part.exists(), "first page covered the 200 stuck entries");
-        expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+        expire_uploads_with(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set(), &sweep).unwrap();
         assert!(!victim_part.exists(), "second page moved past the 200 stuck entries and removed the 201st");
         let remaining: i64 =
             conn.query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1", [&victim], |r| r.get(0)).unwrap();
@@ -6537,8 +6586,7 @@ mod tests {
         let absent_hash = format!("{:x}", Sha256::digest(b"group-e-absent-backlog-target"));
         let mut traces = Vec::new();
         for (label, target, store_for_b) in [("absent", &absent_hash, false), ("private", &private_hash, true)] {
-            *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *CLEANUP_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let sweep = SweepState::default();
             let dir =
                 TempDir(std::env::temp_dir().join(format!("chorus-ge-backlog-{label}-{}", rand::random::<u64>())));
             std::fs::create_dir_all(dir.0.clone()).unwrap();
@@ -6598,13 +6646,13 @@ mod tests {
             let before = observe(&s);
             {
                 let conn = s.db.write(crate::metrics::Class::Other);
-                expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+                expire_uploads_with(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set(), &sweep).unwrap();
             }
             let after_sweep1 = observe(&s);
             assert_eq!(after_sweep1, (206, Some("256".to_string()), 1024), "{label}: still alive after page 1");
             {
                 let conn = s.db.write(crate::metrics::Class::Other);
-                expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+                expire_uploads_with(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set(), &sweep).unwrap();
             }
             let after_sweep2 = observe(&s);
             assert_eq!(after_sweep2, (404, None, 0), "{label}: expired on page 2");
@@ -6625,8 +6673,7 @@ mod tests {
             ("pre_rename_resume_head", false, false),
             ("post_rename_resume_expiry", true, true),
         ] {
-            *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *CLEANUP_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let sweep = SweepState::default();
             let dir = TempDir(std::env::temp_dir().join(format!("chorus-ge-susp-{label}-{}", rand::random::<u64>())));
             std::fs::create_dir_all(dir.0.clone()).unwrap();
             let mut cfg = crate::config::Config::default();
@@ -6676,7 +6723,7 @@ mod tests {
             // Expiry past TTL while suspended must preserve everything.
             {
                 let conn = s.db.write(crate::metrics::Class::Other);
-                expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+                expire_uploads_with(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set(), &sweep).unwrap();
                 let ups: i64 =
                     conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
                 let blobs: i64 =
@@ -6687,7 +6734,7 @@ mod tests {
             crate::accounts::resume(&s.db.write(crate::metrics::Class::Other), "a", now + 1).unwrap();
             if finish_via_expiry {
                 let conn = s.db.write(crate::metrics::Class::Other);
-                expire_uploads(&conn, &cfg, now + 2, UPLOAD_TTL_MS, &open_set()).unwrap();
+                expire_uploads_with(&conn, &cfg, now + 2, UPLOAD_TTL_MS, &open_set(), &sweep).unwrap();
             } else {
                 let HeadStep::Verify { account, size, mime, claim, part: vpart } =
                     head_lookup(&s, &hash, &alice_headers()).unwrap()

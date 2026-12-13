@@ -219,8 +219,8 @@ fn setup(conn: &Connection) {
     );
 }
 
-/// Ask for every pair's digests, like a connecting device would; returns the rows this leaves.
-fn warm(conn: &Connection, windows: &[Option<i64>]) -> usize {
+/// Ask for every pair's digests, like a connecting device would, without calling `verify`.
+fn warm_only(conn: &Connection, windows: &[Option<i64>]) -> usize {
     for a in warmed() {
         for s in spaces() {
             for w in windows {
@@ -228,6 +228,12 @@ fn warm(conn: &Connection, windows: &[Option<i64>]) -> usize {
             }
         }
     }
+    conn.query_row("SELECT count(*) FROM scope_digest", [], |r| r.get::<_, i64>(0)).unwrap() as usize
+}
+
+/// Ask for every pair's digests, like a connecting device would; returns the rows this leaves.
+fn warm(conn: &Connection, windows: &[Option<i64>]) -> usize {
+    let _ = warm_only(conn, windows);
     digests::verify(conn).unwrap()
 }
 
@@ -242,10 +248,8 @@ fn stored(conn: &Connection, account: &str, scope: &str, window: Option<i64>) ->
     .unwrap()
 }
 
-/// Compare stored rows with the reference. Each row is proven to be there before it is asked for,
-/// so this can only ever compare a cached digest with an independent refold.
-fn check(conn: &Connection, windows: &[Option<i64>]) {
-    digests::verify(conn).unwrap();
+/// Compare stored rows for `windows` with the reference without re-running `digests::verify`.
+fn check_warm(conn: &Connection, windows: &[Option<i64>]) {
     for a in warmed() {
         for s in spaces() {
             for w in windows {
@@ -259,6 +263,13 @@ fn check(conn: &Connection, windows: &[Option<i64>]) {
             }
         }
     }
+}
+
+/// Compare stored rows with the reference. Each row is proven to be there before it is asked for,
+/// so this can only ever compare a cached digest with an independent refold.
+fn check(conn: &Connection, windows: &[Option<i64>]) {
+    digests::verify(conn).unwrap();
+    check_warm(conn, windows);
     digests::verify(conn).unwrap();
 }
 
@@ -297,7 +308,7 @@ proptest! {
             // The device asks for this cutoff before the op arrives, so the window row the op has
             // to update is warm — and the cutoff repeats on the next step, so it was asked for
             // again rather than filled at comparison time.
-            prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
+            prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
             // Whole steps no single (kind, entity, payload) tuple can make: a rejoin of one
             // account, an op in an `account:` or `server` scope, and a kind an older server does
             // not know. One modulus, disjoint from the tuple arms below, so no step steals a kind
@@ -319,8 +330,8 @@ proptest! {
                         i as u64,
                     );
                     digests::verify(&conn).unwrap();
-                    prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
-                    check(&conn, &[None, Some(cutoff)]);
+                    prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
+                    check_warm(&conn, &[None, Some(cutoff)]);
                     continue;
                 }
                 41 => {
@@ -329,8 +340,8 @@ proptest! {
                     // refold afterwards.
                     apply_unknown(&conn, a, s, clock, i as u64);
                     digests::verify(&conn).unwrap();
-                    prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
-                    check(&conn, &[None, Some(cutoff)]);
+                    prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
+                    check_warm(&conn, &[None, Some(cutoff)]);
                     continue;
                 }
                 42 => {
@@ -345,8 +356,8 @@ proptest! {
                         i as u64,
                     );
                     digests::verify(&conn).unwrap();
-                    prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
-                    check(&conn, &[None, Some(cutoff)]);
+                    prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
+                    check_warm(&conn, &[None, Some(cutoff)]);
                     continue;
                 }
                 43 => {
@@ -361,8 +372,8 @@ proptest! {
                         i as u64,
                     );
                     digests::verify(&conn).unwrap();
-                    prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
-                    check(&conn, &[None, Some(cutoff)]);
+                    prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
+                    check_warm(&conn, &[None, Some(cutoff)]);
                     continue;
                 }
                 _ => {}
@@ -431,8 +442,8 @@ proptest! {
             // must still be a full refold: that is what a drop that is too narrow breaks.
             digests::verify(&conn).unwrap();
             // And every (scope, account) pair is compared with the reference after every op.
-            prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
-            check(&conn, &[None, Some(cutoff)]);
+            prop_assert!(warm_only(&conn, &[None, Some(cutoff)]) > 0);
+            check_warm(&conn, &[None, Some(cutoff)]);
         }
     }
 }
