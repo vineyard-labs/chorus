@@ -822,8 +822,13 @@ const RULES: &[Rule] = &[
             },
             FnAllow {
                 file: "crates/chorus-server/src/remap.rs",
-                func: "load",
-                reason: "hands the SQL rows to `from_rows`",
+                func: "REMAP_ENTRIES",
+                reason: "the statement `remap::load` reads (hands rows to `from_rows`)",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "REMAP_MEMBERS",
+                reason: "the statement `remap::load` reads (hands rows to `from_rows`)",
             },
             FnAllow {
                 file: "crates/chorus-server/src/project.rs",

@@ -26,6 +26,8 @@ pub struct World {
     pub c: Connection,
     /// Scratch ids a test creates once and looks up again (a space, a channel).
     pub memo: std::collections::HashMap<String, String>,
+    /// Session capabilities stated on pushes (`CAP_IDENT2` when a test writes after a remap).
+    pub caps: Vec<String>,
     n: u32,
 }
 
@@ -33,7 +35,15 @@ impl World {
     pub fn new() -> World {
         let mut c = db::open_memory().unwrap();
         db::migrate(&mut c).unwrap();
-        World { c, memo: std::collections::HashMap::new(), n: 0 }
+        World { c, memo: std::collections::HashMap::new(), caps: Vec::new(), n: 0 }
+    }
+
+    /// State `ident2` on this world's pushes (for tests that keep writing after a remap).
+    pub fn enable_ident2(&mut self) {
+        let cap = chorus_core::sync::CAP_IDENT2.to_string();
+        if !self.caps.contains(&cap) {
+            self.caps.push(cap);
+        }
     }
 
     /// A fresh unique id for anything a test names itself.
@@ -69,7 +79,7 @@ impl World {
             received_at: None,
         };
         let s = ingest::Session {
-            caps: Vec::new(),
+            caps: self.caps.clone(),
             account_id: who.into(),
             device_id: device.into(),
             sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
@@ -122,7 +132,7 @@ impl World {
             received_at: None,
         };
         let s = ingest::Session {
-            caps: Vec::new(),
+            caps: self.caps.clone(),
             account_id: who.into(),
             device_id: "phone".into(),
             sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },

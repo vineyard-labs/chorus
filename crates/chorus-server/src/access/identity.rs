@@ -26,7 +26,7 @@
 //! | `Config.prefs.hide_private` | `pref` key `chat.hide_private`: `false` turns it off, anything else leaves it on (§9.6) |
 //! | `Config.prefs.fronting_layers` | `pref` key `identity.fronting_layers`, device `''`: the layer ids (D-260); absent means Fronting and Co-conscious |
 //! | `Config.prefs.chat_exclude` | `pref` keys `chat_exclude:<channel>` (§5.7; I1 never applies them) |
-//! | `Config.lineage` | empty today. The rows exist from I3a (`remap`, `remap_entry`, `remap_member`, migration 0042; `remap::load` hands them to `lineage::from_rows`); this loader fills `Config.lineage` from `remap::load` in I3f, because reading it changes access |
+//! | `Config.lineage` | `remap`, `remap_entry`, `remap_member` (migration 0042) through `remap::load` → `lineage::from_rows` (I3a/I3f) |
 //! | `.layer_follow`, `.locks`, `.held` | none today: empty (I2/I6) |
 //! | `Moment.presence` | a configured account: `front_system_cache` through `fronts::current_readonly`, refolded up to `at` from the account's front ops when any came later; a legacy account: `front_interval` rows live at `at`, as `System::legacy` |
 //! | `Chats` | `channel` of the spaces in the account's `scope_access`: `kind`, `space.kind`, `member_ids` exactly as stored, `parent_message_id` resolved to the parent message's channel, `archived_at`, `deleted_at` |
@@ -922,6 +922,9 @@ fn timed_bounds(config: &Config, at: i64) -> (i64, i64) {
         }
     }
     for remap in &config.lineage.remaps {
+        if remap.reversed {
+            continue;
+        }
         consider(remap.effective_at);
         if let Some(until) = remap.until_at {
             consider(until);
@@ -1007,6 +1010,8 @@ fn classified(kind: &str) -> Option<Touch> {
         | "reltype.delete"
         | "relationship.set"
         | "relationship.delete"
+        | "remap.create"
+        | "remap.reverse"
         | "pref.set"
         | "system.set" => Config,
 
@@ -1025,11 +1030,7 @@ fn classified(kind: &str) -> Option<Touch> {
 
         // everything else, kind by kind
         // (E2a: stage 1's key records change no identity configuration and no chat)
-        // (I3a: `Config.lineage` does not read the remap rows yet; I3f fills it from
-        // `remap::load` and moves these two to `Config`)
-        "remap.create"
-        | "remap.reverse"
-        | "key.root"
+        "key.root"
         | "key.wrap"
         | "key.device"
         | "key.recovery"
@@ -1416,7 +1417,9 @@ fn load_config(conn: &Connection, account: &str) -> anyhow::Result<Config> {
         }
     }
 
-    let config = Config { account_id: account.to_string(), limit, members, groups, states, prefs, ..Config::default() };
+    let lineage = crate::remap::load(conn, account)?;
+    let config =
+        Config { account_id: account.to_string(), limit, members, groups, states, prefs, lineage, ..Config::default() };
     Ok(config)
 }
 
@@ -1732,6 +1735,9 @@ pub fn statements() -> Vec<(&'static str, String)> {
         ("bump presence", BUMP_PRESENCE.to_string()),
         ("bump chats", BUMP_CHATS.to_string()),
     ]
+    .into_iter()
+    .chain(crate::remap::statements())
+    .collect()
 }
 
 // ─── G7 for writes and notifications (formerly in `perms.rs`) ────────────────────────────────
@@ -2252,7 +2258,16 @@ mod tests {
         assert_eq!(chats(&c), (8, s8.clone()));
         // a config op outside an account scope (it never validates) still writes nothing
         after_project(&c, &op("member.set", "space:s", "m1", json!({}), 9)).unwrap();
-        assert_eq!(cache(&c), (5, c5, 2, p2));
+        assert_eq!(cache(&c), (5, c5.clone(), 2, p2.clone()));
+        // remap ops change `Config.lineage` and bump config only (I3f)
+        let rm12 = op("remap.create", "account:a", "r1", json!({}), 12);
+        let c12 = chained_rev(&c5, &rm12);
+        after_project(&c, &rm12).unwrap();
+        assert_eq!(cache(&c), (12, c12.clone(), 2, p2.clone()));
+        let rr13 = op("remap.reverse", "account:a", "r1", json!({"reversed": true}), 13);
+        let c13 = chained_rev(&c12, &rr13);
+        after_project(&c, &rr13).unwrap();
+        assert_eq!(cache(&c), (13, c13, 2, p2));
         // a space's own row is stage 4's too: a second create is an LWW upsert that can change the
         // space's kind (and with it every chat's D-098/D-264 branch) without touching a channel
         let sp10 = op("space.create", "space:s", "s", json!({"kind": "dm"}), 10);
