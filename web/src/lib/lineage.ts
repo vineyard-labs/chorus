@@ -223,6 +223,11 @@ export const wakeAt = (until: number) => (update: () => void) => {
 };
 let bound: { tables: unknown[]; me: string; lineage: Lineage | null; wake: () => void } | null = null;
 
+/** The remap rows as they stand, for a caller that hands them to core with others (`identityShown`):
+ *  no other module names them (access_choke_point.rs). New objects when a row changes. */
+export const remapRows = (p: Projection) => ({ remap: p.rows.remap ?? EMPTY, remap_entry: p.rows.remap_entry ?? EMPTY, remap_member: p.rows.remap_member ?? EMPTY });
+const EMPTY = {};
+
 /** The account's lineage over this projection, or null when no remap is in the way. Read in a
  *  `$derived`, it is read again when a remap dated later starts or one ends. */
 export function lineageOf(p: Projection, me: string = sync.accountId, now: number = Date.now()): Lineage | null {
