@@ -24,7 +24,11 @@ class DualDraft private constructor(
     val brought: List<String>,
     /** The end usually shown, when it can be. */
     val usual: String,
+    /** The picker snapshot (web: DualSheet.svelte's Kept): list, from and brought, without [usual]. */
+    private val kept: Kept,
 ) {
+    private class Kept(val list: List<End>, val from: List<Dual>, val brought: List<String>)
+
     /** Next, from the picker: the draft, or why not. */
     class Settled(val draft: DualDraft?, val error: String?)
 
@@ -38,10 +42,10 @@ class DualDraft private constructor(
     /** Who the picker leaves out: everyone in it already, as stored and as they are now. */
     val taken: Set<String> get() = list.flatMapTo(HashSet()) { listOf(it.id) + it.now }
 
-    /** [picked] and every dual of theirs in [duals], held as they are now. */
+    /** [picked] and every dual of theirs in [duals], held as they are now, on top of the picker snapshot. */
     fun settle(picked: List<String>, duals: Duals?): Settled {
         if (picked.isEmpty()) return Settled(null, DualEdit.PICK_ONE)
-        val l = list.toMutableList(); val f = from.toMutableList(); val b = brought.toMutableList()
+        val l = kept.list.toMutableList(); val f = kept.from.toMutableList(); val b = kept.brought.toMutableList()
         fun here(m: String) = l.any { m in it.now }
         for (m in picked) {
             for (d in duals?.of(m).orEmpty()) {
@@ -52,21 +56,30 @@ class DualDraft private constructor(
             if (!here(m) && l.none { it.id == m }) l += End(m, listOf(m))
         }
         if (l.size > DualEdit.MAX_ENDS) return Settled(null, DualEdit.TOO_MANY)
-        return Settled(DualDraft(start, l, f, b, usual), null)
+        return Settled(DualDraft(start, l, f, b, usual, kept), null)
     }
+    /** Snapshot the draft before entering the picker ("Add an alternate"), keeping [usual] separate. */
+    fun keep() = DualDraft(start, list, from, brought, usual, Kept(list, from, brought))
+    /** Back from/to the picker: restore the snapshot, keeping [usual]. */
+    fun back() = DualDraft(start, kept.list, kept.from, kept.brought, usual, kept)
     /** One end out; a dual that came along goes only when none of it is left. */
     fun takeOut(e: End): DualDraft {
         val l = list.filter { it.id != e.id }
-        return DualDraft(start, l, from.filter { d -> d === start || d.ends.any { x -> l.any { it.id == x.id } } }, brought, usual)
+        return DualDraft(start, l, from.filter { d -> d === start || d.ends.any { x -> l.any { it.id == x.id } } }, brought, usual, kept)
     }
-    fun choose(e: End) = DualDraft(start, list, from, brought, e.id)
+    fun choose(e: End) = DualDraft(start, list, from, brought, e.id, kept)
     /** Why Save can't write this, asked of the latest rows: a dual it holds changed or ended, or
      * someone in it gained a dual meanwhile. */
     fun stale(latest: Duals?): String? = DualEdit.changedSince(latest, from, active)
 
     companion object {
-        fun of(start: Dual?, id: String) = DualDraft(start, start?.ends ?: listOf(End(id, listOf(id))), listOfNotNull(start), emptyList(),
-            start?.let { s -> (s.ends.firstOrNull { !it.twin && s.members.firstOrNull() in it.now } ?: s.ends[0]).id } ?: id)
+        fun of(start: Dual?, id: String): DualDraft {
+            val list = start?.ends ?: listOf(End(id, listOf(id)))
+            val from = listOfNotNull(start)
+            val brought = emptyList<String>()
+            val usual = start?.let { s -> (s.ends.firstOrNull { !it.twin && s.members.firstOrNull() in it.now } ?: s.ends[0]).id } ?: id
+            return DualDraft(start, list, from, brought, usual, Kept(list, from, brought))
+        }
         fun showable(e: End) = e.now.isNotEmpty() && !e.twin
     }
 }

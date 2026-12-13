@@ -25,12 +25,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalView
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -94,10 +94,9 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
     fun name(m: String) = model.memberName(m)
     fun endName(e: End) = Duals.endName(e, ::name)
     var step by remember { mutableStateOf(if (start == null) Step.Pick else Step.Settle) }
-    // the draft holds the duals that came along as they were at Next; the picker works beside it, and
-    // Back puts back the one from before "Add an alternate"
+    // the draft holds the duals that came along as they were at Next and the picker snapshot
+    // (without usual), so Back restores picks/removals without resetting "Usually shown"
     var draft by remember { mutableStateOf(DualDraft.of(start, id)) }
-    var kept by remember { mutableStateOf(draft) }
     var picked by remember { mutableStateOf(emptyList<String>()) }
     var share by remember { mutableStateOf(true) }
     var given by remember { mutableStateOf<Long?>(null) }
@@ -134,16 +133,16 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
         }
     }
     fun settle() {
-        val next = kept.settle(picked, duals)
+        val next = draft.settle(picked, duals)
         error = next.error
         next.draft?.let { draft = it; step = Step.Settle }
     }
-    fun addMore() { error = null; kept = draft; picked = emptyList(); step = Step.Pick }
+    fun addMore() { error = null; draft = draft.keep(); picked = emptyList(); step = Step.Pick }
     fun back() {
         error = null
         when {
-            step == Step.Settle && start == null -> { draft = kept; step = Step.Pick }
-            step == Step.Pick && start != null -> { draft = kept; picked = emptyList(); step = Step.Settle }
+            step == Step.Settle && start == null -> { draft = draft.back(); step = Step.Pick }
+            step == Step.Pick && start != null -> { draft = draft.back(); picked = emptyList(); step = Step.Settle }
             else -> onClose()
         }
     }
@@ -167,7 +166,7 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
         }
     }) {
         if (step == Step.Pick) {
-            val taken = kept.taken
+            val taken = draft.taken
             val account = chorus.device?.accountId
             val choices = model.ownMembers.filter { !it.archived && it.id !in taken && (it.createdByAccountId == null || it.createdByAccountId == account) }
             FormCard {
@@ -309,10 +308,12 @@ internal fun DualLines(chorus: Chorus, model: Model, member: Member, onEdit: (Du
     // the Ended line that opened the menu, kept while "Remove it" takes the menu's place: when either
     // closes, focus goes back to it (web: Sheet.svelte's return chain)
     var opener by remember { mutableStateOf<String?>(null) }
-    val returns = remember { HashMap<String, FocusRequester>() }
+    val returns = remember { HashMap<String, FocusTargetHandle>() }
     val input = LocalInputModeManager.current
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
+    val view = LocalView.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var forgetting by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -326,8 +327,8 @@ internal fun DualLines(chorus: Chorus, model: Model, member: Member, onEdit: (Du
             finally { busy = false }
         }
     }
-    @Composable fun Line(title: String, lines: List<String>, ended: Boolean, label: String?, focus: FocusRequester? = null, onClick: (() -> Unit)?) {
-        Row(Modifier.fillMaxWidth().then(if (focus != null) Modifier.focusRequester(focus) else Modifier)
+    @Composable fun Line(title: String, lines: List<String>, ended: Boolean, label: String?, focus: FocusTargetHandle? = null, onClick: (() -> Unit)?) {
+        Row(Modifier.fillMaxWidth().focusReturnTarget(focus)
             .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClickLabel = label, onClick = onClick) else Modifier)
             .padding(horizontal = 16.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -360,18 +361,23 @@ internal fun DualLines(chorus: Chorus, model: Model, member: Member, onEdit: (Du
             fun span(since: Long?) = if (since == null) "until ${Lineage.date(e.until)}" else "${Lineage.date(since)} to ${Lineage.date(e.until)}"
             val said = if (e.who.map { it.since }.distinct().size == 1) listOf(span(e.who[0].since))
                 else e.who.map { "${endName(it.end)}, ${span(it.since)}" }
-            val focus = remember { FocusRequester() }
-            DisposableEffect(k) { returns[k] = focus; onDispose { if (returns[k] === focus) returns.remove(k) } }
+            val focus = remember { FocusTargetHandle() }
+            val actionable = e.dual != null && !e.wentOn
+            DisposableEffect(k, actionable) {
+                if (actionable) returns[k] = focus else returns.remove(k)
+                onDispose { if (returns[k] === focus) returns.remove(k) }
+            }
             // only an entry with rows of this member's own that ended then has anything to act on
-            Line(title, said, true, "Edit the ended dual with $title", focus,
-                if (e.dual == null || e.wentOn) null else ({ error = null; opener = k; past = e }))
+            Line(title, said, true, "Edit the ended dual with $title", if (actionable) focus else null,
+                if (!actionable) null else ({ error = null; opener = k; past = e }))
         }
     }
-    LaunchedEffect(past == null) {
+    LaunchedEffect(past == null, member.id) {
         val k = opener
         if (past != null || k == null) return@LaunchedEffect
         opener = null
-        returnFocus({ returns[k] }, focusManager, context, input.inputMode == InputMode.Keyboard)
+        returnFocus({ returns[k] }, focusManager, view, lifecycle, context, input.inputMode == InputMode.Keyboard,
+            stillActive = { past == null })
     }
     past?.let { e ->
         val dual = e.dual ?: return@let

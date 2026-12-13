@@ -434,6 +434,29 @@ class DualsTest {
         assertEquals(listOf(End(wren, listOf(kai)), End(ash, listOf(ash))), draft.takeOut(d.ends[2]).ends)
     }
 
+    @Test fun goingBackToTheAlternatePickerKeepsWhoIsUsuallyShown() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, ember)))
+        val seen = latest(r)!!
+        // new dual: pick Ember, choose Ember as usually shown, go Back to picker, settle again
+        val settled = DualDraft.of(null, wren).settle(listOf(ember), seen).draft!!
+        assertEquals(wren, settled.first?.id)
+        val chosen = settled.choose(settled.ends.single { it.id == ember })
+        assertEquals(ember, chosen.first?.id)
+        val backed = chosen.back()
+        assertEquals(setOf(wren), backed.taken)
+        val resettled = backed.settle(listOf(ember), seen).draft!!
+        assertEquals(ember, resettled.first?.id)
+        // picking someone else falls back to Wren for display, but Ember stays usual if picked again
+        val other = resettled.back().settle(listOf(kai), seen).draft!!
+        assertEquals(wren, other.first?.id)
+        val restored = other.back().settle(listOf(ember, kai), seen).draft!!
+        assertEquals(ember, restored.first?.id)
+        // existing dual: choose Ember, open Add an alternate (keep), go Back
+        val existing = DualDraft.of(seen.of(wren).single(), wren)
+        val edited = existing.choose(existing.ends.single { it.id == ember }).keep()
+        assertEquals(ember, edited.back().first?.id)
+    }
+
     @Test fun twoWhoWereNeverInOneRowAreAlternatesSinceTheLaterOfTheirStarts() {
         fun rows(until: Long?) = listOf(dualRow(1, listOf(wren, ember)) { put("since_at", day0); until?.let { put("until_at", it) } },
             dualRow(2, listOf(ember, ash)) { put("since_at", DEC1); until?.let { put("until_at", it) } })
