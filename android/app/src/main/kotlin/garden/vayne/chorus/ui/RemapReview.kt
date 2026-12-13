@@ -176,6 +176,9 @@ private fun OtherChanges(model: Model, d: RemapDraft, preview: RemapPreview, cha
     val r = preview.result
     val types = model.relationshipTypes.associate { it.id to it.name }
     val links = model.relationships.associateBy { it.id }
+    // a Dual row has its own words (IDENTITY §5.4.1)
+    val duals = model.duals?.live.orEmpty().flatMap { it.rows }.associateBy { it.id }
+    fun names(ids: List<String>) = d.names(model, ids)
     val groups = linkedSetOf<Pair<String, String>>()
     for (key in listOf("gains", "losses")) {
         val gain = key == "gains"
@@ -200,7 +203,10 @@ private fun OtherChanges(model: Model, d: RemapDraft, preview: RemapPreview, cha
                     RemapText(if (gain) "$who counts as in “$label”." else "$who no longer counts as in “$label”.")
                     if (gain) groups.add(id to member)
                 }
-                "relation" -> links[id]?.let { link ->
+                "relation" -> duals[id]?.let { dual ->
+                    val other = names(dual.ends.filter { it != via })
+                    RemapText(if (gain) DualEdit.gainText(who, other, name(via).takeIf { via != member }) else DualEdit.lossText(who, other))
+                } ?: links[id]?.let { link ->
                     val other = name(if (link.fromMemberId == via) link.toId.orEmpty() else link.fromMemberId)
                     val label = types[link.typeId].orEmpty()
                     RemapText(if (gain) "$who has ${name(via)}'s relationship “$label” with $other."
@@ -231,8 +237,11 @@ private fun OtherChanges(model: Model, d: RemapDraft, preview: RemapPreview, cha
             "set_aside" -> "another one takes its place."
             else -> continue
         }
-        val link = links[row.optString("relation", row.optString("id"))]
-        if (link == null) RemapText("A subsystem link rests: $reason")
+        val rowId = row.optString("relation", row.optString("id"))
+        val link = links[rowId]
+        val dual = duals[rowId]
+        if (dual != null) RemapText(DualEdit.restsText(names(dual.ends), reason))
+        else if (link == null) RemapText("A subsystem link rests: $reason")
         else RemapText("The relationship “${types[link.typeId]}” between ${name(link.fromMemberId)} and ${name(link.toId.orEmpty())} rests: $reason")
     }
     d.changes.forEach { c ->
