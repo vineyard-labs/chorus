@@ -36,6 +36,8 @@ import androidx.compose.ui.unit.sp
 import garden.vayne.chorus.data.Api
 import garden.vayne.chorus.data.Audience
 import garden.vayne.chorus.data.Chorus
+import garden.vayne.chorus.data.DualEdit
+import garden.vayne.chorus.data.Duals
 import garden.vayne.chorus.data.LocalRelationships
 import garden.vayne.chorus.data.Member
 import garden.vayne.chorus.data.MemberDms
@@ -60,6 +62,10 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member, o
     var remote by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var tab by rememberSaveable { mutableStateOf(0) }
     var adding by rememberSaveable { mutableStateOf(false) }
+    // Add › Dual or Relationship (IDENTITY §5.4.1); a dual opens its own sheet
+    var addMenu by rememberSaveable { mutableStateOf(false) }
+    var dualOpen by remember { mutableStateOf<Pair<Duals.Dual?, Int>?>(null) }
+    val mine = model.duals?.of(member.id).orEmpty()
     var editing by rememberSaveable { mutableStateOf<String?>(null) }
     var typesOpen by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -99,15 +105,16 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member, o
             ChatIconButton(R.drawable.ic_back, "Back", onClose)
             Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                 Text("Relationships", color = p.ink, style = MaterialTheme.typography.titleMedium)
-                Text("${member.shownName} · ${inside.size} inside, ${outside.size} ${if (outside.size == 1) "friend" else "friends"}",
+                Text("${member.shownName} · ${inside.size + mine.size} inside, ${outside.size} ${if (outside.size == 1) "friend" else "friends"}",
                     color = p.ink3, style = MaterialTheme.typography.bodySmall, maxLines = 1)
             }
-            ChatIconButton(R.drawable.ic_plus_circle, "Add relationship") { adding = true }
+            ChatIconButton(R.drawable.ic_plus_circle, "Add relationship") { addMenu = true }
         }
         UnderlineTabs(listOf("Inside our system" to 0, "Friends" to 0), tab) { tab = it }
         if (error != null) Text(error.orEmpty(), color = p.danger, modifier = Modifier.padding(16.dp))
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
-            if (shown.isEmpty()) item { EmptyState(R.drawable.ic_users, "No relationships yet", action = "Add relationship", onAction = { adding = true }) }
+            if (tab == 0 && model.duals != null) item(key = "duals") { Column { DualLines(chorus, model, member) { dualOpen = it to 0 } } }
+            if (shown.isEmpty() && (tab != 0 || mine.isEmpty())) item { EmptyState(R.drawable.ic_users, "No relationships yet", action = "Add relationship", onAction = { addMenu = true }) }
             items(shown, key = { it.id }) { row ->
                 Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Edit") { editing = row.id }.padding(horizontal = 16.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -135,7 +142,7 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member, o
             }
             item {
                 Row(Modifier.fillMaxWidth().padding(16.dp).clip(RoundedCornerShape(14.dp)).border(1.dp, p.line, RoundedCornerShape(14.dp))
-                    .clickable(role = Role.Button) { adding = true }.padding(vertical = 16.dp),
+                    .clickable(role = Role.Button) { addMenu = true }.padding(vertical = 16.dp),
                     horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                     Glyph(R.drawable.ic_user_plus, p.accent, 20.dp)
                     Text("Add relationship", color = p.accent, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 8.dp))
@@ -143,6 +150,11 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member, o
             }
         }
     }
+    MenuDrawer(addMenu, { addMenu = false }, "Add") {
+        MenuRow("Dual", R.drawable.ic_switch_arrows, "Alternates of each other: one shows at a time") { addMenu = false; dualOpen = mine.firstOrNull() to 0 }
+        MenuRow("Relationship", R.drawable.ic_users, "Someone here, a friend, or someone outside Chorus") { addMenu = false; adding = true }
+    }
+    dualOpen?.let { (d, _) -> DualSheet(chorus, model, member.id, d) { dualOpen = null } }
     if (adding) AddRelationshipDrawer(chorus, model, member, remote, busy, onDismiss = { adding = false }, onTypes = { typesOpen = true }) { id, payload ->
         write("relationship.set", id, payload) { adding = false }
     }
@@ -177,7 +189,9 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member, o
 private fun AddRelationshipDrawer(chorus: Chorus, model: Model, member: Member, remote: Map<String, String>, busy: Boolean,
     onDismiss: () -> Unit, onTypes: () -> Unit, onSave: (String, JSONObject) -> Unit) {
     val p = LocalChorusPalette.current
-    var typeId by remember { mutableStateOf(model.relationshipTypes.firstOrNull()?.id.orEmpty()) }
+    // a dual is made in its own sheet, never as a plain pair
+    val types = model.relationshipTypes.filter { it.id != DualEdit.typeId(chorus) }
+    var typeId by remember { mutableStateOf(types.firstOrNull()?.id.orEmpty()) }
     var target by remember { mutableStateOf("") }
     var external by remember { mutableStateOf(false) }
     var label by remember { mutableStateOf("") }
@@ -200,11 +214,11 @@ private fun AddRelationshipDrawer(chorus: Chorus, model: Model, member: Member, 
         }, enabled = ready, busy = busy)
     }) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (type in model.relationshipTypes) Chip(type.name, type.id == typeId) { typeId = type.id }
+            for (type in types) Chip(type.name, type.id == typeId) { typeId = type.id }
             Row(Modifier.clip(CircleShape).border(1.dp, p.line, CircleShape).clickable(role = Role.Button, onClick = onTypes)
                 .padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Glyph(R.drawable.ic_plus_circle, p.accent, 16.dp)
-                Text(if (model.relationshipTypes.isEmpty()) "New type" else "Types", color = p.accent, fontSize = 14.sp, modifier = Modifier.padding(start = 6.dp))
+                Text(if (types.isEmpty()) "New type" else "Types", color = p.accent, fontSize = 14.sp, modifier = Modifier.padding(start = 6.dp))
             }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -235,7 +249,7 @@ private fun RelationshipTypesDrawer(chorus: Chorus, model: Model, busy: Boolean,
             name = ""; inverse = ""; symmetric = false
         }, enabled = !busy && name.isNotBlank())
     }) {
-        for (type in model.relationshipTypes) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        for (type in model.relationshipTypes.filter { it.id != DualEdit.typeId(chorus) }) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(listOfNotNull(type.name, type.inverseName?.takeUnless { type.symmetric }).joinToString(" / "), color = p.ink, modifier = Modifier.weight(1f))
             if (model.relationships.none { it.typeId == type.id }) BarIcon(R.drawable.ic_delete, "Delete ${type.name}", p.ink3, 20.dp) {
                 if (!busy) write("reltype.delete", type.id, JSONObject())

@@ -36,7 +36,7 @@ object LockFront {
         val named = model.namedFronts
         val body = named?.bodyId?.ifEmpty { null } ?: accountId.orEmpty()
         val entries = if (named != null) named.entries(body) else model.current
-        val scene = FrontScene.build(model, body, entries, accountId)
+        val scene = FrontScene.shown(model, body, entries, accountId)
         return (scene.nested + scene.separate).map { l ->
             Layer(l.name, l.entries.mapNotNull { model.subject(it.subjectType, it.subjectId)?.name })
         }

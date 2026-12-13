@@ -7,8 +7,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -60,7 +58,7 @@ internal fun RemapChoices(choices: List<Pair<String, String>>, selected: String?
 @Composable
 internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close: () -> Unit) {
     // the remap a profile's Lineage line points at takes the reader there once, not again after Reverse
-    val pointed = remember(at) { FocusRequester() }
+    val pointed = remember(at) { FocusTargetHandle() }
     var arrived by remember(at) { mutableStateOf(false) }
     val owner = remember { chorus.editorOwner }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -115,23 +113,16 @@ internal fun RemapSheet(chorus: Chorus, model: Model, at: String? = null, close:
                 var all by remember { mutableStateOf(false) }
                 val here = row.getString("id") == at
                 val focus = androidx.compose.ui.platform.LocalFocusManager.current
-                if (here) LaunchedEffect(Unit) {
+                val view = androidx.compose.ui.platform.LocalView.current
+                val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+                if (here) LaunchedEffect(at) {
                     if (arrived) return@LaunchedEffect
-                    withFrameNanos { }
-                    pointed.requestFocus()
-                    arrived = true
-                    // a screen reader first lands on the sheet's handle once the sheet is up, and follows
-                    // only a focus that moves after that
-                    if (context.getSystemService(android.view.accessibility.AccessibilityManager::class.java)?.isTouchExplorationEnabled == true) {
-                        kotlinx.coroutines.delay(1_200)
-                        focus.clearFocus()
-                        withFrameNanos { }
-                        pointed.requestFocus()
-                    }
+                    returnFocus({ pointed }, focus, view, lifecycle, context, keyboard = true,
+                        alwaysFirst = true, delayMs = 1_200L, onFirst = { arrived = true })
                 }
                 FormCard(if (!here) Modifier else Modifier.border(1.dp, LocalChorusPalette.current.accent, RoundedCornerShape(16.dp))
                     .semantics { contentDescription = "Remap, ${remapDate(row.getLong("effective_at"))}" }
-                    .focusRequester(pointed).focusable()) {
+                    .focusReturnTarget(pointed).focusable()) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         RemapText(remapDate(row.getLong("effective_at"), true) +
                             if (row.isNull("until_at")) "" else " until ${remapDate(row.getLong("until_at"), true)}", true)

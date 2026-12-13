@@ -45,6 +45,8 @@ import garden.vayne.chorus.data.Blobs
 import garden.vayne.chorus.data.Chorus
 import garden.vayne.chorus.data.Member
 import garden.vayne.chorus.data.MemberDirectory
+import garden.vayne.chorus.data.dualSwaps
+import garden.vayne.chorus.data.listed
 import garden.vayne.chorus.data.MemberFolder
 import garden.vayne.chorus.data.MemberListPrefs
 import garden.vayne.chorus.data.MemberOrdering
@@ -141,7 +143,6 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
     // a group filter whose group has gone falls back to everyone
     if (filter != ALL && filter != FRONTING && filter != ARCHIVED && model.group(filter) == null) filter = ALL
     val archived = filter == ARCHIVED
-    val counts = remember(model.members, model.current, account) { MemberDirectory.counts(model, account) }
     val fronting = remember(model.current) { MemberDirectory.frontingIds(model) }
     // the front layer's own name for the pill ("Steering"), for those in front only
     val layers = remember(model.current, model.namedFronts, model.frontIntervals) {
@@ -159,9 +160,13 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
         .thenBy { it.second.shownName.lowercase(java.util.Locale.ROOT) }.thenBy { it.second.id }).map { it.second }
     // folders only for the plain list of everyone active; searches, filters and the flat view are one list
     val foldered = !view.flat && searched == null && filter == ALL
-    val sections = if (foldered) MemberListPrefs.sections(filtered, settings.folders, settings.folderOf)
+    // one of each dual shows, with "⇄" to the others (IDENTITY §5.4.1); a search and Select show and count everyone
+    val everyone = selecting || searched != null
+    val rows = MemberDirectory.shown(model, filtered, selecting)
+    val counts = remember(model.members, model.current, model.duals, account, everyone) { MemberDirectory.counts(model, account, everyone) }
+    val sections = if (foldered) MemberListPrefs.sections(rows, settings.folders, settings.folderOf)
         .filter { s -> s.folder != null || s.members.isNotEmpty() || settings.folders.isEmpty() }
-        else listOf(garden.vayne.chorus.data.MemberSection(null, searched ?: MemberOrdering.ordered(filtered)))
+        else listOf(garden.vayne.chorus.data.MemberSection(null, searched ?: MemberOrdering.ordered(rows)))
     val shownCount = sections.sumOf { it.members.size }
     // the status line under each name (IDENTITY §5.9); "Set status" in a row's menu works for any member, fronting or not
     val statuses = rememberStatusLines(chorus, model)
@@ -192,7 +197,7 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
                         CountChip("All", counts.all, filter == ALL) { filter = ALL }
                         if (counts.fronting > 0 || filter == FRONTING) CountChip("Fronting", counts.fronting, filter == FRONTING) { filter = if (filter == FRONTING) ALL else FRONTING }
                         if (counts.archived > 0 || archived) CountChip("Archived", counts.archived, archived) { filter = if (archived) ALL else ARCHIVED }
-                        model.group(filter)?.let { g -> CountChip(g.name, filtered.size, true) { filter = ALL } }
+                        model.group(filter)?.let { g -> CountChip(g.name, MemberDirectory.shown(model, filtered, everyone).size, true) { filter = ALL } }
                     }
                     BarIcon(R.drawable.ic_sliders, "How the list looks", p.ink2) { viewing = true }
                 }
@@ -236,6 +241,7 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
                         onOpen = { if (selecting) picked = if (m.id in picked) picked - m.id else picked + m.id else profile = m.id },
                         onMove = { file(listOf(m.id), it) }, onNewFolder = { newFolderFor = listOf(m.id) },
                         onRoles = { rolesFor = m.id }, onGroups = { groupsFor = m.id }, onSelect = { selecting = true; picked = listOf(m.id) },
+                        onProfile = { profile = it },
                         onRestore = { write("Could not restore ${m.shownName}. Try again.") { chorus.create("member.unarchive", m.id, JSONObject()) } })
                     }
                 }
@@ -249,7 +255,7 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
                     }
                 }
                 items(model.groups, key = { "group:${it.id}" }) { g ->
-                    val inside = MemberDirectory.members(model, g.id)
+                    val inside = model.listed(MemberDirectory.members(model, g.id))
                     TileRow({ GroupTile(g, 40.dp) }, model.groupPath(g), inside.takeIf { it.isNotEmpty() }?.let(MemberDirectory::names), inside.size) { filter = g.id }
                 }
                 if (counts.archived > 0) item(key = "archived") {
@@ -275,7 +281,7 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
 
     if (viewing) MembersViewDrawer(chorus, model, onError = { error = it }, onNewFolder = { newFolderFor = emptyList() },
         onSelect = if (foldered) ({ viewing = false; selecting = true; picked = emptyList() }) else null,
-        onReorder = if (counts.all > 1) ({ viewing = false; reordering = true }) else null,
+        onReorder = if (MemberOrdering.eligible(model.members, account, false).size > 1) ({ viewing = false; reordering = true }) else null,
         onRemap = { viewing = false; remapping = true },
         onImport = { viewing = false; importing = true }) { viewing = false }
     if (remapping) RemapSheet(chorus, model) { remapping = false }
@@ -368,7 +374,7 @@ internal fun TileRow(tile: @Composable () -> Unit, title: String, subtitle: Stri
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 private fun MemberRow(chorus: Chorus, model: Model, m: Member, layer: String?, status: String?, onStatus: () -> Unit, selecting: Boolean, picked: Boolean, foldered: Boolean,
     onOpen: () -> Unit, onMove: (String?) -> Unit, onNewFolder: () -> Unit, onRoles: () -> Unit, onGroups: () -> Unit,
-    onSelect: () -> Unit, onRestore: () -> Unit) {
+    onSelect: () -> Unit, onProfile: (String) -> Unit, onRestore: () -> Unit) {
     val p = LocalChorusPalette.current
     val settings = model.memberList
     val view = settings.view
@@ -388,6 +394,7 @@ private fun MemberRow(chorus: Chorus, model: Model, m: Member, layer: String?, s
                         overflow = TextOverflow.Ellipsis, style = shadow)
                     StatusLineText(status, fontSize = 13.sp, style = shadow)
                     LineageMarker(model, m.id, 13.sp, shadow)
+                    if (!selecting) DualSwap(m.shownName, model.dualSwaps(m.id)) { onProfile(it.id) }
                     // inside a member who is a subsystem: "in Foxglove" rather than the group's name, and
                     // every one of them when several contain it (D-521): "in Foxglove and Ash"
                     val inside = Subsystems.parts(model, m.id).size.takeIf { Subsystems.groupOf(model, m.id) != null }

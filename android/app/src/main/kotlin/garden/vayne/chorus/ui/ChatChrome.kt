@@ -187,7 +187,7 @@ internal fun ChatListPane(model: Model, rows: List<ChatListRow>, selected: Strin
             }
         }
         if (!model.isPerson && !archiveView && inside == null && folders.showHere) {
-            val presence = ChatPresentation.presence(model, selected).filter { it.subjectType == "member" }
+            val presence = ChatPresentation.shown(model, selected).filter { it.subjectType == "member" } // one of each dual
             Column(Modifier.fillMaxWidth().background(p.surface)) {
                 LazyRow(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(presence, key = { it.subjectId }) { entry ->

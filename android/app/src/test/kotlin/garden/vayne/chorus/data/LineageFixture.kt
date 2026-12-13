@@ -28,7 +28,10 @@ object LineageFixture {
     fun remapId(n: Int) = id(0xc00 + n)
     fun recordId(n: Int) = id(0xf000 + n)
 
-    fun projected(remaps: List<Remap>, more: List<Op> = emptyList()): JSONObject {
+    fun projected(remaps: List<Remap>, more: List<Op> = emptyList()): JSONObject = JSONObject(uniffi.chorus_ffi.project(ops(remaps, more)))
+
+    /** The fixture's ops as a device stores them; a §3.2 patch (a type with no name, a row with a form) is v2. */
+    fun ops(remaps: List<Remap>, more: List<Op> = emptyList()): String {
         val ops = ArrayList<Op>()
         names.entries.forEachIndexed { i, (id, name) -> ops += Op(DEC1 - 30 * DAY + i, "member.create", id, JSONObject().put("name", name).put("color", "#C0694E")) }
         remaps.forEachIndexed { i, r ->
@@ -42,9 +45,9 @@ object LineageFixture {
         }
         val rows = JSONArray((ops + more).mapIndexed { i, o ->
             JSONObject().put("id", id(i + 1)).put("scope", "account:$ME").put("kind", o.kind).put("entity_id", o.entity).put("payload", o.payload)
-                .put("v", 1).put("device_at", o.at).put("tz_offset_min", 0).put("hlc", "${o.at.toString(16).padStart(12, '0')}-0000-00000001")
+                .put("v", if (o.kind == "reltype.set" && !o.payload.has("name") || o.kind == "relationship.set" && o.payload.has("form")) 2 else 1).put("device_at", o.at).put("tz_offset_min", 0).put("hlc", "${o.at.toString(16).padStart(12, '0')}-0000-00000001")
         })
-        return JSONObject(uniffi.chorus_ffi.project(rows.toString()))
+        return rows.toString()
     }
 
     fun model(vararg remaps: Remap, more: List<Op> = emptyList(), now: Long = NOW): Model = Model.parse(projected(remaps.toList(), more), ME, now = now)

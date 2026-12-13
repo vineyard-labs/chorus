@@ -35,6 +35,8 @@ import garden.vayne.chorus.data.Group
 import garden.vayne.chorus.data.Member
 import garden.vayne.chorus.data.MemberDirectory
 import garden.vayne.chorus.data.Model
+import garden.vayne.chorus.data.dualSwaps
+import garden.vayne.chorus.data.listed
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
 import kotlinx.coroutines.launch
@@ -100,7 +102,8 @@ internal fun GroupsTab(chorus: Chorus, model: Model, query: String, creating: Bo
 private fun GroupCard(chorus: Chorus, model: Model, g: Group, open: Boolean, onToggle: () -> Unit, onOpen: (String) -> Unit,
     onAdd: () -> Unit, onEdit: () -> Unit, onRemove: (Member) -> Unit) {
     val p = LocalChorusPalette.current
-    val inside = MemberDirectory.members(model, g.id)
+    // one of each dual, with "⇄" to the others (IDENTITY §5.4.1)
+    val inside = model.listed(MemberDirectory.members(model, g.id))
     val settings = model.memberList
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.surface).animateContentSize()) {
         Row(Modifier.fillMaxWidth().clickable(onClickLabel = if (open) "Fold up ${g.name}" else "Open ${g.name}", onClick = onToggle)
@@ -121,6 +124,7 @@ private fun GroupCard(chorus: Chorus, model: Model, g: Group, open: Boolean, onT
                     (settings.roles(m.id).firstOrNull() ?: m.pronouns)?.let {
                         Text(it, color = p.ink3, fontSize = 13.sp, lineHeight = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    DualSwap(m.shownName, model.dualSwaps(m.id)) { onOpen(it.id) }
                 }
                 BarIcon(R.drawable.ic_close, "Take ${m.shownName} out of ${g.name}", p.ink3, 18.dp) { onRemove(m) }
             }

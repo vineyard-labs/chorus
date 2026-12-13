@@ -57,6 +57,8 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalConfiguration
@@ -149,6 +151,235 @@ private fun DrawerHeader(title: String, subtitle: String?, leading: (@Composable
         actions?.invoke()
         if (onClose != null) BarIcon(R.drawable.ic_close, "Close", p.ink2, 20.dp, onClose)
     }
+}
+
+/** Handle for a composable that [returnFocus] focuses after a drawer closes or a sheet opens, so
+ * [returnFocus] can tell when input focus leaves it during the screen-reader wait. */
+internal class FocusTargetHandle {
+    val requester = androidx.compose.ui.focus.FocusRequester()
+    internal var onFocus: ((Boolean) -> Unit)? = null
+    internal var isFocused: Boolean = false
+        private set
+
+    fun reportFocus(focused: Boolean) {
+        isFocused = focused
+        onFocus?.invoke(focused)
+    }
+}
+
+internal fun Modifier.focusReturnTarget(handle: FocusTargetHandle?): Modifier =
+    if (handle == null) this
+    else this.focusRequester(handle.requester).onFocusChanged { handle.reportFocus(it.isFocused) }
+
+/**
+ * Tracks whether the delayed screen-reader focus move should still run after the initial move.
+ * Cancels if input focus leaves the target, another view takes focus, the window loses focus, or
+ * the screen/target stops being active.
+ */
+internal class DelayedFocusGuard {
+    enum class Phase { Initial, Waiting, Settling, Done, Cancelled }
+
+    var phase: Phase = Phase.Initial
+        private set
+    private var targetHadFocus = false
+    private var sawWindowFocus = false
+    var windowHasFocus: Boolean = true
+        private set
+    internal var onCancel: (() -> Unit)? = null
+
+    val isCancelled: Boolean get() = phase == Phase.Cancelled
+
+    fun arm(hasWindowFocus: Boolean) {
+        if (phase != Phase.Initial) return
+        windowHasFocus = hasWindowFocus
+        if (hasWindowFocus) sawWindowFocus = true
+    }
+
+    fun startWaiting() {
+        if (phase == Phase.Initial) phase = Phase.Waiting
+    }
+
+    fun onTargetFocusChanged(isFocused: Boolean) {
+        if (isFocused) {
+            targetHadFocus = true
+        } else if (targetHadFocus && phase == Phase.Waiting) {
+            cancel()
+        }
+    }
+
+    fun onFocusMoved() {
+        if (phase == Phase.Waiting) cancel()
+    }
+
+    fun onWindowFocusChanged(hasFocus: Boolean) {
+        windowHasFocus = hasFocus
+        if (hasFocus) {
+            sawWindowFocus = true
+        } else if (sawWindowFocus && phase != Phase.Done) {
+            cancel()
+        }
+    }
+
+    fun onScreenChanged() {
+        if (phase != Phase.Done) cancel()
+    }
+
+    fun cancel() {
+        if (phase == Phase.Done || phase == Phase.Cancelled) return
+        phase = Phase.Cancelled
+        onCancel?.invoke()
+    }
+
+    fun beginSecondMove(stillActive: Boolean): Boolean {
+        if (phase != Phase.Waiting || !stillActive || !windowHasFocus) {
+            cancel()
+            return false
+        }
+        phase = Phase.Settling
+        return true
+    }
+
+    fun finishSecondMove(stillActive: Boolean): Boolean {
+        if (phase != Phase.Settling || !stillActive || !windowHasFocus) {
+            cancel()
+            return false
+        }
+        phase = Phase.Done
+        return true
+    }
+}
+
+internal suspend fun <T : Any> runReturnFocus(
+    target: () -> T?,
+    isFocused: (T) -> Boolean,
+    attachTargetFocus: (T, (Boolean) -> Unit) -> () -> Unit,
+    attachEnv: (onFocusMoved: () -> Unit, onWindowFocus: (Boolean) -> Unit, onScreenChanged: () -> Unit) -> () -> Unit,
+    hasWindowFocus: () -> Boolean,
+    isScreenAlive: () -> Boolean,
+    stillActive: () -> Boolean,
+    requestFocus: (T) -> Unit,
+    clearFocus: () -> Unit,
+    awaitFrame: suspend () -> Unit,
+    waitDelay: suspend (Long, kotlinx.coroutines.CompletableDeferred<Unit>) -> Unit,
+    reader: Boolean,
+    keyboard: Boolean,
+    alwaysFirst: Boolean = false,
+    delayMs: Long = 600L,
+    onFirst: () -> Unit = {},
+) {
+    if (!reader && !keyboard && !alwaysFirst) return
+    awaitFrame()
+    if (!stillActive() || !isScreenAlive()) return
+    val initial = target() ?: return
+    requestFocus(initial)
+    onFirst()
+    if (!reader) return
+
+    val guard = DelayedFocusGuard()
+    val cancelled = kotlinx.coroutines.CompletableDeferred<Unit>()
+    guard.onCancel = { cancelled.complete(Unit) }
+    guard.arm(hasWindowFocus())
+
+    var detachTarget: (() -> Unit)? = null
+    var detachEnv: (() -> Unit)? = null
+    try {
+        detachTarget = attachTargetFocus(initial) { guard.onTargetFocusChanged(it) }
+        detachEnv = attachEnv(
+            { guard.onFocusMoved() },
+            { guard.onWindowFocusChanged(it) },
+            { guard.onScreenChanged() },
+        )
+        awaitFrame()
+        if (guard.isCancelled || target() !== initial || !stillActive() || !isScreenAlive()) return
+        guard.onTargetFocusChanged(isFocused(initial))
+        guard.startWaiting()
+        waitDelay(delayMs, cancelled)
+        guard.onWindowFocusChanged(hasWindowFocus())
+        val activeBeforeClear = target() === initial && stillActive() && isScreenAlive()
+        if (!guard.beginSecondMove(activeBeforeClear)) return
+        // Detach target focus tracking before clearFocus(), since clearFocus() itself clears target focus.
+        detachTarget.invoke()
+        detachTarget = null
+        clearFocus()
+        awaitFrame()
+        guard.onWindowFocusChanged(hasWindowFocus())
+        val activeBeforeRefocus = target() === initial && stillActive() && isScreenAlive()
+        if (!guard.finishSecondMove(activeBeforeRefocus)) return
+        requestFocus(initial)
+    } finally {
+        detachTarget?.invoke()
+        detachEnv?.invoke()
+    }
+}
+
+/**
+ * Focus back on what opened a drawer, once it has closed (or on a pointed item when a sheet opens),
+ * even when another drawer took its place in between (a menu that became a question; web:
+ * Sheet.svelte's return chain). Only for a [keyboard] or a screen reader unless [alwaysFirst] is
+ * set: a finger needs no focus. A screen reader first lands somewhere on the window and follows only
+ * a focus that moves after that, so the focus moves again after [delayMs] unless focus moved or
+ * the screen changed in the meantime (as RemapSheet found on the A56).
+ */
+internal suspend fun returnFocus(
+    target: () -> FocusTargetHandle?,
+    focus: androidx.compose.ui.focus.FocusManager,
+    view: android.view.View,
+    lifecycle: androidx.lifecycle.Lifecycle,
+    context: android.content.Context,
+    keyboard: Boolean,
+    alwaysFirst: Boolean = false,
+    delayMs: Long = 600L,
+    stillActive: () -> Boolean = { true },
+    onFirst: () -> Unit = {},
+) {
+    val reader = context.getSystemService(android.view.accessibility.AccessibilityManager::class.java)?.isTouchExplorationEnabled == true
+    runReturnFocus(
+        target = target,
+        isFocused = { it.isFocused },
+        attachTargetFocus = { handle, listener ->
+            handle.onFocus = listener
+            val detach = { if (handle.onFocus === listener) handle.onFocus = null }
+            detach
+        },
+        attachEnv = { onFocusMoved, onWindowFocus, onScreenChanged ->
+            val vto = view.viewTreeObserver
+            val focusListener = android.view.ViewTreeObserver.OnGlobalFocusChangeListener { _, _ -> onFocusMoved() }
+            val windowListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { hasFocus -> onWindowFocus(hasFocus) }
+            val lifecycleObserver = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE ||
+                    event == androidx.lifecycle.Lifecycle.Event.ON_STOP ||
+                    event == androidx.lifecycle.Lifecycle.Event.ON_DESTROY) onScreenChanged()
+            }
+            if (vto.isAlive) {
+                vto.addOnGlobalFocusChangeListener(focusListener)
+                vto.addOnWindowFocusChangeListener(windowListener)
+            }
+            lifecycle.addObserver(lifecycleObserver)
+            val detach = {
+                val activeVto = if (vto.isAlive) vto else view.viewTreeObserver
+                if (activeVto.isAlive) {
+                    activeVto.removeOnGlobalFocusChangeListener(focusListener)
+                    activeVto.removeOnWindowFocusChangeListener(windowListener)
+                }
+                lifecycle.removeObserver(lifecycleObserver)
+            }
+            detach
+        },
+        hasWindowFocus = { view.hasWindowFocus() },
+        isScreenAlive = {
+            view.isAttachedToWindow && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+        },
+        stillActive = stillActive,
+        requestFocus = { handle -> runCatching { handle.requester.requestFocus() } },
+        clearFocus = { focus.clearFocus() },
+        awaitFrame = { androidx.compose.runtime.withFrameNanos { } },
+        waitDelay = { ms, cancelled -> kotlinx.coroutines.withTimeoutOrNull(ms) { cancelled.await() } },
+        reader = reader,
+        keyboard = keyboard,
+        alwaysFirst = alwaysFirst,
+        delayMs = delayMs,
+        onFirst = onFirst,
+    )
 }
 
 /** A question before something that can't be taken back, or that reaches other people. */
