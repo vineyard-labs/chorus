@@ -1,0 +1,27 @@
+//! Consolidated chorus-core integration test suite.
+
+mod access_depth;
+mod choke_points;
+mod converge;
+#[cfg(feature = "editor")]
+mod editor_source_map;
+mod fixtures;
+mod front_props;
+mod identity;
+mod identity_props;
+mod member_order;
+mod notify_props;
+mod payload_fuzz;
+mod perf;
+mod projector_props;
+mod purity;
+mod remap_batch;
+mod remap_records;
+#[cfg(feature = "seal")]
+mod seal_cost;
+mod seal_known_answers;
+#[cfg(feature = "seal")]
+mod seal_op_props;
+mod stage1_vectors;
+mod text_props;
+mod upgrade_recovery;

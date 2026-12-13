@@ -1058,6 +1058,7 @@ fn repair_single_orphan_promotion(
 /// Retry the recorded cleanup files (at most `max`), part of the expiry sweep. Part records whose
 /// file is tracked again by a live upload of the same account belong to that upload; a destination
 /// record (`name == hash`) defers to [`destination_may_go`], the one "may this stored file go" rule.
+#[cfg(test)]
 fn sweep_cleanup(
     conn: &rusqlite::Connection,
     cfg: &crate::config::Config,

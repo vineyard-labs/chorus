@@ -1105,17 +1105,7 @@ fn audit_files(files: &[(&str, &str)], check_stale: bool) -> Vec<String> {
 }
 
 fn is_external_test_module(path: &Path) -> bool {
-    if path.file_name().and_then(|n| n.to_str()) != Some("tests.rs") {
-        return false;
-    }
-    let Some(mod_rs) = path.parent().map(|d| d.join("mod.rs")) else {
-        return false;
-    };
-    let Ok(mod_src) = std::fs::read_to_string(mod_rs) else {
-        return false;
-    };
-    let lines: Vec<&str> = mod_src.lines().map(str::trim).collect();
-    lines.windows(2).any(|w| w[0] == "#[cfg(test)]" && w[1] == "mod tests;")
+    common::source_scan::is_external_test_module(path)
 }
 
 #[test]

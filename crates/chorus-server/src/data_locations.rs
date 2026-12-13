@@ -1645,14 +1645,41 @@ mod tests {
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
-    /// Every `.rs` under `crates/chorus-server/src`, with its text.
+    /// Every non-test `.rs` under `crates/chorus-server/src`, with its text.
     fn sources() -> Vec<(std::path::PathBuf, String)> {
+        fn is_external_test_module(path: &Path) -> bool {
+            if path.file_name().and_then(|n| n.to_str()) != Some("tests.rs") {
+                return false;
+            }
+            let Some(dir) = path.parent() else { return false };
+            let mut candidates = vec![dir.join("mod.rs")];
+            if let (Some(parent), Some(stem)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str())) {
+                candidates.push(parent.join(format!("{stem}.rs")));
+            }
+            candidates.into_iter().any(|p| {
+                let Ok(raw) = std::fs::read_to_string(p) else { return false };
+                let norm = raw.replace("\r\n", "\n");
+                let lines: Vec<&str> = norm.lines().map(str::trim).collect();
+                lines.iter().enumerate().any(|(i, l)| {
+                    (*l == "mod tests;" || *l == "pub mod tests;")
+                        && i > 0
+                        && lines[..i]
+                            .iter()
+                            .rev()
+                            .take_while(|p| p.is_empty() || p.starts_with("//") || p.starts_with("#["))
+                            .any(|p| {
+                                let c: String = p.chars().filter(|ch| !ch.is_whitespace()).collect();
+                                c == "#[cfg(test)]" || c.starts_with("#[cfg(all(test,")
+                            })
+                })
+            })
+        }
         fn walk(dir: &Path, out: &mut Vec<(std::path::PathBuf, String)>) {
             for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let p = e.path();
                 if p.is_dir() {
                     walk(&p, out);
-                } else if p.extension().is_some_and(|x| x == "rs") {
+                } else if p.extension().is_some_and(|x| x == "rs") && !is_external_test_module(&p) {
                     out.push((p.clone(), std::fs::read_to_string(&p).unwrap_or_default()));
                 }
             }

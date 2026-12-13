@@ -310,7 +310,8 @@ def main():
     if shutil.which('node'):
         run(['node', 'scripts/gen-tokens.mjs', '--check'])
         editor = os.path.join(ROOT, 'tools', 'pluralspec-editor')
-        if 'editor' in stages and os.path.isdir(os.path.join(editor, 'node_modules')):
+        editor_nm = os.path.join(editor, 'node_modules')
+        if 'editor' in stages and os.path.isdir(editor_nm) and any(os.scandir(editor_nm)):
             run(['npm', 'test'], cwd=editor)
     run([sys.executable, 'scripts/projection-check.py'])
     run([sys.executable, 'scripts/api-check.py'])

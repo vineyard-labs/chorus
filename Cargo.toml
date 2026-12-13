@@ -23,7 +23,7 @@ strip = true
 
 # The gate's Rust tests (scripts/verify.py, D-118): optimised like release, so the simulator and
 # speed budgets mean the same, without the link-time work that only matters for what ships.
-# Release builds each of the 38 test binaries with thin LTO and one codegen unit.
+# Release builds each of the 13 test binaries with thin LTO and one codegen unit.
 [profile.gate]
 inherits = "release"
 lto = "off"
