@@ -430,7 +430,7 @@
   async function addEmoji() {
     emojiError = '';
     const name = emojiName.trim();
-    if (!emojiFile || !/^[a-z0-9_]{2,32}$/.test(name)) { emojiError = 'Choose an image and a 2–32 character lowercase name.'; return; }
+    if (!emojiFile || !core.emojiValidName(name)) { emojiError = 'Choose an image and a 2–32 character lowercase name.'; return; }
     if (activeEmoji.some((e) => e.name === name)) { emojiError = 'That emoji name is already in use.'; return; }
     if (!['image/png', 'image/webp', 'image/gif'].includes(emojiFile.type)) { emojiError = 'Use PNG, WebP, or GIF.'; return; }
     try {
@@ -448,7 +448,7 @@
       const staged = await stageBlob(blob, blob.type, sync.accountId);
       sync.create('emoji.create', 'server', sync.newId(), {
         name,
-        aliases: emojiAliases.split(',').map((a) => a.trim()).filter((a) => /^[a-z0-9_]{2,32}$/.test(a)),
+        aliases: emojiAliases.split(',').map((a) => a.trim()).filter((a) => core.emojiValidName(a)),
         category: emojiCategory.trim() || 'Custom',
         blob_hash: staged.hash,
         is_animated: emojiFile.type === 'image/gif',

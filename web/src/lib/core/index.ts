@@ -156,6 +156,8 @@ export const core = {
     JSON.parse(wasm.searchFilter(JSON.stringify(query), JSON.stringify(candidates), JSON.stringify(context))),
   feedFilter: (ast: Json, items: Json[], context: Json): number[] =>
     JSON.parse(wasm.feedFilter(JSON.stringify(ast), JSON.stringify(items), JSON.stringify(context))),
+  /** Whether `name` is a valid `:name:` custom emoji token (`emoji::valid_name`). */
+  emojiValidName: (name: string): boolean => wasm.emojiValidName(name),
   /** One account's members → their handles (D-126, core handles.rs). */
   memberHandles: (input: Json): Record<string, { default: string; claimed: string[]; shown: string }> =>
     JSON.parse(wasm.memberHandles(JSON.stringify(input))),

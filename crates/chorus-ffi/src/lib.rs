@@ -120,6 +120,16 @@ pub fn feed_parse(query: String) -> Result<String, CoreError> {
     wrap(api::feed_parse(&query))
 }
 
+#[uniffi::export]
+pub fn feed_filter(ast_json: String, items_json: String, context_json: String) -> Result<String, CoreError> {
+    wrap(api::feed_filter(&ast_json, &items_json, &context_json))
+}
+
+#[uniffi::export]
+pub fn emoji_valid_name(name: String) -> bool {
+    api::emoji_valid_name(&name)
+}
+
 /// Who the speaker chip shows before anyone picks (SPEC §5.2, D-074): `{mode: off|front|latch|
 /// member, member?, fronting: [{member_id, is_primary, level}], self_member?, last_authors,
 /// members}` → member ids (JSON array; empty = nobody). The mode is the account's pref

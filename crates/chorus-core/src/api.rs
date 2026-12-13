@@ -373,6 +373,11 @@ pub fn feed_filter(ast_json: &str, items_json: &str, context_json: &str) -> Resu
         .collect::<Vec<_>>()))
 }
 
+/// Custom emoji `:name:` rule (D-054): 2–32 lowercase ASCII letters, digits or underscores.
+pub fn emoji_valid_name(name: &str) -> bool {
+    crate::emoji::valid_name(name)
+}
+
 /// Who the composer's speaker chip shows before anyone picks (SPEC §5.2, D-074): a
 /// `speaker::SpeakerContext` → member ids (JSON array; empty = nobody).
 pub fn default_speaker(context_json: &str) -> Result<String, String> {

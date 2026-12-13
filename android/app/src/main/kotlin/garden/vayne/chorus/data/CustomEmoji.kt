@@ -20,13 +20,12 @@ object CustomEmojis {
     const val SIZE = 128
     const val DEFAULT_CATEGORY = "Custom"
 
-    private val NAME = Regex("[a-z0-9_]{2,32}")
     private val TYPING = Regex("(?:^|\\s):([a-z0-9_]{1,32})$")
     private val HASH = Regex("[0-9a-f]{64}")
     val IMAGE_TYPES = listOf("image/png", "image/webp", "image/gif")
 
-    /** chorus-core's `emoji::valid_name` (2–32 lowercase letters, digits, `_`); not exported through the FFI. */
-    fun validName(name: String) = NAME.matches(name)
+    /** chorus-core's `emoji::valid_name` (2–32 lowercase letters, digits, `_`). */
+    fun validName(name: String): Boolean = uniffi.chorus_ffi.emojiValidName(name)
 
     /** The projection's rows, retired ones included, ordered by category then name (web's `customEmojis`). */
     fun parse(projection: JSONObject): List<CustomEmoji> {

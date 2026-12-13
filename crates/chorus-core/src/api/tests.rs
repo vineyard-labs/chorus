@@ -1190,3 +1190,12 @@ fn seal_op_open_finish_allows_a_value_at_the_nesting_limit_and_refuses_one_past_
         "a value one container past the limit must be bad_input"
     );
 }
+
+#[test]
+fn emoji_valid_name_delegates_to_core_rule() {
+    assert!(emoji_valid_name("ka_wave"));
+    assert!(!emoji_valid_name("k"));
+    assert!(!emoji_valid_name("Ka_Wave"));
+    assert!(!emoji_valid_name("two-words"));
+    assert!(!emoji_valid_name(&"x".repeat(33)));
+}
