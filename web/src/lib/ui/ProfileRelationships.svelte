@@ -16,11 +16,10 @@
   import UnderlineTabs from './kit/UnderlineTabs.svelte';
   import { openMemberDm } from '../member-dm';
   import { core } from '../core';
-  import { dualsOf, type Dual } from '../duals';
+  import { dualsOf, endName, type Dual, type Past, type With } from '../duals';
   import { andNames, dateText } from '../lineage';
   import { screens } from '../lazy-screens';
   import Lazy from './Lazy.svelte';
-  import ConfirmSheet from './kit/ConfirmSheet.svelte';
   import MenuRow from './kit/MenuRow.svelte';
   import MenuSheet from './kit/MenuSheet.svelte';
 
@@ -58,28 +57,22 @@
   const inside = $derived(links.filter(isInside));
   const outside = $derived(links.filter((r) => !isInside(r)));
   const viewHref = (r: (typeof links)[number]) => { const m = remote.find((x) => x.id === otherId(r)); return m ? '#/people/' + encodeURIComponent(m.account_id) + '/' + encodeURIComponent(m.id) : null; };
-  // duals: one line each, naming the others
+  // duals: one line each, naming the others, with since when each has been their alternate
   const duals = $derived(own ? dualsOf(projection) : null);
-  const mine = $derived(duals?.of(id) ?? []);
-  const ended = $derived(duals?.endedOf(id) ?? []);
+  const mine = $derived((duals?.of(id) ?? []).map((d) => ({ d, who: duals!.with(d, id) })));
+  const ended = $derived(duals?.past(id) ?? []);
   const known = $derived(new Map(people.map((m) => [m.id, m.display_name ?? m.name])));
-  const others = (d: Dual) => d.ends.filter((e) => e.id !== id && !e.now.includes(id));
-  const othersText = (d: Dual) => andNames(others(d).map((e) => andNames((e.now.length ? e.now : [e.id]).map((m) => known.get(m) ?? 'Someone'))));
-  const resting = (d: Dual) => others(d).filter((e) => !e.now.length && known.has(e.id)).map((e) => known.get(e.id)!);
+  const nameOf = (m: string) => known.get(m) ?? 'Someone';
+  const whoText = (who: With[]) => andNames(who.map((w) => endName(w.end, nameOf)));
+  /** One date when they all agree, else a line each ("San Tiago, since 1 Dec 2026"). */
+  const oneDate = (who: With[]) => who.every((w) => w.since === who[0].since);
+  const sinceText = (since: number | null) => (since === null ? '' : `since ${dateText(since)}`);
+  const spanText = (since: number | null, until: number) => (since === null ? `until ${dateText(until)}` : `${dateText(since)} to ${dateText(until)}`);
+  const resting = (who: With[]) => who.filter((w) => !w.end.now.length && known.has(w.end.id)).map((w) => nameOf(w.end.id));
+  const readsAsMe = (who: With[]) => who.filter((w) => w.end.twin);
   let menu = $state(false);
   let dualOpen = $state<{ dual: Dual | null } | null>(null);
-  let past = $state<Dual | null>(null);
-  let forgetting = $state(false);
-  function again(what: 'revive' | 'remove') {
-    const d = past;
-    if (!d) return;
-    void import('../dual-edit').then((m) => {
-      const writer = { account: sync.accountId, template: core.dualTemplate(sync.accountId), hasType: true, newId: () => sync.newId() };
-      sync.createBatch(what === 'revive' ? m.reviveDual(writer, d) : m.removeDual(writer, d));
-    });
-    past = null;
-    forgetting = false;
-  }
+  let past = $state<Past | null>(null);
   let typeName = $state('');
   let inverseName = $state('');
   let symmetric = $state(false);
@@ -130,10 +123,14 @@
 <section class="relations" aria-label="Relationships">
   <UnderlineTabs label="Relationships" bind:value={tab} tabs={[{ id: 'inside', label: 'Inside', count: inside.length + mine.length }, { id: 'friends', label: 'Friends', count: outside.length }]} />
   <ul>
-    {#if tab === 'inside'}{#each mine as d (d.rows[0].id)}
+    {#if tab === 'inside'}{#each mine as { d, who } (d.rows[0].id)}
       <li class="link">
-        <span class="who"><strong>{othersText(d)}</strong><Pill tone="accent">Dual</Pill>{#if d.since !== null}<small>since {dateText(d.since)}</small>{/if}{#if resting(d).length}<small>{andNames(resting(d))} {resting(d).length === 1 ? 'is' : 'are'} archived</small>{/if}</span>
-        <button type="button" class="more" aria-label="Edit the dual with {othersText(d)}" onclick={() => (dualOpen = { dual: d })}><Icon name="more" size={18} /></button>
+        <span class="who"><strong>{whoText(who)}</strong><Pill tone="accent">Dual</Pill>
+          {#if oneDate(who)}{#if who[0]?.since != null}<small>{sinceText(who[0].since)}</small>{/if}
+          {:else}{#each who as w (w.end.id)}<small>{endName(w.end, nameOf)}{w.since === null ? '' : `, ${sinceText(w.since)}`}</small>{/each}{/if}
+          {#each readsAsMe(who) as w (w.end.id)}<small>{nameOf(w.end.id)} reads as {nameOf(id)} now</small>{/each}
+          {#if resting(who).length}<small>{andNames(resting(who))} {resting(who).length === 1 ? 'is' : 'are'} archived</small>{/if}</span>
+        <button type="button" class="more" aria-label="Edit the dual with {whoText(who)}" onclick={() => (dualOpen = { dual: d })}><Icon name="more" size={18} /></button>
       </li>
     {/each}{/if}
     {#each tab === 'inside' ? inside : outside as link (link.id)}
@@ -149,10 +146,12 @@
   {#if tab === 'inside' && ended.length}
     <details>
       <summary>Ended</summary>
-      <ul>{#each ended as d (d.rows[0].id)}
+      <ul>{#each ended as p (p.dual.rows[0].id)}
         <li class="link">
-          <span class="who"><strong>{othersText(d)}</strong><Pill>Dual</Pill><small>until {dateText(d.until!)}</small></span>
-          <button type="button" class="more" aria-label="Edit the ended dual with {othersText(d)}" onclick={() => (past = d)}><Icon name="more" size={18} /></button>
+          <span class="who"><strong>{whoText(p.who)}</strong><Pill>Dual</Pill>
+            {#if oneDate(p.who)}<small>{spanText(p.who[0].since, p.until)}</small>
+            {:else}{#each p.who as w (w.end.id)}<small>{endName(w.end, nameOf)}, {spanText(w.since, p.until)}</small>{/each}{/if}</span>
+          {#if !p.wentOn}<button type="button" class="more" aria-label="Edit the ended dual with {whoText(p.who)}" onclick={() => (past = p)}><Icon name="more" size={18} /></button>{/if}
         </li>
       {/each}</ul>
     </details>
@@ -171,21 +170,12 @@
 
 {#if menu}
   <MenuSheet title="Add" onclose={() => (menu = false)}>
-    <MenuRow icon="swap" label="Dual" sub="Alternates of each other: one shows at a time" onclick={() => { menu = false; dualOpen = { dual: mine[0] ?? null }; }} />
+    <MenuRow icon="swap" label="Dual" sub="Alternates of each other: one shows at a time" onclick={() => { menu = false; dualOpen = { dual: mine[0]?.d ?? null }; }} />
     <MenuRow icon="members" label="Relationship" sub="Someone here, a friend, or someone outside Chorus" onclick={() => { menu = false; adding = true; }} />
   </MenuSheet>
 {/if}
 {#if dualOpen}<Lazy load={screens.dual} {projection} {id} dual={dualOpen.dual} {dark} onclose={() => (dualOpen = null)} />{/if}
-{#if past && !forgetting}
-  <MenuSheet title="Dual with {othersText(past)}" subtitle="until {dateText(past.until!)}" onclose={() => (past = null)}>
-    <MenuRow icon="history" label="Bring it back" sub="As if it had not ended" onclick={() => again('revive')} />
-    <MenuRow icon="delete" danger label="Remove it, it was a mistake" onclick={() => (forgetting = true)} />
-  </MenuSheet>
-{/if}
-{#if past && forgetting}
-  <ConfirmSheet danger title="Remove this dual?" message="It goes as if it was never recorded. Their switches, posts and messages don't change." confirm="Remove"
-    onconfirm={() => again('remove')} onclose={() => { past = null; forgetting = false; }} />
-{/if}
+{#if past}<Lazy load={screens.dualEnded} {projection} {past} title="Dual with {whoText(past.who)}" name={nameOf} onclose={() => (past = null)} />{/if}
 {#if adding}
   <Sheet title="Add relationship" onclose={() => (adding = false)}>
     {#if types.length}

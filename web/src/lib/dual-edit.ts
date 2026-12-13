@@ -1,7 +1,8 @@
 // What making, changing and ending a dual writes (IDENTITY §5.4.1, §5.5; slice D1b). Pure: ids and
 // the time come in, ops come out, written by the sheet as one batch. Android builds the same ops.
+import { core } from './core';
 import { membership } from './data';
-import type { Dual } from './duals';
+import { sameRows, type Dual, type Duals } from './duals';
 import { andNames, dateText } from './lineage';
 import { linkLoops, subsystemOf } from './member-directory';
 import type { Projection } from './sync/client';
@@ -10,6 +11,7 @@ export interface DualOp { id: string; kind: string; scope: string; entity_id: st
 export interface Template { id: string; patches: Record<string, unknown>[] }
 export const MAX_ENDS = 32;
 export const PICK_ONE = 'Pick at least one alternate.';
+export const CHANGED = 'This dual changed on another device. Open it again.';
 export const TOO_MANY = `A dual can have up to ${MAX_ENDS} alternates.`;
 
 export interface Draft {
@@ -25,6 +27,11 @@ export interface Draft {
   share: { group: string; members: string[] } | null;
 }
 interface Writer { account: string; template: Template; hasType: boolean; newId: () => string }
+/** Who writes for `account` over this projection. */
+export const writerOf = (p: Projection, account: string, newId: () => string): Writer => {
+  const template = core.dualTemplate(account);
+  return { account, template, hasType: !!p.rows.relationship_type?.[template.id]?.exists, newId };
+};
 
 const op = (w: Writer, kind: string, entity_id: string | null, payload: Record<string, unknown>): DualOp =>
   ({ id: w.newId(), kind, scope: `account:${w.account}`, entity_id, payload });
@@ -43,6 +50,7 @@ export function changeOf(d: Pick<Draft, 'from' | 'ends'>): 'new' | 'none' | 'ord
 }
 
 export function writeDual(w: Writer, d: Draft): DualOp[] {
+  if (d.ends.length < 2 || d.ends.length > MAX_ENDS || new Set(d.ends).size < d.ends.length) throw new Error(d.ends.length > MAX_ENDS ? TOO_MANY : PICK_ONE);
   const ops: DualOp[] = [];
   const change = changeOf(d);
   const rows = d.from.flatMap((x) => x.rows);
@@ -67,8 +75,25 @@ export function writeDual(w: Writer, d: Draft): DualOp[] {
 export const endDual = (w: Writer, d: Dual, at: number): DualOp[] => d.rows.map((r) => op(w, 'relationship.set', r.id, { until_at: at }));
 /** An end that was a mistake. */
 export const reviveDual = (w: Writer, d: Dual): DualOp[] => d.rows.map((r) => op(w, 'relationship.set', r.id, { until_at: null }));
-/** The dual was a mistake: it goes with the earlier rows it replaced, as Trash would (tombstones). */
-export const removeDual = (w: Writer, d: Dual): DualOp[] => [...d.rows.map((r) => r.id), ...d.past].map((id) => op(w, 'relationship.delete', id, {}));
+/** The dual was a mistake: its own rows go, as Trash would (tombstones), and no other. The ones it
+ *  took the place of come back where asked (`back`), until it ended itself. */
+export const removeDual = (w: Writer, d: Dual, back: Dual[] = []): DualOp[] => [
+  ...d.rows.map((r) => op(w, 'relationship.delete', r.id, {})),
+  ...back.flatMap((b) => b.rows.map((r) => op(w, 'relationship.set', r.id, { until_at: d.until }))),
+];
+
+/** Why these duals can't be written to, asked of the latest rows right before any write: one of
+ *  them is not as it was on screen, or one of `members` is now in a dual that is not one of them. */
+export const changedSince = (latest: Duals | null, on: Dual[], members: string[] = []): string | null =>
+  on.every((d) => latest?.stands(d)) && members.every((m) => (latest?.of(m) ?? []).every((d) => on.some((o) => sameRows(o, d)))) ? null : CHANGED;
+/** Why these ended ones can't come back, or null: a dual in force holds one of their members. */
+export function blockedBy(latest: Duals | null, back: Dual[], until: number | null, gone: Dual | null, name: (id: string) => string): string | null {
+  for (const d of back) {
+    const way = latest?.inTheWay(d, until, gone);
+    if (way) return `${name(way.member)} already has a dual with ${andNames(way.others.map(name))}. End that one first.`;
+  }
+  return null;
+}
 
 /** Why `at` can't be when these duals change or end, or null. */
 export function dateProblem(at: number, from: Dual[], now: number): string | null {

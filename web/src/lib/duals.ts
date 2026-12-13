@@ -6,31 +6,45 @@
 // and no caller does any work. Display only: search, pickers, records and access never ask here.
 import { createSubscriber } from 'svelte/reactivity';
 import { core, type Shown } from './core';
-import { lineageOf, remapRows, wakeAt } from './lineage';
+import { andNames, lineageOf, remapRows, wakeAt } from './lineage';
 import { sync, type Projection } from './sync/client';
 
 type Fields = Record<string, unknown>;
 type Rows = Record<string, { exists: boolean; fields: Fields }>;
 interface Row { id: string; fields: Fields; ends: string[]; since: number | null; until: number | null; supersedes: string | null }
 
+/** A row as it stands: what a write is checked against (`stands`). */
+export interface Held { id: string; ends: string[]; since: number | null; until: number | null }
 /** One alternate as the rows store them, and who that is now: an heir, two heirs, or nobody while
- *  they are archived. */
-export interface End { id: string; now: string[] }
-/** One dual: a group core gives, or a single row that rests because fewer than two are active. */
+ *  they are archived. Every stored end is here, so an edit loses none. */
+export interface End {
+  id: string; now: string[];
+  /** Reads as someone another end already is, so this one rests. */
+  twin?: boolean;
+}
+/** One dual: a group core gives, a single row that rests because fewer than two are active, or the
+ *  connected rows that ended at one moment. */
 export interface Dual {
-  /** Leading row first. A change to who is in it covers them all (§5.5). */
-  rows: { id: string; ends: string[]; since: number | null }[];
+  /** Its rows, leading first: every change is made to all of them. */
+  rows: Held[];
+  /** Everyone in it, in end order. */
   ends: End[];
-  /** Active members, the usual one first. */
+  /** The active ones, the usually shown first. */
   members: string[];
-  /** When it first started, through every change since; null when it always was, or nobody said. */
-  since: number | null;
   until: number | null;
-  /** Earlier rows this one replaced, so a mistake can be taken back whole. */
-  past: string[];
   /** What the leading row says besides who and when: its replacement keeps it. */
   keeps: Fields;
 }
+/** An alternate of one member, and since when they have been (null: as far as we know, always). */
+export interface With { end: End; since: number | null }
+/** Alternates of one member until `until`. */
+export interface Past { who: With[]; until: number; /** the rows that ended then */ dual: Dual; /** a dual of theirs went on from that moment, so there is nothing to bring back */ wentOn: boolean }
+
+/** An alternate by name: who they are now, or who was recorded while the end rests. */
+export const endName = (e: End, name: (id: string) => string): string => andNames((e.twin || !e.now.length ? [e.id] : e.now).map(name));
+/** The line under that name, or null. */
+export const endNote = (e: End, name: (id: string) => string, archived: (id: string) => boolean): string | null =>
+  e.twin ? `Reads as ${andNames(e.now.map(name))}` : !e.now.length ? (archived(e.id) ? 'Archived' : null) : e.now.includes(e.id) ? null : `recorded as ${name(e.id)}`;
 
 /** The rows `identityShown` reads beside the remaps, and nothing more (no messages). */
 const TABLES = ['member', 'member_group', 'relationship_type', 'relationship', 'pref'] as const;
@@ -59,19 +73,22 @@ function dualRows(p: Projection, me: string): Row[] {
 export class Duals {
   /** Every dual in force, core's groups first. */
   readonly live: Dual[];
-  /** Duals that ended and were not replaced by a changed one. */
+  /** Every set of rows that ended at one moment and hold one another's members, latest first. */
   readonly ended: Dual[];
   /** The next moment an answer changes on its own: a dual starts or ends, or a remap does. */
   readonly until: number;
-  private readonly byId: Map<string, Row>;
+  private readonly rows: Row[];
   private readonly resting: Set<string>;
   private readonly fronts: Map<string, Set<string>>;
   /** member → everyone in their group as core gives it. */
   private readonly group = new Map<string, string[]>();
   private readonly now: (id: string) => string[];
+  /** Who an id reads as, active or not. */
+  private readonly reads: (id: string) => string[];
 
   constructor(p: Projection, rows: Row[], readonly me: string, readonly at: number) {
-    this.byId = new Map(rows.map((r) => [r.id, r]));
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    this.rows = rows;
     const current = rows.filter((r) => (r.since ?? -Infinity) <= at && at < (r.until ?? Infinity));
     const named = p.front_systems?.[me];
     const shown = !current.length ? NONE : core.identityShown({
@@ -85,50 +102,110 @@ export class Duals {
 
     const lineage = lineageOf(p, me, at);
     const active = (id: string) => { const m = (p.rows.member as Rows | undefined)?.[id]; return !!m?.exists && m.fields.archived_at == null && m.fields.deleted_at == null; };
-    this.now = (id) => (lineage?.current(id) ?? [id]).filter(active);
+    this.reads = (id) => lineage?.current(id) ?? [id];
+    this.now = (id) => this.reads(id).filter(active);
     const grouped = new Set(shown.groups.flatMap((g) => g.rows));
     this.live = [
-      ...shown.groups.map((g) => this.dual(g.rows.map((id) => this.byId.get(id)!), g.members)),
+      ...shown.groups.map((g) => this.dual(g.rows.map((id) => byId.get(id)!), g.members)),
       ...current.filter((r) => !grouped.has(r.id)).map((r) => this.dual([r])),
     ];
-    const replaced = new Set(rows.flatMap((r) => this.before(r)));
-    this.ended = rows.filter((r) => r.until !== null && r.until <= at && !replaced.has(r)).sort((a, b) => b.until! - a.until!).map((r) => this.dual([r]));
+    const over = new Map<number, Row[][]>();
+    for (const r of rows) {
+      if (r.until === null || r.until > at) continue;
+      const sets = over.get(r.until) ?? [];
+      const mine = sets.filter((s) => s.some((x) => this.share(x, r)));
+      over.set(r.until, [...sets.filter((s) => !mine.includes(s)), [...mine.flat(), r]]);
+    }
+    this.ended = [...over].sort(([a], [b]) => b - a).flatMap(([, sets]) => sets.map((s) => this.dual(s)));
     const edges = rows.flatMap((r) => [r.since, r.until]).filter((t): t is number => t !== null && t > at);
     this.until = Math.min(Infinity, lineage?.until ?? Infinity, ...edges);
   }
 
-  /** The rows `r` replaced: the one it names, and any that ended into it because the dual was
-   *  several rows until then (§5.5 has room to name one). */
-  private before(r: Row): Row[] {
-    if (!r.supersedes) return [];
-    return [...this.byId.values()].filter((b) => b !== r && (b.id === r.supersedes || (b.until !== null && b.until === r.since && b.ends.some((e) => r.ends.includes(e)))));
+  private share(a: Held, b: Held): boolean {
+    const there = new Set(b.ends.flatMap(this.reads));
+    return a.ends.some((id) => this.reads(id).some((m) => there.has(m)));
   }
 
   private dual(rows: Row[], members?: string[]): Dual {
-    const ends: End[] = [];
-    const seen = new Set<string>();
-    for (const id of new Set(rows.flatMap((r) => r.ends))) {
-      const now = this.now(id);
-      // two stored ids that are one person now are one alternate
-      if (now.length && now.every((m) => seen.has(m))) continue;
-      for (const m of now) seen.add(m);
-      ends.push({ id, now });
-    }
-    const all = new Set(rows);
-    for (const r of all) for (const b of this.before(r)) all.add(b); // a Set visits what is added while iterating
-    const starts = [...all].map((r) => r.since);
-    const lead = rows[0];
+    const ends = twins([...new Set(rows.flatMap((r) => r.ends))].map((id) => ({ id, now: this.now(id) })));
+    const [lead] = rows;
     return {
-      rows: rows.map(({ id, ends: e, since }) => ({ id, ends: e, since })), ends, members: members ?? ends.flatMap((e) => e.now),
-      since: starts.includes(null) ? null : Math.min(...(starts as number[])), until: lead.until,
-      past: [...all].slice(rows.length).map((b) => b.id),
+      rows: rows.map(({ id, ends: e, since, until }) => ({ id, ends: e, since, until })), ends, members: members ?? [...new Set(ends.flatMap((e) => e.now))], until: lead.until,
       keeps: Object.fromEntries(KEPT.filter((k) => lead.fields[k] != null).map((k) => [k, lead.fields[k]])),
     };
   }
 
   /** The duals in force that name `id`, as they are now. */
-  of(id: string): Dual[] { return this.live.filter((d) => names(d, id)); }
-  endedOf(id: string): Dual[] { return this.ended.filter((d) => names(d, id)); }
+  of(id: string): Dual[] { return this.live.filter((d) => selfIn(d, id)); }
+
+  /** Who the others in `d` are to `id`, and since when each has been their alternate. */
+  with(d: Dual, id: string): With[] {
+    const spans = this.spans(id);
+    return others(d, id).map((end) => {
+      const s = spans.get(this.who(end.id, id))?.find((x) => x.until > this.at);
+      return { end, since: s ? s.since : this.joint(d, id, end.id) };
+    });
+  }
+  /** Those who were alternates of `id` and stopped, latest first. */
+  past(id: string): Past[] {
+    const spans = this.spans(id);
+    return this.ended.flatMap((dual): Past[] => {
+      const until = dual.until!;
+      const who = others(dual, id).flatMap((end): With[] => {
+        const list = spans.get(this.who(end.id, id));
+        if (!list) return [{ end, since: this.joint(dual, id, end.id) }];
+        const s = list.find((x) => x.until === until);
+        return s ? [{ end, since: s.since }] : [];
+      });
+      if (!selfIn(dual, id) || !who.length) return [];
+      return [{ who, until, dual, wentOn: this.rows.some((r) => r.since === until && dual.rows.some((x) => x.id !== r.id && this.share(x, r))) }];
+    });
+  }
+  /** Since when two who were never in one row have been in `d` together: its rows combined them. */
+  private joint(d: Dual, id: string, other: string): number | null {
+    const start = (has: (r: Held) => boolean) => Math.min(...d.rows.filter(has).map((r) => r.since ?? -Infinity));
+    const t = Math.max(start((r) => r.ends.some((e) => e === id || this.reads(e).includes(id))), start((r) => r.ends.includes(other)));
+    return Number.isFinite(t) ? t : null;
+  }
+  /** One key for a person across rows; an end that reads as `id` themselves goes by who was recorded. */
+  private who(stored: string, id: string): string {
+    const reads = this.reads(stored);
+    return reads.includes(id) ? stored : [...reads].sort().join();
+  }
+  /** When `id` and each other person were in one row, with rows that touch or overlap joined up. */
+  private spans(id: string): Map<string, { since: number | null; until: number }[]> {
+    const out = new Map<string, { since: number | null; until: number }[]>();
+    const start = (r: Row) => r.since ?? -Infinity;
+    for (const r of this.rows.filter((x) => start(x) <= this.at).sort((a, b) => start(a) - start(b))) {
+      const self = r.ends.includes(id) ? id : r.ends.find((e) => this.reads(e).includes(id));
+      if (!self) continue;
+      for (const key of new Set(r.ends.filter((e) => e !== self).map((e) => this.who(e, id)))) {
+        const list = out.get(key) ?? out.set(key, []).get(key)!;
+        const last = list.at(-1);
+        if (last && start(r) <= last.until) last.until = Math.max(last.until, r.until ?? Infinity);
+        else list.push({ since: r.since, until: r.until ?? Infinity });
+      }
+    }
+    return out;
+  }
+
+  /** The ended duals `d` took the place of: they ended when it started and hold one of its members. */
+  before(d: Dual): Dual[] {
+    return this.ended.filter((b) => d.rows.some((r) => r.since === b.until && b.rows.some((x) => x.id !== r.id && this.share(x, r))));
+  }
+  /** The dual on screen is still exactly what the rows say. */
+  stands(d: Dual): boolean { return [...this.live, ...this.ended].some((x) => sameRows(x, d)); }
+  /** A dual in force, other than `gone`, that `d` would overlap if it went on until `until`: one of
+   *  the members they share, and the others there. */
+  inTheWay(d: Dual, until: number | null, gone: Dual | null = null): { member: string; others: string[] } | null {
+    const mine = new Set([...d.rows, ...(gone?.rows ?? [])].map((r) => r.id));
+    const r = this.rows.find((x) => !mine.has(x.id) && (x.until ?? Infinity) > this.at && (x.since ?? -Infinity) < (until ?? Infinity) && d.rows.some((y) => this.share(x, y)));
+    if (!r) return null;
+    const here = new Set(d.rows.flatMap((x) => x.ends).flatMap(this.reads));
+    const people = [...new Set(r.ends.flatMap(this.reads))];
+    const member = people.find((m) => here.has(m))!;
+    return { member, others: people.filter((m) => m !== member) };
+  }
 
   /** Alternates of each other where lists show one: two heirs of one alternate both show (D-532). */
   private alternates(a: string, b: string): boolean {
@@ -167,7 +244,29 @@ export class Duals {
   }
 }
 
-const names = (d: Dual, id: string) => d.ends.some((e) => e.now.includes(id) || (!e.now.length && e.id === id));
+/** Marks the ends that read as someone an earlier end already is (`twin`): the one who still goes by
+ *  their own id stands for both. New objects; every end stays. */
+export function twins(ends: End[]): End[] {
+  const out = ends.map(({ id, now }) => ({ id, now }) as End);
+  const seen = new Set<string>();
+  for (const own of [true, false]) for (const e of out) {
+    if (!e.now.length || e.now.includes(e.id) !== own) continue;
+    if (e.now.every((m) => seen.has(m))) e.twin = true;
+    for (const m of e.now) seen.add(m);
+  }
+  return out;
+}
+/** The same rows, as they stand (ids, ends, start, end). */
+export const sameRows = (a: Dual, b: Dual): boolean => {
+  const text = (x: Dual) => JSON.stringify([...x.rows].sort((p, q) => (p.id < q.id ? -1 : 1)).map(({ id, ends, since, until }) => [id, ends, since, until]));
+  return text(a) === text(b);
+};
+
+/** The end `id` is, if they are in it: their own, or the one they stand for. */
+const selfIn = (d: Dual, id: string): End | undefined =>
+  d.ends.find((e) => e.id === id && (!e.now.length || e.now.includes(id))) ?? d.ends.find((e) => e.now.includes(id));
+/** Everyone else in it, each person once; an end that only reads as `id` is named as recorded. */
+export const others = (d: Dual, id: string): End[] => { const self = selfIn(d, id); return d.ends.filter((e) => e !== self && (!e.twin || e.now.includes(id))); };
 
 let bound: { from: unknown[]; me: string; duals: Duals | null; at: number; until: number; wake: () => void } | null = null;
 

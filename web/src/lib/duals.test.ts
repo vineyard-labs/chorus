@@ -6,14 +6,14 @@ import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { core, loadCore } from './core';
 import { WebReplica } from './core/pkg/chorus_wasm.js';
-import { changeOf, dateProblem, endDual, laterText, removeDual, replaceText, reviveDual, shareOne, sharesText, subsystemOffer, writeDual, type Draft, type DualOp } from './dual-edit';
+import { blockedBy, CHANGED, changedSince, changeOf, dateProblem, endDual, laterText, removeDual, replaceText, reviveDual, shareOne, sharesText, subsystemOffer, writeDual, type Draft, type DualOp } from './dual-edit';
 import { dualsOf, type Dual, type Duals } from './duals';
 import { counts } from './member-directory';
 import { rest, type Words } from './remap-preview';
 import { wordsFor } from './remap-words';
 import type { Projection } from './sync/client';
 import { DAY0, dualOps, dualRow, front, rowId, typeOps } from './testing/dual-fixture';
-import { DEC1, ME, nameOf, NOW, who, type Op, type RemapShape } from './testing/lineage-fixture';
+import { DAY, DEC1, ME, nameOf, NOW, who, type Op, type RemapShape } from './testing/lineage-fixture';
 
 beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
 
@@ -115,7 +115,7 @@ describe('who a list and a front show', () => {
     expect([one.until, named(one.swaps(wren)), named(one.swaps(kai))]).toEqual([NOW + 50, [], ['Moss']]);
     const two = dualsOf(p, ME, NOW + 50)!;
     expect([two.until, named(two.swaps(wren))]).toEqual([NOW + 90, ['Ember']]);
-    expect(dualsOf(p, ME, NOW + 90)!.endedOf(kai)).toHaveLength(1);
+    expect(dualsOf(p, ME, NOW + 90)!.past(kai)).toHaveLength(1);
     ask.mockRestore();
   });
 
@@ -145,7 +145,7 @@ describe('what the sheet writes', () => {
       ends: [{ role: 'peer', kind: 'member', id: wren }, { role: 'peer', kind: 'member', id: ember }] });
     const d = apply(r, ops)!;
     expect(list(d)).toEqual(['Wren', 'Ash', 'Kit', 'Moss', 'Kai']);
-    expect(d.live[0].since).toBe(DEC1);
+    expect(d.with(d.live[0], wren)).toEqual([{ end: { id: ember, now: [ember] }, since: DEC1 }]);
     const prefs = (JSON.parse(r.projection()) as Projection).rows.pref;
     expect(Object.entries(prefs).find(([k]) => k.endsWith(`member_subsystem:${ember}`))![1].fields.value).toBe(rowId(800));
     expect(writeDual(writer(true), draft({ ends: [wren, ember] })).map((o) => o.kind)).toEqual(['relationship.set']);
@@ -169,7 +169,9 @@ describe('what the sheet writes', () => {
     expect(ops[1].payload).toMatchObject({ since_at: NOW, supersedes: rowId(1), note: 'twins', one_shown: { scopes: ['lists'] } });
     const d = apply(r, ops)!;
     expect(named(d.live[0].members)).toEqual(['Wren', 'Ember', 'Kai']);
-    expect([d.live[0].since, d.live[0].past, d.ended]).toEqual([DAY0, [rowId(1)], []]); // still the dual that began then
+    // each since when they have been alternates: Ember through both rows, Kai from now
+    expect(d.with(d.live[0], wren).map((w) => [nameOf(w.end.id), w.since])).toEqual([['Ember', DAY0], ['Kai', NOW]]);
+    expect([d.past(wren), d.past(ember)]).toEqual([[], []]); // nobody stopped being their alternate
     const old = (JSON.parse(r.projection()) as Projection).rows.relationship[rowId(1)].fields;
     expect([old.until_at, (old.ends as unknown[]).length]).toEqual([NOW, 2]); // its own ends are untouched
   });
@@ -182,9 +184,11 @@ describe('what the sheet writes', () => {
     const d = apply(r, ops)!;
     expect(d.live).toHaveLength(1);
     expect(named(d.live[0].members)).toEqual(['Ember', 'Wren']);
-    expect([...d.live[0].past].sort()).toEqual([rowId(1), rowId(2)]);
-    expect(d.endedOf(ash)).toEqual([]);
-    expect(apply(r, removeDual(writer(true), d.live[0]), NOW + 10)).toBeNull();
+    // Ash was taken out: under Ended on their page, with nothing to bring back while it went on
+    expect(d.past(ash).map((p) => [p.who.map((w) => nameOf(w.end.id)), p.until, p.wentOn])).toEqual([[['Wren', 'Ember'], NOW, true]]);
+    expect(d.before(d.live[0]).map((b) => b.rows.map((x) => x.id).sort())).toEqual([[rowId(1), rowId(2)]]);
+    const back = apply(r, removeDual(writer(true), d.live[0], d.before(d.live[0])), NOW + 10)!;
+    expect([back.live.map((x) => x.rows.map((y) => y.id)), back.ended]).toEqual([[[rowId(1), rowId(2)]], []]);
   });
 
   it('shown usually, when only a later row names them, needs the rows made one', () => {
@@ -207,8 +211,8 @@ describe('what the sheet writes', () => {
     const ops = endDual(writer(true), live, DEC1);
     expect(ops.map((o) => [o.entity_id, o.payload])).toEqual([[rowId(1), { until_at: DEC1 }]]);
     const d = apply(r, ops)!;
-    expect([d.live, list(d).length, d.endedOf(ember).map((x) => x.until)]).toEqual([[], 6, [DEC1]]);
-    const back = apply(r, reviveDual(writer(true), d.endedOf(ember)[0]), NOW + 10)!;
+    expect([d.live, list(d).length, d.past(ember).map((x) => [x.until, x.who[0].since, x.wentOn])]).toEqual([[], 6, [[DEC1, DAY0, false]]]);
+    const back = apply(r, reviveDual(writer(true), d.past(ember)[0].dual), NOW + 10)!;
     expect([back.live.length, back.ended]).toEqual([1, []]);
   });
 
@@ -238,6 +242,107 @@ describe('what the sheet writes', () => {
     expect(sharesText(['San Tiago', 'Kai'], 'Foxglove')).toBe("San Tiago and Kai share Foxglove's subsystem");
     expect(laterText(['Foxglove', 'San Tiago'])).toBe("Foxglove and San Tiago share chats, speak in each other's chats, and count as each other for @front, reads and alerts.");
     expect(replaceText(['A', 'B', 'C'], null)).toBe('The dual as it was ends now, and one with A, B and C starts. The old one stays in their records.');
+  });
+});
+
+// The steps of each finding of the review of round 1 (identity-d1b-astra.md), through the real core.
+describe('round 2: the rows are the record', () => {
+  let n = 0;
+  const writer = () => ({ account: ME, template: core.dualTemplate(ME), hasType: true, newId: () => `0192f8c2-0000-7000-a000-${(++n).toString(16).padStart(12, '0')}` });
+  const apply = (r: WebReplica, ops: DualOp[], at = NOW) => {
+    r.createBatch(JSON.stringify(ops), JSON.stringify({ now: at, tz_offset_min: 0 }));
+    return dualsOf(JSON.parse(r.projection()) as Projection, ME, at + 1);
+  };
+  const ids = (d: Dual) => d.rows.map((x) => x.id).sort();
+  const draft = (d: Partial<Draft>): Draft => ({ from: [], ends: [], since: null, at: NOW, share: null, ...d });
+
+  it('removing a mistaken join removes only its own row; the two it joined come back where asked', () => {
+    const r = replicaOf([...typeOps(), dualRow(1, [wren, ember], { since_at: DAY0 }), dualRow(2, [ash, kai], { since_at: DAY0 })]);
+    const from = dualsOf(JSON.parse(r.projection()) as Projection, ME, NOW - 10)!.live;
+    const joined = apply(r, writeDual(writer(), draft({ from, ends: [wren, ember, ash, kai], at: NOW - 5 })), NOW - 5)!;
+    const [mistake] = joined.live;
+    const before = joined.before(mistake);
+    expect(before.map(ids)).toEqual([[rowId(1)], [rowId(2)]]); // each its own: they share nobody
+    const ops = removeDual(writer(), mistake, [before[0]]);
+    expect(ops.map((o) => [o.kind, o.entity_id, o.payload])).toEqual([['relationship.delete', mistake.rows[0].id, {}], ['relationship.set', rowId(1), { until_at: null }]]);
+    const after = apply(r, ops)!;
+    expect(after.live.map(ids)).toEqual([[rowId(1)]]);
+    expect(after.ended.map(ids)).toEqual([[rowId(2)]]); // unticked: still there to bring back
+    expect(after.past(ash).map((p) => [named(p.who.map((w) => w.end.id)), p.wentOn])).toEqual([[['Kai'], false]]);
+  });
+
+  it('a write checks the rows on screen against the latest: ended, changed or deleted elsewhere is refused', () => {
+    const r = replicaOf([...typeOps(), dualRow(1, [wren, ember], { since_at: DAY0 })]);
+    const seen = dualsOf(JSON.parse(r.projection()) as Projection, ME, NOW)!;
+    const [shown] = seen.live;
+    expect(changedSince(seen, [shown], [wren, ember])).toBeNull();
+    const ended = apply(r, endDual(writer(), shown, NOW - DAY), NOW)!; // on another device
+    expect(changedSince(ended, [shown])).toBe(CHANGED);
+    // the ended one, revived and joined elsewhere meanwhile, can't come back from an old menu
+    const [over] = ended.ended;
+    expect(changedSince(ended, [over])).toBeNull();
+    const later = apply(r, [...reviveDual(writer(), over)], NOW + 1)!;
+    expect(changedSince(later, [over])).toBe(CHANGED);
+    // a new dual for someone who got one meanwhile
+    expect(changedSince(later, [], [wren, kai])).toBe(CHANGED);
+    expect(changedSince(null, [shown])).toBe(CHANGED);
+  });
+
+  it('bringing back is refused while a dual in force holds one of its members', () => {
+    const r = replicaOf([...typeOps(), dualRow(1, [wren, ember], { since_at: DAY0, until_at: DEC1 }), dualRow(2, [wren, ash], { since_at: DEC1 + DAY })]);
+    const d = dualsOf(JSON.parse(r.projection()) as Projection, ME, NOW)!;
+    const [past] = d.past(ember);
+    expect(past.wentOn).toBe(false);
+    expect(blockedBy(d, [past.dual], null, null, nameOf)).toBe('Wren already has a dual with Ash. End that one first.');
+    expect(blockedBy(d, [past.dual], null, d.live[0], nameOf)).toBeNull(); // the one in the way is the one going
+  });
+
+  it('a resting end is kept: both stored ends stay in the dual and in its replacement', () => {
+    const remaps = [{ at: DEC1, changes: [{ from: ['wren' as const], to: ['kai' as const], mode: 'replaced' }] }];
+    const r = replicaOf([...typeOps(), dualRow(1, [wren, kai], { since_at: DAY0 })], remaps);
+    const d = dualsOf(JSON.parse(r.projection()) as Projection, ME, NOW)!;
+    const [rests] = d.of(kai);
+    expect(rests.ends).toEqual([{ id: wren, now: [kai], twin: true }, { id: kai, now: [kai] }]);
+    expect(d.with(rests, kai).map((w) => [w.end.id, w.since])).toEqual([[wren, DAY0]]); // named as recorded, never nobody
+    const ops = writeDual(writer(), draft({ from: [rests], ends: [kai, wren, ash] }));
+    expect(ops.at(-1)!.payload.ends).toEqual([kai, wren, ash].map((id) => ({ role: 'peer', kind: 'member', id })));
+  });
+
+  it('rows that ended together are one entry, and come back together', () => {
+    const T = DEC1, T2 = DEC1 + 5 * DAY;
+    const r = replicaOf([...typeOps(), dualRow(1, [wren, ember], { since_at: DAY0, until_at: T }),
+      dualRow(2, [wren, ember, ash], { since_at: T, supersedes: rowId(1) }), dualRow(3, [wren, ember, kai], { since_at: T, supersedes: rowId(1) })]);
+    const live = dualsOf(JSON.parse(r.projection()) as Projection, ME, NOW)!.live;
+    expect(live.map(ids)).toEqual([[rowId(2), rowId(3)]]);
+    const d = apply(r, endDual(writer(), live[0], T2))!;
+    expect(d.ended.map(ids)).toEqual([[rowId(2), rowId(3)], [rowId(1)]]);
+    expect(d.past(wren).map((p) => [named(p.who.map((w) => w.end.id)), p.until])).toEqual([[['Ember', 'Ash', 'Kai'], T2]]); // one end, not two
+    const [onAsh] = d.past(ash);
+    expect(onAsh.who.map((w) => [nameOf(w.end.id), w.since])).toEqual([['Wren', T], ['Ember', T], ['Kai', T]]);
+    expect(reviveDual(writer(), onAsh.dual).map((o) => o.entity_id).sort()).toEqual([rowId(2), rowId(3)]);
+  });
+
+  it('a profile dates each alternate by their own rows, and keeps whoever was taken out', () => {
+    const D8 = DEC1 + 7 * DAY, D10 = DEC1 + 9 * DAY;
+    const d = bind([dualRow(1, [wren, ember], { since_at: DEC1, until_at: D8 }), dualRow(2, [wren, ember, kai], { since_at: D8, until_at: D10, supersedes: rowId(1) }),
+      dualRow(3, [wren, ember], { since_at: D10, supersedes: rowId(2) })]);
+    const dates = (id: string) => d.of(id).flatMap((x) => d.with(x, id).map((w) => [nameOf(w.end.id), w.since]));
+    const ended = (id: string) => d.past(id).map((p) => [p.who.map((w) => [nameOf(w.end.id), w.since]), p.until, p.wentOn]);
+    expect(dates(wren)).toEqual([['Ember', DEC1]]);
+    expect(ended(wren)).toEqual([[[['Kai', D8]], D10, true]]);
+    expect([dates(kai), ended(kai)]).toEqual([[], [[[['Wren', D8], ['Ember', D8]], D10, true]]]);
+    // while Kai was there: Ember since the 1st, Kai since the 8th
+    const mid = bind([dualRow(1, [wren, ember], { since_at: DEC1, until_at: D8 }), dualRow(2, [wren, ember, kai], { since_at: D8, supersedes: rowId(1) })]);
+    expect(mid.with(mid.of(wren)[0], wren).map((w) => w.since)).toEqual([DEC1, D8]);
+    expect(mid.with(mid.of(kai)[0], kai).map((w) => w.since)).toEqual([D8, D8]);
+  });
+
+  it('never fewer than two ends, and Select and search count everyone', () => {
+    expect(() => writeDual(writer(), draft({ ends: [wren] }))).toThrow('Pick at least one alternate.');
+    vi.useFakeTimers({ now: NOW });
+    const p = projected([...typeOps(), dualRow(1, [wren, ember])]);
+    expect([counts(p, ME).all, counts(p, ME, true).all]).toEqual([5, 6]);
+    vi.useRealTimers();
   });
 });
 

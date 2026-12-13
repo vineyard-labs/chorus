@@ -12,7 +12,7 @@ import { WebReplica } from '../core/pkg/chorus_wasm.js';
 import { sync, type Projection } from '../sync/client';
 import { DAY0, dualOps, dualRow, front, rowId, typeOps } from '../testing/dual-fixture';
 import { dateText } from '../lineage';
-import { DAY, ME, NOW, who, type Op } from '../testing/lineage-fixture';
+import { DAY, DEC1, ME, NOW, who, type Op, type RemapShape } from '../testing/lineage-fixture';
 import DualSwap from './DualSwap.svelte';
 import Fronting from './Fronting.svelte';
 import History from './History.svelte';
@@ -23,6 +23,7 @@ import Switcher from './Switcher.svelte';
 
 vi.hoisted(() => Object.assign(globalThis, { location: { hash: '' }, addEventListener: () => {} }));
 const { wren, ember, ash, kai } = who;
+const KAI_IS_WREN: RemapShape[] = [{ at: DEC1, changes: [{ from: ['wren'], to: ['kai'], mode: 'replaced' }] }];
 const wasm = readFileSync(new URL('../core/pkg/chorus_wasm_bg.wasm', import.meta.url));
 beforeAll(async () => loadCore(wasm));
 beforeEach(() => {
@@ -32,7 +33,7 @@ beforeEach(() => {
 });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); Object.assign(sync, { replica: null, cached: null, device: null }); });
 
-const projected = (more: Op[]) => { const r = new WebReplica('fixture', 1); r.absorb(dualOps([...typeOps(), ...more]), '[]'); return JSON.parse(r.projection()) as Projection; };
+const projected = (more: Op[], remaps: RemapShape[] = []) => { const r = new WebReplica('fixture', 1); r.absorb(dualOps([...typeOps(), ...more], remaps), '[]'); return JSON.parse(r.projection()) as Projection; };
 const html = (c: unknown, props: Record<string, unknown>) => render(c as never, { props: { dark: false, onswitch: () => {}, onclose: () => {}, ...props } } as never).body;
 const words = (body: string) => body.replace(/<!--.*?-->/gs, '').replace(/<[^>]+>/g, '\u0001').replace(/\s*\u0001[\s\u0001]*/g, ' ').replace(/\s+/g, ' ').trim();
 const together = () => dualRow(1, [wren, ember]);
@@ -74,10 +75,27 @@ describe('what each screen shows', () => {
     const text = words(html(ProfileRelationships, { projection: p, id: wren, own: true }));
     expect(text).toMatch(/Inside 1/);
     expect(text).toContain(`Ember and Ash Dual since ${dateText(DAY0)}`);
-    expect(text).toContain(`Ended Kai Dual until ${dateText(NOW - DAY)}`);
+    expect(text).toContain(`Ended Kai Dual ${dateText(DAY0)} to ${dateText(NOW - DAY)}`);
     expect(text).not.toContain('No relationships yet');
     expect(words(html(ProfileRelationships, { projection: p, id: ember, own: true }))).toMatch(/Wren and Ash Dual/);
     expect(words(html(ProfileRelationships, { projection: p, id: wren, own: false }))).not.toContain('Dual');
+  });
+
+  it('the profile dates each alternate by their own rows; whoever was taken out is under Ended, without a button', () => {
+    const D8 = DEC1 + 7 * DAY, D10 = DEC1 + 9 * DAY;
+    const rows = [dualRow(1, [wren, ember], { since_at: DEC1, until_at: D8 }), dualRow(2, [wren, ember, kai], { since_at: D8, supersedes: rowId(1) })];
+    const page = (more: Op[], id: string) => words(html(ProfileRelationships, { projection: projected(more), id, own: true }));
+    expect(page(rows, wren)).toContain(`Ember and Kai Dual Ember, since ${dateText(DEC1)} Kai, since ${dateText(D8)}`);
+    expect(page(rows, kai)).toContain(`Wren and Ember Dual since ${dateText(D8)}`);
+    const out = [dualRow(1, [wren, ember], { since_at: DEC1, until_at: D8 }), dualRow(2, [wren, ember, kai], { since_at: D8, until_at: D10, supersedes: rowId(1) }), dualRow(3, [wren, ember], { since_at: D10, supersedes: rowId(2) })];
+    expect(page(out, kai)).toContain(`Ended Wren and Ember Dual ${dateText(D8)} to ${dateText(D10)}`);
+    expect(page(out, wren)).toContain(`Ember Dual since ${dateText(DEC1)} Ended Kai Dual ${dateText(D8)} to ${dateText(D10)}`);
+    expect(html(ProfileRelationships, { projection: projected(out), id: kai, own: true })).not.toContain('Edit the ended dual');
+  });
+
+  it('the profile names an alternate who reads as them now by who was recorded, never nobody', () => {
+    const text = words(html(ProfileRelationships, { projection: projected([dualRow(1, [wren, kai], { since_at: DAY0 })], KAI_IS_WREN), id: kai, own: true }));
+    expect(text).toContain(`Wren Dual since ${dateText(DAY0)} Wren reads as Kai now`);
   });
 
   it('the control: a name for each number of alternates, and nothing for none', () => {
@@ -101,20 +119,30 @@ let browser: Browser;
 let script: string;
 const mocks: Record<string, string> = {
   client: `export const sync = { accountId: '${ME}', status: 'live', subscribe: () => () => {}, newId: () => 'new-' + window.saved.length, createBatch: (ops) => window.saved.push(ops) };`,
-  entry: `import 'test:state.svelte.js';
+  entry: `import { s } from 'test:state.svelte.js';
     import { flushSync, mount } from '${svelte}/index-client.js';
     import { loadCore } from '${root}/src/lib/core/index.ts';
     import { dualsOf } from '${root}/src/lib/duals.ts';
     import DualSheet from '${root}/src/lib/ui/DualSheet.svelte';
     import DualSwap from '${root}/src/lib/ui/DualSwap.svelte';
+    ${existsSync(`${root}/src/lib/ui/DualEnded.svelte`) ? `import DualEnded from '${root}/src/lib/ui/DualEnded.svelte';` : 'const DualEnded = null;'}
     window.saved = []; window.closes = 0;
     window.start = (bytes) => loadCore(Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0)));
+    const name = (m) => s.projection.rows.member[m]?.fields.name ?? 'Someone';
     window.sheet = (projection, id, change) => {
-      mount(DualSheet, { target: document.body, props: { projection, id, dual: change ? dualsOf(projection).of(id)[0] : null, onclose: () => window.closes++ } });
+      s.projection = projection;
+      mount(DualSheet, { target: document.body, props: { get projection() { return s.projection; }, id, dual: change ? dualsOf(projection).of(id)[0] : null, onclose: () => window.closes++ } });
       flushSync();
     };
+    window.ended = (projection, id) => {
+      s.projection = projection;
+      mount(DualEnded, { target: document.body, props: { get projection() { return s.projection; }, past: dualsOf(projection).past(id)[0], title: 'Dual', name, onclose: () => window.closes++ } });
+      flushSync();
+    };
+    /** Another device's change reaches the open page. */
+    window.update = (projection) => { s.projection = projection; flushSync(); };
     window.swap = (props) => { mount(DualSwap, { target: document.body, props: { ...props, dark: false, onpick: (w) => (window.picked = w.id) } }); flushSync(); };`,
-  'state.svelte.js': 'export {};',
+  'state.svelte.js': 'let projection = $state.raw(null); export const s = { get projection() { return projection; }, set projection(p) { projection = p; } };',
 };
 beforeAll(async () => {
   const bundle = await rolldown({ input: 'test:entry', platform: 'browser', resolve: { conditionNames: ['browser', 'import', 'default'] }, onLog: () => {}, plugins: [{
@@ -151,6 +179,12 @@ async function open(use: (page: Page) => Promise<void>) {
 }
 const saved = (page: Page) => page.evaluate(() => (window as any).saved as { kind: string; entity_id: string | null; payload: any }[][]);
 const sheet = (page: Page, p: Projection, id: string, change = false) => page.evaluate(([a, b, c]) => (window as any).sheet(a, b, c), [p, id, change] as const);
+const ended = (page: Page, p: Projection, id: string) => page.evaluate(([a, b]) => (window as any).ended(a, b), [p, id] as const);
+const update = (page: Page, p: Projection) => page.evaluate((a) => (window as any).update(a), p);
+const radios = (page: Page) => page.getByRole('radiogroup', { name: 'Usually shown' }).getByRole('radio').evaluateAll((all) => all.map((r) => r.querySelector('.name')?.textContent));
+/** The name of the dialog that holds focus, or why none does. */
+const focusIn = (page: Page) => page.evaluate(() => { const a = document.activeElement; return !a || a === document.body ? 'body' : a.closest('[role=dialog]')?.getAttribute('aria-label') ?? `outside: ${a.textContent}`; });
+const writes = (page: Page) => saved(page).then((all) => all.map((b) => b.map((o) => [o.kind, o.entity_id, o.payload.until_at ?? o.payload.ends?.map((e: { id: string }) => e.id) ?? null])));
 
 describe('the sheet', () => {
   it('makes a dual with the keyboard alone: pick, who is usually shown, one save', () => open(async (page) => {
@@ -204,8 +238,132 @@ describe('the sheet', () => {
     expect(await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))).toBe('Ember and Ash, alternates of Wren');
     await page.keyboard.press('Enter');
     const menu = page.getByRole('dialog', { name: "Wren's alternates" });
+    expect(await focusIn(page)).toBe("Wren's alternates"); // focus went into the menu
+    await page.keyboard.press('Escape');
+    expect(await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))).toBe('Ember and Ash, alternates of Wren'); // and back
+    await page.keyboard.press('Enter');
     await menu.getByText('Ash', { exact: true }).click();
     expect(await page.evaluate(() => (window as any).picked)).toBe(ash);
     expect(await menu.count()).toBe(0);
   }), 30_000);
+});
+
+// The steps of each finding of the review of round 1 (identity-d1b-astra.md), by mouse and keyboard.
+describe('round 2', () => {
+  const T = NOW - 5 * DAY;
+  it('Remove takes only the dual on screen; the ones it joined come back as ticked', () => open(async (page) => {
+    await sheet(page, projected([dualRow(1, [wren, ember], { since_at: DAY0, until_at: T }), dualRow(2, [ash, kai], { since_at: DAY0, until_at: T }),
+      dualRow(3, [wren, ember, ash, kai], { since_at: T, supersedes: rowId(1) })]), wren, true);
+    await page.getByRole('button', { name: 'Remove it, it was a mistake' }).click();
+    const ask = page.getByRole('dialog', { name: 'Remove this dual?' });
+    const ticks = ask.getByRole('switch');
+    expect(await ticks.evaluateAll((all) => all.map((t) => [t.textContent?.trim(), t.getAttribute('aria-checked')]))).toEqual([
+      ['Bring back the dual of Wren and Ember', 'true'], ['Bring back the dual of Ash and Kai', 'true']]);
+    await ask.getByRole('switch', { name: 'Bring back the dual of Ash and Kai' }).click();
+    await ask.getByRole('button', { name: 'Remove' }).click();
+    expect(await writes(page)).toEqual([[['relationship.delete', rowId(3), null], ['relationship.set', rowId(1), null]]]);
+  }), 30_000);
+
+  it('a dual changed on another device is not written over: save, end and bring back say so', () => open(async (page) => {
+    const before = projected([together()]);
+    const elsewhere = projected([dualRow(1, [wren, ember], { until_at: NOW - DAY })]);
+    await sheet(page, before, wren, true);
+    await page.getByRole('button', { name: 'Add an alternate' }).click();
+    await page.getByText('Kai', { exact: true }).click();
+    await page.getByRole('button', { name: 'Next' }).click();
+    await update(page, elsewhere);
+    await page.getByRole('button', { name: 'Save' }).click();
+    expect(await page.getByRole('alert').innerText()).toBe('This dual changed on another device. Open it again.');
+    await page.getByRole('button', { name: 'End this dual' }).click();
+    await page.getByRole('dialog', { name: 'End this dual?' }).getByRole('button', { name: 'End dual' }).click();
+    expect(await page.getByRole('dialog', { name: 'End this dual?' }).getByRole('alert').innerText()).toBe('This dual changed on another device. Open it again.');
+    expect([await saved(page), await page.evaluate(() => (window as any).closes)]).toEqual([[], 0]);
+  }), 30_000);
+
+  it('bringing back checks the latest rows, and what is in the way', () => open(async (page) => {
+    await ended(page, projected([dualRow(1, [wren, ember], { since_at: DAY0, until_at: NOW - DAY })]), wren);
+    await update(page, projected([dualRow(1, [wren, ember], { since_at: DAY0, until_at: NOW - 2 * DAY })]));
+    await page.getByRole('menuitem', { name: /Bring it back/ }).click();
+    expect(await page.getByRole('alert').innerText()).toBe('This dual changed on another device. Open it again.');
+    expect(await saved(page)).toEqual([]);
+  }).then(() => open(async (page) => {
+    await ended(page, projected([dualRow(1, [wren, ember], { since_at: DAY0, until_at: DEC1 }), dualRow(2, [wren, ash], { since_at: DEC1 + DAY })]), ember);
+    await page.getByRole('menuitem', { name: /Bring it back/ }).click();
+    expect(await page.getByRole('alert').innerText()).toBe('Wren already has a dual with Ash. End that one first.');
+    expect(await saved(page)).toEqual([]);
+  })), 30_000);
+
+  it('rows that ended together come back together, from any of their pages', () => open(async (page) => {
+    await ended(page, projected([dualRow(1, [wren, ember], { since_at: DAY0, until_at: DEC1 }), dualRow(2, [wren, ember, ash], { since_at: DEC1, until_at: T, supersedes: rowId(1) }),
+      dualRow(3, [wren, ember, kai], { since_at: DEC1, until_at: T, supersedes: rowId(1) })]), ash);
+    await page.getByRole('menuitem', { name: /Bring it back/ }).click();
+    expect(await writes(page)).toEqual([[['relationship.set', rowId(2), null], ['relationship.set', rowId(3), null]]]);
+  }), 30_000);
+
+  it('an end that reads as someone already there keeps its own row, and the edit keeps it', () => open(async (page) => {
+    await sheet(page, projected([dualRow(1, [wren, kai], { since_at: DAY0 })], KAI_IS_WREN), kai, true);
+    expect(await radios(page)).toEqual(['Wren', 'Kai']);
+    expect(await page.getByRole('radio', { name: 'Kai', exact: true }).getAttribute('aria-checked')).toBe('true');
+    const wrenRow = page.getByRole('radio', { name: /Wren/ });
+    expect([await wrenRow.locator('.text').innerText(), await wrenRow.isDisabled()]).toEqual(['Wren\nReads as Kai', true]);
+    await page.getByRole('button', { name: 'Add an alternate' }).click();
+    await page.getByText('Ash', { exact: true }).click();
+    await page.getByRole('button', { name: 'Next' }).click();
+    await page.getByRole('button', { name: 'Save' }).click();
+    expect((await writes(page))[0].at(-1)).toEqual(['relationship.set', 'new-0', [kai, wren, ash]]);
+  }), 30_000);
+
+  it('making one: whoever came along with a pick can be taken out, the member whose page it is cannot', () => open(async (page) => {
+    await sheet(page, projected([dualRow(2, [ash, kai], { since_at: DAY0 })]), wren);
+    await page.getByText('Ash', { exact: true }).click();
+    await page.getByRole('button', { name: 'Next' }).click();
+    expect(await radios(page)).toEqual(['Wren', 'Ash', 'Kai']);
+    expect(await page.getByRole('button', { name: /^Take .* out of the dual$/ }).evaluateAll((all) => all.map((b) => b.getAttribute('aria-label')))).toEqual(['Take Ash out of the dual', 'Take Kai out of the dual']);
+    await page.getByRole('button', { name: 'Take Kai out of the dual' }).click();
+    expect([await radios(page), await page.getByRole('button', { name: /^Take / }).count()]).toEqual([['Wren', 'Ash'], 0]); // never fewer than two
+    await page.getByRole('button', { name: 'Save' }).click();
+    expect(await writes(page)).toEqual([[['relationship.set', rowId(2), NOW], ['relationship.set', 'new-0', [wren, ash]]]]);
+  }), 30_000);
+
+  it('Back from the picker leaves the draft as it was, picks and taking out included', () => open(async (page) => {
+    await sheet(page, projected([together(), dualRow(2, [ash, kai], { since_at: DAY0 })]), wren, true);
+    await page.getByRole('button', { name: 'Add an alternate' }).click();
+    await page.getByText('Ash', { exact: true }).click();
+    await page.getByRole('button', { name: 'Next' }).click();
+    expect(await radios(page)).toEqual(['Wren', 'Ember', 'Ash', 'Kai']);
+    await page.getByRole('button', { name: 'Take Wren out of the dual' }).click();
+    await page.getByRole('button', { name: 'Take Ember out of the dual' }).click();
+    await page.getByRole('button', { name: 'Add an alternate' }).click();
+    await page.getByRole('button', { name: 'Back' }).click();
+    expect(await radios(page)).toEqual(['Ash', 'Kai']);
+    await page.getByRole('button', { name: 'Add an alternate' }).click();
+    await page.getByText('Wren', { exact: true }).click();
+    await page.getByRole('button', { name: 'Next' }).click();
+    await page.getByRole('button', { name: 'Add an alternate' }).click();
+    await page.getByRole('button', { name: 'Back' }).click();
+    expect(await radios(page)).toEqual(['Ash', 'Kai', 'Wren']); // a pick confirmed with Next stays
+  }), 30_000);
+
+  it('focus goes into the sheet on top, Tab keeps it there, and it comes back on close', () => open(async (page) => {
+    await sheet(page, projected([together()]), wren, true);
+    expect(await focusIn(page)).toBe('Dual of Wren and Ember');
+    await page.getByRole('button', { name: 'End this dual' }).focus();
+    await page.keyboard.press('Enter');
+    expect(await focusIn(page)).toBe('End this dual?');
+    for (const key of [...Array(8).fill('Tab'), ...Array(5).fill('Shift+Tab')]) {
+      await page.keyboard.press(key);
+      expect(await focusIn(page), key).toBe('End this dual?');
+    }
+    await page.keyboard.press('Enter'); // on whatever Tab reached in the question: never Save underneath
+    expect((await saved(page)).flat().every((o) => o.payload.until_at !== undefined && !o.payload.ends)).toBe(true);
+  }).then(() => open(async (page) => {
+    await sheet(page, projected([together()]), wren, true);
+    await page.getByRole('button', { name: 'End this dual' }).focus();
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Escape');
+    expect(await page.evaluate(() => document.activeElement?.textContent)).toBe('End this dual');
+    expect(await page.evaluate(() => (window as any).closes)).toBe(0);
+    await page.keyboard.press('Escape');
+    expect(await page.evaluate(() => (window as any).closes)).toBe(1);
+  })), 60_000);
 });

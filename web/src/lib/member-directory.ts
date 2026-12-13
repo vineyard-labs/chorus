@@ -27,11 +27,13 @@ export function frontingIds(p: Projection, accountId: string): Set<string> {
   return new Set(bodyPresence(p, accountId).filter((e) => e.subject_type === 'member').map((e) => e.subject_id));
 }
 
-/** What each chip's list holds: a dual is one row, so it counts once (IDENTITY §5.4.1). */
-export function counts(p: Projection, accountId: string): { all: number; fronting: number; archived: number } {
+/** What each chip's list holds: a dual is one row, so it counts once (IDENTITY §5.4.1); `everyone`
+ *  while searching or selecting, where the list holds every alternate. */
+export function counts(p: Projection, accountId: string, everyone = false): { all: number; fronting: number; archived: number } {
   const active = eligible(p, accountId, false);
   const fronting = frontingIds(p, accountId);
-  return { all: listed(p, accountId, active).length, fronting: listed(p, accountId, active.filter((m) => fronting.has(m.id))).length, archived: eligible(p, accountId, true).length };
+  const rows = (list: MemberRow[]) => (everyone ? list : listed(p, accountId, list)).length;
+  return { all: rows(active), fronting: rows(active.filter((m) => fronting.has(m.id))), archived: eligible(p, accountId, true).length };
 }
 
 /** The layer a member is fronting at, by its own name ("Steering"), innermost first; null when not in the front. */

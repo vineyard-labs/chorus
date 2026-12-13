@@ -56,7 +56,7 @@
   const account = $derived(sync.accountId);
   const active = $derived(eligible(projection, account, false));
   const archived = $derived(eligible(projection, account, true));
-  const n = $derived(counts(projection, account));
+  const n = $derived(counts(projection, account, selecting || !!query.trim())); // a search and Select list everyone
   const fronting = $derived(frontingIds(projection, account));
   const gs = $derived(groups(projection));
   // the status line beside each name (IDENTITY §5.9) and the editor behind a row's menu: any member, fronting or not, but not an archived one

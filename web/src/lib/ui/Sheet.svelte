@@ -1,7 +1,19 @@
+<script module lang="ts">
+  /** The open sheets, the one on top last, each with where focus goes back to when it closes: the
+   *  control that opened it, or, when that was in a sheet that has gone since, what opened that one. */
+  const open: { el: HTMLElement; layer: number; backs: HTMLElement[] }[] = [];
+  /** The sheet on top: the highest layer, the last opened of those. */
+  const top = () => open.reduce<(typeof open)[number] | undefined>((t, s) => (!t || s.layer >= t.layer ? s : t), undefined);
+  const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+  const focusables = (el: HTMLElement) => [...el.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((x) => x.getClientRects().length > 0);
+</script>
+
 <script lang="ts">
   // A bottom sheet (a centred dialog on wide screens), as the Friends screens use them (F7.7): a
   // title and a line under it, a close button, the body, and an optional footer of buttons.
-  import type { Snippet } from 'svelte';
+  // Focus moves into the sheet on top, stays there with Tab, and goes back when it closes; only that
+  // sheet hears Escape.
+  import { untrack, type Snippet } from 'svelte';
   import Icon from './Icon.svelte';
 
   let { title, label, subtitle, onclose, children, footer, actions, layer = 0 }: {
@@ -12,11 +24,45 @@
     /** a sheet opened from a sheet lies over it */
     layer?: number;
   } = $props();
+
+  let el = $state<HTMLElement>();
+  let me: (typeof open)[number] | null = null;
+  $effect(() => {
+    if (!el) return;
+    const sheet = el;
+    const from = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+    const under = from ? open.findLast((s) => s.el.contains(from)) : undefined;
+    const self = { el: sheet, layer: untrack(() => layer), backs: [...(from ? [from] : []), ...(under?.backs ?? [])] };
+    me = self;
+    open.push(self);
+    queueMicrotask(() => { if (top() === self && !sheet.contains(document.activeElement)) sheet.focus(); });
+    return () => {
+      open.splice(open.indexOf(self), 1);
+      queueMicrotask(() => {
+        const now = document.activeElement;
+        if (now && now !== document.body && now.isConnected && (!open.length || open.some((s) => s.el.contains(now)))) return;
+        const over = top();
+        (self.backs.find((b) => b.isConnected && (!over || over.el.contains(b))) ?? over?.el)?.focus();
+      });
+    };
+  });
+
+  function key(e: KeyboardEvent) {
+    if (!el || top() !== me) return;
+    if (e.key === 'Escape') { onclose(); return; }
+    if (e.key !== 'Tab') return;
+    const now = document.activeElement;
+    if (now && !el.contains(now) && now.closest('[aria-modal="true"]')) return; // a dialog of another kind is over it
+    const all = focusables(el);
+    const inside = !!now && el.contains(now);
+    if (!all.length) { e.preventDefault(); el.focus(); }
+    else if (!inside || (e.shiftKey ? now === all[0] || now === el : now === all.at(-1))) { e.preventDefault(); (e.shiftKey ? all.at(-1)! : all[0]).focus(); }
+  }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && onclose()} />
+<svelte:window onkeydown={key} />
 <div class="scrim" onclick={onclose} role="presentation" style="z-index: {40 + layer * 2}"></div>
-<div class="sheet" role="dialog" aria-modal="true" aria-label={title ?? label} style="z-index: {41 + layer * 2}; --lower: {layer * 28}px">
+<div class="sheet" bind:this={el} tabindex="-1" role="dialog" aria-modal="true" aria-label={title ?? label} style="z-index: {41 + layer * 2}; --lower: {layer * 28}px">
   <div class="handle" aria-hidden="true"></div>
   {#if title}
     <header>
@@ -34,6 +80,7 @@
   .sheet { position: fixed; inset: auto 0 0 0; margin: 0 auto; max-width: 560px; max-height: calc(92vh - var(--lower)); overflow: auto; background: var(--surface);
     border-radius: 20px 20px 0 0; box-shadow: var(--shadow-pop); padding-bottom: env(safe-area-inset-bottom); display: grid; align-content: start; }
   @media (min-width: 641px) { .sheet { inset: calc(6vh + var(--lower)) 0 auto 0; border-radius: 20px; } }
+  .sheet:focus { outline: none; }
   .handle { width: 36px; height: 4px; border-radius: 2px; background: var(--line); margin: var(--s-2) auto var(--s-1); }
   header { display: flex; align-items: center; gap: var(--s-1); padding: var(--s-2) var(--s-2) var(--s-3) var(--s-5); }
   .titles { flex: 1; min-width: 0; padding-right: var(--s-2); }
