@@ -277,6 +277,11 @@ def bundle_budgets(dist):
         sys.exit(1)
 
 
+def has_node_modules(pkg_dir):
+    nm = os.path.join(pkg_dir, 'node_modules')
+    return os.path.isdir(nm) and bool(os.listdir(nm))
+
+
 def main():
     # ▶ and ✓ crash a Windows console codepage when the output goes through a pipe
     for stream in (sys.stdout, sys.stderr):
@@ -310,9 +315,9 @@ def main():
     if shutil.which('node'):
         run(['node', 'scripts/gen-tokens.mjs', '--check'])
         editor = os.path.join(ROOT, 'tools', 'pluralspec-editor')
-        editor_nm = os.path.join(editor, 'node_modules')
-        if 'editor' in stages and os.path.isdir(editor_nm) and any(os.scandir(editor_nm)):
+        if 'editor' in stages and has_node_modules(editor):
             run(['npm', 'test'], cwd=editor)
+    run([sys.executable, 'scripts/decisions-index.py', '--check'])
     run([sys.executable, 'scripts/projection-check.py'])
     run([sys.executable, 'scripts/api-check.py'])
     # this script's own tests (its argument parsing, scripts/test_verify.py): cheap, so every run
@@ -353,7 +358,7 @@ def main():
     web = os.path.join(ROOT, 'web')
     if 'web' not in stages:
         pass
-    elif os.path.isdir(os.path.join(web, 'node_modules')):
+    elif has_node_modules(web):
         run(['npm', 'run', 'check'], cwd=web)
         run(['npm', 'test'], cwd=web)
         run(['npm', 'run', 'build'], cwd=web)
