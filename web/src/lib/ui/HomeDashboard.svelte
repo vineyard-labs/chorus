@@ -10,6 +10,7 @@
   import { chatPrefs, chatTime, discColor, groupsInto, previewOf, privateVisible, stillArchived } from '../chat-list';
   import { chatMembers } from '../subsystems';
   import { bodyAuthors, bodyPresence, frontLayers, frontView } from '../front-view';
+  import { dualsOf } from '../duals';
   import { doSwitch, doFrontSwitch, type Level } from '../front.svelte';
   import * as fd from '../fronting-display';
   import { ownMembers, whoKey, whoMap, type Who } from '../fronting-subjects';
@@ -28,6 +29,7 @@
   import Icon from './Icon.svelte';
   import Sheet from './Sheet.svelte';
   import LogPastSwitch from './LogPastSwitch.svelte';
+  import DualSwap from './DualSwap.svelte';
   import PlaceSheet from './PlaceSheet.svelte';
   import MemberState from './MemberState.svelte';
   import HomeSections from './HomeSections.svelte';
@@ -61,7 +63,11 @@
   const display = $derived(fd.displayPrefs(projection.rows.pref, accountId));
   const layers = $derived(frontLayers(projection, accountId));
   const view = $derived(frontView(projection, accountId));
-  const scene = $derived(fd.scene(layers, view.entries, display, accountId, own.map((m) => m.id)));
+  // one of each dual, with "⇄" to whoever else is on the front (IDENTITY §5.4.1)
+  const duals = $derived(dualsOf(projection));
+  const scene = $derived(fd.scene(layers, duals?.front(accountId, view.entries) ?? view.entries, display, accountId, own.map((m) => m.id)));
+  const swaps = (id: string) => (duals?.frontSwaps(accountId, id) ?? []).map((m) => who.get(whoKey('member', m))).filter((w): w is Who => !!w);
+  const layerOf = (w: Who) => layers.find((l) => l.id === view.entries.find((e) => e.subject_type === w.type && e.subject_id === w.id)?.layer_id)?.name ?? null;
   const here = $derived(scene.nested.flatMap((l) => l.entries.map((e) => ({ e, l }))));
   const since = $derived.by(() => {
     void projection.front_systems;
@@ -252,10 +258,10 @@
           <div class="presence">
             {#each here.slice(0, 12) as { e, l } (whoKey(e.subject_type, e.subject_id) + l.id)}
               {@const w = who.get(whoKey(e.subject_type, e.subject_id))}
-              <button class="pf" data-style={l.style} style={fd.inkVars(l.style, l.color)} aria-label="{w?.name ?? 'Someone'}, {l.name}" onclick={() => w && (placing = w)}>
+              <div class="pf-col"><button class="pf" data-style={l.style} style={fd.inkVars(l.style, l.color)} aria-label="{w?.name ?? 'Someone'}, {l.name}" onclick={() => w && (placing = w)}>
                 <span class="ring"><Face who={w} size={50} {dark} /></span>
                 <span class="nm">{w?.name ?? 'Someone'}</span>
-              </button>
+              </button>{#if duals && w?.type === 'member'}<DualSwap name={w.name} others={swaps(w.id)} {dark} sub={layerOf} onpick={(x) => (placing = x)} />{/if}</div>
             {/each}
           </div>
         {/if}
@@ -389,6 +395,7 @@
   .fronting header span { color: var(--ink-3); font-size: var(--fs-xs); }
   .none { margin: 0; padding: var(--s-2) 0; color: var(--ink-3); }
   .presence { display: flex; gap: 14px; overflow-x: auto; padding-bottom: 2px; }
+  .pf-col { display: grid; align-content: start; justify-items: center; flex: none; max-width: 120px; }
   .pf { display: grid; justify-items: center; gap: var(--s-1); width: 64px; flex: none; border: 0; background: none; padding: 0; color: var(--ink-2); font: inherit; cursor: pointer; }
   .ring { display: grid; place-items: center; width: 64px; height: 64px; border-radius: 50%; border: 2px var(--l-dash, solid) var(--l-ring, var(--line)); box-sizing: border-box; }
   .pf[data-style='plain'] .ring { border-color: color-mix(in srgb, var(--ink-3) 45%, transparent); }

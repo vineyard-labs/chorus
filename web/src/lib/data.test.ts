@@ -12,6 +12,15 @@ describe('data helpers', () => {
     expect(memberLists(p).map((list) => list.name)).toEqual(['Close']);
     expect([...memberListItems(p).get('a')!]).toEqual(['kai']);
   });
+  it('counts v2 usage without creating a profile link', () => {
+    const row = (fields: object) => ({ exists: true, fields });
+    const p = { rows: { relationship: {
+      dual: row({ form: 'v2', type_id: 't', ends: [{ id: 'a' }, { id: 'b' }] }),
+      old: row({ form: 'v2', type_id: 'gone', deleted_at: 1 }),
+    } } } as unknown as Projection;
+    expect(relationships(p).map(r => [r.type_id, r.from_member_id, r.to_kind])).toEqual([['t', '', 'group']]);
+  });
+
   it('shows live typed relationships and excludes tombstones or incomplete links', () => {
     const row = (fields: Record<string, unknown>) => ({ exists: true, fields });
     const p = { rows: {

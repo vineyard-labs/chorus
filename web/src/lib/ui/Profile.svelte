@@ -109,7 +109,7 @@
       <Lazy load={screens.composer} c={composerFor('main')} {projection} {dark} surface="quick" authors={[writeAs]} onexpand={() => openComposer({ inline: true })} />
     {/if}
     <UnderlineTabs label="Profile sections" bind:value={tab} tabs={[{ id: 'posts', label: 'Posts' }, { id: 'replies', label: 'Replies' }, { id: 'highlights', label: 'Highlights' }, { id: 'relationships', label: 'Relationships' }]} />
-    {#if tab === 'relationships'}<ProfileRelationships {projection} {id} {own} />
+    {#if tab === 'relationships'}<ProfileRelationships {projection} {id} {own} {dark} />
     {:else}<div class="list">{#each shown as post (post.id)}<PostCard {projection} {post} quote={quoteView(post.quote_post_id, postById, memberName)} {people} {dark} reactions={reacts.get(post.id) ?? new Map()} speaker={writeAs} {social} {saved} replyCount={social.replies.get(post.id) ?? 0} onreply={() => router.go(`/journal/post/${encodeURIComponent(post.id)}`)} onreact={(emoji, add, as) => react(post, emoji, add, as)} />{#if own}<div class="post-tools">{#if member.pinned_post_id !== post.id}<button onclick={() => pin(post.id)}>Pin to profile</button>{/if}<button onclick={() => highlight(post.id)}>{highlighted.has(post.id) ? 'Remove highlight' : 'Highlight post'}</button></div>{/if}{:else}<EmptyState icon="journal" label="Nothing yet" />{/each}</div>{/if}
   {:else}<p>This member is unavailable.</p>{/if}
 </section>

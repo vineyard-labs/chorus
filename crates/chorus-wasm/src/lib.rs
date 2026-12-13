@@ -69,6 +69,11 @@ pub fn fold_front(ops_json: &str) -> Result<String, JsError> {
     wrap(api::fold_front(ops_json))
 }
 
+#[wasm_bindgen(js_name = identityShown)]
+pub fn identity_shown(projection: &str, account: &str, at: f64) -> Result<String, JsError> {
+    wrap(api::identity_shown(projection, account, at as i64))
+}
+
 /// Own-account named-front state. Follower views require separate reveal-time filtering.
 #[wasm_bindgen(js_name = resolveFrontSystem)]
 pub fn resolve_front_system(system_json: &str) -> Result<String, JsError> {
@@ -187,6 +192,12 @@ pub fn remap_preview(input_json: &str) -> Result<String, JsError> {
 #[wasm_bindgen(js_name = containsRowId)]
 pub fn contains_row_id(account_id: &str, member_id: &str) -> String {
     api::contains_row_id(account_id, member_id)
+}
+
+/// The shipped Dual type's id and the payloads that write it (IDENTITY §5.4.1).
+#[wasm_bindgen(js_name = dualTemplate)]
+pub fn dual_template(account_id: &str) -> String {
+    api::dual_template(account_id)
 }
 
 /// D-132: Notes' `#tags`, per message and as chips (see `chorus_core::api::note_tags`).

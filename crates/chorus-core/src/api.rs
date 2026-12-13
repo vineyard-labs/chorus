@@ -26,8 +26,12 @@ fn js<T: serde::Serialize>(v: &T) -> String {
 /// Through a `Value`: then every type is deserialized from `Value` only, not also from text, which
 /// halves the serde code in the web core (R25, NOTES.md). Bulk op lists use [`parse_ops`].
 fn parse<T: for<'de> Deserialize<'de>>(what: &str, s: &str) -> Result<T, String> {
-    let v: Value = serde_json::from_str(s).map_err(|e| format!("bad {what} JSON: {e}"))?;
+    let v = parse_value(what, s)?;
     serde_json::from_value(v).map_err(|e| format!("bad {what} JSON: {e}"))
+}
+
+fn parse_value(what: &str, s: &str) -> Result<Value, String> {
+    serde_json::from_str(s).map_err(|e| format!("bad {what} JSON: {e}"))
 }
 
 /// Op lists straight from text: opening 100k ops through a `Value` tree was ~25 % slower.
@@ -165,6 +169,10 @@ pub fn compose(
     let opts = Options { sigils: o.sigils, segments: o.segments, tags_case_sensitive: o.tags_case_sensitive };
     let defaults: Vec<String> = parse("default authors", default_authors_json)?;
     Ok(js(&speaker::compose(src, &speakers, opts, &defaults, &names(names_json)?)))
+}
+
+pub fn identity_shown(projection: &str, account: &str, at: i64) -> Result<String, String> {
+    Ok(js(&crate::identity::identity_shown(&parse_value("projection", projection)?, account, at)))
 }
 
 /// Ops (JSON array) → `{"switches", "intervals", "current"}` for one account.
@@ -437,15 +445,8 @@ pub fn handover_view(input_json: &str) -> Result<String, String> {
 /// The account's projected remap rows, `{remaps, entries, members}` from `remap`, `remap_entry` and
 /// `remap_member` (§3.3), read by `identity::lineage::from_rows`, their one reader (D-443).
 fn lineage_rows(rows_json: &str) -> Result<crate::identity::lineage::Lineage, String> {
-    use crate::identity::lineage::{EntryRow, MemberRow, RemapRow, from_rows};
-    #[derive(Deserialize)]
-    struct Rows {
-        remaps: Vec<RemapRow>,
-        entries: Vec<EntryRow>,
-        members: Vec<MemberRow>,
-    }
-    let r: Rows = parse("remap rows", rows_json)?;
-    Ok(from_rows(&r.remaps, &r.entries, &r.members))
+    crate::identity::lineage::from_json_rows(&parse_value("remap rows", rows_json)?)
+        .ok_or_else(|| "bad remap rows JSON".to_owned())
 }
 
 fn reading(s: &str) -> Result<crate::identity::lineage::Reading, String> {
@@ -485,6 +486,8 @@ pub fn remap_preview(input_json: &str) -> Result<String, String> {
     struct In {
         config: crate::identity::Config,
         #[serde(default)]
+        projection: Option<Value>,
+        #[serde(default)]
         at: i64,
         #[serde(default)]
         presence: crate::front_system::System,
@@ -494,7 +497,14 @@ pub fn remap_preview(input_json: &str) -> Result<String, String> {
         inputs: crate::identity::remap::Inputs,
         remap: crate::identity::lineage::Remap,
     }
-    let i: In = parse("remap preview", input_json)?;
+    let mut i: In = parse("remap preview", input_json)?;
+    // Clients send the same device rows as identityShown. The replica already
+    // joined the remap records. Fixture callers may still pass a full Config.
+    if let Some(projection) = i.projection {
+        let mut config = crate::identity::device_config(&projection, &i.config.account_id);
+        config.lineage = i.config.lineage;
+        i.config = config;
+    }
     let resolved = i.presence.resolve();
     let presence = crate::front_projection::Current { system: i.presence, resolved };
     let moment = crate::identity::Moment { at: i.at, presence: &presence, reader: None };
@@ -505,6 +515,13 @@ pub fn remap_preview(input_json: &str) -> Result<String, String> {
 /// (§3.6): how a screen says whose subsystem a preview's `contains` line is about.
 pub fn contains_row_id(account_id: &str, member_id: &str) -> String {
     crate::identity::legacy_contains_id(account_id, member_id)
+}
+
+/// The shipped Dual type (IDENTITY §5.4.1): `{id, patches}`, the stable type id and the
+/// `reltype.set` payloads to write, in order, when the account has no such type yet.
+pub fn dual_template(account_id: &str) -> String {
+    let (id, patches) = crate::identity::dual_patches(account_id);
+    js(&serde_json::json!({"id": id, "patches": patches}))
 }
 
 /// Notes' tag chips (D-132, `text::hashtags`): `[{text, entities}]` → `{tags: [[tag]] per

@@ -2338,7 +2338,7 @@ impl MemStore {
         let mut order = std::mem::take(&mut self.local_order);
         {
             let ops = &self.ops;
-            order.sort_by(|a, b| match (ops.get(a), ops.get(b)) {
+            crate::sort::by(&mut order, |a, b| match (ops.get(a), ops.get(b)) {
                 (Some(x), Some(y)) => (x.hlc, x.id.as_str()).cmp(&(y.hlc, y.id.as_str())),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,

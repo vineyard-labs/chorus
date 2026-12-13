@@ -269,8 +269,10 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | `post.edit` / `post.delete` / `post.set_visibility` | | APP / LWW-F |
 | `draft.set` / `draft.delete` | composer drafts (per channel or post), synced | LWW-F |
 | `highlight.add` / `highlight.remove` / `highlight.reorder` | `{profile_member_id, post_id, sort_key}` | SET + LWW-F |
-| `relationship.set` / `relationship.delete` | | LWW-F |
-| `reltype.set` / `reltype.delete` | | LWW-F |
+| `relationship.set` | `{form, type_id, note, to_label, visibility, since_at, until_at, certain, condition, supersedes, migration_source, priority, ends, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present}` (v2 sparse, IDENTITY §3.2, v1 unchanged) | LWW-F |
+| `relationship.delete` | | LWW-F |
+| `reltype.set` | `{arity, directional, reciprocal, transitive, exclusive, template, priority, ends, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present}` (v2 sparse, IDENTITY §3.2, v1 unchanged) | LWW-F |
+| `reltype.delete` | | LWW-F |
 | `remap.create` | `{effective_at, until_at?, scope, root?, entries, maintainer?, visibility?, note?, companion_ids?}` (IDENTITY §3.2, §4.1; slice I3a): `scope` `full`/`partial`/`local` (`local` needs `root`), 1–500 `entries` of `{id, from, to, mode, past, counts?, handles?}`, `companion_ids` ≤ 5000 op ids. Rules in `identity::lineage::create_problem`; the server adds own members and companions, a full scope naming every live member, one create per id (`remap::refusal`). Step 1 (D-520, §4.11): `visibility` only `{"mode":"private"}`, no `note`. Projected into `remap`, `remap_entry`, `remap_member` (§4.1c) | APP |
 | `remap.reverse` | `{reversed}` (a bool; entity = the remap, its own account's) | LWW by (HLC, id) |
 | `list.set` / `list.delete` / `list.add` / `list.remove` | | LWW-F / SET |
@@ -815,6 +817,8 @@ CREATE TABLE highlight (
   PRIMARY KEY (profile_member_id, post_id)
 );
 
+-- Base columns below. Migration 0043 adds the v2 fields listed in the op catalogue above.
+-- IDENTITY §3.3 names the SQL aliases and the ordered relation_end projection.
 CREATE TABLE relationship_type (
   id TEXT PRIMARY KEY, account_id TEXT NOT NULL, name TEXT NOT NULL, inverse_name TEXT,
   is_symmetric INTEGER NOT NULL DEFAULT 0, color TEXT, icon TEXT, deleted_at INTEGER,

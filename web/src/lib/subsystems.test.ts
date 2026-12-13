@@ -80,6 +80,7 @@ const LINK_READERS: Record<string, string> = {
   'subsystems.ts': 'the choke point (subsystemParts)',
   'member-directory.ts': 'subsystemOf / subsystemOwners: which group a member is; partsOf delegates',
   'remap-input.ts': "hands the links to core's remap preview, which answers who is inside itself",
+  'dual-edit.ts': 'offers and writes one subsystem for a dual (D-521), asking subsystemOf',
   'ui/SubsystemSheet.svelte': 'the link editor (D-092)',
   'ui/MemberEditor.svelte': "shows the linked group's name",
 };

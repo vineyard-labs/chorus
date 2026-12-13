@@ -377,7 +377,18 @@ const RULES: &[Rule] = &[
     },
     Rule {
         name: "identity policy callers, Kept::/Speakers::, chat_exclude:/chat_hidden:, excluded_on_chain, identity_cache",
-        fn_allow: &[],
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-core/src/identity/relations.rs",
+                func: "device_config",
+                reason: "the device projection loader reads chat_exclude: just as the server loader does",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/identity/conformance.rs",
+                func: "run",
+                reason: "the test-only full graph fixture runner asserts may_speak outcomes",
+            },
+        ],
         patterns: &[
             MatchKind::CodeWord("server_chat_policy"),
             MatchKind::CodeWord("may_speak"),
@@ -812,8 +823,8 @@ const RULES: &[Rule] = &[
             },
             FnAllow {
                 file: "crates/chorus-core/src/identity/lineage.rs",
-                func: "from_projection",
-                reason: "hands a device's rows to `from_rows`",
+                func: "projected",
+                reason: "hands both JSON and in-memory device rows to `from_rows`",
             },
             FnAllow {
                 file: "crates/chorus-server/src/remap.rs",

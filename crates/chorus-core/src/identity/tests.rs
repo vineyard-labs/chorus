@@ -94,7 +94,7 @@ fn an_empty_account_resolves_to_empty_pools() {
 
 // ─── the I1 release bench (§13) ──────────────────────────────────────────────
 
-/// §13: 500 members, 60 Contains rows nested six deep, three named fronts with eight configured
+/// §13: 500 members, 140 Dual rows, 60 Contains rows nested six deep, three named fronts with eight configured
 /// layers, 400 chats. Measure 400 channel queries after a switch, not 400 account resolves.
 ///
 /// Run it alone, in release, like the front benches:
@@ -105,6 +105,7 @@ fn resolve_500_members() {
     use std::time::{Duration, Instant};
 
     let cfg = bench_config();
+    assert_eq!(cfg.relations.len(), 200);
     let moments = bench_presence();
     let moment = Moment { at: 1_000, presence: &moments, reader: None };
 
@@ -185,7 +186,7 @@ fn resolve_500_members() {
 }
 
 /// §13 I3's budget: a full 500-member remap previewed in ≤ 300 ms, on the I1 bench account (500
-/// members, 60 Contains rows six deep, three named fronts, 400 chats) plus a list, a sticky speaker,
+/// members, 140 Dual rows, 60 Contains rows six deep, three named fronts, 400 chats) plus a list, a sticky speaker,
 /// a notify rule, handles and ten recorded switches per member. Every member is in one entry: a third
 /// recreated, a third replaced onto the next member, which stays (dormant), so pairs converge. Run it like
 /// `resolve_500_members`:
@@ -245,10 +246,26 @@ fn bench_members() -> BTreeMap<String, Member> {
     (0..500).map(|i| (format!("m{i:03}"), Member { id: format!("m{i:03}"), ..Default::default() })).collect()
 }
 
-/// 60 Contains rows: ten chains of six levels, each subsystem holding the next part.
+/// 140 Dual rows plus 60 Contains rows: ten chains of six levels, each subsystem holding the next part.
 fn bench_config() -> Config {
     let mut cfg = Config { account_id: "acct".into(), members: bench_members(), ..Default::default() };
     cfg.types.insert("contains".into(), RelType::contains());
+    let dual = RelType::dual("acct");
+    for n in 0..140 {
+        cfg.relations.push(super::Relation {
+            id: format!("dual{n}"),
+            type_id: dual.id.clone(),
+            ends: [2 * n, 2 * n + 1]
+                .map(|x| super::End {
+                    role: super::EndRole::Peer,
+                    kind: super::EndKind::Member,
+                    id: format!("m{x:03}"),
+                })
+                .to_vec(),
+            ..Default::default()
+        });
+    }
+    cfg.types.insert(dual.id.clone(), dual);
     let mut seq = 0;
     for chain in 0..10 {
         for level in 0..6 {
