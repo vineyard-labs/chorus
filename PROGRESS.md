@@ -22,9 +22,9 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
-- **In progress:** D1c
-- **Owner:** Claude Opus 5.5, 2026-12-13
-- **Next concrete step:** D1c: reader, ops, sheet and sites written, JVM tests pass; next merge 50dc3a81, gate with --android, emulator screenshots, report
+- **In progress:** —
+- **Owner:** —
+- **Next concrete step:** claim the next unticked task on the board
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md. Current orchestrator state, every lane and the merge plan live in F:/DunBuild/revisit-scratch/STATE.md (read with ORCHESTRATOR-README.md; ORCHESTRATOR-HANDOFF.md is the log).
 - **D7 notes:** D-496 is retired by D-516. D7 is the simplified model (D-515..D-517): self-contained snapshots with hard-linked attachments, one lock, an auto-adopted marker; first-deploy checks, the ns2 audit and the rehearsals are in F:/DunBuild/revisit-scratch/ (d7-simple-report.md, ns2-audit-20261207.txt, deploy2-rehearsal-report.md, deploy2-android-check-report.md). Preserve `.d7-round7-split/`.
 - **E2a notes:** migration 0040_key_root (reserved as 0041; renamed to 0040 when E2a merged before ACCESS-1b, which now takes 0041; a database an E2a-branch build migrated is refused, NOTES). Digest option B (RULE_VERSION stays 3; gated hello 97 ms at 50k ops, 396 ms at 200k). D-503 recorded (standing gate). Merge report: F:/DunBuild/revisit-scratch/merge-e2a-report.md.
@@ -170,7 +170,7 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 - [ ] I3 Remap: lineage in core, preview, export prompt, maintainer, reverse, tallies.
 - [x] D1a Relations v2 and Dual groups (I-S1, D-523, D-532) — round 2 review fixes
 - [x] D1b Duals on web (I-S1, D-522, D-523; IDENTITY §5.4.1).
-- [~] D1c Duals on Android (I-S1, D-522, D-523; IDENTITY §5.4.1), the same words and rules as D1b round 2.
+- [x] D1c Duals on Android (I-S1, D-522, D-523; IDENTITY §5.4.1), the same words and rules as D1b round 2.
 - [x] NR531 Pending reveals and upload recovery (D-531).
 - [x] I3c Android remap sheet (I-S1, D-520, IDENTITY §4.11).
 - [~] I-S1 Identity step 1 (D-520, D-521, D-522; `docs/IDENTITY.md` §13.1; owner priority 2026-12-11: the system plans a remap soon): record remaps and duals accurately, web and Android together. Slices C1 (shared subsystem groups), I3a (remap records, migration 0042), I3p (preview and readers), I3b/I3c (remap sheet web/Android), I3d/I3e (lineage in history and lists web/Android), I3f (access through lineage), D1a (relations v2 + Dual template, migration 0043), D1b/D1c (duals web/Android). I3u (out-of-date devices: the level gate's exceptions and the upgrade recovery). Briefs: `F:/DunBuild/revisit-scratch/reviews/briefs/identity-*.txt`; plan `F:/DunBuild/revisit-scratch/identity-step1-plan.md`. Owner questions Q68-Q73 (defaults stand meanwhile).
@@ -416,3 +416,4 @@ Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries befo
 - 2026-12-12 claude-opus-5.5 — wasm size (D-524's budget, branch t3/wasm-maps): core's ordered maps and sets are `chorus_core::map`'s, compact on wasm (a `Vec` plus one shared index), `BTreeMap`/`BTreeSet` elsewhere; the web core is 504.3 KB gz, from 559.8 KB, with the same output and timings. Write `use crate::map::{Map as BTreeMap, Set as BTreeSet};` in core: `tests/choke_points.rs` fails on the std ones (NOTES "Compact maps").
 - 2026-12-12 claude-opus-5.5 — I-S1 I3e (lineage in history and lists on Android): `data/Lineage.kt` is the one Android reader of remaps (a scan test holds it, D-443) and asks core twice for every named member, or never when the account has no remaps. Chat, Journal, Home, Insights, front history, the member list and the profile read our records as whoever they belong to, with "recorded as" (D-530: none on a record written after a shared remap). A profile's Lineage line opens the Remap list at that remap (I3c merged).
 - 2026-12-13 Claude — D1b D1b duals on web: one reader (web/src/lib/duals.ts), the dual sheet, one shown with ⇄ in lists and on fronts, remap words; core dualTemplate for D1c. Words and choices in F:/DunBuild/revisit-scratch/identity-dual-words.md and identity-d1b-report.md.
+- 2026-12-13 Claude Opus 5.5 — D1c D1c duals on Android: one reader (data/Duals.kt), the ops (DualEdit.kt) with D1b round 2's rules, the dual sheet, one shown with ⇄ in lists, on fronts, Home, the chat strip, lock card and widgets, remap words. Report F:/DunBuild/revisit-scratch/identity-d1c-report.md.
