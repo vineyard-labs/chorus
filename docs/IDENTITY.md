@@ -1403,9 +1403,12 @@ value, the words it comes from, and the step that makes it act (§13.1):
   sheet says so. Bringing back is refused while a live dual holds one of its members.
 - **Dates are per person.** A profile dates each alternate by since when *they* have been an
   alternate of that member: one interval over the combined duals that hold both, joined where
-  they touch (so consolidating combined rows keeps the earlier start). Someone taken out is under
-  Ended with their own dates; while a continuing later dual of the same people goes on there is
-  nothing to bring back.
+  they touch (so consolidating combined rows keeps the earlier start). Ended keeps every completed
+  pair interval at its end time, even when the row ending it does not contain the member or combined
+  rows end separately; displayed membership and dates are separate from the exact stored row set of
+  that member that ended then, and entries with no such row have no actions. Someone taken out is
+  under Ended with their own dates; while a continuing later dual of the same people goes on there
+  is nothing to bring back.
 - **What a number counts.** A number beside a list counts that list's rows, so a dual counts once
   (Members, Fronting, folders, groups, who is here, Away). Search, pickers, Select, Reorder, Quick
   switch and the switcher list and count everyone; so do the Members chips while searching or

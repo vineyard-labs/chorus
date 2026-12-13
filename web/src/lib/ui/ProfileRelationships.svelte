@@ -146,12 +146,12 @@
   {#if tab === 'inside' && ended.length}
     <details>
       <summary>Ended</summary>
-      <ul>{#each ended as p (p.dual.rows[0].id)}
+      <ul>{#each ended as p (p.dual?.rows[0].id ?? `${p.until}:${p.who.map((w) => w.end.id).join()}`)}
         <li class="link">
           <span class="who"><strong>{whoText(p.who)}</strong><Pill>Dual</Pill>
             {#if oneDate(p.who)}<small>{spanText(p.who[0].since, p.until)}</small>
             {:else}{#each p.who as w (w.end.id)}<small>{endName(w.end, nameOf)}, {spanText(w.since, p.until)}</small>{/each}{/if}</span>
-          {#if !p.wentOn}<button type="button" class="more" aria-label="Edit the ended dual with {whoText(p.who)}" onclick={() => (past = p)}><Icon name="more" size={18} /></button>{/if}
+          {#if p.dual && !p.wentOn}<button type="button" class="more" aria-label="Edit the ended dual with {whoText(p.who)}" onclick={() => (past = p)}><Icon name="more" size={18} /></button>{/if}
         </li>
       {/each}</ul>
     </details>

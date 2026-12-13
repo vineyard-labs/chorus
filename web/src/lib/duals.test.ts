@@ -212,7 +212,7 @@ describe('what the sheet writes', () => {
     expect(ops.map((o) => [o.entity_id, o.payload])).toEqual([[rowId(1), { until_at: DEC1 }]]);
     const d = apply(r, ops)!;
     expect([d.live, list(d).length, d.past(ember).map((x) => [x.until, x.who[0].since, x.wentOn])]).toEqual([[], 6, [[DEC1, DAY0, false]]]);
-    const back = apply(r, reviveDual(writer(true), d.past(ember)[0].dual), NOW + 10)!;
+    const back = apply(r, reviveDual(writer(true), d.past(ember)[0].dual!), NOW + 10)!;
     expect([back.live.length, back.ended]).toEqual([1, []]);
   });
 
@@ -293,8 +293,8 @@ describe('round 2: the rows are the record', () => {
     const d = dualsOf(JSON.parse(r.projection()) as Projection, ME, NOW)!;
     const [past] = d.past(ember);
     expect(past.wentOn).toBe(false);
-    expect(blockedBy(d, [past.dual], null, null, nameOf)).toBe('Wren already has a dual with Ash. End that one first.');
-    expect(blockedBy(d, [past.dual], null, d.live[0], nameOf)).toBeNull(); // the one in the way is the one going
+    expect(blockedBy(d, [past.dual!], null, null, nameOf)).toBe('Wren already has a dual with Ash. End that one first.');
+    expect(blockedBy(d, [past.dual!], null, d.live[0], nameOf)).toBeNull(); // the one in the way is the one going
   });
 
   it('a resting end is kept: both stored ends stay in the dual and in its replacement', () => {
@@ -319,7 +319,7 @@ describe('round 2: the rows are the record', () => {
     expect(d.past(wren).map((p) => [named(p.who.map((w) => w.end.id)), p.until])).toEqual([[['Ember', 'Ash', 'Kai'], T2]]); // one end, not two
     const [onAsh] = d.past(ash);
     expect(onAsh.who.map((w) => [nameOf(w.end.id), w.since])).toEqual([['Wren', T], ['Ember', T], ['Kai', T]]);
-    expect(reviveDual(writer(), onAsh.dual).map((o) => o.entity_id).sort()).toEqual([rowId(2), rowId(3)]);
+    expect(reviveDual(writer(), onAsh.dual!).map((o) => o.entity_id).sort()).toEqual([rowId(2), rowId(3)]);
   });
 
   it('a profile dates each alternate by their own rows, and keeps whoever was taken out', () => {
@@ -391,6 +391,63 @@ describe('round 2: the rows are the record', () => {
       dualRow(4, [wren, ember, ash], { since_at: D12 - DAY, supersedes: rowId(3) }),
     ]);
     expect(stillGoing.past(kai).map((p) => [p.until, p.wentOn])).toEqual([[D10, true]]);
+  });
+
+  it('keeps joined pair history when combined rows end separately, without widening stored row sets', () => {
+    const D2 = DEC1 + DAY, D4 = DEC1 + 3 * DAY, D5 = DEC1 + 4 * DAY, D8 = DEC1 + 7 * DAY, D10 = DEC1 + 9 * DAY, D12 = DEC1 + 11 * DAY;
+    // three staggered rows: A/B Dec 1-5, A/C Dec 2-10, B/C Dec 4-8
+    const staggered = bind([
+      dualRow(1, [wren, ember], { since_at: DEC1, until_at: D5 }),
+      dualRow(2, [wren, kai], { since_at: D2, until_at: D10 }),
+      dualRow(3, [ember, kai], { since_at: D4, until_at: D8 }),
+    ]);
+    expect(staggered.past(wren).map((p) => [p.until, p.who.map((w) => [nameOf(w.end.id), w.since]), p.dual?.rows.map((r) => r.id) ?? null])).toEqual([
+      [D10, [['Kai', D2]], [rowId(2)]],
+      [D8, [['Ember', DEC1]], null],
+    ]);
+    expect(staggered.past(ember).map((p) => [p.until, p.who.map((w) => [nameOf(w.end.id), w.since]), p.dual?.rows.map((r) => r.id) ?? null])).toEqual([
+      [D8, [['Wren', DEC1], ['Kai', D2]], [rowId(3)]],
+    ]);
+    expect(staggered.past(kai).map((p) => [p.until, p.who.map((w) => [nameOf(w.end.id), w.since]), p.dual?.rows.map((r) => r.id) ?? null])).toEqual([
+      [D10, [['Wren', D2]], [rowId(2)]],
+      [D8, [['Ember', D2]], [rowId(3)]],
+    ]);
+
+    // combined A/B/C (ended Dec 10) and A/B/D (ended Dec 12): C/D Dec 8-10 is kept on both profiles,
+    // while each entry's modifiable row set stays limited to its own ended row
+    const forked = bind([
+      dualRow(1, [wren, ember], { since_at: DEC1, until_at: D8 }),
+      dualRow(2, [wren, ember, ash], { since_at: D8, until_at: D10, supersedes: rowId(1) }),
+      dualRow(3, [wren, ember, kai], { since_at: D8, until_at: D12, supersedes: rowId(1) }),
+    ]);
+    expect(forked.past(ash).map((p) => [p.until, p.who.map((w) => [nameOf(w.end.id), w.since]), p.dual?.rows.map((r) => r.id) ?? null])).toEqual([
+      [D10, [['Wren', D8], ['Ember', D8], ['Kai', D8]], [rowId(2)]],
+    ]);
+    expect(forked.past(kai).map((p) => [p.until, p.who.map((w) => [nameOf(w.end.id), w.since]), p.dual?.rows.map((r) => r.id) ?? null])).toEqual([
+      [D12, [['Wren', D8], ['Ember', D8]], [rowId(3)]],
+      [D10, [['Ash', D8]], null],
+    ]);
+    expect(forked.past(wren).map((p) => [p.until, p.who.map((w) => [nameOf(w.end.id), w.since]), p.dual?.rows.map((r) => r.id) ?? null])).toEqual([
+      [D12, [['Ember', DEC1], ['Kai', D8]], [rowId(3)]],
+      [D10, [['Ash', D8]], [rowId(2)]],
+    ]);
+
+    // Remove and Bring it back stay scoped to that entry's exact stored row set
+    expect(removeDual(writer(), staggered.past(ember)[0].dual!).map((o) => [o.kind, o.entity_id])).toEqual([['relationship.delete', rowId(3)]]);
+    expect(reviveDual(writer(), forked.past(ash)[0].dual!).map((o) => [o.kind, o.entity_id])).toEqual([['relationship.set', rowId(2)]]);
+
+    // when the second combined branch is still live, the ended one still keeps the C/D interval
+    const forkedLive = bind([
+      dualRow(1, [wren, ember], { since_at: DEC1, until_at: D8 }),
+      dualRow(2, [wren, ember, ash], { since_at: D8, until_at: D10, supersedes: rowId(1) }),
+      dualRow(3, [wren, ember, kai], { since_at: D8, supersedes: rowId(1) }),
+    ]);
+    expect(forkedLive.past(ash).map((p) => [p.until, p.who.map((w) => [nameOf(w.end.id), w.since]), p.dual?.rows.map((r) => r.id) ?? null])).toEqual([
+      [D10, [['Wren', D8], ['Ember', D8], ['Kai', D8]], [rowId(2)]],
+    ]);
+    expect(forkedLive.past(kai).map((p) => [p.until, p.who.map((w) => [nameOf(w.end.id), w.since]), p.dual?.rows.map((r) => r.id) ?? null])).toEqual([
+      [D10, [['Ash', D8]], null],
+    ]);
   });
 
   it('never fewer than two ends, and Select and search count everyone', () => {

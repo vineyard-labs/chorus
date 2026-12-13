@@ -16,14 +16,16 @@
   let removing = $state(false);
   let error = $state('');
   function revive() {
+    const dual = past.dual;
+    if (!dual) return;
     const latest = dualsOf(projection, sync.accountId);
-    error = changedSince(latest, [past.dual]) ?? blockedBy(latest, [past.dual], null, null, name) ?? '';
+    error = changedSince(latest, [dual]) ?? blockedBy(latest, [dual], null, null, name) ?? '';
     if (error) return;
-    try { sync.createBatch(reviveDual(writerOf(projection, sync.accountId, () => sync.newId()), past.dual)); onclose(); } catch (e) { error = e instanceof Error ? e.message : String(e); }
+    try { sync.createBatch(reviveDual(writerOf(projection, sync.accountId, () => sync.newId()), dual)); onclose(); } catch (e) { error = e instanceof Error ? e.message : String(e); }
   }
 </script>
 
-{#if removing}
+{#if removing && past.dual}
   <DualRemove {projection} dual={past.dual} {name} onclose={onclose} ondone={onclose} />
 {:else}
   <MenuSheet {title} subtitle="until {dateText(past.until)}" {onclose}>

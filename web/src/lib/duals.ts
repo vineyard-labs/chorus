@@ -38,7 +38,7 @@ export interface Dual {
 /** An alternate of one member, and since when they have been (null: as far as we know, always). */
 export interface With { end: End; since: number | null }
 /** Alternates of one member until `until`. */
-export interface Past { who: With[]; until: number; /** the rows that ended then */ dual: Dual; /** a dual of theirs is still going on from that moment, so there is nothing to bring back */ wentOn: boolean }
+export interface Past { who: With[]; until: number; /** the rows of `id` that ended then, if any; null when only another member's row ended that interval */ dual: Dual | null; /** a dual of theirs is still going on from that moment, so there is nothing to bring back */ wentOn: boolean }
 
 /** An alternate by name: who they are now, or who was recorded while the end rests. */
 export const endName = (e: End, name: (id: string) => string): string => andNames((e.twin || !e.now.length ? [e.id] : e.now).map(name));
@@ -152,16 +152,20 @@ export class Duals {
   }
   /** Those who were alternates of `id` and stopped, latest first. */
   past(id: string): Past[] {
-    const spans = this.spans(id);
-    return this.ended.flatMap((dual): Past[] => {
-      const until = dual.until!;
-      const who = others(dual, id).flatMap((end): With[] => {
-        const s = spans.get(this.who(end.id, id))?.find((x) => x.until === until);
-        return s ? [{ end, since: s.since }] : [];
+    const byUntil = new Map<number, { seq: number; w: With }[]>();
+    for (const list of this.spans(id).values()) {
+      for (const s of list) {
+        if (s.until > this.at) continue;
+        (byUntil.get(s.until) ?? byUntil.set(s.until, []).get(s.until)!).push({ seq: s.seq, w: { end: s.end, since: s.since } });
+      }
+    }
+    return [...byUntil]
+      .sort(([a], [b]) => b - a)
+      .map(([until, items]): Past => {
+        const who = items.sort((a, b) => a.seq - b.seq).map((x) => x.w);
+        const dual = this.ended.find((d) => d.until === until && selfIn(d, id)) ?? null;
+        return { who, until, dual, wentOn: dual ? this.continues(dual) : false };
       });
-      if (!selfIn(dual, id) || !who.length) return [];
-      return [{ who, until, dual, wentOn: this.continues(dual) }];
-    });
   }
   /** True while a successor starting where `dual` ended (or continuing from one) is still in force. */
   private continues(dual: Dual): boolean {
@@ -184,8 +188,9 @@ export class Duals {
     return reads.includes(id) ? stored : [...reads].sort().join();
   }
   /** When `id` and each other person were alternates (in one row or combined rows), with touching intervals joined. */
-  private spans(id: string): Map<string, { since: number | null; until: number }[]> {
-    const out = new Map<string, { since: number | null; until: number }[]>();
+  private spans(id: string): Map<string, { end: End; since: number | null; until: number; seq: number }[]> {
+    const out = new Map<string, { end: End; since: number | null; until: number; seq: number }[]>();
+    let seq = 0;
     const start = (r: Row) => r.since ?? -Infinity;
     const end = (r: Row) => r.until ?? Infinity;
     const active = this.rows.filter((r) => start(r) <= this.at && start(r) < end(r));
@@ -193,14 +198,22 @@ export class Duals {
     for (let i = 0; i < pts.length - 1; i++) {
       const t0 = pts[i], t1 = pts[i + 1];
       for (const g of this.cluster(active.filter((r) => start(r) <= t0 && t1 <= end(r)))) {
-        const ends = [...new Set(g.flatMap((r) => r.ends))];
-        const self = ends.includes(id) ? id : ends.find((e) => this.reads(e).includes(id));
-        if (!self) continue;
-        for (const key of new Set(ends.filter((e) => e !== self).map((e) => this.who(e, id)))) {
+        const raw = [...new Set(g.flatMap((r) => r.ends))];
+        const selfId = raw.includes(id) ? id : raw.find((e) => this.reads(e).includes(id));
+        if (!selfId) continue;
+        const gEnds = twins(raw.map((e) => ({ id: e, now: this.now(e) })));
+        const self = gEnds.find((e) => e.id === selfId);
+        for (const e of gEnds) {
+          if (e === self || (e.twin && !e.now.includes(id))) continue;
+          const key = this.who(e.id, id);
           const list = out.get(key) ?? out.set(key, []).get(key)!;
           const last = list.at(-1);
-          if (last && t0 <= last.until) last.until = Math.max(last.until, t1);
-          else list.push({ since: t0 === -Infinity ? null : t0, until: t1 });
+          if (last && t0 <= last.until) {
+            last.until = Math.max(last.until, t1);
+            if (!e.twin && e.now.includes(e.id)) last.end = e;
+          } else {
+            list.push({ end: e, since: t0 === -Infinity ? null : t0, until: t1, seq: ++seq });
+          }
         }
       }
     }

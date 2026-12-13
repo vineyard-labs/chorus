@@ -95,6 +95,34 @@ describe('what each screen shows', () => {
     expect(html(ProfileRelationships, { projection: projected(outEnded), id: kai, own: true })).toContain('Edit the ended dual with Wren and Ember');
   });
 
+  it('the profile renders joined Ended history across staggered and separate-end combined rows without exposing unrelated row actions', () => {
+    const D2 = DEC1 + DAY, D4 = DEC1 + 3 * DAY, D5 = DEC1 + 4 * DAY, D8 = DEC1 + 7 * DAY, D10 = DEC1 + 9 * DAY, D12 = DEC1 + 11 * DAY;
+    const page = (more: Op[], id: string) => words(html(ProfileRelationships, { projection: projected(more), id, own: true }));
+    const raw = (more: Op[], id: string) => html(ProfileRelationships, { projection: projected(more), id, own: true });
+
+    const staggered = [
+      dualRow(1, [wren, ember], { since_at: DEC1, until_at: D5 }),
+      dualRow(2, [wren, kai], { since_at: D2, until_at: D10 }),
+      dualRow(3, [ember, kai], { since_at: D4, until_at: D8 }),
+    ];
+    expect(page(staggered, wren)).toContain(`Ended Kai Dual ${dateText(D2)} to ${dateText(D10)} Ember Dual ${dateText(DEC1)} to ${dateText(D8)}`);
+    expect(raw(staggered, wren)).toContain('Edit the ended dual with Kai');
+    expect(raw(staggered, wren)).not.toContain('Edit the ended dual with Ember');
+    expect(page(staggered, ember)).toContain(`Ended Wren and Kai Dual Wren, ${dateText(DEC1)} to ${dateText(D8)} Kai, ${dateText(D2)} to ${dateText(D8)}`);
+    expect(raw(staggered, ember)).toContain('Edit the ended dual with Wren and Kai');
+
+    const forked = [
+      dualRow(1, [wren, ember], { since_at: DEC1, until_at: D8 }),
+      dualRow(2, [wren, ember, ash], { since_at: D8, until_at: D10, supersedes: rowId(1) }),
+      dualRow(3, [wren, ember, kai], { since_at: D8, until_at: D12, supersedes: rowId(1) }),
+    ];
+    expect(page(forked, ash)).toContain(`Ended Wren, Ember and Kai Dual ${dateText(D8)} to ${dateText(D10)}`);
+    expect(raw(forked, ash)).toContain('Edit the ended dual with Wren, Ember and Kai');
+    expect(page(forked, kai)).toContain(`Ended Wren and Ember Dual ${dateText(D8)} to ${dateText(D12)} Ash Dual ${dateText(D8)} to ${dateText(D10)}`);
+    expect(raw(forked, kai)).toContain('Edit the ended dual with Wren and Ember');
+    expect(raw(forked, kai)).not.toContain('Edit the ended dual with Ash');
+  });
+
   it('the profile names an alternate who reads as them now by who was recorded, never nobody', () => {
     const text = words(html(ProfileRelationships, { projection: projected([dualRow(1, [wren, kai], { since_at: DAY0 })], KAI_IS_WREN), id: kai, own: true }));
     expect(text).toContain(`Wren Dual since ${dateText(DAY0)} Wren reads as Kai now`);
