@@ -280,7 +280,6 @@ private fun EndDual(model: Model, d: Dual, together: Boolean, busy: Boolean, err
     val who = Lineage.andNames(d.ends.filter { !it.twin }.map { Duals.endName(it, model::memberName) })
     ConfirmDrawer("End this dual?", "$who are listed separately again. That they were a dual until then stays in their records." +
         if (together) " They still share a subsystem." else "", "End dual", { onEnd(at) }, onDismiss, busy = busy, icon = R.drawable.ic_clock) {
-        SectionLabel("Ended on")
         FormCard { FormValueRow("Ended on", at?.let { remapDate(it, true) } ?: "Not set") { picking = true } }
         Text("Leave it empty for now.", color = p.ink3, fontSize = 13.sp)
         if (error != null) Text(error, color = p.danger, fontSize = 15.sp)

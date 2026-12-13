@@ -14,6 +14,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import garden.vayne.chorus.data.Chorus
 import garden.vayne.chorus.data.Model
+import garden.vayne.chorus.data.listed
 import garden.vayne.chorus.data.PeopleApi
 import garden.vayne.chorus.data.Reply
 import garden.vayne.chorus.data.Status
@@ -81,7 +82,7 @@ internal fun MoreScreen(chorus: Chorus, model: Model, bar: List<String>, unread:
             item { NavRow("Home", R.drawable.ic_home) { routes.go("Today") } }
             if (!person && shown("Home")) item { NavRow(model.words.fronting.cap(), AppIcon.Front.resource, front.joinToString(", ").takeIf { it.isNotEmpty() }) { routes.go("Home") } }
             if (!person && shown("Members")) item {
-                NavRow("Members", R.drawable.ic_users, countLine(model.active.size, "member", model.groups.size, "group")) { routes.go("Members") }
+                NavRow("Members", R.drawable.ic_users, countLine(model.listed(model.active).size, "member", model.groups.size, "group")) { routes.go("Members") }
             }
             if (shown("Notifications")) item { NavRow("Notifications", R.drawable.ic_bell, badge = unread) { routes.go("Notifications") } }
             if (shown("Chat")) item { NavRow("Chat", AppIcon.Chat.resource) { routes.go("Chat") } }
