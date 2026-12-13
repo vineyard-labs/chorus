@@ -235,8 +235,8 @@ class DualsTest {
         val d = apply(r, ops)!!
         assertEquals(1, d.live.size)
         assertEquals(listOf("Ember", "Wren"), named(d.live[0].members))
-        // Ash is under Ended, with no button while Ember and Wren go on
-        assertEquals(listOf(listOf(ember) to true), d.past(ash).map { p -> p.who.map { it.end.id } to p.wentOn })
+        // Ash is under Ended with both (Wren through the rows combined), with no button while Ember and Wren go on
+        assertEquals(listOf(listOf(wren, ember) to true), d.past(ash).map { p -> p.who.map { it.end.id } to p.wentOn })
         // the two rows it ended are one entry, and the question offers them back
         val earlier = d.before(d.live[0]).single()
         assertEquals(listOf(rowId(1), rowId(2)), earlier.rows.map { it.id })
@@ -300,8 +300,9 @@ class DualsTest {
         assertEquals(DualEdit.CHANGED, DualEdit.changedSince(null, seen.live))
         // a new one: someone named in it got a dual on another device meanwhile
         val other = apply(r, DualEdit.write(writer(true), draft(ends = listOf(kai, moss))))!!
-        assertTrue(other.newSince(listOf(wren, kai), emptyList()))
-        assertFalse(other.newSince(listOf(wren, ash), emptyList()))
+        assertEquals(DualEdit.CHANGED, DualEdit.changedSince(other, emptyList(), listOf(wren, kai)))
+        assertNull(DualEdit.changedSince(other, emptyList(), listOf(wren, ash)))
+        assertNull(DualEdit.changedSince(other, other.of(kai), listOf(wren, kai))) // the one it holds is no news
     }
 
     @Test fun bringingBackIsRefusedWhileADualInForceHoldsOneOfItsMembers() {
@@ -367,6 +368,87 @@ class DualsTest {
         assertEquals("Wren is no longer a dual of Kai.", DualEdit.lossText("Wren", "Kai"))
         assertEquals("The dual of Wren and Kai rests: both sides are the same member now.", DualEdit.restsText("Wren and Kai", "both sides are the same member now."))
         assertEquals("The dual of Wren and Kai rests: one side has nobody left.", DualEdit.restsText("Wren and Kai", "one side has nobody left."))
+    }
+
+    // ── the sheet's draft (round 2: identity-d1c-astra, identity-d1c-hydrogen) ──
+
+    private fun idsOf(d: DualDraft) = d.ends.map { it.id }
+    private fun rowsOf(d: DualDraft) = d.from.flatMap { x -> x.rows.map { it.id } }
+
+    @Test fun joiningADualKeepsEveryStoredEndEvenTwoThatAreOnePersonNow() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, ember)) + dualRow(2, listOf(kai, moss)), listOf(remap("replaced", kai, moss)))
+        val seen = latest(r)!!
+        val d = DualDraft.of(seen.of(wren).single(), wren).settle(listOf(moss), seen).draft!!
+        assertEquals(listOf(End(wren, listOf(wren)), End(ember, listOf(ember)), End(kai, listOf(moss), twin = true), End(moss, listOf(moss))), d.ends)
+        val ops = DualEdit.write(writer(true), draft(d.from, d.ordered.map { it.id }))
+        assertEquals(ends(listOf(wren, ember, kai, moss)).toString(), ops.last().payload.getJSONArray("ends").toString())
+        assertEquals(listOf(wren, ember, kai, moss), apply(r, ops)!!.live.single().ends.map { it.id })
+    }
+
+    @Test fun aDualPickedAlongIsHeldAsItWasWhenNextWasPressed() {
+        val elsewhere = listOf<(Duals.Dual) -> List<DualOp>>(
+            { DualEdit.write(writer(true), draft(listOf(it), listOf(kai, moss, ash))) }, // it changed
+            { DualEdit.end(writer(true), it, DEC1) }) // it ended
+        for (change in elsewhere) {
+            val r = replica(typeOps() + dualRow(2, listOf(kai, moss)))
+            val seen = latest(r)!!
+            val d = DualDraft.of(null, wren).settle(listOf(kai), seen).draft!!
+            assertNull(d.stale(seen))
+            val now = apply(r, change(seen.of(kai).single()))
+            assertEquals(DualEdit.CHANGED, d.stale(now))
+            assertEquals(listOf(wren, kai, moss), idsOf(d)) // the draft on screen is what was accepted
+            assertEquals(listOf(rowId(2)), rowsOf(d))
+        }
+        // and someone in it gained a dual meanwhile
+        val r = replica(typeOps() + dualRow(2, listOf(kai, moss)))
+        val seen = latest(r)!!
+        val d = DualDraft.of(null, wren).settle(listOf(kai), seen).draft!!
+        assertEquals(DualEdit.CHANGED, d.stale(apply(r, DualEdit.write(writer(true), draft(ends = listOf(wren, ash))))))
+    }
+
+    @Test fun takingOutWhoWasPickedLeavesTheOnesWhoCameAlong() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, ember)) + dualRow(2, listOf(kai, moss)))
+        val seen = latest(r)!!
+        val made = DualDraft.of(null, wren).settle(listOf(kai), seen).draft!!
+        assertEquals(listOf(kai), made.brought)
+        val alone = made.takeOut(made.ends.single { it.id == kai })
+        assertEquals(listOf(wren, moss) to listOf(rowId(2)), idsOf(alone) to rowsOf(alone))
+        val edit = DualDraft.of(seen.of(wren).single(), wren).settle(listOf(kai), seen).draft!!
+        assertEquals(setOf(wren, ember, kai, moss), edit.taken) // a second "Add an alternate" offers none of them again
+        assertEquals(DualEdit.PICK_ONE, edit.settle(emptyList(), seen).error)
+        val out = edit.takeOut(edit.ends.single { it.id == kai })
+        assertEquals(listOf(wren, ember, moss) to listOf(rowId(1), rowId(2)), idsOf(out) to rowsOf(out))
+        // both who came along taken out: their dual is left alone
+        assertEquals(listOf(rowId(1)), rowsOf(out.takeOut(out.ends.single { it.id == moss })))
+        // saved: Kai is in no dual now, Wren, Ember and Moss are one
+        val after = apply(r, DualEdit.write(writer(true), draft(out.from, out.ordered.map { it.id })))!!
+        assertEquals(listOf("Ember", "Moss", "Wren"), named(after.live.single().members).sorted())
+        assertEquals(emptyList<Duals.Dual>(), after.of(kai))
+    }
+
+    @Test fun aRecordedEndThatReadsAsAnotherIsNeverUsuallyShownAndStopsRestingWhenTheOtherGoes() {
+        val d = Duals.Dual(listOf(Duals.Held(rowId(1), listOf(wren, ash, kai), null, null)),
+            listOf(End(wren, listOf(kai), twin = true), End(ash, listOf(ash)), End(kai, listOf(kai))), listOf(kai, ash), null, emptyMap())
+        val draft = DualDraft.of(d, ash)
+        assertEquals(kai, draft.first?.id)
+        assertEquals(listOf(End(wren, listOf(kai)), End(ash, listOf(ash))), draft.takeOut(d.ends[2]).ends)
+    }
+
+    @Test fun twoWhoWereNeverInOneRowAreAlternatesSinceTheLaterOfTheirStarts() {
+        fun rows(until: Long?) = listOf(dualRow(1, listOf(wren, ember)) { put("since_at", day0); until?.let { put("until_at", it) } },
+            dualRow(2, listOf(ember, ash)) { put("since_at", DEC1); until?.let { put("until_at", it) } })
+        val d = bind(rows(null))
+        assertEquals(listOf(ember to day0, ash to DEC1), d.with(d.live.single(), wren).map { it.end.id to it.since })
+        assertEquals(listOf(wren to DEC1, ember to DEC1), d.with(d.live.single(), ash).map { it.end.id to it.since })
+        val ended = bind(rows(DEC1 + DAY))
+        assertEquals(listOf(ember to day0, ash to DEC1), ended.past(wren).single().who.map { it.end.id to it.since })
+        assertEquals(listOf(wren to DEC1, ember to DEC1), ended.past(ash).single().who.map { it.end.id to it.since })
+    }
+
+    @Test fun searchingAndSelectingCountEveryone() {
+        val m = model(listOf(dualRow(1, listOf(wren, ember, ash)), front(ember, wren, kai)))
+        assertEquals(MemberDirectory.Counts(6, 3, 0), MemberDirectory.counts(m, ME, everyone = true))
+        assertEquals(MemberDirectory.Counts(4, 2, 0), MemberDirectory.counts(m, ME))
     }
 
     // D-443: "who is whose alternate" and "which one shows" are answered in Duals.kt; nothing else asks

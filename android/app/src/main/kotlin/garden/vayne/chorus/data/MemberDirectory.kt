@@ -17,13 +17,17 @@ object MemberDirectory {
     fun frontingIds(model: Model): Set<String> =
         model.current.filter { it.subjectType == "member" }.mapTo(LinkedHashSet()) { it.subjectId }
 
-    fun counts(model: Model, accountId: String?): Counts {
+    fun counts(model: Model, accountId: String?, everyone: Boolean = false): Counts {
         val active = MemberOrdering.eligible(model.members, accountId, false)
         val fronting = frontingIds(model)
-        // what each chip's list holds: a dual is one row, so it counts once (IDENTITY §5.4.1)
-        return Counts(model.listed(active).size, model.listed(active.filter { it.id in fronting }).size,
+        // what each chip's list holds: a dual is one row, so it counts once (IDENTITY §5.4.1), except
+        // while searching or selecting, where the list holds every alternate ([everyone])
+        return Counts(shown(model, active, everyone).size, shown(model, active.filter { it.id in fronting }, everyone).size,
             MemberOrdering.eligible(model.members, accountId, true).size)
     }
+
+    /** What a list of ours holds: one of each dual, or [everyone] while searching or selecting. */
+    fun shown(model: Model, members: List<Member>, everyone: Boolean): List<Member> = if (everyone) members else model.listed(members)
 
     /** A group's active members, in the members' own order (D-090). */
     fun members(model: Model, groupId: String): List<Member> {

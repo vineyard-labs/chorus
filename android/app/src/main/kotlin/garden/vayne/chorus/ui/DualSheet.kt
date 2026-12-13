@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import garden.vayne.chorus.data.Chorus
+import garden.vayne.chorus.data.DualDraft
 import garden.vayne.chorus.data.DualEdit
 import garden.vayne.chorus.data.DualOp
 import garden.vayne.chorus.data.Duals
@@ -84,11 +85,11 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
     fun name(m: String) = model.memberName(m)
     fun endName(e: End) = Duals.endName(e, ::name)
     var step by remember { mutableStateOf(if (start == null) Step.Pick else Step.Settle) }
+    // the draft holds the duals that came along as they were at Next; the picker works beside it, and
+    // Back puts back the one from before "Add an alternate"
+    var draft by remember { mutableStateOf(DualDraft.of(start, id)) }
+    var kept by remember { mutableStateOf(draft) }
     var picked by remember { mutableStateOf(emptyList<String>()) }
-    var removed by remember { mutableStateOf(emptyList<String>()) }
-    var usual by remember { mutableStateOf(start?.let { s -> (s.ends.firstOrNull { s.members.firstOrNull() in it.now } ?: s.ends[0]).id } ?: id) }
-    // what Back from "Add an alternate" puts back
-    var before by remember { mutableStateOf<Triple<List<String>, List<String>, String>?>(null) }
     var share by remember { mutableStateOf(true) }
     var given by remember { mutableStateOf<Long?>(null) }
     var more by remember { mutableStateOf(false) }
@@ -99,24 +100,18 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    // who is in it: what it had, whoever was picked, and the alternates they already had
-    val joined = picked.flatMap { duals?.of(it).orEmpty() }.distinctBy { it.id }.filter { it.id != start?.id }
-    val from = listOfNotNull(start) + joined
-    val ends = run {
-        val out = start?.ends?.toMutableList() ?: mutableListOf(End(id, listOf(id)))
-        fun here(now: List<String>) = now.isNotEmpty() && now.all { m -> out.any { m in it.now } }
-        for (e in joined.flatMap { it.ends }) if (!here(e.now) && out.none { it.id == e.id }) out += e
-        for (m in picked) if (!here(listOf(m))) out += End(m, listOf(m))
-        out.filter { it.id !in removed }
-    }
-    fun showable(e: End) = e.now.isNotEmpty() && !e.twin
-    val first = ends.firstOrNull { it.id == usual && showable(it) } ?: ends.firstOrNull(::showable) ?: ends.firstOrNull()
-    val ordered = listOfNotNull(first) + ends.filter { it != first }
+    // who is in it: every stored end it keeps, the duals it takes the place of, and who was picked
+    val ends = draft.ends
+    val from = draft.from
+    val first = draft.first
+    val ordered = draft.ordered
+    fun showable(e: End) = DualDraft.showable(e)
     val everyone = ends.filter { !it.twin }.map(::endName)
     val change = if (ordered.size < 2) DualEdit.Change.NONE else DualEdit.changeOf(from, ordered.map { it.id })
-    val already = joined.filter { d -> picked.any { it in d.members } }
-    val active = ends.flatMap { it.now }.distinct()
-    val offer = DualEdit.subsystemOffer(model, active, if (start != null) picked else active)
+    val active = draft.active
+    val already = draft.brought.filter { it in active }
+    val before = remember { start?.members.orEmpty().toSet() }
+    val offer = DualEdit.subsystemOffer(model, active, if (start != null) active.filter { it !in before } else active)
     val together = DualEdit.shareOne(model, active)
 
     fun write(problem: (Duals?) -> String?, plan: (DualEdit.Writer) -> List<DualOp>) {
@@ -129,41 +124,28 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
             finally { busy = false }
         }
     }
-    /** The sheet's own rows, and nobody named in it has gained a dual meanwhile. */
-    fun stale(latest: Duals?): String? = DualEdit.changedSince(latest, from)
-        ?: DualEdit.CHANGED.takeIf { latest?.newSince(active, from) == true }
     fun settle() {
-        error = when {
-            start == null && picked.isEmpty() -> DualEdit.PICK_ONE
-            ends.size > DualEdit.MAX_ENDS -> DualEdit.TOO_MANY
-            ends.size < 2 -> DualEdit.PICK_ONE
-            else -> null
-        }
-        if (error == null) { step = Step.Settle; before = null }
+        val next = kept.settle(picked, duals)
+        error = next.error
+        next.draft?.let { draft = it; step = Step.Settle }
     }
+    fun addMore() { error = null; kept = draft; picked = emptyList(); step = Step.Pick }
     fun back() {
         error = null
         when {
-            step == Step.Settle && start == null -> step = Step.Pick
-            step == Step.Pick && start != null -> {
-                before?.let { (a, b, c) -> picked = a; removed = b; usual = c }
-                before = null
-                step = Step.Settle
-            }
+            step == Step.Settle && start == null -> { draft = kept; step = Step.Pick }
+            step == Step.Pick && start != null -> { draft = kept; picked = emptyList(); step = Step.Settle }
             else -> onClose()
         }
-    }
-    fun takeOut(e: End) {
-        picked = picked - e.id
-        if (start?.ends?.any { it.id == e.id } == true || joined.any { d -> d.ends.any { it.id == e.id } }) removed = removed + e.id
     }
     fun save() {
         val now = System.currentTimeMillis()
         if (ordered.size < 2) { error = DualEdit.PICK_ONE; return }
         given?.let { at -> DualEdit.dateProblem(at, if (change == DualEdit.Change.REPLACE) from else emptyList(), now) }?.let { error = it; return }
-        val draft = DualEdit.Draft(from, ordered.map { it.id }, given, given ?: now,
+        val held = draft
+        val plan = DualEdit.Draft(from, ordered.map { it.id }, given, given ?: now,
             (offer as? DualEdit.Offer.Share)?.takeIf { share && it.members.isNotEmpty() }?.let { DualEdit.Share(it.group, it.members) })
-        write(::stale) { DualEdit.write(it, draft) }
+        write(held::stale) { DualEdit.write(it, plan) }
     }
 
     val title = if (start != null) "Dual of ${Lineage.andNames(start.ends.filter { !it.twin }.map(::endName))}" else "${name(id)}'s dual"
@@ -176,7 +158,7 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
         }
     }) {
         if (step == Step.Pick) {
-            val taken = if (start != null) ends.filter { it.id !in picked }.flatMap { it.now }.toSet() else setOf(id)
+            val taken = kept.taken
             val account = chorus.device?.accountId
             val choices = model.ownMembers.filter { !it.archived && it.id !in taken && (it.createdByAccountId == null || it.createdByAccountId == account) }
             FormCard {
@@ -185,7 +167,7 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
                     val others = duals?.of(m.id).orEmpty().flatMap { it.members }.filter { it != m.id }.distinct()
                     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).toggleable(on, role = Role.Checkbox) {
                         picked = if (on) picked - m.id else picked + m.id
-                        removed = removed - m.id; error = null
+                        error = null
                     }.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         CheckMark(on)
@@ -201,17 +183,16 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
             Text("Lists and the front card show one of them: whoever is fronting, or else the one usually shown. History always shows who it really was.",
                 color = p.ink3, fontSize = 13.sp, lineHeight = 18.sp)
             if (already.isNotEmpty()) {
-                val who = picked.filter { m -> already.any { m in it.members } }
-                val others = already.flatMap { it.members }.distinct().filter { it !in who }
-                FormNote(DualEdit.alreadyText(who.map(::name), others.map(::name), ends.size), R.drawable.ic_switch_arrows)
+                val others = draft.joined.flatMap { it.members }.distinct().filter { it !in already && it in active }
+                FormNote(DualEdit.alreadyText(already.map(::name), others.map(::name), everyone.size), R.drawable.ic_switch_arrows)
             }
             SectionLabel("Usually shown")
             FormCard {
                 ends.forEachIndexed { i, e ->
                     if (i > 0) FormDivider()
-                    val m = model.member(e.now.firstOrNull() ?: e.id)
+                    val m = model.member(Duals.faceOf(e))
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Row(Modifier.weight(1f).heightIn(min = 52.dp).selectable(e == first, enabled = showable(e), role = Role.RadioButton) { usual = e.id }
+                        Row(Modifier.weight(1f).heightIn(min = 52.dp).selectable(e == first, enabled = showable(e), role = Role.RadioButton) { draft = draft.choose(e) }
                             .padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             if (m != null) ChatAvatar(m, 36.dp, label = "")
@@ -222,13 +203,11 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
                             Radio(e == first)
                         }
                         val removable = ends.size > 2 && (start != null || e.id != id)
-                        if (removable) BarIcon(R.drawable.ic_close, "Take ${endName(e)} out of the dual", p.ink3, 18.dp) { takeOut(e) }
+                        if (removable) BarIcon(R.drawable.ic_close, "Take ${endName(e)} out of the dual", p.ink3, 18.dp) { draft = draft.takeOut(e) }
                     }
                 }
             }
-            if (start != null) MenuRow("Add an alternate", R.drawable.ic_plus_circle) {
-                error = null; before = Triple(picked, removed, usual); step = Step.Pick
-            }
+            if (start != null) MenuRow("Add an alternate", R.drawable.ic_plus_circle, onClick = ::addMore)
             when (offer) {
                 is DualEdit.Offer.Share -> {
                     if (offer.members.isNotEmpty()) FormCard { ToggleRow(DualEdit.sharesText(offer.members.map(::name), name(offer.owner)), share) { share = it } }
@@ -372,7 +351,7 @@ internal fun DualLines(chorus: Chorus, model: Model, member: Member, onEdit: (Du
             MenuRow("Bring it back", R.drawable.ic_restore, "As if it had not ended", enabled = !busy) {
                 write({ DualEdit.changedSince(it, listOf(e.dual)) ?: DualEdit.blockedBy(it, listOf(e.dual), null, null, ::name) }) { DualEdit.revive(it, e.dual) }
             }
-            MenuRow("Remove it, it was a mistake", R.drawable.ic_delete, danger = true, enabled = !busy) { forgetting = true }
+            MenuRow("Remove it, it was a mistake", R.drawable.ic_delete, danger = true, enabled = !busy) { error = null; forgetting = true }
             if (error != null) Text(error.orEmpty(), color = p.danger, fontSize = 15.sp, modifier = Modifier.padding(12.dp))
         }
         else RemoveDual(model, e.dual, busy, error, { past = null; forgetting = false; error = null }) { back ->

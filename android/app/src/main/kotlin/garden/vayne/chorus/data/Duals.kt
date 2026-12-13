@@ -101,15 +101,7 @@ class Duals private constructor(private val input: String, private val rows: Lis
     }
 
     private fun dual(rows: List<Row>, members: List<String>? = null): Dual {
-        val ends = rows.flatMap { it.ends }.distinct().map { End(it, now(it)) }.toMutableList()
-        // two stored ids that are one person now: the one who still goes by their own id stands for both
-        val seen = HashSet<String>()
-        for (own in listOf(true, false)) for (i in ends.indices) {
-            val e = ends[i]
-            if (e.now.isEmpty() || (e.id in e.now) != own) continue
-            if (seen.containsAll(e.now)) ends[i] = e.copy(twin = true)
-            seen += e.now
-        }
+        val ends = twins(rows.flatMap { it.ends }.distinct().map { End(it, now(it)) })
         val lead = rows[0]
         return Dual(rows.map { it.held }, ends, members ?: ends.flatMap { it.now }.distinct(), lead.until,
             KEPT.filter { !lead.fields.isNull(it) && lead.fields.has(it) }.associateWith { lead.fields.get(it) })
@@ -121,17 +113,31 @@ class Duals private constructor(private val input: String, private val rows: Lis
     /** Who the others in [d] are to [id], and since when each has been their alternate. */
     fun with(d: Dual, id: String): List<With> {
         val spans = spans(id)
-        return others(d, id).map { end -> With(end, spans[who(end.id, id)]?.firstOrNull { it.until > at }?.since) }
+        return others(d, id).map { end ->
+            val s = spans[who(end.id, id)]?.firstOrNull { it.until > at }
+            With(end, if (s != null) s.since else joint(d, id, end.id))
+        }
     }
     /** Those who were alternates of [id] and stopped, latest first. */
     fun past(id: String): List<Past> {
         val spans = spans(id)
         return ended.mapNotNull { dual ->
             val until = dual.until!!
-            val who = others(dual, id).mapNotNull { end -> spans[who(end.id, id)]?.firstOrNull { it.until == until }?.let { With(end, it.since) } }
+            val who = others(dual, id).mapNotNull { end ->
+                val list = spans[who(end.id, id)] ?: return@mapNotNull With(end, joint(dual, id, end.id))
+                list.firstOrNull { it.until == until }?.let { With(end, it.since) }
+            }
             if (selfIn(dual, id) == null || who.isEmpty()) return@mapNotNull null
             Past(who, until, dual, rows.any { r -> r.since == until && dual.rows.any { x -> x.id != r.id && share(x, r.held) } })
         }
+    }
+    /** Since when two who were never in one row have been in [d] together: its rows combined them, so
+     * the later of the starts that brought each in (null: as far as we know, always). */
+    private fun joint(d: Dual, id: String, other: String): Long? {
+        fun start(has: (Held) -> Boolean) = d.rows.filter(has).minOfOrNull { it.since ?: Long.MIN_VALUE }
+        val a = start { r -> r.ends.any { it == id || id in reads(it) } } ?: return null
+        val b = start { other in it.ends } ?: return null
+        return maxOf(a, b).takeIf { it != Long.MIN_VALUE }
     }
     /** One key for a person across rows; an end that reads as [id] themselves goes by who was recorded. */
     private fun who(stored: String, id: String): String {
@@ -159,10 +165,7 @@ class Duals private constructor(private val input: String, private val rows: Lis
         d.rows.any { r -> r.since == b.until && b.rows.any { x -> x.id != r.id && share(x, r) } }
     }
     /** The dual on screen is still exactly what the rows say. */
-    fun stands(d: Dual): Boolean {
-        val mine = d.rows.sortedBy { it.id }
-        return (live + ended).any { x -> x.rows.sortedBy { it.id } == mine }
-    }
+    fun stands(d: Dual): Boolean = (live + ended).any { sameRows(it, d) }
     /** A dual in force, other than [gone], that [d] would overlap if it went on until [until]. */
     fun inTheWay(d: Dual, until: Long?, gone: Dual? = null): Way? {
         val mine = (d.rows + gone?.rows.orEmpty()).mapTo(HashSet()) { it.id }
@@ -172,11 +175,6 @@ class Duals private constructor(private val input: String, private val rows: Lis
         val people = r.ends.flatMap(reads).distinct()
         val member = people.first { it in here }
         return Way(member, people.filter { it != member })
-    }
-    /** Duals in force that name any of [members] and are not among [known]: they came after the sheet opened. */
-    fun newSince(members: List<String>, known: List<Dual>): Boolean {
-        val seen = known.flatMapTo(HashSet()) { d -> d.rows.map { it.id } }
-        return members.any { m -> of(m).any { d -> d.rows.none { it.id in seen } } }
     }
 
     /** Alternates of each other where lists show one: two heirs of one alternate both show (D-532). */
@@ -221,6 +219,23 @@ class Duals private constructor(private val input: String, private val rows: Lis
         /** The rows core's device reader wants beside the remaps, and nothing more (no messages). */
         private val TABLES = listOf("member", "member_group", "relationship_type", "relationship", "pref")
 
+        /** [ends] with two stored ids that are one person now marked: the one who still goes by their
+         * own id stands for both, and the other rests ([End.twin]). */
+        fun twins(ends: List<End>): List<End> {
+            val out = ends.map { it.copy(twin = false) }.toMutableList()
+            val seen = HashSet<String>()
+            for (own in listOf(true, false)) for (i in out.indices) {
+                val e = out[i]
+                if (e.now.isEmpty() || (e.id in e.now) != own) continue
+                if (seen.containsAll(e.now)) out[i] = e.copy(twin = true)
+                seen += e.now
+            }
+            return out
+        }
+        /** The same rows, as they stand (ids, ends, start, end). */
+        fun sameRows(a: Dual, b: Dual): Boolean = a.rows.sortedBy { it.id } == b.rows.sortedBy { it.id }
+        /** Whose face an end shows: who they are now, or who was recorded while the end rests. */
+        fun faceOf(e: End): String = if (e.twin || e.now.isEmpty()) e.id else e.now[0]
         /** The end [id] is, if they are in it: their own, or the one they stand for. */
         fun selfIn(d: Dual, id: String): End? =
             d.ends.firstOrNull { it.id == id && (it.now.isEmpty() || id in it.now) } ?: d.ends.firstOrNull { id in it.now }

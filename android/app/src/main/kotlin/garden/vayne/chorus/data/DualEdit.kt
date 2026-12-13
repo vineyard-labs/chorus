@@ -98,8 +98,11 @@ object DualEdit {
         d.rows.map { op(w, "relationship.delete", it.id, JSONObject()) } +
             back.flatMap { b -> b.rows.map { op(w, "relationship.set", it.id, JSONObject().put("until_at", d.until ?: JSONObject.NULL)) } }
 
-    /** Why these duals can't be written to, asked of the latest rows right before any write. */
-    fun changedSince(latest: Duals?, on: List<Dual>): String? = if (on.all { latest?.stands(it) == true }) null else CHANGED
+    /** Why these duals can't be written to, asked of the latest rows right before any write: one of
+     * them changed or went, or one of [members] is now in a dual that is not among them. */
+    fun changedSince(latest: Duals?, on: List<Dual>, members: List<String> = emptyList()): String? =
+        if (on.all { latest?.stands(it) == true } && members.all { m -> latest?.of(m).orEmpty().all { d -> on.any { Duals.sameRows(it, d) } } }) null
+        else CHANGED
     /** Why these ended ones can't come back, or null: a dual in force holds one of their members. */
     fun blockedBy(latest: Duals?, back: List<Dual>, until: Long?, gone: Dual?, name: (String) -> String): String? {
         for (d in back) {

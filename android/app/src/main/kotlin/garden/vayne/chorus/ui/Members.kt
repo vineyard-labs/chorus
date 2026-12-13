@@ -143,7 +143,6 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
     // a group filter whose group has gone falls back to everyone
     if (filter != ALL && filter != FRONTING && filter != ARCHIVED && model.group(filter) == null) filter = ALL
     val archived = filter == ARCHIVED
-    val counts = remember(model.members, model.current, model.duals, account) { MemberDirectory.counts(model, account) }
     val fronting = remember(model.current) { MemberDirectory.frontingIds(model) }
     // the front layer's own name for the pill ("Steering"), for those in front only
     val layers = remember(model.current, model.namedFronts, model.frontIntervals) {
@@ -161,8 +160,10 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
         .thenBy { it.second.shownName.lowercase(java.util.Locale.ROOT) }.thenBy { it.second.id }).map { it.second }
     // folders only for the plain list of everyone active; searches, filters and the flat view are one list
     val foldered = !view.flat && searched == null && filter == ALL
-    // one of each dual shows, with "⇄" to the others (IDENTITY §5.4.1); a search and Select show everyone
-    val rows = if (selecting) filtered else model.listed(filtered)
+    // one of each dual shows, with "⇄" to the others (IDENTITY §5.4.1); a search and Select show and count everyone
+    val everyone = selecting || searched != null
+    val rows = MemberDirectory.shown(model, filtered, selecting)
+    val counts = remember(model.members, model.current, model.duals, account, everyone) { MemberDirectory.counts(model, account, everyone) }
     val sections = if (foldered) MemberListPrefs.sections(rows, settings.folders, settings.folderOf)
         .filter { s -> s.folder != null || s.members.isNotEmpty() || settings.folders.isEmpty() }
         else listOf(garden.vayne.chorus.data.MemberSection(null, searched ?: MemberOrdering.ordered(rows)))
@@ -196,7 +197,7 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
                         CountChip("All", counts.all, filter == ALL) { filter = ALL }
                         if (counts.fronting > 0 || filter == FRONTING) CountChip("Fronting", counts.fronting, filter == FRONTING) { filter = if (filter == FRONTING) ALL else FRONTING }
                         if (counts.archived > 0 || archived) CountChip("Archived", counts.archived, archived) { filter = if (archived) ALL else ARCHIVED }
-                        model.group(filter)?.let { g -> CountChip(g.name, model.listed(filtered).size, true) { filter = ALL } }
+                        model.group(filter)?.let { g -> CountChip(g.name, MemberDirectory.shown(model, filtered, everyone).size, true) { filter = ALL } }
                     }
                     BarIcon(R.drawable.ic_sliders, "How the list looks", p.ink2) { viewing = true }
                 }
@@ -280,7 +281,7 @@ fun Members(chorus: Chorus, model: Model, onJournal: (String?, String?) -> Unit,
 
     if (viewing) MembersViewDrawer(chorus, model, onError = { error = it }, onNewFolder = { newFolderFor = emptyList() },
         onSelect = if (foldered) ({ viewing = false; selecting = true; picked = emptyList() }) else null,
-        onReorder = if (counts.all > 1) ({ viewing = false; reordering = true }) else null,
+        onReorder = if (MemberOrdering.eligible(model.members, account, false).size > 1) ({ viewing = false; reordering = true }) else null,
         onRemap = { viewing = false; remapping = true },
         onImport = { viewing = false; importing = true }) { viewing = false }
     if (remapping) RemapSheet(chorus, model) { remapping = false }

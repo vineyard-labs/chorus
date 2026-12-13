@@ -12,6 +12,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import garden.vayne.chorus.data.shownCurrent
 import garden.vayne.chorus.data.Chorus
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.listed
@@ -63,7 +64,7 @@ internal fun MoreScreen(chorus: Chorus, model: Model, bar: List<String>, unread:
     }
     val reader = if (person) model.members.firstOrNull { it.isSelf } else Reply.speaker(model)
     val owner = (if (person) reader?.shownName else model.systemName?.takeIf { it.isNotBlank() }) ?: model.accountHandle?.let { "@$it" }
-    val front = model.current.filter { it.subjectType == "member" && it.level == "front" }.mapNotNull { model.member(it.subjectId)?.shownName }
+    val front = model.shownCurrent.filter { it.subjectType == "member" && it.level == "front" }.mapNotNull { model.member(it.subjectId)?.shownName }
     Column(Modifier.fillMaxSize().background(p.bg)) {
         Row(Modifier.fillMaxWidth().background(p.surface).heightIn(min = 56.dp).padding(start = 16.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
