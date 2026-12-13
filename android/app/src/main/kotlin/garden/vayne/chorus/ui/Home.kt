@@ -62,6 +62,10 @@ import garden.vayne.chorus.data.Front
 import garden.vayne.chorus.data.FrontScene
 import garden.vayne.chorus.data.FrontingDisplay
 import garden.vayne.chorus.data.FrontingDisplay.Preset
+import garden.vayne.chorus.data.Member
+import garden.vayne.chorus.data.frontSwaps
+import garden.vayne.chorus.data.onFront
+import garden.vayne.chorus.data.shownCurrent
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.NamedFront
 import garden.vayne.chorus.data.Placement
@@ -167,7 +171,7 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
     val frontId = selectedFront?.takeIf { id -> fronts.any { it.id == id } } ?: named?.bodyId?.takeIf { it.isNotEmpty() } ?: accountId
     val front = fronts.firstOrNull { it.id == frontId }
     val entries = if (named != null) named.entries(frontId) else model.current
-    val scene = FrontScene.build(model, frontId, entries, accountId)
+    val scene = FrontScene.shown(model, frontId, entries, accountId)
     val view = display.front(frontId)
     val since = rememberSince(chorus, model, frontId)
     val statuses = rememberStatusLines(chorus, model)
@@ -212,6 +216,8 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
 
     fun open(e: Entry) { model.subject(e.subjectType, e.subjectId)?.let { placing = it } }
     fun options(e: Entry) { model.subject(e.subjectType, e.subjectId)?.let { rowMenu = it } }
+    // one of each dual shows, with "⇄" to whoever else is on it (IDENTITY §5.4.1); a change starts from everyone who is
+    val swap: @Composable (Entry) -> Unit = { e -> FrontSwap(model, frontId, entries, e) { x -> open(x) } }
     fun lineFor(e: Entry): String? {
         val status = if (view.preset != Preset.Simple && e.subjectType == "member") statuses[e.subjectId] else null
         if (status != null) return status
@@ -228,7 +234,7 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
                     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("Fronting", color = p.ink, fontSize = 20.sp, fontWeight = FontWeight.Bold, lineHeight = 26.sp)
-                            val total = fronts.firstOrNull()?.let { if (named != null) named.entries(named.bodyId.ifEmpty { accountId }).size else model.current.size } ?: 0
+                            val total = fronts.firstOrNull()?.let { if (named != null) named.bodyId.ifEmpty { accountId }.let { b -> model.onFront(b, named.entries(b)).size } else model.shownCurrent.size } ?: 0
                             Text(listOfNotNull(model.systemName?.takeIf { it.isNotBlank() },
                                 if (view.preset == Preset.Simple) "simple view" else "$total here now").joinToString(" · "),
                                 color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp)
@@ -244,7 +250,7 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
                         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         tabs.forEach { f ->
                             val on = f.id == frontId
-                            val count = if (named != null) named.entries(f.id).size else model.current.size
+                            val count = if (named != null) model.onFront(f.id, named.entries(f.id)).size else model.shownCurrent.size
                             Row(Modifier.clip(RoundedCornerShape(18.dp)).background(if (on) p.accentSoft else p.surface2)
                                 .then(if (on) Modifier.border(1.dp, p.accent, RoundedCornerShape(18.dp)) else Modifier)
                                 .clickable(role = Role.Tab) { selectedFront = f.id }
@@ -294,7 +300,7 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
                 val sizeMotion = if (rememberChorusMotion()) ChorusMotion.settle<androidx.compose.ui.unit.IntSize>() else androidx.compose.animation.core.snap()
                 Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp).animateContentSize(sizeMotion), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (view.preset == Preset.Simple) {
-                        SimpleCard(model, scene, frontSince, ::lineFor, ::took, ::open, ::options, time)
+                        SimpleCard(model, scene, frontSince, ::lineFor, ::took, ::open, ::options, time, swap)
                         if (!display.hintDismissed) Row(Modifier.fillMaxWidth().background(p.surface2, RoundedCornerShape(16.dp)).padding(12.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Glyph(R.drawable.ic_layers, p.accent, 18.dp)
@@ -326,9 +332,9 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
                         note?.let { Text(it, color = p.ink2, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(horizontal = 4.dp)) }
                         val showEmpty = !view.hideEmpty || view.preset == Preset.Complete
                         val rings = scene.nested.filterIndexed { i, l -> i == 0 || showEmpty || l.entries.isNotEmpty() }
-                        if (rings.isNotEmpty()) Containment(model, rings, rings.lastIndex, ::lineFor, ::took, ::open, ::options) { layer -> switcher = layer }
+                        if (rings.isNotEmpty()) Containment(model, rings, rings.lastIndex, ::lineFor, ::took, ::open, ::options, swap) { layer -> switcher = layer }
                         scene.separate.filter { showEmpty || it.entries.isNotEmpty() }.forEach { l ->
-                            SeparateRow(model, l, l.id in expanded, ::open) { expanded = if (l.id in expanded) expanded - l.id else expanded + l.id }
+                            SeparateRow(model, l, l.id in expanded, ::open, swap) { expanded = if (l.id in expanded) expanded - l.id else expanded + l.id }
                         }
                         if (scene.unlisted.isNotEmpty()) Text("Other: " + scene.unlisted.mapNotNull { model.subject(it.subjectType, it.subjectId)?.name }.joinToString(", "),
                             color = p.ink2, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 4.dp))
@@ -390,7 +396,7 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Containment(model: Model, rings: List<SceneLayer>, i: Int, line: (Entry) -> String?, took: (Entry) -> String?,
-    open: (Entry) -> Unit, options: (Entry) -> Unit, onAdd: (String) -> Unit) {
+    open: (Entry) -> Unit, options: (Entry) -> Unit, swap: @Composable (Entry) -> Unit, onAdd: (String) -> Unit) {
     val p = LocalChorusPalette.current
     val l = rings[i]
     val ink = layerInk(l.style, parseHex(l.color), p)
@@ -415,6 +421,7 @@ private fun Containment(model: Model, rings: List<SceneLayer>, i: Int, line: (En
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                             Text(s.name, color = p.ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             line(e)?.let { Text(it, color = p.ink3, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            swap(e)
                         }
                         took(e)?.let { Text(it, color = p.ink3, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
                         Box(Modifier.size(32.dp).clip(CircleShape).clickable(role = Role.Button) { options(e) }, contentAlignment = Alignment.Center) { Glyph(R.drawable.ic_more_vert, p.ink3, 18.dp, "${s.name} options") }
@@ -426,7 +433,7 @@ private fun Containment(model: Model, rings: List<SceneLayer>, i: Int, line: (En
     }
     LayerBox(ink, (16 + 2 * i).dp) {
         Column(Modifier.padding(bottom = 10.dp)) {
-            Containment(model, rings, i - 1, line, took, open, options, onAdd)
+            Containment(model, rings, i - 1, line, took, open, options, swap, onAdd)
             Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Column {
@@ -437,6 +444,7 @@ private fun Containment(model: Model, rings: List<SceneLayer>, i: Int, line: (En
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     l.entries.forEach { e -> model.subject(e.subjectType, e.subjectId)?.let { s ->
                         FaceChip(s, took(e), faint = l.style == FrontingDisplay.Style.Faint || l.style == FrontingDisplay.Style.Plain) { open(e) }
+                        swap(e)
                     } }
                 }
                 AddButton(l.name, ink.label) { onAdd(l.id) }
@@ -468,7 +476,7 @@ fun FaceChip(s: Subject, time: String?, faint: Boolean = false, tag: (@Composabl
 /** A layer the system lists separately, inside the front card ("Messy (3) · Hammond, Gertie…"). */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SeparateRow(model: Model, l: SceneLayer, open: Boolean, onOpen: (Entry) -> Unit, onToggle: () -> Unit) {
+private fun SeparateRow(model: Model, l: SceneLayer, open: Boolean, onOpen: (Entry) -> Unit, swap: @Composable (Entry) -> Unit, onToggle: () -> Unit) {
     val p = LocalChorusPalette.current
     val faces = l.entries.mapNotNull { model.subject(it.subjectType, it.subjectId) }
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.line)) {
@@ -488,7 +496,7 @@ private fun SeparateRow(model: Model, l: SceneLayer, open: Boolean, onOpen: (Ent
         }
         if (open) FlowRow(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            l.entries.forEach { e -> model.subject(e.subjectType, e.subjectId)?.let { s -> FaceChip(s, null) { onOpen(e) } } }
+            l.entries.forEach { e -> model.subject(e.subjectType, e.subjectId)?.let { s -> FaceChip(s, null) { onOpen(e) }; swap(e) } }
         }
     }
 }
@@ -498,7 +506,7 @@ private fun SeparateRow(model: Model, l: SceneLayer, open: Boolean, onOpen: (Ent
 private fun OtherFrontRow(model: Model, f: NamedFront, accountId: String, onClick: () -> Unit) {
     val p = LocalChorusPalette.current
     val named = model.namedFronts ?: return
-    val entries = named.entries(f.id)
+    val entries = model.onFront(f.id, named.entries(f.id)) // one of each dual
     val layers = FrontScene.layers(model)
     val resolved = named.resolved[f.id]
     val faces = entries.mapNotNull { model.subject(it.subjectType, it.subjectId) }
@@ -534,7 +542,7 @@ private fun OtherFrontRow(model: Model, f: NamedFront, accountId: String, onClic
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SimpleCard(model: Model, scene: FrontScene, since: Long?, line: (Entry) -> String?, took: (Entry) -> String?,
-    open: (Entry) -> Unit, options: (Entry) -> Unit, time: DateFormat) {
+    open: (Entry) -> Unit, options: (Entry) -> Unit, time: DateFormat, swap: @Composable (Entry) -> Unit) {
     val p = LocalChorusPalette.current
     var more by remember { mutableStateOf(false) }
     val inner = scene.innermost
@@ -557,6 +565,7 @@ private fun SimpleCard(model: Model, scene: FrontScene, since: Long?, line: (Ent
                 Column(Modifier.weight(1f)) {
                     Text(s.name, color = p.ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                     line(e)?.let { Text(it, color = p.ink3, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    swap(e)
                 }
                 took(e)?.let { Text(it, color = p.ink3, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
                 Box(Modifier.size(32.dp).clip(CircleShape).clickable(role = Role.Button) { options(e) }, contentAlignment = Alignment.Center) { Glyph(R.drawable.ic_more_vert, p.ink3, 18.dp, "${s.name} options") }
@@ -575,8 +584,21 @@ private fun SimpleCard(model: Model, scene: FrontScene, since: Long?, line: (Ent
             if (more) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 rest.forEach { (e, l) -> model.subject(e.subjectType, e.subjectId)?.let { s ->
                     FaceChip(s, took(e), tag = { LayerTag(l.name, layerInk(l.style, parseHex(l.color), p)) }) { open(e) }
+                    swap(e)
                 } }
             }
         }
     }
+}
+
+/** "⇄" beside someone on a front: whoever else of their dual is on it, by their layer; a name opens their place. */
+@Composable
+internal fun FrontSwap(model: Model, frontId: String, entries: List<Entry>, e: Entry, open: (Entry) -> Unit) {
+    if (e.subjectType != "member" || model.duals == null) return
+    val others = model.frontSwaps(frontId, e.subjectId)
+    if (others.isEmpty()) return
+    val layers = FrontScene.layers(model)
+    fun at(m: Member) = entries.firstOrNull { it.subjectType == "member" && it.subjectId == m.id }
+    DualSwap(model.subject(e.subjectType, e.subjectId)?.name ?: "Someone", others,
+        sub = { m -> at(m)?.let { x -> layers.firstOrNull { it.id == x.level }?.name } }) { m -> at(m)?.let(open) }
 }
