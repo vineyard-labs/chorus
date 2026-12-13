@@ -8,6 +8,9 @@
 param([switch]$Debug)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+if (-not $env:CARGO_TARGET_DIR -and (Test-Path 'F:\DunBuild\chorus-target')) {
+    $env:CARGO_TARGET_DIR = 'F:\DunBuild\chorus-target'
+}
 $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
 
 function Find-Ndk {

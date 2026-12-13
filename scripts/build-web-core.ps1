@@ -7,6 +7,9 @@
 param([switch]$Debug)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+if (-not $env:CARGO_TARGET_DIR -and (Test-Path 'F:\DunBuild\chorus-target')) {
+    $env:CARGO_TARGET_DIR = 'F:\DunBuild\chorus-target'
+}
 # @(...) keeps it an array: a bare `if` would unwrap to a string, which splats as characters
 $cargoArgs = @(if (-not $Debug) { '--profile'; 'wasm' })
 $dir = if ($Debug) { 'debug' } else { 'wasm' }  # the size-optimised profile (Cargo.toml)

@@ -22,3 +22,7 @@ __pycache__/
 /.impeccable/review/
 /web/e2e/results/
 hs_err_pid*.log
+
+# Local untracked deploy/review leftovers (ignored so `verify.py --changed` stays accurate)
+/chorus/
+/gemini_review/

@@ -134,29 +134,66 @@ def cargo_test(profile, extra):
 
 
 def listed_tests(profile):
-    """The test names cargo would run, so both test lists are checked against the real names."""
+    """The test names cargo would run and their owning `(package, target_flags)`, so both test
+    lists are checked against the real names and `--perf` can launch one binary per test."""
     cmd = ['cargo', 'test', '--workspace', '--profile', profile, '--', '--list']
     print(f'\n▶ {" ".join(cmd)}  (checking TIMING_TESTS, LOAD_SENSITIVE_TESTS)', flush=True)
     started = time.monotonic()
-    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace')
+    r = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')
     TIMES.append((time.monotonic() - started, ' '.join(cmd)))
     if r.returncode != 0:
-        print(r.stdout[-6000:], r.stderr[-4000:], file=sys.stderr)
+        print(r.stdout[-6000:], file=sys.stderr)
         print(f'\n✗ failed: {" ".join(cmd)}', file=sys.stderr)
         timings()
         sys.exit(r.returncode)
-    names = set()
-    for line in r.stdout.splitlines():
+    return parse_listed_tests(r.stdout)
+
+
+def parse_listed_tests(output):
+    """Parse combined stdout+stderr of `cargo test --workspace -- --list` into `{test_name: (pkg, target_flags) | None}`."""
+    import re
+    targets = {}
+    current_pkg = None
+    current_target = None
+    running_re = re.compile(r'^\s*Running\s+(?:unittests\s+)?(\S+)\s+\((.+)\)\s*$')
+    for line in output.splitlines():
+        if line.lstrip().startswith('Doc-tests '):
+            current_target = None
+            continue
+        m = running_re.match(line)
+        if m:
+            rel = m.group(1).replace('\\', '/')
+            exe = os.path.basename(m.group(2))
+            stem = exe[:-4] if exe.endswith('.exe') else exe
+            crate_ident = re.sub(r'-[0-9a-f]{16}$', '', stem)
+            if rel == 'src/lib.rs':
+                current_pkg = crate_ident.replace('_', '-')
+                current_target = ('--lib',)
+            elif rel == 'src/main.rs':
+                pkg = current_pkg or crate_ident.replace('_', '-')
+                current_pkg = pkg
+                current_target = ('--bin', crate_ident.replace('_', '-'))
+            elif rel.startswith('tests/'):
+                sub = rel[len('tests/'):]
+                test_name = sub[:-len('/main.rs')] if sub.endswith('/main.rs') else os.path.splitext(sub)[0]
+                current_target = ('--test', test_name) if current_pkg else None
+            elif current_pkg:
+                bin_name = os.path.splitext(os.path.basename(rel))[0]
+                current_target = ('--bin', bin_name)
+            else:
+                current_target = None
+            continue
         name, _, kind = line.partition(': ')
         if kind.strip() in ('test', 'bench') and name.strip():
-            names.add(name.strip())
-    return names
+            targets[name.strip()] = (current_pkg, current_target) if (current_pkg and current_target) else None
+    return targets
 
 
 def timing_tests(profile):
-    """Fails on a stale or ambiguous TIMING_TESTS or LOAD_SENSITIVE_TESTS entry; returns the names to
-    skip or to run (the budget tests first, then the load-sensitive ones)."""
-    names = listed_tests(profile)
+    """Fails on a stale or ambiguous TIMING_TESTS or LOAD_SENSITIVE_TESTS entry; returns
+    `[(full_name, (pkg, target_flags) | None)]` in list order."""
+    listed = listed_tests(profile)
+    names = set(listed)
     hits, stale = {}, []
     for entry in (*TIMING_TESTS, *LOAD_SENSITIVE_TESTS):
         found = sorted(n for n in names if entry in n)
@@ -172,7 +209,15 @@ def timing_tests(profile):
             print(f'\n✗ {list_of(entry)} matches more than one test: {entry} -> {found}; make it unique', file=sys.stderr)
         timings()
         sys.exit(1)
-    return [f for e in (*TIMING_TESTS, *LOAD_SENSITIVE_TESTS) for f in hits[e]]
+    return [(f, listed[f]) for e in (*TIMING_TESTS, *LOAD_SENSITIVE_TESTS) for f in hits[e]]
+
+
+def perf_test_cmd(profile, name, target):
+    """Command to run one budget/load test alone in its owning binary when known."""
+    if target:
+        pkg, flags = target
+        return ['cargo', 'test', '-p', pkg, *flags, '--profile', profile, '--', '--exact', '--nocapture', name]
+    return cargo_test(profile, ['--exact', '--nocapture', name])
 
 
 def list_of(entry):
@@ -274,10 +319,6 @@ def main():
     if 'rust' in stages:
         run(['cargo', 'fmt', '--all', '--check'])
         run(['cargo', 'clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'])
-        # core's default feature set must build and pass on its own: a workspace-wide `cargo test`
-        # unifies features across members, so a module that only exists behind `seal` can be
-        # missing from the default target and nothing notices (F3 A3)
-        run(['cargo', 'test', '-p', 'chorus-core', '--lib'])
         if quick:
             profile, env = 'dev', {'CHORUS_SIM_SEEDS': '50', 'PROPTEST_CASES': '64'}
         elif '--release' in sys.argv:
@@ -286,16 +327,27 @@ def main():
             # optimised: the convergence simulator and proptests are CPU-heavy, and speed budgets
             # only hold in optimised builds. Without release's link-time work (Cargo.toml, D-118).
             profile, env = 'gate', None
+        timing = timing_tests(profile)
         if perf:
             # only the budget and load-sensitive tests, each alone and in series (merges, deploys)
-            for name in timing_tests(profile):
-                run(cargo_test(profile, ['--nocapture', name]), env=env)
+            for name, target in timing:
+                run(perf_test_cmd(profile, name, target), env=env)
         else:
+            # core's default feature set must build and pass on its own: a workspace-wide `cargo test`
+            # unifies features across members, so a module that only exists behind `seal` can be
+            # missing from the default target and nothing notices (F3 A3)
+            core_skip = [a for name, target in timing if target == ('chorus-core', ('--lib',)) for a in ('--skip', name)]
+            run(['cargo', 'test', '-p', 'chorus-core', '--lib', '--profile', profile, '--', *core_skip], env=env)
             # both lists are skipped: they fail for another checkout's compile, not the commit
-            skip = [a for name in timing_tests(profile) for a in ('--skip', name)]
+            skip = [a for name, _ in timing for a in ('--skip', name)]
             run(cargo_test(profile, skip), env=env)
     if 'wasm' in stages:
         run(['cargo', 'build', '-p', 'chorus-wasm', '--target', 'wasm32-unknown-unknown', '--profile', 'wasm'])
+        if shutil.which('wasm-bindgen'):
+            target_dir = os.environ.get('CARGO_TARGET_DIR') or os.path.join(ROOT, 'target')
+            wasm_file = os.path.join(target_dir, 'wasm32-unknown-unknown', 'wasm', 'chorus_wasm.wasm')
+            pkg_dir = os.path.join(ROOT, 'web', 'src', 'lib', 'core', 'pkg')
+            run(['wasm-bindgen', wasm_file, '--out-dir', pkg_dir, '--target', 'web'])
 
     web = os.path.join(ROOT, 'web')
     if 'web' not in stages:
@@ -318,7 +370,7 @@ def main():
             env['JAVA_HOME'] = jbr
         if os.name == 'nt' and os.path.isdir(r'F:\DunBuild\gradle'):
             env['GRADLE_USER_HOME'] = r'F:\DunBuild\gradle'
-        gradle_args = [gradlew, 'lint', 'testDebugUnitTest', '--console=plain']
+        gradle_args = [gradlew, ':app:lintDebug', 'testDebugUnitTest', '--console=plain']
         if '--offline' in sys.argv:
             gradle_args.append('--offline')
         run(gradle_args, cwd=os.path.join(ROOT, 'android'), env=env)
