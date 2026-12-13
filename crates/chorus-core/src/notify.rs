@@ -396,6 +396,22 @@ impl Seen {
             Seen::Subject { level, .. } | Seen::Someone { level } => level,
         }
     }
+
+    /// Is this named entry `e`, in the same layer? Who is primary doesn't matter.
+    fn is_at(&self, e: &crate::front_system::Presence) -> bool {
+        matches!(self, Seen::Subject { subject_type, subject_id, level, .. }
+            if *subject_type == e.subject_type && *subject_id == e.subject_id && *level == e.layer_id)
+    }
+
+    /// The same someone in the same layer, primary or not.
+    pub fn same_place(&self, other: &Seen) -> bool {
+        id_of(self) == id_of(other)
+            && self.level() == other.level()
+            && match (self, other) {
+                (Seen::Subject { subject_type: a, .. }, Seen::Subject { subject_type: b, .. }) => a == b,
+                _ => true,
+            }
+    }
 }
 
 /// Everything about the followed account the view needs.
@@ -408,13 +424,28 @@ pub struct Audience<'a> {
 }
 
 impl Audience<'_> {
-    fn member_visible(&self, id: &str) -> bool {
-        match self.policies.get(id).map(|p| &p.announce) {
+    /// The announcement rules that actually apply to this follower. Edits to another
+    /// bucket in the announce list need not disturb this follower's waiting switches.
+    pub fn member_rules(&self, id: &str) -> MemberRules {
+        let policy = self.policies.get(id);
+        let visible = match policy.map(|p| &p.announce) {
             None | Some(Announce::Everyone) => true,
             Some(Announce::Nobody) => false,
             Some(Announce::Buckets(b)) => b.iter().any(|x| self.follower_buckets.contains(x)),
+        };
+        MemberRules {
+            visible,
+            leaving: policy.is_none_or(|p| p.announce_leaving || p.announce == Announce::Everyone),
+            extra: policy.and_then(|p| p.extra_delay_range),
         }
     }
+}
+
+#[derive(Serialize)]
+pub struct MemberRules {
+    pub visible: bool,
+    pub leaving: bool,
+    pub extra: Option<DelayRange>,
 }
 
 /// What a follower may know is in front (the reveal, independent of their own prefs).
@@ -443,7 +474,7 @@ pub fn view_layers(front: &[crate::front_system::Presence], a: &Audience) -> Vec
         if !c.allows_layer(&e.layer_id) {
             continue;
         }
-        let visible = e.subject_type != SubjectType::Member || a.member_visible(&e.subject_id);
+        let visible = e.subject_type != SubjectType::Member || a.member_rules(&e.subject_id).visible;
         if visible {
             out.push(Seen::Subject {
                 subject_type: e.subject_type,
@@ -460,6 +491,66 @@ pub fn view_layers(front: &[crate::front_system::Presence], a: &Audience) -> Vec
     }
     crate::sort::ord(&mut out);
     out
+}
+
+/// D-531: a waiting view as the rules are now. It only takes away: an entry goes, or a name
+/// becomes "someone"; nobody comes in and no name comes back.
+pub fn narrow<'a>(planned: impl IntoIterator<Item = &'a Seen>, a: &Audience) -> Vec<Seen> {
+    let c = a.ceiling;
+    let mut out: Vec<Seen> = Vec::new();
+    if !c.switch_notifications && !c.share_current_front {
+        return out;
+    }
+    for e in planned.into_iter().filter(|e| c.allows_layer(e.level())) {
+        let named = match e {
+            Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => a.member_rules(subject_id).visible,
+            Seen::Subject { .. } => true,
+            Seen::Someone { .. } => false,
+        };
+        if named {
+            out.push(e.clone());
+        } else if c.hidden_subjects == HiddenSubjects::Someone {
+            out.push(Seen::Someone { level: e.level().into() });
+        }
+    }
+    crate::sort::ord(&mut out);
+    out.dedup();
+    out
+}
+
+/// D-531: the view to plan after a change: whoever of `known` (who the follower was to have last)
+/// is still in `front`, whatever the rules say of them today ([`narrow`] does that when it is
+/// shown), and `placed`, whom this very change may bring in, as the rules allow now. An unnamed
+/// someone stays while anyone else unnamed is in that layer.
+pub fn plan(
+    known: &[Seen],
+    placed: &[crate::front_system::Presence],
+    front: &[crate::front_system::Presence],
+    a: &Audience,
+) -> Vec<Seen> {
+    let mut view: Vec<Seen> = front
+        .iter()
+        .filter(|e| known.iter().any(|k| k.is_at(e)))
+        .map(|e| Seen::Subject {
+            subject_type: e.subject_type,
+            subject_id: e.subject_id.clone(),
+            level: e.layer_id.clone(),
+            is_primary: e.is_primary,
+        })
+        .collect();
+    let new: Vec<_> = placed.iter().filter(|e| !view.iter().any(|v| v.is_at(e))).cloned().collect();
+    view.extend(view_layers(&new, a));
+    for k in known.iter().filter(|k| matches!(k, Seen::Someone { .. })) {
+        let unnamed = |e: &crate::front_system::Presence| {
+            e.subject_type == SubjectType::Member && e.layer_id == k.level() && !view.iter().any(|v| v.is_at(e))
+        };
+        if front.iter().any(unnamed) {
+            view.push(k.clone());
+        }
+    }
+    crate::sort::ord(&mut view);
+    view.dedup();
+    view
 }
 
 /// §7.1 (D-267): one front as a follower sees it, layer by layer, stored beside the flat list. Each
@@ -500,7 +591,7 @@ pub fn view_layered(pool: &[crate::front_system::Presence], layer_order: &[Strin
         // §7.1: a layer appears only with at least one entry, so the layer is created when an entry
         // is pushed — never before the visibility test (an `omit` layer whose every member is hidden
         // must not surface as an empty SeenLayer).
-        let visible = e.subject_type != SubjectType::Member || a.member_visible(&e.subject_id);
+        let visible = e.subject_type != SubjectType::Member || a.member_rules(&e.subject_id).visible;
         if visible {
             let entries = by_layer.entry(e.layer_id.as_str()).or_default();
             // One entry per subject per layer (§10.1 invariant 14).
@@ -595,9 +686,7 @@ pub fn diff(
         .iter()
         .filter(|s| !has.contains(&key(s)) && leaving_ok && wanted(s, prefs, groups))
         .filter(|s| match s {
-            Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => {
-                a.policies.get(subject_id).is_none_or(|p| p.announce_leaving || p.announce == Announce::Everyone)
-            }
+            Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => a.member_rules(subject_id).leaving,
             _ => true,
         })
         .cloned()
@@ -955,6 +1044,66 @@ mod tests {
         let off = Ceiling { switch_notifications: false, share_current_front: false, ..Ceiling::default() };
         let a = Audience { ceiling: &off, follower_buckets: &buckets, policies: &policies };
         assert!(view(&[e("kai", Level::Front)], &a).is_empty());
+    }
+
+    #[test]
+    fn pending_views_only_lose_detail() {
+        use crate::front_system::Presence;
+        use SubjectType::{Group, Member, State};
+        let ceiling =
+            Ceiling { hidden_subjects: HiddenSubjects::Someone, layers: vec!["custom".into()], ..Ceiling::default() };
+        let policies =
+            BTreeMap::from([("hidden".into(), MemberPolicy { announce: Announce::Nobody, ..Default::default() })]);
+        let a = Audience { ceiling: &ceiling, follower_buckets: &BTreeSet::new(), policies: &policies };
+        let person = |kind, id: &str, layer: &str| Presence {
+            subject_type: kind,
+            subject_id: id.into(),
+            layer_id: layer.into(),
+            is_primary: false,
+        };
+        let named = |e: &Presence| Seen::Subject {
+            subject_type: e.subject_type,
+            subject_id: e.subject_id.clone(),
+            level: e.layer_id.clone(),
+            is_primary: e.is_primary,
+        };
+        let kai = person(Member, "kai", "front");
+        let june = person(Member, "june", "front");
+        let hidden = person(Member, "hidden", "front");
+        let someone = Seen::Someone { level: "front".into() };
+        for (old, front, expected) in [
+            (vec![], vec![june.clone()], vec![]),
+            (vec![named(&kai)], vec![kai.clone(), june.clone()], vec![named(&kai)]),
+            (vec![named(&kai)], vec![kai.clone(), hidden.clone()], vec![named(&kai)]),
+            (vec![named(&hidden)], vec![hidden.clone()], vec![someone.clone()]),
+            (vec![someone.clone()], vec![kai.clone(), june, hidden], vec![someone]),
+            (vec![named(&kai)], vec![person(Member, "kai", "custom")], vec![]),
+            (
+                vec![named(&kai)],
+                vec![Presence { is_primary: true, ..kai.clone() }],
+                vec![named(&Presence { is_primary: true, ..kai.clone() })],
+            ),
+        ] {
+            assert_eq!(narrow(&plan(&old, &[], &front, &a), &a), expected);
+        }
+        for kind in [Member, Group, State] {
+            let e = person(kind, "kai", "custom");
+            assert_eq!(plan(&[named(&e)], &[], std::slice::from_ref(&e), &a), [named(&e)]);
+            assert!(plan(&[], &[], std::slice::from_ref(&e), &a).is_empty());
+            // who the op itself put there comes in, alone
+            let front = [e.clone(), person(Member, "other", "custom")];
+            assert_eq!(plan(&[], std::slice::from_ref(&e), &front, &a), [named(&e)]);
+        }
+        let (kai, june) = (person(Member, "kai", "front"), person(Member, "june", "front"));
+        let someone = Seen::Someone { level: "front".into() };
+        let planned = [named(&kai), someone.clone()];
+        assert_eq!(plan(&planned, &[], std::slice::from_ref(&kai), &a), [named(&kai)]);
+        assert_eq!(plan(&planned, &[], std::slice::from_ref(&june), &a), [someone]);
+        // a switch names June: "someone" was her, and goes
+        assert_eq!(plan(&planned, std::slice::from_ref(&june), std::slice::from_ref(&june), &a), [named(&june)]);
+        // hidden while planned: kept in the plan, not in what is shown
+        let hidden = person(Member, "hidden", "front");
+        assert_eq!(plan(&[named(&hidden)], &[], std::slice::from_ref(&hidden), &a), [named(&hidden)]);
     }
 
     #[test]

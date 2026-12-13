@@ -551,6 +551,18 @@ export async function blockBlob(hash: string, code: string, message: string, at:
   });
 }
 
+/** A writable welcome releases the whole account queue before any network request. */
+export async function releaseUpgradedBlobs(account: string, fence: Fence): Promise<void> {
+  await write(['blob_uploads'], fence, async (tx) => {
+    const store = tx.objectStore('blob_uploads');
+    for (const upload of (await store.getAll()) as BlobUpload[]) {
+      if (upload.account_id !== account || upload.blocked?.code !== 'upgrade_required') continue;
+      delete upload.blocked;
+      await store.put(upload);
+    }
+  });
+}
+
 /** Clear that refusal: the next flush tries this upload again (the person's Retry). */
 export async function retryBlob(hash: string, fence: Fence): Promise<void> {
   await write(['blob_uploads'], fence, async (tx) => {

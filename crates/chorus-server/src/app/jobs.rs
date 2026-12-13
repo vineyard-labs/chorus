@@ -65,6 +65,7 @@ fn run_notifier(state: AppState) {
     drop(state);
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut started = false;
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
@@ -93,12 +94,19 @@ fn run_notifier(state: AppState) {
                             tracing::error!(error = %e, "upload expiry failed");
                         }
                     }
+                    // nothing is revealed before this pass has succeeded (D-531)
+                    if !started {
+                        crate::notifier::on_start(&conn, now)?;
+                    }
                     crate::notifier::process_due(&conn, now).map(|p| p.pushes)
                 })
                 .await
                 .and_then(|r| r)
             {
-                Ok(pushes) => pushes,
+                Ok(pushes) => {
+                    started = true;
+                    pushes
+                }
                 Err(e) => {
                     tracing::error!(error=%e,"notifier failed");
                     continue;

@@ -112,6 +112,23 @@ describe('nothing begun before a wipe is written after it (r12 finding 2)', () =
     expect(idb.read('kv', 'setting:keep_everything')).toBeUndefined();
   });
 
+  it('releases only upgrade refusals in the welcomed device and account transaction', async () => {
+    const { idb } = await seededBrowser();
+    const { persist } = await modulesOf('A', idb, async () => ({}));
+    await persist.loadHead();
+    const fence = persist.onBehalf('upload', { account: device.account_id, device: device.device_id });
+    for (const [hash, code] of [['photo', 'upgrade_required'], ['thumb', 'upgrade_required'], ['big', 'quota']]) {
+      await persist.queueBlob({ hash, mime: 'image/png', blob: new Blob(['x']), account_id: device.account_id,
+        blocked: { code, message: 'refused', at: 1 } }, fence);
+    }
+    const wrong = persist.onBehalf('upload', { account: device.account_id, device: 'other' });
+    await expect(persist.releaseUpgradedBlobs(device.account_id, wrong)).rejects.toThrow();
+    expect(await persist.blockedBlobs()).toHaveLength(3);
+    await persist.releaseUpgradedBlobs(device.account_id, fence);
+    expect((await persist.blockedBlobs()).map(row => row.hash)).toEqual(['big']);
+    expect(await persist.pendingBlobs()).toHaveLength(3);
+  });
+
   it('writes for the copy a tab opened still land', async () => {
     const { idb } = await seededBrowser();
     const a = await modulesOf('A', idb, async (path) => {
