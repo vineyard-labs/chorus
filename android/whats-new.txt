@@ -1,5 +1,5 @@
 # What's new in the next Android build: up to three short lines, shown in the update drawer (F10.5).
 # Rewrite them for each deploy; lines starting with # are skipped.
-Record a remap, for everyone or a few members, with a preview before anything changes
-Old messages, posts and switches can read as who someone is now, with who wrote them kept
-A status beside each name, and friends see a waiting switch only as your sharing allows then
+Add a dual from a member's Relationships: alternates who share one place
+Lists and the front card show one of them, marked with ⇄; history shows who it really was
+End a dual when it's over; it stays under Ended and can be brought back
