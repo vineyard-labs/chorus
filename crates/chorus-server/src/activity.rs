@@ -172,16 +172,10 @@ pub(crate) fn kind_wanted(conn: &Connection, account: &str, kind: &str) -> anyho
     Ok(pref(conn, account, "notify_chat")?.and_then(|v| v.get(kind).and_then(Value::as_bool)).unwrap_or(true))
 }
 
-/// Per-member rule for the account's own chat (`pref` key `notify_member:<id>`: `{"mentions":
-/// rule, "dms": rule}` with rule `always` · `fronting` · `never`). Mentions default to `always`,
-/// member DMs to `fronting` (§7).
-fn member_rule(conn: &Connection, account: &str, member: &str, which: &str) -> anyhow::Result<String> {
-    let set = pref(conn, account, &format!("notify_member:{member}"))?;
-    Ok(match set.as_ref().and_then(|v| v.get(which)).and_then(Value::as_str) {
-        Some(r @ ("always" | "fronting" | "never")) => r.to_string(),
-        _ if which == "dms" => "fronting".into(),
-        _ => "always".into(),
-    })
+/// Per-member rule for the account's own chat (`notify_member:<id>` with §4.4 lineage ancestor
+/// fallback, delegated to `access::identity::member_notify_rule`, D-443).
+fn member_rule(conn: &Connection, account: &str, member: &str, which: &str, at: i64) -> anyhow::Result<String> {
+    crate::access::identity::member_notify_rule(conn, account, member, which, at)
 }
 
 /// `chorus_core::mentions` lookups over the projections, for a message in `channel`.
@@ -212,19 +206,24 @@ impl chorus_core::mentions::Directory for Directory<'_> {
         let subgroups = list("SELECT id FROM member_group WHERE effective_parent_id = ?1 AND deleted_at IS NULL");
         Some((account, members, subgroups))
     }
-    /// D-085: a configured account's `@front` is the `mentions` pool of the channel's front.
+    /// D-085: a configured account's `@front` is the `mentions` pool of the channel's front,
+    /// read through lineage (`Current` at `t`, IDENTITY §4.4).
     fn fronting_at(&self, account: &str, t: i64) -> Vec<String> {
-        if let Ok(Some(members)) = crate::fronts::purpose_members(self.conn, account, self.channel, "mentions", t) {
-            return members;
-        }
-        self.conn
-            .prepare_cached(
-                "SELECT subject_id FROM front_interval WHERE account_id = ?1 AND subject_type = 'member'
-                 AND level IN ('front', 'cocon') AND start_at <= ?2 AND (end_at IS NULL OR end_at > ?2)
-                 ORDER BY position",
-            )
-            .and_then(|mut st| st.query_map(params![account, t], |r| r.get(0))?.collect::<Result<Vec<String>, _>>())
-            .unwrap_or_default()
+        let raw = if let Ok(Some(members)) =
+            crate::fronts::purpose_members(self.conn, account, self.channel, "mentions", t)
+        {
+            members
+        } else {
+            self.conn
+                .prepare_cached(
+                    "SELECT subject_id FROM front_interval WHERE account_id = ?1 AND subject_type = 'member'
+                     AND level IN ('front', 'cocon') AND start_at <= ?2 AND (end_at IS NULL OR end_at > ?2)
+                     ORDER BY position",
+                )
+                .and_then(|mut st| st.query_map(params![account, t], |r| r.get(0))?.collect::<Result<Vec<String>, _>>())
+                .unwrap_or_default()
+        };
+        crate::access::identity::resolve_current(self.conn, account, &raw, t).unwrap_or(raw)
     }
 }
 
@@ -241,16 +240,19 @@ fn mentioned(
 }
 
 /// Who a `fronting` chat rule counts at `at`: a configured account's `chat_alerts` pool for the
-/// channel's front (D-085), else the members fronting or co-conscious right now.
+/// channel's front (D-085), else the members fronting or co-conscious right now, read through
+/// lineage (`Current` at `at`, IDENTITY §4.4).
 fn fronting(conn: &Connection, account: &str, channel: &str, at: i64) -> anyhow::Result<Vec<String>> {
-    if let Some(members) = crate::fronts::purpose_members(conn, account, channel, "chat_alerts", at)? {
-        return Ok(members);
-    }
-    let mut st = conn.prepare_cached(
-        "SELECT subject_id FROM front_interval WHERE account_id = ?1 AND subject_type = 'member'
-         AND end_at IS NULL AND level IN ('front', 'cocon')",
-    )?;
-    Ok(st.query_map([account], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    let raw = if let Some(members) = crate::fronts::purpose_members(conn, account, channel, "chat_alerts", at)? {
+        members
+    } else {
+        let mut st = conn.prepare_cached(
+            "SELECT subject_id FROM front_interval WHERE account_id = ?1 AND subject_type = 'member'
+             AND end_at IS NULL AND level IN ('front', 'cocon')",
+        )?;
+        st.query_map([account], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?
+    };
+    crate::access::identity::resolve_current(conn, account, &raw, at)
 }
 
 /// Why the author's own account should hear about a message in its internal space, if at all.
@@ -266,14 +268,21 @@ fn own_kind(
     if level == "none" {
         return Ok(None);
     }
-    let authors: Vec<&str> =
-        p.get("authors").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let raw_authors: Vec<String> = p
+        .get("authors")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let authors = crate::access::identity::resolve_current(conn, account, &raw_authors, at)?;
     let front = fronting(conn, account, channel_id, at)?;
     let wants = |m: &str, which: &str| -> anyhow::Result<bool> {
-        if authors.contains(&m) {
+        if authors.iter().any(|a| a == m) {
             return Ok(false);
         }
-        Ok(match member_rule(conn, account, m, which)?.as_str() {
+        Ok(match member_rule(conn, account, m, which, at)?.as_str() {
             "always" => true,
             "fronting" => front.iter().any(|f| f == m),
             _ => false,
@@ -281,21 +290,24 @@ fn own_kind(
     };
     let mut kind = None;
     // its own members the message mentions: by name, through a group, or as `@front` (who was
-    // fronting when it was written), each under that member's rule
-    for m in mentioned(conn, p, account, at, channel_id) {
+    // fronting when it was written), each read through lineage (`Current`) under that member's rule
+    'mentions: for m in mentioned(conn, p, account, at, channel_id) {
         if m.account == account
             && let Some(member) = &m.member
-            && wants(member, "mentions")?
         {
-            kind = Some("mention");
-            break;
+            for heir in crate::access::identity::resolve_current(conn, account, std::slice::from_ref(member), at)? {
+                if wants(&heir, "mentions")? {
+                    kind = Some("mention");
+                    break 'mentions;
+                }
+            }
         }
     }
     if kind.is_none()
         && let Some(members) = member_dm
     {
-        for m in &members {
-            if wants(m, "dms")? {
+        for heir in crate::access::identity::resolve_current(conn, account, &members, at)? {
+            if wants(&heir, "dms")? {
                 kind = Some("member_dm");
                 break;
             }
@@ -378,9 +390,16 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         }
     }
     // a mention of one of their members, a group of theirs, their `@front` or the account
-    // itself; only accounts that may view the channel (`others`) are asked
+    // itself; only accounts that may view the channel (`others`) are asked. An `ended` member
+    // stops pinging (§4.4).
     for m in mentioned(conn, p, author, o.time(), channel_id) {
         if others.contains(&m.account) {
+            if let Some(member) = &m.member
+                && crate::access::identity::resolve_current(conn, &m.account, std::slice::from_ref(member), o.time())?
+                    .is_empty()
+            {
+                continue;
+            }
             why.insert(m.account, "mention");
         }
     }
@@ -425,7 +444,7 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
                 let front = fronting(conn, a, channel_id, o.time())?;
                 let mut wanted = false;
                 for m in kept.as_slice() {
-                    wanted |= match member_rule(conn, a, m, "dms")?.as_str() {
+                    wanted |= match member_rule(conn, a, m, "dms", o.time())?.as_str() {
                         "always" => true,
                         "fronting" => front.iter().any(|f| f == m),
                         _ => false,
@@ -495,13 +514,22 @@ fn poll_nudge(conn: &Connection, o: &Op, author: &str, now: i64) -> anyhow::Resu
         "SELECT EXISTS(SELECT 1 FROM poll_vote WHERE poll_id = ?1 AND account_id = ?2 AND member_id = ?3
            AND json_array_length(choices) > 0)",
     )?;
+    let raw_ids: Vec<String> = o
+        .payload
+        .get("member_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let members = crate::access::identity::resolve_current(conn, author, &raw_ids, now)?;
     let mut names = Vec::new();
-    for member in o.payload.get("member_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
-    {
+    for member in &members {
         if kept.as_ref().is_some_and(|kept| !kept.as_slice().iter().any(|m| m == member)) {
             continue;
         }
-        let rings = match member_rule(conn, author, member, "mentions")?.as_str() {
+        let rings = match member_rule(conn, author, member, "mentions", now)?.as_str() {
             "always" => true,
             "fronting" => front.iter().any(|f| f == member),
             _ => false,
@@ -1060,18 +1088,27 @@ fn queue(
         if pref(conn, &recipient, "notify_chat")?.and_then(|v| v.get("reply_as_mentioned").and_then(Value::as_bool))
             == Some(true)
         {
-            let written_by =
-                |m: &str| p.get("authors").and_then(Value::as_array).is_some_and(|a| a.iter().any(|x| x == m));
-            for e in p.get("entities").and_then(Value::as_array).into_iter().flatten() {
+            let raw_authors: Vec<String> = p
+                .get("authors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            let resolved_authors = crate::access::identity::resolve_current(conn, &recipient, &raw_authors, now)?;
+            'reply_as: for e in p.get("entities").and_then(Value::as_array).into_iter().flatten() {
                 if e.get("type").and_then(Value::as_str) == Some("mention")
                     && e.get("target_type").and_then(Value::as_str) == Some("member")
                     && let Some(m) = e.get("target_id").and_then(Value::as_str)
-                    && !written_by(m)
                     && account_of_member(conn, m)?.as_deref() == Some(recipient.as_str())
-                    && policy.speakers.allows(Some(m))
                 {
-                    payload["reply_as"] = json!(m);
-                    break;
+                    for heir in crate::access::identity::resolve_current(conn, &recipient, &[m.to_string()], now)? {
+                        if !resolved_authors.contains(&heir) && policy.speakers.allows(Some(&heir)) {
+                            payload["reply_as"] = json!(heir);
+                            break 'reply_as;
+                        }
+                    }
                 }
             }
         }
@@ -1137,15 +1174,24 @@ fn refresh_poll_nudge(
         "SELECT EXISTS(SELECT 1 FROM poll_vote WHERE poll_id = ?1 AND account_id = ?2 AND member_id = ?3
            AND json_array_length(choices) > 0)",
     )?;
+    let raw_ids: Vec<String> = op
+        .payload
+        .get("member_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let members = crate::access::identity::resolve_current(conn, recipient, &raw_ids, now)?;
     let mut names = Vec::new();
-    for member in op.payload.get("member_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
-    {
+    for member in &members {
         if let Some(kept) = kept
             && !kept.iter().any(|m| m == member)
         {
             continue;
         }
-        let rings = match member_rule(conn, recipient, member, "mentions")?.as_str() {
+        let rings = match member_rule(conn, recipient, member, "mentions", now)?.as_str() {
             "always" => true,
             "fronting" => front.iter().any(|f| f == member),
             _ => false,
@@ -1245,7 +1291,7 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
                         let front = fronting(conn, &recipient, &channel, now)?;
                         let mut wanted = false;
                         for m in kept.as_slice() {
-                            wanted |= match member_rule(conn, &recipient, m, "dms")?.as_str() {
+                            wanted |= match member_rule(conn, &recipient, m, "dms", now)?.as_str() {
                                 "always" => true,
                                 "fronting" => front.iter().any(|f| f == m),
                                 _ => false,

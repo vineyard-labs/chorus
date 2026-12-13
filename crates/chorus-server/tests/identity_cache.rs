@@ -459,7 +459,7 @@ fn identity_cache_equals_cold_resolve_after_every_op() {
 
     // ── hits inside ingest::accept ──────────────────────────────────────────
     compare(&w, &accounts, "warm for the fan-out");
-    let at = common::identity::NOW + 64_000_000;
+    let at = LIVE;
     let loads = chorus_server::access::identity::loads_on_this_thread();
     chorus_server::access::identity::reset_cache_stats();
     let id = w.id();

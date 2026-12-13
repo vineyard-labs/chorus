@@ -217,41 +217,215 @@ pub struct ChatReader {
     at: i64,
     /// The account's `chat_exclude:` channels, read once (one range read of `pref`).
     excluded: Option<std::collections::HashSet<String>>,
+    /// Whether this account has any projected remap row (indexed EXISTS lookup, cached once).
+    has_remaps: Option<bool>,
     resolved: Option<(Loaded, chorus_core::identity::Resolution)>,
 }
 
 impl ChatReader {
     pub fn new(account: &str, at: i64) -> Self {
-        Self { account: account.to_string(), at, excluded: None, resolved: None }
+        Self { account: account.to_string(), at, excluded: None, has_remaps: None, resolved: None }
     }
 
-    /// Stage 4 for `channel`, whose `Root` walk the caller already has (`hops`). `None` when no
-    /// `chat_exclude:` row of the account lies on the chain: then stage 4 reads nothing an
-    /// exclusion changes, and the caller's own rules (liveness, and D-098's kept chats from the
-    /// recorded front in `read::CurrentView`) stand. Otherwise `Some(visible)`, after at most one load
-    /// and resolve per reader, so search pays the resolve only for an excluded chat (SPEC §9).
-    pub fn visible(
-        &mut self,
-        conn: &Connection,
-        channel: &str,
-        hops: &[crate::access::chain::ChainStep],
-    ) -> anyhow::Result<Option<bool>> {
-        if !exclusion_on_chain(conn, &self.account, hops, &mut self.excluded)? {
-            return Ok(None);
+    pub(crate) fn has_remaps(&mut self, conn: &Connection) -> anyhow::Result<bool> {
+        if let Some(has) = self.has_remaps {
+            return Ok(has);
         }
-        self.resolved_visible(conn, channel).map(Some)
+        let has = crate::remap::has_any(conn, &self.account)?;
+        self.has_remaps = Some(has);
+        Ok(has)
     }
 
-    fn resolved_visible(&mut self, conn: &Connection, channel: &str) -> anyhow::Result<bool> {
+    fn ensure_resolved(&mut self, conn: &Connection) -> anyhow::Result<&(Loaded, chorus_core::identity::Resolution)> {
         if self.resolved.is_none() {
             let loaded = load(conn, &self.account, self.at)?;
             let moment = chorus_core::identity::Moment { at: self.at, presence: &loaded.presence, reader: None };
             let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
             self.resolved = Some((loaded, resolution));
         }
-        let (loaded, resolution) = self.resolved.as_ref().expect("resolved above");
+        Ok(self.resolved.as_ref().expect("resolved above"))
+    }
+
+    /// Stage 4 for `channel`, whose `Root` walk the caller already has (`hops`). `None` when no
+    /// `chat_exclude:` row of the account lies on the chain and the account has no remaps: then
+    /// stage 4 reads nothing an exclusion or remap changes, and the caller's own rules (liveness,
+    /// and D-098's kept chats from the recorded front in `read::CurrentView`) stand. Otherwise
+    /// `Some(visible)`, after at most one load and resolve per reader (SPEC §9).
+    pub fn visible(
+        &mut self,
+        conn: &Connection,
+        channel: &str,
+        hops: &[crate::access::chain::ChainStep],
+    ) -> anyhow::Result<Option<bool>> {
+        if !exclusion_on_chain(conn, &self.account, hops, &mut self.excluded)? && !self.has_remaps(conn)? {
+            return Ok(None);
+        }
+        self.resolved_visible(conn, channel).map(Some)
+    }
+
+    fn resolved_visible(&mut self, conn: &Connection, channel: &str) -> anyhow::Result<bool> {
+        let (loaded, resolution) = self.ensure_resolved(conn)?;
         Ok(access::chat(&loaded.config, resolution.counted.value(), &loaded.chats, channel, None).visible)
     }
+
+    /// The reader's `(front, audience_front)` sets for `CurrentView`:
+    /// - Without remaps, calls `legacy_front` directly with zero resolver overhead.
+    /// - With remaps, resolves stages 1–3 at `self.at` so fronting members read through lineage
+    ///   (`Current`) and `audience_front` holds every stored own member id whose `access::audience`
+    ///   intersects `counted.here`, keeping Rust (`CurrentView::audience`) and SQL
+    ///   (`find_message_sql`) 100% equivalent to the core reference evaluator.
+    pub(crate) fn front_and_audience_front<E>(
+        &mut self,
+        conn: &Connection,
+        legacy_front: impl FnOnce() -> Result<std::collections::HashSet<String>, E>,
+    ) -> Result<(std::collections::HashSet<String>, std::collections::HashSet<String>), E>
+    where
+        E: From<anyhow::Error>,
+    {
+        if !self.has_remaps(conn)? {
+            let f = legacy_front()?;
+            return Ok((f.clone(), f));
+        }
+        let account = self.account.clone();
+        let (loaded, resolution) = self.ensure_resolved(conn)?;
+        let counted = resolution.counted.value();
+        let here: std::collections::HashSet<String> = counted.here.iter().map(|e| e.member.clone()).collect();
+        let front: std::collections::HashSet<String> = counted
+            .present
+            .get(&account)
+            .and_then(|purposes| purposes.get("access"))
+            .map(|pool| pool.iter().map(|e| e.member.clone()).collect())
+            .unwrap_or_else(|| here.clone());
+        let mut audience_front = std::collections::HashSet::new();
+        for id in loaded.config.members.keys() {
+            let ok = match access::audience(&loaded.config, counted, Some(std::slice::from_ref(id))) {
+                access::Readers::Any => true,
+                access::Readers::Only(readers) => readers.iter().any(|r| here.contains(r)),
+            };
+            if ok {
+                audience_front.insert(id.clone());
+            }
+        }
+        Ok((front, audience_front))
+    }
+
+    /// D-097/D-098 kept-chat rule for `CurrentView` (including archived REST channels): fast SQL
+    /// when the account has no remaps, core `access::kept_for` (lineage + containment) when it does.
+    pub(crate) fn kept_chat_rule(
+        &mut self,
+        conn: &Connection,
+        kind: &str,
+        space_kind: &str,
+        listed: &[String],
+        front: &std::collections::HashSet<String>,
+    ) -> anyhow::Result<bool> {
+        if !self.has_remaps(conn)? {
+            return Ok(kept_chat_rule(conn, &self.account, kind, space_kind, listed, front)?);
+        }
+        let (loaded, resolution) = self.ensure_resolved(conn)?;
+        let internal_private = space_kind == "internal" && (kind == "member_dm" || !listed.is_empty());
+        let has_own = listed.iter().any(|id| loaded.config.members.contains_key(id));
+        if !(internal_private || (space_kind == "dm" && has_own)) {
+            return Ok(true);
+        }
+        let kept = access::kept_for(&loaded.config, resolution.counted.value(), listed);
+        Ok(kept.iter().any(|m| front.contains(m)))
+    }
+}
+
+/// THE server choke point for resolving recorded member ids under `Reading::Current` at `at`
+/// (IDENTITY §4.4, D-443). Fast-paths accounts with no remaps without loading `Lineage`.
+pub fn resolve_current(conn: &Connection, account: &str, ids: &[String], at: i64) -> anyhow::Result<Vec<String>> {
+    if ids.is_empty() || !crate::remap::has_any(conn, account)? {
+        let mut out = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(id.as_str()) {
+                out.push(id.clone());
+            }
+        }
+        return Ok(out);
+    }
+    let lineage = crate::remap::load(conn, account)?;
+    Ok(chorus_core::identity::lineage::resolve_current(&lineage, ids, at))
+}
+
+/// THE server choke point for `notify_member:<id>` (IDENTITY §4.4, D-443): checks the heir's own
+/// rule for `which` (`"mentions"` | `"dms"`) first, then falls back through `lineage::ancestors`
+/// (most recent ancestor first), else defaults (`"dms" => "fronting"`, others `"always"`).
+pub fn member_notify_rule(
+    conn: &Connection,
+    account: &str,
+    member: &str,
+    which: &str,
+    at: i64,
+) -> anyhow::Result<String> {
+    let read_rule = |id: &str| -> anyhow::Result<Option<String>> {
+        let key = format!("notify_member:{id}");
+        let raw: Option<String> =
+            conn.prepare_cached(PREF_VALUE)?.query_row(params![account, key], |r| r.get(0)).optional()?;
+        let val = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        Ok(match val.as_ref().and_then(|v| v.get(which)).and_then(Value::as_str) {
+            Some(r @ ("always" | "fronting" | "never")) => Some(r.to_string()),
+            _ => None,
+        })
+    };
+    if let Some(rule) = read_rule(member)? {
+        return Ok(rule);
+    }
+    if crate::remap::has_any(conn, account)? {
+        let lineage = crate::remap::load(conn, account)?;
+        for anc in chorus_core::identity::lineage::ancestors(&lineage, member, at) {
+            if let Some(rule) = read_rule(&anc)? {
+                return Ok(rule);
+            }
+        }
+    }
+    Ok(if which == "dms" { "fronting".into() } else { "always".into() })
+}
+
+/// THE server choke point for `autoproxy:<channel>` sticky speakers (IDENTITY §4.4, D-443): reads
+/// `member` or `members` mode, resolves through `lineage::resolve_current` at `at`, and keeps live
+/// (non-deleted) members of `account`.
+pub fn sticky_speakers(conn: &Connection, account: &str, channel: &str, at: i64) -> anyhow::Result<Vec<String>> {
+    let key = format!("autoproxy:{channel}");
+    let raw: Option<String> =
+        conn.prepare_cached(PREF_VALUE)?.query_row(params![account, key], |r| r.get(0)).optional()?;
+    let Some(val) = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
+        return Ok(Vec::new());
+    };
+    let stored: Vec<String> = match val.get("mode").and_then(Value::as_str) {
+        Some("member") => val
+            .get("member")
+            .or_else(|| val.get("member_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default(),
+        Some("members") => val
+            .get("members")
+            .or_else(|| val.get("member_ids"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if stored.is_empty() {
+        return Ok(Vec::new());
+    }
+    let resolved = resolve_current(conn, account, &stored, at)?;
+    let mut live_st = conn.prepare_cached(LIVE_MEMBER)?;
+    let mut out = Vec::with_capacity(resolved.len());
+    for id in resolved {
+        if live_st.query_row(params![account, &id], |r| r.get::<_, bool>(0))? {
+            out.push(id);
+        }
+    }
+    Ok(out)
 }
 
 /// Stage 4 through a cold load and resolve.
@@ -1576,6 +1750,13 @@ const GROUP_MEMBERS: &str = "SELECT gm.group_id, gm.member_id FROM group_members
 
 const STATES: &str = "SELECT id, deleted_at IS NOT NULL FROM custom_state WHERE account_id = ?1 ORDER BY id";
 
+/// Keyed `(account_id, device_id, key)`: one account-wide pref value.
+const PREF_VALUE: &str = "SELECT value FROM pref WHERE account_id = ?1 AND device_id = '' AND key = ?2";
+
+/// Primary-key lookup on `member` (`member_account` / PK): whether `id` is a non-deleted member of `account`.
+const LIVE_MEMBER: &str =
+    "SELECT EXISTS(SELECT 1 FROM member WHERE id = ?2 AND account_id = ?1 AND deleted_at IS NULL)";
+
 /// Keyed `(account_id, device_id, key)`: one account's own preferences.
 const PREFS: &str = "SELECT key, value, hlc FROM pref WHERE account_id = ?1 AND device_id = '' ORDER BY key";
 
@@ -1715,6 +1896,8 @@ pub fn statements() -> Vec<(&'static str, String)> {
         ("group members", GROUP_MEMBERS.to_string()),
         ("states", STATES.to_string()),
         ("prefs", PREFS.to_string()),
+        ("pref value", PREF_VALUE.to_string()),
+        ("live member", LIVE_MEMBER.to_string()),
         ("excluded channels", EXCLUDED_CHANNELS.to_string()),
         ("space for policy", SPACE_FOR_POLICY.to_string()),
         ("identity row", IDENTITY_ROW.to_string()),

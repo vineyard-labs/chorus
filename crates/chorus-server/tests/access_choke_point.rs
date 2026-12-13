@@ -839,6 +839,64 @@ const RULES: &[Rule] = &[
         patterns: &[MatchKind::StringWord("remap_entry"), MatchKind::StringWord("remap_member")],
         allow: &[],
     },
+    // IDENTITY §4.4 (I3f, D-443): no server consumer outside `access::identity` may load remaps or
+    // call core lineage resolution directly; every server consumer asks `access::identity`.
+    Rule {
+        name: "server lineage resolution / remap::load / remap::has_any: only `access::identity` (D-443)",
+        fn_allow: &[],
+        patterns: &[
+            MatchKind::CodePath("remap::load"),
+            MatchKind::CodePath("remap::has_any"),
+            MatchKind::CodePath("lineage::resolve"),
+            MatchKind::CodePath("lineage::resolve_current"),
+            MatchKind::CodePath("lineage::ancestors"),
+        ],
+        allow: &[
+            AllowEntry {
+                file: "crates/chorus-server/src/access/identity.rs",
+                reason: "the server's one identity/lineage choke point (I3f)",
+            },
+            AllowEntry { file: "crates/chorus-core/src/identity/access.rs", reason: "core stage 4 lineage resolution" },
+            AllowEntry { file: "crates/chorus-core/src/identity/expand.rs", reason: "core stage 3 lineage resolution" },
+            AllowEntry { file: "crates/chorus-core/src/identity/remap.rs", reason: "core remap preview" },
+            AllowEntry {
+                file: "crates/chorus-core/src/speaker.rs",
+                reason: "core sticky/default speaker lineage resolution",
+            },
+            AllowEntry { file: "crates/chorus-core/src/api.rs", reason: "wasm/UniFFI JSON API bridge" },
+            AllowEntry {
+                file: "crates/chorus-core/src/access/reference/notify.rs",
+                reason: "reference evaluator notification lineage resolution",
+            },
+        ],
+    },
+    // IDENTITY §4.4 (I3f, D-443): `notify_member:<id>` is read in one place (`member_notify_rule`)
+    // so every caller inherits through `lineage::ancestors`.
+    Rule {
+        name: "notify_member: pref reads: only `access::identity::member_notify_rule` (D-443)",
+        fn_allow: &[FnAllow {
+            file: "crates/chorus-server/src/access/identity.rs",
+            func: "member_notify_rule",
+            reason: "the one reader of `notify_member:<id>` with §4.4 ancestor fallback",
+        }],
+        patterns: &[MatchKind::StringSubstr("notify_member:")],
+        allow: &[AllowEntry {
+            file: "crates/chorus-core/src/seal/classes.rs",
+            reason: "lists `notify_member:` as a plain-key prefix for sealing (not a rule read)",
+        }],
+    },
+    // IDENTITY §4.4 (I3f, D-443): `autoproxy:<channel>` sticky speakers are read in one place
+    // (`sticky_speakers`) so every caller inherits through `lineage::resolve_current`.
+    Rule {
+        name: "autoproxy: pref reads: only `access::identity::sticky_speakers` (D-443)",
+        fn_allow: &[FnAllow {
+            file: "crates/chorus-server/src/access/identity.rs",
+            func: "sticky_speakers",
+            reason: "the one reader of `autoproxy:<channel>` sticky speakers with §4.4 lineage",
+        }],
+        patterns: &[MatchKind::StringSubstr("autoproxy:")],
+        allow: &[],
+    },
 ];
 
 fn in_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
@@ -1235,6 +1293,16 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         (
             "crates/chorus-server/src/api_rogue_remap.rs",
             "fn heirs() -> &'static str { \"SELECT member_id FROM remap_member WHERE side = 'to'\" }",
+        ),
+        // I3f: server consumers re-deriving lineage, `notify_member:` or `autoproxy:` outside `access::identity`
+        ("crates/chorus-server/src/api_rogue_lineage.rs", "fn f(c: &C, a: &str) { let _ = crate::remap::load(c, a); }"),
+        (
+            "crates/chorus-server/src/activity.rs",
+            "fn rogue_notify_pref(m: &str) -> String { format!(\"notify_member:{m}\") }",
+        ),
+        (
+            "crates/chorus-server/src/messages.rs",
+            "fn rogue_sticky_pref(ch: &str) -> String { format!(\"autoproxy:{ch}\") }",
         ),
         (
             "crates/chorus-server/src/remap.rs",

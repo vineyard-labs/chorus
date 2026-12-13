@@ -178,7 +178,7 @@ impl crate::access::read::CurrentView<'_> {
             Some("members") => v
                 .as_ref()
                 .and_then(|v| v["member_ids"].as_array())
-                .is_some_and(|ids| ids.iter().filter_map(Value::as_str).any(|id| self.front.contains(id))),
+                .is_some_and(|ids| ids.iter().filter_map(Value::as_str).any(|id| self.audience_front.contains(id))),
             _ => false,
         };
         self.audiences.insert(raw.to_string(), (public, own));

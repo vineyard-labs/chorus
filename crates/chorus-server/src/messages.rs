@@ -287,31 +287,37 @@ fn member_id(conn: &Connection, account: &str, who: &str) -> Result<String, Data
     }
 }
 
-/// Who speaks by default: the primary fronter, else the first fronting member, else the one
-/// member of a person account. A configured account (D-080) uses the authorship pool of the
-/// channel's selected front instead of the legacy Body tables.
-fn default_author(conn: &Connection, account: &str, channel: &str) -> Result<String, DataError> {
+/// Who speaks by default: first the channel's sticky speakers (`autoproxy:<channel>`, read
+/// through lineage, IDENTITY §4.4), else the primary fronter, else the first fronting member
+/// (each read through lineage), else the one member of a person account. A configured account
+/// (D-080) uses the authorship pool of the channel's selected front instead of the legacy Body tables.
+fn default_authors(conn: &Connection, account: &str, channel: &str, now: i64) -> Result<Vec<String>, DataError> {
+    let sticky = crate::access::identity::sticky_speakers(conn, account, channel, now)?;
+    if !sticky.is_empty() {
+        return Ok(sticky);
+    }
     let current = crate::fronts::current(conn, account)?;
     let configured = current.is_some();
-    let fronting: Option<String> = if let Some(current) = current {
+    let raw_fronting: Vec<String> = if let Some(current) = current {
         let front = crate::fronts::channel_front(conn, account, channel)?;
         let pool = match current.resolved.get(&front).filter(|f| !f.deleted) {
             Some(f) => crate::fronts::owned_presence(conn, account, &f.authorship)?,
             None => Vec::new(),
         };
-        let members: Vec<_> = pool.iter().filter(|p| p.subject_type == SubjectType::Member).collect();
-        members.iter().find(|p| p.is_primary).or(members.first()).map(|p| p.subject_id.clone())
+        let mut members: Vec<_> = pool.iter().filter(|p| p.subject_type == SubjectType::Member).collect();
+        members.sort_by_key(|p| !p.is_primary);
+        members.into_iter().map(|p| p.subject_id.clone()).collect()
     } else {
-        conn.query_row(
+        conn.prepare_cached(
             "SELECT subject_id FROM front_interval WHERE account_id=?1 AND subject_type='member' AND end_at IS NULL
-               AND level='front' ORDER BY is_primary DESC, position LIMIT 1",
-            [account],
-            |r| r.get(0),
-        )
-        .optional()?
+               AND level='front' ORDER BY is_primary DESC, position",
+        )?
+        .query_map([account], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?
     };
-    if let Some(m) = fronting {
-        return Ok(m);
+    let resolved_fronting = crate::access::identity::resolve_current(conn, account, &raw_fronting, now)?;
+    if let Some(id) = resolved_fronting.into_iter().next() {
+        return Ok(vec![id]);
     }
     let own: Vec<String> = conn
         .prepare(
@@ -321,7 +327,7 @@ fn default_author(conn: &Connection, account: &str, channel: &str) -> Result<Str
         .query_map(params![account, configured], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     match own.as_slice() {
-        [one] => Ok(one.clone()),
+        [one] => Ok(vec![one.clone()]),
         _ => Err(DataError::Bad("nobody is fronting; say who writes it with authors".into())),
     }
 }
@@ -362,7 +368,7 @@ pub fn send(
     // D-098: a chat kept to members none of whom front is not there for this reader. Saying why
     // (400, "kept to some of your members") would name it, and a send-as a listed member used to
     // write into it: both are a 404 with nothing written.
-    if !kept_chat_visible(conn, p, channel)? {
+    if !crate::access::read::CurrentView::new_at(conn, p, now)?.kept_chat_visible(channel)? {
         return Ok(None);
     }
     let (text, entities) = match input.format.as_deref().unwrap_or("markup") {
@@ -385,7 +391,7 @@ pub fn send(
         Some(list) if !list.is_empty() => {
             list.iter().map(|a| member_id(conn, &p.account_id, a)).collect::<Result<Vec<_>, _>>()?
         }
-        _ => vec![default_author(conn, &p.account_id, channel)?],
+        _ => default_authors(conn, &p.account_id, channel, now)?,
     };
     let mut payload = json!({"channel_id": channel, "authors": authors, "text": text, "entities": entities});
     if let Some(r) = &input.reply_to {
@@ -433,6 +439,10 @@ mod tests {
         .unwrap();
         o.seq = Some(crate::oplog::insert(conn, &o, false, false).unwrap());
         crate::fronts::after_op(conn, &o).unwrap();
+    }
+
+    fn default_author(conn: &Connection, account: &str, channel: &str) -> Result<String, DataError> {
+        default_authors(conn, account, channel, T as i64).map(|mut v| v.remove(0))
     }
 
     #[test]
