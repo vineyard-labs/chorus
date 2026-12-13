@@ -98,6 +98,26 @@ object DualEdit {
         d.rows.map { op(w, "relationship.delete", it.id, JSONObject()) } +
             back.flatMap { b -> b.rows.map { op(w, "relationship.set", it.id, JSONObject().put("until_at", d.until ?: JSONObject.NULL)) } }
 
+    /** "Remove this dual?" as it was when it opened (web: DualRemove.svelte): [target] and the duals it
+     * took the place of, held as they were then, so a change synced meanwhile never swaps what is
+     * offered or what a tick means. Remove checks the held rows against the latest ones and is refused
+     * when any it would write to changed. */
+    class Removal private constructor(val target: Dual, val offered: List<Dual>, private val left: Set<String>) {
+        fun ticked(d: Dual): Boolean = key(d) !in left
+        fun tick(d: Dual, on: Boolean): Removal = Removal(target, offered, if (on) left - key(d) else left + key(d))
+        /** The ones that come back with it. */
+        val back: List<Dual> get() = offered.filter(::ticked)
+        fun problem(latest: Duals?, name: (String) -> String): String? =
+            changedSince(latest, listOf(target) + back) ?: blockedBy(latest, back, target.until, target, name)
+        fun ops(w: Writer): List<DualOp> = remove(w, target, back)
+
+        companion object {
+            /** Everything offered is ticked at first. */
+            fun open(duals: Duals?, target: Dual): Removal = Removal(target, duals?.before(target).orEmpty(), emptySet())
+            private fun key(d: Dual) = d.rows.map { it.id }.sorted().joinToString(",")
+        }
+    }
+
     /** Why these duals can't be written to, asked of the latest rows right before any write: one of
      * them changed or went, or one of [members] is now in a dual that is not among them. */
     fun changedSince(latest: Duals?, on: List<Dual>, members: List<String> = emptyList()): String? =

@@ -278,7 +278,7 @@ class DualsTest {
         val d = apply(r, ops)!!
         assertEquals(Triple(0, 6, listOf(DEC1)), Triple(d.live.size, list(d).size, d.past(ember).map { it.until }))
         assertEquals(listOf(wren to day0), d.past(ember).single().who.map { it.end.id to it.since })
-        val back = apply(r, DualEdit.revive(writer(true), d.past(ember).single().dual), NOW + 10)!!
+        val back = apply(r, DualEdit.revive(writer(true), d.past(ember).single().dual!!), NOW + 10)!!
         assertEquals(1 to 0, back.live.size to back.ended.size)
     }
 
@@ -287,7 +287,7 @@ class DualsTest {
         val all = latest(r)!!
         val d = apply(r, all.live.flatMap { DualEdit.end(writer(true), it, DEC1) })!!
         assertEquals(listOf(listOf(rowId(1), rowId(2)), listOf(rowId(3))), d.ended.map { e -> e.rows.map { it.id } })
-        val back = apply(r, DualEdit.revive(writer(true), d.past(wren).single().dual), NOW + 10)!!
+        val back = apply(r, DualEdit.revive(writer(true), d.past(wren).single().dual!!), NOW + 10)!!
         assertEquals(listOf("Wren", "Ember", "Ash"), named(back.live.single().members))
     }
 
@@ -310,8 +310,8 @@ class DualsTest {
         val d = m.duals!!
         val past = d.past(wren).single()
         assertFalse(past.wentOn)
-        assertEquals("Ember already has a dual with Kai. End that one first.", DualEdit.blockedBy(d, listOf(past.dual), null, null, ::nameOf))
-        assertNull(DualEdit.blockedBy(d, listOf(past.dual), DEC1 + DAY, null, ::nameOf)) // until the other began, it fits
+        assertEquals("Ember already has a dual with Kai. End that one first.", DualEdit.blockedBy(d, listOf(past.dual!!), null, null, ::nameOf))
+        assertNull(DualEdit.blockedBy(d, listOf(past.dual!!), DEC1 + DAY, null, ::nameOf)) // until the other began, it fits
     }
 
     @Test fun everyStoredEndIsKeptAndOneThatReadsAsAnotherRests() {
@@ -443,6 +443,99 @@ class DualsTest {
         val ended = bind(rows(DEC1 + DAY))
         assertEquals(listOf(ember to day0, ash to DEC1), ended.past(wren).single().who.map { it.end.id to it.since })
         assertEquals(listOf(wren to DEC1, ember to DEC1), ended.past(ash).single().who.map { it.end.id to it.since })
+    }
+
+    // ── round 3 and 4 (web 93612a88, 26dd6dfc) ──
+
+    private fun dated(d: Duals, id: String) = d.past(id).map { p -> Triple(p.until, p.who.map { nameOf(it.end.id) to it.since }, p.dual?.rows?.map { it.id }) }
+    private fun row(n: Int, ends: List<String>, since: Long, until: Long? = null, supersedes: Int? = null) = dualRow(n, ends) {
+        put("since_at", since); until?.let { put("until_at", it) }; supersedes?.let { put("supersedes", rowId(it)) }
+    }
+
+    @Test fun consolidatingCombinedRowsKeepsTheirContinuousStartAndAnEarlierSeparateIntervalStaysSeparate() {
+        val d8 = DEC1 + 7 * DAY; val d10 = DEC1 + 9 * DAY; val d12 = DEC1 + 11 * DAY
+        val base = listOf(row(10, listOf(ash, kai), day0, day0 + 2 * DAY), row(1, listOf(wren, ember), DEC1, d8),
+            row(2, listOf(wren, ember, ash), d8, d10, supersedes = 1), row(3, listOf(wren, ember, kai), d8, d10, supersedes = 1))
+        // the combined rows ended directly, with an older separate interval for Ash and Kai
+        assertEquals(listOf(d10 to listOf("Wren" to d8, "Ember" to d8, "Kai" to d8), day0 + 2 * DAY to listOf("Kai" to day0)),
+            dated(bind(base), ash).map { it.first to it.second })
+        // made one on Dec 10 with Kit: Ash and Kai still since Dec 8, Kit since Dec 10
+        val made = bind(base + row(4, listOf(wren, ember, ash, kai, kit), d10, supersedes = 2))
+        assertEquals(listOf("Wren" to d8, "Ember" to d8, "Kai" to d8, "Kit" to d10), made.with(made.of(ash)[0], ash).map { nameOf(it.end.id) to it.since })
+        // ended on Dec 12: the same dates, and the older interval
+        assertEquals(listOf(d12 to listOf("Wren" to d8, "Ember" to d8, "Kai" to d8, "Kit" to d10), day0 + 2 * DAY to listOf("Kai" to day0)),
+            dated(bind(base + row(4, listOf(wren, ember, ash, kai, kit), d10, d12, supersedes = 2)), ash).map { it.first to it.second })
+    }
+
+    @Test fun whenTheLaterDualEndsAnEarlierTakenOutEntryCanBeActedOnAgain() {
+        val d8 = DEC1 + 7 * DAY; val d10 = DEC1 + 9 * DAY; val d12 = DEC1 + 11 * DAY
+        val start = listOf(row(1, listOf(wren, ember), DEC1, d8), row(2, listOf(wren, ember, kai), d8, d10, supersedes = 1))
+        val ended = bind(start + row(3, listOf(wren, ember), d10, d12, supersedes = 2))
+        assertEquals(listOf(d10 to false), ended.past(kai).map { it.until to it.wentOn })
+        assertEquals(listOf(Triple(d12, listOf("Ember"), false), Triple(d10, listOf("Kai"), false)),
+            ended.past(wren).map { p -> Triple(p.until, p.who.map { nameOf(it.end.id) }, p.wentOn) })
+        // a live dual that goes on from the one that ended: still nothing to bring back
+        val going = bind(start + row(3, listOf(wren, ember), d10, d12 - DAY, supersedes = 2) + row(4, listOf(wren, ember, ash), d12 - DAY, supersedes = 3))
+        assertEquals(listOf(d10 to true), going.past(kai).map { it.until to it.wentOn })
+        // the profile: ended up to now, so Kai's entry has its button again
+        assertEquals(listOf(false), bind(start + row(3, listOf(wren, ember), d10, NOW, supersedes = 2)).past(kai).map { it.wentOn })
+    }
+
+    @Test fun endedKeepsJoinedPairHistoryWhenCombinedRowsEndSeparatelyAndActsOnlyOnItsOwnRows() {
+        val d2 = DEC1 + DAY; val d4 = DEC1 + 3 * DAY; val d5 = DEC1 + 4 * DAY; val d8 = DEC1 + 7 * DAY; val d10 = DEC1 + 9 * DAY; val d12 = DEC1 + 11 * DAY
+        // three rows recorded apart: Wren/Ember Dec 1-5, Wren/Kai Dec 2-10, Ember/Kai Dec 4-8
+        val staggered = bind(listOf(row(1, listOf(wren, ember), DEC1, d5), row(2, listOf(wren, kai), d2, d10), row(3, listOf(ember, kai), d4, d8)))
+        assertEquals(listOf(Triple(d10, listOf("Kai" to d2), listOf(rowId(2))), Triple(d8, listOf("Ember" to DEC1), null)), dated(staggered, wren))
+        assertEquals(listOf(Triple(d8, listOf("Wren" to DEC1, "Kai" to d2), listOf(rowId(3)))), dated(staggered, ember))
+        assertEquals(listOf(Triple(d10, listOf("Wren" to d2), listOf(rowId(2))), Triple(d8, listOf("Ember" to d2), listOf(rowId(3)))), dated(staggered, kai))
+        // Wren/Ember/Ash (ended Dec 10) and Wren/Ember/Kai (ended Dec 12): Ash and Kai, Dec 8-10, on both pages,
+        // while each entry acts only on its own ended row
+        val forked = bind(listOf(row(1, listOf(wren, ember), DEC1, d8), row(2, listOf(wren, ember, ash), d8, d10, supersedes = 1),
+            row(3, listOf(wren, ember, kai), d8, d12, supersedes = 1)))
+        assertEquals(listOf(Triple(d10, listOf("Wren" to d8, "Ember" to d8, "Kai" to d8), listOf(rowId(2)))), dated(forked, ash))
+        assertEquals(listOf(Triple(d12, listOf("Wren" to d8, "Ember" to d8), listOf(rowId(3))), Triple(d10, listOf("Ash" to d8), null)), dated(forked, kai))
+        assertEquals(listOf(Triple(d12, listOf("Ember" to DEC1, "Kai" to d8), listOf(rowId(3))), Triple(d10, listOf("Ash" to d8), listOf(rowId(2)))), dated(forked, wren))
+        assertEquals(listOf("relationship.delete" to rowId(3)), DualEdit.remove(writer(true), staggered.past(ember)[0].dual!!).map { it.kind to it.entity })
+        assertEquals(listOf("relationship.set" to rowId(2)), DualEdit.revive(writer(true), forked.past(ash)[0].dual!!).map { it.kind to it.entity })
+        // the other branch still going on: the ended one keeps Ash and Kai's interval
+        val live = bind(listOf(row(1, listOf(wren, ember), DEC1, d8), row(2, listOf(wren, ember, ash), d8, d10, supersedes = 1),
+            row(3, listOf(wren, ember, kai), d8, supersedes = 1)))
+        assertEquals(listOf(Triple(d10, listOf("Wren" to d8, "Ember" to d8, "Kai" to d8), listOf(rowId(2)))), dated(live, ash))
+        assertEquals(listOf(Triple(d10, listOf("Ash" to d8), null)), dated(live, kai))
+    }
+
+    @Test fun removeHoldsWhatItOfferedWhenTheRowsChangeElsewhereWhileItIsOpen() {
+        val t = NOW - 5 * DAY
+        fun start() = replica(typeOps() + row(1, listOf(wren, ember), day0, t) + row(2, listOf(wren, ember, ash), t, supersedes = 1))
+        fun synced(r: CoreReplica, since: Long?) = apply(r, listOf(DualOp(rowId(700 + (since?.let { 1 } ?: 0)), "relationship.set", rowId(1),
+            JSONObject().put("ends", ends(listOf(ember, wren))).apply { since?.let { put("since_at", it) } })), NOW - 1)
+        // unticked: a synced edit to that dual neither ticks it again nor brings it back
+        val r = start()
+        val seen = latest(r)!!
+        var removal = DualEdit.Removal.open(seen, seen.of(wren).single())
+        assertEquals(listOf(listOf(rowId(1))), removal.offered.map { d -> d.rows.map { it.id } })
+        removal = removal.tick(removal.offered[0], false)
+        val now = synced(r, null)
+        assertEquals(listOf(wren, ember), removal.offered[0].ends.map { it.id }) // as it was when it opened
+        assertFalse(removal.ticked(removal.offered[0]))
+        assertNull(removal.problem(now, ::nameOf))
+        assertEquals(listOf("relationship.delete" to rowId(2)), removal.ops(writer(true)).map { it.kind to it.entity })
+        // ticked: the dual it would bring back changed elsewhere, so nothing is written
+        val r2 = start()
+        val seen2 = latest(r2)!!
+        val ticked = DualEdit.Removal.open(seen2, seen2.of(wren).single())
+        val now2 = synced(r2, day0 + DAY)
+        assertTrue(ticked.ticked(ticked.offered[0]))
+        assertEquals(DualEdit.CHANGED, ticked.problem(now2, ::nameOf))
+        assertNull(ticked.problem(seen2, ::nameOf)) // against the rows it opened on, it was fine
+    }
+
+    @Test fun anEndedEntryKeepsItsKeyWhenTheRowsAreReadAgain() {
+        val d2 = DEC1 + DAY; val d4 = DEC1 + 3 * DAY; val d5 = DEC1 + 4 * DAY; val d8 = DEC1 + 7 * DAY; val d10 = DEC1 + 9 * DAY
+        val rows = listOf(row(1, listOf(wren, ember), DEC1, d5), row(2, listOf(wren, kai), d2, d10), row(3, listOf(ember, kai), d4, d8))
+        val keys = bind(rows).past(wren).map(Duals::key)
+        assertEquals(listOf(rowId(2), "$d8:$ember"), keys)
+        assertEquals(keys, bind(rows + row(4, listOf(ash, moss), DEC1)).past(wren).map(Duals::key)) // a refresh with something else new
     }
 
     @Test fun searchingAndSelectingCountEveryone() {

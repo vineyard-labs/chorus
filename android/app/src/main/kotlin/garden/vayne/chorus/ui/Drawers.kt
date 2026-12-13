@@ -151,6 +151,26 @@ private fun DrawerHeader(title: String, subtitle: String?, leading: (@Composable
     }
 }
 
+/**
+ * Focus back on what opened a drawer, once it has closed, even when another drawer took its place in
+ * between (a menu that became a question; web: Sheet.svelte's return chain). Only for a [keyboard] or
+ * a screen reader: a finger needs no focus. A screen reader first lands somewhere on the window under
+ * the drawer and follows only a focus that moves after that, so the focus moves again a moment later
+ * (as RemapSheet found on the A56).
+ */
+internal suspend fun returnFocus(target: () -> androidx.compose.ui.focus.FocusRequester?, focus: androidx.compose.ui.focus.FocusManager,
+    context: android.content.Context, keyboard: Boolean) {
+    val reader = context.getSystemService(android.view.accessibility.AccessibilityManager::class.java)?.isTouchExplorationEnabled == true
+    if (!reader && !keyboard) return
+    androidx.compose.runtime.withFrameNanos { }
+    target()?.let { runCatching { it.requestFocus() } }
+    if (!reader) return
+    kotlinx.coroutines.delay(600)
+    focus.clearFocus()
+    androidx.compose.runtime.withFrameNanos { }
+    target()?.let { runCatching { it.requestFocus() } }
+}
+
 /** A question before something that can't be taken back, or that reaches other people. */
 @Composable
 internal fun ConfirmDrawer(title: String, message: String?, confirm: String, onConfirm: () -> Unit, onDismiss: () -> Unit,

@@ -14,6 +14,9 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -22,6 +25,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -245,8 +254,8 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
         if (wrong != null) error = wrong
         else write({ DualEdit.changedSince(it, listOf(start)) }) { DualEdit.end(it, start, at ?: now) }
     }
-    if (removing && start != null) RemoveDual(model, start, busy, error, { removing = false; error = null }) { back ->
-        write({ DualEdit.changedSince(it, listOf(start) + back) ?: DualEdit.blockedBy(it, back, start.until, start, ::name) }) { DualEdit.remove(it, start, back) }
+    if (removing && start != null) RemoveDual(model, start, busy, error, { removing = false; error = null }) { r ->
+        write({ r.problem(it, ::name) }) { r.ops(it) }
     }
 }
 
@@ -267,17 +276,17 @@ private fun EndDual(model: Model, d: Dual, together: Boolean, busy: Boolean, err
         latest = System.currentTimeMillis())
 }
 
-/** "Remove this dual?", with the duals it took the place of, ticked, to bring back. */
+/** "Remove this dual?", with the duals it took the place of, ticked, to bring back: what it offers is
+ * held from when it opened ([DualEdit.Removal]). */
 @Composable
-private fun RemoveDual(model: Model, d: Dual, busy: Boolean, error: String?, onDismiss: () -> Unit, onRemove: (List<Dual>) -> Unit) {
+private fun RemoveDual(model: Model, d: Dual, busy: Boolean, error: String?, onDismiss: () -> Unit, onRemove: (DualEdit.Removal) -> Unit) {
     val p = LocalChorusPalette.current
-    val earlier = remember(d) { model.duals?.before(d).orEmpty() }
-    var kept by remember { mutableStateOf(earlier.map { it.id }.toSet()) }
+    var removal by remember(d) { mutableStateOf(DualEdit.Removal.open(model.duals, d)) }
     ConfirmDrawer("Remove this dual?", "It goes as if it was never recorded. Their switches, posts and messages don't change.", "Remove",
-        { onRemove(earlier.filter { it.id in kept }) }, onDismiss, danger = true, busy = busy) {
-        for (b in earlier) FormCard {
-            ToggleRow("Bring back the dual of ${Lineage.andNames(b.ends.filter { !it.twin }.map { Duals.endName(it, model::memberName) })}", b.id in kept) {
-                kept = if (it) kept + b.id else kept - b.id
+        { onRemove(removal) }, onDismiss, danger = true, busy = busy) {
+        for (b in removal.offered) FormCard {
+            ToggleRow("Bring back the dual of ${Lineage.andNames(b.ends.filter { !it.twin }.map { Duals.endName(it, model::memberName) })}", removal.ticked(b)) {
+                removal = removal.tick(b, it)
             }
         }
         if (error != null) Text(error, color = p.danger, fontSize = 15.sp)
@@ -297,6 +306,13 @@ internal fun DualLines(chorus: Chorus, model: Model, member: Member, onEdit: (Du
     fun endName(e: End) = Duals.endName(e, ::name)
     var showEnded by remember { mutableStateOf(false) }
     var past by remember { mutableStateOf<Duals.Past?>(null) }
+    // the Ended line that opened the menu, kept while "Remove it" takes the menu's place: when either
+    // closes, focus goes back to it (web: Sheet.svelte's return chain)
+    var opener by remember { mutableStateOf<String?>(null) }
+    val returns = remember { HashMap<String, FocusRequester>() }
+    val input = LocalInputModeManager.current
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     var forgetting by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -310,8 +326,9 @@ internal fun DualLines(chorus: Chorus, model: Model, member: Member, onEdit: (Du
             finally { busy = false }
         }
     }
-    @Composable fun Line(title: String, lines: List<String>, ended: Boolean, label: String?, onClick: (() -> Unit)?) {
-        Row(Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(role = Role.Button, onClickLabel = label, onClick = onClick) else Modifier)
+    @Composable fun Line(title: String, lines: List<String>, ended: Boolean, label: String?, focus: FocusRequester? = null, onClick: (() -> Unit)?) {
+        Row(Modifier.fillMaxWidth().then(if (focus != null) Modifier.focusRequester(focus) else Modifier)
+            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClickLabel = label, onClick = onClick) else Modifier)
             .padding(horizontal = 16.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(title, color = p.ink, fontSize = 16.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
@@ -337,25 +354,37 @@ internal fun DualLines(chorus: Chorus, model: Model, member: Member, onEdit: (Du
     val ended = duals.past(member.id)
     if (ended.isNotEmpty()) {
         MenuRow("Ended", R.drawable.ic_chevron_down) { showEnded = !showEnded }
-        if (showEnded) for (e in ended) {
+        if (showEnded) for (e in ended) key(Duals.key(e)) {
+            val k = Duals.key(e)
             val title = Lineage.andNames(e.who.map { endName(it.end) })
             fun span(since: Long?) = if (since == null) "until ${Lineage.date(e.until)}" else "${Lineage.date(since)} to ${Lineage.date(e.until)}"
-            val lines = if (e.who.map { it.since }.distinct().size == 1) listOf(span(e.who[0].since))
+            val said = if (e.who.map { it.since }.distinct().size == 1) listOf(span(e.who[0].since))
                 else e.who.map { "${endName(it.end)}, ${span(it.since)}" }
-            Line(title, lines, true, "Edit the ended dual with $title", if (e.wentOn) null else ({ error = null; past = e }))
+            val focus = remember { FocusRequester() }
+            DisposableEffect(k) { returns[k] = focus; onDispose { if (returns[k] === focus) returns.remove(k) } }
+            // only an entry with rows of this member's own that ended then has anything to act on
+            Line(title, said, true, "Edit the ended dual with $title", focus,
+                if (e.dual == null || e.wentOn) null else ({ error = null; opener = k; past = e }))
         }
     }
+    LaunchedEffect(past == null) {
+        val k = opener
+        if (past != null || k == null) return@LaunchedEffect
+        opener = null
+        returnFocus({ returns[k] }, focusManager, context, input.inputMode == InputMode.Keyboard)
+    }
     past?.let { e ->
+        val dual = e.dual ?: return@let
         val title = Lineage.andNames(e.who.map { endName(it.end) })
         if (!forgetting) MenuDrawer(true, { past = null }, "Dual with $title", "until ${Lineage.date(e.until)}") {
             MenuRow("Bring it back", R.drawable.ic_restore, "As if it had not ended", enabled = !busy) {
-                write({ DualEdit.changedSince(it, listOf(e.dual)) ?: DualEdit.blockedBy(it, listOf(e.dual), null, null, ::name) }) { DualEdit.revive(it, e.dual) }
+                write({ DualEdit.changedSince(it, listOf(dual)) ?: DualEdit.blockedBy(it, listOf(dual), null, null, ::name) }) { DualEdit.revive(it, dual) }
             }
             MenuRow("Remove it, it was a mistake", R.drawable.ic_delete, danger = true, enabled = !busy) { error = null; forgetting = true }
             if (error != null) Text(error.orEmpty(), color = p.danger, fontSize = 15.sp, modifier = Modifier.padding(12.dp))
         }
-        else RemoveDual(model, e.dual, busy, error, { past = null; forgetting = false; error = null }) { back ->
-            write({ DualEdit.changedSince(it, listOf(e.dual) + back) ?: DualEdit.blockedBy(it, back, e.dual.until, e.dual, ::name) }) { DualEdit.remove(it, e.dual, back) }
+        else RemoveDual(model, dual, busy, error, { past = null; forgetting = false; error = null }) { r ->
+            write({ r.problem(it, ::name) }) { r.ops(it) }
         }
     }
 }

@@ -41,12 +41,16 @@ class Duals private constructor(private val input: String, private val rows: Lis
     }
     /** An alternate of one member, and since when they have been (null: as far as we know, always). */
     data class With(val end: End, val since: Long?)
-    /** Alternates of one member until [until]: [dual] is the rows that ended then; [wentOn]: a dual of
-     * theirs went on from that moment, so there is nothing to bring back. */
-    data class Past(val who: List<With>, val until: Long, val dual: Dual, val wentOn: Boolean)
+    /** Alternates of one member until [until]. [dual]: the rows of theirs that ended then, the only ones
+     * Bring it back and Remove act on; null when only someone else's row ended that interval, so the
+     * entry has no actions. [wentOn]: a dual of theirs is still going on from that moment, so there is
+     * nothing to bring back. */
+    data class Past(val who: List<With>, val until: Long, val dual: Dual?, val wentOn: Boolean)
     /** A dual in force in the way of bringing one back: one member they share, and the others there. */
     data class Way(val member: String, val others: List<String>)
-    private class Span(val since: Long?, var until: Long)
+    /** [id] and one other person were alternates from [since] to [until]; [end] names them, [seq] keeps
+     * the order the intervals began in. */
+    private class Span(var end: End, val since: Long?, var until: Long, val seq: Int)
 
     private val resting: Set<String>
     private val fronts: Map<String, Set<String>>
@@ -80,20 +84,23 @@ class Duals private constructor(private val input: String, private val rows: Lis
         live = groups.map { g -> dual(g.idsOf("rows").mapNotNull(byId::get), g.idsOf("members")) } +
             current.filter { it.id !in grouped }.map { dual(listOf(it)) }
         // rows that ended at one moment and share someone are one entry, and come back together
-        val over = HashMap<Long, MutableList<List<Row>>>()
-        for (r in rows) {
-            val end = r.until ?: continue
-            if (end > at) continue
-            val sets = over.getOrPut(end) { ArrayList() }
-            val mine = sets.filter { s -> s.any { share(it.held, r.held) } }
-            sets.removeAll(mine)
-            sets += mine.flatten() + r
-        }
-        ended = over.entries.sortedByDescending { it.key }.flatMap { (_, sets) -> sets.map { dual(it) } }
+        ended = rows.filter { it.until != null && it.until <= at }.groupBy { it.until!! }.entries.sortedByDescending { it.key }
+            .flatMap { (_, them) -> cluster(them).map { dual(it) } }
         until = (rows.flatMap { listOfNotNull(it.since, it.until) }.filter { it > at } + (lineage?.until ?: Long.MAX_VALUE)).min()
     }
 
     private fun now(id: String): List<String> = reads(id).filter { it in active }
+
+    /** [rows] in sets that hold one another's members, joined through anyone they share. */
+    private fun cluster(rows: List<Row>): List<List<Row>> {
+        val sets = ArrayList<List<Row>>()
+        for (r in rows) {
+            val mine = sets.filter { s -> s.any { share(it.held, r.held) } }
+            sets.removeAll(mine)
+            sets += mine.flatten() + r
+        }
+        return sets
+    }
 
     private fun share(a: Held, b: Held): Boolean {
         val there = b.ends.flatMapTo(HashSet(), reads)
@@ -113,48 +120,60 @@ class Duals private constructor(private val input: String, private val rows: Lis
     /** Who the others in [d] are to [id], and since when each has been their alternate. */
     fun with(d: Dual, id: String): List<With> {
         val spans = spans(id)
-        return others(d, id).map { end ->
-            val s = spans[who(end.id, id)]?.firstOrNull { it.until > at }
-            With(end, if (s != null) s.since else joint(d, id, end.id))
-        }
+        return others(d, id).map { end -> With(end, spans[who(end.id, id)]?.firstOrNull { it.until > at }?.since) }
     }
-    /** Those who were alternates of [id] and stopped, latest first. */
-    fun past(id: String): List<Past> {
-        val spans = spans(id)
-        return ended.mapNotNull { dual ->
-            val until = dual.until!!
-            val who = others(dual, id).mapNotNull { end ->
-                val list = spans[who(end.id, id)] ?: return@mapNotNull With(end, joint(dual, id, end.id))
-                list.firstOrNull { it.until == until }?.let { With(end, it.since) }
+    /** Those who were alternates of [id] and stopped, latest first: every interval that ended, even
+     * when the row that ended it does not hold [id] or combined rows ended apart. */
+    fun past(id: String): List<Past> =
+        spans(id).values.flatten().filter { it.until <= at }.groupBy { it.until }.entries.sortedByDescending { it.key }.map { (until, them) ->
+            val dual = ended.firstOrNull { it.until == until && selfIn(it, id) != null }
+            Past(them.sortedBy { it.seq }.map { With(it.end, it.since) }, until, dual, dual != null && continues(dual))
+        }
+    /** A dual that started where [dual] ended, or went on from one that did, is still in force. */
+    private fun continues(dual: Dual): Boolean {
+        val seen = dual.rows.mapTo(HashSet()) { it.id }
+        val queue = ArrayDeque(listOf(dual.until!! to dual.rows))
+        while (queue.isNotEmpty()) {
+            val (until, from) = queue.removeFirst()
+            for (r in rows) {
+                if (r.id in seen || r.since != until || from.none { share(it, r.held) }) continue
+                if ((r.until ?: Long.MAX_VALUE) > at) return true
+                seen += r.id
+                r.until?.let { queue += it to listOf(r.held) }
             }
-            if (selfIn(dual, id) == null || who.isEmpty()) return@mapNotNull null
-            Past(who, until, dual, rows.any { r -> r.since == until && dual.rows.any { x -> x.id != r.id && share(x, r.held) } })
         }
-    }
-    /** Since when two who were never in one row have been in [d] together: its rows combined them, so
-     * the later of the starts that brought each in (null: as far as we know, always). */
-    private fun joint(d: Dual, id: String, other: String): Long? {
-        fun start(has: (Held) -> Boolean) = d.rows.filter(has).minOfOrNull { it.since ?: Long.MIN_VALUE }
-        val a = start { r -> r.ends.any { it == id || id in reads(it) } } ?: return null
-        val b = start { other in it.ends } ?: return null
-        return maxOf(a, b).takeIf { it != Long.MIN_VALUE }
+        return false
     }
     /** One key for a person across rows; an end that reads as [id] themselves goes by who was recorded. */
     private fun who(stored: String, id: String): String {
         val reads = reads(stored)
         return if (id in reads) stored else reads.sorted().joinToString(",")
     }
-    /** When [id] and each other person were in one row, with rows that touch or overlap joined up. */
+    /** When [id] and each other person were alternates, in one row or in rows combined, with intervals
+     * that touch joined up: a sweep over every moment a row starts or ends. */
     private fun spans(id: String): Map<String, List<Span>> {
         val out = HashMap<String, MutableList<Span>>()
+        var seq = 0
         fun start(r: Row) = r.since ?: Long.MIN_VALUE
-        for (r in rows.filter { start(it) <= at }.sortedBy(::start)) {
-            val self = if (id in r.ends) id else r.ends.firstOrNull { id in reads(it) } ?: continue
-            for (key in r.ends.filter { it != self }.map { who(it, id) }.distinct()) {
-                val list = out.getOrPut(key) { ArrayList() }
-                val last = list.lastOrNull()
-                if (last != null && start(r) <= last.until) last.until = maxOf(last.until, r.until ?: Long.MAX_VALUE)
-                else list += Span(r.since, r.until ?: Long.MAX_VALUE)
+        fun end(r: Row) = r.until ?: Long.MAX_VALUE
+        val active = rows.filter { start(it) <= at && start(it) < end(it) }
+        val points = active.flatMap { listOf(start(it), end(it)) }.distinct().sorted()
+        for (i in 0 until points.size - 1) {
+            val t0 = points[i]; val t1 = points[i + 1]
+            for (g in cluster(active.filter { start(it) <= t0 && t1 <= end(it) })) {
+                val raw = g.flatMap { it.ends }.distinct()
+                val selfId = if (id in raw) id else raw.firstOrNull { id in reads(it) } ?: continue
+                val ends = twins(raw.map { End(it, now(it)) })
+                val self = ends.first { it.id == selfId }
+                for (e in ends) {
+                    if (e === self || (e.twin && id !in e.now)) continue
+                    val list = out.getOrPut(who(e.id, id)) { ArrayList() }
+                    val last = list.lastOrNull()
+                    if (last != null && t0 <= last.until) {
+                        last.until = maxOf(last.until, t1)
+                        if (!e.twin && e.id in e.now) last.end = e
+                    } else list += Span(e, if (t0 == Long.MIN_VALUE) null else t0, t1, ++seq)
+                }
             }
         }
         return out
@@ -232,6 +251,9 @@ class Duals private constructor(private val input: String, private val rows: Lis
             }
             return out
         }
+        /** Which Ended entry this is, the same after the rows are read again: its own rows, or when it has
+         * none, when it ended and who it names. */
+        fun key(p: Past): String = p.dual?.rows?.map { it.id }?.sorted()?.joinToString(",") ?: "${p.until}:${p.who.joinToString(",") { it.end.id }}"
         /** The same rows, as they stand (ids, ends, start, end). */
         fun sameRows(a: Dual, b: Dual): Boolean = a.rows.sortedBy { it.id } == b.rows.sortedBy { it.id }
         /** Whose face an end shows: who they are now, or who was recorded while the end rests. */
