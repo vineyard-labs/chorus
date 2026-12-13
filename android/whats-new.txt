@@ -1,5 +1,5 @@
 # What's new in the next Android build: up to three short lines, shown in the update drawer (F10.5).
 # Rewrite them for each deploy; lines starting with # are skipped.
-Handover notes between fronts, with checklists, and Notes to ourselves
-Shared spaces: who can send files, make polls or invite, and what you share there
-Who is fronting on the lock screen, member states friends can see, custom emoji
+Record a remap, for everyone or a few members, with a preview before anything changes
+Old messages, posts and switches can read as who someone is now, with who wrote them kept
+A status beside each name, and friends see a waiting switch only as your sharing allows then

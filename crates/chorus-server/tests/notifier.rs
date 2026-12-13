@@ -65,6 +65,15 @@ impl World {
             occurred_at: None,
             received_at: None,
         };
+        self.accept_from(device, o, at)
+    }
+
+    fn accept(&mut self, o: Op, at: i64) -> Op {
+        self.accept_from("phone", o, at)
+    }
+
+    fn accept_from(&mut self, device: &str, o: Op, at: i64) -> Op {
+        let kind = o.kind.clone();
         let s = ingest::Session {
             caps: Vec::new(),
             account_id: self.sys.clone(),
@@ -217,7 +226,7 @@ fn an_offline_front_reference_cannot_reveal_a_member_later_created_by_another_ac
         NOW + 1000,
     )
     .unwrap();
-    notifier::on_front_change(&w.c, &w.sys, NOW + 2000).unwrap();
+    notifier::on_late_parent(&w.c, &w.sys, &foreign, NOW + 2000).unwrap();
     notifier::process_due(&w.c, NOW + SETTLE + DELAY + 2000).unwrap();
     assert!(w.view().is_empty());
     assert!(w.inbox().is_empty());
@@ -448,6 +457,14 @@ fn delivery_pushes_the_inbox_text_encrypted_to_the_followers_devices() {
     push::register(&w.c, "phone", &reg).unwrap();
 
     w.switch(&[&kai], NOW);
+    let row: Value = serde_json::from_str(&pending_for(&w, &w.friend)[0].2).unwrap();
+    let cause = row["cause"].as_str().unwrap();
+    assert_eq!(cause.len(), 64);
+    // SQLite and bundle exports follow the registry. Sync has only the op log, even
+    // before access filtering. Exercise both boundaries while the row is still pending.
+    assert!(chorus_server::data_locations::TABLES.iter().find(|t| t.name == "notification").unwrap().export.is_none());
+    let log = serde_json::to_string(&chorus_server::oplog::applied_after(&w.c, 0, 100).unwrap()).unwrap();
+    assert!(!log.contains(cause));
     let early = notifier::process_due(&w.c, NOW + SETTLE + DELAY - 1).unwrap();
     assert!(early.pushes.is_empty(), "nothing may be pushed before the reveal");
     let out = notifier::process_due(&w.c, NOW + SETTLE + DELAY).unwrap();
@@ -457,6 +474,15 @@ fn delivery_pushes_the_inbox_text_encrypted_to_the_followers_devices() {
     let v: Value = serde_json::from_slice(&plain).unwrap();
     assert_eq!(v["text"], "Kai is fronting");
     assert_eq!(v["title"], "stars");
+    for surface in [
+        v.to_string(),
+        notifier::list(&w.c, &w.friend, 10).unwrap().to_string(),
+        notifier::follower_view(&w.c, &w.friend, &w.sys).unwrap().unwrap().to_string(),
+        String::from_utf8(chorus_server::exports::ops_jsonl(&w.c, &w.friend).unwrap()).unwrap(),
+        String::from_utf8(chorus_server::exports::ops_jsonl(&w.c, &w.sys).unwrap()).unwrap(),
+    ] {
+        assert!(!surface.contains(cause));
+    }
     // a gone endpoint is forgotten
     push::record(&w.c, "phone", &push::Sent::Gone).unwrap();
     let left: Option<String> =
@@ -616,10 +642,10 @@ fn leaving_a_bucket_before_the_reveal_keeps_its_member_hidden() {
     w.switch(&[&restricted], NOW);
     assert_eq!(pending_reveals(&w).len(), 1);
     w.push("bucket.unassign", &close, json!({"follower_account_id": friend}), NOW + 10_000);
-    assert!(pending_reveals(&w).is_empty());
     notifier::process_due(&w.c, NOW + SETTLE + 60_000).unwrap();
     assert!(w.view().is_empty());
     assert!(w.inbox().is_empty());
+    assert_eq!(w.logged(), 0, "nor that anything waited");
 
     // a stricter follow override, and a member no longer announced, also re-plan what's pending
     w.push("bucket.assign", &close, json!({"follower_account_id": friend}), NOW + 100_000);
@@ -634,7 +660,6 @@ fn leaving_a_bucket_before_the_reveal_keeps_its_member_hidden() {
     );
     assert_eq!(pending_reveals(&w)[0].1, NOW + 200_000 + SETTLE + 300_000);
     w.push("member.set", &restricted, json!({"notify_policy": {"announce": "nobody"}}), NOW + 202_000);
-    assert!(pending_reveals(&w).is_empty());
     notifier::process_due(&w.c, NOW + 200_000 + SETTLE + 300_000).unwrap();
     assert!(w.view().is_empty());
 }
@@ -1343,4 +1368,834 @@ fn a_state_that_clears_on_leave_clears_for_friends_too() {
     w.switch(&[&kai], m + 7_200_000);
     notifier::process_due(&w.c, m + 7_200_000 + 3_600_000).unwrap();
     assert_eq!(w.states(), kai_with(Value::Null), "the state came back with Kai");
+}
+
+#[test]
+fn replan_never_adds_a_later_hidden_arrival_to_an_older_switch() {
+    for stacking in ["sequence", "collapse"] {
+        let (mut w, kai, june, _) = world();
+        let follow: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+        let delay = 1_800_000;
+        let ceiling = json!({"delay":{"min_s":1800,"max_s":1800},"stacking":stacking,
+                             "hidden_subjects":"omit","time":{"mode":"exact"}});
+        w.push("follow.set_ceiling", &follow, json!({"ceiling":ceiling}), NOW - 2000);
+        w.push("member.set", &june, json!({"notify_policy":{"announce":"nobody"}}), NOW - 1000);
+        w.switch(&[&kai], NOW);
+        let original = pending_reveals(&w);
+        w.push(
+            "front.add",
+            &new_id(NOW as u64, [77; 10]),
+            json!({"entry":{"subject_type":"member","subject_id":june,"level":"front"},"notify":"silent"}),
+            NOW + 25 * 60_000,
+        );
+        assert_eq!(pending_reveals(&w), original);
+        w.push("member.set", &june, json!({"notify_policy":{"announce":"everyone"}}), NOW + 26 * 60_000);
+        notifier::process_due(&w.c, NOW + delay + SETTLE).unwrap();
+        assert_eq!(w.view(), ["Kai"]);
+        assert_eq!(w.inbox().len(), 1);
+        assert!(w.inbox()[0].contains("Kai") && !w.inbox()[0].contains("June"));
+        let next = NOW + 32 * 60_000;
+        w.switch(&[&kai, &june], next);
+        notifier::process_due(&w.c, next + delay + SETTLE - 1).unwrap();
+        assert_eq!(w.view(), ["Kai"]);
+        notifier::process_due(&w.c, next + delay + SETTLE).unwrap();
+        assert_eq!(w.view(), ["Kai", "June"]);
+        assert_eq!(notifier::follower_view(&w.c, &w.friend, &w.sys).unwrap().unwrap()["since"], next);
+    }
+}
+
+fn pending_for(w: &World, who: &str) -> Vec<(String, i64, String)> {
+    w.c.prepare(
+        "SELECT id,due_at,payload FROM notification WHERE recipient_account_id=?1 AND kind='switch'
+        AND delivered_at IS NULL AND cancelled_at IS NULL ORDER BY id",
+    )
+    .unwrap()
+    .query_map([who], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+#[test]
+fn replan_leaves_another_friends_draw_and_ping_alone_even_at_due() {
+    let (mut w, kai, _) = named_world(&[WORK], &["front"]);
+    let alex: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+    let sam = new_id(1, [9; 10]);
+    w.c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person','sam',0)", [&sam]).unwrap();
+    let (follow, _) = follows::request(&w.c, &sam, "@stars", NOW - 2700).unwrap();
+    w.push("follow.accept", &follow, json!({}), NOW - 2600);
+    for id in [&alex, &follow] {
+        w.push("follow.set_ceiling", id, json!({"ceiling":{"fronts":[WORK]}}), NOW - 2000);
+    }
+    w.change(&w.sys.clone(), &[(&kai, "front")], NOW);
+    w.change(WORK, &[(&kai, "front")], NOW + 1000);
+    // Fix the Gentle draws at 19 minutes for Body and 20 for Work, avoiding a random tie.
+    w.c.execute("UPDATE notification SET due_at=?2+CASE WHEN json_extract(payload,'$.front_id')='' THEN 0 ELSE 61000 END,
+        payload=json_set(payload,'$.draws.delay',CASE WHEN json_extract(payload,'$.front_id')='' THEN 840000 ELSE 900000 END)
+        WHERE recipient_account_id=?1 AND kind='switch'", rusqlite::params![w.friend,NOW+SETTLE+19*60_000]).unwrap();
+    let before = pending_for(&w, &w.friend);
+    assert_eq!(before.len(), 2);
+    let due = before.iter().map(|r| r.1).min().unwrap();
+    for (i, at) in [NOW + 60_000, due - 1, due].into_iter().enumerate() {
+        let sec = 2000 + i;
+        w.push(
+            "follow.set_ceiling",
+            &follow,
+            json!({"ceiling":{"fronts":[WORK],"delay":{"min_s":sec,"max_s":sec}}}),
+            at,
+        );
+        assert_eq!(pending_for(&w, &w.friend), before);
+        let changed = pending_for(&w, &sam);
+        assert_eq!(changed.len(), 2);
+        assert!(changed.iter().all(|r| r.1 >= NOW + SETTLE + sec as i64 * 1000));
+    }
+    notifier::process_due(&w.c, due).unwrap();
+    notifier::process_due(&w.c, due).unwrap();
+    assert_eq!(w.logged(), 1);
+    assert_eq!(w.inbox().len(), 1);
+}
+
+#[test]
+fn replan_does_not_activate_a_widening_on_a_state_or_a_private_front() {
+    let (mut w, kai, june) = named_world(&[], &["front"]);
+    let body = w.sys.clone();
+    w.push("member.set", &june, json!({"notify_policy":{"announce":"nobody"}}), NOW - 1);
+    w.change(&body, &[(&kai, "front"), (&june, "front")], NOW);
+    w.push("member.set", &june, json!({"notify_policy":{"announce":"everyone"}}), NOW + 1000);
+    w.set_state(&june, state_value("Hi", NOW + 2000, false, json!({"mode":"followers"})), NOW + 2000);
+    w.change(HIDDEN, &[(&june, "front")], NOW + 3000);
+    notifier::process_due(&w.c, NOW + 100_000).unwrap();
+    assert_eq!(w.view(), ["Kai"]);
+    w.change(HIDDEN, &[], NOW + 110_000);
+    assert!(pending_reveals(&w).is_empty());
+    let next = NOW + 120_000;
+    w.change(&body, &[(&kai, "front"), (&june, "front")], next);
+    notifier::process_due(&w.c, next + SETTLE + DELAY).unwrap();
+    assert_eq!(w.states()[1].1["note"], "Hi");
+    assert_eq!(notifier::follower_view(&w.c, &w.friend, &body).unwrap().unwrap()["since"], next);
+}
+
+#[test]
+fn a_sequence_keeps_its_rows_through_edits_and_never_borrows_a_silent_ping() {
+    let (mut w, kai, june, _) = world();
+    let id: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+    let ceiling = json!({"stacking":"sequence","delay":{"min_s":60,"max_s":60}});
+    w.push("follow.set_ceiling", &id, json!({"ceiling":ceiling}), NOW - 1);
+    w.push(
+        "front.switch",
+        &new_id(NOW as u64, [77; 10]),
+        json!({"entries":[{"subject_type":"member","subject_id":kai,"level":"front"}],"notify":"silent"}),
+        NOW,
+    );
+    w.switch(&[&kai, &june], NOW + 1000);
+    let both = pending_for(&w, &w.friend);
+    assert_eq!(both.len(), 2);
+    notifier::on_policy_change(&w.c, &w.sys, NOW + 2000).unwrap();
+    assert_eq!(pending_for(&w, &w.friend), both);
+    w.push(
+        "member.set",
+        &kai,
+        json!({"notify_policy":{"announce":"everyone","extra_delay_range":{"min_s":120,"max_s":120}}}),
+        NOW + 2500,
+    );
+    assert!(pending_reveals(&w)[0].1 >= NOW + SETTLE + 180_000);
+    w.push("member.set", &june, json!({"notify_policy":{"announce":"nobody"}}), NOW + 3000);
+    let after = pending_for(&w, &w.friend);
+    assert_eq!(after.iter().map(|r| &r.0).collect::<Vec<_>>(), both.iter().map(|r| &r.0).collect::<Vec<_>>());
+    notifier::process_due(&w.c, after.iter().map(|r| r.1).max().unwrap()).unwrap();
+    assert_eq!(w.view(), ["Kai"]);
+    assert!(w.inbox().is_empty());
+}
+
+#[test]
+fn an_edit_leaves_waiting_rows_alone_and_keeps_a_restrictions_floor() {
+    let (mut w, kai, june, _) = world();
+    w.switch(&[&kai, &june], NOW);
+    let old = pending_for(&w, &w.friend);
+    notifier::on_policy_change(&w.c, &w.sys, NOW + 1000).unwrap();
+    assert_eq!(old, pending_for(&w, &w.friend));
+    let id: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+    w.push("member.set", &june, json!({"notify_policy":{"announce":"nobody"}}), NOW + 3000);
+    w.push(
+        "follow.set_ceiling",
+        &id,
+        json!({"ceiling":{"delay":{"min_s":0,"max_s":0},"hidden_subjects":"someone"}}),
+        NOW + 4000,
+    );
+    assert!(pending_reveals(&w)[0].1 >= old[0].1);
+    notifier::process_due(&w.c, old[0].1).unwrap();
+    assert_eq!(w.view(), ["Kai", "Someone"], "June was planned: hidden, then blurred, as in one edit");
+}
+
+#[test]
+fn replan_keeps_the_states_own_acceptance_when_delay_grows() {
+    let (mut w, kai, _, _) = world();
+    let follow: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+    w.switch(&[&kai], NOW);
+    let at = NOW + 10_000;
+    w.set_state(&kai, state_value("Hi", at, false, json!({"mode":"followers"})), at);
+    w.push("follow.set_ceiling", &follow, json!({"ceiling":{"delay":{"min_s":120,"max_s":120}}}), at + 5000);
+    let due = at + SETTLE + 120_000;
+    notifier::process_due(&w.c, due - 1).unwrap();
+    assert!(w.view().is_empty());
+    notifier::process_due(&w.c, due).unwrap();
+    assert_eq!(w.states(), kai_with(json!({"tags":["tired"],"note":"Hi"})));
+    assert_eq!(w.inbox(), ["Kai is fronting"]);
+}
+
+const MINUTE: i64 = 60_000;
+
+/// Round 2 of D-531: 30 minutes' delay, exact times, June announced to nobody. `named` picks the
+/// kind of account.
+fn slow_world(named: bool) -> (World, String, String) {
+    let (mut w, kai, june) = if named {
+        named_world(&[], &["front"])
+    } else {
+        let (w, kai, june, _) = world();
+        (w, kai, june)
+    };
+    let follow: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+    let ceiling = json!({"delay":{"min_s":1800,"max_s":1800},"levels":["front"],"time":{"mode":"exact"}});
+    w.push("follow.set_ceiling", &follow, json!({"ceiling":ceiling}), NOW - 2000);
+    (w, kai, june)
+}
+
+impl World {
+    fn announce(&mut self, member: &str, to: Value, at: i64) {
+        self.push("member.set", member, json!({"notify_policy":{"announce":to}}), at);
+    }
+
+    /// A front op on Body in the words of either kind of account; the op's id.
+    fn body(&mut self, named: bool, action: &str, mut payload: Value, at: i64) -> String {
+        if named {
+            payload["action"] = json!(action);
+            let mut rename = |e: &mut Value| {
+                if let Some(level) = e.as_object_mut().and_then(|o| o.remove("level")) {
+                    e["layer_id"] = level;
+                }
+            };
+            payload["entries"].as_array_mut().into_iter().flatten().for_each(&mut rename);
+            rename(&mut payload["entry"]);
+            payload.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+            let body = self.sys.clone();
+            self.push("front.change", &body, payload, at).id
+        } else {
+            let id = new_id(at as u64, [self.n.wrapping_add(80); 10]);
+            self.push(&format!("front.{action}"), &id, payload, at).id
+        }
+    }
+
+    fn put(&mut self, named: bool, who: &[&str], at: i64) -> String {
+        let entries: Vec<Value> =
+            who.iter().map(|id| json!({"subject_type":"member","subject_id":id,"level":"front"})).collect();
+        self.body(named, "switch", json!({"entries":entries}), at)
+    }
+
+    fn since(&self) -> i64 {
+        notifier::follower_view(&self.c, &self.friend, &self.sys).unwrap().unwrap()["since"].as_i64().unwrap()
+    }
+}
+
+/// Review finding 1: June was in front, hidden, since 12:25 and is allowed at 14:00. Nothing but a
+/// real switch may show her, and an undo leaves exactly what there was before the mistake.
+#[test]
+fn only_a_real_switch_brings_in_someone_allowed_meanwhile() {
+    for named in [false, true] {
+        let (mut w, kai, june) = slow_world(named);
+        let rin = w.member("Rin", json!({"announce":"everyone"}));
+        w.announce(&june, json!("nobody"), NOW - 1000);
+        w.put(named, &[&kai], NOW);
+        w.put(named, &[&kai, &june], NOW + 25 * MINUTE);
+        notifier::process_due(&w.c, NOW + 31 * MINUTE).unwrap();
+        assert_eq!((w.view(), w.inbox().len()), (vec!["Kai".to_string()], 1));
+        w.announce(&june, json!("everyone"), NOW + 120 * MINUTE);
+
+        let at = NOW + 180 * MINUTE;
+        let calm = |w: &mut World, why: &str, until: i64| {
+            notifier::process_due(&w.c, until).unwrap();
+            assert_eq!(w.view(), ["Kai"], "named {named}: {why}");
+            assert_eq!((w.since(), w.inbox().len(), w.logged()), (NOW, 1, 1), "named {named}: {why}");
+        };
+        let rin_in = w.put(named, &[&rin], at);
+        w.body(named, "retract", json!({"target_op_id": rin_in}), at + 5000);
+        calm(&mut w, "an undo", at + 40 * MINUTE);
+        w.push(
+            "front.review_resolve",
+            &new_id(at as u64, [214; 10]),
+            json!({"review_id":"r","resolution":"keep_both"}),
+            at + 41 * MINUTE,
+        );
+        calm(&mut w, "a review card", at + 80 * MINUTE);
+        let sw = json!({"subject_type":"member","subject_id":june,"position":0});
+        w.body(named, "update", sw, at + 81 * MINUTE);
+        calm(&mut w, "an update", at + 120 * MINUTE);
+
+        // a forgotten earlier switch changes the past, not who is here now
+        if named {
+            let entry = json!([{"subject_type":"member","subject_id":kai,"layer_id":"front"}]);
+            let body = w.sys.clone();
+            w.push(
+                "front.change",
+                &body,
+                json!({"action":"switch","entries":entry,"effective_at":NOW + 10 * MINUTE}),
+                at + 121 * MINUTE,
+            );
+        } else {
+            let mut o = front_add(&w, &kai, at + 121 * MINUTE);
+            o.kind = "front.switch".into();
+            o.payload = json!({"entries":[o.payload["entry"]]});
+            (o.device_at, o.time_source) = (NOW + 10 * MINUTE, TimeSource::User);
+            w.accept(o, at + 121 * MINUTE);
+        }
+        calm(&mut w, "a forgotten switch", at + 160 * MINUTE);
+        let next = at + 200 * MINUTE;
+        w.put(named, &[&kai, &june], next);
+        notifier::process_due(&w.c, next + SETTLE + 30 * MINUTE - 1).unwrap();
+        assert_eq!(w.view(), ["Kai"]);
+        notifier::process_due(&w.c, next + SETTLE + 30 * MINUTE).unwrap();
+        assert_eq!((w.view().len(), w.since()), (2, next));
+    }
+}
+
+/// Undoing a mistaken switch brings back the waiting reveal itself: id, due time, draws, ping.
+#[test]
+fn an_undo_gives_back_the_reveal_the_mistake_replaced() {
+    for named in [false, true] {
+        for shown in [false, true] {
+            let (mut w, kai, june) = slow_world(named);
+            if shown {
+                w.put(named, &[&june], NOW - 100 * MINUTE);
+                notifier::process_due(&w.c, NOW - 1).unwrap();
+            }
+            w.put(named, &[&kai], NOW);
+            let before = pending_for(&w, &w.friend);
+            // with June shown already, the mistake puts her back: it cancels without a new row
+            let oops = w.put(named, &[&june], NOW + 10 * MINUTE);
+            assert_ne!(pending_for(&w, &w.friend), before);
+            w.body(named, "retract", json!({"target_op_id": oops}), NOW + 10 * MINUTE + 5000);
+            assert_eq!(pending_for(&w, &w.friend), before, "named {named} shown {shown}");
+            notifier::process_due(&w.c, NOW + SETTLE + 30 * MINUTE).unwrap();
+            assert_eq!((w.view(), w.since()), (vec!["Kai".to_string()], NOW));
+            assert_eq!(w.inbox()[0], "Kai is fronting");
+        }
+    }
+}
+
+/// Placing two people is two ops; undone in either order, the waiting reveal is back.
+#[test]
+fn an_undo_of_several_ops_gives_the_reveal_back_too() {
+    for named in [false, true] {
+        for flip in [false, true] {
+            let (mut w, kai, june) = slow_world(named);
+            let rin = w.member("Rin", json!({"announce":"everyone"}));
+            w.put(named, &[&kai], NOW);
+            let before = pending_for(&w, &w.friend);
+            let mut ops: Vec<String> = [&june, &rin]
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    let entry = json!({"subject_type":"member","subject_id":id,"level":"front"});
+                    w.body(named, "add", json!({"entry":entry}), NOW + MINUTE + i as i64)
+                })
+                .collect();
+            if flip {
+                ops.reverse();
+            }
+            for (i, id) in ops.iter().enumerate() {
+                w.body(named, "retract", json!({"target_op_id": id}), NOW + 2 * MINUTE + i as i64);
+            }
+            assert_eq!(pending_for(&w, &w.friend), before, "named {named} flip {flip}");
+        }
+    }
+}
+
+/// The mistake was already revealed: the friend goes back to who they knew, later and quietly.
+#[test]
+fn an_undo_after_the_reveal_is_a_quiet_correction() {
+    for named in [false, true] {
+        let (mut w, kai, june) = slow_world(named);
+        let rin = w.member("Rin", json!({"announce":"everyone"}));
+        w.announce(&june, json!("nobody"), NOW - 1000);
+        w.put(named, &[&kai, &june], NOW);
+        notifier::process_due(&w.c, NOW + 31 * MINUTE).unwrap();
+        let oops = w.put(named, &[&rin], NOW + 60 * MINUTE);
+        notifier::process_due(&w.c, NOW + 91 * MINUTE).unwrap();
+        assert_eq!(w.view(), ["Rin"]);
+        w.announce(&june, json!("everyone"), NOW + 92 * MINUTE);
+        let at = NOW + 100 * MINUTE;
+        w.body(named, "retract", json!({"target_op_id": oops}), at);
+        notifier::process_due(&w.c, at + SETTLE + 30 * MINUTE - 1).unwrap();
+        assert_eq!(w.view(), ["Rin"]);
+        notifier::process_due(&w.c, at + SETTLE + 30 * MINUTE).unwrap();
+        assert_eq!(w.view(), ["Kai"], "named {named}");
+        assert_eq!((w.since(), w.inbox().len()), (at, 2), "named {named}");
+        // and doing it again after all is as quiet, and lends nobody an old time
+        let redo = at + 60 * MINUTE;
+        w.body(named, "unretract", json!({"target_op_id": oops}), redo);
+        notifier::process_due(&w.c, redo + SETTLE + 30 * MINUTE).unwrap();
+        assert_eq!((w.view(), w.since(), w.inbox().len()), (vec!["Rin".to_string()], redo, 2));
+    }
+}
+
+/// A switch told late (typed, or from an offline phone) keeps its time, unless sharing was edited
+/// after that time: then whoever it shows may not have been visible then, so it counts from now.
+#[test]
+fn a_switch_older_than_the_last_sharing_edit_counts_from_when_it_was_told() {
+    for named in [false, true] {
+        for edited in [false, true] {
+            let (mut w, kai, june) = slow_world(named);
+            w.put(named, &[&kai], NOW);
+            notifier::process_due(&w.c, NOW + 31 * MINUTE).unwrap();
+            if edited {
+                w.announce(&june, json!("everyone"), NOW + 120 * MINUTE);
+            }
+            let (typed, told) = (NOW + 60 * MINUTE, NOW + 180 * MINUTE);
+            if named {
+                let entry = json!({"subject_type":"member","subject_id":june,"layer_id":"front"});
+                let body = w.sys.clone();
+                w.push("front.change", &body, json!({"action":"add","entry":entry,"effective_at":typed}), told);
+            } else {
+                let mut o = front_add(&w, &june, told);
+                o.occurred_at = None;
+                o.device_at = typed;
+                o.time_source = TimeSource::User;
+                w.accept(o, told);
+            }
+            notifier::process_due(&w.c, told + SETTLE + 2 * MINUTE).unwrap();
+            assert_eq!(w.view().len(), if edited { 1 } else { 2 }, "named {named}");
+            notifier::process_due(&w.c, told + SETTLE + 30 * MINUTE).unwrap();
+            assert_eq!((w.view().len(), w.since()), (2, if edited { told } else { typed }), "named {named}");
+        }
+    }
+}
+
+fn front_add(w: &World, who: &str, at: i64) -> Op {
+    Op {
+        id: new_id(at as u64, [211; 10]),
+        kind: "front.add".into(),
+        v: 1,
+        scope: format!("account:{}", w.sys),
+        entity_id: Some(new_id(at as u64, [212; 10])),
+        hlc: Hlc::new(at as u64, 211, 1),
+        device_at: at,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"entry":{"subject_type":"member","subject_id":who,"level":"front"}}),
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+    }
+}
+
+/// Moving someone into a layer the friend sees is their arrival; nobody else comes along.
+#[test]
+fn a_move_into_a_shared_layer_brings_only_the_one_moved() {
+    for named in [false, true] {
+        let (mut w, kai, june) = slow_world(named);
+        let rin = w.member("Rin", json!({"announce":"everyone"}));
+        w.announce(&june, json!("nobody"), NOW - 1000);
+        let at = |id: &str, level: &str| json!({"subject_type":"member","subject_id":id,"level":level});
+        let all = json!({"entries":[at(&kai, "front"), at(&june, "front"), at(&rin, "cocon")]});
+        w.body(named, "switch", all, NOW);
+        notifier::process_due(&w.c, NOW + 31 * MINUTE).unwrap();
+        w.announce(&june, json!("everyone"), NOW + 32 * MINUTE);
+        let key = if named { "layer_id" } else { "level" };
+        let moved = json!({"subject_type":"member","subject_id":rin, key:"front"});
+        w.body(named, "update", moved, NOW + 60 * MINUTE);
+        notifier::process_due(&w.c, NOW + 60 * MINUTE + SETTLE + 30 * MINUTE).unwrap();
+        assert_eq!(w.view(), ["Kai", "Rin"], "named {named}");
+        assert_eq!((w.since(), w.inbox()[0].as_str()), (NOW + 60 * MINUTE, "Rin is fronting"));
+    }
+}
+
+/// A member whose create arrives after the switch that named them comes in alone, from then on.
+#[test]
+fn a_late_parent_brings_only_itself() {
+    let (mut w, kai, june) = slow_world(false);
+    w.announce(&june, json!("nobody"), NOW - 1000);
+    let late = new_id(NOW as u64, [213; 10]);
+    w.put(false, &[&kai, &june, &late], NOW);
+    notifier::process_due(&w.c, NOW + 31 * MINUTE).unwrap();
+    w.announce(&june, json!("everyone"), NOW + 32 * MINUTE);
+    let at = NOW + 60 * MINUTE;
+    w.push("member.create", &late, json!({"name":"Late"}), at);
+    notifier::process_due(&w.c, at + SETTLE + 30 * MINUTE - 1).unwrap();
+    assert_eq!(w.view(), ["Kai"]);
+    notifier::process_due(&w.c, at + SETTLE + 30 * MINUTE).unwrap();
+    assert_eq!((w.view(), w.since()), (vec!["Kai".to_string(), "Late".to_string()], at));
+}
+
+/// Review finding 2: edits don't depend on their order, and what one takes away the next gives back.
+#[test]
+fn two_sharing_edits_in_a_row_leave_the_waiting_switch_as_it_was() {
+    for named in [false, true] {
+        let (mut w, kai, june) = slow_world(named);
+        let friend = w.friend.clone();
+        let (close, friends) = (new_id(1, [31; 10]), new_id(1, [32; 10]));
+        for b in [&close, &friends] {
+            w.push("bucket.set", b, json!({"name":"b","ceiling":{}}), NOW - 900);
+        }
+        for m in [&kai, &june] {
+            w.announce(m, json!({"buckets":[close, friends]}), NOW - 800);
+        }
+        w.push("bucket.assign", &close, json!({"follower_account_id":friend}), NOW - 700);
+        w.put(named, &[&kai], NOW - 60 * MINUTE);
+        notifier::process_due(&w.c, NOW - 1).unwrap();
+        w.put(named, &[&kai, &june], NOW);
+        let due = pending_reveals(&w)[0].1;
+        w.push("bucket.unassign", &close, json!({"follower_account_id":friend}), NOW + 5 * MINUTE);
+        w.push("bucket.assign", &friends, json!({"follower_account_id":friend}), NOW + 6 * MINUTE);
+        notifier::process_due(&w.c, due).unwrap();
+        assert_eq!((w.view().len(), w.since()), (2, NOW), "named {named}");
+        assert_eq!(w.inbox()[0], "June is fronting");
+
+        // hidden until the due time: nothing at all is told, not even that something waited
+        w.put(named, &[&kai], NOW + 100 * MINUTE);
+        notifier::process_due(&w.c, NOW + 140 * MINUTE).unwrap();
+        let before = (w.all_for_friend_shown(), w.logged());
+        w.put(named, &[&kai, &june], NOW + 200 * MINUTE);
+        w.announce(&june, json!("nobody"), NOW + 201 * MINUTE);
+        notifier::process_due(&w.c, NOW + 240 * MINUTE).unwrap();
+        assert_eq!((w.all_for_friend_shown(), w.logged()), before);
+        w.announce(&june, json!("everyone"), NOW + 241 * MINUTE);
+        notifier::process_due(&w.c, NOW + 300 * MINUTE).unwrap();
+        assert_eq!((w.all_for_friend_shown(), w.logged()), before, "too late now: the next switch");
+    }
+}
+
+impl World {
+    fn all_for_friend_shown(&self) -> String {
+        let v = notifier::follower_view_at(&self.c, &self.friend, &self.sys, NOW).unwrap();
+        format!("{v:?} {:?}", self.inbox())
+    }
+}
+
+/// Someone planned who left while hidden doesn't come back with the old switch's time.
+#[test]
+fn someone_planned_who_left_meanwhile_stays_out() {
+    for named in [false, true] {
+        let (mut w, kai, june) = slow_world(named);
+        w.put(named, &[&kai, &june], NOW);
+        w.announce(&june, json!("nobody"), NOW + MINUTE);
+        w.put(named, &[&kai], NOW + 2 * MINUTE);
+        let entry = json!({"subject_type":"member","subject_id":june,"level":"front"});
+        w.body(named, "add", json!({"entry":entry}), NOW + 3 * MINUTE);
+        w.announce(&june, json!("everyone"), NOW + 4 * MINUTE);
+        notifier::process_due(&w.c, NOW + 60 * MINUTE).unwrap();
+        assert_eq!(w.view(), ["Kai"], "named {named}");
+    }
+}
+
+/// Review finding 4: June's state goes with June; it isn't a state change that holds Kai back.
+#[test]
+fn hiding_someone_with_a_state_keeps_the_others_on_time() {
+    let (mut w, kai, june) = slow_world(false);
+    w.set_state(&june, state_value("Hi", NOW - 500, false, json!({"mode":"followers"})), NOW - 500);
+    w.put(false, &[&kai, &june], NOW);
+    let due = pending_reveals(&w)[0].1;
+    w.announce(&june, json!("nobody"), NOW + 29 * MINUTE);
+    assert_eq!(pending_reveals(&w)[0].1, due);
+    notifier::process_due(&w.c, due).unwrap();
+    assert_eq!(w.view(), ["Kai"]);
+}
+
+/// Turning a name into “Someone” is a narrowing: the waiting reveal keeps its time.
+#[test]
+fn blurring_a_name_keeps_the_waiting_reveals_time() {
+    let (mut w, kai, june) = slow_world(false);
+    let follow: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+    let ceiling = json!({"delay":{"min_s":1800,"max_s":1800},"levels":["front"],"time":{"mode":"exact"},
+                         "hidden_subjects":"someone"});
+    w.push("follow.set_ceiling", &follow, json!({"ceiling":ceiling}), NOW - 1000);
+    w.put(false, &[&kai, &june], NOW);
+    let due = pending_reveals(&w)[0].1;
+    w.announce(&june, json!("nobody"), NOW + 20 * MINUTE);
+    assert_eq!(pending_reveals(&w)[0].1, due);
+    notifier::process_due(&w.c, due).unwrap();
+    assert_eq!((w.view(), w.since()), (vec!["Kai".to_string(), "Someone".to_string()], NOW));
+    assert_eq!(w.inbox(), ["Kai & Someone are fronting"], "as if June had been hidden from the start");
+}
+
+impl World {
+    /// The friend's own rules: 30 minutes, exact times, and whatever `more` says.
+    fn rules(&mut self, more: Value, at: i64) {
+        let follow: String = self.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+        let mut ceiling = json!({"delay":{"min_s":1800,"max_s":1800},"levels":["front"],"time":{"mode":"exact"}});
+        ceiling.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        self.push("follow.set_ceiling", &follow, json!({"ceiling":ceiling}), at);
+    }
+}
+
+/// When a switch at 12:00 ([`NOW`]) is due under [`slow_world`]'s rules.
+const FIRST: i64 = NOW + SETTLE + 30 * MINUTE;
+
+/// Round 3, finding 1: a status made private while its switch waits is never shown, and holds
+/// nothing back. Shared again in time, it is there as planned.
+#[test]
+fn a_status_made_private_while_it_waits_is_never_shown() {
+    for named in [false, true] {
+        for stacking in ["sequence", "collapse"] {
+            for again in [false, true] {
+                let (mut w, kai, _) = slow_world(named);
+                w.rules(json!({"stacking":stacking}), NOW - 1500);
+                let close = new_id(1, [31; 10]);
+                w.push("bucket.set", &close, json!({"name":"b","ceiling":{}}), NOW - 1400);
+                let friend = w.friend.clone();
+                w.push("bucket.assign", &close, json!({"follower_account_id":friend}), NOW - 1300);
+                let close_only = json!({"mode":"buckets","bucket_ids":[close]});
+                w.set_state(&kai, state_value("Hi", NOW - 1000, false, close_only), NOW - 1000);
+                w.put(named, &[&kai], NOW);
+                if again {
+                    w.push("bucket.unassign", &close, json!({"follower_account_id":friend}), NOW + 5 * MINUTE);
+                    w.push("bucket.assign", &close, json!({"follower_account_id":friend}), NOW + 6 * MINUTE);
+                } else {
+                    let private = state_value("Hi", NOW + 5 * MINUTE, false, json!({"mode":"private"}));
+                    w.set_state(&kai, private, NOW + 5 * MINUTE);
+                }
+                notifier::process_due(&w.c, FIRST).unwrap();
+                let shared = if again { json!({"tags":["tired"],"note":"Hi"}) } else { Value::Null };
+                assert_eq!(w.states(), kai_with(shared), "named {named} {stacking} again {again}");
+                assert_eq!(w.inbox(), ["Kai is fronting"]);
+            }
+        }
+    }
+}
+
+/// Round 3, finding 2: what a friend wants to be alerted about never shortens June's extra hour,
+/// whether it was there at the switch or added while it waits.
+#[test]
+fn a_friends_alert_filter_does_not_shorten_the_owners_extra_delay() {
+    for named in [false, true] {
+        for later in [false, true] {
+            let (mut w, kai, june) = slow_world(named);
+            let only = json!({"subjects":{"mode":"only","ids":[kai]}}).to_string();
+            assert!(serde_json::from_str::<chorus_core::notify::Prefs>(&only).is_ok());
+            w.c.execute("UPDATE follow SET prefs = ?1", [&only]).unwrap();
+            let hour = json!({"notify_policy":{"announce":"everyone","extra_delay_range":{"min_s":3600,"max_s":3600}}});
+            if !later {
+                w.push("member.set", &june, hour.clone(), NOW - 1000);
+            }
+            w.put(named, &[&kai, &june], NOW);
+            if later {
+                w.push("member.set", &june, hour, NOW + 5 * MINUTE);
+            }
+            notifier::process_due(&w.c, FIRST).unwrap();
+            assert!(w.view().is_empty() && w.inbox().is_empty(), "named {named} later {later}");
+            notifier::process_due(&w.c, FIRST + HOUR - 1).unwrap();
+            assert!(w.view().is_empty());
+            notifier::process_due(&w.c, FIRST + HOUR).unwrap();
+            assert_eq!((w.view().len(), w.inbox()), (2, vec!["Kai is fronting".to_string()]));
+        }
+    }
+}
+
+/// Round 3, finding 3: whoever was deleted or archived while the switch waited isn't in it, in the
+/// view or the alert, and a deleted tag isn't in a status that waits.
+#[test]
+fn a_deleted_or_archived_member_is_not_revealed() {
+    for named in [false, true] {
+        for kind in ["member.delete", "member.archive"] {
+            for hidden_between in [false, true] {
+                let (mut w, kai, june) = slow_world(named);
+                w.put(named, &[&kai, &june], NOW);
+                if hidden_between {
+                    w.announce(&june, json!("nobody"), NOW + 5 * MINUTE);
+                }
+                w.push(kind, &june, json!({}), NOW + 10 * MINUTE);
+                if hidden_between {
+                    w.announce(&june, json!("everyone"), NOW + 15 * MINUTE);
+                }
+                notifier::process_due(&w.c, FIRST).unwrap();
+                assert_eq!(w.view(), ["Kai"], "named {named} {kind} {hidden_between}");
+                assert_eq!(w.inbox(), ["Kai is fronting"]);
+            }
+        }
+        let (mut w, kai, _) = slow_world(named);
+        let tag = new_id(1, [61; 10]);
+        w.push("state.create", &tag, json!({"name":"Foggy"}), NOW - 1200);
+        let status = json!({"tags":["tired", format!("state:{tag}")],"note":"Hi","at":NOW - 1000,
+                            "clear_on_leave":false,"audience":{"mode":"followers"}});
+        w.set_state(&kai, status, NOW - 1000);
+        w.put(named, &[&kai], NOW);
+        assert!(pending_for(&w, &w.friend)[0].2.contains("Foggy"));
+        w.push("state.delete", &tag, json!({}), NOW + 5 * MINUTE);
+        notifier::process_due(&w.c, FIRST).unwrap();
+        assert_eq!(w.states(), kai_with(json!({"tags":["tired"],"note":"Hi"})), "named {named}");
+    }
+}
+
+/// Round 3, finding 4: with alerts one by one, coming back to who the friend already sees is a
+/// switch like any other.
+#[test]
+fn a_sequence_tells_a_short_switch_and_the_return() {
+    for named in [false, true] {
+        let (mut w, kai, june) = slow_world(named);
+        w.rules(json!({"stacking":"sequence"}), NOW - 1500);
+        w.put(named, &[&kai], NOW - 100 * MINUTE);
+        notifier::process_due(&w.c, NOW - 1).unwrap();
+        w.put(named, &[&june], NOW);
+        w.put(named, &[&kai], NOW + 5 * MINUTE);
+        notifier::process_due(&w.c, FIRST).unwrap();
+        assert_eq!((w.view(), w.since()), (vec!["June".to_string()], NOW), "named {named}");
+        notifier::process_due(&w.c, FIRST + 5 * MINUTE).unwrap();
+        assert_eq!((w.view(), w.since()), (vec!["Kai".to_string()], NOW + 5 * MINUTE));
+        assert_eq!(w.inbox(), ["Kai is fronting", "June is fronting", "Kai is fronting"]);
+    }
+}
+
+/// Round 3, finding 5: a reveal queued by the build before this one comes back too, as it was.
+#[test]
+fn an_undo_gives_back_a_reveal_queued_before_the_upgrade() {
+    for named in [false, true] {
+        let (mut w, kai, june) = slow_world(named);
+        w.put(named, &[&kai], NOW);
+        let follow: String = w.c.query_row("SELECT id FROM follow", [], |r| r.get(0)).unwrap();
+        // the payload as f2e11422 wrote it
+        let old = json!({
+            "target_account_id": w.sys, "follow_id": follow,
+            "view": [{"t":"subject","subject_type":"member","subject_id":kai,"level":"front","is_primary":false}],
+            "names": {&kai: ["Kai", "#C0694E", null]},
+            "diff_arrived": [{"t":"subject","subject_type":"member","subject_id":kai,"level":"front","is_primary":false}],
+            "diff_left": [], "occurred_at": NOW, "tz_offset_min": 0, "notify": "default",
+            "draws": {"delay":1,"extra":2,"late":3,"jitter":4}, "state": "pending", "text": null,
+            "displayed": null, "front_id": "", "front_name": null, "layer_names": {}
+        });
+        w.c.execute("UPDATE notification SET payload = ?1 WHERE kind = 'switch'", [old.to_string()]).unwrap();
+        let before = pending_for(&w, &w.friend);
+        let oops = w.put(named, &[&june], NOW + 5 * MINUTE);
+        w.body(named, "retract", json!({"target_op_id":oops}), NOW + 5 * MINUTE + 5000);
+        let back: Vec<_> = pending_for(&w, &w.friend).into_iter().map(|(id, due, _)| (id, due)).collect();
+        assert_eq!(back, [(before[0].0.clone(), FIRST)], "named {named}");
+        notifier::process_due(&w.c, FIRST).unwrap();
+        assert_eq!((w.view(), w.since()), (vec!["Kai".to_string()], NOW));
+        assert_eq!(w.inbox(), ["Kai is fronting"]);
+    }
+}
+
+/// Round 3, finding 6: taking a front's grant away ends what waited there for good, and what that
+/// had replaced. Granting it again starts from the next switch.
+#[test]
+fn an_undo_does_not_reach_past_a_revoked_grant() {
+    let (mut w, kai, june) = named_world(&[WORK], &["front"]);
+    let grant = |w: &mut World, fronts: &[&str], at| w.rules(json!({"fronts":fronts}), at);
+    grant(&mut w, &[WORK], NOW - 1000);
+    w.change(WORK, &[(&kai, "front")], NOW);
+    let oops = {
+        let entries = json!([{"subject_type":"member","subject_id":june,"layer_id":"front"}]);
+        w.push("front.change", WORK, json!({"action":"switch","entries":entries}), NOW + 5 * MINUTE).id
+    };
+    grant(&mut w, &[], NOW + 6 * MINUTE);
+    grant(&mut w, &[WORK], NOW + 7 * MINUTE);
+    w.push("front.change", WORK, json!({"action":"retract","target_op_id":oops}), NOW + 8 * MINUTE);
+    notifier::process_due(&w.c, FIRST).unwrap();
+    notifier::process_due(&w.c, NOW + 120 * MINUTE).unwrap();
+    assert!(w.inbox().is_empty(), "{:?}", w.inbox());
+    let v = notifier::follower_view(&w.c, &w.friend, &w.sys).unwrap().unwrap();
+    assert!(!v.to_string().contains("Kai"), "{v}");
+}
+
+/// Two mistakes, both revealed: undone in either order, the friend is back to who they knew.
+#[test]
+fn two_revealed_mistakes_undone_in_either_order_lead_back() {
+    for named in [false, true] {
+        for flip in [false, true] {
+            let (mut w, kai, june) = slow_world(named);
+            let rin = w.member("Rin", json!({"announce":"everyone"}));
+            w.put(named, &[&kai], NOW);
+            notifier::process_due(&w.c, FIRST).unwrap();
+            let mut oops = Vec::new();
+            for (i, who) in [&june, &rin].into_iter().enumerate() {
+                let at = NOW + (i as i64 + 1) * 60 * MINUTE;
+                oops.push(w.put(named, &[who], at));
+                notifier::process_due(&w.c, at + SETTLE + 30 * MINUTE).unwrap();
+            }
+            assert_eq!(w.view(), ["Rin"]);
+            if !flip {
+                oops.reverse();
+            }
+            let at = NOW + 200 * MINUTE;
+            for (i, id) in oops.iter().enumerate() {
+                w.body(named, "retract", json!({"target_op_id": id}), at + i as i64);
+            }
+            notifier::process_due(&w.c, at + SETTLE + 31 * MINUTE).unwrap();
+            assert_eq!((w.view(), w.inbox().len()), (vec!["Kai".to_string()], 3), "named {named} flip {flip}");
+        }
+    }
+}
+
+/// A layer taken out of a front's own notification selection is out of what waits there too, named
+/// or "someone", at the first tick; with nothing waiting it goes as before, after the delay.
+#[test]
+fn a_layer_no_longer_selected_is_not_revealed() {
+    for granted in [false, true] {
+        for hidden in [false, true] {
+            let (mut w, kai, _) = named_world(&[WORK], &["front"]);
+            w.rules(json!({"fronts":[WORK],"stacking":"sequence","hidden_subjects":"someone"}), NOW - 1500);
+            if hidden {
+                w.announce(&kai, json!("nobody"), NOW - 1000);
+            }
+            let front = if granted { WORK.to_string() } else { w.sys.clone() };
+            let entries = |w: &World| {
+                let v = notifier::follower_view(&w.c, &w.friend, &w.sys).unwrap().unwrap();
+                if granted { v["fronts"][0]["entries"].clone() } else { v["entries"].clone() }
+            };
+            let none = |v: &Value| v.as_array().is_none_or(Vec::is_empty);
+            w.change(&front, &[(&kai, "front")], NOW);
+            w.push("front.define", &front, json!({"notification_layers":[]}), NOW + 5 * MINUTE);
+            notifier::process_due(&w.c, FIRST).unwrap();
+            assert!(none(&entries(&w)), "granted {granted} hidden {hidden}: {}", entries(&w));
+            notifier::process_due(&w.c, FIRST + 10 * MINUTE).unwrap();
+            assert!(none(&entries(&w)) && w.inbox().is_empty() && w.logged() == 0);
+
+            w.push("front.define", &front, json!({"notification_layers":["front"]}), NOW + 60 * MINUTE);
+            notifier::process_due(&w.c, NOW + 91 * MINUTE).unwrap();
+            assert!(!none(&entries(&w)), "granted {granted} hidden {hidden}: selected again");
+            w.push("front.define", &front, json!({"notification_layers":[]}), NOW + 100 * MINUTE);
+            notifier::process_due(&w.c, NOW + 130 * MINUTE).unwrap();
+            assert!(!none(&entries(&w)), "gone before the delay");
+            notifier::process_due(&w.c, NOW + 131 * MINUTE).unwrap();
+            assert!(none(&entries(&w)), "granted {granted} hidden {hidden}: still shown");
+        }
+    }
+}
+
+/// The build before D-531 left out the extra delay of someone the friend wants no alerts about.
+/// The pass at server start puts such a row right before the worker looks at it, and only once.
+#[test]
+fn rows_from_an_older_build_get_the_owners_whole_delay_at_start() {
+    for named in [false, true] {
+        for stacking in ["sequence", "collapse"] {
+            let (mut w, kai, june) = slow_world(named);
+            w.rules(json!({"stacking":stacking}), NOW - 1500);
+            w.c.execute("UPDATE follow SET prefs = ?1", [json!({"subjects":{"mode":"only","ids":[kai]}}).to_string()])
+                .unwrap();
+            let hour = json!({"notify_policy":{"announce":"everyone","extra_delay_range":{"min_s":3600,"max_s":3600}}});
+            w.push("member.set", &june, hour, NOW - 1000);
+            w.put(named, &[&kai, &june], NOW);
+            w.c.execute(
+                "UPDATE notification SET due_at = ?1, payload = json_remove(payload, '$.cause', '$.before', '$.base')",
+                [FIRST],
+            )
+            .unwrap();
+            let old = pending_for(&w, &w.friend);
+            notifier::on_start(&w.c, NOW + 10 * MINUTE).unwrap();
+            let new = pending_for(&w, &w.friend);
+            assert_eq!((&new[0].0, new[0].1), (&old[0].0, FIRST + HOUR), "named {named} {stacking}");
+            let draws = |row: &str| serde_json::from_str::<Value>(row).unwrap()["draws"].clone();
+            assert_eq!(draws(&new[0].2), draws(&old[0].2));
+            notifier::on_start(&w.c, NOW + 20 * MINUTE).unwrap();
+            assert_eq!(pending_for(&w, &w.friend), new);
+            notifier::process_due(&w.c, FIRST + HOUR - 1).unwrap();
+            assert!(w.view().is_empty() && w.logged() == 0);
+            notifier::process_due(&w.c, FIRST + HOUR).unwrap();
+            assert_eq!((w.view().len(), w.since()), (2, NOW));
+            assert_eq!(w.inbox(), ["Kai is fronting"]);
+        }
+    }
 }

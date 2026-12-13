@@ -816,6 +816,13 @@ session's own, an older build's included. Under any `read_only` value nothing is
 `chorus-core/tests/upgrade_recovery.rs` (web and Android run the same cases) and the server's
 `version_gate::what_an_outdated_device_wrote_lands_once_after_it_updates`.
 
+On the web, the same writable welcome clears every upload refused for `upgrade_required` in
+one transaction for this device and account before sending files. A welcome during a flush
+waits its turn. A failed transaction retries, and a failed send leaves the other files ready.
+Other refusals still wait for Retry. A read-only welcome pauses sends, including timer retries.
+Only the syncing tab is welcomed, so only it sends: Retry in another tab asks it to (`flush` on the
+tabs' channel), and a file added or retried during a flush goes in that flush.
+
 **A dependent across batches (`unknown_parent`).** When the parent is not in the same batch, the
 device decides from what it knows of the op that creates the entity (`ClientStore::parent_state`):
 its own creating op still unconfirmed (held by slow mode, waiting for an upload, offline, or being
