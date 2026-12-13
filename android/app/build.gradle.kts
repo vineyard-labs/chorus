@@ -14,11 +14,17 @@ android {
         applicationId = "garden.vayne.chorus"
         minSdk = 29
         targetSdk = 36
-        // every commit is a newer build, so in-app updates (M12.3) always move forward
-        val commits = providers.exec { commandLine("git", "rev-list", "--count", "HEAD") }
-            .standardOutput.asText.get().trim().toIntOrNull() ?: 1
-        versionCode = commits
-        versionName = "0.1.$commits"
+        // Gate verification pins a constant dev version so non-Android commits keep manifest and
+        // lint tasks UP-TO-DATE; release and deploy builds stamp the commit count (M12.3).
+        if (providers.gradleProperty("chorus.devVersion").orNull == "true") {
+            versionCode = 1
+            versionName = "0.1.0-dev"
+        } else {
+            val commits = providers.exec { commandLine("git", "rev-list", "--count", "HEAD") }
+                .standardOutput.asText.get().trim().toIntOrNull() ?: 1
+            versionCode = commits
+            versionName = "0.1.$commits"
+        }
         // FCM (D-096): the operator's Firebase project, read from their google-services.json (kept
         // out of the public repo) into the resource names Firebase looks for at startup. Without
         // the file the app builds as before and phones use a push app or the 5-minute check.

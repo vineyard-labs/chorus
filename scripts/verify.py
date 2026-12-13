@@ -376,7 +376,7 @@ def main():
             env['JAVA_HOME'] = jbr
         if os.name == 'nt' and os.path.isdir(r'F:\DunBuild\gradle'):
             env['GRADLE_USER_HOME'] = r'F:\DunBuild\gradle'
-        gradle_args = [gradlew, ':app:lintDebug', 'testDebugUnitTest', '--console=plain']
+        gradle_args = [gradlew, ':app:lintDebug', 'testDebugUnitTest', '-Pchorus.devVersion=true', '--console=plain']
         if '--offline' in sys.argv:
             gradle_args.append('--offline')
         run(gradle_args, cwd=os.path.join(ROOT, 'android'), env=env)
