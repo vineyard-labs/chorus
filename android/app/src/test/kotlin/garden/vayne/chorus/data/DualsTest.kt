@@ -1,0 +1,388 @@
+package garden.vayne.chorus.data
+
+import garden.vayne.chorus.data.DualEdit.Change
+import garden.vayne.chorus.data.DualEdit.Draft
+import garden.vayne.chorus.data.Duals.End
+import garden.vayne.chorus.data.LineageFixture.Change as Remapped
+import garden.vayne.chorus.data.LineageFixture.DAY
+import garden.vayne.chorus.data.LineageFixture.DEC1
+import garden.vayne.chorus.data.LineageFixture.ME
+import garden.vayne.chorus.data.LineageFixture.NOW
+import garden.vayne.chorus.data.LineageFixture.Op
+import garden.vayne.chorus.data.LineageFixture.Remap
+import garden.vayne.chorus.data.LineageFixture.ash
+import garden.vayne.chorus.data.LineageFixture.ember
+import garden.vayne.chorus.data.LineageFixture.kai
+import garden.vayne.chorus.data.LineageFixture.kit
+import garden.vayne.chorus.data.LineageFixture.moss
+import garden.vayne.chorus.data.LineageFixture.nameOf
+import garden.vayne.chorus.data.LineageFixture.projected
+import garden.vayne.chorus.data.LineageFixture.remap
+import garden.vayne.chorus.data.LineageFixture.wren
+import java.io.File
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import uniffi.chorus_ffi.CoreReplica
+import uniffi.chorus_ffi.dualTemplate
+import uniffi.chorus_ffi.identityShown
+
+/** Duals (IDENTITY §5.4.1, slice D1c; web: duals.test.ts, one to one): the reader over real
+ * projections, the ops the sheet writes put through the real core, and the guard that nothing else
+ * reads Dual rows (D-443). */
+class DualsTest {
+    private val day0 = DEC1 - 20 * DAY
+    private fun rowId(n: Int) = "0192f8c2-0000-7000-9000-${n.toString(16).padStart(12, '0')}"
+    private val template = DualEdit.Template.parse(dualTemplate(ME))
+    private fun typeOps() = template.patches.mapIndexed { i, p -> Op(day0 + i, "reltype.set", template.id, p) }
+    private fun ends(ids: List<String>) = JSONArray(ids.map { JSONObject().put("role", "peer").put("kind", "member").put("id", it) })
+    private fun dualRow(n: Int, ends: List<String>, more: JSONObject.() -> Unit = {}) = Op(day0 + 10 + n, "relationship.set", rowId(n),
+        JSONObject().put("form", "v2").put("type_id", template.id).put("ends", ends(ends)).put("visibility", JSONObject().put("mode", "private")).apply(more))
+    private fun front(vararg ids: String) = Op(NOW - 1000, "front.switch", rowId(900), JSONObject().put("entries", JSONArray(ids.mapIndexed { i, id ->
+        JSONObject().put("subject_type", "member").put("subject_id", id).put("level", "front").put("is_primary", i == 0) })))
+
+    private val everyone = listOf(wren, ember, ash, kit, moss, kai)
+    private fun model(more: List<Op>, remaps: List<Remap> = emptyList(), now: Long = NOW) = Model.parse(projected(remaps, typeOps() + more), ME, now = now)
+    private fun bind(more: List<Op>, remaps: List<Remap> = emptyList()): Duals = model(more, remaps).duals!!
+    private fun list(d: Duals, ids: List<String> = everyone) = d.list(ids) { it }.map(::nameOf)
+    private fun named(ids: List<String>) = ids.map(::nameOf)
+    private fun entry(id: String) = Entry("member", id, "front", false)
+
+    // ── who a list and a front show ──
+
+    @Test fun noDualsNothingToReadAndCoreIsNeverAsked() {
+        val never = { _: String, _: String, _: Long -> error("core was asked") }
+        val pair = listOf(Op(day0, "reltype.set", rowId(500), JSONObject().put("name", "Friend").put("is_symmetric", true)),
+            Op(day0 + 1, "relationship.set", rowId(501), JSONObject().put("from_member_id", wren).put("to_kind", "member").put("to_id", kai).put("type_id", rowId(500))))
+        for (p in listOf(projected(emptyList()), projected(emptyList(), pair), projected(emptyList(), typeOps()),
+            projected(emptyList(), typeOps() + dualRow(1, listOf(wren, ember)) + Op(NOW, "relationship.delete", rowId(1), JSONObject()))))
+            assertNull(Duals.of(p, ME, NOW, null, null, never))
+        assertNull(Model.parse(projected(emptyList()), ME, now = NOW).duals)
+    }
+
+    @Test fun aPairTheUsualOneElseWhoeverFrontsAndTheOtherBesideThem() {
+        val quiet = bind(listOf(dualRow(1, listOf(wren, ember))))
+        assertEquals(listOf("Wren", "Ash", "Kit", "Moss", "Kai"), list(quiet))
+        assertEquals(listOf(listOf("Ember"), listOf("Wren"), emptyList()), listOf(wren, ember, kai).map { named(quiet.swaps(it)) })
+        val away = bind(listOf(dualRow(1, listOf(wren, ember)), front(ember)))
+        assertEquals(listOf("Ember", "Ash", "Kit", "Moss", "Kai"), list(away))
+        assertEquals(listOf("Wren"), named(away.swaps(ember)))
+        assertEquals(listOf(entry(ember)), away.front(ME, listOf(entry(ember))))
+        assertEquals(emptyList<String>(), away.frontSwaps(ME, ember)) // nobody rests on the front itself
+    }
+
+    @Test fun bothOnTheFrontOneShowsTheOtherOpensBesideThemAwayIsNeither() {
+        val d = bind(listOf(dualRow(1, listOf(wren, ember)), front(ember, wren, kai)))
+        val here = listOf(ember, wren, kai).map(::entry)
+        assertEquals(listOf("Ember", "Kai"), d.front(ME, here).map { nameOf(it.subjectId) })
+        assertEquals(listOf(listOf("Wren"), emptyList(), emptyList()), listOf(ember, wren, kai).map { named(d.frontSwaps(ME, it)) })
+        assertSame(here, d.front("another", here))
+        assertEquals(listOf("Ash", "Kit", "Moss"), d.away(everyone, here) { it }.map(::nameOf))
+        // the other half is not "away" while their alternate is here
+        assertEquals(listOf(kai), bind(listOf(dualRow(1, listOf(wren, ember)), front(ember))).away(listOf(wren, kai), listOf(entry(ember))) { it })
+    }
+
+    @Test fun aListThatHoldsOnlyTheRestingOneStillShowsThem() {
+        val d = bind(listOf(dualRow(1, listOf(wren, ember))))
+        assertEquals(listOf("Ember", "Kai"), list(d, listOf(ember, kai)))
+        assertEquals(listOf("Kai", "Wren"), list(d, listOf(ember, kai, wren)))
+    }
+
+    @Test fun aTripleAndTwoRowsThatOverlapAreOneDual() {
+        val triple = bind(listOf(dualRow(1, listOf(wren, ember, ash))))
+        assertEquals(listOf("Wren", "Kit", "Moss", "Kai"), list(triple))
+        assertEquals(listOf("Ember", "Ash"), named(triple.swaps(wren)))
+        val both = bind(listOf(dualRow(1, listOf(wren, ember)), dualRow(2, listOf(ember, ash))))
+        assertEquals(listOf("Wren", "Kit", "Moss", "Kai"), list(both))
+        assertEquals(1, both.live.size)
+        assertEquals(listOf(rowId(1), rowId(2)), both.live[0].rows.map { it.id })
+        assertEquals(listOf("Wren", "Ember", "Ash"), named(both.live[0].members))
+    }
+
+    @Test fun turnedOffForOneDualEveryoneShowsAndItIsStillTheirDual() {
+        val d = bind(listOf(dualRow(1, listOf(wren, ember)) { put("one_shown", "off") }, front(ember, wren)))
+        assertEquals(6, list(d).size)
+        assertEquals(2, d.front(ME, listOf(entry(ember), entry(wren))).size)
+        assertEquals(emptyList<String>(), d.swaps(wren))
+        assertEquals(listOf("Wren", "Ember"), named(d.of(ember)[0].members))
+    }
+
+    @Test fun anArchivedHalfTheOtherShowsAloneAndTheDualIsStillOnTheProfile() {
+        val d = bind(listOf(dualRow(1, listOf(wren, ember)), Op(NOW - 5, "member.archive", wren, JSONObject())))
+        assertEquals(listOf("Ember", "Kai"), list(d, listOf(ember, kai)))
+        assertEquals(emptyList<String>(), d.swaps(ember))
+        assertEquals(listOf(End(wren, emptyList()), End(ember, listOf(ember))), d.of(ember).single().ends)
+        assertEquals(listOf(ember), d.of(ember).single().members)
+        assertEquals(1, d.of(wren).size)
+        assertEquals("Archived", Duals.endNote(d.of(ember)[0].ends[0], ::nameOf) { it == wren })
+    }
+
+    @Test fun aRemappedHalfTheHeirIsTheAlternateAndAFrontStillNamingTheOldIdRestsToo() {
+        val d = bind(listOf(dualRow(1, listOf(wren, kai)), front(wren, kai)), listOf(remap("replaced", wren, ember)))
+        assertEquals(listOf(End(wren, listOf(ember)), End(kai, listOf(kai))), d.live[0].ends)
+        assertEquals(listOf("Kai"), named(d.swaps(ember)))
+        assertEquals(listOf(entry(wren)), d.front(ME, listOf(entry(wren), entry(kai))))
+        assertEquals(listOf(kai), d.frontSwaps(ME, wren))
+        assertEquals(1, d.of(ember).size)
+        assertEquals("recorded as Wren", Duals.endNote(d.live[0].ends[0], ::nameOf) { false })
+    }
+
+    @Test fun twoHeirsOfOneHalfBothShowBesideTheSameAlternate() { // D-532
+        val d = bind(listOf(dualRow(1, listOf(wren, kai))), listOf(Remap(Remapped(listOf(wren), listOf(ember, ash), "recreated"))))
+        assertEquals(listOf("Ember", "Ash", "Moss"), list(d, listOf(ember, ash, kai, moss)))
+        assertEquals(listOf(listOf("Kai"), listOf("Kai")), listOf(ember, ash).map { named(d.swaps(it)) })
+        assertEquals(End(wren, listOf(ember, ash)), d.live[0].ends[0])
+    }
+
+    @Test fun theAnswerIsBoundOnceAndChangesByItselfWhenADualStartsOrEnds() {
+        val p = projected(emptyList(), typeOps() + dualRow(1, listOf(wren, ember)) { put("since_at", NOW + 50) } +
+            dualRow(2, listOf(kai, moss)) { put("until_at", NOW + 90) })
+        var asked = 0
+        val ask = { a: String, b: String, c: Long -> asked++; identityShown(a, b, c) }
+        val one = Duals.of(p, ME, NOW, null, null, ask)!!
+        assertSame(one, Duals.of(JSONObject(p.toString()), ME, NOW + 1, null, one, ask))
+        assertEquals(1, asked)
+        assertEquals(Triple(NOW + 50, emptyList<String>(), listOf("Moss")), Triple(one.until, named(one.swaps(wren)), named(one.swaps(kai))))
+        val two = Duals.of(p, ME, NOW + 50, null, one, ask)!!
+        assertEquals(NOW + 90 to listOf("Ember"), two.until to named(two.swaps(wren)))
+        assertEquals(1, Duals.of(p, ME, NOW + 90, null, two, ask)!!.past(kai).size)
+    }
+
+    @Test fun aDualCountsOnceWhereItsListShowsOneRow() {
+        val m = model(listOf(dualRow(1, listOf(wren, ember, ash)), front(ember, wren, kai)))
+        assertEquals(MemberDirectory.Counts(4, 2, 0), MemberDirectory.counts(m, ME))
+        assertEquals(2, FrontScene.shown(m, ME, m.current, ME).nested.sumOf { it.entries.size })
+        assertEquals(3, FrontScene.build(m, ME, m.current, ME).nested.sumOf { it.entries.size }) // the switcher's: who is really on it
+    }
+
+    // ── what the sheet writes ──
+
+    private var n = 0
+    private fun writer(hasType: Boolean) = DualEdit.Writer(ME, template, hasType) { "0192f8c2-0000-7000-a000-${(++n).toString(16).padStart(12, '0')}" }
+    private fun draft(from: List<Duals.Dual> = emptyList(), ends: List<String>, since: Long? = null, at: Long = NOW, share: DualEdit.Share? = null) =
+        Draft(from, ends, since, at, share)
+    private fun replica(more: List<Op>, remaps: List<Remap> = emptyList()): CoreReplica = CoreReplica.restore("d1", 10u,
+        JSONObject().put("epoch", "e1").put("scopes", JSONArray(listOf("account:$ME"))).put("cursors", JSONObject()).put("account", ME).toString(),
+        LineageFixture.ops(remaps, more), "")
+    private fun latest(r: CoreReplica, at: Long = NOW): Duals? = Model.parse(JSONObject(r.projection()), ME, now = at).duals
+    /** Through the real core, as one batch: refused if any op is not valid. */
+    private fun apply(r: CoreReplica, ops: List<DualOp>, at: Long = NOW): Duals? {
+        r.createBatch(JSONArray(ops.map { it.json(ME) }).toString(), JSONObject().put("now", at).put("tz_offset_min", 0).toString())
+        return latest(r, at + 1)
+    }
+    private fun kinds(ops: List<DualOp>) = ops.map { it.kind to it.payload.keys().asSequence().sorted().joinToString(",") }
+
+    @Test fun aNewDualTheTypeTheFirstTimeOneV2RowEvenForTwoAndTheSharedSubsystemTogether() {
+        val g = rowId(800)
+        val r = replica(listOf(Op(day0, "group.create", g, JSONObject().put("name", "Garden").put("kind", "subsystem")),
+            Op(day0 + 1, "pref.set", rowId(801), JSONObject().put("device", "").put("key", "member_subsystem:$wren").put("value", g))))
+        val ops = DualEdit.write(writer(false), draft(ends = listOf(wren, ember), since = DEC1, share = DualEdit.Share(g, listOf(ember))))
+        assertEquals(listOf("reltype.set", "reltype.set", "relationship.set", "pref.set"), ops.map { it.kind })
+        val row = ops[2].payload
+        assertEquals("ends,form,since_at,type_id,visibility", row.keys().asSequence().sorted().joinToString(","))
+        assertEquals(listOf("v2", template.id, DEC1, "private"), listOf(row.get("form"), row.get("type_id"), row.getLong("since_at"), row.getJSONObject("visibility").getString("mode")))
+        assertEquals(ends(listOf(wren, ember)).toString(), row.getJSONArray("ends").toString())
+        val d = apply(r, ops)!!
+        assertEquals(listOf("Wren", "Ash", "Kit", "Moss", "Kai"), list(d))
+        assertEquals(listOf(Duals.With(End(ember, listOf(ember)), DEC1)), d.with(d.live[0], wren))
+        assertEquals(g, Model.parse(JSONObject(r.projection()), ME, now = NOW).accountPrefs.memberSubsystems[ember])
+        assertEquals(listOf("relationship.set"), DualEdit.write(writer(true), draft(ends = listOf(wren, ember))).map { it.kind })
+    }
+
+    @Test fun whoIsUsuallyShownIsAnEditInPlaceNothingChangedWritesNothing() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, ember, ash)) { put("since_at", day0) })
+        val before = latest(r)!!.live
+        assertEquals(emptyList<DualOp>(), DualEdit.write(writer(true), draft(before, listOf(wren, ember, ash))))
+        val ops = DualEdit.write(writer(true), draft(before, listOf(ash, wren, ember)))
+        assertEquals(listOf("relationship.set" to "ends"), kinds(ops))
+        assertEquals(rowId(1), ops[0].entity)
+        assertEquals(listOf("Ash", "Kit", "Moss", "Kai"), list(apply(r, ops)!!))
+    }
+
+    @Test fun addingSomeoneEndsTheOldRowAndStartsAFreshOneDatesArePerPerson() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, ember)) {
+            put("since_at", day0); put("note", "twins"); put("one_shown", JSONObject().put("scopes", JSONArray(listOf("lists"))))
+        })
+        val from = latest(r)!!.live
+        val ops = DualEdit.write(writer(true), draft(from, listOf(wren, ember, kai), at = DEC1))
+        assertEquals(listOf("relationship.set" to "until_at", "relationship.set" to "ends,form,note,one_shown,since_at,supersedes,type_id,visibility"), kinds(ops))
+        assertEquals(listOf<Any>(DEC1, rowId(1), "twins", "lists"), ops[1].payload.let { listOf(it.getLong("since_at"), it.getString("supersedes"), it.getString("note"),
+            it.getJSONObject("one_shown").getJSONArray("scopes").getString(0)) })
+        val d = apply(r, ops, DEC1)!!
+        assertEquals(listOf("Wren", "Ember", "Kai"), named(d.live[0].members))
+        // Ember has been an alternate of Wren since day 0, Kai since 1 Dec: one line each on the profile
+        assertEquals(listOf(ember to day0, kai to DEC1), d.with(d.live[0], wren).map { it.end.id to it.since })
+        assertEquals(emptyList<Duals.Past>(), d.past(wren)) // the old row went on as the new one
+        val old = JSONObject(r.projection()).getJSONObject("rows").getJSONObject("relationship").getJSONObject(rowId(1)).getJSONObject("fields")
+        assertEquals(DEC1 to 2, old.getLong("until_at") to old.getJSONArray("ends").length()) // its own ends are untouched
+        // Kai taken out again: under Ended with their own dates, and nothing to bring back while the dual goes on
+        val out = apply(r, DualEdit.write(writer(true), draft(d.live, listOf(wren, ember), at = DEC1 + DAY)), DEC1 + DAY)!!
+        val past = out.past(wren).single()
+        assertEquals(Triple(listOf(kai to DEC1), DEC1 + DAY, true), Triple(past.who.map { it.end.id to it.since }, past.until, past.wentOn))
+        assertEquals(listOf(ember to day0), out.with(out.live[0], wren).map { it.end.id to it.since })
+    }
+
+    @Test fun aChangeToACombinedDualCoversEveryRowAndRemoveTakesOnlyItsOwnRows() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, ember)) + dualRow(2, listOf(ember, ash)))
+        val from = latest(r)!!.live
+        val ops = DualEdit.write(writer(true), draft(from, listOf(ember, wren)))
+        assertEquals(listOf(rowId(1) to NOW, rowId(2) to NOW), ops.take(2).map { it.entity to it.payload.getLong("until_at") })
+        val d = apply(r, ops)!!
+        assertEquals(1, d.live.size)
+        assertEquals(listOf("Ember", "Wren"), named(d.live[0].members))
+        // Ash is under Ended, with no button while Ember and Wren go on
+        assertEquals(listOf(listOf(ember) to true), d.past(ash).map { p -> p.who.map { it.end.id } to p.wentOn })
+        // the two rows it ended are one entry, and the question offers them back
+        val earlier = d.before(d.live[0]).single()
+        assertEquals(listOf(rowId(1), rowId(2)), earlier.rows.map { it.id })
+        val back = apply(r, DualEdit.remove(writer(true), d.live[0], listOf(earlier)), NOW + 10)!!
+        assertEquals(listOf("Wren", "Ember", "Ash"), named(back.live.single().members))
+        assertEquals(emptyList<Duals.Dual>(), back.ended)
+    }
+
+    @Test fun removingWithoutBringingBackLeavesTheEarlierOnesUnderEnded() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, ember)))
+        val d = apply(r, DualEdit.write(writer(true), draft(latest(r)!!.live, listOf(wren, ember, kai))))!!
+        val gone = apply(r, DualEdit.remove(writer(true), d.live[0]), NOW + 10)!!
+        assertEquals(emptyList<Duals.Dual>(), gone.live)
+        val past = gone.past(wren).single()
+        assertEquals(Triple(listOf(ember), NOW, false), Triple(past.who.map { it.end.id }, past.until, past.wentOn))
+        val rows = JSONObject(r.projection()).getJSONObject("rows").getJSONObject("relationship")
+        assertTrue(rows.getJSONObject(rowId(1)).getBoolean("exists")) // never deleted by matching times
+    }
+
+    @Test fun shownUsuallyWhenOnlyALaterRowNamesThemNeedsTheRowsMadeOne() {
+        val from = bind(listOf(dualRow(1, listOf(wren, ember)), dualRow(2, listOf(ember, ash)))).live
+        assertEquals(Change.ORDER, DualEdit.changeOf(from, listOf(ember, wren, ash)))
+        assertEquals(Change.REPLACE, DualEdit.changeOf(from, listOf(ash, wren, ember)))
+    }
+
+    @Test fun pickingSomeoneWhoAlreadyHasADualMakesOneOfThemAll() {
+        val r = replica(typeOps() + dualRow(1, listOf(kai, moss)))
+        val from = latest(r)!!.of(kai)
+        val d = apply(r, DualEdit.write(writer(true), draft(from, listOf(wren, kai, moss))))!!
+        assertEquals(1, d.live.size)
+        assertEquals(listOf("Wren", "Kai", "Moss"), named(d.live[0].members))
+    }
+
+    @Test fun endingIsDatedCanBeTakenBackAndKeepsTheRow() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, ember)) { put("since_at", day0) })
+        val live = latest(r)!!.live.single()
+        val ops = DualEdit.end(writer(true), live, DEC1)
+        assertEquals(listOf(rowId(1) to DEC1), ops.map { it.entity to it.payload.getLong("until_at") })
+        val d = apply(r, ops)!!
+        assertEquals(Triple(0, 6, listOf(DEC1)), Triple(d.live.size, list(d).size, d.past(ember).map { it.until }))
+        assertEquals(listOf(wren to day0), d.past(ember).single().who.map { it.end.id to it.since })
+        val back = apply(r, DualEdit.revive(writer(true), d.past(ember).single().dual), NOW + 10)!!
+        assertEquals(1 to 0, back.live.size to back.ended.size)
+    }
+
+    @Test fun rowsThatEndedTogetherAreOneEntryAndComeBackTogether() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, ember)) + dualRow(2, listOf(ember, ash)) + dualRow(3, listOf(kai, moss)))
+        val all = latest(r)!!
+        val d = apply(r, all.live.flatMap { DualEdit.end(writer(true), it, DEC1) })!!
+        assertEquals(listOf(listOf(rowId(1), rowId(2)), listOf(rowId(3))), d.ended.map { e -> e.rows.map { it.id } })
+        val back = apply(r, DualEdit.revive(writer(true), d.past(wren).single().dual), NOW + 10)!!
+        assertEquals(listOf("Wren", "Ember", "Ash"), named(back.live.single().members))
+    }
+
+    @Test fun beforeAnyWriteTheRowsOnScreenAreCheckedAgainstTheLatest() {
+        val r = replica(typeOps() + dualRow(1, listOf(wren, ember)))
+        val seen = latest(r)!!
+        assertNull(DualEdit.changedSince(seen, seen.live))
+        val now = apply(r, DualEdit.end(writer(true), seen.live[0], DEC1))
+        assertEquals(DualEdit.CHANGED, DualEdit.changedSince(now, seen.live))
+        assertEquals(DualEdit.CHANGED, DualEdit.changedSince(null, seen.live))
+        // a new one: someone named in it got a dual on another device meanwhile
+        val other = apply(r, DualEdit.write(writer(true), draft(ends = listOf(kai, moss))))!!
+        assertTrue(other.newSince(listOf(wren, kai), emptyList()))
+        assertFalse(other.newSince(listOf(wren, ash), emptyList()))
+    }
+
+    @Test fun bringingBackIsRefusedWhileADualInForceHoldsOneOfItsMembers() {
+        val m = model(listOf(dualRow(1, listOf(wren, ember)) { put("until_at", DEC1) }, dualRow(2, listOf(ember, kai)) { put("since_at", DEC1 + DAY) }))
+        val d = m.duals!!
+        val past = d.past(wren).single()
+        assertFalse(past.wentOn)
+        assertEquals("Ember already has a dual with Kai. End that one first.", DualEdit.blockedBy(d, listOf(past.dual), null, null, ::nameOf))
+        assertNull(DualEdit.blockedBy(d, listOf(past.dual), DEC1 + DAY, null, ::nameOf)) // until the other began, it fits
+    }
+
+    @Test fun everyStoredEndIsKeptAndOneThatReadsAsAnotherRests() {
+        val d = bind(listOf(dualRow(1, listOf(wren, ember, kai))), listOf(remap("replaced", wren, ember)))
+        val dual = d.live.single()
+        assertEquals(listOf(End(wren, listOf(ember), twin = true), End(ember, listOf(ember)), End(kai, listOf(kai))), dual.ends)
+        assertEquals("Wren" to "Reads as Ember", Duals.endName(dual.ends[0], ::nameOf) to Duals.endNote(dual.ends[0], ::nameOf) { false })
+        val ops = DualEdit.write(writer(true), draft(listOf(dual), listOf(ember, wren, kai, moss)))
+        assertEquals(ends(listOf(ember, wren, kai, moss)).toString(), ops.last().payload.getJSONArray("ends").toString())
+        // on Kai's page they are one alternate; on Ember's the recorded one reads as them
+        assertEquals(listOf(ember), Duals.others(dual, kai).map { it.id })
+        assertEquals(listOf(wren, kai), Duals.others(dual, ember).map { it.id })
+    }
+
+    @Test fun aDateHasToBeAfterItStartedAndNotInTheFuture() {
+        val d = listOf(Duals.Dual(listOf(Duals.Held("r", emptyList(), DEC1, null)), emptyList(), emptyList(), null, emptyMap()))
+        assertEquals("Choose a date that isn't in the future.", DualEdit.dateProblem(NOW + 1, d, NOW))
+        assertTrue(DualEdit.dateProblem(DEC1, d, NOW)!!.matches(Regex("^This dual started on .*2026\\. Choose a later date\\.$")))
+        assertEquals(null to null, DualEdit.dateProblem(DEC1 + 1, d, NOW) to DualEdit.dateProblem(1, emptyList(), NOW))
+    }
+
+    @Test fun offersOneSubsystemForAllNeverOneThatWouldPutSomeoneInsideThemselves() {
+        val g = rowId(800); val h = rowId(810)
+        fun sub(group: String, m: String) = listOf(Op(day0, "group.create", group, JSONObject().put("name", "Sub").put("kind", "subsystem")),
+            Op(day0 + 1, "pref.set", rowId(801), JSONObject().put("device", "").put("key", "member_subsystem:$m").put("value", group)))
+        fun inside(group: String, m: String) = Op(day0 + 2, "group.add_member", group, JSONObject().put("member_id", m))
+        fun of(ops: List<Op>) = Model.parse(projected(emptyList(), ops), ME, now = NOW)
+        fun offer(ops: List<Op>, members: List<String>, added: List<String> = members) = DualEdit.subsystemOffer(of(ops), members, added)
+        assertNull(offer(emptyList(), listOf(wren, ember)))
+        assertEquals(DualEdit.Offer.Share(g, wren, listOf(ember, kai), emptyList()), offer(sub(g, wren), listOf(wren, ember, kai)))
+        assertNull(offer(sub(g, wren), listOf(wren, ember), emptyList())) // a change that adds nobody asks nothing
+        assertEquals(DualEdit.Offer.Several, offer(sub(g, wren) + sub(h, ember), listOf(wren, ember, kai)))
+        val loop = offer(sub(g, wren) + inside(g, ash) + sub(h, ash) + inside(h, ember), listOf(wren, ember)) as DualEdit.Offer.Share
+        assertEquals(emptyList<String>() to listOf(ember), loop.members to loop.blocked)
+        assertEquals(listOf(false, true), listOf(DualEdit.shareOne(of(sub(g, wren)), listOf(wren, ember)),
+            DualEdit.shareOne(of(sub(g, wren) + Op(day0 + 3, "pref.set", rowId(802), JSONObject().put("device", "").put("key", "member_subsystem:$ember").put("value", g))), listOf(wren, ember))))
+        val twice = offer(sub(g, wren) + inside(g, kai) + inside(g, ember), listOf(wren, ember, kai)) as DualEdit.Offer.Share
+        assertEquals(listOf(ember) to listOf(kai), twice.members to twice.blocked)
+    }
+
+    @Test fun saysItPlainly() {
+        assertEquals("San Tiago shares Foxglove's subsystem", DualEdit.sharesText(listOf("San Tiago"), "Foxglove"))
+        assertEquals("San Tiago and Kai share Foxglove's subsystem", DualEdit.sharesText(listOf("San Tiago", "Kai"), "Foxglove"))
+        assertEquals("Foxglove and San Tiago share chats, speak in each other's chats, and count as each other for @front, reads and alerts.",
+            DualEdit.laterText(listOf("Foxglove", "San Tiago")))
+        assertEquals("The dual as it was ends now, and one with A, B and C starts. The old one stays in their records.", DualEdit.replaceText(listOf("A", "B", "C"), null))
+        assertEquals("San Tiago already has a dual with Kai. All three become alternates of each other.", DualEdit.alreadyText(listOf("San Tiago"), listOf("Kai"), 3))
+    }
+
+    @Test fun theRemapSheetHasADualsOwnWords() {
+        val d = bind(listOf(dualRow(1, listOf(wren, kai))))
+        assertEquals(listOf(wren, kai), d.live.flatMap { it.rows }.single { it.id == rowId(1) }.ends) // what RemapReview names a Dual row by
+        assertEquals("Ember becomes a dual of Kai, through Wren.", DualEdit.gainText("Ember", "Kai", "Wren"))
+        assertEquals("Wren is no longer a dual of Kai.", DualEdit.lossText("Wren", "Kai"))
+        assertEquals("The dual of Wren and Kai rests: both sides are the same member now.", DualEdit.restsText("Wren and Kai", "both sides are the same member now."))
+        assertEquals("The dual of Wren and Kai rests: one side has nobody left.", DualEdit.restsText("Wren and Kai", "one side has nobody left."))
+    }
+
+    // D-443: "who is whose alternate" and "which one shows" are answered in Duals.kt; nothing else asks
+    // core or reads relationship rows for it.
+    private val readers = mapOf(
+        "garden/vayne/chorus/data/Duals.kt" to "the choke point",
+        "garden/vayne/chorus/data/LocalRelationships.kt" to "the plain links of a profile (a v2 row is nobody's plain link)",
+    )
+    private val reads = Regex("""\bidentityShown\b|hidden_(lists|fronts)|"template"|(rows|optJSONObject)\((p, )?"relationship"\)""")
+
+    @Test fun onlyTheListedFilesReadDualRows() {
+        val root = listOf("src/main/kotlin", "app/src/main/kotlin").map(::File).first { it.isDirectory }
+        val found = root.walkTopDown().filter { it.isFile && it.extension == "kt" && reads.containsMatchIn(it.readText()) }
+            .map { it.relativeTo(root).invariantSeparatorsPath }.sorted().toList()
+        assertEquals(readers.keys.sorted(), found)
+        for (bad in listOf("identityShown(a, b, c)", "shown.idsOf(\"hidden_lists\")", "f.optString(\"template\") == \"dual\"",
+            "rows(p, \"relationship\")", "optJSONObject(\"relationship\")")) assertTrue(bad, reads.containsMatchIn(bad))
+    }
+}

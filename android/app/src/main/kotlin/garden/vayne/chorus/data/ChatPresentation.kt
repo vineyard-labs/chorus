@@ -33,6 +33,14 @@ object ChatPresentation {
      * fronting with it only for which side a bubble sits on (D-102, [aligned]). */
     fun presence(model: Model, channelId: String?): List<Entry> = recorded(model, channelId)
 
+    /** As the chat list's strip shows it: one of each dual (IDENTITY §5.4.1). */
+    fun shown(model: Model, channelId: String?): List<Entry> {
+        val duals = model.duals ?: return presence(model, channelId)
+        val named = model.namedFronts
+        val front = if (named == null) duals.me else channelId?.let { ChatSpeaker.frontOf(model, it) } ?: named.bodyId
+        return model.onFront(front, presence(model, channelId))
+    }
+
     /** The front exactly as switched. */
     fun recorded(model: Model, channelId: String?): List<Entry> {
         val named = model.namedFronts ?: return model.current

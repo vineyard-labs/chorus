@@ -20,7 +20,9 @@ object MemberDirectory {
     fun counts(model: Model, accountId: String?): Counts {
         val active = MemberOrdering.eligible(model.members, accountId, false)
         val fronting = frontingIds(model)
-        return Counts(active.size, active.count { it.id in fronting }, MemberOrdering.eligible(model.members, accountId, true).size)
+        // what each chip's list holds: a dual is one row, so it counts once (IDENTITY §5.4.1)
+        return Counts(model.listed(active).size, model.listed(active.filter { it.id in fronting }).size,
+            MemberOrdering.eligible(model.members, accountId, true).size)
     }
 
     /** A group's active members, in the members' own order (D-090). */
@@ -38,7 +40,7 @@ object MemberDirectory {
     /** "3 members", and who can see the group once a write has chosen it (F4.4, UI21 default:
      * nothing reads group visibility yet, so an unset one says nothing). */
     fun line(model: Model, group: Group, buckets: Map<String, String> = model.sharingBuckets.toMap()): String {
-        val n = members(model, group.id).size
+        val n = model.listed(members(model, group.id)).size // a dual counts once (IDENTITY §5.4.1)
         val count = "$n ${if (n == 1) "member" else "members"}"
         val seen = group.visibility?.let { runCatching { JSONObject(it) }.getOrNull() }?.let(ProfileAudience::of) ?: return count
         val who = if (seen.isPrivate(buckets.keys)) "only our system" else "${seen.label(buckets).lowercase()} can see it"

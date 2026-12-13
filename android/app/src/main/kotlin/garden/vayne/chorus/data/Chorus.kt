@@ -305,6 +305,37 @@ class Chorus private constructor(private val ctx: Context) {
             SyncWork.enqueue(ctx)
         }
 
+    /** A dual's batch (IDENTITY §5.4.1): [problem] is asked of the latest model on the store thread, right
+     * before writing, so rows that changed on another device are never written over. Throws with its
+     * words; nothing is written then. */
+    internal suspend fun saveDual(problem: (Duals?) -> String?, plan: (DualEdit.Writer) -> List<DualOp>) =
+        withContext(dispatcher) {
+            check(!signedOut && _status.value != Status.StorageError) { "The local replica could not be saved." }
+            val account = checkNotNull(device).accountId
+            val live = checkNotNull(replica)
+            // the rows as they are this moment, also when the model has not caught up yet
+            val p = projectionCache.takeUnless { rebuildPending.get() } ?: JSONObject(live.projection())
+            val now = System.currentTimeMillis()
+            val latest = Duals.of(p, account, now, Lineage.of(p, account, now, _model.value.lineage), _model.value.duals)
+            problem(latest)?.let { throw IllegalStateException(it) }
+            val template = DualEdit.Template.parse(uniffi.chorus_ffi.dualTemplate(account))
+            val hasType = p.optJSONObject("rows")?.optJSONObject("relationship_type")?.optJSONObject(template.id)?.optBoolean("exists") == true
+            val ops = plan(DualEdit.Writer(account, template, hasType, ::newId))
+            if (ops.isEmpty()) return@withContext
+            val out = JSONObject(live.createBatch(JSONArray(ops.map { it.json(account) }).toString(), deviceNow()))
+            try {
+                store.save(live.takeRecordChanges())
+            } catch (e: Exception) {
+                storageFailed(e)
+                throw e
+            }
+            rebuild()
+            refreshHeld(live)
+            sendAll(out.getJSONArray("frames"))
+            syncReady.value = false
+            SyncWork.enqueue(ctx)
+        }
+
     /** Import a `pk;export` file (D-005), safe to repeat → how many new items, and PluralKit
      * member id → our member id so avatars can follow. */
     suspend fun importPluralkit(exportJson: String): Pair<Int, Map<String, String>> =
@@ -548,9 +579,9 @@ class Chorus private constructor(private val ctx: Context) {
                 cached.also { Model.applyDelta(it, d) }
             }
             projectionCache = p
-            val next = Model.parse(p, dev.accountId, typingNames, _model.value.lineage)
+            val next = Model.parse(p, dev.accountId, typingNames, _model.value.lineage, duals = _model.value.duals)
             _model.value = next
-            wakeForLineage(next.lineage)
+            wakeAt(next)
             if (cached == null || d.optBoolean("full") ||
                 d.optJSONObject("front_systems")?.has(dev.accountId) == true ||
                 d.optJSONObject("fronts")?.has(dev.accountId) == true) {
@@ -562,10 +593,13 @@ class Chorus private constructor(private val ctx: Context) {
 
     private var lineageTimer: Job? = null // store thread only
 
-    /** A remap dated later starts, or one ends, with no op to say so: read everyone again then. */
-    private fun wakeForLineage(lineage: Lineage?) {
+    /** When a remap or a dual starts or ends with no op to say so. */
+    private fun until(model: Model): Long = minOf(model.lineage?.until ?: Long.MAX_VALUE, model.duals?.until ?: Long.MAX_VALUE)
+
+    /** Reads everyone again then. */
+    private fun wakeAt(model: Model) {
         lineageTimer?.cancel()
-        val at = lineage?.until?.takeIf { it != Long.MAX_VALUE }
+        val at = until(model).takeIf { it != Long.MAX_VALUE }
         lineageTimer = if (at == null) null else scope.launch {
             // in short steps: a delay stands still while the phone sleeps
             while (true) delay((at - System.currentTimeMillis()).takeIf { it > 0 }?.coerceAtMost(10 * 60_000L) ?: break)
@@ -781,7 +815,7 @@ class Chorus private constructor(private val ctx: Context) {
     fun setForeground(active: Boolean) {
         main.post {
             foreground = active
-            if (active) _model.value.lineage?.let { if (it.until <= System.currentTimeMillis()) rebuild() }
+            if (active && until(_model.value) <= System.currentTimeMillis()) rebuild()
             transition(SyncLink.Event.Wanted(foreground || workLeases > 0))
         }
     }
