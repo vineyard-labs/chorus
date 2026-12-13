@@ -1389,10 +1389,27 @@ value, the words it comes from, and the step that makes it act (§13.1):
   type's id and the two `reltype.set` payloads (v1, then v2), sent with the first dual only, in the
   same batch. A membership change of a combined group ends every one of its rows and its fresh row
   supersedes the leading one; changing who is usually shown edits `ends` in place, unless the one
-  chosen is only in a later row. A profile shows the replaced rows as the same dual, not as ended ones.
+  chosen is only in a later row. Every stored end is carried through an edit as stored, also one that
+  rests because it reads as someone already in the dual (shown by who was recorded); only taking
+  someone out drops an end, and never below two.
+- **The rows are the record (D1b round 2).** A device writes only to rows it names on screen.
+  *End* and *Bring it back* act on one set: the live group core gives, or the rows that ended at one
+  moment and are connected through a shared member (one entry under Ended, on each of their pages).
+  *Remove* tombstones only the rows of the dual on screen; the duals it took the place of (our rows
+  that ended when it started and share a member with it) are named in the question, ticked, and are
+  brought back until the removed one's end; unticked they stay under Ended. Before any write the rows
+  on screen (ids, ends, start, end, deleted) are compared with the latest projection, and a member of
+  the draft must not be in a live dual the write does not name; otherwise nothing is written and the
+  sheet says so. Bringing back is refused while a live dual holds one of its members.
+- **Dates are per person.** A profile dates each alternate by since when *they* have been an
+  alternate of that member: one interval over the rows that hold both, joined where they touch (two
+  who were never in one row, only in combined ones: since the later of their rows' starts). Someone
+  taken out is under Ended with their own dates; while a later dual of the same people goes on there
+  is nothing to bring back.
 - **What a number counts.** A number beside a list counts that list's rows, so a dual counts once
   (Members, Fronting, folders, groups, who is here, Away). Search, pickers, Select, Reorder, Quick
-  switch and the switcher list and count everyone.
+  switch and the switcher list and count everyone; so do the Members chips while searching or
+  selecting.
 - **Permanent template ids.** A live `reltype.delete` cannot delete this account's stable Dual
   or Contains type. Editing those templates remains possible.
 - **Every alternate stays reachable** (open point 5): a list row shows the chosen alternate with a small
