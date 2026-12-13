@@ -22,6 +22,8 @@ use crate::notify;
 
 pub mod access;
 pub mod expand;
+mod relations;
+pub use relations::*;
 pub mod lineage;
 pub mod presence;
 pub mod remap;
@@ -559,13 +561,18 @@ impl Effects {
         }
     }
 
+    fn merged_one_shown(&self, ty: &Effects) -> Option<OneShown> {
+        self.one_shown.clone().or_else(|| ty.one_shown.clone())
+    }
+
     /// This set's value for `effect` with every absent field taken from the type's defaults.
     pub fn merged_over(&self, ty: &Effects) -> Effects {
+        let one_shown = self.merged_one_shown(ty);
         Effects {
             see: self.see.or(ty.see),
             act: self.act.or(ty.act),
             inseparable: self.inseparable.or(ty.inseparable),
-            one_shown: self.one_shown.clone().or_else(|| ty.one_shown.clone()),
+            one_shown,
             side: self.side.or(ty.side),
             shown: self.shown.or(ty.shown),
             present: self.present.clone().or_else(|| ty.present.clone()),
@@ -580,6 +587,13 @@ impl Effects {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelType {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arity: Option<String>,
+    /// Template metadata. validate_patch checks roles and kinds on write.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub ends: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
     #[serde(default)]
     pub deleted: bool,
     /// v1 `is_symmetric`: one row reads the same from every end, ends are `peer`, every effect
@@ -608,6 +622,40 @@ pub struct RelType {
 }
 
 impl RelType {
+    pub fn dual(account: &str) -> Self {
+        let both = Some(Directed::BOTH);
+        Self {
+            id: stable_id(account, "reltype:dual"),
+            arity: Some("group".into()),
+            ends: serde_json::json!({"peer":["member"]}),
+            template: Some("dual".into()),
+            deleted: false,
+            is_symmetric: true,
+            directional: false,
+            reciprocal: false,
+            transitive: false,
+            exclusive: Exclusive::Off,
+            priority: 25,
+            effects: Effects {
+                see: both,
+                act: both,
+                side: both,
+                inseparable: Some(false),
+                one_shown: Some(OneShown::In(vec![ShowScope::Fronts, ShowScope::Lists, ShowScope::Others])),
+                present: Some(PresentValue::ByPurpose(
+                    ["mentions", "reading", "chat_alerts", "access", "authorship"]
+                        .into_iter()
+                        .map(|k| (k.to_string(), if k == "authorship" { Directed::OFF } else { Directed::BOTH }))
+                        .collect(),
+                )),
+                shown: Some(Directed::OFF),
+                listed: Some(Directed::OFF),
+                posts: Some(Directed::OFF),
+                see_messages: Some(Directed::OFF),
+            },
+        }
+    }
+
     /// D-521: `exclusive` names a role only on a directional type, whose ends are `from`/`to`.
     pub fn exclusive_valid(&self) -> bool {
         match self.exclusive {
@@ -622,6 +670,9 @@ impl RelType {
     pub fn contains() -> RelType {
         RelType {
             id: CONTAINS_RELTYPE.into(),
+            arity: Some("pair".into()),
+            ends: serde_json::json!({"from":["member"],"to":["group"]}),
+            template: Some("contains".into()),
             deleted: false,
             is_symmetric: false,
             directional: true,
@@ -947,5 +998,7 @@ pub fn resolve(cfg: &Config, m: &Moment<'_>) -> Resolution {
     Resolution { presence, counted }
 }
 
+#[cfg(test)]
+mod conformance;
 #[cfg(test)]
 mod tests;

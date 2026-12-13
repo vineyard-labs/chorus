@@ -64,6 +64,11 @@ pub fn fold_front(ops_json: String) -> Result<String, CoreError> {
     wrap(api::fold_front(&ops_json))
 }
 
+#[uniffi::export]
+pub fn identity_shown(projection: String, account: String, at: i64) -> Result<String, CoreError> {
+    wrap(api::identity_shown(&projection, &account, at))
+}
+
 /// Own-account named-front state. Follower views require separate reveal-time filtering.
 #[uniffi::export]
 pub fn resolve_front_system(system_json: String) -> Result<String, CoreError> {
@@ -204,6 +209,12 @@ pub fn remap_preview(input_json: String) -> Result<String, CoreError> {
 #[uniffi::export]
 pub fn contains_row_id(account_id: String, member_id: String) -> String {
     api::contains_row_id(&account_id, &member_id)
+}
+
+/// The shipped Dual type's id and the payloads that write it (IDENTITY §5.4.1).
+#[uniffi::export]
+pub fn dual_template(account_id: String) -> String {
+    api::dual_template(&account_id)
 }
 
 /// D-132: Notes' `#tags`, per message and as chips (`chorus_core::api::note_tags`).

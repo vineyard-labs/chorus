@@ -79,7 +79,7 @@ class FrontWidget : AppWidgetProvider() {
             val named = model.namedFronts
             val body = named?.bodyId?.ifEmpty { null } ?: account
             val entries = if (named != null) named.entries(body) else model.current
-            val scene = FrontScene.build(model, body, entries, account)
+            val scene = FrontScene.shown(model, body, entries, account)
             val layers = scene.all.filter { !it.separate }.take(3).map { l ->
                 l.name to l.entries.mapNotNull { model.subject(it.subjectType, it.subjectId) }
             }

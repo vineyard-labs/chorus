@@ -1,12 +1,11 @@
 // What core's remap preview is asked with (IDENTITY §4.6, slice I3b): this device's copy of the
 // account as `identity::Config`, its chats and its other references. Nothing is worked out here;
 // the server builds the same `Config` from its tables (`access/identity.rs` `load_config`).
-import { channels, groups, memberListItems, memberLists, members, membership, reactions, relationships, relationshipTypes, spaces } from './data';
+import { channels, memberListItems, memberLists, members, reactions, spaces } from './data';
 import type { CurrentFrontSystem, FrontHistoryRow } from './core/fronts';
 import { closedAt, pollOf } from './polls';
 import { payloadEntries, type Answers, type Archive, type Draft, type PastSwitches, type SwitchRef } from './remap';
 import { readSetting } from './room-speakers';
-import { memberSubsystems } from './subsystems';
 import type { Projection } from './sync/client';
 
 type Rows = Record<string, { exists: boolean; fields: Record<string, unknown> }>;
@@ -100,37 +99,12 @@ function presence(p: Projection, accountId: string): CurrentFrontSystem['system'
   return { layers: {}, fronts: { [accountId]: { id: accountId, name: 'Body', own, authorship_layers: null, notification_layers: null } } };
 }
 
-const NO_CLOCK = '000000000000-0000-00000000';
-
-function config(p: Projection, accountId: string, remaps: RecordedRemap[]): Json {
-  const raw = (p.rows.member ?? {}) as Rows;
-  const inGroup = membership(p);
-  const own = ownMembers(p, accountId);
-  const ours = new Set(own.map((m) => m.id));
-  return {
-    account_id: accountId,
-    members: Object.fromEntries(own.map((m) => [m.id, {
-      id: m.id, archived: m.archived, deleted: m.deleted, is_self: m.is_self === true, visibility: raw[m.id]?.fields.visibility ?? null,
-    }])),
-    groups: Object.fromEntries(groups(p).map((g) => [g.id, {
-      id: g.id, kind: g.kind, parent: g.parent_id ?? null, deleted: g.deleted, members: [...(inGroup.get(g.id) ?? [])].sort(),
-    }])),
-    types: Object.fromEntries(relationshipTypes(p).map((t) => [t.id, { id: t.id, is_symmetric: t.is_symmetric === true, directional: !t.is_symmetric }])),
-    relations: relationships(p)
-      .filter((r) => r.to_kind === 'member' && r.to_id && ours.has(r.from_member_id) && ours.has(r.to_id))
-      .map((r) => {
-        const same = relationshipTypes(p).find((t) => t.id === r.type_id)?.is_symmetric;
-        return { id: r.id, type_id: r.type_id, ends: [
-          { role: same ? 'peer' : 'from', kind: 'member', id: r.from_member_id },
-          { role: same ? 'peer' : 'to', kind: 'member', id: r.to_id },
-        ] };
-      }),
-    prefs: {
-      hide_private: prefsUnder(p, accountId, 'chat.hide_private').get('') !== false,
-      member_subsystem: Object.fromEntries([...memberSubsystems(p, accountId)].map(([m, g]) => [m, [g, NO_CLOCK]])),
-    },
-    lineage: { remaps },
-  };
+// Core filters account rows inside the shared device loader. Keep unrelated
+// tables, including message bodies, out of the local preview input.
+function identityRows(p: Projection) {
+  const { member, member_group, relationship_type, relationship, pref } = p.rows;
+  return { rows: { member, member_group, relationship_type, relationship, pref },
+    sets: { group_membership: p.sets.group_membership } };
 }
 
 /** The members' chats: the only ones a list of members closes (D-097, D-098). */
@@ -170,7 +144,8 @@ export function previewBase(p: Projection, accountId: string, remaps: RecordedRe
     if (ours.has(member) && value && typeof value === 'object') rules[member] = Object.values(value).filter((v) => v != null).length;
   return {
     at: now,
-    config: config(p, accountId, remaps),
+    config: { account_id: accountId, lineage: { remaps } },
+    projection: identityRows(p),
     presence: presence(p, accountId),
     chats: chats(p),
     inputs: {

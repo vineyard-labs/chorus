@@ -427,8 +427,8 @@ impl Replica {
         let seen = self.store.cursor(&n.scope);
         let o = Op {
             id,
+            v: op::patch_version(&n.kind, &n.payload),
             kind: n.kind,
-            v: op::CURRENT_V,
             scope: n.scope,
             entity_id: n.entity_id,
             hlc,

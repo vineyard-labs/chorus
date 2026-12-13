@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -147,7 +148,7 @@ internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
     val named = model.namedFronts
     val bodyId = named?.bodyId?.ifEmpty { null } ?: accountId
     val entries = if (named != null) named.entries(bodyId) else model.current
-    val scene = FrontScene.build(model, bodyId, entries, accountId)
+    val scene = FrontScene.shown(model, bodyId, entries, accountId)
     val since = rememberSince(chorus, model, bodyId)
     val revision by chorus.frontHistoryRevision.collectAsState()
     val history by produceState<NamedHistory?>(null, revision, bodyId, named != null) {
@@ -268,7 +269,7 @@ internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
                 for (id in shownIds) when (id) {
                     "write" -> if (firstDay?.welcome != true) item(key = "write") { WriteRow(self, routes.onWrite) }
                     "fronting" -> item(key = "fronting") {
-                        FrontingNowCard(model, scene, since, now, onFace = { placing = it }, onSwitch = { switcher = true }, onLog = { logging = true })
+                        FrontingNowCard(model, scene, entries, since, now, onFace = { placing = it }, onSwitch = { switcher = true }, onLog = { logging = true })
                     }
                     "handover" -> handoverCard?.let { card -> item(key = "handover") {
                         HandoverHomeCard(card, reading, onOpen = { routes.onChat(handoverChat?.spaceId, card.channelId, card.id) }, onRead = {
@@ -417,7 +418,7 @@ private fun HomeEmptyCard(icon: Int, text: String) {
 
 /** F0.1 (a): who's here in Body, ringed as their layer looks, since when, Switch and Log a past one. */
 @Composable
-private fun FrontingNowCard(model: Model, scene: FrontScene, since: Map<String, Long>, now: Long, onFace: (Subject) -> Unit,
+private fun FrontingNowCard(model: Model, scene: FrontScene, entries: List<Entry>, since: Map<String, Long>, now: Long, onFace: (Subject) -> Unit,
     onSwitch: () -> Unit, onLog: () -> Unit) {
     val p = LocalChorusPalette.current
     val time = DateFormat.getTimeInstance(DateFormat.SHORT)
@@ -432,7 +433,13 @@ private fun FrontingNowCard(model: Model, scene: FrontScene, since: Map<String, 
         }
         if (here.isEmpty()) Text("No one fronting", color = p.ink3, fontSize = 14.sp, modifier = Modifier.padding(vertical = 8.dp))
         else Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            for ((e, l) in here.take(12)) model.subject(e.subjectType, e.subjectId)?.let { s -> PresenceFace(s, l) { onFace(s) } }
+            // one of each dual, with "⇄" to whoever else is on the front (IDENTITY §5.4.1)
+            for ((e, l) in here.take(12)) model.subject(e.subjectType, e.subjectId)?.let { s ->
+                Column(Modifier.widthIn(max = 120.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    PresenceFace(s, l) { onFace(s) }
+                    FrontSwap(model, scene.frontId, entries, e) { x -> model.subject(x.subjectType, x.subjectId)?.let(onFace) }
+                }
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             HomeButton("Switch", R.drawable.ic_switch_arrows, p.accent, p.onAccent, Modifier.weight(1f), onSwitch)

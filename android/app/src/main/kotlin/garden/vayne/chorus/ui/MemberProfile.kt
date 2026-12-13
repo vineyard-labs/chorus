@@ -531,6 +531,6 @@ private fun ProfileAbout(chorus: Chorus, model: Model, member: Member, bundle: P
         }
         if (linkError != null) Text(linkError.orEmpty(), color = p.danger, style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(top = 8.dp))
-        AboutRow("Relationships", LocalRelationships.rows(model, member.id).size.toString(), onRelationships)
+        AboutRow("Relationships", (LocalRelationships.rows(model, member.id).size + (model.duals?.of(member.id)?.size ?: 0)).toString(), onRelationships)
     }
 }

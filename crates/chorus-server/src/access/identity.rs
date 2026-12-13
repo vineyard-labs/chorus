@@ -21,7 +21,7 @@
 //! | `Config.groups[]` | `member_group`: `kind`, `effective_parent_id`, `deleted_at`, `visibility` |
 //! | `Config.groups[].members` | `group_membership` rows with `is_present`, by member id |
 //! | `Config.states[]` | `custom_state`: `id`, `deleted_at` (I1 never reads states) |
-//! | `Config.types`, `.relations` | none: today's relation rows are v1 with no effects, and no Contains row exists, so containment comes from the `member_subsystem:` pref alone (§3.6) |
+//! | `Config.types`, `.relations` | none until step 2 (§13.1): Dual display is device-only. Only the legacy `member_subsystem:` pref supplies containment (§3.6) |
 //! | `Config.prefs.member_subsystem` | `pref` keys `member_subsystem:<member>`, device `''`: the value and `pref.hlc` (the winning clock) |
 //! | `Config.prefs.hide_private` | `pref` key `chat.hide_private`: `false` turns it off, anything else leaves it on (§9.6) |
 //! | `Config.prefs.fronting_layers` | `pref` key `identity.fronting_layers`, device `''`: the layer ids (D-260); absent means Fronting and Co-conscious |

@@ -1,191 +1,87 @@
-//! The identity resolver's conformance fixtures (`docs/IDENTITY.md` §11.5, SYNC §9):
-//! `fixtures/identity/<area>/<file>.json`, each file a `description` and a list of `cases`.
-//!
-//! A case is an input — the account's configuration (`identity::Config`), a moment (`at`, the
-//! presence as a `front_system::System`, the reader) and the chats — and the expected resolution,
-//! written by hand from the document's rules. `expect.counted` is the whole stage-3 value, so a
-//! change in any pool, edge or order fails the case; `expect.queries` pins stage 4's answers one
-//! call at a time. `expect.closed` pins §1.6's closed cycles.
-//!
-//! The same files are the cross-language contract: a Kotlin or TypeScript reimplementation must
-//! pass them too, so they name no Rust type.
-//!
-//! A case with a `call` (`lineage_resolve`, `lineage_resolve_many`, `remap_preview`) is a JSON-in /
-//! JSON-out case instead: its `input` goes through the `chorus_core::api` function the wasm and
-//! UniFFI bindings wrap, and the answer must equal `expect`. The web (`web/src/lib/core/identity.test.ts`)
-//! and Android (`IdentityConformanceTest`) runners run exactly these cases through their bridges.
-
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-
-use chorus_core::front_projection::Current;
-use chorus_core::front_system::System;
-use chorus_core::identity::access::{self, Chat, ChatAccess};
-use chorus_core::identity::{self, Config, Moment, Settle};
-use serde::Deserialize;
+//! Step 1 exercises the shipping acting set. The full graph fixtures live in identity::conformance.
+use chorus_core::identity::{self, RelType, access, device_config};
 use serde_json::{Value, json};
 
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/identity")
-}
-
-fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
-        let path = entry.expect("entry").path();
-        // `lineage/records/` holds op-level record fixtures with their own runner (`remap_records.rs`)
-        if path.is_dir() && path.file_name().is_some_and(|n| n == "records") {
-            continue;
-        }
-        if path.is_dir() {
-            collect(&path, out);
-        } else if path.extension().is_some_and(|e| e == "json") {
-            out.push(path);
-        }
+#[test]
+fn dual_groups() {
+    let data: Value =
+        serde_json::from_str(include_str!("../../../fixtures/identity/relations/dual_groups.json")).unwrap();
+    for case in data["cases"].as_array().unwrap() {
+        let p = &case["projection"];
+        let got = identity::identity_shown(p, "acct", 10);
+        assert_eq!(serde_json::to_value(got).unwrap(), case["expect"], "{}", case["name"]);
+        let cfg = device_config(p, "acct");
+        let dual = RelType::dual("acct");
+        assert_eq!(cfg.types[&dual.id], dual);
+        let mut plain = cfg.clone();
+        plain.relations.clear();
+        let entries: Vec<chorus_core::front::Entry> =
+            serde_json::from_value(p["fronts"]["acct"]["current"].clone()).unwrap();
+        let system = chorus_core::front_system::System::legacy(
+            "acct",
+            entries
+                .into_iter()
+                .map(|e| chorus_core::front_system::Presence {
+                    subject_type: e.subject_type,
+                    subject_id: e.subject_id,
+                    layer_id: e.level.as_str().into(),
+                    is_primary: e.is_primary,
+                })
+                .collect(),
+        );
+        let presence = chorus_core::front_projection::Current { resolved: system.resolve(), system };
+        let moment = identity::Moment { at: 10, presence: &presence, reader: Some("a") };
+        let chats: access::Chats = serde_json::from_value(json!({"room":{"id":"room","listed":["b"]}})).unwrap();
+        let answer = |c: &identity::Config| {
+            let r = identity::resolve(c, &moment);
+            let count = r.counted.value();
+            (access::chat(c, count, &chats, "room", Some("a")), access::may_speak(c, count, &chats, "room", "a"))
+        };
+        assert_eq!(answer(&cfg), answer(&plain), "{}", case["name"]);
     }
-}
-
-#[derive(Deserialize)]
-struct File {
-    #[allow(dead_code)]
-    description: String,
-    cases: Vec<Value>,
-}
-
-/// A JSON-in / JSON-out case (IDENTITY §11.5): one `chorus_core::api` call.
-#[derive(Deserialize)]
-struct Call {
-    name: String,
-    why: String,
-    call: String,
-    input: Value,
-    expect: Value,
-}
-
-#[derive(Deserialize)]
-struct Case {
-    name: String,
-    /// Which rule of `docs/IDENTITY.md` this case pins, in one line.
-    #[allow(dead_code)]
-    why: String,
-    config: Config,
-    #[serde(default)]
-    at: i64,
-    #[serde(default)]
-    presence: System,
-    #[serde(default)]
-    chats: BTreeMap<String, Chat>,
-    #[serde(default)]
-    reader: Option<String>,
-    expect: Expect,
-}
-
-#[derive(Deserialize)]
-struct Expect {
-    counted: Value,
-    #[serde(default)]
-    closed: Vec<Vec<String>>,
-    #[serde(default)]
-    queries: Vec<Query>,
-}
-
-#[derive(Deserialize)]
-struct Query {
-    call: String,
-    #[serde(default)]
-    channel: Option<String>,
-    #[serde(default)]
-    member: Option<String>,
-    #[serde(default)]
-    speakers: Vec<String>,
-    #[serde(default)]
-    reader: Option<String>,
-    #[serde(default)]
-    listed: Option<Vec<String>>,
-    expect: Value,
-}
-
-fn pretty(v: &Value) -> String {
-    serde_json::to_string_pretty(v).unwrap_or_default()
 }
 
 #[test]
-fn identity_fixtures_pass() {
-    let mut paths = Vec::new();
-    collect(&root(), &mut paths);
-    paths.sort();
-    assert!(!paths.is_empty(), "no identity fixtures found under {}", root().display());
-    let mut failures = Vec::new();
-    for path in &paths {
-        let text = std::fs::read_to_string(path).expect("read");
-        let file: File = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        for case in &file.cases {
-            if case.get("call").is_some() {
-                let c: Call =
-                    serde_json::from_value(case.clone()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                if let Err(why) = run_call(&c) {
-                    failures.push(format!("{}: {}\n  pins: {}\n{why}", path.display(), c.name, c.why));
+fn acting_is_decided_only_at_live_rows() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/identity");
+    let mut calls = 0;
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap();
+        for line in src.lines().filter(|l| !l.trim().starts_with("//")) {
+            if line.contains("acting(") && !line.contains("fn acting(") {
+                assert!(path.ends_with("expand.rs"));
+                calls += 1;
+            }
+            // Catch re-deriving the policy without calling acting, including a
+            // filter on an id or an explicit Contains-only branch.
+            let compact: String = line.split_whitespace().collect();
+            if !path.ends_with("tests.rs") && !path.ends_with("relations.rs") {
+                if compact.contains(".type_id==") || compact.contains(".type_id!=") {
+                    assert_eq!(compact, "ifa.type_id!=b.type_id{", "policy outside acting: {line}");
                 }
-                continue;
+                if compact.contains("contains_type_id(") || compact.contains("CONTAINS_RELTYPE") {
+                    assert!(
+                        path.ends_with("mod.rs")
+                            || compact == "letcontains_type=super::contains_type_id(&cfg.account_id);",
+                        "policy outside acting: {line}"
+                    );
+                }
             }
-            let case: Case = serde_json::from_value(case.clone()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            if let Err(why) = run(&case) {
-                failures.push(format!("{}: {}\n  pins: {}\n{why}", path.display(), case.name, case.why));
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{} identity case(s) failed:\n\n{}", failures.len(), failures.join("\n\n"));
-}
-
-fn run(case: &Case) -> Result<(), String> {
-    let presence = Current { system: case.presence.clone(), resolved: case.presence.resolve() };
-    let moment = Moment { at: case.at, presence: &presence, reader: case.reader.as_deref() };
-    let resolution = identity::resolve(&case.config, &moment);
-    match &resolution.counted {
-        Settle::Settled { rounds: 0, closed, .. } => {
-            if *closed != case.expect.closed {
-                return Err(format!(
-                    "closed cycles: expected {}\n got {}",
-                    pretty(&json!(case.expect.closed)),
-                    pretty(&json!(closed))
-                ));
+            if line.contains("Acting::") {
+                assert!(path.ends_with("expand.rs") || path.ends_with("relations.rs"));
             }
         }
-        Settle::Settled { rounds, .. } => return Err(format!("stage 3 iterated {rounds} rounds; I1 never iterates")),
-        Settle::Unsettled { .. } => {
-            return Err("stage 3 is unsettled; containment closures always settle (§1.6)".into());
+        if path.ends_with("expand.rs") {
+            let live = src.split("fn live_rows").nth(1).unwrap().split("fn member_of").next().unwrap();
+            assert_eq!(live.matches("acting(").count(), 1);
+            assert_eq!(src.matches("merged_over(").count(), 1);
         }
     }
-    let counted = resolution.counted.value();
-    let got = serde_json::to_value(counted).map_err(|e| e.to_string())?;
-    if got != case.expect.counted {
-        return Err(format!("counted: expected\n{}\n got\n{}", pretty(&case.expect.counted), pretty(&got)));
-    }
-    for query in &case.expect.queries {
-        let channel = query.channel.as_deref().unwrap_or_default();
-        let member = query.member.as_deref().unwrap_or_default();
-        let got: Value = match query.call.as_str() {
-            "chat" => {
-                let reader = query.reader.as_deref().or(case.reader.as_deref());
-                let answer: ChatAccess = access::chat(&case.config, counted, &case.chats, channel, reader);
-                serde_json::to_value(answer).map_err(|e| e.to_string())?
-            }
-            "may_speak" => json!(access::may_speak(&case.config, counted, &case.chats, channel, member)),
-            "side" => json!(access::side(&case.config, counted, &query.speakers)),
-            "profile_posts" => json!(access::profile_posts(&case.config, counted, member)),
-            "audience" => json!(access::audience(&case.config, counted, query.listed.as_deref())),
-            other => return Err(format!("unknown query call {other:?}")),
-        };
-        if got != query.expect {
-            return Err(format!(
-                "query {} {}: expected\n{}\n got\n{}",
-                query.call,
-                channel,
-                pretty(&query.expect),
-                pretty(&got)
-            ));
-        }
-    }
-    Ok(())
+    assert_eq!(calls, 1);
 }
 
 /// D-521, §3.2/§5.1: `exclusive` is `false`, `true` (every end) or one role. The wire accepts the
@@ -221,29 +117,4 @@ fn exclusive_reads_a_bool_or_a_role_d521() {
     let peer = RelType { directional: false, is_symmetric: true, ..contains.clone() };
     assert!(!peer.exclusive_valid(), "a role on a symmetric type names no end");
     assert!(RelType { exclusive: Exclusive::All, ..peer }.exclusive_valid());
-}
-
-fn text(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
-fn run_call(c: &Call) -> Result<(), String> {
-    use chorus_core::api;
-    let i = &c.input;
-    let int = |k: &str| i.get(k).and_then(Value::as_i64).unwrap_or(0);
-    let s = |k: &str| i.get(k).map(text).unwrap_or_default();
-    let got = match c.call.as_str() {
-        "lineage_resolve" => api::lineage_resolve(&s("rows"), &s("id"), int("written_at"), int("at"), &s("reading")),
-        "lineage_resolve_many" => api::lineage_resolve_many(&s("rows"), &s("items"), int("at"), &s("reading")),
-        "remap_preview" => api::remap_preview(&i.to_string()),
-        other => return Err(format!("unknown call {other:?}")),
-    }?;
-    let got: Value = serde_json::from_str(&got).map_err(|e| e.to_string())?;
-    if got != c.expect {
-        return Err(format!("{}: expected\n{}\n got\n{}", c.call, pretty(&c.expect), pretty(&got)));
-    }
-    Ok(())
 }

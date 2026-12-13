@@ -54,7 +54,7 @@ pub fn resolve(
     // §1.4/D-260: an unknown layer id is stored for offline use and selects nobody; the three
     // built-in levels are always defined, a custom one only through the account's layer registry
     // (and only while it is not deleted).
-    let mut known: BTreeSet<String> = ["front", "cocon", "present"].iter().map(|l| (*l).to_string()).collect();
+    let mut known: BTreeSet<String> = crate::sort::set(["front", "cocon", "present"].map(String::from));
     known.extend(system.layers.iter().filter(|(_, l)| !l.deleted).map(|(id, _)| id.clone()));
     let fronting: Vec<String> = fronting.iter().filter(|l| known.contains(*l)).cloned().collect();
     let mut fronts = system.resolve();

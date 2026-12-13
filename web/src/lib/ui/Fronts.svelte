@@ -6,6 +6,7 @@
   import Chip from './kit/Chip.svelte';
   import Button from './kit/Button.svelte';
   import { defineFront, resumeFollowing } from '../front.svelte';
+  import { dualsOf } from '../duals';
   import { frontLayers, frontList, type FrontSummary } from '../front-view';
   import * as fd from '../fronting-display';
   import { whoKey, whoMap, type Who } from '../fronting-subjects';
@@ -64,7 +65,8 @@
     if (f.state === 'unavailable') return f.issue === 'cycle' ? 'Following loops' : 'Source unavailable';
     return f.body ? 'Main' : 'Own layers';
   }
-  const sceneOf = (f: FrontSummary) => fd.scene(layers, f.entries, display, f.id, []);
+  const duals = $derived(dualsOf(projection)); // one of each dual, as the front card shows
+  const sceneOf = (f: FrontSummary) => fd.scene(layers, duals?.front(f.id, f.entries) ?? f.entries, display, f.id, []);
   const facesOf = (entries: FrontSummary['entries']) => entries.map((e) => who.get(whoKey(e.subject_type, e.subject_id))).filter((w): w is Who => !!w);
   function about(f: FrontSummary): string {
     const own = fd.front(display, f.id).about;

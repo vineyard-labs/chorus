@@ -11,6 +11,7 @@
   import { contains, holds, PREF as FOLDERS_PREF, setChat, toJson, withCustom, type Settings as FolderSettings } from '../chat-folders';
   import Lazy from './Lazy.svelte';
   import { screens } from '../lazy-screens';
+  import { dualsOf } from '../duals';
   import { actingOpts, bodyPresence, frontLayers } from '../front-view';
   import { authorCards, spaceTitle, type SpaceInfo } from '../spaces';
   import { defaultLevel, SPECIAL_LOOK, specialSubtitle } from '../special';
@@ -225,8 +226,8 @@
   // who is here now: the Body's presence, innermost layer first
   const layers = $derived(frontLayers(projection, sync.accountId));
   // members inside a fronting subsystem come with it (D-092, display only)
-  // the front exactly as switched (D-102: a subsystem's members don't each join the strip)
-  const expanded = $derived({ entries: bodyPresence(projection, sync.accountId), via: new Map<string, string>() });
+  // the front as switched (D-102: a subsystem's members don't each join the strip), one of each dual (IDENTITY §5.4.1)
+  const expanded = $derived({ entries: dualsOf(projection)?.front(sync.accountId, bodyPresence(projection, sync.accountId)) ?? bodyPresence(projection, sync.accountId), via: new Map<string, string>() });
   const here = $derived(expanded.entries.filter((e) => e.subject_type === 'member' && people.has(e.subject_id))
     .sort((a, b) => layers.findIndex((l) => l.id === a.level) - layers.findIndex((l) => l.id === b.level) || Number(b.is_primary) - Number(a.is_primary)));
   const layerName = (id: string) => layers.find((l) => l.id === id)?.name ?? '';
