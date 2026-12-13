@@ -79,6 +79,10 @@ pub struct Edge {
 /// §1.3.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Counted {
+    /// The moment at which stage 3 resolved; stage 4 reads `Config.lineage` at the same instant
+    /// without altering the serialized `Counted` fixture contract (§1.3, §4.4).
+    #[serde(skip)]
+    pub at: i64,
     /// Body's `access` pool, recorded (§1.4).
     pub here: Pool,
     /// Body's recorded member entries in the fronting layers (D-260), in Body's entry order: the
@@ -130,7 +134,7 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
     let front = fronts.fronts.get(body).filter(|f| !f.deleted);
     let _ = front;
     let access_entries = fronts.access.get(body).map(Vec::as_slice).unwrap_or(&[]);
-    let here = seeds(access_entries, body);
+    let here = seeds(cfg, at, access_entries, body);
     let fronting_layers = fronts.fronting_layers.clone();
     let fronting_entries: Vec<Presence> = fronts
         .fronts
@@ -144,7 +148,7 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
                 .collect()
         })
         .unwrap_or_default();
-    let fronting = seeds(&fronting_entries, body);
+    let fronting = seeds(cfg, at, &fronting_entries, body);
     let mut present: BTreeMap<String, BTreeMap<String, Pool>> = BTreeMap::new();
     for (front_id, resolved) in &fronts.fronts {
         let mut pools = BTreeMap::new();
@@ -157,7 +161,7 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
             let expansion = present_edges.get(purpose).map(Vec::as_slice).unwrap_or(&[]);
             pools.insert(
                 purpose.to_string(),
-                reach(&seeds(entries, front_id), Effect::Present, expansion, Walk::Against),
+                reach(&seeds(cfg, at, entries, front_id), Effect::Present, expansion, Walk::Against),
             );
         }
         present.insert(front_id.clone(), pools);
@@ -169,6 +173,7 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
     let closed = closed_cycles(&edges, &present_edges);
     Settle::Settled {
         value: Counted {
+            at,
             here,
             fronting,
             inseparable,
@@ -316,16 +321,37 @@ fn has_cycle_through_two_relations(edges: &[Edge], component: &BTreeSet<String>)
 
 // ─── §5.3 step 5: pools ──────────────────────────────────────────────────────
 
-/// A pool of the member entries of `entries`, in their order without repeats, each with the
-/// recorded-presence reason that put it there.
-fn seeds(entries: &[Presence], front: &str) -> Pool {
+/// A pool of the member entries of `entries`, read through lineage (`Current` at `at`, §4.4), in
+/// their order without repeats, each with the recorded-presence reason (and any lineage steps)
+/// that put it there.
+fn seeds(cfg: &Config, at: i64, entries: &[Presence], front: &str) -> Pool {
     let mut out: Pool = Vec::new();
-    let mut seen = BTreeSet::new();
+    if cfg.lineage.remaps.is_empty() {
+        let mut seen = BTreeSet::new();
+        for e in entries {
+            if e.subject_type == SubjectType::Member && seen.insert(e.subject_id.as_str()) {
+                let layers = vec![e.layer_id.clone()];
+                let why = Reason::Here { front: front.to_string(), layers: layers.clone() };
+                out.push(Entry { member: e.subject_id.clone(), layers, primary: e.is_primary, why: vec![why] });
+            }
+        }
+        return out;
+    }
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for e in entries {
-        if e.subject_type == SubjectType::Member && seen.insert(e.subject_id.as_str()) {
+        if e.subject_type != SubjectType::Member {
+            continue;
+        }
+        for (heir, steps) in lineage::paths(&cfg.lineage, &e.subject_id, 0, at, Reading::Current) {
+            if let Some(&idx) = seen.get(&heir) {
+                out[idx].primary |= e.is_primary;
+                continue;
+            }
+            seen.insert(heir.clone(), out.len());
             let layers = vec![e.layer_id.clone()];
-            let why = Reason::Here { front: front.to_string(), layers: layers.clone() };
-            out.push(Entry { member: e.subject_id.clone(), layers, primary: e.is_primary, why: vec![why] });
+            let mut why = vec![Reason::Here { front: front.to_string(), layers: layers.clone() }];
+            why.extend(steps);
+            out.push(Entry { member: heir, layers, primary: e.is_primary, why });
         }
     }
     out

@@ -432,14 +432,12 @@ struct Side<'a> {
 
 impl Side<'_> {
     /// Everyone of ours who can see `chat` (D-097, D-098): the members it lists and everyone inside
-    /// them, however deep (D-110). Stage 4 answers it (`ChatAccess.kept`); only the listed ids are
-    /// read through lineage here, because stage 4 reads them as stored until I3f gives it the moment.
-    /// TODO(I3f): then pass the chat as it is (a swap read twice would swap back).
+    /// them, however deep (D-110). Stage 4 answers it (`ChatAccess.kept`), reading `chat.listed`
+    /// through lineage itself (I3f).
     fn seers(&self, chat: &Chat, remap: &str, at: i64) -> Vec<(String, String)> {
         let Ok(stored) = &chat.listed else { return Vec::new() };
         let listed = reach(&self.cfg.lineage, remap, stored, at);
-        let read = Chat { listed: Ok(listed.iter().map(|(h, _)| h.clone()).collect()), ..chat.clone() };
-        let chats = Chats::from([(chat.id.clone(), read)]);
+        let chats = Chats::from([(chat.id.clone(), chat.clone())]);
         let answer = access::chat(self.cfg, self.counted, &chats, &chat.id, None);
         let via = |h: &String| self.came_through(h, &listed, &answer.why);
         answer.kept.iter().map(|h| (h.clone(), via(h))).collect()

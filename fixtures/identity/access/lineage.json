@@ -1,0 +1,501 @@
+{
+  "description": "IDENTITY §4.4, §4.5, §5.7 (I3f): chat access, speakers, exclusions, presence, and message members audiences follow lineage (Current at the evaluation time); ended listed members close the chat for us.",
+  "cases": [
+    {
+      "name": "replaced heir inherits DM access, speakers, and fronting presence",
+      "why": "§4.4: wren replaced by ember; a D-098 chat listing wren keeps ember as kept/speaker, and a fronting wren reads as ember from effective_at",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "wren": { "id": "wren" },
+          "ember": { "id": "ember" },
+          "other": { "id": "other" }
+        },
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                { "id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced" }
+              ]
+            }
+          ]
+        }
+      },
+      "at": 150,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              { "subject_type": "member", "subject_id": "wren", "layer_id": "front", "is_primary": true }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "dm": {
+          "id": "dm",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": ["wren"]
+        }
+      },
+      "expect": {
+        "counted": {
+          "here": [
+            {
+              "member": "ember",
+              "layers": ["front"],
+              "primary": true,
+              "why": [
+                { "here": { "front": "acct", "layers": ["front"] } },
+                { "lineage": { "remap": "r1", "entry": "e1", "from": "wren" } }
+              ]
+            }
+          ],
+          "fronting": [
+            {
+              "member": "ember",
+              "layers": ["front"],
+              "primary": true,
+              "why": [
+                { "here": { "front": "acct", "layers": ["front"] } },
+                { "lineage": { "remap": "r1", "entry": "e1", "from": "wren" } }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "ember",
+              "layers": ["front"],
+              "primary": true,
+              "why": [
+                { "here": { "front": "acct", "layers": ["front"] } },
+                { "lineage": { "remap": "r1", "entry": "e1", "from": "wren" } }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "ember",
+                  "layers": ["front"],
+                  "primary": true,
+                  "why": [
+                    { "here": { "front": "acct", "layers": ["front"] } },
+                    { "lineage": { "remap": "r1", "entry": "e1", "from": "wren" } }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "ember",
+                  "layers": ["front"],
+                  "primary": true,
+                  "why": [
+                    { "here": { "front": "acct", "layers": ["front"] } },
+                    { "lineage": { "remap": "r1", "entry": "e1", "from": "wren" } }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "ember",
+                  "layers": ["front"],
+                  "primary": true,
+                  "why": [
+                    { "here": { "front": "acct", "layers": ["front"] } },
+                    { "lineage": { "remap": "r1", "entry": "e1", "from": "wren" } }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "ember",
+                  "layers": ["front"],
+                  "primary": true,
+                  "why": [
+                    { "here": { "front": "acct", "layers": ["front"] } },
+                    { "lineage": { "remap": "r1", "entry": "e1", "from": "wren" } }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "ember",
+                  "layers": ["front"],
+                  "primary": true,
+                  "why": [
+                    { "here": { "front": "acct", "layers": ["front"] } },
+                    { "lineage": { "remap": "r1", "entry": "e1", "from": "wren" } }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": ["acct"]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "dm",
+            "expect": {
+              "visible": true,
+              "kept": ["ember"],
+              "speakers": ["ember"],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "dm", "member": "wren" } },
+                { "lineage": { "remap": "r1", "entry": "e1", "from": "wren" } }
+              ]
+            }
+          },
+          { "call": "may_speak", "channel": "dm", "member": "ember", "expect": true },
+          { "call": "may_speak", "channel": "dm", "member": "wren", "expect": false },
+          { "call": "may_speak", "channel": "dm", "member": "other", "expect": false },
+          { "call": "audience", "listed": ["wren"], "expect": { "only": ["ember"] } }
+        ]
+      }
+    },
+    {
+      "name": "all six remap modes in D-098 chats, exclusions, and message audiences",
+      "why": "§4.1/§4.4/§4.5: recreated/replaced transfer, shared grants both, dormant/unknown keep self, ended closes chat for us and empties audience/exclusions",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "rec_old": { "id": "rec_old" },
+          "rec_new": { "id": "rec_new" },
+          "sh_old": { "id": "sh_old" },
+          "sh_new": { "id": "sh_new" },
+          "dorm": { "id": "dorm" },
+          "unk": { "id": "unk" },
+          "gone": { "id": "gone" },
+          "other": { "id": "other" }
+        },
+        "prefs": {
+          "hide_private": false,
+          "chat_exclude": {
+            "shared_ex": ["rec_old", "gone"]
+          }
+        },
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                { "id": "e_rec", "from": ["rec_old"], "to": ["rec_new"], "mode": "recreated" },
+                { "id": "e_sh", "from": ["sh_old"], "to": ["sh_new"], "mode": "shared" },
+                { "id": "e_dorm", "from": ["dorm"], "to": [], "mode": "dormant" },
+                { "id": "e_unk", "from": ["unk"], "to": [], "mode": "unknown" },
+                { "id": "e_end", "from": ["gone"], "to": [], "mode": "ended" }
+              ]
+            }
+          ]
+        }
+      },
+      "at": 150,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              { "subject_type": "member", "subject_id": "other", "layer_id": "front", "is_primary": true }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "dm_rec": { "id": "dm_rec", "kind": "member_dm", "space": "dm", "listed": ["rec_old"] },
+        "dm_sh": { "id": "dm_sh", "kind": "member_dm", "space": "dm", "listed": ["sh_old"] },
+        "dm_dorm": { "id": "dm_dorm", "kind": "member_dm", "space": "dm", "listed": ["dorm"] },
+        "dm_unk": { "id": "dm_unk", "kind": "member_dm", "space": "dm", "listed": ["unk"] },
+        "dm_end": { "id": "dm_end", "kind": "member_dm", "space": "dm", "listed": ["gone"] },
+        "int_end": { "id": "int_end", "kind": "member_dm", "space": "internal", "listed": ["gone"] },
+        "shared_ex": { "id": "shared_ex", "kind": "text", "space": "shared", "listed": [] }
+      },
+      "expect": {
+        "counted": {
+          "here": [
+            {
+              "member": "other",
+              "layers": ["front"],
+              "primary": true,
+              "why": [{ "here": { "front": "acct", "layers": ["front"] } }]
+            }
+          ],
+          "fronting": [
+            {
+              "member": "other",
+              "layers": ["front"],
+              "primary": true,
+              "why": [{ "here": { "front": "acct", "layers": ["front"] } }]
+            }
+          ],
+          "shown": [
+            {
+              "member": "other",
+              "layers": ["front"],
+              "primary": true,
+              "why": [{ "here": { "front": "acct", "layers": ["front"] } }]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "other",
+                  "layers": ["front"],
+                  "primary": true,
+                  "why": [{ "here": { "front": "acct", "layers": ["front"] } }]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "other",
+                  "layers": ["front"],
+                  "primary": true,
+                  "why": [{ "here": { "front": "acct", "layers": ["front"] } }]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "other",
+                  "layers": ["front"],
+                  "primary": true,
+                  "why": [{ "here": { "front": "acct", "layers": ["front"] } }]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "other",
+                  "layers": ["front"],
+                  "primary": true,
+                  "why": [{ "here": { "front": "acct", "layers": ["front"] } }]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "other",
+                  "layers": ["front"],
+                  "primary": true,
+                  "why": [{ "here": { "front": "acct", "layers": ["front"] } }]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": ["acct"]
+        },
+        "queries": [
+          { "call": "may_speak", "channel": "dm_rec", "member": "rec_new", "expect": true },
+          { "call": "may_speak", "channel": "dm_rec", "member": "rec_old", "expect": false },
+          { "call": "may_speak", "channel": "dm_sh", "member": "sh_old", "expect": true },
+          { "call": "may_speak", "channel": "dm_sh", "member": "sh_new", "expect": true },
+          { "call": "may_speak", "channel": "dm_dorm", "member": "dorm", "expect": true },
+          { "call": "may_speak", "channel": "dm_unk", "member": "unk", "expect": true },
+          {
+            "call": "chat",
+            "channel": "dm_end",
+            "expect": {
+              "visible": false,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": true,
+              "why": [
+                { "listed": { "chat": "dm_end", "member": "gone" } },
+                { "lineage": { "remap": "r1", "entry": "e_end", "from": "gone" } },
+                { "default": { "rule": "no_longer_present" } }
+              ]
+            }
+          },
+          { "call": "may_speak", "channel": "dm_end", "member": "gone", "expect": false },
+          { "call": "may_speak", "channel": "dm_end", "member": "other", "expect": false },
+          {
+            "call": "chat",
+            "channel": "int_end",
+            "reader": "gone",
+            "expect": {
+              "visible": false,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": true,
+              "why": [
+                { "listed": { "chat": "int_end", "member": "gone" } },
+                { "lineage": { "remap": "r1", "entry": "e_end", "from": "gone" } },
+                { "default": { "rule": "no_longer_present" } }
+              ]
+            }
+          },
+          { "call": "may_speak", "channel": "shared_ex", "member": "rec_new", "expect": false },
+          { "call": "may_speak", "channel": "shared_ex", "member": "rec_old", "expect": true },
+          { "call": "may_speak", "channel": "shared_ex", "member": "other", "expect": true },
+          { "call": "audience", "listed": ["gone"], "expect": { "only": [] } },
+          { "call": "audience", "listed": ["sh_old"], "expect": { "only": ["sh_old", "sh_new"] } }
+        ]
+      }
+    },
+    {
+      "name": "bounded remap expires at until_at and reversed remap is ignored",
+      "why": "§4.2: Current stops applying a bounded remap at until_at and never applies a reversed remap",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "wren": { "id": "wren" },
+          "ember": { "id": "ember" },
+          "moss": { "id": "moss" },
+          "fern": { "id": "fern" }
+        },
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r_bounded",
+              "effective_at": 100,
+              "until_at": 200,
+              "scope": "partial",
+              "entries": [
+                { "id": "e1", "from": ["wren"], "to": ["ember"], "mode": "replaced" }
+              ]
+            },
+            {
+              "id": "r_rev",
+              "effective_at": 100,
+              "scope": "partial",
+              "reversed": true,
+              "entries": [
+                { "id": "e2", "from": ["moss"], "to": ["fern"], "mode": "replaced" }
+              ]
+            }
+          ]
+        }
+      },
+      "at": 200,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {
+        "dm_b": { "id": "dm_b", "kind": "member_dm", "space": "dm", "listed": ["wren"] },
+        "dm_r": { "id": "dm_r", "kind": "member_dm", "space": "dm", "listed": ["moss"] }
+      },
+      "expect": {
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": {
+            "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+          }
+        },
+        "queries": [
+          { "call": "may_speak", "channel": "dm_b", "member": "wren", "expect": true },
+          { "call": "may_speak", "channel": "dm_b", "member": "ember", "expect": false },
+          { "call": "may_speak", "channel": "dm_r", "member": "moss", "expect": true },
+          { "call": "may_speak", "channel": "dm_r", "member": "fern", "expect": false }
+        ]
+      }
+    },
+    {
+      "name": "swap and chain resolve once and preserve subsystem containment",
+      "why": "§4.2/§4.4: a swap (a->b, b->a) swaps once; a chain (c->d->e) reaches e; remapped subsystem and part still expand through Contains",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": { "id": "a" },
+          "b": { "id": "b" },
+          "c": { "id": "c" },
+          "d": { "id": "d" },
+          "e": { "id": "e" },
+          "garden": { "id": "garden" },
+          "grove": { "id": "grove" },
+          "moss": { "id": "moss" },
+          "fern": { "id": "fern" }
+        },
+        "groups": {
+          "g_sub": { "id": "g_sub", "kind": "subsystem", "members": ["moss"] }
+        },
+        "prefs": {
+          "member_subsystem": {
+            "garden": ["g_sub", "000000000001-0000-00000001"]
+          }
+        },
+        "lineage": {
+          "remaps": [
+            {
+              "id": "r1",
+              "effective_at": 100,
+              "scope": "partial",
+              "entries": [
+                { "id": "s1", "from": ["a"], "to": ["b"], "mode": "replaced" },
+                { "id": "s2", "from": ["b"], "to": ["a"], "mode": "replaced" },
+                { "id": "ch1", "from": ["c"], "to": ["d"], "mode": "replaced" },
+                { "id": "sub1", "from": ["garden"], "to": ["grove"], "mode": "replaced" },
+                { "id": "part1", "from": ["moss"], "to": ["fern"], "mode": "replaced" }
+              ]
+            },
+            {
+              "id": "r2",
+              "effective_at": 200,
+              "scope": "partial",
+              "entries": [
+                { "id": "ch2", "from": ["d"], "to": ["e"], "mode": "replaced" }
+              ]
+            }
+          ]
+        }
+      },
+      "at": 250,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {
+        "dm_a": { "id": "dm_a", "kind": "member_dm", "space": "dm", "listed": ["a"] },
+        "dm_b": { "id": "dm_b", "kind": "member_dm", "space": "dm", "listed": ["b"] },
+        "dm_c": { "id": "dm_c", "kind": "member_dm", "space": "dm", "listed": ["c"] },
+        "dm_sub": { "id": "dm_sub", "kind": "member_dm", "space": "dm", "listed": ["garden"] }
+      },
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [
+              { "from": "fern", "to": "grove", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }
+            ],
+            "posts": [
+              { "from": "grove", "to": "fern", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }
+            ],
+            "see": [
+              { "from": "fern", "to": "grove", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }
+            ],
+            "side": [
+              { "from": "fern", "to": "grove", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }
+            ]
+          },
+          "shown": [],
+          "present": {
+            "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+          }
+        },
+        "queries": [
+          { "call": "may_speak", "channel": "dm_a", "member": "b", "expect": true },
+          { "call": "may_speak", "channel": "dm_a", "member": "a", "expect": false },
+          { "call": "may_speak", "channel": "dm_b", "member": "a", "expect": true },
+          { "call": "may_speak", "channel": "dm_b", "member": "b", "expect": false },
+          { "call": "may_speak", "channel": "dm_c", "member": "e", "expect": true },
+          { "call": "may_speak", "channel": "dm_c", "member": "c", "expect": false },
+          { "call": "may_speak", "channel": "dm_sub", "member": "grove", "expect": true },
+          { "call": "may_speak", "channel": "dm_sub", "member": "fern", "expect": true },
+          { "call": "may_speak", "channel": "dm_sub", "member": "garden", "expect": false },
+          { "call": "may_speak", "channel": "dm_sub", "member": "moss", "expect": false },
+          { "call": "audience", "listed": ["garden"], "expect": { "only": ["grove"] } }
+        ]
+      }
+    }
+  ]
+}

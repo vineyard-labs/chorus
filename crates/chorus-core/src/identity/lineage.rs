@@ -202,6 +202,93 @@ pub(crate) fn paths(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Re
     fold(l, id, written_at, at, reading).0
 }
 
+/// Both the per-heir paths and every lineage step visited (including an `ended` entry whose path
+/// list is empty), for stage 4's `ChatAccess.why` (§1.5, §4.5).
+pub(crate) fn paths_and_why(
+    l: &Lineage,
+    id: &str,
+    written_at: i64,
+    at: i64,
+    reading: Reading,
+) -> (Vec<(String, Vec<Reason>)>, Vec<Reason>) {
+    if l.remaps.is_empty() {
+        return (vec![(id.to_string(), Vec::new())], Vec::new());
+    }
+    fold(l, id, written_at, at, reading)
+}
+
+/// §4.2/§4.4: resolve a list of recorded member ids under `Reading::Current` at `at`, keeping
+/// first-seen order without repeats. An `ended` member contributes nothing.
+pub fn resolve_current(l: &Lineage, ids: &[String], at: i64) -> Vec<String> {
+    let mut out = Vec::with_capacity(ids.len());
+    if l.remaps.is_empty() {
+        let mut seen = BTreeSet::new();
+        for id in ids {
+            if seen.insert(id.as_str()) {
+                out.push(id.clone());
+            }
+        }
+        return out;
+    }
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        for heir in resolve(l, id, 0, at, Reading::Current).ids {
+            if seen.insert(heir.clone()) {
+                out.push(heir);
+            }
+        }
+    }
+    out
+}
+
+/// §4.4: recorded member ids that currently read as `member` at `at` (`Reading::Current`), ordered
+/// most recent ancestor first, excluding `member` itself. Used for `notify_member:<id>` fallback:
+/// an heir uses its own rule when set, else falls back to the member it took over from.
+pub fn ancestors(l: &Lineage, member: &str, at: i64) -> Vec<String> {
+    if l.remaps.is_empty() {
+        return Vec::new();
+    }
+    let mut remaps: Vec<&Remap> = l.remaps.iter().filter(|r| applicable(r, 0, at, Reading::Current)).collect();
+    if remaps.is_empty() {
+        return Vec::new();
+    }
+    sort::by(&mut remaps, |a, b| in_order(a, b));
+    let mut frontier: Vec<String> = vec![member.to_string()];
+    let mut candidates: Vec<String> = Vec::new();
+    let mut seen_candidates: BTreeSet<String> = BTreeSet::new();
+    for r in remaps.iter().rev() {
+        let mut prev: Vec<String> = Vec::new();
+        let mut seen_prev: BTreeSet<String> = BTreeSet::new();
+        for x in &frontier {
+            for e in &r.entries {
+                for f in &e.from {
+                    if heirs(e, f).iter().any(|h| h == x) {
+                        if seen_prev.insert(f.clone()) {
+                            prev.push(f.clone());
+                        }
+                        if f != member && seen_candidates.insert(f.clone()) {
+                            candidates.push(f.clone());
+                        }
+                    }
+                }
+            }
+            // If `r` had no entry naming `x` in `from`, `x` passed through `r` unchanged.
+            let remapped = r.entries.iter().any(|e| e.from.iter().any(|f| f == x));
+            if !remapped && seen_prev.insert(x.clone()) {
+                prev.push(x.clone());
+            }
+        }
+        frontier = prev;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|anc| resolve(l, anc, 0, at, Reading::Current).ids.iter().any(|h| h == member))
+        .collect()
+}
+
 type Paths = Vec<(String, Vec<Reason>)>;
 
 /// §4.2's total order.

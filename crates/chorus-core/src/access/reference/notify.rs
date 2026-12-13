@@ -124,7 +124,7 @@ pub fn notify_payload(w: &World, recipient: &str, source: &Op, now: i64) -> Opti
     let policy = chat_policy(w, recipient, cid, now);
     let (title, reply_as) = match policy.kept {
         Kept::Closed => return None,
-        Kept::Open => (base_title, mentioned_reply_as(w, recipient, source, &author_ids, &policy)),
+        Kept::Open => (base_title, mentioned_reply_as(w, recipient, source, &author_ids, &policy, now)),
         Kept::Members(kept) => {
             let first_name = w.member_shown_name(kept.first()).unwrap_or_else(|| "Someone".into());
             let title = format!("{base_title} · for {first_name}");
@@ -212,12 +212,21 @@ fn mentioned_reply_as(
     source: &Op,
     author_ids: &[&str],
     policy: &id_access::ChatPolicy,
+    now: i64,
 ) -> Option<String> {
     let pref = w.prefs.get(&(recipient.to_string(), String::new(), "notify_chat".into()))?;
     if pref.value.get("reply_as_mentioned").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    source
+    let lineage = w.identity_configs.get(recipient).map(|c| &c.lineage);
+    let authors_resolved: Vec<String> = match lineage {
+        Some(l) if !l.remaps.is_empty() => {
+            let raw: Vec<String> = author_ids.iter().map(|s| (*s).to_string()).collect();
+            crate::identity::lineage::resolve_current(l, &raw, now)
+        }
+        _ => author_ids.iter().map(|s| (*s).to_string()).collect(),
+    };
+    for m in source
         .payload
         .get("entities")
         .and_then(Value::as_array)
@@ -228,12 +237,20 @@ fn mentioned_reply_as(
                 && e.get("target_type").and_then(Value::as_str) == Some("member")
         })
         .filter_map(|e| e.get("target_id").and_then(Value::as_str))
-        .find(|m| {
-            !author_ids.contains(m)
-                && w.members.get(*m).is_some_and(|rec| rec.account_id == recipient)
-                && policy.speakers.allows(Some(m))
-        })
-        .map(str::to_string)
+    {
+        if !w.members.get(m).is_some_and(|rec| rec.account_id == recipient) {
+            continue;
+        }
+        let heirs: Vec<String> = match lineage {
+            Some(l) if !l.remaps.is_empty() => crate::identity::lineage::resolve_current(l, &[m.to_string()], now),
+            _ => vec![m.to_string()],
+        };
+        if let Some(heir) = heirs.into_iter().find(|h| !authors_resolved.contains(h) && policy.speakers.allows(Some(h)))
+        {
+            return Some(heir);
+        }
+    }
+    None
 }
 
 fn chat_policy(w: &World, account: &str, channel: &str, now: i64) -> id_access::ChatPolicy {
