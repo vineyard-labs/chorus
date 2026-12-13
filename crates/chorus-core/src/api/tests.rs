@@ -1,0 +1,1192 @@
+use super::*;
+use crate::replica::Replica;
+use crate::sync::{AckError, ClientStore, Digest, Read, Stamp};
+
+const OPS_SCOPE: &str = "space:0193a123-4567-7000-8000-000000000003";
+const UNSIGNED_WIRE_OP: &str = r#"{
+    "id":"plain-op","kind":"future.client_record","scope":"space:0193a123-4567-7000-8000-000000000003",
+    "v":9,"\u0076":1,"hlc":"0000000003e8-0000-00000001","device_at":1000,"seq":11,
+    "payload":{"v":1,"v":2,"wide":9007199254740993,"widened":18446744073709551616,
+               "tiny":1e-340,"zero":-0.0,"server_auth":null,"private":{"$serde_json::private::RawValue":"[7]"}}
+}"#;
+
+fn authored_ops_fixture() -> (Value, String) {
+    let fixtures: Vec<Value> =
+        serde_json::from_str(include_str!("../../../../fixtures/server_auth/bytes/v1.json")).unwrap();
+    let fixture = fixtures.into_iter().next().unwrap();
+    let body = fixture["op_json"].as_str().unwrap().strip_suffix('}').unwrap();
+    let record = format!(r#"{body},"server_\u0061uth":{}}}"#, fixture["server_auth"]);
+    (fixture, record)
+}
+
+#[test]
+fn legacy_journal_imports_only_this_devices_unstamped_writes() {
+    // node 10's own unsent write; another device's (node 11); a server copy with a seq (another
+    // account's message); a demoted copy (stamps, no seq); a receipt claim; a record row; junk
+    let own = r#"{"id":"own","kind":"message.send","scope":"space:s","hlc":"0000000003e8-0000-0000000a","device_at":1000,"payload":{"text":"hi"}}"#;
+    let other = own.replace(r#""id":"own""#, r#""id":"other""#).replace("0000000a", "0000000b");
+    let server = own.replace(r#""id":"own""#, r#""id":"srv""#).replace(
+        r#""payload""#,
+        r#""seq":4,"account_id":"acct-b","device_id":"dev-b","occurred_at":1,"received_at":1,"payload""#,
+    );
+    let demoted = own
+        .replace(r#""id":"own""#, r#""id":"demoted""#)
+        .replace(r#""payload""#, r#""account_id":"acct-b","received_at":1,"payload""#);
+    let claims =
+        own.replace(r#""id":"own""#, r#""id":"claims""#).replace(r#""payload""#, r#""server_auth":{"v":1},"payload""#);
+    let wrapped = r#"{"id":"own","record_format":1,"json":"{}"}"#;
+    let input = format!(r#"[{own},{other},{server},{demoted},{claims},{wrapped},7,{{"id":""}}]"#);
+    assert_eq!(legacy_journal_own(10, &input).unwrap(), "[0]");
+    assert_eq!(legacy_journal_own(11, &input).unwrap(), "[1]");
+    assert!(legacy_journal_own(10, "{not json").is_err());
+}
+
+fn ops_frame(rows: &str) -> String {
+    format!(r#"{{"\u0074":"o\u0070s","\u006fps":[{rows}],"scope":"{OPS_SCOPE}","\u0074o":16}}"#)
+}
+
+fn assert_ops_rejected_without_mutation(input: &str) -> String {
+    let mut replica = JsonReplica::new("dev", 1);
+    let saved = UNSIGNED_WIRE_OP.replace("plain-op", "already-saved");
+    let initial = Frame::Ops { scope: OPS_SCOPE.into(), ops: vec![decode_unsigned_wire_op(&saved).unwrap()], to: 11 };
+    replica.0.on_frame(initial, 1000);
+    replica.take_changes();
+
+    let cursors = replica.0.store.cursors.clone();
+    let clock = replica.0.clock.last;
+    let now = replica.0.engine.now;
+    let rows = js(&replica.0.store.ops);
+    let error = replica.on_frame(input, 10_000).unwrap_err();
+    assert_eq!(replica.0.store.cursors, cursors);
+    assert_eq!(replica.0.clock.last, clock);
+    assert_eq!(replica.0.engine.now, now);
+    assert_eq!(js(&replica.0.store.ops), rows);
+    let changes = replica.0.take_changes();
+    assert!(changes.meta.is_none() && changes.ops.is_empty() && changes.removed.is_empty());
+    error
+}
+
+#[test]
+fn raw_ops_mixed_page_preserves_wire_values_and_strict_canonical_bytes() {
+    let (fixture, signed_row) = authored_ops_fixture();
+    let input = ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row}"));
+    let page = decode_raw_ops_page(&input).unwrap().unwrap();
+    assert_eq!(page.scope, OPS_SCOPE);
+    assert_eq!(page.to, 16);
+    let [Record::Unsigned(unsigned), Record::WithEvidence(signed)] = page.records.as_slice() else {
+        panic!("expected one unsigned and one receipt-bearing record");
+    };
+    let legacy: Frame = parse("frame", &ops_frame(UNSIGNED_WIRE_OP)).unwrap();
+    let Frame::Ops { ops, .. } = legacy else { panic!("expected Ops") };
+    assert_eq!(js(unsigned), js(&ops[0]));
+
+    assert_authored_record(signed, &fixture);
+    assert_eq!(assert_ops_rejected_without_mutation(&input), "server-authenticated Ops require a record-aware replica");
+}
+
+fn assert_authored_record(signed: &server_auth::RecordWithEvidence, fixture: &Value) {
+    let evidence = signed.evidence();
+    let bytes = server_auth::canonical_bytes(
+        signed.op(),
+        fixture["instance_id"].as_str().unwrap(),
+        evidence.suite,
+        evidence.purpose,
+        evidence.key_id(),
+    )
+    .unwrap();
+    let hex = fixture["canonical_hex"].as_str().unwrap();
+    let expected: Vec<_> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    assert_eq!(bytes, expected);
+    assert_eq!(serde_json::to_value(evidence).unwrap(), fixture["server_auth"]);
+}
+
+#[test]
+fn raw_ops_retention_keeps_canonical_bytes_after_demotion() {
+    let (fixture, signed_row) = authored_ops_fixture();
+    let filtered = UNSIGNED_WIRE_OP
+        .replace("plain-op", "filtered-op")
+        .replace("future.client_record", "message.send")
+        .replace("0000000003e8-0000-00000001", "000000011170-0005-00000001");
+    let input = ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row},{filtered}"));
+    let mut replica = Replica::new("dev", 1);
+    replica.set_window(Some(2000));
+    let RawOpsPage { scope, records, to } = decode_raw_ops_page(&input).unwrap().unwrap();
+    let unsigned = records[0].op().clone();
+    let signed = records[1].op().clone();
+    let mut expected_clock = HlcClock::new(1);
+    for row in &records {
+        expected_clock.observe(row.hlc, 10_000);
+    }
+    assert!(replica.on_records(&scope, records, to, 10_000).is_empty());
+    let changes = replica.take_record_changes();
+    assert_eq!(changes.hlc_last, expected_clock.last);
+    assert_eq!(changes.meta.unwrap().cursor(&scope), to);
+    assert_eq!(changes.ops.len(), 2, "the old message is observed but not held");
+    let Record::WithEvidence(received) = &changes.ops[0] else { panic!("expected receipt") };
+    assert_authored_record(received, &fixture);
+    assert_eq!(replica.store.shown(&signed.id), Some(&signed));
+    assert_eq!(replica.store.digest(&scope), Digest::of([unsigned.id.as_str(), signed.id.as_str()]));
+
+    let out = replica.on_frame(
+        Frame::Welcome {
+            server_time: 10_001,
+            epoch: "restored".into(),
+            account_id: "device-account".into(),
+            offset_ms: 0,
+            scopes: vec![scope.clone()],
+            max_seq: Default::default(),
+            reconcile: true,
+            core_min: String::new(),
+            read_only: None,
+        },
+        10_001,
+    );
+    let [Frame::Push { ops, restore: true, .. }, Frame::Pull { after: 0, .. }] = out.as_slice() else {
+        panic!("expected the legacy restore batch and pull");
+    };
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].id, unsigned.id);
+    let pending: Vec<_> = replica.store.pending_records(true).collect();
+    assert_eq!(pending.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [unsigned.id.as_str(), signed.id.as_str()]);
+    assert!(pending.iter().all(|r| r.seq.is_none()));
+    for read in [Read::Content, Read::Issue, Read::Status] {
+        assert!(replica.store.readable(&signed.id, read).is_none());
+    }
+
+    // A legacy stamp, even if it names a retained record, cannot settle its restore copy.
+    let stamp = Stamp {
+        seq: 5,
+        occurred_at: 10,
+        received_at: 11,
+        account_id: "device-account".into(),
+        device_id: "dev".into(),
+    };
+    replica.store.ack(&signed.id, &stamp);
+    replica.store.reject(
+        &signed.id,
+        AckError { code: "forbidden".into(), message: String::new(), retry: false, retry_after_ms: None },
+    );
+    assert!(!replica.store.rejected.contains_key(&signed.id));
+    replica.store.ack(&unsigned.id, &stamp);
+    let mut unsigned_stamped = unsigned;
+    stamp.apply(&mut unsigned_stamped);
+    let saved = replica.take_record_changes();
+    let [saved_signed, Record::Unsigned(saved_unsigned)] = saved.ops.as_slice() else {
+        panic!("expected the two dirty records");
+    };
+    assert_eq!(saved_unsigned, &unsigned_stamped);
+    assert_eq!(saved.meta.unwrap().restoring.iter().collect::<Vec<_>>(), [signed.id.as_str()]);
+    let json = js(saved_signed);
+    let Record::WithEvidence(reopened) = server_auth::parse_record(&json, decode_unsigned_wire_op).unwrap() else {
+        panic!("expected retained receipt");
+    };
+    let mut demoted = signed;
+    demoted.seq = None;
+    assert_eq!(reopened.op(), &demoted);
+    assert_authored_record(&reopened, &fixture);
+    assert!(replica.take_record_changes().ops.is_empty());
+}
+
+#[test]
+fn raw_ops_retention_dirties_receipt_refresh_and_replaces_the_whole_row() {
+    let (fixture, signed_row) = authored_ops_fixture();
+    let page = ops_frame(&signed_row);
+    let mut replica = Replica::new("dev", 1);
+    let RawOpsPage { scope, records, to } = decode_raw_ops_page(&page).unwrap().unwrap();
+    let op = records[0].op().clone();
+    replica.on_records(&scope, records, to, 1000);
+    replica.take_record_changes();
+
+    let signature = fixture["server_auth"]["signature"].as_str().unwrap();
+    let replacement = format!("B{}", &signature[1..]);
+    let refresh = page.replace(signature, &replacement);
+    let RawOpsPage { records, .. } = decode_raw_ops_page(&refresh).unwrap().unwrap();
+    replica.on_records(&scope, records, to, 1001);
+    let changes = replica.take_record_changes();
+    assert!(changes.meta.is_none(), "the cursor stayed put");
+    let [Record::WithEvidence(updated)] = changes.ops.as_slice() else { panic!("expected a dirty record") };
+    assert_eq!(updated.op(), &op);
+    assert_eq!(updated.evidence().signature(), replacement);
+
+    replica.absorb(vec![op.clone()], Vec::new());
+    assert!(matches!(replica.store.ops[&op.id], Record::WithEvidence(_)));
+    let mut canonical = op;
+    canonical.payload = serde_json::json!({"purged": true});
+    replica.on_frame(Frame::Ops { scope, ops: vec![canonical.clone()], to }, 1002);
+    assert_eq!(replica.take_changes().ops, vec![canonical]);
+}
+
+/// D-488 phase 2C: after a reconcile, the record-aware replica sends the retained receipt with
+/// its body. The push freezes both records into the batch it keeps in flight, and its wire
+/// text carries each record as Rust wrote it, so the strict reader gets back the authored
+/// canonical bytes and receipt. The unsigned row is written byte for byte as the legacy push
+/// writes it, and a receipt refresh that lands while the batch is out does not change it.
+#[test]
+fn raw_ops_record_egress_sends_retained_receipts_frozen_and_lossless() {
+    use crate::sync::Outgoing;
+    let (fixture, signed_row) = authored_ops_fixture();
+    let page = ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row}"));
+    let RawOpsPage { scope, records, to } = decode_raw_ops_page(&page).unwrap().unwrap();
+    let mut replica = Replica::new("dev", 1);
+    let mut twin = Replica::new("dev", 1);
+    assert!(replica.on_records(&scope, records.clone(), to, 10_000).is_empty());
+    assert!(twin.on_records(&scope, records, to, 10_000).is_empty());
+
+    let out = replica.on_frame_records(reconcile_welcome(&scope), 10_001);
+    let [Outgoing::Push(push), Outgoing::Frame(Frame::Pull { after: 0, .. })] = out.as_slice() else {
+        panic!("expected the record restore batch and the pull: {out:?}");
+    };
+    assert!(push.restore);
+    let [Record::Unsigned(unsigned), Record::WithEvidence(signed)] = &*push.records else {
+        panic!("expected both restore copies, the receipt kept");
+    };
+    assert_eq!((unsigned.seq, signed.op().seq), (None, None));
+    assert_eq!(replica.engine.in_flight_records(&push.batch), Some(&*push.records));
+    let rows: Vec<String> = push.records.iter().map(js).collect();
+    let wire = out[0].to_wire();
+    assert_eq!(wire, format!(r#"{{"t":"push","batch":"{}","ops":[{}],"restore":true}}"#, push.batch, rows.join(",")));
+    let Record::WithEvidence(sent) = server_auth::parse_record(&rows[1], decode_unsigned_wire_op).unwrap() else {
+        panic!("expected the receipt on the wire");
+    };
+    assert_eq!(sent.op(), signed.op());
+    assert_authored_record(&sent, &fixture);
+
+    // the legacy replica sends only the unsigned copy, in the same bytes
+    let legacy = twin.on_frame(reconcile_welcome(&scope), 10_001);
+    assert_eq!(
+        js(&legacy[0]),
+        format!(r#"{{"t":"push","batch":"{}","ops":[{}],"restore":true}}"#, push.batch, rows[0])
+    );
+    assert_eq!(js(&legacy[1]), out[1].to_wire());
+
+    // a refreshed receipt delivered while the batch is out replaces the stored row only
+    let signature = fixture["server_auth"]["signature"].as_str().unwrap();
+    let refresh = page.replace(signature, &format!("B{}", &signature[1..]));
+    let RawOpsPage { records, .. } = decode_raw_ops_page(&refresh).unwrap().unwrap();
+    replica.on_records(&scope, records, to, 10_002);
+    let Some(Record::WithEvidence(stored)) = replica.store.ops.get(&signed.op().id) else {
+        panic!("expected the delivered record")
+    };
+    assert_ne!(stored.evidence(), signed.evidence());
+    let [_, Record::WithEvidence(in_flight)] = replica.engine.in_flight_records(&push.batch).unwrap() else {
+        panic!("expected the frozen batch");
+    };
+    assert_eq!(in_flight, signed);
+}
+
+/// D-488 phase 2C item 3 over the real record: the restore batch's stamp-only ack (with
+/// somebody else's stamps) gives the receipt-bearing copy only its new `seq`; it stops being
+/// sent, stays hidden as another account's copy, and its strict reread after a restart keeps
+/// the authored canonical bytes, the receipt and the awaiting marker. The canonical page
+/// settles it after the restart.
+#[test]
+fn raw_ops_record_ack_awaits_the_canonical_record_across_a_restart() {
+    use crate::sync::{AckResult, Outgoing};
+    let (fixture, signed_row) = authored_ops_fixture();
+    let page = ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row}"));
+    let RawOpsPage { scope, records, to } = decode_raw_ops_page(&page).unwrap().unwrap();
+    let signed = records[1].op().clone();
+    let mut replica = Replica::new("dev", 1);
+    replica.on_records(&scope, records, to, 10_000);
+    let out = replica.on_frame_records(reconcile_welcome(&scope), 10_001);
+    let Outgoing::Push(push) = &out[0] else { panic!("expected the record restore batch: {out:?}") };
+    let results = push
+        .records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| AckResult {
+            id: r.id.clone(),
+            seq: Some(100 + i as i64),
+            occurred_at: Some(1),
+            received_at: Some(2),
+            account_id: Some("someone".into()),
+            device_id: Some("else".into()),
+            error: None,
+        })
+        .collect();
+    let out = replica.on_frame_records(Frame::Ack { batch: push.batch.clone(), results }, 10_002);
+    assert!(!out.iter().any(|o| matches!(o, Outgoing::Push(_))), "the copy is not sent again: {out:?}");
+    assert!(replica.store.is_awaiting(&signed.id));
+    for read in [Read::Content, Read::Issue, Read::Status] {
+        assert!(replica.store.readable(&signed.id, read).is_none());
+    }
+
+    let saved = replica.take_record_changes();
+    let (meta, rows) = reread_saved(&saved);
+    assert!(meta.awaiting_canonical.contains(&signed.id));
+    let Some(Record::WithEvidence(stored)) = rows.iter().find(|r| r.id == signed.id) else {
+        panic!("expected the receipt-bearing row");
+    };
+    assert_authored_record(stored, &fixture);
+    let mut expected = signed.clone();
+    expected.seq = Some(101);
+    assert_eq!(stored.op(), &expected, "only the epoch-local seq changed");
+
+    let mut reopened = Replica::restore("dev", 1, Some(meta), rows, Some(saved.hlc_last));
+    assert!(reopened.store.is_awaiting(&signed.id));
+    assert!(reopened.store.readable(&signed.id, Read::Status).is_none());
+    assert_eq!((reopened.pending_count(), reopened.shown_key()), (0, replica.shown_key()));
+    let RawOpsPage { records, .. } = decode_raw_ops_page(&page).unwrap().unwrap();
+    reopened.on_records(&scope, records, to, 10_003);
+    assert!(!reopened.store.is_awaiting(&signed.id));
+    assert_eq!(reopened.store.shown(&signed.id), Some(&signed));
+    let settled = reopened.take_record_changes();
+    assert!(settled.meta.unwrap().awaiting_canonical.is_empty());
+}
+
+// ── D-488 phase 2C item 5: the record-aware facade ─────────────────────────────────────────
+
+/// The record-aware packet as a host reads it.
+fn record_packet(replica: &mut JsonReplica) -> Value {
+    let packet: Value = serde_json::from_str(&replica.take_record_changes()).unwrap();
+    assert_eq!(packet["v"], 2);
+    packet
+}
+
+/// The wire strings of a record-aware frame list.
+fn wires(out: &str) -> Vec<String> {
+    serde_json::from_str(out).unwrap()
+}
+
+fn mixed_page() -> (Value, String, Op, Op) {
+    let (fixture, signed_row) = authored_ops_fixture();
+    let page = ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row}"));
+    let RawOpsPage { records, .. } = decode_raw_ops_page(&page).unwrap().unwrap();
+    (fixture, page.clone(), records[0].op().clone(), records[1].op().clone())
+}
+
+fn assert_same_records(a: &JsonReplica, b: &JsonReplica) {
+    use crate::server_auth::CopyChange;
+    assert_eq!(a.0.store.ops.keys().collect::<Vec<_>>(), b.0.store.ops.keys().collect::<Vec<_>>());
+    for (id, record) in &a.0.store.ops {
+        assert_eq!(record.change_to(&b.0.store.ops[id]), CopyChange::Same, "{id}");
+    }
+}
+
+fn send_json(n: u8) -> String {
+    js(&serde_json::json!({
+        "kind": "message.send", "scope": OPS_SCOPE, "entity_id": crate::id::new_id(1, [n; 10]),
+        "payload": {"channel_id": crate::id::new_id(1, [2; 10]), "text": "hi", "authors": []}
+    }))
+}
+
+const DEVICE_NOW: &str = r#"{"now":20000}"#;
+
+#[test]
+fn record_facade_saves_opaque_rows_and_reopens_them_from_either_host_form() {
+    let (fixture, page, _, signed) = mixed_page();
+    let mut replica = JsonReplica::new("dev", 1);
+    assert!(wires(&replica.on_frame_records(&page, 10_000).unwrap()).is_empty());
+    let packet = record_packet(&mut replica);
+    let rows = packet["ops"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row.as_object().unwrap().len(), 3, "{row}");
+        assert_eq!(row["record_format"], 1);
+    }
+    let json = rows.iter().find(|r| r["id"] == signed.id.as_str()).unwrap()["json"].as_str().unwrap();
+    let Record::WithEvidence(saved) = server_auth::parse_record(json, serde_json::from_str).unwrap() else {
+        panic!("expected the receipt in the saved text");
+    };
+    assert_eq!(saved.op(), &signed);
+    assert_authored_record(&saved, &fixture);
+    assert_eq!((&packet["removed"], &packet["local_ids"]), (&serde_json::json!([]), &serde_json::json!([])));
+    let meta_json = packet["meta_json"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<crate::sync::MemStore>(meta_json).unwrap().cursor(OPS_SCOPE), 16);
+    let hlc = packet["hlc_last"].as_str().unwrap();
+
+    // the web stores the packet rows as they are; Android stores each record's own text
+    let web = js(&packet["ops"]);
+    let texts: Vec<&str> = rows.iter().map(|r| r["json"].as_str().unwrap()).collect();
+    let android = format!("[{}]", texts.join(","));
+    for saved_rows in [&web, &android] {
+        let reopened = JsonReplica::restore_records("dev", 1, meta_json, saved_rows, hlc).unwrap();
+        assert_same_records(&reopened, &replica);
+        assert_eq!(reopened.0.store.cursors, replica.0.store.cursors);
+        let mut sliced = JsonReplica::begin("dev", 1, meta_json, hlc).unwrap();
+        for row in rows {
+            sliced.add_records(&format!("[{}]", js(row))).unwrap();
+        }
+        sliced.adopt("").unwrap();
+        assert_same_records(&sliced, &replica);
+        // the legacy reader refuses both forms instead of dropping the receipt
+        assert!(JsonReplica::restore("dev", 1, meta_json, saved_rows, hlc).is_err());
+        assert!(JsonReplica::begin("dev", 1, meta_json, hlc).unwrap().add_ops(saved_rows).is_err());
+    }
+    // an escaped format key is still a wrapper
+    let escaped = web.replace("record_format", r"record_\u0066ormat");
+    assert_same_records(&JsonReplica::restore_records("dev", 1, meta_json, &escaped, hlc).unwrap(), &replica);
+}
+
+#[test]
+fn saved_rows_that_are_not_an_array_are_an_error_not_zero_rows() {
+    // r16 low: the record reader's probe read any non-array as no rows
+    for rows in
+        [r#"{"id":"a","record_format":1,"json":"{}"}"#, r#"{"server_auth":{}}"#, r#"{"id":"a"}"#, r#""record_format""#]
+    {
+        assert!(JsonReplica::restore_records("dev", 1, "", rows, "").is_err(), "{rows}");
+        assert!(JsonReplica::begin("dev", 1, "", "").unwrap().add_records(rows).is_err(), "{rows}");
+    }
+    assert!(JsonReplica::restore_records("dev", 1, "", " [] ", "").is_ok());
+    assert!(JsonReplica::restore_records("dev", 1, "", "", "").is_ok());
+}
+
+#[test]
+fn an_envelope_read_two_ways_is_refused_before_any_host_routes_it() {
+    // r16 finding 3: hosts route by frame_kind, and the core reads the envelope the same way
+    assert_eq!(frame_kind(r#"{"t":"caught","scope":"s","to":1}"#).unwrap(), "caught");
+    assert_eq!(frame_kind(r#" {"t":"typing","x":{"t":1,"t":2}}"#).unwrap(), "typing");
+    for bad in [
+        r#"{"t":"ops","t":"typing"}"#,
+        r#"{"t":"typing","t":"ops"}"#,
+        r#"{"t":"read","ops":[],"ops":[]}"#,
+        r#"[{"t":"ops"}]"#,
+        r#"{"scope":"s"}"#,
+        r#"{"t":1}"#,
+        r#"{"t":"pong""#,
+        "",
+        "nope",
+    ] {
+        assert!(frame_kind(bad).is_err(), "{bad}");
+    }
+    // an Ops page behind a second selector: refused, and the caught after it on that socket too,
+    // so the cursor never passes the page
+    let ambiguous = format!(r#"{{"t":"typing","t":"ops","ops":[{UNSIGNED_WIRE_OP}],"scope":"{OPS_SCOPE}","to":16}}"#);
+    let caught = js(&Frame::Caught { scope: OPS_SCOPE.into(), to: 16, digest: Digest::of(["plain-op"]) });
+    let mut replica = JsonReplica::new("dev", 1);
+    assert!(replica.on_frame_records(&ambiguous, 10_000).unwrap_err().contains("twice"));
+    assert!(replica.on_frame_records(&caught, 10_001).is_err());
+    assert_eq!(replica.0.store.cursor(OPS_SCOPE), 0);
+    assert!(replica.0.store.ops.is_empty());
+    // the same page, read one way, applies
+    let mut replica = JsonReplica::new("dev", 1);
+    replica.on_frame_records(&ops_frame(UNSIGNED_WIRE_OP), 10_000).unwrap();
+    assert_eq!(replica.0.store.cursor(OPS_SCOPE), 16);
+}
+
+#[test]
+fn a_delivered_page_refuses_a_row_without_its_seq_or_of_another_scope() {
+    // r16 finding 4: on either decoding path, a row the server never confirmed (no seq, or one
+    // the page does not cover) or of another scope stops the stream before anything is applied
+    let (_, signed_row) = authored_ops_fixture();
+    let no_seq = UNSIGNED_WIRE_OP.replace(r#""seq":11,"#, "");
+    let past_to = UNSIGNED_WIRE_OP.replace(r#""seq":11"#, r#""seq":17"#);
+    let zero = UNSIGNED_WIRE_OP.replace(r#""seq":11"#, r#""seq":0"#);
+    let elsewhere = UNSIGNED_WIRE_OP.replace(OPS_SCOPE, "space:0193a123-4567-7000-8000-0000000000ff");
+    for bad in [&no_seq, &past_to, &zero, &elsewhere] {
+        assert_ne!(bad, UNSIGNED_WIRE_OP);
+        for page in [ops_frame(bad), ops_frame(&format!("{bad},{signed_row}"))] {
+            let mut replica = JsonReplica::new("dev", 1);
+            let error = replica.on_frame_records(&page, 10_000).unwrap_err();
+            assert!(error.contains("bad Ops page"), "{error}");
+            assert!(replica.0.store.ops.is_empty());
+            assert_eq!(replica.0.store.cursor(OPS_SCOPE), 0);
+            assert_eq!(replica.0.clock.last, Hlc { pt: 0, c: 0, node: 1 });
+        }
+        let error = assert_ops_rejected_without_mutation(&ops_frame(bad));
+        assert!(error.contains("bad Ops page"), "{error}");
+    }
+
+    // a copy of this device's pending write without its seq does not settle it
+    let mut replica = JsonReplica::new("dev", 1);
+    let made: Value =
+        serde_json::from_str(&replica.create_records(&send_json(5), DEVICE_NOW, &[5; 10]).unwrap()).unwrap();
+    let mut echo: Op = serde_json::from_value(made["op"].clone()).unwrap();
+    echo.account_id = Some("acct".into());
+    let page = js(&Frame::Ops { scope: OPS_SCOPE.into(), ops: vec![echo.clone()], to: 9 });
+    assert!(replica.on_frame_records(&page, 20_001).is_err());
+    assert!(replica.0.store.local_order.contains(&echo.id));
+    assert_eq!(replica.0.store.ops.get(&echo.id).unwrap().op().account_id, None);
+    assert_eq!(replica.0.store.cursor(OPS_SCOPE), 0);
+}
+
+#[test]
+fn record_facade_opens_old_saved_rows_beside_new_ones() {
+    // what a legacy host saved: plain op objects and the metadata object
+    let mut old = JsonReplica::new("dev", 1);
+    old.on_frame(&ops_frame(UNSIGNED_WIRE_OP), 10_000).unwrap();
+    let legacy: Value = serde_json::from_str(&old.take_changes()).unwrap();
+    let (rows, meta, hlc) = (js(&legacy["ops"]), js(&legacy["meta"]), legacy["hlc_last"].as_str().unwrap());
+    let before = JsonReplica::restore("dev", 1, &meta, &rows, hlc).unwrap();
+    let after = JsonReplica::restore_records("dev", 1, &meta, &rows, hlc).unwrap();
+    assert_same_records(&after, &before);
+    assert_eq!(after.0.store.cursors, before.0.store.cursors);
+
+    // a store part way through: an old object beside a new row
+    let (_, page, unsigned, signed) = mixed_page();
+    let mut replica = JsonReplica::new("dev", 1);
+    replica.on_frame_records(&page, 10_000).unwrap();
+    let packet = record_packet(&mut replica);
+    let new_row = packet["ops"].as_array().unwrap().iter().find(|r| r["id"] == signed.id.as_str()).unwrap();
+    let old_row = legacy["ops"].as_array().unwrap().iter().find(|r| r["id"] == unsigned.id.as_str()).unwrap();
+    let mixed = format!("[{},{}]", js(old_row), js(new_row));
+    let reopened = JsonReplica::restore_records("dev", 1, packet["meta_json"].as_str().unwrap(), &mixed, hlc).unwrap();
+    assert_same_records(&reopened, &replica);
+}
+
+#[test]
+fn saved_rows_refuse_a_wrong_id_an_unknown_format_or_a_stray_key() {
+    let (_, page, _, signed) = mixed_page();
+    let mut replica = JsonReplica::new("dev", 1);
+    replica.on_frame_records(&page, 10_000).unwrap();
+    let packet = record_packet(&mut replica);
+    let row = packet["ops"].as_array().unwrap().iter().find(|r| r["id"] == signed.id.as_str()).unwrap().clone();
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut r = row.clone();
+        change(&mut r);
+        format!("[{}]", js(&r))
+    };
+    let duplicate = |r: &mut Value| {
+        let text = r["json"].as_str().unwrap().replacen(r#""kind""#, r#""kind":"x","kind""#, 1);
+        r["json"] = text.into();
+    };
+    for (rows, expected) in [
+        (with(&|r| r["id"] = "other".into()), "holds the record of"),
+        (with(&|r| r["record_format"] = 2.into()), "unsupported saved row format 2"),
+        (with(&|r| r["extra"] = true.into()), "unknown field"),
+        (with(&|r| r["json"] = "{}".into()), "missing field"),
+        (with(&duplicate), "duplicate key"),
+        (format!("[{},{{}}]", js(&row)), "missing field"),
+    ] {
+        let error = JsonReplica::restore_records("dev", 1, "", &rows, "").err().unwrap();
+        assert!(error.contains(expected), "{error}");
+        let mut sliced = JsonReplica::begin("dev", 1, "", "").unwrap();
+        assert!(sliced.add_records(&rows).is_err());
+        assert!(sliced.0.store.ops.is_empty(), "nothing of a refused slice is held");
+    }
+}
+
+#[test]
+fn the_record_packet_names_only_this_devices_unsent_writes() {
+    let (_, page, _, _) = mixed_page();
+    let mut replica = JsonReplica::new("dev", 1);
+    replica.on_frame_records(&page, 10_000).unwrap();
+    let made: Value =
+        serde_json::from_str(&replica.create_records(&send_json(5), DEVICE_NOW, &[5; 10]).unwrap()).unwrap();
+    assert_eq!(made["frames"], serde_json::json!([]), "offline: nothing to send");
+    let mine = made["op"]["id"].clone();
+    let packet = record_packet(&mut replica);
+    assert_eq!(packet["local_ids"], serde_json::json!([mine]));
+    assert_eq!(packet["ops"].as_array().unwrap().len(), 3);
+
+    // another tab's write handed over is this device's too; the server copies beside it are not
+    let mut other = JsonReplica::new("dev", 1);
+    let theirs: Value =
+        serde_json::from_str(&other.create_records(&send_json(6), DEVICE_NOW, &[6; 10]).unwrap()).unwrap();
+    let mut rows = record_packet(&mut other)["ops"].as_array().unwrap().clone();
+    rows.extend(packet["ops"].as_array().unwrap().iter().cloned());
+    assert!(wires(&replica.adopt_local_records(&js(&rows), 20_001).unwrap()).is_empty());
+    let packet = record_packet(&mut replica);
+    assert_eq!(packet["local_ids"], serde_json::json!([theirs["op"]["id"]]));
+    assert_eq!(record_packet(&mut replica)["local_ids"], serde_json::json!([]));
+
+    // a confirmed write is no longer named
+    let made: Value =
+        serde_json::from_str(&replica.create_records(&send_json(7), DEVICE_NOW, &[7; 10]).unwrap()).unwrap();
+    let mut confirmed: Op = serde_json::from_value(made["op"].clone()).unwrap();
+    confirmed.seq = Some(17);
+    confirmed.account_id = Some("acct".into());
+    replica.0.on_frame(Frame::Ops { scope: OPS_SCOPE.into(), ops: vec![confirmed], to: 17 }, 20_002);
+    assert_eq!(record_packet(&mut replica)["local_ids"], serde_json::json!([]));
+
+    // the legacy packet is unchanged: it never carries the provenance
+    replica.create(&send_json(8), DEVICE_NOW, &[8; 10]).unwrap();
+    assert!(!replica.take_changes().contains("local_ids"));
+}
+
+#[test]
+fn record_frames_are_wire_strings_and_receipt_pushes_stay_off() {
+    let (fixture, page, unsigned, signed) = mixed_page();
+    let welcome = js(&reconcile_welcome(OPS_SCOPE));
+    let mut legacy = JsonReplica::new("dev", 1);
+    let mut gated = JsonReplica::new("dev", 1);
+    let mut negotiated = JsonReplica::new("dev", 1);
+    negotiated.allow_record_pushes();
+    let RawOpsPage { scope, records, to } = decode_raw_ops_page(&page).unwrap().unwrap();
+    legacy.0.on_records(&scope, records, to, 10_000);
+    gated.on_frame_records(&page, 10_000).unwrap();
+    negotiated.on_frame_records(&page, 10_000).unwrap();
+
+    // the facade sends what the legacy contract sends, byte for byte: the receipt copy stays parked
+    let expected: Vec<String> = legacy.0.on_frame(reconcile_welcome(OPS_SCOPE), 10_001).iter().map(js).collect();
+    let sent = wires(&gated.on_frame_records(&welcome, 10_001).unwrap());
+    assert_eq!(sent, expected);
+    let push: Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(push["ops"].as_array().unwrap().len(), 1);
+    assert_eq!(push["ops"][0]["id"], unsigned.id.as_str());
+    assert!(gated.0.store.pending_records(true).any(|r| r.id == signed.id));
+    assert_eq!(wires(&gated.recheck_records()), legacy.0.recheck().iter().map(js).collect::<Vec<_>>());
+    assert_eq!(wires(&gated.tick_records(10_002)), legacy.0.tick(10_002).iter().map(js).collect::<Vec<_>>());
+    let made: Value =
+        serde_json::from_str(&gated.create_records(&send_json(9), DEVICE_NOW, &[9; 10]).unwrap()).unwrap();
+    assert!(made["frames"].as_array().unwrap().iter().all(Value::is_string));
+
+    // once record pushes are negotiated (test-only today) the receipt goes whole in the string
+    let sent = wires(&negotiated.on_frame_records(&welcome, 10_001).unwrap());
+    let fields = server_auth::json::object_spans(&sent[0]).unwrap();
+    let (_, ops) = fields.iter().find(|(key, _)| key == "ops").unwrap();
+    let rows = server_auth::json::array_spans(ops).unwrap();
+    let Record::WithEvidence(on_wire) = server_auth::parse_record(rows[1], decode_unsigned_wire_op).unwrap() else {
+        panic!("expected the receipt on the wire");
+    };
+    let mut demoted = signed;
+    demoted.seq = None;
+    assert_eq!(on_wire.op(), &demoted);
+    assert_authored_record(&on_wire, &fixture);
+}
+
+#[test]
+fn a_refused_frame_stops_the_stream_until_the_next_connect() {
+    let (_, signed_row) = authored_ops_fixture();
+    let page = ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row}"));
+    let later = UNSIGNED_WIRE_OP.replace("plain-op", "later-op").replace(r#""seq":11"#, r#""seq":30"#);
+    let at_40 = |rows: &str| ops_frame(rows).replace(r#""\u0074o":16"#, r#""\u0074o":40"#);
+    let refused = at_40(&format!("{later},{signed_row},{{}}"));
+    let good = at_40(&later);
+    let caught = js(&Frame::Caught { scope: OPS_SCOPE.into(), to: 40, digest: Digest::of(["elsewhere"]) });
+    let clock = r#"{"wall":20000,"mono":null,"boot_id":null}"#;
+    let mut welcome = reconcile_welcome(OPS_SCOPE);
+    if let Frame::Welcome { reconcile, epoch, .. } = &mut welcome {
+        *reconcile = false;
+        *epoch = "e1".into();
+    }
+    let welcome = js(&welcome);
+
+    let mut replica = JsonReplica::new("dev", 1);
+    let mut twin = JsonReplica::new("dev", 1);
+    for r in [&mut replica, &mut twin] {
+        r.connect(clock, "token").unwrap();
+        r.on_frame_records(&welcome, 20_000).unwrap();
+        r.on_frame_records(&page, 20_001).unwrap();
+        r.take_record_changes();
+    }
+    // the twin never refused: the queued page lands and the mismatched caught starts a repair
+    twin.on_frame_records(&good, 20_003).unwrap();
+    assert!(wires(&twin.on_frame_records(&caught, 20_003).unwrap()).iter().any(|w| w.contains(r#""t":"pull""#)));
+
+    let error = replica.on_frame_records(&refused, 20_002).unwrap_err();
+    assert!(error.starts_with(STREAM_STOPPED) && error.contains("missing field `id`"), "{error}");
+    assert_eq!(replica.state(), "disconnected");
+    let rows = js(&replica.0.store.ops);
+    for frame in [&good, &caught, &welcome] {
+        let error = replica.on_frame_records(frame, 20_003).unwrap_err();
+        assert!(error.starts_with(STREAM_STOPPED) && error.contains("missing field `id`"), "{error}");
+    }
+    assert_eq!(js(&replica.0.store.ops), rows);
+    assert_eq!(replica.0.store.cursor(OPS_SCOPE), 16);
+    assert!(replica.0.engine.repairing().is_empty());
+    let packet = record_packet(&mut replica);
+    assert_eq!(packet["ops"], serde_json::json!([]));
+    // nothing goes out on the stopped socket
+    let made: Value =
+        serde_json::from_str(&replica.create_records(&send_json(3), DEVICE_NOW, &[3; 10]).unwrap()).unwrap();
+    assert_eq!(made["frames"], serde_json::json!([]));
+    assert!(wires(&replica.tick_records(20_004)).is_empty());
+    assert!(wires(&replica.recheck_records()).is_empty());
+
+    // the next socket resumes from the last accepted cursor
+    let hello: Value = serde_json::from_str(&replica.connect(clock, "token").unwrap()).unwrap();
+    assert_eq!(hello["cursors"][OPS_SCOPE], 16);
+    replica.on_frame_records(&welcome, 20_005).unwrap();
+    replica.on_frame_records(&good, 20_006).unwrap();
+    assert_eq!(replica.0.store.cursor(OPS_SCOPE), 40);
+    assert!(replica.0.store.ops.contains_key("later-op"));
+}
+
+fn reconcile_welcome(scope: &str) -> Frame {
+    Frame::Welcome {
+        server_time: 10_001,
+        epoch: "restored".into(),
+        account_id: "device-account".into(),
+        offset_ms: 0,
+        scopes: vec![scope.into()],
+        max_seq: Default::default(),
+        reconcile: true,
+        core_min: String::new(),
+        read_only: None,
+    }
+}
+
+/// A mixed page, then a reconcile that demotes both rows, saved in one take.
+fn demoted_save() -> (Value, Op, Op, crate::replica::Changes<Record>) {
+    let (fixture, signed_row) = authored_ops_fixture();
+    let RawOpsPage { scope, records, to } =
+        decode_raw_ops_page(&ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row}"))).unwrap().unwrap();
+    let unsigned = records[0].op().clone();
+    let signed = records[1].op().clone();
+    let mut replica = Replica::new("dev", 1);
+    replica.on_records(&scope, records, to, 10_000);
+    replica.on_frame(reconcile_welcome(&scope), 10_001);
+    (fixture, unsigned, signed, replica.take_record_changes())
+}
+
+/// What a record-aware host reads back after a restart: each row as Rust wrote it, the saved
+/// rows through the strict reader with the persisted-array decoder for proof-free rows.
+fn reread_saved(changes: &crate::replica::Changes<Record>) -> (crate::sync::MemStore, Vec<Record>) {
+    let meta = serde_json::from_str(&js(changes.meta.as_ref().unwrap())).unwrap();
+    let rows = changes.ops.iter().map(|r| server_auth::parse_record(&js(r), serde_json::from_str).unwrap()).collect();
+    (meta, rows)
+}
+
+fn assert_parked_restore_copies(replica: &Replica, fixture: &Value, signed: &Op, order: &[&str]) {
+    let Some(Record::WithEvidence(held)) = replica.store.ops.get(&signed.id) else {
+        panic!("the receipt did not survive the reopen");
+    };
+    assert_authored_record(held, fixture);
+    assert_eq!(held.op().seq, None);
+    assert_eq!(replica.store.restoring.iter().collect::<Vec<_>>(), order);
+    assert!(replica.store.local_order.is_empty(), "a restore copy is not a fresh local write");
+    assert_eq!(replica.store.pending_records(false).count(), 0);
+    assert_eq!(replica.store.pending_records(true).map(|r| r.id.as_str()).collect::<Vec<_>>(), order);
+    for read in [Read::Content, Read::Issue, Read::Status] {
+        assert!(replica.store.readable(&signed.id, read).is_none());
+    }
+}
+
+#[test]
+fn raw_ops_saved_records_reopen_as_restore_copies_after_a_restart() {
+    let (fixture, unsigned, signed, saved) = demoted_save();
+    let (meta, rows) = reread_saved(&saved);
+    let order = [unsigned.id.as_str(), signed.id.as_str()];
+
+    let restored = Replica::restore("dev", 1, Some(meta.clone()), rows.clone(), Some(saved.hlc_last));
+    let mut sliced = Replica::begin("dev", 1, Some(meta), Some(saved.hlc_last));
+    sliced.add_ops(rows[..1].to_vec());
+    sliced.add_ops(rows[1..].to_vec());
+    sliced.adopt(None);
+    for mut replica in [restored, sliced] {
+        assert_parked_restore_copies(&replica, &fixture, &signed, &order);
+        let reopened = replica.take_record_changes();
+        assert!(reopened.ops.is_empty() && reopened.removed.is_empty() && reopened.meta.is_none());
+    }
+}
+
+#[test]
+fn raw_ops_saved_restore_markers_are_checked_against_their_rows() {
+    let (fixture, unsigned, signed, saved) = demoted_save();
+    let (meta, rows) = reread_saved(&saved);
+    let scope = signed.scope.clone();
+    let mut confirmed = unsigned.clone();
+    confirmed.id = "confirmed-op".into();
+    confirmed.seq = Some(12);
+    let mut disk = rows.clone();
+    disk.push(Record::Unsigned(confirmed.clone()));
+
+    // The receipt's marker is lost, it is listed as a fresh write and a stale tombstone names
+    // it; other markers name a confirmed row and a row the disk no longer has.
+    let mut broken = meta.clone();
+    broken.restoring = vec![unsigned.id.clone(), confirmed.id.clone(), "gone-op".into()].into();
+    broken.local_order = vec![signed.id.clone()];
+    broken.dropped.insert(signed.id.clone());
+    let mut replica = Replica::restore("dev", 1, Some(broken), disk, Some(saved.hlc_last));
+    let order = [unsigned.id.as_str(), signed.id.as_str()];
+    assert_parked_restore_copies(&replica, &fixture, &signed, &order);
+    assert_eq!(replica.store.ops[&confirmed.id].op(), &confirmed);
+    assert!(replica.store.dropped.is_empty(), "a tombstone never removes server history");
+    let repaired = replica.take_record_changes();
+    assert!(repaired.ops.is_empty() && repaired.removed.is_empty());
+    let repaired = repaired.meta.expect("the checked markers are saved");
+    assert_eq!(repaired.restoring.iter().collect::<Vec<_>>(), order);
+    assert!(repaired.local_order.is_empty() && repaired.dropped.is_empty());
+
+    // A scope the account lost takes a receipt-bearing copy with it, marker or not.
+    let mut lost = meta;
+    lost.scopes = vec!["space:another".into()];
+    lost.restoring = vec![unsigned.id.clone()].into();
+    let mut replica = Replica::restore("dev", 1, Some(lost), rows, Some(saved.hlc_last));
+    assert!(replica.store.ops.is_empty() && replica.store.restoring.is_empty());
+    assert!(replica.store.local_order.is_empty());
+    let mut removed = replica.take_record_changes().removed;
+    removed.sort();
+    let mut expected = vec![unsigned.id.clone(), signed.id.clone()];
+    expected.sort();
+    assert_eq!(removed, expected);
+    assert_ne!(scope, "space:another");
+}
+
+#[test]
+fn raw_ops_tab_absorb_takes_whole_records_and_keeps_receipts_out_of_the_outbox() {
+    let (fixture, signed_row) = authored_ops_fixture();
+    let page = ops_frame(&signed_row);
+    let RawOpsPage { records, .. } = decode_raw_ops_page(&page).unwrap().unwrap();
+    let op = records[0].op().clone();
+    let mut follower = Replica::new("dev", 1);
+    follower.absorb(records, Vec::new());
+    let Record::WithEvidence(held) = &follower.store.ops[&op.id] else { panic!("expected the receipt") };
+    assert_authored_record(held, &fixture);
+
+    // The syncing tab saved a refreshed receipt: the whole record is replaced.
+    let signature = fixture["server_auth"]["signature"].as_str().unwrap();
+    let replacement = format!("B{}", &signature[1..]);
+    let RawOpsPage { records: refreshed, .. } =
+        decode_raw_ops_page(&page.replace(signature, &replacement)).unwrap().unwrap();
+    follower.absorb(refreshed.clone(), Vec::new());
+    let Record::WithEvidence(held) = &follower.store.ops[&op.id] else { panic!("expected the receipt") };
+    assert_eq!(held.op(), &op);
+    assert_eq!(held.evidence().signature(), replacement);
+
+    // An older demoted broadcast never takes a confirmed copy's place.
+    let mut demoted = refreshed[0].clone();
+    demoted.set_local_seq(None);
+    follower.absorb(vec![demoted.clone()], Vec::new());
+    assert_eq!(follower.store.ops[&op.id].seq, op.seq);
+
+    // A tab that did not hold it keeps the demoted copy, never as its own unsent write.
+    let mut fresh = Replica::new("dev", 1);
+    fresh.store.local_order.push(op.id.clone());
+    fresh.absorb(vec![demoted.clone()], Vec::new());
+    assert_eq!(fresh.store.ops[&op.id], demoted);
+    assert!(fresh.store.local_order.is_empty());
+    assert_eq!(fresh.store.pending_records(false).count(), 0);
+}
+
+#[test]
+fn raw_ops_legacy_saved_and_handoff_entry_points_refuse_receipts() {
+    let (fixture, escaped) = authored_ops_fixture();
+    let plain = escaped.replace(r#""server_\u0061uth""#, r#""server_auth""#);
+    assert_ne!(plain, escaped);
+    // Proof-free rows may name server_auth below the top level and use escapes.
+    let unsigned = fixture["op_json"].as_str().unwrap();
+    let nested = unsigned.replacen(r#""id":""#, r#""id":"nested-"#, 1).replacen(
+        r#""payload":{"#,
+        r#""payload":{"server_auth":"caf\u00e9","#,
+        1,
+    );
+    assert_ne!(nested, unsigned);
+    let fine = format!("[{unsigned},{nested}]");
+    assert_eq!(JsonReplica::restore("dev", 1, "", &fine, "").unwrap().0.store.ops.len(), 2);
+
+    for row in [&escaped, &plain] {
+        let rows = format!("[{unsigned},{row}]");
+        let refused = |e: String| assert!(e.contains("require a record-aware replica"), "{e}");
+        refused(JsonReplica::restore("dev", 1, "", &rows, "").err().unwrap());
+        let mut replica = JsonReplica::begin("dev", 1, "", "").unwrap();
+        refused(replica.add_ops(&rows).unwrap_err());
+        refused(replica.absorb(&rows, "[]").unwrap_err());
+        refused(replica.adopt_local(&rows, 1000).unwrap_err());
+        assert!(replica.0.store.ops.is_empty() && replica.0.store.local_order.is_empty());
+    }
+}
+
+#[test]
+fn raw_ops_checks_last_row_and_header_before_rejecting_unsupported_delivery() {
+    let (_, signed_row) = authored_ops_fixture();
+    let rows = format!("{UNSIGNED_WIRE_OP},{signed_row}");
+    let valid = ops_frame(&rows);
+    for (input, expected) in [
+        (ops_frame(&format!("{rows},{{}}")), "missing field `id`"),
+        (ops_frame(&format!(r#"{rows},{{"server_auth":null}}"#)), "evidence must be a JSON object"),
+        (valid.replace(r#""\u0074o":16"#, r#""to":"16""#), "expected i64"),
+        (valid.replace(&format!(r#""scope":"{OPS_SCOPE}","\u0074o""#), r#""\u0074o""#), "missing field `scope`"),
+        (valid.replace(r#","\u0074o":16"#, ""), "missing field `to`"),
+    ] {
+        let error = assert_ops_rejected_without_mutation(&input);
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn raw_ops_cannot_hide_evidence_behind_duplicate_selectors_or_lists() {
+    for input in [
+        r#"{"t":"ops","\u0074":"pong","ops":[{"server_auth":null}],"server_time":42}"#,
+        r#"{"t":"pong","\u0074":"o\u0070s","ops":[{"server_auth":null}],"scope":"s","to":42}"#,
+        r#"{"t":"ops","ops":[{"server_\u0061uth":null}],"\u006fps":[],"scope":"s","to":42}"#,
+        r#"{"t":"ops","ops":null,"\u006fps":[{"server_auth":null}],"scope":"s","to":42}"#,
+        r#"{"t":"ops","ops":[{"server_auth":null}],"scope":"s","\u0073cope":"s","to":42}"#,
+    ] {
+        assert!(matches!(decode_raw_ops_page(input), Err(FormatError::DuplicateKey)));
+        let error = assert_ops_rejected_without_mutation(input);
+        assert!(error.contains("duplicate key"), "{error}");
+    }
+}
+
+#[test]
+fn raw_ops_unsigned_frames_keep_legacy_value_decoding() {
+    for input in [
+        ops_frame(UNSIGNED_WIRE_OP),
+        format!(
+            r#"{{"t":"pong","\u0074":"ops","ops":[false],"\u006fps":[{UNSIGNED_WIRE_OP}],
+                 "scope":false,"\u0073cope":"{OPS_SCOPE}","to":16,"extra":true}}"#
+        ),
+        r#"{"t":"pong","server_time":1000,"ops":[{"server_auth":null}]}"#.into(),
+    ] {
+        assert!(decode_raw_ops_page(&input).unwrap().is_none());
+        let old_frame: Frame = parse("frame", &input).unwrap();
+        let mut legacy = JsonReplica::new("dev", 1);
+        let mut replica = JsonReplica::new("dev", 1);
+        assert_eq!(replica.on_frame(&input, 1000).unwrap(), js(&legacy.0.on_frame(old_frame, 1000)));
+        assert_eq!(replica.take_changes(), legacy.take_changes());
+    }
+}
+
+#[test]
+fn raw_ops_legacy_value_cannot_supply_a_receipt_from_a_private_serde_key() {
+    use serde_json::json;
+
+    let row = UNSIGNED_WIRE_OP.replacen('{', r#"{"server_auth":null,"#, 1);
+    let wrapped = json!({"$serde_json::private::RawValue": row}).to_string();
+    let page = ops_frame(&row);
+    for input in [ops_frame(&wrapped), json!({"$serde_json::private::RawValue": page}).to_string()] {
+        assert!(decode_raw_ops_page(&input).unwrap().is_none());
+        let error = assert_ops_rejected_without_mutation(&input);
+        if parse::<Frame>("frame", &input).is_ok() {
+            assert!(error.contains("server_auth requires a raw Ops row"), "{error}");
+        }
+    }
+
+    let (_, signed_row) = authored_ops_fixture();
+    let mixed = ops_frame(&format!("{signed_row},{wrapped}"));
+    let error = assert_ops_rejected_without_mutation(&mixed);
+    if parse::<Frame>("frame", &ops_frame(&wrapped)).is_ok() {
+        assert!(error.contains("server_auth requires a raw Ops row"), "{error}");
+    } else {
+        assert!(error.contains("missing field"), "{error}");
+    }
+}
+
+#[test]
+fn replica_history_reads_include_pending_edits_and_exclude_refused_or_removed_ops() {
+    use crate::sync::{AckError, ClientStore};
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../fixtures/front_runtime/channel_pools.json")).unwrap();
+    let account = "0192f8c2-0000-7000-8000-0000000000a1";
+    let mut replica = JsonReplica::restore("dev", 1, "", &js(&fixture["args"][0]), "").unwrap();
+    let created: Value = serde_json::from_str(
+        &replica
+            .create(
+                &js(&serde_json::json!({
+                    "kind":"front.change","scope":format!("account:{account}"),"entity_id":account,
+                    "payload":{"action":"switch","entries":[]}
+                })),
+                r#"{"now":10000}"#,
+                &[44; 10],
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let id = created["op"]["id"].as_str().unwrap();
+    let read = |r: &JsonReplica| -> Value { serde_json::from_str(&r.front_system_history(account)).unwrap() };
+    assert_eq!(read(&replica)["resolved"][account]["state"], "overridden");
+    let history: Value = serde_json::from_str(&replica.effective_front_history(account, account)).unwrap();
+    assert_eq!(history["current"]["state"], "overridden");
+    replica.0.store.reject(
+        id,
+        AckError { code: "forbidden".into(), message: "refused".into(), retry: false, retry_after_ms: None },
+    );
+    assert_eq!(read(&replica)["resolved"][account]["state"], "following");
+    replica.absorb("[]", &js(&serde_json::json!([fixture["args"][0][1]["id"]]))).unwrap();
+    let visible: Vec<_> = replica.0.store.visible().cloned().collect();
+    assert_eq!(replica.front_system_history(account), js(&crate::front_history::fold(account, &visible)));
+    assert_eq!(
+        replica.effective_front_history(account, account),
+        js(&crate::front_effective::fold(account, account, &visible))
+    );
+    replica.projection();
+    replica.projection_delta();
+    let before = replica.projection_digest();
+    read(&replica);
+    replica.effective_front_history(account, account);
+    assert_eq!(replica.projection_digest(), before);
+    let delta: Value = serde_json::from_str(&replica.projection_delta()).unwrap();
+    assert!(delta.get("front_systems").is_none());
+    assert!(delta["rows"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn snapshots_require_the_current_projection_schema_even_when_ops_match() {
+    let ops = js(&serde_json::json!([{
+        "id":"0192f8c2-0000-7000-8000-000000000001", "kind":"member.create",
+        "scope":"account:0192f8c2-0000-7000-8000-0000000000a1",
+        "entity_id":"0192f8c2-0000-7000-8000-0000000000b1",
+        "hlc":"0000000003e8-0000-00000001", "device_at":1000, "seq":1,
+        "payload":{"name":"Kai"}
+    }]));
+    let mut saved = JsonReplica::restore("dev", 1, "", &ops, "").unwrap();
+    let expected = saved.projection();
+    let digest = saved.projection_digest();
+    let token: Value = serde_json::from_str(&digest).unwrap();
+    let version = crate::projector::PROJECTION_VERSION;
+    let invalid = [
+        String::new(),
+        js(&token["ops"]), // old unversioned cache with exactly the same operations
+        js(&serde_json::json!({"version":version-1,"ops":token["ops"]})),
+        js(&serde_json::json!({"version":version+1,"ops":token["ops"]})),
+        js(&serde_json::json!({"version":version,"ops":token["ops"],"unknown":true})),
+        js(&serde_json::json!({"version":version,"ops":{"count":1,"xor":format!("aé{}","a".repeat(29))}})),
+        "{bad json".into(),
+    ];
+    for input in std::iter::once(&digest).chain(invalid.iter()) {
+        let compatible = input == &digest;
+        assert_eq!(projection_snapshot_compatible(input), compatible, "{input}");
+        let mut opened = JsonReplica::begin("dev", 1, "", "").unwrap();
+        opened.add_ops(&ops).unwrap();
+        assert!(opened.index_step(1));
+        assert_eq!(opened.adopt(input).unwrap(), compatible, "{input}");
+        assert_eq!(opened.0.projection_delta().full, !compatible);
+        assert_eq!(opened.projection(), expected);
+    }
+}
+
+#[test]
+fn json_api_smoke() {
+    let r = parse_markup("hi **@kai**", r#"{"mentions":{"kai":{"target_type":"member","target_id":"m1"}}}"#).unwrap();
+    assert!(r.contains(r#""type":"mention""#) && r.contains(r#""type":"bold""#));
+    assert_eq!(to_markup(&r).unwrap(), "hi **@kai**");
+    let c = compose("🌌 hello", r#"[{"member_id":"sky","sigils":["🌌"]}]"#, "", r#"["def"]"#, "").unwrap();
+    assert!(c.contains(r#""authors":["sky"]"#));
+    assert!(feed_parse("kind:banana").unwrap_err().contains(r#""pos":0"#));
+    assert!(adapt_color("#fff27a", false, "subtle").contains("name"));
+    let h = hlc_tick("", 7, 1000).unwrap();
+    assert_eq!(h, "0000000003e8-0000-00000007");
+    assert!(hlc_observe(&h, 7, "0000000007d0-0005-00000009", 1000).unwrap().starts_with("0000000007d0-0006"));
+    assert_eq!(fold_front("[]").unwrap(), r#"{"switches":[],"intervals":[],"current":[]}"#);
+}
+
+#[test]
+fn daily_api_splits_at_an_offset_transition() {
+    let intervals = r#"[{"subject_type":"member","subject_id":"kai","level":"front","is_primary":true,"start_at":0,"end_at":86400000}]"#;
+    let rows: Vec<Value> =
+        serde_json::from_str(&front_daily(intervals, 86_400_000, "[[0,0],[7200000,60]]").unwrap()).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["day"], "1970-01-01");
+    assert_eq!(rows[0]["seconds"], 82_800);
+    assert_eq!(rows[1]["day"], "1970-01-02");
+    assert_eq!(rows[1]["seconds"], 3_600);
+}
+
+#[test]
+fn feed_batch_filter_uses_core_expression_and_resolved_context() {
+    let ast = feed_parse(r#"from:list:"close friends" kind:entry since:30d -tag:vent"#).unwrap();
+    let items = js(&vec![
+        feed::Item { kind: "entry".into(), author_ids: vec!["kai".into()], occurred_at: 90, ..Default::default() },
+        feed::Item {
+            kind: "entry".into(),
+            author_ids: vec!["kai".into()],
+            tags: vec!["vent".into()],
+            occurred_at: 95,
+            ..Default::default()
+        },
+        feed::Item { kind: "note".into(), author_ids: vec!["kai".into()], occurred_at: 95, ..Default::default() },
+        feed::Item { kind: "entry".into(), author_ids: vec!["other".into()], occurred_at: 95, ..Default::default() },
+    ]);
+    let context = js(&serde_json::json!({"now":100,"lists":{"close friends":["kai"]}}));
+    assert_eq!(feed_filter(&ast, &items, &context).unwrap(), "[0]");
+    let date = feed_parse("since:2026-09-01").unwrap();
+    assert_eq!(
+        feed_filter(&date, &items, &js(&serde_json::json!({"now":100,"dates":{"2026-09-01":92}}))).unwrap(),
+        "[1,2,3]"
+    );
+}
+
+// ---- opening a whole op without the cipher (E1d) ----
+
+/// A well-formed `k` envelope as the vectors carry one (no cipher is needed to parse it).
+fn open_test_envelope(kid: &[u8; 16], nonce: &[u8; 12]) -> Value {
+    serde_json::json!({
+        "$s": 1,
+        "c": crate::seal::enc::b64(&[0x7a; 48]),
+        "k": crate::seal::enc::b64(kid),
+        "n": crate::seal::enc::b64(nonce),
+    })
+}
+
+fn open_test_op(payload: Value) -> Value {
+    serde_json::json!({
+        "account_id": "acc", "entity_id": "msg1", "kind": "message.send",
+        "scope": "space:s1", "payload": payload,
+    })
+}
+
+fn open_test_message(text: Value, entities: Value) -> Value {
+    serde_json::json!({
+        "channel_id": "ch1", "authors": ["m1"], "text": text, "entities": entities,
+    })
+}
+
+fn nested_open_value(depth: usize) -> Value {
+    (0..depth).fold(serde_json::json!("x"), |inner, _| serde_json::json!([inner]))
+}
+
+#[test]
+fn seal_op_open_plan_is_keyless_and_names_the_envelope_and_its_ad() {
+    let kid = [0x33; 16];
+    let env = open_test_envelope(&kid, &[1; 12]);
+    let op = open_test_op(open_test_message(env.clone(), open_test_envelope(&kid, &[2; 12])));
+    let out: Value = serde_json::from_str(&seal_op_open_plan(&op.to_string(), "").unwrap()).unwrap();
+    assert_eq!(out["failures"], serde_json::json!([]), "{out}");
+    let slots = out["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 2, "{out}");
+    assert_eq!(slots[0]["path"], serde_json::json!("entities"));
+    assert_eq!(slots[1]["path"], serde_json::json!("text"));
+    assert_eq!(slots[1]["rule"], serde_json::json!("space"));
+    assert_eq!(slots[1]["field"], Value::Null);
+    assert_eq!(slots[1]["envelope"], env);
+    assert_eq!(slots[1]["kids"], serde_json::json!([crate::seal::enc::b64(&kid)]));
+    let ad = crate::seal::enc::unb64(slots[1]["ad"].as_str().unwrap(), "ad").unwrap();
+    assert!(ad.starts_with(b"chorus-seal/1\0"), "{slots:?}");
+}
+
+#[test]
+fn seal_op_open_plan_reports_failures_and_still_names_the_slots() {
+    let kid = [0x33; 16];
+    let op = open_test_op(open_test_message(serde_json::json!("plain"), open_test_envelope(&kid, &[2; 12])));
+    let out: Value = serde_json::from_str(&seal_op_open_plan(&op.to_string(), "").unwrap()).unwrap();
+    assert_eq!(out["failures"], serde_json::json!([["text", "must_seal"]]), "{out}");
+    // the path that can be opened is still named, so a caller opens everything it can
+    assert_eq!(out["slots"][0]["path"], serde_json::json!("entities"), "{out}");
+    // an op that cannot be classified is one failure and no slots
+    let aliased = open_test_op(serde_json::json!({
+        "channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"quote.text":"secret",
+    }));
+    let out: Value = serde_json::from_str(&seal_op_open_plan(&aliased.to_string(), "").unwrap()).unwrap();
+    assert_eq!(out["slots"], serde_json::json!([]));
+    assert_eq!(out["failures"], serde_json::json!([["", "bad_input"]]));
+}
+
+#[test]
+fn seal_op_open_finish_refills_every_path() {
+    let kid = [0x33; 16];
+    let op = open_test_op(open_test_message(open_test_envelope(&kid, &[1; 12]), open_test_envelope(&kid, &[2; 12])));
+    let slots = serde_json::json!([{"path": "entities", "value": []}, {"path": "text", "value": "hi"}]);
+    let out: Value =
+        serde_json::from_str(&seal_op_open_finish(&op.to_string(), "", &slots.to_string()).unwrap()).unwrap();
+    assert_eq!(out["payload"]["text"], serde_json::json!("hi"));
+    assert_eq!(out["payload"]["entities"], serde_json::json!([]));
+    assert_eq!(out["kind"], serde_json::json!("message.send"));
+    // a slot list that is not exactly the sealed paths is bad_input
+    for bad in [
+        serde_json::json!([{"path": "text", "value": "hi"}]),
+        serde_json::json!([{"path":"entities","value":[]},{"path":"text","value":"hi"},
+            {"path":"channel_id","value":"ch1"}]),
+        serde_json::json!([{"path":"entities","value":[]},{"path":"text","value":"a"},
+            {"path":"text","value":"b"}]),
+        // a slot with no value
+        serde_json::json!([{"path":"entities"},{"path":"text","value":"hi"}]),
+    ] {
+        assert_eq!(seal_op_open_finish(&op.to_string(), "", &bad.to_string()), Err(bad_input()), "{bad}");
+    }
+}
+
+/// The slots document nests the value one array and one object deep, so the bound is 2 +
+/// `envelope::MAX_DEPTH`: 128 containers in a value pass, 129 are `bad_input` (§3.4).
+#[test]
+fn seal_op_open_finish_allows_a_value_at_the_nesting_limit_and_refuses_one_past_it() {
+    let limit = envelope::MAX_DEPTH;
+    let kid = [0x33; 16];
+    let op = serde_json::json!({
+        "account_id": "acc", "entity_id": "row", "kind": "stage.save", "scope": "account:acc",
+        "payload": {"name": Value::Null, "definition": open_test_envelope(&kid, &[1; 12])},
+    });
+    let slots =
+        |depth: usize| serde_json::json!([{"path": "definition", "value": nested_open_value(depth)}]).to_string();
+    let text = seal_op_open_finish(&op.to_string(), "", &slots(limit)).unwrap();
+    // the answer nests past serde's own recursion limit, so it is read as `parse_bounded` reads one
+    let out = crate::seal::envelope::parse_bounded(text.as_bytes(), OPEN_SLOTS_DEPTH + 2)
+        .expect("a value at the limit is read");
+    assert_eq!(out["payload"]["definition"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        seal_op_open_finish(&op.to_string(), "", &slots(limit + 1)),
+        Err(bad_input()),
+        "a value one container past the limit must be bad_input"
+    );
+}
