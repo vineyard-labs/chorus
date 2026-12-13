@@ -1,12 +1,10 @@
 // Duals on the screens (IDENTITY §5.4.1, slice D1b), against the real core: one of them in a list and
 // on a front, everyone where people are picked, and who it really was in what is kept.
 import { existsSync, readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { chromium, type Browser, type Page } from '@playwright/test';
-import { rolldown } from 'rolldown';
+import { type Browser, type Page } from '@playwright/test';
 import { render } from 'svelte/server';
-import { compile, compileModule } from 'svelte/compiler';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { bundleMounted, launchChrome, SVELTE_SRC as svelte, WEB_ROOT as root } from '../testing/mounted';
 import { loadCore } from '../core';
 import { WebReplica } from '../core/pkg/chorus_wasm.js';
 import { sync, type Projection } from '../sync/client';
@@ -143,8 +141,6 @@ it('every icon these screens name exists', () => {
 });
 
 // ── the sheet and the lists, mounted in a real browser with the real core ──
-const root = fileURLToPath(new URL('../../../', import.meta.url)).replaceAll('\\', '/').replace(/\/$/, '');
-const svelte = `${root}/node_modules/svelte/src`;
 let browser: Browser;
 let script: string;
 const mocks: Record<string, string> = {
@@ -197,26 +193,18 @@ const mocks: Record<string, string> = {
   'state.svelte.js': 'let projection = $state.raw(null); let foldersOpen = $state(false); export const s = { get projection() { return projection; }, set projection(p) { projection = p; }, get foldersOpen() { return foldersOpen; }, set foldersOpen(v) { foldersOpen = v; } };',
 };
 beforeAll(async () => {
-  const bundle = await rolldown({ input: 'test:entry', platform: 'browser', resolve: { conditionNames: ['browser', 'import', 'default'] }, onLog: () => {}, plugins: [{
+  script = await bundleMounted({
     name: 'mounted-duals',
+    onLog: false,
     resolveId(source) {
       if (source.startsWith('test:')) return source;
       if (source.endsWith('/sync/client')) return 'test:client';
       if (source.endsWith('/http')) return 'test:http';
       if (source.endsWith('/lazy-screens')) return 'test:lazy';
-      if (source === 'svelte') return `${svelte}/index-client.js`;
-      if (source === 'svelte/reactivity') return `${svelte}/reactivity/index-client.js`;
-      if (source.startsWith('svelte/internal/')) return `${svelte}/internal/${source.slice('svelte/internal/'.length)}${source === 'svelte/internal/client' ? '/index.js' : '.js'}`;
     },
     load(id) { if (id.startsWith('test:')) return mocks[id.slice(5)]; },
-    async transform(code, id) {
-      if (id.endsWith('.svelte.js')) return compileModule(code, { filename: id, generate: 'client' }).js.code;
-      if (id.endsWith('.svelte')) return compile(code, { filename: id, generate: 'client', css: 'injected' }).js.code;
-    },
-  }] });
-  try { script = (await bundle.generate({ format: 'iife' })).output[0].code; } finally { await bundle.close(); }
-  const chrome = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
-  browser = await chromium.launch({ headless: true, ...(existsSync(chrome) ? { executablePath: chrome } : {}) });
+  });
+  browser = await launchChrome();
 }, 60_000);
 afterAll(async () => browser?.close(), 30_000);
 

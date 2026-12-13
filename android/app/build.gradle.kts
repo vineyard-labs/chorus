@@ -22,7 +22,7 @@ android {
         // FCM (D-096): the operator's Firebase project, read from their google-services.json (kept
         // out of the public repo) into the resource names Firebase looks for at startup. Without
         // the file the app builds as before and phones use a push app or the 5-minute check.
-        val fcmConfig = (providers.gradleProperty("chorus.fcmConfig").orNull ?: System.getenv("CHORUS_FCM_CONFIG"))
+        val fcmConfig = (providers.gradleProperty("chorus.fcmConfig").orNull ?: providers.environmentVariable("CHORUS_FCM_CONFIG").orNull)
             ?.let(::File) ?: File(System.getProperty("user.home"), "selfhost/fcm/google-services.json")
         if (fcmConfig.isFile) {
             @Suppress("UNCHECKED_CAST")
@@ -40,15 +40,15 @@ android {
     // The published APK (GitHub releases, D-072) is signed with the release key, which CI gets from
     // Infisical (`.github/workflows/release-android.yml`); other builds use this PC's debug key so
     // they stay upgradable in place (D-060).
-    val releaseStore = System.getenv("CHORUS_SIGNING_STORE")?.let(::file)?.takeIf { it.isFile }
+    val releaseStore = providers.environmentVariable("CHORUS_SIGNING_STORE").orNull?.let(::file)?.takeIf { it.isFile }
     signingConfigs {
         if (releaseStore != null) {
             create("release") {
                 storeFile = releaseStore
-                storeType = System.getenv("CHORUS_SIGNING_STORE_TYPE") ?: "pkcs12"
-                storePassword = System.getenv("CHORUS_SIGNING_PASSWORD")
-                keyAlias = System.getenv("CHORUS_SIGNING_ALIAS") ?: "chorus"
-                keyPassword = System.getenv("CHORUS_SIGNING_KEY_PASSWORD") ?: System.getenv("CHORUS_SIGNING_PASSWORD")
+                storeType = providers.environmentVariable("CHORUS_SIGNING_STORE_TYPE").orNull ?: "pkcs12"
+                storePassword = providers.environmentVariable("CHORUS_SIGNING_PASSWORD").orNull
+                keyAlias = providers.environmentVariable("CHORUS_SIGNING_ALIAS").orNull ?: "chorus"
+                keyPassword = providers.environmentVariable("CHORUS_SIGNING_KEY_PASSWORD").orNull ?: providers.environmentVariable("CHORUS_SIGNING_PASSWORD").orNull
             }
         }
     }
@@ -95,8 +95,8 @@ dependencies {
 }
 
 tasks.withType<Test>().configureEach {
-    val cargoTarget = System.getenv("CARGO_TARGET_DIR")?.let { File(it) } ?: rootProject.file("../target")
-    val profile = if (System.getenv("CHORUS_FFI_PROFILE") == "release") "release" else "debug"
+    val cargoTarget = providers.environmentVariable("CARGO_TARGET_DIR").orNull?.let { File(it) } ?: rootProject.file("../target")
+    val profile = if (providers.environmentVariable("CHORUS_FFI_PROFILE").orNull == "release") "release" else "debug"
     systemProperty("jna.library.path", cargoTarget.resolve(profile).absolutePath)
     val hostLibrary = when {
         System.getProperty("os.name").startsWith("Windows") -> "chorus_ffi.dll"
