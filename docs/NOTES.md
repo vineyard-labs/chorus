@@ -165,6 +165,7 @@
 
 - **Linker & fingerprint trap (Windows):** setting `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link` links cleanly, but toggling the env var between commands invalidates workspace fingerprints (~272 crates). Only opt in consistently inside `F:/DunBuild/chorus-env.ps1` if used.
 - **Consolidated test suites & inline test extraction:** `crates/chorus-core/tests/` has 2 binaries (`access_fixtures`, `suite`) and `crates/chorus-server/tests/` has 11 binaries (`access_callers`, `access_choke_point`, `access_differential`, `identity_cache`, `identity_load`, `rebuild_log`, `guards`, `api`, `sync`, `storage`, `identity`). `rebuild_log` stays standalone because `tracing` caches global callsite interest process-wide. Large Rust modules place unit tests in `tests.rs` submodules (`#[cfg(test)] mod tests;`).
+- **Gate single-compile & concurrency (`scripts/verify.py`):** compiles `--workspace --profile gate --no-run --message-format=json` once, lists tests across compiled binaries directly, runs compiled Rust binaries with a 2-worker pool (`--test-threads=4`), then runs `npm test` uncontended followed by concurrent `npm run check` + `npm run build` (`--perf` keeps every timing test strictly serial on the compiled `.exe`s without re-invoking Cargo); Gradle runs receive `-Pchorus.devVersion=true` so non-Android commits keep debug manifest/lint tasks `UP-TO-DATE`.
 
 ## Fixtures and the shared core
 

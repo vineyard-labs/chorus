@@ -1,7 +1,8 @@
-"""Command-line tests for verify.py's changed-stage selection."""
+"""Command-line tests for verify.py's changed-stage selection and artifact parsing."""
 
 import contextlib
 import io
+import json
 import sys
 import unittest
 from unittest.mock import patch
@@ -80,6 +81,63 @@ class ListedTestsTargetTests(unittest.TestCase):
             verify.perf_test_cmd("gate", "orphan", None),
             ["cargo", "test", "--workspace", "--profile", "gate", "--", "--exact", "--nocapture", "orphan"],
         )
+
+    def test_parse_artifact_executables_and_perf_exe_cmd(self):
+        messages = "\n".join([
+            json.dumps({
+                "reason": "compiler-artifact",
+                "package_id": "path+file:///C:/repo/crates/chorus-core#0.1.0",
+                "manifest_path": "C:/repo/crates/chorus-core/Cargo.toml",
+                "profile": {"test": True},
+                "target": {"kind": ["lib"], "name": "chorus_core"},
+                "executable": "F:/DunBuild/chorus-target/gate/deps/chorus_core-111.exe",
+            }),
+            json.dumps({
+                "reason": "compiler-artifact",
+                "package_id": "path+file:///C:/repo/crates/chorus-server#0.1.0",
+                "manifest_path": "C:/repo/crates/chorus-server/Cargo.toml",
+                "profile": {"test": True},
+                "target": {"kind": ["test"], "name": "sync"},
+                "executable": "F:/DunBuild/chorus-target/gate/deps/sync-222.exe",
+            }),
+            json.dumps({
+                "reason": "compiler-artifact",
+                "package_id": "path+file:///C:/repo/crates/chorus-server#0.1.0",
+                "manifest_path": "C:/repo/crates/chorus-server/Cargo.toml",
+                "profile": {"test": False},
+                "target": {"kind": ["bin"], "name": "chorus-server"},
+                "executable": "F:/DunBuild/chorus-target/gate/chorus-server.exe",
+            }),
+        ])
+        bins = verify.parse_artifact_executables(messages)
+        self.assertEqual(len(bins), 2)
+        self.assertEqual(bins[0]["pkg"], "chorus-core")
+        self.assertEqual(bins[0]["target"], ("chorus-core", ("--lib",)))
+        self.assertEqual(bins[1]["pkg"], "chorus-server")
+        self.assertEqual(bins[1]["target"], ("chorus-server", ("--test", "sync")))
+        self.assertEqual(
+            verify.perf_exe_cmd(bins[1], "chaos::chaos"),
+            ["F:/DunBuild/chorus-target/gate/deps/sync-222.exe", "--exact", "--nocapture", "chaos::chaos"],
+        )
+
+    def test_validate_timing_tests_rejects_stale_and_ambiguous(self):
+        listed = {}
+        for i, name in enumerate((*verify.TIMING_TESTS, *verify.LOAD_SENSITIVE_TESTS)):
+            listed[f"mod_{i}::{name}"] = (("chorus-server", ("--lib",)), {"exe": "x.exe"})
+        matched = verify.validate_timing_tests(listed)
+        self.assertEqual(len(matched), len(verify.TIMING_TESTS) + len(verify.LOAD_SENSITIVE_TESTS))
+
+        missing = dict(listed)
+        del missing["mod_0::sparse_current_view_50k_first_screen_stays_within_budget"]
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                verify.validate_timing_tests(missing)
+
+        ambiguous = dict(listed)
+        ambiguous["dup::chaos"] = (("chorus-server", ("--lib",)), {"exe": "y.exe"})
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                verify.validate_timing_tests(ambiguous)
 
 
 if __name__ == "__main__":
