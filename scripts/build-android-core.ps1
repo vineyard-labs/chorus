@@ -42,7 +42,7 @@ try {
     $dir = if ($Debug) { 'debug' } else { 'release' }
     $lib = Join-Path $targetRoot "$dir\chorus_ffi.dll"
     $kt = Join-Path $root 'android\core-bridge\src\main\kotlin'
-    cargo run -q -p chorus-ffi --bin uniffi-bindgen @cargoArgs -- generate --library $lib --language kotlin --out-dir $kt --no-format
+    cargo run -q -p chorus-ffi --features cli --bin uniffi-bindgen @cargoArgs -- generate --library $lib --language kotlin --out-dir $kt --no-format
     if ($LASTEXITCODE) { throw 'uniffi-bindgen failed' }
     Write-Host "Native libs: $out"
     Write-Host "Kotlin bindings: $kt"
