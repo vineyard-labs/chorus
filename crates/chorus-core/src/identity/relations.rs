@@ -141,14 +141,21 @@ pub fn is_functional_template(account: &str, type_id: &str) -> bool {
     matches!(template(account, type_id), Some("dual" | "equivalent" | "overseer"))
 }
 
-/// Whether `row_id` is `account`'s stable legacy Contains link row for its `from` member (§3.6).
+/// Whether `row_id` with `ends` is `account`'s stable legacy Contains link row (§3.6): exactly
+/// two ends, in either order, a `from` member `m` and a `to` group, at `legacy_contains_id(m)`.
+/// Any other shape at that id (an extra `from` or `to` end, a `to` that is no group) is an
+/// ordinary row, which the pref cannot express (R2a1 r4, Astra High).
 pub fn is_legacy_contains_row(account: &str, row_id: &str, ends: Option<&Value>) -> bool {
-    let Some(arr) = ends.and_then(Value::as_array) else { return false };
-    arr.iter().any(|e| {
-        e.get("role").and_then(Value::as_str) == Some("from")
-            && e.get("kind").and_then(Value::as_str) == Some("member")
+    let Some([a, b]) = ends.and_then(Value::as_array).map(Vec::as_slice) else { return false };
+    let is = |e: &Value, role: &str, kind: &str| {
+        e.get("role").and_then(Value::as_str) == Some(role) && e.get("kind").and_then(Value::as_str) == Some(kind)
+    };
+    let from_member = |e: &Value| {
+        is(e, "from", "member")
             && e.get("id").and_then(Value::as_str).is_some_and(|m| row_id == legacy_contains_id(account, m))
-    })
+    };
+    let to_group = |e: &Value| is(e, "to", "group") && e.get("id").and_then(Value::as_str).is_some();
+    (from_member(a) && to_group(b)) || (from_member(b) && to_group(a))
 }
 
 /// Whether a folded `reltype.set` field map for `Contains` matches §5.4's shipped template

@@ -7399,6 +7399,64 @@ mod tests {
         assert_eq!(ordinary.explicit_ends, Some(ends.clone()));
     }
 
+    /// R2a1 r4 (Astra High, IDENTITY §3.6): the stable row is §3.6's pref copy only with exactly
+    /// the member→group pair (in either order). Extra `from` or `to` ends, or a `to` end that is no
+    /// group, make it an ordinary Contains row: ident1, and its sourced write is a link control,
+    /// also when the row arrives before the Contains type does (a backfill over the whole log).
+    #[test]
+    fn the_stable_row_exemption_needs_exactly_the_member_to_group_pair() {
+        let acct = crate::id::new_id(900, [1; 10]);
+        let scope = format!("account:{acct}");
+        let contains_ty = crate::identity::contains_type_id(&acct);
+        let m1 = crate::id::new_id(903, [4; 10]);
+        let m2 = crate::id::new_id(904, [5; 10]);
+        let g1 = crate::id::new_id(905, [6; 10]);
+        let g2 = crate::id::new_id(908, [9; 10]);
+        let legacy_row = crate::identity::legacy_contains_id(&acct, &m1);
+        let pref_op = crate::id::new_id(907, [8; 10]);
+        let end = |role: &str, kind: &str, id: &str| serde_json::json!({"role": role, "kind": kind, "id": id});
+        let sourced = |ends: serde_json::Value| -> Op {
+            let payload =
+                serde_json::json!({"form": "v2", "type_id": contains_ty, "ends": ends, "migration_source": pref_op});
+            let mut o = local_op(1000, "relationship.set", &scope, Some(&legacy_row), payload);
+            o.v = 2;
+            assert!(matches!(crate::op::validate_new(&o), Ok(crate::op::Known::Yes(_))), "{o:?}");
+            o
+        };
+        // The Contains template, unchanged, arriving after the row.
+        let (_, [tv1, tv2]) = crate::identity::template_patches(&acct, "contains").unwrap();
+        let ty = |t: u64, v: u32, payload: serde_json::Value| -> Op {
+            let mut o = local_op(t, "reltype.set", &scope, Some(&contains_ty), payload);
+            o.v = v;
+            o
+        };
+        let (tv1, tv2) = (ty(1100, 1, tv1), ty(1101, 2, tv2));
+        let ident1_release: &[&str] = &[CAP_SEAL1, CAP_IDENT1, CAP_IDENT2];
+
+        // The exact pair, either order: the pref copy, no capability and no link clock.
+        for ends in [
+            serde_json::json!([end("from", "member", &m1), end("to", "group", &g1)]),
+            serde_json::json!([end("to", "group", &g1), end("from", "member", &m1)]),
+        ] {
+            let row = sourced(ends);
+            assert_eq!(needs_for([&row, &tv1, &tv2], ident1_release), Vec::<String>::new());
+            assert_eq!(crate::identity::fold_legacy_contains_link([&row]).link_hlc, None);
+        }
+        // Not the pair: an extra `to`, an extra `from`, a `to` that is a member.
+        for ends in [
+            serde_json::json!([end("from", "member", &m1), end("to", "group", &g1), end("to", "group", &g2)]),
+            serde_json::json!([end("from", "member", &m1), end("from", "member", &m2), end("to", "group", &g1)]),
+            serde_json::json!([end("from", "member", &m1), end("to", "member", &m2)]),
+        ] {
+            let row = sourced(ends.clone());
+            assert_eq!(needs_for([&row, &tv1, &tv2], ident1_release), vec![CAP_IDENT1], "{ends}");
+            assert_eq!(needs_for([&row, &tv1, &tv2], ALL_CAPS), vec![CAP_IDENT1], "{ends}");
+            let prov = crate::identity::fold_legacy_contains_link([&row]);
+            assert_eq!(prov.link_op_id.as_deref(), Some(row.id.as_str()), "a link control: {ends}");
+            assert_eq!(prov.explicit_ends, Some(ends));
+        }
+    }
+
     /// R2a1 r2 (Astra M2, IDENTITY §11.1): an accepted change to the Contains template needs ident4
     /// even once it is reverted. Every prefix the server ever derived from (live, one op at a time)
     /// and the whole history (backfill, rebuild replay) agree, in every arrival order.

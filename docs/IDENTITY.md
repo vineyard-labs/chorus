@@ -825,7 +825,8 @@ overrides independently by LWW-F; an old pref edit does not erase them. Concurre
 reference the same stable row; their source ids are provenance only. From the same ops these
 candidates and their total order are identical; arrival order and the migrating device's clock
 cannot replace a newer user intent. Additional Contains rows are ordinary rows; this bridge applies
-only to the stable legacy link.
+only to the stable legacy link: a row of the Contains type at that id whose ends are exactly the
+`from` member and one `to` group, in either order (R2a1 r4).
 
 **Several members, one group (D-521).** Prefs are keyed by member, so two members may name the same
 group G (the halves of a dual sharing their subsystem, §5.4.1). Each migrates to its own stable row
@@ -2670,7 +2671,8 @@ backfills `account.needs` on deploy, covering live/deleted Duals, custom functio
 changed Contains templates, judged per accepted patch so an edit later reverted still counts, so step 2's web and Android builds state `ident4` in the same deploy,
 §13.2). A Basic name-only custom relationship type (v1 `reltype.set` with every effect off, D-534)
 sets **no** capability. The migration of §3.6 sets no capability (old devices keep reading the pref), nor does the shipped
-Contains template written unchanged, nor the stable legacy link row (`contains:<m>`) written with
+Contains template written unchanged, nor the stable legacy link row (`contains:<m>`, with exactly the
+`from` member `m` → `to` group pair, in either order) written with
 only `form`, `type_id`, `ends`, `note`, `to_label`, `visibility` or `migration_source` beside its
 pref (§3.6's dual write). `view.rule` sets none (it is soft and device-only; an old device ignores
 it harmlessly). `identity.fronting_layers` (D-260) sets a level only when it is narrower than the
