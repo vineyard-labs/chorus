@@ -30,6 +30,17 @@ owner's duals (§5.4.1). The work is split in two steps (§13.1): step 1 records
 accurately (dated, previewed, shown correctly in history and lists, on web and Android together);
 step 2 makes duals and subsystems change who sees and speaks.
 
+**Revised 2026-12-14 (D-533 to D-535, `D?`, `Q?`), gemini-4-neon.** Custom relationships are the
+universal abstraction for parts; Duals and subsystems are templates (UI sugar) over one engine (§5).
+Step 2 (§13.2) widens the engine to act for every type (after the I3f lineage-access bridge), adds
+the custom relationship type editor (Basic: named, name-only types with every effect off; Advanced:
+flags, effects, priority, conditions, and a plain-sentence preview of who sees and speaks before
+saving, including affected-row previews when changing an existing type's effects while keeping
+per-row overrides), wires chat exclusions (§5.7), per-subsystem switches (`ident1`), external
+`others`-scope release (§10.2), I2 held changes (§8, with a pure op-log turn-on watermark), and the
+maintainer (§4.5). Merged tallies (I3g) and sharing a remap with friends (I3x) follow right after
+step 2.
+
 Words used below:
 
 - **Recorded presence** (*P*): who is in which layers of which front at a time, folded from the
@@ -747,8 +758,8 @@ their columns (or `HANDLED` entries: `ends` → `relation_end`, `entries` → `r
 
 ### 3.4 `PROJECTION_VERSION` and caches
 
-`projector::PROJECTION_VERSION` (now 10; 10 is D-488 phase 2C's whole-copy snapshot digest, see SYNC
-§7.3) goes up once in each slice that changes what core
+`projector::PROJECTION_VERSION` (now 12; 10 is D-488 phase 2C's whole-copy snapshot digest, see SYNC
+§7.3; 11 is I3a remaps; 12 is D1a relations v2 and Dual groups) goes up once in each slice that changes what core
 recognizes: I1 (relationship and type v2), I2 (the held set inside `front_systems`, review v2), I3
 (remaps), I4 (general effects and time_rules), I5 (compositions), I6 (v2 front changes, locks, layer following), I7 (view rules). Saved
 web projections then rebuild from their retained ops (FRONTS "Saved web UI projections"); nothing
@@ -1217,7 +1228,10 @@ edit leaves it two member ends; old readers never show it.
   while A fronts.
 - **Priority and overrides**: `priority` overrides the type's for this row; any effect field on
   the row overrides the type's value for this row only (this is how per-subsystem switches are
-  stored, §5.6).
+  stored, §5.6, and how per-row overrides survive edits to the type's effects, D-535). Merging a
+  row's override over its type is **sparse per direction** (a row setting `{forward: false}` keeps
+  the type's `back`) and **per purpose for `present`** (a row overriding one purpose keeps the
+  type's other purposes; `present: "off"` turns every purpose off, §1.4).
 - **Visibility**: the v1 `visibility` audience. A viewer is shown a relation only if the audience
   reaches them **and** every end is visible to them (D-107; R08: a hidden end hides the relation).
   A group end is visible when the group's own `visibility` and every expanded member's are; a
@@ -1364,7 +1378,8 @@ value, the words it comes from, and the step that makes it act (§13.1):
   order without dropping an addition. Archived and deleted ends neither compete nor join rows.
   A lone active end stays visible. Keep the stored ends for history and restoration.
 - **Heirs of one end (D-532).** Expand each member end through Current lineage. In the combined
-  Dual group skip any pair whose ids occurred together in one expanded end. This includes two
+  Dual group (and, from step 2, in every `one_shown` row of any type, §13.2) skip any pair whose
+  ids occurred together in one expanded end. This includes two
   heirs of a split and the continuing members of a shared remap. Both may show together. Each
   still competes with the other alternates. A pair skipped here makes no priority claim.
 - **Who is shown** (Q68). In each scope visit the best candidate's pairs first (§1.6). One
@@ -1567,10 +1582,11 @@ The server never runs stage 5 and never reads a sealed field.
 
 - **Profile posts**: M's Journal tab lists posts whose authors M reaches through `posts` edges
   (default: M and everyone inside, recursively), each marked with its author. On our devices from
-  the local replica; for another account, the server's profile timeline adds a part's post only if
-  the viewer may read the post (`posts::readable_sql`) **and** the Contains row's audience reaches
-  them with every end visible. By default the row is only us, so friends see exactly what they see
-  today.
+  the local replica. For other accounts, **D-452** (Q47, 2026-11-22) rules that another account
+  opening a subsystem's profile sees only the subsystem's own readable posts; whether an explicitly
+  shared relation row with `posts` on stays own-devices only everywhere in step 2 (recommended
+  default, matching D-452) or may list readable parts' posts through the release journal is `Q?`
+  (§13.2). By default every relation row is only us.
 - **The status line** is the existing member state note (D-122, D-138, D-159, D-527; ≤ 200 characters,
   clears on leave, has an audience) shown as one line beside the name on member rows, the front
   card, switcher rows and the profile header (agent's reading, kept). No new record. Friends see it
@@ -2164,12 +2180,17 @@ where time(x) is x's effective time (effective_at, else occurred_at) as amended 
   earlier Replace before PC Replace [June] merges when the latter resets the difference. An
   earlier Remove Ash likewise holds if Ash's loss survives a later Add. A removal with
   `seen_seq=40`, HLC 09:50, received at seq 51 after a seq-50 lock at 10:00 is held, not applied.
-- **Turn-on.** T is the `seq` of the account's first op at level `ident6` (§11.1): any v2 front
-  change, lock or layer link, or the Advanced switch "Hold late offline switches for me"
-  (`pref.set identity.hold_late`). Before T, and for accounts never on it, D-037's review cards are
-  computed as now (`front_history::own_reviews`, `front::reviews`), so nothing changes by default.
-  Holding needs Body on named fronts: the first `ident6` feature configures Body with a
-  `front.define`, asking first, as FRONTS says the first added front does.
+- **Turn-on.** Because step 1 shipped remaps before I2 (§4.11) and step 2 ships I2 before I6
+  (§13.2), the pure op-log watermark `T_held` is the `seq` of the account's first
+  `pref.set identity.holds_on = true`, `pref.set identity.hold_late = true` (`Q?`: moved to
+  `ident3` in step 2), or `ident6` op (`front.change` v2 multi-layer/lock, `front.lock`,
+  `front.define` v2). Ops with `seq ≤ T_held` are never retroactively judged, so step 1's accepted
+  remaps and switches stay as decided (§4.11). An `ident3` client writes `identity.holds_on = true`
+  automatically before its first step-2 remap if absent; late offline switch clash holds still wait
+  for "Hold late offline switches for me" (`pref.set identity.hold_late`) or an `ident6` op, so
+  accounts that turn neither on keep D-037's review cards as now (`front_history::own_reviews`,
+  `front::reviews`). Holding switches needs Body on named fronts: enabling it configures Body with
+  a `front.define`, asking first, as FRONTS says the first added front does.
 - Not judged: ops without a `seq` (they show provisionally on the device that wrote them and move
   to "Waiting for you" if their ack says held).
 
@@ -2237,7 +2258,9 @@ resolved ops in its generator (case a51).
   hooks only for a real confirmed transition, keyed by `(item id, resolution op id)` so replay
   cannot double-deliver and a second `locked` item of the same op still releases its own change.
   **Replacements never fire on their own.** A replacement written for a held item carries
-  `replaces: ["held:<item>", …]` (plain, history-only v2 `front.change` only). Its own ingest
+  `replaces: ["held:<item>", …]` (plain, history-only `front.change` v2 only; in step 2 under
+  `ident3`, `front.change` v2 is limited to `history_only` single-layer replacements carrying
+  `replaces`, while multi-layer, lock and blend fields remain refused until I6 / `ident6`). Its own ingest
   stores it but leaves it **out of the fold** until §8.1's combination selects it (a matching
   `replaced` resolution listing it in `by`, not overridden by `discard` or `hold`), and runs no
   follower, space, own-switch or handover hook, whatever its `notify` and `tz_offset_min`. So
@@ -2521,22 +2544,28 @@ re-evaluation. This is the conservative publication design for §15.25/27/30.
 
 ### 11.1 The capability gate
 
-Shared with ENCRYPTION §9.1 (D-178): `hello.caps` gains `identN`, cumulative (a device that sends
-`ident4` understands levels 1–4). The server keeps the highest level the account has used in
-`account.needs` (with `seal1`), derived from its applied ops, so a rebuild gives the same.
+Shared with ENCRYPTION §9.1 (D-178): `hello.caps` carries exact capability names (`ident1`..`ident6`,
+`seal1`), **not** a cumulative single-highest level (`chorus_core::sync::gates_met` checks
+`needs ⊆ caps`; `D?`, amending D-185's "cumulative" wording because track I slices ship out of
+numerical order: `ident2` in step 1, `ident4`/`ident1`/`ident3` independently in step 2). The
+server keeps the sorted set of capabilities the account has used in `account.needs`, derived from
+its applied ops, so a rebuild gives the same; each client states every capability it actually
+implements.
 
 | Level | Slice | Set by the account's first accepted |
 | --- | --- | --- |
-| `ident1` | I1 | a Contains row carrying effect overrides (the per-subsystem switches), or any Contains row other than the stable legacy link of §3.6 (an old device reads only the pref); `identity.limit`; an `identity.fronting_layers` value narrower than the default, one that omits `front` or `cocon` (D-260: it narrows the `access` pool, which an old device does not read) |
+| `ident1` | I1 / S1a | a Contains row carrying effect overrides (the per-subsystem switches), or any Contains row other than the stable legacy link of §3.6 (an old device reads only the pref); `identity.limit`; an `identity.fronting_layers` value narrower than the default, one that omits `front` or `cocon` (D-260: it narrows the `access` pool, which an old device does not read) |
 | `ident2` | I3 | `remap.create`, `remap.reverse`, a `card.set` selector (I3 ships before I2, so the two levels swapped, D-520) |
-| `ident3` | I2 | `front.review_resolve` v2 (held items); every later level includes it |
-| `ident4` | I4 | a `see_messages` value on any type or row, Contains included (D-265); any functional relation type or row other than Contains, including unchanged Duality, Equivalent or Overseer rows; a Contains type whose v2 fields differ from §5.4's template; a Contains row using `since_at`, `until_at`, `condition`, `priority` or `supersedes` (`certain` alone sets no level: it changes no effect, D-261); `chat_exclude:*`; `time_rules` |
+| `ident3` | I2 | `front.review_resolve` v2 (held items), `pref.set identity.holds_on`, `front.change` v2 `history_only` replacement carrying `replaces` (§8.5), and `pref.set identity.hold_late` (`Q?`) |
+| `ident4` | I4 / R2 | a `see_messages` value on any type or row, Contains included (D-265); any **functional** relation type or row other than Contains (at least one non-null effect on the type or row, including Dual, Equivalent, Overseer and, if kept, Duality — **never** a Basic name-only custom type whose effects are all null/off, D-533/D-534); a Contains type whose v2 fields differ from §5.4's template; a Contains row using `since_at`, `until_at`, `condition`, `priority` or `supersedes` (`certain` alone sets no level: it changes no effect, D-261); `chat_exclude:*`; `time_rules`; a `remap.create` with a non-null `maintainer` (§4.5, since step-1 `ident2` clients do not read `maintainer_id`) |
 | `ident5` | I5 | `composition` |
-| `ident6` | I6 | `front.change` v2, `front.lock`, `front.define` v2, `identity.hold_late`; a `state` end in `reltype.set` or `relationship.set` |
+| `ident6` | I6 | `front.change` v2 (multi-layer, `blend_id`, `annotation`, `break_locks`, `break_stuck`), `front.lock`, `front.define` v2; a `state` end in `reltype.set` or `relationship.set` |
 
 In step 1 a Dual type or row sets no level, nor does a second member's pref naming an already
 contained group (D-521): only `one_shown` display acts, which an old device simply does not do
-(§5.4.1); step 2's server derives `ident4` from the same rows. The migration of §3.6 sets no level (old devices keep reading the pref), nor does the shipped
+(§5.4.1); step 2's server derives `ident4` from those existing Dual rows (and backfills `account.needs`
+on deploy, so step 2's web and Android builds state `ident4` in the same deploy, §13.2). A Basic
+name-only custom relationship type (v1 `reltype.set` with every effect off, D-534) sets **no** level. The migration of §3.6 sets no level (old devices keep reading the pref), nor does the shipped
 Contains template written unchanged, nor the stable legacy link row (`contains:<m>`) written with
 only `form`, `type_id`, `ends`, `note`, `to_label`, `visibility` or `migration_source` beside its
 pref (§3.6's dual write). `view.rule` sets none (it is soft and device-only; an old device ignores
@@ -2835,16 +2864,17 @@ together (D-520).
 | **I6** Several layers, locks, following, late holds and widget | full front.change v2, lock/stuck, per-layer links/Resume and mixed graph, canonical assembly and baseline copies, v2 blend-state switching and state relation ends; real clash test from T, any-layer time, wording, annotations and front widget (idle commit, D-266); the layered follower view (D-267); identity-aware incremental projection; identity_layers migration | presence_v2/, locks/, follow_layers/, held/, nonstandard/, state-end effects/ and worked/r01.json; extend I3 preview with general effects and mixed rounds; a51/a59–a61 and prior release tests; v1 512-history bridge unchanged; 10,000-switch budgets within 10% of baseline; actual end-to-end ingestion/switch budgets hold; widget redraw ≤ 150 ms on Samsung |
 | **I7** Views | rule/delete/restore, sealed pref view.active, editor and evaluator for all five targets, builtin hide_private, explanations and local pause; identity_views migration | view/, worked/r06.json; chat-visible fixtures through stage 4 plus builtin; a62; 20 rules over 500 members ≤ 16 ms |
 
-**Encryption prerequisite.** I0/I0b are design only. Every runtime/content-writing part of I1–I7
-requires E3's account-private sealing, fields classified in §3 and seal1 recovery from E2. Work
-before E3 is limited to inert flags and screens: no new names, notes, annotations, view definitions,
-selector content or companion copies are stored, sent or migrated. I3 no longer waits for E4
-(D-520, replacing D-268): heirs show with their own ordinary cards, plain until E4 (§4.8). Step 1's
-slices (§13.1) store no new kind of content before E3: no remap note, no selector content, heirs
-created as ordinary members exactly as today, relationship notes as today's v1 notes; E3 and E6
-seal them with everything else. I1, I2 and I4–I7 do not wait for E4 (I4–I7 depend on I3 only where they extend its
-preview or release journal, which then waits with it). No slice's acceptance gate relies on a
-later I slice.
+**Encryption prerequisite.** I0/I0b are design only. Originally every runtime/content-writing part
+of I1–I7 waited for E3's account-private sealing and E2's `seal1` recovery. By owner direction
+(D-520 for step 1; D-533 to D-535 for step 2), step 1 (§13.1) and step 2 (§13.2) ship ahead of E3
+and E4 because they store **no new sealed-only content kind**: every new field they introduce
+(remaps without notes, relation flags/effects/priority/conditions, `time_rules`, exclusions,
+held-op resolutions, per-subsystem overrides) is structurally plain even after E3 (§3.2), and
+names, notes and Journal announcements reuse existing v1 fields (`reltype.set`, `relationship.set`,
+`post.create`) that E3 and E6 seal with everything else. `remap.create.note`, front `annotation`s
+(I6), `view.rule` definitions (I7), and sealed E4 `card.set` selectors still wait for E3/E4. I3 no
+longer waits for E4 (D-520, replacing D-268): heirs show with their own ordinary cards, plain until
+E4 (§4.8). No slice's acceptance gate relies on a later I slice.
 Each projection version is taken from the version present when implementing, not a promised 10.
 
 **Incremental budgets.** The I1 release bench (`identity::tests::resolve_500_members`, ignored like
@@ -2867,7 +2897,8 @@ before shipping the slice; no measurement or performance waiver is claimed by th
 | --- | --- | --- |
 | Status line beside names; a subsystem's profile listing its parts' posts | display, no control | — |
 | Per-subsystem switches | subsystem sheet, under "More" | Advanced |
-| Relation types: flags, effects, priority; a row's conditions, time, uncertainty, overrides | Members › Advanced › Relations; a row's "More" | Advanced |
+| Creating/editing a named, name-only relationship type (every effect off, D-534) | Profile › Relationships › Types; Members › Relationships | Basic |
+| Relationship type flags, effects, priority, starter templates and plain-sentence effect-change preview; a row's conditions, time bounds, uncertainty, overrides and technical/semantic save (D-534, D-535) | Type editor › "Effects and rules"; Members › Advanced › Relationships; a row's "More" | Advanced |
 | Adding a relationship of a type on a profile | Profile › Relationships (exists) | Basic, as today; its effects shown read-only with a link to Advanced |
 | Chat exclusions | Chat info › Advanced | Advanced |
 | Remap | Members › Advanced › Remap | Advanced |
@@ -2919,10 +2950,7 @@ effect (I1's behaviour); every other type acts only with `one_shown` in the `fro
 scopes, on devices. Step 2 widens it slice by slice. The server's loader keeps loading no
 non-Contains row until step 2 (`access/identity.rs`'s source table says so).
 
-**Left for step 2:** immediate heir access through lineage (I3f, Q73), the Dual's `see`, `act`, `side`, `present` and `others` scope; exclusions
-(§5.7); per-subsystem switches and Contains rows beyond the legacy link (I1's `ident1` work); held
-changes (I2: concurrent, late and old-id holds, §4.11); merged tallies (I3g, §4.9); sharing a remap
-with other accounts (I3x, §4.8, §10.2); the maintainer (§4.5); Duality, Equivalent, Overseer (I4).
+**Left for step 2:** see **§13.2** (after the **I3f** access-through-lineage bridge lands).
 
 Text the owner sees, fixed here (each brief lists the rest):
 
@@ -2933,9 +2961,71 @@ Text the owner sees, fixed here (each brief lists the rest):
 - Remap preview, step 1: "Friends keep seeing the names as they were recorded."
 - History: "recorded as Wren"; an old device's write: "recorded as Wren before the remap reached
   this device".
-- Dual sheet: "Coming in a later update: Foxglove and San Tiago share chats, speak in each other's
-  chats, and count as each other for @front, reads and alerts."
+- Dual sheet (step 1 only; replaced in step 2, §13.2): "Coming in a later update: Foxglove and San
+  Tiago share chats, speak in each other's chats, and count as each other for @front, reads and
+  alerts."
 - Subsystem sheet: "Shared with Foxglove".
+
+### 13.2 Step 2: custom relationships, effects, holds and release (D-533 to D-535)
+
+Custom relationships are the universal abstraction for parts; Duals and subsystems are templates
+over one engine (D-533). Step 2 builds on the **I3f** bridge (access through lineage: `Config.lineage`
+in `access/identity.rs`, `ChatReader`, `resolve_current`/`member_notify_rule`/`sticky_speakers`,
+synthetic `now` threading, `access/reference` & `access_differential` with remaps, and client
+chat/speaker routing; server half at `f1bdb973`, client half following). Full plan, copy, risks,
+choke points and owner questions (`Q72` + `Q?` / `D?` placeholders): orchestrator scratch
+`F:/DunBuild/revisit-scratch/identity-step2-plan.md`.
+
+| Slice | What | Sections | Depends on | Parallel with | Split & Gate |
+| --- | --- | --- | --- | --- | --- |
+| **R2a** Acting engine + server loader + `ident4` | Widen `identity::acting` to every member/group type; fix sparse per-direction / per-purpose `Effects::merged_over`; generalize D-532 sibling exclusion to all `one_shown` rows; unlock `see_messages` (D-265); add Equivalent, Overseer (and Duality if Q72=yes) templates; server `access/identity.rs` loads types, relations & `relation_end`, extends `ChatReader` (keeping 4b/4c shortcuts), wires `present` pools and `see_messages` into `activity`, `fronts`, `messages`, `CurrentView`, `reading`, `perms`; `access/reference` + `access_differential`; `CAP_IDENT4` (never set by name-only types) + backfill for existing Dual rows | §1.3–§1.4, §3.2, §5.1–§5.4.1, §5.8, §11.1 | I3f | I2a, S1a | Core + Server; `ident4` (`D?` exact-name) |
+| **R2b** Conditions & `time_rules` | `system.set` v2 (`time_rules` UTC offset schedule, D-200), migration `identity_time_rules` (+ `ident4` backfill), relationship presence & system-time condition evaluator (`identity/condition.rs`, no `state` ends until I6), `identity_cache` time-boundary invalidation (`next_time_bounds`), `PROJECTION_VERSION` bump, `access/reference` + `access_differential` | §1.2, §1.7, §3.2–§3.3, §5.2–§5.3, §9.2 | R2a | R2c, I2a, S1a | Core + Server; `ident4` |
+| **R2c** Chat exclusions | `pref.set chat_exclude:<channel>` ownership validation (D-119) & `ident4` trigger; hard enforcement in D-098 DMs and D-264 space chats (write refusal, notification silence, `CurrentView` hiding, thread inheritance, `inseparable` closure, recorded-`here`-only); soft hiding in internal chats; Chat info › Advanced editor (web + Android) | §2, §5.7–§5.8, §10.1 (a55), §11.1 | R2a | R2b, R2p, I2a, S1a | Core + Server + Web + Android; `ident4` |
+| **R2p** Preview, explanations & device exports | Core `identity/explain.rs` (plain sentences with caller-supplied names), `preview_type_change` (D-534/D-535: row count, preserved per-row override count, before/after gains & losses in plain sentences), `preview_relation_change` (incl. D-261 uncertain warning), updated `remap::preview`, `relationTemplates`; full `identityResolve` / preview / explain exports in `chorus-wasm` and `chorus-ffi`; 3-runtime fixtures | §1.3, §1.5, §4.6, §5.2–§5.4.1 | R2b | R2c, R2f, I2a, S1a | Core + Wasm + FFI |
+| **R2d** / **R2e** Type editor, row editor & acting effects (web / Android) | Basic: create/edit named, name-only custom types (every effect off, sets no level). Advanced: starter templates, shape flags, effects, `see_messages` warning, priority, live plain-sentence preview, D-535 existing-type confirmation preview; row "More" (ends, dates, condition, uncertain D-261 warning, priority & per-row overrides, technical/semantic + announcement §5.5); Dual sheet shows active effects; all client surfaces routed through `identityResolve` (`see`, `act`, `side`, `present`, `see_messages`, `shown`, `listed`); clients state `CAP_IDENT4` | §1.4–§1.5, §5.1–§5.5, §13 (D-533..D-535) | R2a, R2b, R2p | each other, R2f, I2b, I2c | Web (`R2d`) ∥ Android (`R2e`); state `ident4` (**deploy together with R2a/R2b**) |
+| **S1a** Per-subsystem switches & `ident1` | §3.6 lazy `member_subsystem:` → `contains:<m>` migration & dual-write; `CAP_IDENT1` (Contains overrides, non-legacy Contains rows, `identity.limit`, narrower `identity.fronting_layers` D-260); `SubsystemSheet` › Advanced › "More" switches (§5.6); Settings › Fronting › "What counts as fronting" (D-260) + Android `Counted.fronting` unification; web recursive own-profile `posts` (§5.9) | §1.4, §3.6, §5.6, §5.9, §11.1 | I3f | R2a, R2b, R2c, I2a | Core + Server + Web + Android; `ident1` (web + Android together) |
+| **R2f** External `others`-scope release | Migration `identity_release` (`identity_release_viewer`, `identity_release_space`, registered in `data_locations.rs`); core `expand::one_shown_external` (`Reveal` & `Directory` lead half, hidden-end/hidden-condition filtering, D-532); `identity_release.rs` wired into `notifier`, `space_fronts`, `profiles`, `posts`, `spaces`, `blobs`, `app/jobs.rs`; privacy a48, a54, a56 & reveal property test | §1.6, §5.2, §5.4.1, §10.1–§10.2 | R2a, R2b | R2d, R2e, I2b, I2c | Core + Server; `ident4` |
+| **I2a** Held changes — core ledger & server | Core `identity/held.rs` pure account-prefix ingest ledger (`T_held` watermark so step-1 remaps stay untouched, concurrent & late remap holds, old-id `lineage` holds, opt-in `identity.hold_late` per `Q?`, D-262 `erase`); `front.review_resolve` v2 & narrowed `front.change` v2 `replaces`; migration `identity_held` (`front_held` + ledger checkpoints); `front.review_resolve` → `Touch::ConfigAndPresence` in `access/identity.rs`; `fronts.rs` `CACHE_VERSION` 1 → 2; `PROJECTION_VERSION` bump; `CAP_IDENT3`; `access/reference` + `access_differential` | §1.6, §3.2–§3.4, §4.3, §4.10–§4.11, §8, §10.1 (a50, a51), §11.1 | I3f | R2a, R2b, R2c, S1a | Core + Server + Wasm + FFI; `ident3` |
+| **I2b** / **I2c** Held changes UI (web / Android) | Fronting › History "Waiting for you" + badge + notification (concurrent/late remaps, `lineage` placement, opt-in late switches, Apply all / Apply \<device\>'s / Discard all); Trash › "Set-aside changes" (Restore, D-262 Delete forever); remap sheet writes `identity.holds_on = true` on first step-2 remap; clients state `CAP_IDENT3` | §4.10, §8.5–§8.7 (D-262) | I2a | each other, R2d, R2e, R2f | Web (`I2b`) ∥ Android (`I2c`); state `ident3` (**deploy together**) |
+| **I3m** Maintainer for ended remaps | Core + server + client support for `remap.maintainer` on chats, lists, sticky speakers and notify rules (`Reason::Maintainer`, never relation ends or compositions); non-null `maintainer` requires `ident4` (step-1 `ident2` devices don't read it); optional maintainer picker on remap sheet when an entry is `ended` | §4.5, §4.6, §11.1 | I3f, R2a | R2f, I2b, I2c | Core + Server + Web + Android; `ident4` |
+
+**Waves:**
+- **Wave 1** (after I3f): `R2a` ∥ `I2a` ∥ `S1a`.
+- **Wave 2:** `R2b` ∥ `R2c` (after `R2a`).
+- **Wave 3:** `R2p` (after `R2b`) ∥ `R2f` (after `R2b`) ∥ `I2b` ∥ `I2c` (after `I2a`).
+- **Wave 4:** `R2d` ∥ `R2e` (after `R2p`) ∥ `I3m` (after `R2a`).
+
+**Deploy pairing:** `R2d` (web) and `R2e` (Android) MUST deploy with `R2a`/`R2b`'s `ident4` server
+backfill for existing Dual rows; `I2b` and `I2c` deploy together for `ident3`; `S1a` web and
+Android deploy together for `ident1`. Because capabilities are exact names (`D?`), the `ident4`,
+`ident3`, and `ident1` deploys are independent of one another.
+
+**Left for after step 2:**
+- **I3x** (sharing a remap with friends: plain dated selectors, `companion_ids` staging, external
+  `"no longer present"` notices, §4.8, §10.2) — builds directly on `R2f`'s `identity_release`
+  journal without inflating step 2's privacy blast radius.
+- **I3g** (merged poll tallies and reaction counts, §4.9, D-199) — needs server-derived per-viewer
+  open-poll tally views and `merged_heirs` in the release journal; step 1 already stores `counts`.
+- **I5** (blends), **I6** (multi-layer fronts, locks, frontstuck, layer following, blend-state
+  relation ends, widget cycling, layered follower views), **I7** (view conditions), and
+  **`remap.create.note`** (waits for E3).
+
+**Fixed step 2 copy** (full catalogue in `identity-step2-plan.md` §5):
+- Basic new type subtitle: `"Name-only by default. Everyone's chats and fronting stay as they are."`
+- Basic status pill: `"Name only · no access or fronting effects"`
+- Existing-type edit preview (D-535): `"Applies to <N> relationships."` (or `"Applies to <N − M>
+  relationships. <M> keep their own overrides."`), followed by plain-sentence `"Who gains access"`,
+  `"Who loses access"`, and `"Display and lists"` sections from `core::identity::preview_type_change`.
+- `see_messages` warning (D-265): `"Opens messages restricted to specific members. Only applies
+  inside your system."`
+- Uncertain row warning (D-261): `"Marked uncertain, but it still changes who sees and speaks:
+  <sentences>. Turn off its effects below if you only want a label."`
+- Delete forever confirmation (D-262): `"Delete this unsaved change forever? This can't be undone.
+  It was never part of your history."`
+- Open owner questions for step 2: **Q72** (Duality beside Dual) and five `Q?` placeholders in
+  `identity-step2-plan.md` §7 (row-only vs type-level `condition`, Basic pair-only vs group
+  name-only types, previewing preserved per-row override counts, `posts` own-devices only matching
+  D-452, `identity.hold_late` in `ident3` vs `ident6`).
 
 ---
 
