@@ -761,6 +761,69 @@ fn front_mentions_after_a_swap_resolve_once_under_the_heirs_rule() {
     assert_eq!(pings(&mut w), 1, "the heir's own rule rings");
 }
 
+/// I3f r2 (Astra 4, IDENTITY §5.8): an offline DM is judged at its written time as one decision:
+/// the kept set, who fronted and the `notify_member:` rules, all read at the message's time, across
+/// a remap's start and across a bounded remap's `until_at`. The current policy only suppresses (a
+/// closed chat). A configured account's front is its pool at that time (here Other has taken it
+/// since); a legacy account keeps IDENTITY §2's compatibility rule (the rows open now, Wren still
+/// fronting), read through lineage at the message's time like the rest.
+#[test]
+fn an_offline_dm_is_judged_at_its_written_time_across_remap_boundaries() {
+    for configured in [false, true] {
+        for bounded in [false, true] {
+            let label = format!("configured={configured} bounded={bounded}");
+            let mut w = World::new();
+            w.enable_ident2();
+            let a = w.account("system", "alpha");
+            let b = w.account("person", "bravo");
+            let b_self = w.member(&b, "Bravo");
+            let wren = w.member(&a, "Wren");
+            let ember = w.member(&a, "Ember");
+            let other = w.member(&a, "Other");
+            // a configured account's front moves on to Other after the message is written; a
+            // legacy one stays on Wren (its fallback reads the rows open now)
+            let switch_to = |w: &mut World, m: &str, at: i64| {
+                if configured {
+                    w.named_switch_at(&a, &a, json!([World::named_entry("front", m)]), at);
+                } else if m == wren {
+                    w.legacy_switch_at(&a, json!([World::entry("front", m)]), at);
+                }
+            };
+            if configured {
+                w.define(&a, &a, json!({"name": "Body"}));
+            }
+            let t = w.at();
+            switch_to(&mut w, &wren, t);
+            let (space, _general) = dm(&mut w, &a, &b);
+            let ch = w.private_channel(&a, &space, "Kept", &[&wren]);
+            let (written, now) = if bounded {
+                // written while Wren reads as Ember, delivered after `until_at`
+                let t1 = w.at();
+                let t2 = t1 + 50_000;
+                create_remap(&mut w, &a, t1, Some(t2), json!([remap_entry("e", &[&wren], &[&ember], "replaced")]));
+                let written = w.at();
+                switch_to(&mut w, &other, t2 + 5_000);
+                (written, t2 + 10_000)
+            } else {
+                // written before Wren → Ember, delivered after it
+                let written = w.at();
+                let t1 = w.at();
+                create_remap(&mut w, &a, t1, None, json!([remap_entry("e", &[&wren], &[&ember], "replaced")]));
+                let sw = w.at();
+                switch_to(&mut w, &other, sw);
+                (written, w.at())
+            };
+            let m = w.say_late(&b, &space, &ch, &[&b_self], "offline", written, now);
+            let n = w.count(
+                "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND kind = 'member_dm'
+                   AND json_extract(payload, '$.message_id') = ?2",
+                &[&a, &m],
+            );
+            assert_eq!(n, 1, "{label}: the kept member fronted when it was written");
+        }
+    }
+}
+
 #[test]
 fn identity_cache_stays_equal_to_cold_resolve_across_remaps_and_bounds() {
     let mut w = World::new();

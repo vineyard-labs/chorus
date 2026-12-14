@@ -56,6 +56,23 @@ impl World {
 
     #[allow(clippy::too_many_arguments)]
     fn op_at(&mut self, who: &str, device: &str, at: i64, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
+        self.op_late(who, device, at, at, kind, scope, entity, payload)
+    }
+
+    /// An op written on the device at `at` that reaches the server only at `now` (an offline
+    /// device catching up): its `occurred_at` is `at`, and the server judges it at `now`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn op_late(
+        &mut self,
+        who: &str,
+        device: &str,
+        at: i64,
+        now: i64,
+        kind: &str,
+        scope: &str,
+        entity: &str,
+        payload: Value,
+    ) -> Op {
         self.n += 1;
         let o = Op {
             id: new_id(at as u64, [self.n as u8; 10]),
@@ -82,11 +99,30 @@ impl World {
             caps: self.caps.clone(),
             account_id: who.into(),
             device_id: device.into(),
-            sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
+            sample: ClockSample { server_time: now, mono: None, boot_id: None, offset_ms: 0 },
         };
-        let (r, new) = ingest::accept(&self.c, &s, o, at, false).unwrap();
+        let (r, new) = ingest::accept(&self.c, &s, o, now, false).unwrap();
         assert!(r.error.is_none(), "{kind} by {who}: {:?}", r.error);
         new.expect("accepted").op
+    }
+
+    /// A message written at `at` on a device that had been offline, reaching the server at `now`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn say_late(
+        &mut self,
+        writer: &str,
+        space: &str,
+        channel: &str,
+        authors: &[&str],
+        text: &str,
+        at: i64,
+        now: i64,
+    ) -> String {
+        let id = self.id();
+        let scope = format!("space:{space}");
+        let payload = json!({"channel_id": channel, "authors": authors, "text": text, "entities": []});
+        self.op_late(writer, "phone", at, now, "message.send", &scope, &id, payload);
+        id
     }
 
     /// The next timestamp, one tick past the last op.

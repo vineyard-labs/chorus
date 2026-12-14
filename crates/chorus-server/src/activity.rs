@@ -237,8 +237,9 @@ fn mentioned(
 }
 
 /// Who a `fronting` chat rule counts at `at`: a configured account's `chat_alerts` pool for the
-/// channel's front (D-085), else the members fronting or co-conscious right now, read through
-/// lineage (`Current` at `at`, IDENTITY §4.4).
+/// channel's front (D-085), else the members fronting or co-conscious right now (IDENTITY §2's
+/// compatibility note keeps the unconfigured fallback on the open rows), read through lineage
+/// (`Current` at `at`, IDENTITY §4.4).
 fn fronting(conn: &Connection, account: &str, channel: &str, at: i64) -> anyhow::Result<Vec<String>> {
     let raw = if let Some(members) = crate::fronts::purpose_members(conn, account, channel, "chat_alerts", at)? {
         members
@@ -431,26 +432,40 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         // or indeterminate chat, or one an exclusion hides while the excluded member is here (§5.7,
         // D-264), has no notification at all: not even the ordinary DM reason may survive, because
         // the queue copies the message text into it (Astra 2).
-        match &policies.of(conn, &mut chains, a, channel_id)?.kept {
+        let kept_now = match &policies.of(conn, &mut chains, a, channel_id)?.kept {
             Kept::Closed => {
                 why.remove(a);
+                continue;
             }
-            Kept::Open => {}
-            Kept::Members(kept) => {
-                why.remove(a);
-                let front = fronting(conn, a, channel_id, o.time())?;
-                let mut wanted = false;
-                for m in kept.as_slice() {
-                    wanted |= match member_rule(conn, a, m, "dms", o.time())?.as_str() {
-                        "always" => true,
-                        "fronting" => front.iter().any(|f| f == m),
-                        _ => false,
-                    };
-                }
-                if wanted && kind_wanted(conn, a, "member_dm")? {
-                    why.insert(a.clone(), "member_dm");
-                }
+            Kept::Open => continue,
+            Kept::Members(kept) => kept.clone(),
+        };
+        why.remove(a);
+        // §5.8: whom the alert is for, who fronted and their rules are one decision at the
+        // message's time (I3f r2, Astra 4: an offline message crossing a remap's start or end was
+        // judged with the kept set of now against the front of then). The policy of now above only
+        // suppresses a chat that is closed now.
+        let at = o.time();
+        let kept = if at == now {
+            kept_now
+        } else {
+            let walk = chains.walk(conn, channel_id)?;
+            match crate::access::identity::policy_walked(conn, a, channel_id, &walk, at)?.kept {
+                Kept::Members(then) => then,
+                Kept::Open | Kept::Closed => kept_now,
             }
+        };
+        let front = fronting(conn, a, channel_id, at)?;
+        let mut wanted = false;
+        for m in kept.as_slice() {
+            wanted |= match member_rule(conn, a, m, "dms", at)?.as_str() {
+                "always" => true,
+                "fronting" => front.iter().any(|f| f == m),
+                _ => false,
+            };
+        }
+        if wanted && kind_wanted(conn, a, "member_dm")? {
+            why.insert(a.clone(), "member_dm");
         }
     }
     queue(conn, o, why, &meta, &mut chains, policies, now)
