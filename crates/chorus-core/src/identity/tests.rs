@@ -98,7 +98,8 @@ const IDENT4_RELEASE: &[&str] = &[crate::sync::CAP_SEAL1, crate::sync::CAP_IDENT
 // ─── the I1 release bench (§13) ──────────────────────────────────────────────
 
 /// §13: 500 members, 140 Dual rows, 60 Contains rows nested six deep, three named fronts with eight configured
-/// layers, 400 chats. Measure 400 channel queries after a switch, not 400 account resolves.
+/// layers, 400 chats; plus IDENTITY_STEP2 §3's 300 general relation rows (`bench_general_rows`), measured
+/// under the ident4 release. Measure 400 channel queries after a switch, not 400 account resolves.
 ///
 /// Run it alone, in release, like the front benches:
 /// `cargo test --release -p chorus-core identity::tests::resolve_500_members -- --ignored --nocapture`
@@ -108,7 +109,7 @@ fn resolve_500_members() {
     use std::time::{Duration, Instant};
 
     let cfg = bench_config();
-    assert_eq!(cfg.relations.len(), 200);
+    assert_eq!(cfg.relations.len(), 500, "200 Dual and Contains rows plus 300 general rows");
     let moments = bench_presence();
     let moment = Moment { at: 1_000, presence: &moments, reader: None };
 
@@ -299,7 +300,115 @@ fn bench_config() -> Config {
             });
         }
     }
+    bench_general_rows(&mut cfg);
     cfg
+}
+
+/// IDENTITY_STEP2 §3 performance gates: 300 general relation rows on top of the I1 bench, of types
+/// that mix transitive, exclusive, reciprocal and `present`, with member and group ends, crossing
+/// the Dual and Contains rows. 60 of each: Equivalent (transitive, inseparable, every purpose),
+/// Overseer (member → member or group), an exclusive type whose last ten rows contest a claimed
+/// `from`, a reciprocal type (28 complete units and four lone rows), and a symmetric `present`
+/// type with a group end on every third row.
+fn bench_general_rows(cfg: &mut Config) {
+    use super::{End, EndKind, EndRole, Relation};
+    let m = |i: usize| format!("m{:03}", i % 500);
+    let end = |role: EndRole, kind: EndKind, id: String| End { role, kind, id };
+    let equivalent = RelType::equivalent("acct");
+    let overseer = RelType::overseer("acct");
+    let exclusive = RelType {
+        id: "bench_exclusive".into(),
+        ends: serde_json::json!({"from": ["member"], "to": ["member"]}),
+        directional: true,
+        exclusive: Exclusive::Role(EndRole::From),
+        priority: 20,
+        effects: Effects {
+            see: Some(Directed::FORWARD),
+            present: Some(PresentValue::ByPurpose(crate::sort::map([("mentions".to_string(), Directed::FORWARD)]))),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let reciprocal = RelType {
+        id: "bench_reciprocal".into(),
+        ends: serde_json::json!({"from": ["member"], "to": ["member"]}),
+        directional: true,
+        reciprocal: true,
+        priority: 15,
+        effects: Effects { act: Some(Directed::FORWARD), side: Some(Directed::FORWARD), ..Default::default() },
+        ..Default::default()
+    };
+    let present = RelType {
+        id: "bench_present".into(),
+        ends: serde_json::json!({"peer": ["member", "group"]}),
+        is_symmetric: true,
+        priority: 5,
+        effects: Effects {
+            see: Some(Directed::BOTH),
+            present: Some(PresentValue::ByPurpose(crate::sort::map(
+                ["access", "reading", "chat_alerts"].map(|p| (p.to_string(), Directed::BOTH)),
+            ))),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut push = |id: String, type_id: &str, ends: Vec<End>| {
+        cfg.relations.push(Relation { id, type_id: type_id.into(), ends, ..Default::default() });
+    };
+    for k in 0..60 {
+        // Equivalent: chains of three (k even links a-b, k odd links b-c).
+        let (a, b) = if k % 2 == 0 { (5 * k + 1, 5 * k + 3) } else { (5 * (k - 1) + 3, 5 * k + 1) };
+        push(
+            format!("eq{k}"),
+            &equivalent.id,
+            vec![end(EndRole::Peer, EndKind::Member, m(a)), end(EndRole::Peer, EndKind::Member, m(b))],
+        );
+        // Overseer: every other row oversees one of the Contains groups.
+        let to = if k % 2 == 0 {
+            end(EndRole::To, EndKind::Group, format!("g{}-{}", k % 10, k % 6))
+        } else {
+            end(EndRole::To, EndKind::Member, m(k * 7 + 2))
+        };
+        push(format!("ov{k}"), &overseer.id, vec![end(EndRole::From, EndKind::Member, m(300 + k)), to]);
+        // Exclusive on `from`: rows 50..60 contest a `from` that rows 0..10 already hold.
+        let from = if k < 50 { 200 + k } else { 200 + k - 50 };
+        push(
+            format!("ex{k:02}"),
+            &exclusive.id,
+            vec![end(EndRole::From, EndKind::Member, m(from)), end(EndRole::To, EndKind::Member, m(400 + k))],
+        );
+        // Present: member-member, or member-group on every third row.
+        let other = if k % 3 == 0 {
+            end(EndRole::Peer, EndKind::Group, format!("g{}-{}", (k + 3) % 10, k % 6))
+        } else {
+            end(EndRole::Peer, EndKind::Member, m(k * 11 + 250))
+        };
+        push(format!("pr{k}"), &present.id, vec![end(EndRole::Peer, EndKind::Member, m(k * 11)), other]);
+    }
+    // Reciprocal: 28 complete units (both directions) and four lone rows.
+    for u in 0..28 {
+        let (x, y) = (m(120 + 2 * u), m(121 + 2 * u));
+        push(
+            format!("rc{u}a"),
+            &reciprocal.id,
+            vec![end(EndRole::From, EndKind::Member, x.clone()), end(EndRole::To, EndKind::Member, y.clone())],
+        );
+        push(
+            format!("rc{u}b"),
+            &reciprocal.id,
+            vec![end(EndRole::From, EndKind::Member, y), end(EndRole::To, EndKind::Member, x)],
+        );
+    }
+    for u in 0..4 {
+        push(
+            format!("rc_lone{u}"),
+            &reciprocal.id,
+            vec![end(EndRole::From, EndKind::Member, m(180 + u)), end(EndRole::To, EndKind::Member, m(190 + u))],
+        );
+    }
+    for ty in [equivalent, overseer, exclusive, reciprocal, present] {
+        cfg.types.insert(ty.id.clone(), ty);
+    }
 }
 
 /// Eight configured layers and three named fronts, plus Body.
