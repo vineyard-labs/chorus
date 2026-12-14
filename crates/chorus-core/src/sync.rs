@@ -459,7 +459,14 @@ pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_
     if enabled_caps.is_empty() {
         return Vec::new();
     }
-    let ops: Vec<&Op> = ops_with_prefix.into_iter().filter(|o| !op::is_purged(&o.payload)).collect();
+    // A relation patch this core does not recognise projects nothing (`model::apply_op` asks
+    // `op::validate` the same), so it neither derives a capability nor lends prefix context: a
+    // retained malformed v2 patch, an unknown version (R2a1 r2, Astra M3).
+    let recognised = |o: &Op| {
+        !matches!(o.kind.as_str(), "relationship.set" | "reltype.set")
+            || matches!(op::validate(o), Ok(op::Known::Yes(_)))
+    };
+    let ops: Vec<&Op> = ops_with_prefix.into_iter().filter(|o| !op::is_purged(&o.payload) && recognised(o)).collect();
     if ops.is_empty() {
         return Vec::new();
     }
@@ -500,10 +507,8 @@ pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_
                     }
                 }
             }
-            "reltype.set" => {
-                if crate::identity::reltype_fields_are_functional(payload) {
-                    type_ever_functional.insert(key);
-                }
+            "reltype.set" if crate::identity::reltype_fields_are_functional(payload) => {
+                type_ever_functional.insert(key);
             }
             _ => {}
         }
@@ -7317,9 +7322,13 @@ mod tests {
         assert_eq!(needs_for([&rev_v2], ALL_CAPS), vec![CAP_IDENT3]);
         assert_eq!(needs_for([&fc_v2], ALL_CAPS), vec![CAP_IDENT3]);
         assert_eq!(needs_for([&comp], ALL_CAPS), vec![CAP_IDENT5]);
-        for op6 in [&fc_v3, &flock, &fdef_v2, &hold_late, &state_end] {
+        for op6 in [&fc_v3, &flock, &fdef_v2, &hold_late] {
             assert!(needs_for([op6], ALL_CAPS).contains(&CAP_IDENT6.to_string()), "expected ident6 for {op6:?}");
         }
+        // A `state` end is refused by this core's relation validation until I6, so such a patch is
+        // opaque here: it projects nothing and derives nothing (R2a1 r2, Astra M3).
+        assert!(!matches!(crate::op::validate(&state_end), Ok(crate::op::Known::Yes(_))));
+        assert_eq!(needs_for([&state_end], ALL_CAPS), Vec::<String>::new());
         assert_eq!(needs_for([&purged], ALL_CAPS), Vec::<String>::new(), "purged ops set no capability");
 
         // enabled_caps filter: under ENABLED_CAPS_FOR_RELEASE (R2a1), only seal1 + ident2 activate.
@@ -7428,5 +7437,67 @@ mod tests {
                 assert_eq!(needs_for(arrived.iter().copied(), enabled), whole, "replay, order {order:?}");
             }
         }
+    }
+
+    /// R2a1 r2 (Astra M3): a relation patch this core does not recognise (a retained malformed v2
+    /// patch, an unknown version) projects nothing, so it derives nothing and lends no prefix
+    /// context: the same `op::validate` rule as projection. A formerly opaque v2 patch that this
+    /// core now supports (`see_messages`) counts.
+    #[test]
+    fn unrecognised_relation_patches_set_no_capability() {
+        let acct = crate::id::new_id(900, [1; 10]);
+        let scope = format!("account:{acct}");
+        let contains_ty = crate::identity::contains_type_id(&acct);
+        let m1 = crate::id::new_id(903, [4; 10]);
+        let g1 = crate::id::new_id(905, [6; 10]);
+        let legacy_row = crate::identity::legacy_contains_id(&acct, &m1);
+        let other_row = crate::id::new_id(906, [7; 10]);
+        let other_ty = crate::id::new_id(908, [9; 10]);
+        let ends = serde_json::json!([
+            {"role": "from", "kind": "member", "id": m1},
+            {"role": "to", "kind": "group", "id": g1}
+        ]);
+        let mk = |t: u64, kind: &str, v: u32, entity: &str, payload: serde_json::Value| -> Op {
+            let mut o = local_op(t, kind, &scope, Some(entity), payload);
+            o.v = v;
+            o
+        };
+        let known = |o: &Op| matches!(crate::op::validate(o), Ok(crate::op::Known::Yes(_)));
+        let create = mk(
+            1000,
+            "relationship.set",
+            2,
+            &legacy_row,
+            serde_json::json!({"form": "v2", "type_id": contains_ty, "ends": ends}),
+        );
+        assert!(known(&create));
+
+        // Retained v2 patches with "inherit" (v3 only), and an unknown version: opaque here.
+        let inherit_v2 =
+            mk(1010, "relationship.set", 2, &legacy_row, serde_json::json!({"form": "v2", "see": "inherit"}));
+        let future = mk(1011, "relationship.set", 4, &legacy_row, serde_json::json!({"form": "v2", "see": "both"}));
+        let type_inherit = mk(1012, "reltype.set", 2, &other_ty, serde_json::json!({"see": "inherit"}));
+        for o in [&inherit_v2, &future, &type_inherit] {
+            assert!(!known(o), "{o:?} is not recognised");
+            assert_eq!(needs_for([&create, o], ALL_CAPS), Vec::<String>::new(), "{o:?}");
+        }
+        // Nor do they lend prefix context: an opaque write of type and ends leaves a later sparse
+        // patch with no Contains row to judge.
+        let opaque_context = mk(
+            1020,
+            "relationship.set",
+            2,
+            &other_row,
+            serde_json::json!({"form": "v2", "type_id": contains_ty, "ends": ends, "see": "inherit"}),
+        );
+        let sparse = mk(1030, "relationship.set", 2, &other_row, serde_json::json!({"form": "v2", "note": "n"}));
+        assert!(!known(&opaque_context) && known(&sparse));
+        assert_eq!(needs_for([&opaque_context, &sparse], ALL_CAPS), Vec::<String>::new());
+
+        // A v2 see_messages patch, opaque to deploy 5's core and supported now, counts.
+        let see_messages =
+            mk(1040, "relationship.set", 2, &legacy_row, serde_json::json!({"form": "v2", "see_messages": "back"}));
+        assert!(known(&see_messages));
+        assert_eq!(needs_for([&create, &inherit_v2, &see_messages], ALL_CAPS), vec![CAP_IDENT4]);
     }
 }
