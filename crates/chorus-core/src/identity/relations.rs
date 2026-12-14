@@ -142,6 +142,128 @@ pub fn acting(_ty: &RelType, _account: &str) -> Acting {
     Acting::All
 }
 
+/// Replay-derived creation and explicit-link provenance for one `relationship` row
+/// (IDENTITY §3.6, §5.3 step 2). Shared by core `model` projection and server `project.rs`
+/// (`project_relationship_link`) so live ingest, rebuilds, and device projections agree verbatim.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelationshipProvenance {
+    /// Minimum accepted `seq` among valid `relationship.set` ops (None if all are pending).
+    pub created_seq: Option<u64>,
+    /// Minimum `hlc` among valid `relationship.set` ops.
+    pub created_hlc: Option<Hlc>,
+    /// Winning explicit (non-migration) link control's clock: greatest HLC, smallest op id.
+    pub link_hlc: Option<Hlc>,
+    /// Winning explicit (non-migration) link control's op id.
+    pub link_op_id: Option<String>,
+    /// Explicit `ends` JSON array from the winning explicit `relationship.set` that carried
+    /// `ends`, persisted separately from `migration_source` writes so a delayed higher-HLC
+    /// migration materialization can never overwrite an explicit user target (§3.6).
+    pub explicit_ends: Option<Value>,
+    /// Whether the winning explicit link control was a tombstone (`relationship.delete`).
+    pub explicit_deleted: bool,
+}
+
+fn link_control_beats(hlc: Hlc, id: &str, cur_hlc: Option<Hlc>, cur_id: Option<&str>) -> bool {
+    let Some(cur_hlc) = cur_hlc else { return true };
+    match hlc.cmp(&cur_hlc) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match cur_id.filter(|s| !s.is_empty()) {
+            Some(prev) => id < prev,
+            None => !id.is_empty(),
+        },
+    }
+}
+
+impl RelationshipProvenance {
+    /// Read stored provenance fields back from a projected `model::Row.fields` map.
+    pub fn from_fields(fields: &serde_json::Map<String, Value>) -> Self {
+        Self {
+            created_seq: fields.get("created_seq").and_then(Value::as_u64),
+            created_hlc: fields.get("created_hlc").and_then(Value::as_str).and_then(|s| s.parse().ok()),
+            link_hlc: fields.get("link_hlc").and_then(Value::as_str).and_then(|s| s.parse().ok()),
+            link_op_id: fields.get("link_op_id").and_then(Value::as_str).map(str::to_string),
+            explicit_ends: fields.get("explicit_ends").filter(|v| v.is_array()).cloned(),
+            explicit_deleted: fields.get("explicit_deleted").is_some_and(|v| v == true || v.as_i64() == Some(1)),
+        }
+    }
+
+    /// Write provenance fields onto a projected `model::Row.fields` map.
+    pub fn write_to_fields(&self, fields: &mut serde_json::Map<String, Value>) {
+        if let Some(seq) = self.created_seq {
+            fields.insert("created_seq".into(), Value::from(seq));
+        }
+        if let Some(hlc) = self.created_hlc {
+            fields.insert("created_hlc".into(), Value::String(hlc.to_string()));
+        }
+        if let Some(hlc) = self.link_hlc {
+            fields.insert("link_hlc".into(), Value::String(hlc.to_string()));
+        }
+        if let Some(id) = &self.link_op_id {
+            fields.insert("link_op_id".into(), Value::String(id.clone()));
+        }
+        if let Some(ends) = &self.explicit_ends {
+            fields.insert("explicit_ends".into(), ends.clone());
+        } else {
+            fields.remove("explicit_ends");
+        }
+        if self.explicit_deleted {
+            fields.insert("explicit_deleted".into(), Value::Bool(true));
+        } else {
+            fields.remove("explicit_deleted");
+        }
+    }
+
+    /// Fold one already-validated `relationship.*` op into provenance (order-independent).
+    pub fn observe(&mut self, op: &Op) {
+        match op.kind.as_str() {
+            "relationship.set" => {
+                if let Some(seq) = op.seq.and_then(|s| u64::try_from(s).ok()) {
+                    self.created_seq = Some(self.created_seq.map_or(seq, |cur| cur.min(seq)));
+                }
+                self.created_hlc = Some(self.created_hlc.map_or(op.hlc, |cur| cur.min(op.hlc)));
+                // IDENTITY §3.6: a write carrying a non-null `migration_source` is a materialized
+                // fallback of the `member_subsystem:` pref and carries no link clock of its own.
+                let is_migration = op.payload.get("migration_source").is_some_and(|v| !v.is_null());
+                if is_migration {
+                    return;
+                }
+                let explicit_ends = op.payload.get("ends").filter(|v| v.is_array());
+                let v1_ends =
+                    op.v == 1 && (op.payload.get("from_member_id").is_some() || op.payload.get("to_id").is_some());
+                if (explicit_ends.is_some() || v1_ends)
+                    && link_control_beats(op.hlc, &op.id, self.link_hlc, self.link_op_id.as_deref())
+                {
+                    self.link_hlc = Some(op.hlc);
+                    self.link_op_id = Some(op.id.clone());
+                    self.explicit_ends = explicit_ends.cloned();
+                    self.explicit_deleted = false;
+                }
+            }
+            "relationship.delete" if link_control_beats(op.hlc, &op.id, self.link_hlc, self.link_op_id.as_deref()) => {
+                self.link_hlc = Some(op.hlc);
+                self.link_op_id = Some(op.id.clone());
+                self.explicit_ends = None;
+                self.explicit_deleted = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Fold replay-derived creation and explicit-link provenance over all ops of one `relationship`
+/// entity (IDENTITY §3.6, §5.3 step 2). Order-independent; ignores invalid, opaque, or purged ops.
+pub fn fold_legacy_contains_link<'a>(ops: impl IntoIterator<Item = &'a Op>) -> RelationshipProvenance {
+    let mut prov = RelationshipProvenance::default();
+    for op in ops {
+        if !matches!(crate::op::validate(op), Ok(crate::op::Known::Yes(_))) {
+            continue;
+        }
+        prov.observe(op);
+    }
+    prov
+}
+
 pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
     let p = &op.payload;
     let bad = || OpError::BadPayload("invalid v2 relation patch".into());
@@ -311,9 +433,9 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
                 "chat.hide_private" => cfg.prefs.hide_private = v != false,
                 _ => {
                     if let Some(m) = key.strip_prefix("member_subsystem:") {
-                        cfg.prefs
-                            .member_subsystem
-                            .insert(m.into(), (v.as_str().map(str::to_owned), Hlc::default(), String::new()));
+                        let clock = f["hlc"].as_str().and_then(|s| s.parse().ok()).unwrap_or_default();
+                        let op_id = f["op_id"].as_str().unwrap_or_default().to_string();
+                        cfg.prefs.member_subsystem.insert(m.into(), (v.as_str().map(str::to_owned), clock, op_id));
                     } else if let Some(c) = key.strip_prefix("chat_exclude:") {
                         cfg.prefs.chat_exclude.insert(c.into(), serde_json::from_value(v.clone()).unwrap_or_default());
                     }
@@ -336,22 +458,45 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
                 if let Ok(ty) = serde_json::from_value(data) {
                     cfg.types.insert(id.clone(), ty);
                 }
-            } else if let Ok(mut row) = serde_json::from_value::<Relation>(data) {
-                if row.ends.is_empty() {
-                    let (Some(from), Some(to)) = (f["from_member_id"].as_str(), f["to_id"].as_str()) else { continue };
-                    if f["to_kind"] != "member" || !cfg.members.contains_key(from) || !cfg.members.contains_key(to) {
-                        continue;
-                    }
-                    let same = cfg.types.get(&row.type_id).is_some_and(|t| t.is_symmetric);
-                    for (id, role) in [(from, EndRole::From), (to, EndRole::To)] {
-                        row.ends.push(End {
-                            id: id.into(),
-                            kind: EndKind::Member,
-                            role: if same { EndRole::Peer } else { role },
-                        });
-                    }
+            } else {
+                if !f["created_seq"].is_null() {
+                    data["created_seq"] = f["created_seq"].clone();
                 }
-                cfg.relations.push(row);
+                if !f["created_hlc"].is_null() {
+                    data["created_hlc"] = f["created_hlc"].clone();
+                }
+                if !f["link_hlc"].is_null() {
+                    data["link_clock"] = f["link_hlc"].clone();
+                }
+                if !f["link_op_id"].is_null() {
+                    data["link_op"] = f["link_op_id"].clone();
+                }
+                if f["explicit_ends"].is_array() {
+                    data["ends"] = f["explicit_ends"].clone();
+                }
+                if f["explicit_deleted"] == true || f["explicit_deleted"] == 1 {
+                    data["deleted"] = Value::Bool(true);
+                }
+                if let Ok(mut row) = serde_json::from_value::<Relation>(data) {
+                    if row.ends.is_empty() {
+                        let (Some(from), Some(to)) = (f["from_member_id"].as_str(), f["to_id"].as_str()) else {
+                            continue;
+                        };
+                        if f["to_kind"] != "member" || !cfg.members.contains_key(from) || !cfg.members.contains_key(to)
+                        {
+                            continue;
+                        }
+                        let same = cfg.types.get(&row.type_id).is_some_and(|t| t.is_symmetric);
+                        for (id, role) in [(from, EndRole::From), (to, EndRole::To)] {
+                            row.ends.push(End {
+                                id: id.into(),
+                                kind: EndKind::Member,
+                                role: if same { EndRole::Peer } else { role },
+                            });
+                        }
+                    }
+                    cfg.relations.push(row);
+                }
             }
         }
     }

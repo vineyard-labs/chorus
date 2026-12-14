@@ -45,7 +45,9 @@ use crate::sync::Digest;
 /// since replaced under the same stamps (a purge, a canonical record): no v9 snapshot is trusted.
 /// v11: `remap`, `remap_entry` and `remap_member` rows (IDENTITY §3.3, I3a).
 /// v12: relation v2 fields and Dual groups (D-523).
-pub const PROJECTION_VERSION: u32 = 12;
+/// v13: relationship v3 `"inherit"` overrides, replay-derived creation/link provenance and
+/// explicit legacy Contains targets, and `pref.op_id` tie-breaking (R2a1, D-537).
+pub const PROJECTION_VERSION: u32 = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
