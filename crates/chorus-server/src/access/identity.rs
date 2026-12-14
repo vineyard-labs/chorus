@@ -972,7 +972,7 @@ fn warm(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Option<Warm
         }
     };
     // IDENTITY §1.7: the presence fold and the timed rows bound how long this answer holds
-    let (timed_le, timed_gt) = timed_bounds(&config, at);
+    let (timed_le, timed_gt) = chorus_core::identity::timed_bounds(&config, at);
     let (valid_from, valid_until) = (front_le.max(timed_le), front_gt.min(timed_gt));
     let entry = IdentityEntry {
         generation: generation.clone(),
@@ -1255,57 +1255,6 @@ fn legacy_front_bounds(conn: &Connection, account: &str, at: i64) -> anyhow::Res
     let le = [start_le, end_le].into_iter().flatten().max().unwrap_or(i64::MIN);
     let gt = [start_gt, end_gt].into_iter().flatten().min().unwrap_or(i64::MAX);
     Ok((le, gt))
-}
-
-/// `(latest timed boundary <= at, earliest timed boundary > at)` over the timed rows stages 1–3
-/// read (IDENTITY §1.7): the time-rule transitions and their coverage, lineage remaps' windows,
-/// relations' `since_at`/`until_at` (`expand` enforces those), and blend compositions' `since_at`.
-/// `TimeRules`' coverage only bounds when the account actually has time rules: the default
-/// `covered_until == 0` would otherwise clamp every interval to `[0, …)` for no reason.
-fn timed_bounds(config: &Config, at: i64) -> (i64, i64) {
-    let mut le = i64::MIN;
-    let mut gt = i64::MAX;
-    let mut consider = |b: i64| {
-        if b <= at {
-            le = le.max(b);
-        } else {
-            gt = gt.min(b);
-        }
-    };
-    for (t, _) in &config.time_rules.transitions {
-        consider(*t);
-    }
-    if config.time_rules.version != 0 || !config.time_rules.transitions.is_empty() {
-        consider(config.time_rules.covered_until);
-    }
-    for rule in &config.relations {
-        if let Some(since) = rule.since_at {
-            consider(since);
-        }
-        if let Some(until) = rule.until_at {
-            consider(until);
-        }
-    }
-    for remap in &config.lineage.remaps {
-        if remap.reversed {
-            continue;
-        }
-        consider(remap.effective_at);
-        if let Some(until) = remap.until_at {
-            consider(until);
-        }
-    }
-    for part in config.members.values().flat_map(|m| m.composition.iter()) {
-        if let Some(since) = part.since_at {
-            consider(since);
-        }
-    }
-    for part in config.states.values().flat_map(|s| s.composition.iter()) {
-        if let Some(since) = part.since_at {
-            consider(since);
-        }
-    }
-    (le, gt)
 }
 
 // ─── invalidation: what an accepted op changes (ACCESS-0, D-448) ─────────────────────────────
@@ -2410,8 +2359,12 @@ mod tests {
             }],
             ..Config::default()
         };
-        assert_eq!(timed_bounds(&config, 100), (i64::MIN, 200), "before the relation: only its start bounds");
-        assert_eq!(timed_bounds(&config, 300), (200, 400), "inside it: both edges bound");
+        assert_eq!(
+            chorus_core::identity::timed_bounds(&config, 100),
+            (i64::MIN, 200),
+            "before the relation: only its start bounds"
+        );
+        assert_eq!(chorus_core::identity::timed_bounds(&config, 300), (200, 400), "inside it: both edges bound");
 
         // stage 4: an answer memoized for [100, 200) must not answer at 250, even though no op moved
         // a counter — the re-resolved [200, MAX) interval changes the policy (Closed -> Open)

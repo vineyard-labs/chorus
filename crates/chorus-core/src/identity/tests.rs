@@ -113,19 +113,23 @@ fn resolve_500_members() {
     let moments = bench_presence();
     let moment = Moment { at: 1_000, presence: &moments, reader: None };
 
+    // Cold fills the caller's graph cache, as the server's identity entry does (R2a1 r3).
+    let mut cache = GraphCache::default();
     let started = Instant::now();
-    let resolved = resolve(&cfg, &moment);
+    let resolved = resolve_reusing(&cfg, &moment, "bench", &mut cache);
     let cold = started.elapsed();
     assert!(resolved.counted.is_settled());
     let counted = resolved.counted.value();
 
-    // A presence change: the same account, one switch later.
+    // A presence change: the same account and config revision, one switch later.
     let switched = bench_presence_after_switch();
     let moment = Moment { at: 1_001, presence: &switched, reader: None };
     let started = Instant::now();
-    let warm = resolve(&cfg, &moment);
+    let warm = resolve_reusing(&cfg, &moment, "bench", &mut cache);
     let presence_only = started.elapsed();
+    assert!(cache.reused(), "a presence-only resolve reuses the config graph");
     assert!(warm.counted.is_settled());
+    assert_eq!(warm.counted, resolve(&cfg, &moment).counted, "and answers what a fresh resolve does");
 
     let chats = bench_chats(&cfg);
     let started = Instant::now();
@@ -1102,6 +1106,136 @@ fn acting_widens_to_all_types_only_with_ident4() {
     let c = resolve(&cfg, &moment).counted;
     assert!(access::chat(&cfg, c.value(), &chats, "d1", None).visible, "ident4: Dual see acts");
     assert!(access::may_speak(&cfg, c.value(), &chats, "d1", "sol"), "ident4: Dual act acts");
+}
+
+// ─── the config-derived graph, reused across presence-only resolves (R2a1 r3) ─────────────
+
+/// Six members: a Dual (sol, luna), an Overseer row in force on `[200, 500)`, a custom `watch`
+/// type that acts only under ident4, and `extra` more custom rows (a config edit adds one).
+fn reuse_config(extra: usize, caps: Option<&'static [&'static str]>) -> Config {
+    let mut cfg = Config { account_id: "acct".into(), release_caps: caps, ..Default::default() };
+    for id in ["sol", "luna", "ash", "bea", "cy", "dee"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    let member = |role: EndRole, id: &str| End { role, kind: EndKind::Member, id: id.into() };
+    let dual = RelType::dual("acct");
+    let overseer = RelType::overseer("acct");
+    let watch = RelType {
+        id: "watch".into(),
+        ends: serde_json::json!({"from": ["member"], "to": ["member"]}),
+        directional: true,
+        effects: Effects { see: Some(Directed::FORWARD), act: Some(Directed::FORWARD), ..Default::default() },
+        ..Default::default()
+    };
+    cfg.relations.push(Relation {
+        id: "r_dual".into(),
+        type_id: dual.id.clone(),
+        ends: vec![member(EndRole::Peer, "sol"), member(EndRole::Peer, "luna")],
+        ..Default::default()
+    });
+    cfg.relations.push(Relation {
+        id: "r_over".into(),
+        type_id: overseer.id.clone(),
+        ends: vec![member(EndRole::From, "ash"), member(EndRole::To, "bea")],
+        since_at: Some(200),
+        until_at: Some(500),
+        ..Default::default()
+    });
+    let names = ["sol", "luna", "ash", "bea", "cy", "dee"];
+    for i in 0..=extra {
+        cfg.relations.push(Relation {
+            id: format!("r_watch{i}"),
+            type_id: "watch".into(),
+            ends: vec![member(EndRole::From, names[(i + 4) % 6]), member(EndRole::To, names[i % 6])],
+            ..Default::default()
+        });
+    }
+    for ty in [dual, overseer, watch] {
+        cfg.types.insert(ty.id.clone(), ty);
+    }
+    cfg
+}
+
+fn reuse_presence(front: &str) -> crate::front_projection::Current {
+    quiet_body(vec![entry(front, "front")])
+}
+
+/// Resolves with `cache` and checks the answer equals a fresh resolve; whether the graph was reused.
+fn reused_equals_fresh(cfg: &Config, revision: &str, at: i64, front: &str, cache: &mut GraphCache) -> bool {
+    let presence = reuse_presence(front);
+    let moment = Moment { at, presence: &presence, reader: None };
+    let fresh = resolve(cfg, &moment);
+    let reused = resolve_reusing(cfg, &moment, revision, cache);
+    assert_eq!(reused.counted, fresh.counted, "rev {revision} at {at} fronting {front}");
+    assert_eq!(reused.presence, fresh.presence);
+    cache.reused()
+}
+
+#[test]
+fn a_presence_only_resolve_reuses_the_config_graph() {
+    let cfg = reuse_config(1, Some(IDENT4_RELEASE));
+    let mut cache = GraphCache::default();
+    assert!(!reused_equals_fresh(&cfg, "c1", 300, "sol", &mut cache), "the first resolve fills");
+    assert!(reused_equals_fresh(&cfg, "c1", 301, "ash", &mut cache), "a switch inside the window reuses");
+    assert!(reused_equals_fresh(&cfg, "c1", 499, "bea", &mut cache), "up to the window's last instant");
+}
+
+#[test]
+fn a_config_change_rebuilds_the_graph() {
+    let mut cache = GraphCache::default();
+    assert!(!reused_equals_fresh(&reuse_config(1, Some(IDENT4_RELEASE)), "c1", 300, "sol", &mut cache));
+    // One more relation row is a new config revision: the graph is rebuilt, not reused.
+    let edited = reuse_config(2, Some(IDENT4_RELEASE));
+    assert!(!reused_equals_fresh(&edited, "c2", 300, "sol", &mut cache), "a new revision rebuilds");
+    assert!(reused_equals_fresh(&edited, "c2", 300, "cy", &mut cache));
+}
+
+#[test]
+fn a_release_caps_change_rebuilds_the_graph() {
+    let mut cache = GraphCache::default();
+    // The same config revision under two releases: acting() reads the release (Astra H1).
+    assert!(!reused_equals_fresh(&reuse_config(1, None), "c1", 300, "sol", &mut cache));
+    assert!(
+        !reused_equals_fresh(&reuse_config(1, Some(IDENT4_RELEASE)), "c1", 300, "sol", &mut cache),
+        "ident4 rebuilds"
+    );
+    assert!(!reused_equals_fresh(&reuse_config(1, None), "c1", 300, "sol", &mut cache), "and so does a rollback");
+}
+
+#[test]
+fn crossing_a_timed_row_boundary_rebuilds_the_graph() {
+    let cfg = reuse_config(1, Some(IDENT4_RELEASE));
+    let mut cache = GraphCache::default();
+    assert!(!reused_equals_fresh(&cfg, "c1", 100, "ash", &mut cache), "before the Overseer row");
+    assert!(reused_equals_fresh(&cfg, "c1", 199, "ash", &mut cache));
+    assert!(!reused_equals_fresh(&cfg, "c1", 200, "ash", &mut cache), "its since_at");
+    assert!(!reused_equals_fresh(&cfg, "c1", 500, "ash", &mut cache), "its until_at");
+    assert!(!reused_equals_fresh(&cfg, "c1", 499, "ash", &mut cache), "and back before it");
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+    /// Reused and fresh resolves agree over any sequence of switches, config edits, release
+    /// changes and clock moves (the moves cross the Overseer row's window both ways).
+    #[test]
+    fn reused_resolves_equal_fresh_ones(steps in proptest::collection::vec((0u8..4, 0u8..6), 1..40)) {
+        let names = ["sol", "luna", "ash", "bea", "cy", "dee"];
+        let (mut extra, mut ident4, mut at, mut front, mut revision) = (0usize, true, 300i64, "sol", 0u32);
+        let mut cache = GraphCache::default();
+        for (kind, value) in steps {
+            match kind {
+                0 => front = names[value as usize],
+                1 => {
+                    extra = value as usize;
+                    revision += 1;
+                }
+                2 => ident4 = value % 2 == 0,
+                _ => at = [100, 199, 200, 350, 499, 500][value as usize],
+            }
+            let cfg = reuse_config(extra, if ident4 { Some(IDENT4_RELEASE) } else { None });
+            reused_equals_fresh(&cfg, &format!("c{revision}"), at, front, &mut cache);
+        }
+    }
 }
 
 #[test]

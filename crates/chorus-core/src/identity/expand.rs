@@ -203,11 +203,98 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
 // The pre-D-521 conformance suite exercises the full graph engine, including
 // effects that are dormant in step 1. Only its unit-test runner instantiates true.
 pub(super) fn counted_for<const FULL_GRAPH: bool>(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
+    counted_from(cfg, fronts, at, derive::<FULL_GRAPH>(cfg, at))
+}
+
+/// Stage 3 reusing `cache`'s config-derived half when it is still good for `cfg` at `at`
+/// ([`GraphCache`]); the answer is the one [`counted`] gives.
+pub fn counted_reusing(
+    cfg: &Config,
+    fronts: &Fronts,
+    at: i64,
+    revision: &str,
+    cache: &mut GraphCache,
+) -> Settle<Counted> {
+    counted_from(cfg, fronts, at, cache.derived(cfg, at, revision))
+}
+
+/// The part of stage 3 that reads only `Config`, the release and the time (never presence): the
+/// eligible rows' `one_shown` rules, the resolved edge graphs and their closed cycles.
+#[derive(Clone)]
+struct Derived {
+    exclusive_set_aside: Vec<String>,
+    rules: Vec<DisplayRule>,
+    graph: Graph,
+}
+
+fn derive<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> Derived {
     let (rows, exclusive_set_aside) = eligible::<FULL_GRAPH>(cfg, at);
+    let rules = display_rules(cfg, at, &rows);
+    let graph = edges(cfg, at, &rows);
+    Derived { exclusive_set_aside, rules, graph }
+}
+
+/// Stage 3's config-derived half (the eligible rows' display rules, the edge graphs and their
+/// closed cycles), kept by the caller between resolves of one account so a presence-only resolve
+/// does not rebuild it (R2a1 r3, IDENTITY_STEP2 §3 performance gates).
+///
+/// It is reused only while everything it was built from is unchanged: the caller's config
+/// `revision` (which must change whenever any `Config` field does, as `identity_cache`'s
+/// `config_seq`/`config_op_id` do on the server), the release's enabled capabilities
+/// ([`Config::enabled_caps`]: `acting()` reads them), and the time window [`super::timed_bounds`]
+/// gives (no timed row, remap or composition starts or ends inside it). A value the caller owns:
+/// no global state, so `chorus-core` stays pure.
+#[derive(Clone, Default)]
+pub struct GraphCache {
+    entry: Option<std::sync::Arc<GraphEntry>>,
+    reused: bool,
+}
+
+struct GraphEntry {
+    revision: String,
+    caps: Vec<&'static str>,
+    valid_from: i64,
+    valid_until: i64,
+    derived: Derived,
+}
+
+impl GraphCache {
+    /// Whether the last resolve through this cache reused its graph.
+    pub fn reused(&self) -> bool {
+        self.reused
+    }
+
+    fn derived(&mut self, cfg: &Config, at: i64, revision: &str) -> Derived {
+        let caps = cfg.enabled_caps();
+        if let Some(e) = &self.entry
+            && e.revision == revision
+            && e.caps == caps
+            && e.valid_from <= at
+            && at < e.valid_until
+        {
+            self.reused = true;
+            return e.derived.clone();
+        }
+        let derived = derive::<false>(cfg, at);
+        let (valid_from, valid_until) = super::timed_bounds(cfg, at);
+        self.entry = Some(std::sync::Arc::new(GraphEntry {
+            revision: revision.to_string(),
+            caps: caps.to_vec(),
+            valid_from,
+            valid_until,
+            derived: derived.clone(),
+        }));
+        self.reused = false;
+        derived
+    }
+}
+
+fn counted_from(cfg: &Config, fronts: &Fronts, at: i64, derived: Derived) -> Settle<Counted> {
+    let Derived { exclusive_set_aside, rules, graph } = derived;
     let active: Vec<_> =
         fronts.fronts.iter().filter(|(_, f)| !f.deleted).map(|(id, f)| (id.as_str(), f.effective.as_slice())).collect();
-    let hidden = display(cfg, &active, at, &rows);
-    let Graph { effects: edges, present: present_edges, inseparable, closed } = edges(cfg, at, &rows);
+    let hidden = display_apply(cfg, &active, at, &rules);
+    let Graph { effects: edges, present: present_edges, inseparable, closed } = graph;
     let body = cfg.account_id.as_str();
     let front = fronts.fronts.get(body).filter(|f| !f.deleted);
     let _ = front;
@@ -694,6 +781,7 @@ fn row_order(r: &Relation) -> (bool, u64, Hlc) {
 }
 
 /// The resolved edge graphs of one account at one time.
+#[derive(Clone)]
 struct Graph {
     /// One edge per (effect, from, to) after priority (§5.3 step 4).
     effects: BTreeMap<Effect, Vec<Edge>>,
@@ -706,7 +794,7 @@ struct Graph {
     closed: Vec<Vec<String>>,
 }
 
-#[derive(Default, serde::Serialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, serde::Serialize, Debug, PartialEq, Eq)]
 pub struct DualGroup {
     pub rows: Vec<String>,
     pub members: Vec<String>,
@@ -721,7 +809,10 @@ pub struct Hidden {
 
 type Resolved<'a> = [(&'a str, &'a [Presence])];
 pub(super) fn shown(cfg: &Config, fronts: &Resolved, at: i64) -> Hidden {
-    display(cfg, fronts, at, &eligible::<false>(cfg, at).0)
+    let rules = display_rules(cfg, at, &eligible::<false>(cfg, at).0);
+    let mut hidden = display_apply(cfg, fronts, at, &rules);
+    hidden.groups = rules.into_iter().filter(|r| r.dual).map(|r| r.group).collect();
+    hidden
 }
 
 /// One effective entry, retaining the id the front card actually displays.
@@ -747,18 +838,19 @@ fn present<'a>(cfg: &Config, entries: &'a [Presence], at: i64) -> Vec<Present<'a
         .collect()
 }
 
-struct DisplayRule<'a> {
-    row: &'a Row<'a>,
+/// One `one_shown` row's (or merged Dual component's) rule: config-derived, so [`GraphCache`]
+/// keeps it, and applied to the fronts by [`display_apply`].
+#[derive(Clone)]
+struct DisplayRule {
     dual: bool,
-    effect: &'a super::OneShown,
+    effect: super::OneShown,
     group: DualGroup,
     siblings: Vec<Vec<String>>,
 }
 
-/// Φ₃. Fold each connected Dual component once. A second walk in priority
+/// Φ₃'s rules. Fold each connected Dual component once. A second walk in priority
 /// order keeps end order stable even when the connecting row comes last.
-fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row<'_>]) -> Hidden {
-    use super::{OneShown, ShowScope};
+fn display_rules(cfg: &Config, at: i64, rows: &[Row<'_>]) -> Vec<DisplayRule> {
     let dual = super::stable_id(&cfg.account_id, "reltype:dual");
     let no_remaps = cfg.lineage.remaps.is_empty();
     let mut rules = Vec::new();
@@ -795,14 +887,13 @@ fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row<'_>]) -> Hidden
             }
         }
         if group.members.len() > 1 {
-            rules.push(DisplayRule { row, dual: is_dual, effect, group, siblings })
+            rules.push((row, DisplayRule { dual: is_dual, effect: effect.clone(), group, siblings }))
         }
     }
-    sort::by(&mut rules, |a, b| {
-        let a = a.row;
-        let b = b.row;
+    sort::by(&mut rules, |(a, _), (b, _)| {
         b.priority.cmp(&a.priority).then_with(|| a.type_id.cmp(&b.type_id)).then_with(|| a.id.cmp(&b.id))
     });
+    let mut rules: Vec<DisplayRule> = rules.into_iter().map(|(_, rule)| rule).collect();
     // Union by the first (highest-priority) row, with path compression.
     // A late bridge joins both earlier groups without scanning every row pair.
     fn root(parents: &mut [usize], mut index: usize) -> usize {
@@ -840,6 +931,13 @@ fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row<'_>]) -> Hidden
         }
     }
     rules.retain(|r| !r.group.members.is_empty());
+    rules
+}
+
+/// Φ₃ over the fronts: what `rules` hide in each front and in Body's lists. `groups` is left
+/// empty ([`shown`] fills it from the rules).
+fn display_apply(cfg: &Config, fronts: &Resolved, at: i64, rules: &[DisplayRule]) -> Hidden {
+    use super::{OneShown, ShowScope};
     let suppress = |scope: ShowScope, entries: &[Present]| {
         if scope == ShowScope::Fronts && entries.len() < 2 {
             return BTreeSet::new();
@@ -858,8 +956,8 @@ fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row<'_>]) -> Hidden
         }
         let rank = |id: &String| ranks.get(id.as_str()).copied().unwrap_or((true, usize::MAX));
         let mut candidates: Vec<&String> = Vec::new();
-        for r in &rules {
-            let on = matches!(r.effect, OneShown::In(scopes) if scopes.contains(&scope));
+        for r in rules {
+            let on = matches!(&r.effect, OneShown::In(scopes) if scopes.contains(&scope));
             if scope == ShowScope::Lists && r.group.members.len() == 2 && r.siblings.is_empty() {
                 let (m0, m1) = (&r.group.members[0], &r.group.members[1]);
                 let (a, b) = if rank(m0) <= rank(m1) { (m0, m1) } else { (m1, m0) };
@@ -910,7 +1008,6 @@ fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row<'_>]) -> Hidden
         }
     }
     out.hidden_lists = suppress(ShowScope::Lists, &body);
-    out.groups = rules.into_iter().filter(|r| r.dual).map(|r| r.group).collect();
     out
 }
 

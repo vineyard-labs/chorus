@@ -2985,7 +2985,11 @@ with eight configured layers, and 400 chats. No general relation or per-layer-fo
 needed. I4 adds 300 general relation rows; I5 adds nested compositions; I6 adds v2 multilayer
 presence, locks, mixed following and batch-clash cases to that same bench. Measure 400 channel
 queries after a switch, not 400 account resolves. Full cold resolve ≤ 10 ms, warm presence-only
-resolve ≤ 2 ms, warm may_speak ≤ 0.2 ms, wasm ≤ 3× native. These targets do not replace SPEC §9:
+resolve ≤ 2 ms, warm may_speak ≤ 0.2 ms, wasm ≤ 3× native. A warm presence-only resolve
+reuses stage 3's config-derived half (eligible rows, `one_shown` rules, edge graphs, closed
+cycles) through `identity::resolve_reusing` and a caller-held `expand::GraphCache`. The cache is
+keyed on the caller's config revision, the release's enabled capabilities and
+`identity::timed_bounds`'s window, and has no global state (R2a1 r3). These targets do not replace SPEC §9:
 server ingestion ≥ 2000 ops/s, local send ≤ 50 ms, cross-device switch ≤ 1 s p95, widget ≤ 150 ms,
 member search ≤ 16 ms, opening script ≤ 300 KB gz and async wasm ≤ 560 KB gz (D-524). Include ledger and
 release-journal updates in the end-to-end measurements. Prefix replay uses checkpoints indexed

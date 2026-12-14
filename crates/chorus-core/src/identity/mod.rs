@@ -23,6 +23,7 @@ use crate::notify;
 pub mod access;
 pub mod expand;
 mod relations;
+pub use expand::GraphCache;
 pub use relations::*;
 pub mod lineage;
 pub mod presence;
@@ -1407,6 +1408,69 @@ pub fn resolve(cfg: &Config, m: &Moment<'_>) -> Resolution {
     let presence = presence::resolve(&m.presence.system, &cfg.layer_follow, &cfg.locks, cfg.limit, &fronting);
     let counted = expand::counted(cfg, presence.value(), m.at);
     Resolution { presence, counted }
+}
+
+/// [`resolve`], reusing `cache`'s config-derived graph while `revision` (the caller's config
+/// revision), the release and [`timed_bounds`]'s window are unchanged ([`expand::GraphCache`]).
+/// The answer is exactly [`resolve`]'s.
+pub fn resolve_reusing(cfg: &Config, m: &Moment<'_>, revision: &str, cache: &mut GraphCache) -> Resolution {
+    let fronting = cfg.prefs.fronting_layers();
+    let presence = presence::resolve(&m.presence.system, &cfg.layer_follow, &cfg.locks, cfg.limit, &fronting);
+    let counted = expand::counted_reusing(cfg, presence.value(), m.at, revision, cache);
+    Resolution { presence, counted }
+}
+
+/// `(latest timed boundary <= at, earliest timed boundary > at)` over the timed rows stages 1–3
+/// read (IDENTITY §1.7): the time-rule transitions and their coverage, lineage remaps' windows,
+/// relations' `since_at`/`until_at` (`expand` enforces those), and blend compositions' `since_at`.
+/// The server's identity entries and [`expand::GraphCache`] both hold for this window (D-443:
+/// one answer to "until when does this resolve hold").
+/// `TimeRules`' coverage only bounds when the account actually has time rules: the default
+/// `covered_until == 0` would otherwise clamp every interval to `[0, …)` for no reason.
+pub fn timed_bounds(config: &Config, at: i64) -> (i64, i64) {
+    let mut le = i64::MIN;
+    let mut gt = i64::MAX;
+    let mut consider = |b: i64| {
+        if b <= at {
+            le = le.max(b);
+        } else {
+            gt = gt.min(b);
+        }
+    };
+    for (t, _) in &config.time_rules.transitions {
+        consider(*t);
+    }
+    if config.time_rules.version != 0 || !config.time_rules.transitions.is_empty() {
+        consider(config.time_rules.covered_until);
+    }
+    for rule in &config.relations {
+        if let Some(since) = rule.since_at {
+            consider(since);
+        }
+        if let Some(until) = rule.until_at {
+            consider(until);
+        }
+    }
+    for remap in &config.lineage.remaps {
+        if remap.reversed {
+            continue;
+        }
+        consider(remap.effective_at);
+        if let Some(until) = remap.until_at {
+            consider(until);
+        }
+    }
+    for part in config.members.values().flat_map(|m| m.composition.iter()) {
+        if let Some(since) = part.since_at {
+            consider(since);
+        }
+    }
+    for part in config.states.values().flat_map(|s| s.composition.iter()) {
+        if let Some(since) = part.since_at {
+            consider(since);
+        }
+    }
+    (le, gt)
 }
 
 #[cfg(test)]
