@@ -48,8 +48,8 @@ pub fn beyond_containment(relations: &[Relation], account: &str) -> bool {
     relations.iter().any(|r| !is_contains(&r.type_id, account))
 }
 
-pub fn acting(ty: &RelType, account: &str) -> Acting {
-    if is_contains(&ty.id, account) { Acting::All } else { Acting::Display }
+pub fn acting(_ty: &RelType, _account: &str) -> Acting {
+    Acting::All
 }
 
 pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {

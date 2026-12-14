@@ -526,3 +526,381 @@ fn remap_preview_swap_does_not_swap_back() {
     assert_eq!(diff.gains.iter().map(|m| m.heir.as_str()).collect::<Vec<_>>(), vec!["b"]);
     assert_eq!(diff.losses.iter().map(|m| m.member.as_str()).collect::<Vec<_>>(), vec!["a"]);
 }
+
+#[test]
+fn reciprocal_units_resolve_before_greedy_exclusivity() {
+    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    for id in ["a", "b", "c", "d", "x"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    cfg.groups.insert("g_empty".into(), Group { id: "g_empty".into(), kind: GroupKind::Group, ..Default::default() });
+    cfg.types.insert(
+        "bond".into(),
+        RelType {
+            id: "bond".into(),
+            directional: true,
+            reciprocal: true,
+            exclusive: Exclusive::All,
+            priority: 10,
+            effects: Effects { see: Some(Directed::FORWARD), ..Default::default() },
+            ..Default::default()
+        },
+    );
+    let pair = |id: &str, from: &str, to: &str, to_kind: EndKind, seq: u64| Relation {
+        id: id.into(),
+        type_id: "bond".into(),
+        ends: vec![
+            End { role: EndRole::From, kind: EndKind::Member, id: from.into() },
+            End { role: EndRole::To, kind: to_kind, id: to.into() },
+        ],
+        created_seq: Some(seq),
+        ..Default::default()
+    };
+    cfg.relations = vec![
+        // Unreciprocated a -> b arrives first (seq 1): must claim nothing.
+        pair("r1_unrecip", "a", "b", EndKind::Member, 1),
+        // Complete unit b <-> c (seq 2, 3): must be kept whole without colliding with itself or r1.
+        pair("r2_bc", "b", "c", EndKind::Member, 2),
+        pair("r3_cb", "c", "b", EndKind::Member, 3),
+        // Complete unit c <-> d (seq 4, 5): collides with kept b <-> c on c, set aside whole.
+        pair("r4_cd", "c", "d", EndKind::Member, 4),
+        pair("r5_dc", "d", "c", EndKind::Member, 5),
+        // Unreciprocated x -> empty group: must not vacuously pass reciprocity.
+        pair("r6_empty", "x", "g_empty", EndKind::Group, 6),
+    ];
+    let presence = quiet_body(vec![]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let counted = resolve(&cfg, &moment).counted;
+    let c = counted.value();
+    let see: Vec<(&str, &str)> =
+        c.edges.get(&Effect::See).into_iter().flatten().map(|e| (e.from.as_str(), e.to.as_str())).collect();
+    assert_eq!(see, vec![("c", "b"), ("b", "c")], "only the kept reciprocal unit b<->c produces edges");
+    assert_eq!(c.exclusive_set_aside, vec!["r4_cd", "r5_dc"], "only the losing complete unit is set aside");
+}
+
+#[test]
+fn ended_member_end_discards_row_at_eligibility() {
+    use super::lineage::{Lineage, Remap, RemapEntry, RemapMode, RemapScope};
+
+    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    for id in ["a", "a1", "a2", "b", "c", "gone"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    cfg.groups.insert(
+        "g_sub".into(),
+        Group { id: "g_sub".into(), kind: GroupKind::Subsystem, members: vec!["b".into()], ..Default::default() },
+    );
+    cfg.prefs.member_subsystem.insert("gone".into(), (Some("g_sub".into()), Hlc::new(1, 0, 1), "op1".into()));
+    cfg.lineage = Lineage {
+        remaps: vec![Remap {
+            id: "rm1".into(),
+            effective_at: 50,
+            scope: RemapScope::Partial,
+            entries: vec![
+                RemapEntry {
+                    id: "e1".into(),
+                    from: vec!["a".into()],
+                    to: vec!["a1".into(), "a2".into()],
+                    mode: RemapMode::Replaced,
+                    ..Default::default()
+                },
+                RemapEntry {
+                    id: "e2".into(),
+                    from: vec!["gone".into()],
+                    to: vec![],
+                    mode: RemapMode::Ended,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+    };
+    cfg.types.insert(
+        "t_excl".into(),
+        RelType {
+            id: "t_excl".into(),
+            is_symmetric: true,
+            exclusive: Exclusive::All,
+            priority: 10,
+            effects: Effects { see: Some(Directed::BOTH), ..Default::default() },
+            ..Default::default()
+        },
+    );
+    cfg.relations = vec![
+        // 3-end row where one end (`gone`) ended: must be inactive and claim nothing!
+        Relation {
+            id: "r1_three_with_ended".into(),
+            type_id: "t_excl".into(),
+            ends: vec![
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "b".into() },
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "c".into() },
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "gone".into() },
+            ],
+            created_seq: Some(1),
+            ..Default::default()
+        },
+        // 2-end row where `a` splits into [a1, a2] and `gone` ended: must be inactive and claim nothing!
+        Relation {
+            id: "r2_split_with_ended".into(),
+            type_id: "t_excl".into(),
+            ends: vec![
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "a".into() },
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "gone".into() },
+            ],
+            created_seq: Some(2),
+            ..Default::default()
+        },
+        // Live row on b and a1: must NOT be blocked by r1 or r2!
+        Relation {
+            id: "r3_live".into(),
+            type_id: "t_excl".into(),
+            ends: vec![
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "b".into() },
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "a1".into() },
+            ],
+            created_seq: Some(3),
+            ..Default::default()
+        },
+    ];
+    let presence = quiet_body(vec![]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let c = resolve(&cfg, &moment).counted;
+    let c = c.value();
+    assert!(c.exclusive_set_aside.is_empty(), "inactive rows with ended ends must claim nothing");
+    let see: Vec<(&str, &str)> =
+        c.edges.get(&Effect::See).into_iter().flatten().map(|e| (e.from.as_str(), e.to.as_str())).collect();
+    assert_eq!(see, vec![("b", "a1"), ("a1", "b")], "only r3_live acts; pref-only Contains for ended member dropped");
+}
+
+#[test]
+fn inseparable_false_overrides_lower_priority_before_closure() {
+    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    for id in ["a", "b", "c"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    cfg.types.insert(
+        "low_insep".into(),
+        RelType {
+            id: "low_insep".into(),
+            is_symmetric: true,
+            priority: 5,
+            effects: Effects { inseparable: Some(true), ..Default::default() },
+            ..Default::default()
+        },
+    );
+    cfg.types.insert(
+        "high_sep".into(),
+        RelType {
+            id: "high_sep".into(),
+            is_symmetric: true,
+            priority: 20,
+            effects: Effects { inseparable: Some(false), ..Default::default() },
+            ..Default::default()
+        },
+    );
+    let peer = |id: &str, ty: &str, x: &str, y: &str| Relation {
+        id: id.into(),
+        type_id: ty.into(),
+        ends: vec![
+            End { role: EndRole::Peer, kind: EndKind::Member, id: x.into() },
+            End { role: EndRole::Peer, kind: EndKind::Member, id: y.into() },
+        ],
+        ..Default::default()
+    };
+    cfg.relations =
+        vec![peer("r1", "low_insep", "a", "b"), peer("r2", "low_insep", "b", "c"), peer("r3", "high_sep", "a", "b")];
+    let presence = quiet_body(vec![]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let c = resolve(&cfg, &moment).counted;
+    let c = c.value();
+    assert!(!c.inseparable.contains_key("a"), "higher-priority inseparable:false must remove (a,b) before closure");
+    assert_eq!(
+        c.inseparable.get("b"),
+        Some(&crate::sort::set(["b".to_string(), "c".to_string()])),
+        "(b,c) remains inseparable"
+    );
+}
+
+#[test]
+fn profile_posts_is_one_level_direct_active_only_d441() {
+    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    for id in ["garden", "moss", "wren", "pip"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    cfg.members.insert("old".into(), Member { id: "old".into(), archived: true, ..Default::default() });
+    cfg.groups.insert(
+        "g_garden".into(),
+        Group {
+            id: "g_garden".into(),
+            kind: GroupKind::Subsystem,
+            members: vec!["moss".into(), "wren".into()],
+            ..Default::default()
+        },
+    );
+    cfg.groups.insert(
+        "g_wren".into(),
+        Group { id: "g_wren".into(), kind: GroupKind::Subsystem, members: vec!["pip".into()], ..Default::default() },
+    );
+    cfg.types.insert("contains".into(), RelType::contains());
+    cfg.types.insert(
+        "post_link".into(),
+        RelType {
+            id: "post_link".into(),
+            directional: true,
+            transitive: true,
+            effects: Effects { posts: Some(Directed::FORWARD), ..Default::default() },
+            ..Default::default()
+        },
+    );
+    cfg.relations = vec![
+        Relation {
+            id: "r1".into(),
+            type_id: "contains".into(),
+            ends: vec![
+                End { role: EndRole::From, kind: EndKind::Member, id: "garden".into() },
+                End { role: EndRole::To, kind: EndKind::Group, id: "g_garden".into() },
+            ],
+            ..Default::default()
+        },
+        Relation {
+            id: "r2".into(),
+            type_id: "contains".into(),
+            ends: vec![
+                End { role: EndRole::From, kind: EndKind::Member, id: "wren".into() },
+                End { role: EndRole::To, kind: EndKind::Group, id: "g_wren".into() },
+            ],
+            ..Default::default()
+        },
+        Relation {
+            id: "r3".into(),
+            type_id: "post_link".into(),
+            ends: vec![
+                End { role: EndRole::From, kind: EndKind::Member, id: "garden".into() },
+                End { role: EndRole::To, kind: EndKind::Member, id: "old".into() },
+            ],
+            ..Default::default()
+        },
+    ];
+    let presence = quiet_body(vec![]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let c = resolve(&cfg, &moment).counted;
+    assert_eq!(access::profile_posts(&cfg, c.value(), "garden"), vec!["garden", "moss", "wren"]);
+    assert_eq!(access::profile_posts(&cfg, c.value(), "wren"), vec!["wren", "pip"]);
+}
+
+#[test]
+fn one_shown_co_heir_exclusion_applies_to_all_types_not_group_ends_d538() {
+    use super::lineage::{Lineage, Remap, RemapEntry, RemapMode, RemapScope};
+
+    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    for id in ["a", "a1", "a2", "b", "m1", "m2"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    cfg.groups.insert(
+        "g_pair".into(),
+        Group {
+            id: "g_pair".into(),
+            kind: GroupKind::Group,
+            members: vec!["m1".into(), "m2".into()],
+            ..Default::default()
+        },
+    );
+    cfg.lineage = Lineage {
+        remaps: vec![Remap {
+            id: "rm1".into(),
+            effective_at: 50,
+            scope: RemapScope::Partial,
+            entries: vec![RemapEntry {
+                id: "e1".into(),
+                from: vec!["a".into()],
+                to: vec!["a1".into(), "a2".into()],
+                mode: RemapMode::Replaced,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    // Custom (non-Dual!) one_shown type
+    cfg.types.insert(
+        "custom_alt".into(),
+        RelType {
+            id: "custom_alt".into(),
+            is_symmetric: true,
+            priority: 15,
+            effects: Effects {
+                one_shown: Some(OneShown::In(vec![ShowScope::Fronts, ShowScope::Lists])),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    cfg.relations = vec![
+        Relation {
+            id: "r_member_split".into(),
+            type_id: "custom_alt".into(),
+            ends: vec![
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "a".into() },
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "b".into() },
+            ],
+            ..Default::default()
+        },
+        Relation {
+            id: "r_group_end".into(),
+            type_id: "custom_alt".into(),
+            ends: vec![
+                End { role: EndRole::Peer, kind: EndKind::Group, id: "g_pair".into() },
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "m1".into() },
+            ],
+            ..Default::default()
+        },
+    ];
+    let presence = quiet_body(vec![entry("a1", "front"), entry("a2", "front"), entry("b", "front")]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let c = resolve(&cfg, &moment).counted;
+    let c = c.value();
+    // D-538: a1 and a2 came from one member end -> neither hides the other; b IS hidden.
+    assert!(
+        !c.hidden_lists.contains("a1") && !c.hidden_lists.contains("a2"),
+        "co-heirs both show: {:?}",
+        c.hidden_lists
+    );
+    assert!(c.hidden_lists.contains("b"), "other end b is hidden");
+    assert_eq!(c.hidden_fronts.get("acct"), Some(&crate::sort::set(["b".to_string()])));
+    // Distinct members expanded from a group end (m1, m2) still compete normally: m2 is hidden.
+    assert!(c.hidden_lists.contains("m2") && !c.hidden_lists.contains("m1"), "group end members still compete");
+}
+
+#[test]
+fn acting_widens_to_all_types() {
+    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    for id in ["sol", "luna"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    let dual = RelType::dual("acct");
+    let dual_id = dual.id.clone();
+    cfg.types.insert(dual_id.clone(), dual);
+    cfg.relations.push(Relation {
+        id: "r_dual".into(),
+        type_id: dual_id,
+        ends: vec![
+            End { role: EndRole::Peer, kind: EndKind::Member, id: "sol".into() },
+            End { role: EndRole::Peer, kind: EndKind::Member, id: "luna".into() },
+        ],
+        ..Default::default()
+    });
+    let presence = quiet_body(vec![entry("sol", "front")]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let c = resolve(&cfg, &moment).counted;
+    let chats: access::Chats = crate::sort::map([(
+        "d1".to_string(),
+        access::Chat {
+            id: "d1".into(),
+            kind: access::ChannelKind::MemberDm,
+            space: access::SpaceKind::Dm,
+            listed: Ok(vec!["luna".into()]),
+            ..Default::default()
+        },
+    )]);
+    assert!(access::chat(&cfg, c.value(), &chats, "d1", None).visible, "Dual see acts in step 2");
+    assert!(access::may_speak(&cfg, c.value(), &chats, "d1", "sol"), "Dual act acts in step 2");
+}

@@ -1,4 +1,5 @@
-//! Step 1 exercises the shipping acting set. The full graph fixtures live in identity::conformance.
+//! Step 2 exercises the widened acting set (`Acting::All`) across every relation type. The full
+//! graph fixtures live in `identity::conformance`.
 use chorus_core::identity::{self, RelType, access, device_config};
 use serde_json::{Value, json};
 
@@ -6,6 +7,7 @@ use serde_json::{Value, json};
 fn dual_groups() {
     let data: Value =
         serde_json::from_str(include_str!("../../../fixtures/identity/relations/dual_groups.json")).unwrap();
+    let mut saw_acting_dual = false;
     for case in data["cases"].as_array().unwrap() {
         let p = &case["projection"];
         let got = identity::identity_shown(p, "acct", 10);
@@ -31,14 +33,23 @@ fn dual_groups() {
         );
         let presence = chorus_core::front_projection::Current { resolved: system.resolve(), system };
         let moment = identity::Moment { at: 10, presence: &presence, reader: Some("a") };
-        let chats: access::Chats = serde_json::from_value(json!({"room":{"id":"room","listed":["b"]}})).unwrap();
+        let chats: access::Chats =
+            serde_json::from_value(json!({"room":{"id":"room","kind":"member_dm","space":"dm","listed":["b"]}}))
+                .unwrap();
         let answer = |c: &identity::Config| {
             let r = identity::resolve(c, &moment);
             let count = r.counted.value();
             (access::chat(c, count, &chats, "room", Some("a")), access::may_speak(c, count, &chats, "room", "a"))
         };
-        assert_eq!(answer(&cfg), answer(&plain), "{}", case["name"]);
+        let (with_dual, speak_dual) = answer(&cfg);
+        let (_, speak_plain) = answer(&plain);
+        if case["name"] == "ab primary" {
+            assert!(with_dual.kept.contains(&"a".to_string()), "step 2: Dual see acts for a");
+            assert!(speak_dual && !speak_plain, "step 2: Dual act lets a speak in b's DM");
+            saw_acting_dual = true;
+        }
     }
+    assert!(saw_acting_dual, "expected ab primary case to exercise Dual effects");
 }
 
 /// I3f r2 merge (Fox, clash 2): the server's no-remap fast paths read D-098's listing alone, so they
@@ -87,6 +98,54 @@ fn reply_as_mentioned_wants_one_active_non_author_speaker() {
     assert_eq!(pick(&["a"], &[], &access::Speakers::Closed), None, "nobody the chat lets speak");
 }
 
+fn scan_acting_source(file_name: &str, src: &str) -> Result<usize, String> {
+    let mut calls = 0;
+    for line in src.lines().filter(|l| !l.trim().starts_with("//")) {
+        if line.contains("acting(") && !line.contains("fn acting(") {
+            if file_name != "expand.rs" {
+                return Err(format!("acting() called outside expand.rs in {file_name}: {line}"));
+            }
+            calls += 1;
+        }
+        // Catch re-deriving the policy without calling acting, including a filter on an id,
+        // an explicit Contains-only branch, or reltype:dual/reltype:contains checks for effects
+        // outside relations.rs / expand.rs (D-443, IDENTITY_STEP2 §4).
+        let compact: String = line.split_whitespace().collect();
+        if file_name != "tests.rs" && file_name != "relations.rs" {
+            if (compact.contains(".type_id==") || compact.contains(".type_id!="))
+                && compact != "ifa.type_id!=b.type_id{"
+            {
+                return Err(format!("type_id policy outside acting in {file_name}: {line}"));
+            }
+            if (compact.contains("contains_type_id(") || compact.contains("CONTAINS_RELTYPE"))
+                && file_name != "mod.rs"
+                && compact != "letcontains_type=super::contains_type_id(&cfg.account_id);"
+            {
+                return Err(format!("contains policy outside acting in {file_name}: {line}"));
+            }
+            if file_name != "expand.rs"
+                && file_name != "mod.rs"
+                && (line.contains("\"reltype:dual\"") || line.contains("\"reltype:contains\""))
+            {
+                return Err(format!("template-id check outside relations.rs/expand.rs in {file_name}: {line}"));
+            }
+        }
+        if line.contains("Acting::") && file_name != "expand.rs" && file_name != "relations.rs" {
+            return Err(format!("Acting:: outside expand.rs/relations.rs in {file_name}: {line}"));
+        }
+    }
+    if file_name == "expand.rs" {
+        let live = src.split("fn live_rows").nth(1).unwrap().split("fn member_of").next().unwrap();
+        if live.matches("acting(").count() != 1 {
+            return Err("expand.rs live_rows must call acting() once".into());
+        }
+        if src.matches("merged_over(").count() != 1 {
+            return Err("expand.rs must call merged_over() once".into());
+        }
+    }
+    Ok(calls)
+}
+
 #[test]
 fn acting_is_decided_only_at_live_rows() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/identity");
@@ -96,38 +155,25 @@ fn acting_is_decided_only_at_live_rows() {
         if path.extension().is_none_or(|e| e != "rs") {
             continue;
         }
+        let name = path.file_name().unwrap().to_str().unwrap();
         let src = std::fs::read_to_string(&path).unwrap();
-        for line in src.lines().filter(|l| !l.trim().starts_with("//")) {
-            if line.contains("acting(") && !line.contains("fn acting(") {
-                assert!(path.ends_with("expand.rs"));
-                calls += 1;
-            }
-            // Catch re-deriving the policy without calling acting, including a
-            // filter on an id or an explicit Contains-only branch.
-            let compact: String = line.split_whitespace().collect();
-            if !path.ends_with("tests.rs") && !path.ends_with("relations.rs") {
-                if compact.contains(".type_id==") || compact.contains(".type_id!=") {
-                    assert_eq!(compact, "ifa.type_id!=b.type_id{", "policy outside acting: {line}");
-                }
-                if compact.contains("contains_type_id(") || compact.contains("CONTAINS_RELTYPE") {
-                    assert!(
-                        path.ends_with("mod.rs")
-                            || compact == "letcontains_type=super::contains_type_id(&cfg.account_id);",
-                        "policy outside acting: {line}"
-                    );
-                }
-            }
-            if line.contains("Acting::") {
-                assert!(path.ends_with("expand.rs") || path.ends_with("relations.rs"));
-            }
-        }
-        if path.ends_with("expand.rs") {
-            let live = src.split("fn live_rows").nth(1).unwrap().split("fn member_of").next().unwrap();
-            assert_eq!(live.matches("acting(").count(), 1);
-            assert_eq!(src.matches("merged_over(").count(), 1);
-        }
+        calls += scan_acting_source(name, &src).unwrap_or_else(|e| panic!("{e}"));
     }
     assert_eq!(calls, 1);
+
+    // Planted-bypass negative tests (D-443): prove the scanner catches direct type-id checks.
+    assert!(
+        scan_acting_source("access.rs", r#"let d = stable_id(a, "reltype:dual");"#).is_err(),
+        "scanner must catch reltype:dual outside relations.rs/expand.rs"
+    );
+    assert!(
+        scan_acting_source("access.rs", r#"if row.type_id == "reltype:contains" {}"#).is_err(),
+        "scanner must catch reltype:contains / .type_id == outside relations.rs"
+    );
+    assert!(
+        scan_acting_source("access.rs", "let _ = acting(ty, acct);").is_err(),
+        "scanner must catch acting() outside expand.rs"
+    );
 }
 
 /// D-521, §3.2/§5.1: `exclusive` is `false`, `true` (every end) or one role. The wire accepts the

@@ -554,14 +554,16 @@ fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row]) -> Hidden {
         let is_dual = row.type_id.as_str() == dual;
         let mut group = DualGroup { rows: vec![row.id.clone()], members: Vec::new() };
         let mut siblings = Vec::new();
-        for (_, mut end) in expand_ends(cfg, row, at) {
+        for (raw_end, (_, mut end)) in row.ends.iter().zip(expand_ends(cfg, row, at)) {
             end.retain(|id| cfg.members.get(id).is_some_and(|m| m.active()));
             for id in &end {
                 if !group.members.contains(id) {
                     group.members.push(id.clone())
                 }
             }
-            if is_dual && end.len() > 1 {
+            // D-532 / D-538: co-heirs from one expanded member end never suppress each other, for
+            // every one_shown type; distinct members from a group end still compete normally.
+            if raw_end.kind == EndKind::Member && end.len() > 1 {
                 siblings.push(end)
             }
         }
@@ -664,28 +666,19 @@ fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row]) -> Hidden {
     out
 }
 
-/// §5.3 steps 1–4 for every live row at `at`.
+/// §5.3 steps 1–2 for every live row at `at`: reciprocal units on unexpanded keys are formed
+/// and validated before greedy exclusivity runs.
 fn eligible<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> (Vec<Row>, Vec<String>) {
     let rows = live_rows::<FULL_GRAPH>(cfg, at);
-    let (rows, aside) = exclusivity(cfg, at, rows);
-    let reciprocal = reciprocal_kept(cfg, at, &rows);
-    (
-        rows.into_iter()
-            .filter(|row| !cfg.types.get(&row.type_id).is_some_and(|t| t.reciprocal) || reciprocal.contains(&row.id))
-            .collect(),
-        aside,
-    )
+    exclusivity(cfg, at, rows)
 }
 fn edges(cfg: &Config, at: i64, rows: &[Row]) -> Graph {
     let mut claims: Vec<Claim> = Vec::new();
     let mut present_claims: BTreeMap<String, Vec<Claim>> = BTreeMap::new();
-    let mut inseparable_pairs: Vec<(String, String)> = Vec::new();
-    // §5.3 step 2/3: a `reciprocal` type keeps a pair only when a row gives it both ways. No I1
-    // template is reciprocal, but a row can be written for one, and a one-way row must grant
-    // nothing (it used to grant its forward effects, which widened an audience with `see_messages`).
+    let mut inseparable_claims: Vec<Claim> = Vec::new();
     for row in rows {
         // Avoid expanding a display-only row again for a graph it cannot affect.
-        if row.effects.inseparable != Some(true)
+        if row.effects.inseparable.is_none()
             && row.effects.present.is_none()
             && DIRECT_EFFECTS.iter().all(|e| row.effects.of(*e).is_none())
         {
@@ -721,9 +714,13 @@ fn edges(cfg: &Config, at: i64, rows: &[Row]) -> Graph {
                 }
             }
         }
-        if row.effects.inseparable == Some(true) {
+        // §5.3 step 5: `inseparable` resolves unordered pairs by step 4's priority before taking
+        // connected components, so higher-priority `false` overrides lower-priority `true`.
+        if let Some(val) = row.effects.inseparable {
             for (x, y, _) in &pairs {
-                inseparable_pairs.push((x.clone(), y.clone()));
+                if x < y {
+                    claim(&mut inseparable_claims, row, Effect::Inseparable, x, y, Some(val));
+                }
             }
         }
         let read = |value: &Directed, forward: Option<bool>| match forward {
@@ -768,48 +765,109 @@ fn edges(cfg: &Config, at: i64, rows: &[Row]) -> Graph {
             present.insert(purpose, list.clone());
         }
     }
+    let inseparable_resolved = resolve_claims(&inseparable_claims);
+    let inseparable_pairs: Vec<(String, String)> = inseparable_resolved
+        .get(&Effect::Inseparable)
+        .into_iter()
+        .flatten()
+        .map(|e| (e.from.clone(), e.to.clone()))
+        .collect();
     Graph { effects, present, inseparable: inseparable_classes(&inseparable_pairs) }
 }
 
-/// §5.3 step 2/3's reciprocity: the ids of the reciprocal rows that are part of a complete unit.
-/// Rows are grouped by their type and unexpanded endpoint keys; a directional row is kept only when
-/// every ordered pair it gives is given reversed by another row of the same unit. A symmetric
-/// (`peer`) row contains both directions itself and is always kept. A one-way row claims nothing.
-fn reciprocal_kept(cfg: &Config, at: i64, rows: &[Row]) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    // Keep the two sides of each row sorted. Testing the reverse direction
-    // needs two lookups, without materializing every pair of a large group.
-    let mut units = Vec::new();
-    for row in rows.iter().filter(|r| cfg.types.get(&r.type_id).is_some_and(|t| t.reciprocal)) {
-        let mut keys = end_keys(cfg, &row.ends, at);
-        sort::ord(&mut keys);
-        let (mut from, mut to, mut peers) = roles(row, &expand_ends(cfg, row, at));
-        sort::ord(&mut from);
-        sort::ord(&mut to);
-        sort::ord(&mut peers);
-        units.push(((&row.type_id, keys), row, from, to, peers));
-    }
-    sort::by(&mut units, |a, b| a.0.cmp(&b.0));
-    for unit in units.chunk_by(|a, b| a.0 == b.0) {
-        for (_, row, from, to, peers) in unit {
-            let (xs, ys) = if row.directional && !row.symmetric { (from, to) } else { (peers, peers) };
-            if row.symmetric
-                || xs.iter().all(|x| {
-                    ys.iter().all(|y| {
-                        x == y
-                            || unit.iter().any(|(_, other, from, to, peers)| {
-                                let (a, b) =
-                                    if other.directional && !other.symmetric { (from, to) } else { (peers, peers) };
-                                other.id != row.id && a.binary_search(y).is_ok() && b.binary_search(x).is_ok()
-                            })
-                    })
-                })
-            {
-                out.insert(row.id.clone());
+type UnexpandedKey = (EndKind, String);
+
+/// Sorted, deduplicated unexpanded endpoint key set for a row (§5.3 step 2): groups rows naming
+/// the same endpoint set into one reciprocal unit without expanding group/state contents.
+fn unexpanded_unit_key(cfg: &Config, row: &Row, at: i64) -> Vec<UnexpandedKey> {
+    let mut out: Vec<UnexpandedKey> =
+        end_keys(cfg, &row.ends, at).into_iter().flat_map(|(k, ids)| ids.into_iter().map(move |id| (k, id))).collect();
+    sort::ord(&mut out);
+    out.dedup();
+    out
+}
+
+/// Unexpanded `(from, to, peers)` key buckets for reciprocity testing on unexpanded keys.
+fn unexpanded_role_keys(
+    cfg: &Config,
+    row: &Row,
+    at: i64,
+) -> (Vec<UnexpandedKey>, Vec<UnexpandedKey>, Vec<UnexpandedKey>) {
+    let mut froms = Vec::new();
+    let mut tos = Vec::new();
+    let mut peers = Vec::new();
+    let all_peers = row.symmetric || !row.directional;
+    for (end, (kind, ids)) in row.ends.iter().zip(end_keys(cfg, &row.ends, at)) {
+        let bucket = if all_peers {
+            &mut peers
+        } else {
+            match end.role {
+                EndRole::From => &mut froms,
+                EndRole::To => &mut tos,
+                EndRole::Peer => &mut peers,
             }
+        };
+        for id in ids {
+            bucket.push((kind, id));
         }
     }
-    out
+    for bucket in [&mut froms, &mut tos, &mut peers] {
+        sort::ord(bucket);
+        bucket.dedup();
+    }
+    (froms, tos, peers)
+}
+
+struct UnitRow<'a> {
+    row: &'a Row,
+    from: Vec<UnexpandedKey>,
+    to: Vec<UnexpandedKey>,
+    peers: Vec<UnexpandedKey>,
+}
+
+/// §5.3 step 2: a reciprocal unit has a row in each direction iff every unexpanded pair any row
+/// in the unit gives is given reversed by another row of the same unit (symmetric/peer rows give
+/// both directions themselves). Tested on unexpanded keys before group expansion so group
+/// contents never alter exclusivity claims.
+fn unit_is_reciprocal(cfg: &Config, at: i64, unit: &[Row]) -> bool {
+    let keyed: Vec<UnitRow<'_>> = unit
+        .iter()
+        .map(|row| {
+            let (from, to, peers) = unexpanded_role_keys(cfg, row, at);
+            UnitRow { row, from, to, peers }
+        })
+        .collect();
+    for item in &keyed {
+        if item.row.symmetric || !item.row.directional {
+            continue;
+        }
+        let mut gave_pair = false;
+        for x in &item.from {
+            for y in &item.to {
+                if x == y {
+                    continue;
+                }
+                gave_pair = true;
+                let reversed = keyed.iter().any(|other| {
+                    if other.row.id == item.row.id {
+                        return false;
+                    }
+                    if other.row.directional && !other.row.symmetric {
+                        other.from.binary_search(y).is_ok() && other.to.binary_search(x).is_ok()
+                    } else {
+                        other.peers.binary_search(y).is_ok() && other.peers.binary_search(x).is_ok()
+                    }
+                });
+                if !reversed {
+                    return false;
+                }
+            }
+        }
+        if !gave_pair {
+            return false;
+        }
+    }
+    !unit.is_empty()
 }
 
 /// §5.3 step 5: `inseparable` is the undirected closure of the rows that set it, per connected
@@ -957,17 +1015,20 @@ fn live_rows<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> Vec<Row> {
         if r.condition.is_some() {
             continue;
         }
-        // §5.3 step 1: a row whose ends, after lineage, name fewer than two distinct keys is
-        // degenerate — inactive, and it claims nothing in step 2.
-        // Without remaps the stored keys are already current. Otherwise
-        // two distinct keys suffice, including when one end has two heirs.
+        // §5.3 step 1: a member end reading as nobody makes the row inactive, and a row whose
+        // ends, after lineage, name fewer than two distinct keys is degenerate — inactive, and
+        // it claims nothing in step 2.
         let distinct = if cfg.lineage.remaps.is_empty() {
             r.ends.first().is_some_and(|a| r.ends[1..].iter().any(|b| a.kind != b.kind || a.id != b.id))
         } else {
-            let mut keys = end_keys(cfg, &r.ends, at)
-                .into_iter()
-                .flat_map(|(kind, ids)| ids.into_iter().map(move |id| (kind, id)));
-            keys.next().is_some_and(|first| keys.any(|key| key != first))
+            let end_key_list = end_keys(cfg, &r.ends, at);
+            if end_key_list.iter().any(|(kind, ids)| *kind == EndKind::Member && ids.is_empty()) {
+                false
+            } else {
+                let mut keys =
+                    end_key_list.iter().flat_map(|(kind, ids)| ids.iter().map(move |id| (*kind, id.as_str())));
+                keys.next().is_some_and(|first| keys.any(|key| key != first))
+            }
         };
         if !distinct {
             continue;
@@ -1006,6 +1067,11 @@ fn live_rows<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> Vec<Row> {
         contains.id = contains_type;
         for link in links.iter().filter(|l| l.from_pref_only) {
             let Some(group) = &link.group else { continue };
+            if !cfg.lineage.remaps.is_empty()
+                && lineage::resolve(&cfg.lineage, &link.member, 0, at, Reading::Current).ids.is_empty()
+            {
+                continue;
+            }
             out.push(Row {
                 id: link.relation.clone(),
                 type_id: contains.id.clone(),
@@ -1039,7 +1105,7 @@ pub struct RowView {
 
 /// §5.3 steps 1–3 as rows: the rows kept, sorted by id, and the ids exclusivity set aside.
 pub fn row_views(cfg: &Config, at: i64) -> (Vec<RowView>, Vec<String>) {
-    let (rows, aside) = exclusivity(cfg, at, live_rows::<false>(cfg, at));
+    let (rows, aside) = eligible::<false>(cfg, at);
     let views = rows
         .iter()
         .map(|row| RowView {
@@ -1168,33 +1234,70 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
     out
 }
 
-/// §5.3 step 2: an exclusive type's unexpanded endpoints in a claimed role are claimed by at most
-/// one live row. Contains claims its `from` only (D-521): one group per subsystem member, while
-/// any number of members may contain one group. Groups claim their own keys, never their parts, so adding or removing a group member never
-/// changes which row holds an endpoint. Member ends are read through lineage (stage 1), so a remap
-/// that makes two rows collide is decided here and needs no change in I3.
+/// §5.3 step 2: reciprocal units (on unexpanded keys) are formed and validated before greedy
+/// exclusivity claims endpoints. An exclusive type's unexpanded endpoints in a claimed role are
+/// claimed by at most one live row (or one complete reciprocal unit, visited at its first row's
+/// position). Contains claims its `from` only (D-521): one group per subsystem member, while any
+/// number of members may contain one group. Groups claim their own keys, never their parts, so
+/// adding or removing a group member never changes which row holds an endpoint.
 fn exclusivity(cfg: &Config, at: i64, rows: Vec<Row>) -> (Vec<Row>, Vec<String>) {
-    // Claims expire at the type boundary. Sort once by type and visit order.
-    let mut ordered = rows;
-    sort::by(&mut ordered, |a, b| (&a.type_id, &a.order).cmp(&(&b.type_id, &b.order)));
+    let mut by_type: BTreeMap<String, Vec<Row>> = BTreeMap::new();
+    for row in rows {
+        by_type.entry(row.type_id.clone()).or_default().push(row);
+    }
     let mut keep = Vec::new();
     let mut aside = Vec::new();
-    let mut claimed = BTreeSet::new();
-    let mut current = None;
-    for row in ordered {
-        if row.exclusive.is_on() {
-            if current.as_ref() != Some(&row.type_id) {
-                claimed.clear();
-                current = Some(row.type_id.clone());
+    for (type_id, mut type_rows) in by_type {
+        let is_reciprocal = cfg.types.get(&type_id).is_some_and(|t| t.reciprocal);
+        let is_exclusive = type_rows.first().is_some_and(|r| r.exclusive.is_on());
+        if is_reciprocal {
+            // Group into units sharing the same unexpanded endpoint key set.
+            let mut grouped: BTreeMap<Vec<UnexpandedKey>, Vec<Row>> = BTreeMap::new();
+            for row in type_rows {
+                grouped.entry(unexpanded_unit_key(cfg, &row, at)).or_default().push(row);
             }
-            let keys = row.keys(cfg, at);
-            if keys.iter().any(|k| claimed.contains(k)) {
-                aside.push(row.id);
-                continue;
+            let mut complete: Vec<Vec<Row>> = Vec::new();
+            for (_, mut unit) in grouped {
+                if !unit_is_reciprocal(cfg, at, &unit) {
+                    // Incomplete unit claims nothing and is not carried to step 3 (§5.3 step 2).
+                    continue;
+                }
+                sort::by(&mut unit, |a, b| a.order.cmp(&b.order));
+                complete.push(unit);
             }
-            claimed.extend(keys);
+            if is_exclusive {
+                // Visit each complete reciprocal unit at its first row's position.
+                sort::by(&mut complete, |a, b| a[0].order.cmp(&b[0].order));
+                let mut claimed: BTreeSet<UnexpandedKey> = BTreeSet::new();
+                for unit in complete {
+                    let keys: Vec<UnexpandedKey> = unit.iter().flat_map(|r| r.keys(cfg, at)).collect();
+                    if keys.iter().any(|k| claimed.contains(k)) {
+                        aside.extend(unit.into_iter().map(|r| r.id));
+                        continue;
+                    }
+                    claimed.extend(keys);
+                    keep.extend(unit);
+                }
+            } else {
+                for unit in complete {
+                    keep.extend(unit);
+                }
+            }
+        } else if is_exclusive {
+            sort::by(&mut type_rows, |a, b| a.order.cmp(&b.order));
+            let mut claimed: BTreeSet<UnexpandedKey> = BTreeSet::new();
+            for row in type_rows {
+                let keys = row.keys(cfg, at);
+                if keys.iter().any(|k| claimed.contains(k)) {
+                    aside.push(row.id);
+                    continue;
+                }
+                claimed.extend(keys);
+                keep.push(row);
+            }
+        } else {
+            keep.extend(type_rows);
         }
-        keep.push(row);
     }
     sort::by(&mut keep, |a, b| a.id.cmp(&b.id));
     (keep, aside)

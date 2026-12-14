@@ -774,13 +774,17 @@ pub fn audience(cfg: &Config, c: &Counted, listed: Option<&[String]>) -> Readers
     Readers::Only(reach(&seeds, Effect::SeeMessages, edges, Walk::Against).into_iter().map(|e| e.member).collect())
 }
 
-/// §1.3 stage 4 / §5.9: the authors `member`'s profile lists, `member` first, then everyone it
-/// reaches through `posts` (the parts of a subsystem, recursively, by default).
+/// §1.3 stage 4 / §5.9 / D-441: the authors `member`'s profile lists on our own devices:
+/// `member` first, then active members reached by a single direct `posts` edge (1-level).
 pub fn profile_posts(cfg: &Config, c: &Counted, member: &str) -> Vec<String> {
-    let seeds: Pool = vec![Entry { member: member.to_string(), layers: Vec::new(), primary: false, why: Vec::new() }];
+    let mut out = vec![member.to_string()];
     let edges = c.edges.get(&Effect::Posts).map(Vec::as_slice).unwrap_or(&[]);
-    let _ = cfg;
-    reach(&seeds, Effect::Posts, edges, Walk::With).into_iter().map(|e| e.member).collect()
+    for e in edges {
+        if e.from == member && cfg.members.get(&e.to).is_some_and(|m| m.active()) && !out.contains(&e.to) {
+            out.push(e.to.clone());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
