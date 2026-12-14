@@ -1541,7 +1541,8 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 val pollOptionsSnapshot = pollOptions.toList()
                 val pollMultipleSnapshot = pollMultiple
                 val precheck = ChatManage.canSendNow(
-                    chorus.model.value, targetChannelId, senderAccount, listOfNotNull(speakerId),
+                    chorus.model.value, targetChannelId, senderAccount,
+                    ChatManage.precheckAuthors(draftSnapshot, currentPreview?.authors, speakerId),
                     quotedIds = quotingSnapshot.map { it.id }, viewingAs = viewingAs,
                 )
                 if (!precheck.ok) { error = precheck.reason; return }

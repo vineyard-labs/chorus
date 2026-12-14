@@ -91,6 +91,10 @@ object ChatManage {
             ?.let { it.copy(mine = Subsystems.including(model, it.mine)) }
     }
 
+    /** Authors checked before entering async staging: parsed authors for text, explicit speaker for blank sends. */
+    fun precheckAuthors(draft: String, previewAuthors: List<String>?, speakerId: String?): List<String> =
+        if (draft.isNotBlank()) previewAuthors.orEmpty() else listOfNotNull(speakerId)
+
     /**
      * One send-time choke point across composer, async attachment staging, extra thread sends,
      * forwards, share-to, and inline notification replies: fails closed when closed for us, hidden,

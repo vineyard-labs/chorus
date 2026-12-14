@@ -206,4 +206,26 @@ class ChatManageTest {
             disp.close()
         }
     }
+
+    @Test fun precheckAuthorsUsesParsedSigilAuthorsWhenAutoproxyOffAndRequiresExplicitSpeakerForBlankSend() {
+        val m = LineageFixture.model()
+        val perms = ChannelPermissions.snapshot(org.json.JSONObject().put("rows", org.json.JSONObject()
+            .put("space", org.json.JSONObject().put("h", org.json.JSONObject().put("exists", true)
+                .put("fields", org.json.JSONObject().put("kind", "internal").put("owner_account_id", LineageFixture.ME))))))
+        val sp = ChatSpace("h", "internal", "Home")
+        val ch = ChatChannel("ch", "h", "text", "general", null, emptyList())
+        val model = Model(
+            m.members, m.groups, m.membership, emptyList(), m.since, m.switches,
+            spaces = listOf(sp), channels = listOf(ch), channelPermissionState = perms, lineage = m.lineage,
+        )
+        // Autoproxy off (`speakerId = null`) with valid sigil producing previewAuthors = [wren]: precheck passes
+        val sigilAuthors = ChatManage.precheckAuthors("w: hi", listOf(LineageFixture.wren), null)
+        assertTrue(ChatManage.canSendNow(model, "ch", LineageFixture.ME, sigilAuthors).ok)
+        // Blank attachment/checklist send without explicit speaker still fails precheck
+        val blankAuthors = ChatManage.precheckAuthors("   ", listOf(LineageFixture.wren), null)
+        assertFalse(ChatManage.canSendNow(model, "ch", LineageFixture.ME, blankAuthors).ok)
+        // Blank attachment send with explicit speaker passes
+        val explicitBlank = ChatManage.precheckAuthors("", emptyList<String>(), LineageFixture.wren)
+        assertTrue(ChatManage.canSendNow(model, "ch", LineageFixture.ME, explicitBlank).ok)
+    }
 }
