@@ -639,7 +639,11 @@ fn step(st: &mut State, o: &Op, t_held_op: &mut Option<String>) {
     if crate::op::is_purged(&o.payload) {
         return;
     }
+    // an op at a version this core does not know is stored and forwarded, never read (DATA_MODEL
+    // §2): front events ask `Event::from_op`, resolutions their v2 shape, the rest `op::validate`
+    let known = || matches!(crate::op::validate(o), Ok(crate::op::Known::Yes(_)));
     match o.kind.as_str() {
+        "pref.set" | "remap.create" | "remap.reverse" if !known() => {}
         "pref.set" => {
             let p = &o.payload;
             if st.t_held.is_none()

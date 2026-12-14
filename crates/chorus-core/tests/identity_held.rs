@@ -306,3 +306,38 @@ fn late_split_over_pre_cutover_switch_not_retroactively_held() {
     let fresh = held::fold(ACCT, &restored, &held::Evidence::default());
     assert_ne!(fresh.items, ledger.items, "without the evidence a reordered restore decides differently");
 }
+
+// ─── round 2 (Astra r2, Hydrogen r2) ─────────────────────────────────────────
+
+fn holds(n: u64, seq: i64) -> Op {
+    acked(n, seq, "pc", "pref.set", 1, None, json!({"device": "", "key": "identity.holds_on", "value": true}))
+}
+
+fn switch_to(n: u64, seq: i64, device: &str, members: &[&str], at: i64) -> Op {
+    let entries: Vec<Value> = members.iter().map(|m| entry(m)).collect();
+    let payload = json!({"action": "switch", "entries": entries, "effective_at": at});
+    acked(n, seq, device, "front.change", 1, Some(ACCT), payload)
+}
+
+fn split_kit(n: u64, seq: i64, device: &str, seen: i64) -> Op {
+    let payload = json!({"effective_at": 1000, "scope": "partial",
+        "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "recreated", "past": "heirs"}]});
+    let mut o = acked(n, seq, device, "remap.create", 1, Some(&uid(0x100 + n)), payload);
+    o.seen_seq = seen;
+    o
+}
+
+/// Astra r2 L7, Hydrogen r2 L4: an op at a version this core does not know stays opaque to the
+/// ledger, whatever its payload looks like.
+#[test]
+fn a_future_version_is_opaque_to_the_ledger() {
+    let mut on = holds(1, 1);
+    on.v = 2;
+    assert_eq!(held::fold(ACCT, [&on], &held::Evidence::default()).t_held, None, "a v2 pref.set is not the turn-on");
+    let mut split = split_kit(2, 2, "pc", 1);
+    split.v = 2;
+    let ops = vec![holds(1, 1), split, switch_to(3, 3, "phone", &["kit"], 2000)];
+    let ledger = held::fold(ACCT, &ops, &held::Evidence::default());
+    assert_eq!(ledger.t_held, Some(1));
+    assert!(ledger.items.is_empty(), "a v2 remap.create is in no lineage");
+}
