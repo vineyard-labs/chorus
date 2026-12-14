@@ -904,3 +904,55 @@ fn acting_widens_to_all_types() {
     assert!(access::chat(&cfg, c.value(), &chats, "d1", None).visible, "Dual see acts in step 2");
     assert!(access::may_speak(&cfg, c.value(), &chats, "d1", "sol"), "Dual act acts in step 2");
 }
+
+#[test]
+fn starter_templates_match_d540_and_omit_duality() {
+    let acct = "a1";
+    // Four D-540 templates exist; Duality is dropped.
+    for name in ["contains", "dual", "equivalent", "overseer"] {
+        let id = stable_id(acct, &format!("reltype:{name}"));
+        assert_eq!(template(acct, &id), Some(name));
+        let (tid, patches) = template_patches(acct, name).expect("template patches exist");
+        assert_eq!(tid, id);
+        assert!(patches[0]["name"].is_string(), "{name} v1 patch has name");
+        assert_eq!(patches[1]["template"], name, "{name} v2 patch carries template");
+    }
+    assert_eq!(template(acct, &stable_id(acct, "reltype:duality")), None);
+    assert!(template_patches(acct, "duality").is_none());
+
+    // Permanent templates: only contains and dual.
+    assert!(is_permanent_template(acct, &stable_id(acct, "reltype:contains")));
+    assert!(is_permanent_template(acct, &stable_id(acct, "reltype:dual")));
+    assert!(!is_permanent_template(acct, &stable_id(acct, "reltype:equivalent")));
+    assert!(!is_permanent_template(acct, &stable_id(acct, "reltype:overseer")));
+
+    // Exact §5.4 / D-540 defaults (D-265: see_messages never on in any template):
+    let eq = RelType::equivalent(acct);
+    assert!(eq.is_symmetric && !eq.directional && eq.transitive);
+    assert_eq!(eq.priority, 30);
+    assert_eq!(eq.effects.see, Some(Directed::BOTH));
+    assert_eq!(eq.effects.act, Some(Directed::BOTH));
+    assert_eq!(eq.effects.side, Some(Directed::BOTH));
+    assert_eq!(eq.effects.inseparable, Some(true));
+    assert_eq!(eq.effects.one_shown, Some(OneShown::Off));
+    assert_eq!(eq.effects.see_messages, Some(Directed::OFF));
+    assert!(matches!(eq.effects.present, Some(PresentValue::ByPurpose(ref m)) if m.len() == 5));
+
+    let ov = RelType::overseer(acct);
+    assert!(!ov.is_symmetric && ov.directional && !ov.transitive);
+    assert_eq!(ov.priority, 10);
+    assert_eq!(ov.effects.see, Some(Directed::FORWARD));
+    assert_eq!(ov.effects.listed, Some(Directed::FORWARD));
+    assert_eq!(ov.effects.act, Some(Directed::OFF));
+    assert_eq!(ov.effects.inseparable, Some(false));
+    assert_eq!(ov.effects.present, Some(PresentValue::Off));
+    assert_eq!(ov.effects.see_messages, Some(Directed::OFF));
+
+    let dual = RelType::dual(acct);
+    assert_eq!(dual.priority, 25);
+    assert_eq!(dual.effects.see, Some(Directed::BOTH));
+    assert_eq!(dual.effects.act, Some(Directed::BOTH));
+    assert_eq!(dual.effects.inseparable, Some(false));
+    assert_eq!(dual.effects.see_messages, Some(Directed::OFF));
+    assert!(matches!(dual.effects.one_shown, Some(OneShown::In(ref s)) if s.len() == 3));
+}

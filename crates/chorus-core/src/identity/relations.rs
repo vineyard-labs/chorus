@@ -8,32 +8,122 @@ pub enum Acting {
     Display,
 }
 
-/// Account-owned template ids are permanent, including before a type row exists.
+/// The ten effect field keys on `reltype.set` / `relationship.set` (IDENTITY §3.2, D-537).
+pub const EFFECT_KEYS: [&str; 10] =
+    ["see", "act", "side", "shown", "listed", "posts", "see_messages", "inseparable", "one_shown", "present"];
+
+/// Account-owned D-540 starter template ids: Dual, Equivalent, Overseer, Contains (no Duality).
 pub fn template(account: &str, id: &str) -> Option<&'static str> {
     if id == contains_type_id(account) {
         Some("contains")
     } else if id == stable_id(account, "reltype:dual") {
         Some("dual")
+    } else if id == stable_id(account, "reltype:equivalent") {
+        Some("equivalent")
+    } else if id == stable_id(account, "reltype:overseer") {
+        Some("overseer")
     } else {
         None
     }
 }
 
-/// What a device writes the first time it records a dual (§5.4.1): the template's stable id and its
-/// `reltype.set` payloads, each field in the version that knows it. One builder, so web and Android
-/// can't write two different templates.
-pub fn dual_patches(account: &str) -> (String, [Value; 2]) {
-    let ty = RelType::dual(account);
+/// Permanent built-in template ids that live `reltype.delete` cannot delete (§5.4.1, IDENTITY_STEP2 §6.1).
+pub fn is_permanent_template(account: &str, id: &str) -> bool {
+    matches!(template(account, id), Some("contains" | "dual"))
+}
+
+/// Build the `(stable_id, [v1_patch, v2_patch])` pair for one of the four D-540 starter templates
+/// (`"dual"`, `"equivalent"`, `"overseer"`, `"contains"`). One builder so web and Android write
+/// identical templates.
+pub fn template_patches(account: &str, name: &str) -> Option<(String, [Value; 2])> {
+    let (ty, display_name) = match name {
+        "dual" => (RelType::dual(account), "Dual"),
+        "equivalent" => (RelType::equivalent(account), "Equivalent"),
+        "overseer" => (RelType::overseer(account), "Overseer"),
+        "contains" => (RelType::contains_for(account), "Contains"),
+        _ => return None,
+    };
     let mut v2 = serde_json::to_value(&ty).unwrap_or_default();
     if let Some(fields) = v2.as_object_mut() {
         for key in ["id", "deleted", "is_symmetric"] {
             fields.remove(key);
         }
         if let Some(Value::Object(effects)) = fields.remove("effects") {
-            fields.extend(effects);
+            for (k, v) in effects {
+                if !v.is_null() {
+                    fields.insert(k, v);
+                }
+            }
         }
     }
-    (ty.id, [serde_json::json!({"name": "Dual", "is_symmetric": true}), v2])
+    let v1 = serde_json::json!({"name": display_name, "is_symmetric": ty.is_symmetric});
+    Some((ty.id, [v1, v2]))
+}
+
+/// What a device writes the first time it records a dual (§5.4.1): the template's stable id and its
+/// `reltype.set` payloads, each field in the version that knows it. One builder, so web and Android
+/// can't write two different templates.
+pub fn dual_patches(account: &str) -> (String, [Value; 2]) {
+    template_patches(account, "dual").expect("dual is a built-in template")
+}
+
+/// Whether a `relationship.set` payload carries any D-537 `"inherit"` override-reset token
+/// (top-level effect key, directed `{forward, back}`, or `present` purpose / direction).
+pub fn payload_has_inherit(payload: &Value) -> bool {
+    let Some(obj) = payload.as_object() else { return false };
+    let is_inherit = |v: &Value| v.as_str() == Some("inherit");
+    let dir_has_inherit = |v: &Value| {
+        is_inherit(v)
+            || v.as_object()
+                .is_some_and(|m| m.get("forward").is_some_and(is_inherit) || m.get("back").is_some_and(is_inherit))
+    };
+    for key in EFFECT_KEYS {
+        let Some(val) = obj.get(key) else { continue };
+        if is_inherit(val) {
+            return true;
+        }
+        if key == "present" {
+            if val.as_object().is_some_and(|m| m.values().any(dir_has_inherit)) {
+                return true;
+            }
+        } else if key != "inseparable" && key != "one_shown" && dir_has_inherit(val) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Decode one SQLite relationship effect column value back into the JSON wire form that
+/// [`EffectOverrides`] deserializes (D-537): SQL `NULL` / `"inherit"` → `None` (absent = Inherit),
+/// `"null"` → `Some(Value::Null)` (Defer), `"0"`/`"1"` for `inseparable` → `Bool`, JSON object/text
+/// otherwise. Shared by server loaders and rebuild tests.
+pub fn decode_sql_effect_override(key: &str, raw: Option<&str>) -> Option<Value> {
+    let text = raw?;
+    if text == "inherit" {
+        return None;
+    }
+    if text == "null" {
+        return Some(Value::Null);
+    }
+    if key == "inseparable" {
+        return match text {
+            "0" | "false" => Some(Value::Bool(false)),
+            "1" | "true" => Some(Value::Bool(true)),
+            _ => serde_json::from_str(text).ok(),
+        };
+    }
+    if text.starts_with('{') { serde_json::from_str(text).ok() } else { Some(Value::String(text.to_string())) }
+}
+
+/// Decode all ten SQLite relationship effect columns into [`EffectOverrides`] (D-537).
+pub fn decode_sql_effects(columns: &[(&str, Option<&str>)]) -> Result<EffectOverrides, serde_json::Error> {
+    let mut map = serde_json::Map::new();
+    for &(key, raw) in columns {
+        if let Some(val) = decode_sql_effect_override(key, raw) {
+            map.insert(key.to_string(), val);
+        }
+    }
+    serde_json::from_value(Value::Object(map))
 }
 
 pub(super) fn is_contains(id: &str, account: &str) -> bool {
@@ -58,7 +148,6 @@ pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
     let is_type = op.kind == "reltype.set";
     let has = |k: &str| p.get(k).is_some();
     if has("condition")
-        || (!p["see_messages"].is_null() && p["see_messages"] != "off")
         || ["directional", "reciprocal", "transitive", "certain"].iter().any(|k| has(k) && !p[k].is_boolean())
         || (has("priority")
             && (is_type || !p["priority"].is_null())
@@ -71,11 +160,25 @@ pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
     {
         return Err(bad());
     }
-    let effects: Effects = serde_json::from_value(p.clone()).map_err(|_| bad())?;
-    if let Some(PresentValue::ByPurpose(map)) = &effects.present
-        && map.keys().any(|k| !matches!(k.as_str(), "authorship" | "mentions" | "reading" | "chat_alerts" | "access"))
-    {
-        return Err(bad());
+    if is_type {
+        // D-537: "inherit" is refused on reltype.set; Effects parser rejects it and any unknown keys.
+        let effects: Effects = serde_json::from_value(p.clone()).map_err(|_| bad())?;
+        if let Some(PresentValue::ByPurpose(map)) = &effects.present
+            && map.keys().any(|k| !expand::PURPOSES.contains(&k.as_str()))
+        {
+            return Err(bad());
+        }
+    } else {
+        // D-537: "inherit" requires relationship.set v3; refused on v2.
+        if op.v < 3 && payload_has_inherit(p) {
+            return Err(bad());
+        }
+        let overrides: EffectOverrides = serde_json::from_value(p.clone()).map_err(|_| bad())?;
+        if let Override::Set(PresentOverride::ByPurpose(map)) = &overrides.present
+            && map.keys().any(|k| !expand::PURPOSES.contains(&k.as_str()))
+        {
+            return Err(bad());
+        }
     }
     if p["one_shown"].is_object() && !p["one_shown"]["scopes"].is_array() {
         return Err(bad());

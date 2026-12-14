@@ -447,6 +447,20 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
             vals.insert("exclusive".into(), if *all { Value::from("all") } else { Value::Null });
         }
     }
+    if table == "relationship" {
+        // D-537: preserve the four-state distinction across SQLite storage and rebuilds.
+        // Absent or `"inherit"` stores SQL NULL (`clocks` retains the winning HLC);
+        // explicit JSON `null` (defer) stores TEXT `"null"` so it never collapses to inherit.
+        for key in chorus_core::identity::EFFECT_KEYS {
+            if let Some(v) = vals.get_mut(key) {
+                match v {
+                    Value::Null => *v = Value::String("null".into()),
+                    Value::String(s) if s == "inherit" => *v = Value::Null,
+                    _ => {}
+                }
+            }
+        }
+    }
     if table == "custom_emoji" {
         vals.insert("created_by".into(), Value::from(first.and_then(|f| f.account_id.clone())));
     }
@@ -3275,5 +3289,348 @@ mod tests {
         recover_set_aside(&db_path).unwrap();
         assert!(!aside.exists(), "aside was archived");
         assert_eq!(archived_set_aside_copies(&db_path).len(), 1);
+    }
+
+    #[test]
+    fn sparse_override_roundtrip_override_inherit_type_edit_after_rebuild() {
+        use chorus_core::hlc::Hlc;
+        use chorus_core::identity::{
+            self, Directed, DirectedOverride, EffectOverrides, Effects, Moment, OneShown, Override, PresentOverride,
+            PresentValue, ShowScope,
+        };
+        use chorus_core::op::Op;
+        use chorus_core::time::TimeSource;
+        use serde_json::json;
+
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let id = |n: u8| chorus_core::id::new_id(1_790_000_000_000, [n; 10]);
+        let acct = id(1);
+        let scope = format!("account:{acct}");
+        conn.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'sparse', 0)", [&acct])
+            .unwrap();
+        crate::access::scope::grant(&conn, &acct, &scope).unwrap();
+
+        let mut seq = 1i64;
+        let mut ops: Vec<Op> = Vec::new();
+        let mut push = |c: &Connection, kind: &str, v: u32, entity: &str, payload: Value| {
+            let ms = 1_790_000_000_000 + seq * 1000;
+            let op = Op {
+                id: chorus_core::id::new_id(ms as u64, [seq as u8; 10]),
+                seq: Some(seq),
+                hlc: Hlc::new(ms as u64, 0, 1),
+                device_at: ms,
+                tz_offset_min: 0,
+                mono: None,
+                boot_id: None,
+                time_source: TimeSource::Auto,
+                seen_seq: 0,
+                device_id: Some("dev1".into()),
+                account_id: Some(acct.clone()),
+                member_id: None,
+                scope: scope.clone(),
+                kind: kind.into(),
+                v,
+                entity_id: Some(entity.into()),
+                payload,
+                occurred_at: Some(ms),
+                received_at: Some(ms),
+            };
+            assert!(
+                matches!(chorus_core::op::validate_new(&op), Ok(chorus_core::op::Known::Yes(_))),
+                "op must validate_new cleanly: {op:?} -> {:?}",
+                chorus_core::op::validate_new(&op)
+            );
+            seq += 1;
+            crate::oplog::insert(c, &op, false, false).unwrap();
+            after_insert(c, &op).unwrap();
+            ops.push(op);
+        };
+
+        let m: Vec<String> = (10..18).map(id).collect();
+        for (i, mid) in m.iter().enumerate() {
+            push(&conn, "member.create", 1, mid, json!({"name": format!("m{}", i + 1)}));
+        }
+
+        // High-priority type T (priority 20) and low-priority type T_low (priority 10).
+        let ty_hi = id(20);
+        let ty_lo = id(21);
+        push(&conn, "reltype.set", 1, &ty_hi, json!({"name": "High", "is_symmetric": false}));
+        push(
+            &conn,
+            "reltype.set",
+            2,
+            &ty_hi,
+            json!({
+                "directional": true,
+                "priority": 20,
+                "see": "back",
+                "act": "both",
+                "inseparable": true,
+                "one_shown": {"scopes": ["lists"]},
+                "present": {"mentions": "both", "reading": "both"}
+            }),
+        );
+        push(&conn, "reltype.set", 1, &ty_lo, json!({"name": "Low", "is_symmetric": false}));
+        push(
+            &conn,
+            "reltype.set",
+            2,
+            &ty_lo,
+            json!({
+                "directional": true,
+                "priority": 10,
+                "see": "forward",
+                "inseparable": true
+            }),
+        );
+
+        let ends_pair = |a: &str, b: &str| {
+            json!([
+                {"role": "from", "kind": "member", "id": a},
+                {"role": "to", "kind": "member", "id": b}
+            ])
+        };
+
+        let r_untouched = id(30);
+        let r_defer = id(31);
+        let r_defer_lo = id(32);
+        let r_veto = id(33);
+        let r_veto_lo = id(34);
+        let r_reset = id(35);
+
+        // 1. Untouched row: inherits everything from ty_hi.
+        push(
+            &conn,
+            "relationship.set",
+            2,
+            &r_untouched,
+            json!({"form": "v2", "type_id": ty_hi, "ends": ends_pair(&m[0], &m[1])}),
+        );
+        // 2. Defer row: explicit JSON null defers to lower-priority ty_lo.
+        push(
+            &conn,
+            "relationship.set",
+            2,
+            &r_defer,
+            json!({
+                "form": "v2",
+                "type_id": ty_hi,
+                "ends": ends_pair(&m[2], &m[3]),
+                "see": null,
+                "inseparable": null,
+                "one_shown": null,
+                "present": {"mentions": null}
+            }),
+        );
+        push(
+            &conn,
+            "relationship.set",
+            2,
+            &r_defer_lo,
+            json!({"form": "v2", "type_id": ty_lo, "ends": ends_pair(&m[2], &m[3])}),
+        );
+        // 3. Veto row: explicit "off" / false vetoes ty_lo.
+        push(
+            &conn,
+            "relationship.set",
+            2,
+            &r_veto,
+            json!({
+                "form": "v2",
+                "type_id": ty_hi,
+                "ends": ends_pair(&m[4], &m[5]),
+                "see": "off",
+                "inseparable": false,
+                "one_shown": "off",
+                "present": "off"
+            }),
+        );
+        push(
+            &conn,
+            "relationship.set",
+            2,
+            &r_veto_lo,
+            json!({"form": "v2", "type_id": ty_lo, "ends": ends_pair(&m[4], &m[5])}),
+        );
+        // 4. Reset row: override with v2/v3, then reset back to "inherit" via v3.
+        push(
+            &conn,
+            "relationship.set",
+            3,
+            &r_reset,
+            json!({
+                "form": "v2",
+                "type_id": ty_hi,
+                "ends": ends_pair(&m[6], &m[7]),
+                "see": "off",
+                "act": {"forward": false, "back": "inherit"},
+                "inseparable": false,
+                "present": {"mentions": "off"}
+            }),
+        );
+        push(
+            &conn,
+            "relationship.set",
+            3,
+            &r_reset,
+            json!({
+                "form": "v2",
+                "see": "inherit",
+                "act": {"forward": "inherit", "back": "inherit"},
+                "inseparable": "inherit",
+                "present": {"mentions": "inherit"}
+            }),
+        );
+
+        // Edit the type AFTER the rows were written and reset.
+        push(
+            &conn,
+            "reltype.set",
+            2,
+            &ty_hi,
+            json!({
+                "see": "both",
+                "see_messages": "both",
+                "inseparable": true,
+                "one_shown": {"scopes": ["lists", "fronts"]},
+                "present": {"mentions": "both", "reading": "forward"}
+            }),
+        );
+
+        // Rebuild SQLite projections from the op log.
+        rebuild(&mut conn).unwrap();
+
+        let read_raw = |row_id: &str| -> (Vec<(String, Option<String>)>, String) {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present, clocks \
+                     FROM relationship WHERE id = ?1",
+                )
+                .unwrap();
+            stmt.query_row([row_id], |r| {
+                let mut cols = Vec::new();
+                for (idx, k) in identity::EFFECT_KEYS.iter().enumerate() {
+                    let val = match r.get_ref(idx)? {
+                        rusqlite::types::ValueRef::Null => None,
+                        rusqlite::types::ValueRef::Integer(n) => Some(n.to_string()),
+                        rusqlite::types::ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+                        other => panic!("unexpected sql type {other:?}"),
+                    };
+                    cols.push(((*k).to_string(), val));
+                }
+                let clocks: String = r.get(10)?;
+                Ok((cols, clocks))
+            })
+            .unwrap()
+        };
+
+        let col = |cols: &[(String, Option<String>)], k: &str| cols.iter().find(|(n, _)| n == k).unwrap().1.clone();
+
+        // Verify SQLite preserves the four-state distinction verbatim after rebuild.
+        let (untouched_cols, _) = read_raw(&r_untouched);
+        assert_eq!(col(&untouched_cols, "see"), None);
+        assert_eq!(col(&untouched_cols, "inseparable"), None);
+
+        let (reset_cols, reset_clocks) = read_raw(&r_reset);
+        assert_eq!(col(&reset_cols, "see"), None, "reset to inherit stores SQL NULL");
+        assert_eq!(col(&reset_cols, "inseparable"), None, "reset to inherit stores SQL NULL");
+        assert!(reset_clocks.contains("\"see\""), "clocks retains winning inherit HLC: {reset_clocks}");
+        assert!(reset_clocks.contains("\"inseparable\""), "clocks retains winning inherit HLC: {reset_clocks}");
+
+        let (defer_cols, _) = read_raw(&r_defer);
+        assert_eq!(col(&defer_cols, "see").as_deref(), Some("null"), "explicit null stored as TEXT 'null'");
+        assert_eq!(col(&defer_cols, "inseparable").as_deref(), Some("null"));
+        assert_eq!(col(&defer_cols, "one_shown").as_deref(), Some("null"));
+
+        let (veto_cols, _) = read_raw(&r_veto);
+        assert_eq!(col(&veto_cols, "see").as_deref(), Some("off"));
+        assert_eq!(col(&veto_cols, "inseparable").as_deref(), Some("0"));
+        assert_eq!(col(&veto_cols, "one_shown").as_deref(), Some("off"));
+        assert_eq!(col(&veto_cols, "present").as_deref(), Some("off"));
+
+        // Decode from SQLite via shared core helper and compare against merged edited type.
+        let edited_ty = Effects {
+            see: Some(Directed::BOTH),
+            act: Some(Directed::BOTH),
+            see_messages: Some(Directed::BOTH),
+            inseparable: Some(true),
+            one_shown: Some(OneShown::In(vec![ShowScope::Lists, ShowScope::Fronts])),
+            present: Some(PresentValue::ByPurpose(chorus_core::sort::map([
+                ("mentions".into(), Directed::BOTH),
+                ("reading".into(), Directed::FORWARD),
+            ]))),
+            ..Default::default()
+        };
+
+        let decode = |cols: &[(String, Option<String>)]| -> EffectOverrides {
+            let pairs: Vec<(&str, Option<&str>)> = cols.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
+            identity::decode_sql_effects(&pairs).unwrap()
+        };
+
+        let ov_untouched = decode(&untouched_cols);
+        let ov_reset = decode(&reset_cols);
+        let ov_defer = decode(&defer_cols);
+        let ov_veto = decode(&veto_cols);
+
+        assert_eq!(ov_untouched.merged_over(&edited_ty), edited_ty);
+        assert_eq!(ov_reset.merged_over(&edited_ty), edited_ty, "reset row follows edited type");
+        assert_eq!(ov_defer.see, Override::Defer);
+        assert_eq!(ov_defer.inseparable, Override::Defer);
+        assert_eq!(ov_defer.one_shown, Override::Defer);
+        let defer_merged = ov_defer.merged_over(&edited_ty);
+        assert_eq!(defer_merged.see, None, "defer drops type's see");
+        assert_eq!(defer_merged.inseparable, None, "defer drops type's inseparable");
+        assert_eq!(defer_merged.one_shown, None, "defer drops type's one_shown");
+        assert_eq!(
+            defer_merged.present,
+            Some(PresentValue::ByPurpose(chorus_core::sort::map([("reading".into(), Directed::FORWARD)]))),
+            "defer drops only mentions, keeps reading from type"
+        );
+        assert_eq!(ov_veto.see, Override::Set(DirectedOverride::OFF));
+        assert_eq!(ov_veto.inseparable, Override::Set(false));
+        assert_eq!(ov_veto.present, Override::Set(PresentOverride::Off));
+        let veto_merged = ov_veto.merged_over(&edited_ty);
+        assert_eq!(veto_merged.see, Some(Directed::OFF));
+        assert_eq!(veto_merged.inseparable, Some(false));
+        assert_eq!(veto_merged.present, Some(PresentValue::Off));
+
+        // Also verify full core model::project -> device_config -> resolve matches!
+        let proj = chorus_core::model::project(ops.iter());
+        let cfg = identity::device_config(&proj.canonical(), &acct);
+        let mut body = chorus_core::front_system::Front::new(acct.clone(), "Body".into());
+        body.authorship_layers = None;
+        body.notification_layers = None;
+        body.set_presence(
+            [&m[0], &m[2], &m[4], &m[6]]
+                .into_iter()
+                .map(|mid| chorus_core::front_system::Presence {
+                    subject_type: chorus_core::front::SubjectType::Member,
+                    subject_id: mid.clone(),
+                    layer_id: "front".into(),
+                    is_primary: false,
+                })
+                .collect(),
+        );
+        let system = chorus_core::front_system::System {
+            layers: chorus_core::map::Map::new(),
+            fronts: chorus_core::sort::map([(acct.clone(), body)]),
+        };
+        let resolved = system.resolve();
+        let presence = chorus_core::front_projection::Current { system, resolved };
+        let out = identity::resolve(&cfg, &Moment { at: 100, presence: &presence, reader: None });
+        let counted = out.counted.value();
+        // m0->m1 (untouched) and m6->m7 (reset): edited ty_hi has inseparable=true -> in same inseparable class!
+        assert!(counted.inseparable.get(&m[0]).is_some_and(|s| s.contains(&m[1])), "untouched inherits edited ty_hi");
+        assert!(counted.inseparable.get(&m[6]).is_some_and(|s| s.contains(&m[7])), "reset row inherits edited ty_hi");
+        // m2->m3 (defer): defers to ty_lo which has inseparable=true -> in same inseparable class!
+        assert!(counted.inseparable.get(&m[2]).is_some_and(|s| s.contains(&m[3])), "defer falls through to ty_lo");
+        // m4->m5 (veto): explicit inseparable=false vetoes ty_lo -> NOT in inseparable class!
+        assert!(!counted.inseparable.contains_key(&m[4]), "veto blocks lower-priority ty_lo");
+        // Also verify `see` edges: m2->m3 deferred to ty_lo (`see: forward`), m4->m5 vetoed (`see: off`).
+        let see_edges = counted.edges.get(&identity::Effect::See).map(Vec::as_slice).unwrap_or(&[]);
+        assert!(see_edges.iter().any(|e| e.from == m[2] && e.to == m[3]), "defer gets ty_lo see: forward");
+        assert!(!see_edges.iter().any(|e| e.from == m[3] && e.to == m[2]), "defer ignored ty_hi see: both");
+        assert!(!see_edges.iter().any(|e| e.from == m[4] || e.to == m[4]), "veto blocks ty_lo see");
     }
 }
