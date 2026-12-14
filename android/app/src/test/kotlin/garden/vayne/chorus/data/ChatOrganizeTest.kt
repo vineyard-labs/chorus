@@ -113,4 +113,60 @@ class ChatOrganizeTest {
         assertEquals(listOf("general", "club", "x"), pinned.map { (it as? ChatOrganize.SpaceEntry<*>)?.spaceId ?: (it as R).id })
         assertTrue((pinned[1] as ChatOrganize.SpaceEntry<*>).pinned)
     }
+
+    @Test fun shownResolvesCurrentLineageForKeptDmsEndedChatsAndSwaps() {
+        val m = LineageFixture.model(LineageFixture.Remap(
+            LineageFixture.Change(listOf(LineageFixture.wren), listOf(LineageFixture.ember), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.ash), emptyList(), "ended"),
+            LineageFixture.Change(listOf(LineageFixture.kit), listOf(LineageFixture.moss), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.moss), listOf(LineageFixture.kit), "replaced"),
+        ))
+        val dmSpace = ChatSpace("dm", "dm", "Robin")
+        val keptWren = channel("keptWren", "member_dm", listOf(LineageFixture.wren), "dm")
+        val keptAsh = channel("keptAsh", "member_dm", listOf(LineageFixture.ash), "dm")
+        val internalAsh = channel("intAsh", "member_dm", listOf(LineageFixture.ash), "home")
+        val swapKit = channel("swapKit", "member_dm", listOf(LineageFixture.kit), "dm")
+        fun modelWith(frontId: String, hidePrivate: Boolean = true) = Model(
+            m.members, m.groups, m.membership, front(frontId), m.since, m.switches,
+            spaces = listOf(home, dmSpace),
+            channels = listOf(keptWren, keptAsh, internalAsh, swapKit),
+            accountPrefs = AccountPrefs(hidePrivate = hidePrivate),
+            lineage = m.lineage,
+        )
+        assertTrue(ChatOrganize.shown(modelWith(LineageFixture.ember))(keptWren.id))
+        assertTrue(ChatOrganize.shown(modelWith(LineageFixture.wren))(keptWren.id))
+        assertFalse(ChatOrganize.shown(modelWith(LineageFixture.ember, hidePrivate = false), viewingAs = LineageFixture.ash)(keptAsh.id))
+        assertFalse(ChatOrganize.shown(modelWith(LineageFixture.ember, hidePrivate = false), viewingAs = LineageFixture.ash)(internalAsh.id))
+        assertTrue(ChatOrganize.shown(modelWith(LineageFixture.kit))(swapKit.id))
+        assertFalse(ChatOrganize.shown(modelWith(LineageFixture.moss))(swapKit.id))
+
+        // Astra H1: Read as compares selected live ID directly without mapping twice on swapped internal chats
+        val intKit = channel("intKit", "member_dm", listOf(LineageFixture.kit), "home")
+        val intMoss = channel("intMoss", "member_dm", listOf(LineageFixture.moss), "home")
+        val swapModel = Model(
+            m.members, m.groups, m.membership, front(LineageFixture.ember), m.since, m.switches,
+            spaces = listOf(home, dmSpace),
+            channels = listOf(intKit, intMoss),
+            accountPrefs = AccountPrefs(hidePrivate = true),
+            lineage = m.lineage,
+        )
+        assertTrue(ChatOrganize.shown(swapModel, viewingAs = LineageFixture.moss)(intKit.id))
+        assertFalse(ChatOrganize.shown(swapModel, viewingAs = LineageFixture.kit)(intKit.id))
+        assertTrue(ChatOrganize.shown(swapModel, viewingAs = LineageFixture.kit)(intMoss.id))
+        assertFalse(ChatOrganize.shown(swapModel, viewingAs = LineageFixture.moss)(intMoss.id))
+    }
+
+    @Test fun privateVisibleSkipsExpansionWhenHidePrivateOffWithoutLineageAndExpandsOncePerRowOtherwise() {
+        val ch = channel("c1", "member_dm", listOf("kai"), "home")
+        var calls = 0
+        val counted: (List<String>) -> List<String> = { ids -> calls++; ids }
+        val rows = List(100) { ch }
+
+        for (r in rows) ChatOrganize.privateVisible(r, home, front("moss"), null, false, inside = counted, lineage = null)
+        assertEquals(0, calls)
+
+        calls = 0
+        for (r in rows) ChatOrganize.privateVisible(r, home, front("moss"), null, true, inside = counted, lineage = null)
+        assertEquals(100, calls)
+    }
 }

@@ -29,11 +29,15 @@ data class Byline(val ids: List<String>, val seps: List<String>, val recorded: L
  */
 class Lineage private constructor(private val rows: String, val me: String, val at: Long, changes: List<Change>,
     private val ask: (String, String, Long, String) -> String) {
+    /** Serialized projected remap tables for core entry points that read lineage alongside another rule. */
+    internal val rawRows: String get() = rows
     /** One change of a remap that is not reversed. */
     data class Change(val remap: String, val entry: String, val mode: String, val from: List<String>, val to: List<String>,
         val effectiveAt: Long, val untilAt: Long?)
     /** One recorded id; unchanged when their lineage ended, and the record stays as it was. */
     data class Read(val ids: List<String>, val changed: Boolean, val late: Boolean)
+    /** §4.5: all kept members in a private chat ended with no live heirs, plus the ending remap id. */
+    data class ClosedChat(val memberIds: List<String>, val remapId: String?)
     /** A member's stretch of time; [group] tells apart fronts and layers that run side by side. */
     data class Stretch(val type: String, val id: String, val start: Long, val end: Long?, val group: String)
     private class Heirs(val ids: List<String>, val moved: Boolean, val why: List<Pair<String, String>>)
@@ -166,6 +170,19 @@ class Lineage private constructor(private val rows: String, val me: String, val 
     /** §4.2 `Current`: who [id] is now; nobody when their lineage ended. */
     fun current(id: String): List<String> = today[id]?.ids ?: listOf(id)
 
+    /** §4.2 `Current` over a list, preserving first-seen order without duplicates. */
+    fun currentIds(ids: Iterable<String>): List<String> = ids.flatMap(::current).distinct()
+
+    /** Remap id that ended [id]'s lineage when no current heir remains (`closed_for_us` notice link). */
+    fun endedBy(id: String): String? = today[id]?.takeIf { it.ids.isEmpty() }?.why?.lastOrNull()?.first
+
+    /** §4.5: when all of our kept members in a chat ended with no live heirs, return them and the ending remap id. */
+    fun closedFor(mine: List<String>): ClosedChat? {
+        val uniq = mine.distinct()
+        if (uniq.isEmpty() || uniq.any { current(it).isNotEmpty() }) return null
+        return ClosedChat(uniq, uniq.firstNotNullOfOrNull(::endedBy))
+    }
+
     /** The change that last moved [id] on, when it is in force. */
     private fun last(id: String): Change? = today[id]?.why?.lastOrNull()?.let(byEntry::get)
 
@@ -185,6 +202,30 @@ class Lineage private constructor(private val rows: String, val me: String, val 
 
     companion object {
         private val MOVED_ON = setOf("recreated", "replaced")
+
+        /** §4.5 closure wording: `"<name> is no longer present"` or `"<A> and <B> are no longer present"`. */
+        fun closedLine(memberIds: List<String>, name: (String) -> String): String =
+            "${andNames(memberIds.map(name))} ${if (memberIds.size == 1) "is" else "are"} no longer present"
+
+        fun closedFor(lineage: Lineage?, mine: List<String>): ClosedChat? = lineage?.closedFor(mine)
+
+        /** Expand member entries in a front/presence pool through `Current` lineage, OR-ing `isPrimary`. */
+        fun resolveEntries(lineage: Lineage?, entries: List<Entry>): List<Entry> {
+            if (lineage == null) return entries
+            val byKey = LinkedHashMap<String, Entry>()
+            for (e in entries) {
+                if (e.subjectType != "member") {
+                    byKey["${e.subjectType}:${e.subjectId}"] = e
+                    continue
+                }
+                for (id in lineage.current(e.subjectId)) {
+                    val prev = byKey["member:$id"]
+                    byKey["member:$id"] = if (prev != null) prev.copy(isPrimary = prev.isPrimary || e.isPrimary)
+                    else e.copy(subjectId = id)
+                }
+            }
+            return byKey.values.toList()
+        }
 
         /** Puts the remap rows as they stand beside [into]'s, for a caller that hands them to core with
          * others ([Duals]): no other file names them (access_choke_point.rs). */

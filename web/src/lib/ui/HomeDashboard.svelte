@@ -10,6 +10,7 @@
   import { chatPrefs, chatTime, discColor, groupsInto, previewOf, privateVisible, stillArchived } from '../chat-list';
   import { chatMembers } from '../subsystems';
   import { bodyAuthors, bodyPresence, frontLayers, frontView } from '../front-view';
+  import { activeViewers, memberVisible } from '../hidden';
   import { dualsOf } from '../duals';
   import { doSwitch, doFrontSwitch, type Level } from '../front.svelte';
   import * as fd from '../fronting-display';
@@ -116,15 +117,16 @@
     const prefs = projection.rows.pref ?? {};
     const organize = chatPrefs(prefs, accountId);
     const switched = bodyPresence(projection, accountId);
-    const inside = chatMembers(projection, accountId);
+    const active = activeViewers(switched, lineage);
+    const inside = chatMembers(projection, accountId, lineage);
     const mine = new Set(members(projection).map((m) => m.id));
     const ss = spaces(projection);
     const names = new Map(members(projection).map((m) => [m.id, m.display_name ?? m.name]));
     const out: Chat[] = [];
     for (const c of all) {
       const space = ss.find((s) => s.id === c.space_id);
-      if (!privateVisible(c, space, switched, null, organize.hidePrivate, (m) => mine.has(m), switched, inside)) continue;
-      const latest = latestMessage(projection, c.id);
+      if (!privateVisible(c, space, switched, null, organize.hidePrivate, (m) => mine.has(m), switched, inside, lineage)) continue;
+      const latest = latestMessage(projection, c.id, (m) => memberVisible(m, space?.kind, active, null, lineage, (id) => mine.has(id)));
       const cleared = organize.hidden.get(c.id);
       if (cleared !== undefined && (latest?.occurred_at ?? 0) <= cleared) continue;
       const siblings = all.filter((o) => o.space_id === c.space_id).length;

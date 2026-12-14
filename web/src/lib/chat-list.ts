@@ -161,8 +161,17 @@ export function isPrivate(channel: { kind: string; member_ids?: string[]; invali
 }
 
 type FrontEntry = { subject_type: string; subject_id: string; level: string };
-const hereIn = (front: FrontEntry[], members: string[]) =>
-  front.some((e) => e.subject_type === 'member' && (e.level === 'front' || e.level === 'cocon') && members.includes(e.subject_id));
+const hereIn = (front: FrontEntry[], target: Set<string>, lineage: Lineage | null): boolean => {
+  for (const e of front) {
+    if (e.subject_type !== 'member' || (e.level !== 'front' && e.level !== 'cocon')) continue;
+    if (!lineage) {
+      if (target.has(e.subject_id)) return true;
+    } else {
+      for (const id of lineage.current(e.subject_id)) if (target.has(id)) return true;
+    }
+  }
+  return false;
+};
 
 /** Both rules go by the front exactly as switched (D-102, D-155): `switched`, which is `front`
  * unless a caller passes both (they are the same; the parameter stays for callers that still do).
@@ -179,14 +188,25 @@ export function privateVisible(
   own?: (memberId: string) => boolean,
   switched: FrontEntry[] = front,
   inside: (ids: string[]) => string[] = ids => ids,
+  lineage: Lineage | null = null,
 ): boolean {
   if (channel.invalid_membership) return false;
   const mine = own && privateSides(channel, space, own)?.mine;
-  if (mine?.length) return hereIn(switched, inside(mine));
-  if (!hidePrivate || !isPrivate(channel, space)) return true;
-  const members = inside(channel.member_ids ?? []);
+  if (mine?.length) {
+    const live = inside(mine);
+    return live.length > 0 && hereIn(switched, new Set(live), lineage);
+  }
+  const priv = isPrivate(channel, space);
+  if (!priv) return true;
+  const rawMembers = channel.member_ids ?? [];
+  if (!hidePrivate) {
+    return !lineage || !rawMembers.length || inside(rawMembers).length > 0;
+  }
+  const members = inside(rawMembers);
+  if (rawMembers.length && !members.length) return false;
+  // Selected Read as identity is already a live member id (core identity/access.rs:563 compares directly).
   if (viewingAs && members.includes(viewingAs)) return true;
-  return hereIn(switched, members);
+  return hereIn(switched, new Set(members), lineage);
 }
 
 // ─── the reply jump trail (D-112; Android's ChatJump.kt) ──────────────────────────────────────────

@@ -1,4 +1,5 @@
 import { core, type SpeakerContext } from './core';
+import type { Lineage } from './lineage';
 import type { Projection } from './sync/client';
 
 /** A channel's selected front (D-080/D-085) is a private account pref, separate from the
@@ -22,12 +23,26 @@ export function channelFrontChoices(p: Projection, account: string): { id: strin
     .sort((a, b) => (a.id === account ? -1 : b.id === account ? 1 : a.name.localeCompare(b.name)));
 }
 
-/** Default speaker through the core rule: a configured account uses the channel front's
- * authorship layers; an unconfigured one keeps the legacy fronting list. */
-export function channelSpeaker(p: Projection, account: string, channel: string, context: SpeakerContext): string[] {
+/** Default speaker through the one core rule (`default_speaker_for_front_with_lineage`): configured
+ * accounts apply the channel front's authorship pool; lineage & `members`-mode choices resolve in core. */
+export function channelSpeaker(
+  p: Projection,
+  account: string,
+  channel: string,
+  context: SpeakerContext,
+  lineage: Lineage | null = null,
+  choices: readonly string[] | null = null,
+): string[] {
   const named = p.front_systems?.[account];
-  if (!named) return core.defaultSpeaker(context);
-  return core.defaultSpeakerForFront(context, named.system, account, channelFrontId(p, account, channel));
+  return core.defaultSpeakerForFrontWithLineage(
+    context,
+    named?.system ?? null,
+    named ? account : '',
+    named ? channelFrontId(p, account, channel) : '',
+    lineage ? lineage.rawRowsJson : '',
+    choices,
+    lineage ? lineage.at : 0,
+  );
 }
 
 /** Who a read marks: the account plus, with per-member tracking, the channel front's `reading`

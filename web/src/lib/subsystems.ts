@@ -4,6 +4,7 @@
 // as fronting with it. Mirrors android/.../data/Subsystems.kt; reads and authorship keep the front
 // exactly as switched.
 import { groups, members, membership } from './data';
+import type { Lineage } from './lineage';
 import type { Projection } from './sync/client';
 
 const KEY = 'member_subsystem:';
@@ -25,25 +26,40 @@ export function memberSubsystems(p: Projection, accountId: string): Map<string, 
 /** The one answer to "who is directly inside this member" (D-092, D-443), bound once per projection:
  * the active members of the live subsystem group the member is linked to, never the member
  * themselves. Every caller (fronts, chats, profiles, the Members screens) asks here. */
-export function subsystemParts(p: Projection, accountId: string): (memberId: string) => string[] {
+export function subsystemParts(p: Projection, accountId: string, lineage: Lineage | null = null): (memberId: string) => string[] {
   const links = memberSubsystems(p, accountId);
   const subsystems = new Set(groups(p).filter((g) => g.kind === 'subsystem').map((g) => g.id));
   const active = new Set(members(p).filter((m) => !m.deleted && !m.archived).map((m) => m.id));
   const inGroup = membership(p);
-  return (memberId) => {
-    const g = links.get(memberId);
-    if (!g || !subsystems.has(g)) return [];
-    return [...(inGroup.get(g) ?? [])].filter((id) => id !== memberId && active.has(id));
-  };
+  if (!lineage) {
+    return (memberId) => {
+      const g = links.get(memberId);
+      if (!g || !subsystems.has(g)) return [];
+      return [...(inGroup.get(g) ?? [])].filter((id) => id !== memberId && active.has(id));
+    };
+  }
+  const byContainer = new Map<string, Set<string>>();
+  for (const [container, g] of links) {
+    if (!subsystems.has(g)) continue;
+    const rawParts = [...(inGroup.get(g) ?? [])].filter((id) => id !== container);
+    const liveParts = lineage.currentIds(rawParts).filter((id) => active.has(id));
+    for (const c of lineage.current(container)) {
+      if (!active.has(c)) continue;
+      let bag = byContainer.get(c);
+      if (!bag) byContainer.set(c, (bag = new Set()));
+      for (const part of liveParts) if (part !== c) bag.add(part);
+    }
+  }
+  return (memberId) => [...(byContainer.get(memberId) ?? [])];
 }
 
 export interface Entry { subject_type: string; subject_id: string; level: string; is_primary: boolean }
 
 /** [entries] plus everyone inside a fronting subsystem, recursively, at its layer and never primary;
  * an explicit entry wins. `via` names the subsystem that brought each added member in. */
-export function expandFront<T extends Entry>(p: Projection, accountId: string, entries: T[]): { entries: Entry[]; via: Map<string, string> } {
+export function expandFront<T extends Entry>(p: Projection, accountId: string, entries: T[], lineage: Lineage | null = null): { entries: Entry[]; via: Map<string, string> } {
   const links = memberSubsystems(p, accountId);
-  const parts = subsystemParts(p, accountId);
+  const parts = subsystemParts(p, accountId, lineage);
   const subsystems = new Map(groups(p).filter((g) => g.kind === 'subsystem').map((g) => [g.id, g]));
   const inGroup = membership(p);
   const people = new Map(members(p).filter((m) => !m.deleted && !m.archived).map((m) => [m.id, m]));
@@ -113,10 +129,10 @@ export function profilePostAuthors(p: Projection, accountId: string, memberId: s
 
 /** D-110 chat membership, bound once per projection. Follow member links downward only;
  * ordinary nested groups do not include people unless their member is explicitly inside. */
-export function chatMembers(p: Projection, accountId: string): (ids: string[]) => string[] {
-  const parts = subsystemParts(p, accountId);
+export function chatMembers(p: Projection, accountId: string, lineage: Lineage | null = null): (ids: string[]) => string[] {
+  const parts = subsystemParts(p, accountId, lineage);
   return ids => {
-    const out = new Set(ids);
+    const out = new Set(lineage ? lineage.currentIds(ids) : ids);
     for (const id of out) for (const part of parts(id)) out.add(part);
     return [...out];
   };

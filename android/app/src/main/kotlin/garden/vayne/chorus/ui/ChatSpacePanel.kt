@@ -109,14 +109,16 @@ internal fun ChatSpacePanel(chorus: Chorus, model: Model, space: ChatSpace, chan
             if (sides != null) Row(Modifier.fillMaxWidth().background(p.surface2, RoundedCornerShape(12.dp)).padding(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ChatIcon(R.drawable.ic_lock, tint = p.ink2)
-                Text("Private · " + (sides.mine.ifEmpty { sides.theirs }).joinToString(" & ", transform = ::nameOf), color = p.ink2, fontSize = 13.sp)
+                val mineLive = model.lineage?.currentIds(sides.mine) ?: sides.mine
+                Text("Private · " + (mineLive.ifEmpty { sides.theirs }).joinToString(" & ", transform = ::nameOf), color = p.ink2, fontSize = 13.sp)
             }
             val shown = remember(model) { ChatOrganize.shown(model) }
             val privates = model.channels.filter { it.spaceId == space.id && it.kind == "member_dm" && shown(it.id) }
             if (privates.isNotEmpty()) Text("Private chats", color = p.accent, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
             for (c in privates) {
                 val s = ChatManage.sides(c, space, own)
-                PanelLink(R.drawable.ic_lock, if (s?.mine?.isNotEmpty() == true) "As ${s.mine.joinToString(" & ", transform = ::nameOf)}"
+                val mineLive = s?.mine?.let { model.lineage?.currentIds(it) ?: it }
+                PanelLink(R.drawable.ic_lock, if (!mineLive.isNullOrEmpty()) "As ${mineLive.joinToString(" & ", transform = ::nameOf)}"
                     else "With ${s?.theirs?.joinToString(" & ", transform = ::nameOf) ?: c.name}") { onOpenChannel(c.id) }
             }
             val writers = ChatCompose.members(model, me)

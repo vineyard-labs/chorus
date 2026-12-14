@@ -474,6 +474,21 @@ fn lineage_resolve_current_and_ancestors_cover_all_modes_chains_swaps_bounds_and
         ],
     };
     assert_eq!(ancestors(&chained_end, "b", 200), s(&[]));
+
+    // Competing merged ancestors: within one remap, `from` / entry order decides; across remaps,
+    // more recent remap comes first (identity-i3f-r3 carry-over).
+    let single_merge = Lineage {
+        remaps: vec![remap("m1", 100, None, false, vec![entry("me1", &["a", "b"], &["m"], RemapMode::Replaced)])],
+    };
+    assert_eq!(ancestors(&single_merge, "m", 100), s(&["a", "b"]));
+
+    let staged_merge = Lineage {
+        remaps: vec![
+            remap("sm1", 100, None, false, vec![entry("se1", &["a"], &["m"], RemapMode::Replaced)]),
+            remap("sm2", 200, None, false, vec![entry("se2", &["b"], &["m"], RemapMode::Replaced)]),
+        ],
+    };
+    assert_eq!(ancestors(&staged_merge, "m", 200), s(&["b", "a"]));
 }
 
 #[test]

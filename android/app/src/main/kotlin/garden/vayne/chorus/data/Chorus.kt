@@ -267,6 +267,57 @@ class Chorus private constructor(private val ctx: Context) {
             out.getJSONObject("op").getString("id")
         }
 
+    /**
+     * Validate [validateAndBuild] against the live store-thread model and commit all produced ops in
+     * one synchronous store-dispatcher turn with no suspension gap in between. The turn
+     * ([ChatManage.SendTurn]) also answers a thread's live ancestry.
+     */
+    internal suspend fun <T> sendValidated(
+        expectedEditorOwner: String? = null,
+        validateAndBuild: ChatManage.SendTurn.(Model, String) -> Pair<List<ChatManage.QueuedOp>, T>,
+    ): T {
+        var turn: ChatManage.SendTurn? = null
+        return ChatManage.runValidatedSend(
+            dispatcher = dispatcher,
+            readLatest = {
+                check(expectedEditorOwner == null || editorOwner == expectedEditorOwner) { "The account changed. Reopen this draft in its account." }
+                check(_status.value != Status.StorageError) { "The local replica could not be saved." }
+                val r = replica ?: error("not set up")
+                val account = device?.accountId.orEmpty()
+                val read = readForSend(signedOut, rebuildPending.get(), _model.value, projectionCache, { r.projection() }, account,
+                    System.currentTimeMillis())
+                turn = read
+                read.sendModel to account
+            },
+            validateAndBuild = { latest, account -> checkNotNull(turn).validateAndBuild(latest, account) },
+            commit = { ops ->
+                val r = replica ?: error("not set up")
+                val now = deviceNow()
+                val frames = mutableListOf<JSONArray>()
+                for (spec in ops) {
+                    val acting = Trash.actingMember(spec.kind, _model.value)
+                    val n = JSONObject().put("kind", spec.kind).put("scope", spec.scope)
+                        .put("entity_id", spec.entityId ?: JSONObject.NULL)
+                        .put("payload", spec.payload).put("member_id", acting ?: JSONObject.NULL)
+                        .put("user_time", JSONObject.NULL)
+                    val out = JSONObject(r.createRecords(n.toString(), now, bytes()))
+                    frames += out.getJSONArray("frames")
+                }
+                try {
+                    store.save(r.takeRecordChanges())
+                } catch (e: Exception) {
+                    storageFailed(e)
+                    throw e
+                }
+                rebuild()
+                refreshHeld(r)
+                for (f in frames) sendAll(f)
+                syncReady.value = false
+                SyncWork.enqueue(ctx)
+            },
+        )
+    }
+
     internal suspend fun remapContext(includeHistory: Boolean = false) = withContext(dispatcher) {
         val account = checkNotNull(device).accountId
         val r = checkNotNull(replica)
@@ -601,9 +652,7 @@ class Chorus private constructor(private val ctx: Context) {
         lineageTimer?.cancel()
         val at = until(model).takeIf { it != Long.MAX_VALUE }
         lineageTimer = if (at == null) null else scope.launch {
-            // in short steps: a delay stands still while the phone sleeps
-            while (true) delay((at - System.currentTimeMillis()).takeIf { it > 0 }?.coerceAtMost(10 * 60_000L) ?: break)
-            rebuild()
+            awaitWakeUntil(at, onWake = { rebuild() })
         }
     }
 
@@ -624,9 +673,31 @@ class Chorus private constructor(private val ctx: Context) {
         val p = projectionCache ?: replica?.projection()?.let(::JSONObject)
             ?: return@withContext ChannelWindow(emptyList(), false)
         val accountId = device?.accountId.orEmpty()
+        val currentModel = _model.value
         Model.channelWindow(p, channelId, limit) { message ->
-            memberVisible(message, spaceKind, front, viewingAs) && accountVisible(message, spaceKind, accountId)
+            memberVisible(message, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds) && accountVisible(message, spaceKind, accountId)
         }
+    }
+
+    /** Resolve a thread's parent channel and visible parent message from the replica projection. */
+    suspend fun threadParentInfo(thread: ChatChannel, spaceKind: String, front: List<Entry>,
+        viewingAs: String?): Pair<ChatChannel?, ChatMessage?> = withContext(dispatcher) {
+        val p = projectionCache ?: replica?.projection()?.let(::JSONObject)
+            ?: return@withContext null to null
+        val currentModel = _model.value
+        val home = ChatThreads.parentChannel(currentModel, thread)
+            ?: ChatThreads.parentChannelFromProjection(p, currentModel, thread)
+            ?: return@withContext null to null
+        val accountId = device?.accountId.orEmpty()
+        val parentMsg = currentModel.chatMessages[home.id].orEmpty().find {
+            it.id == thread.parentMessageId &&
+                memberVisible(it, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds) &&
+                accountVisible(it, spaceKind, accountId)
+        } ?: Model.channelWindow(p, home.id, 10_000) { message ->
+            memberVisible(message, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds) &&
+                accountVisible(message, spaceKind, accountId)
+        }.messages.find { it.id == thread.parentMessageId }
+        home to parentMsg
     }
 
     /** Called on the store thread after each model rebuild (the widget refreshes itself here). */
@@ -1098,5 +1169,31 @@ class Chorus private constructor(private val ctx: Context) {
 
         fun get(ctx: Context): Chorus =
             instance ?: synchronized(this) { instance ?: Chorus(ctx.applicationContext).also { instance = it } }
+
+        /**
+         * The model a send is checked against (store thread): never older than the replica. A signed-out
+         * phone refuses before reading anything (D-153). While a rebuild is queued, [cache] still lacks the
+         * delta that queued it, so the replica's own projection is read, as [saveDual] does. A remap or dual
+         * that started or ended since the model was read is read again now, even before its wake job runs.
+         */
+        internal fun readForSend(signedOut: Boolean, pending: Boolean, current: Model, cache: JSONObject?,
+            projection: () -> String, account: String, now: Long): ChatManage.SendTurn {
+            check(!signedOut) { SIGNED_OUT_MESSAGE }
+            val expired = minOf(current.lineage?.until ?: Long.MAX_VALUE, current.duals?.until ?: Long.MAX_VALUE) <= now
+            if (!pending && !expired) return ChatManage.SendTurn(current) { cache ?: JSONObject(projection()) }
+            val p = cache.takeUnless { pending } ?: JSONObject(projection())
+            return ChatManage.SendTurn(Model.parse(p, account, now = now, lineage = current.lineage, duals = current.duals)) { p }
+        }
+
+        internal suspend fun awaitWakeUntil(
+            at: Long,
+            nowMs: () -> Long = System::currentTimeMillis,
+            wait: suspend (Long) -> Unit = { delay(it) },
+            onWake: () -> Unit,
+        ) {
+            // in short steps: a delay stands still while the phone sleeps
+            while (true) wait((at - nowMs()).takeIf { it > 0 }?.coerceAtMost(10 * 60_000L) ?: break)
+            onWake()
+        }
     }
 }

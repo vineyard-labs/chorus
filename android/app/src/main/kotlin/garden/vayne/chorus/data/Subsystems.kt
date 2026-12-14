@@ -53,11 +53,35 @@ object Subsystems {
     /** [ids] followed by everyone inside any of them who is a subsystem, recursively, each once: who a
      * members' chat with a subsystem includes (owner, 2026-11-02). Never upward: a chat with
      * someone inside doesn't include their subsystem. The server keeps D-098 chats the same way. */
-    fun including(model: Model, ids: List<String>, allowed: Set<String>? = null): List<String> {
-        val out = ids.distinct().toMutableList()
+    fun including(model: Model, ids: List<String>, allowed: Set<String>? = null, lineage: Lineage? = model.lineage): List<String> {
+        if (lineage == null) {
+            val out = ids.distinct().toMutableList()
+            var i = 0
+            while (i < out.size) {
+                for (part in parts(model, out[i])) if ((allowed == null || part.id in allowed) && part.id !in out) out.add(part.id)
+                i++
+            }
+            return out
+        }
+        val activeIds = model.active.mapTo(HashSet()) { it.id }
+        val subsystems = model.groups.filter { it.kind == "subsystem" }.mapTo(HashSet()) { it.id }
+        val byContainer = HashMap<String, MutableList<String>>()
+        for ((container, groupId) in model.accountPrefs.memberSubsystems) {
+            if (groupId !in subsystems) continue
+            val rawParts = model.membership[groupId].orEmpty().filter { it != container }
+            val liveParts = lineage.currentIds(rawParts).filter { it in activeIds }
+            for (c in lineage.current(container)) {
+                if (c !in activeIds) continue
+                val bag = byContainer.getOrPut(c) { ArrayList() }
+                for (part in liveParts) if (part != c && part !in bag) bag.add(part)
+            }
+        }
+        val out = lineage.currentIds(ids).filter { allowed == null || it in allowed }.distinct().toMutableList()
         var i = 0
         while (i < out.size) {
-            for (part in parts(model, out[i])) if ((allowed == null || part.id in allowed) && part.id !in out) out.add(part.id)
+            for (part in byContainer[out[i]].orEmpty()) {
+                if ((allowed == null || part in allowed) && part !in out) out.add(part)
+            }
             i++
         }
         return out

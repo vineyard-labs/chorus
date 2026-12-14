@@ -141,6 +141,27 @@ pub fn default_speaker_for_front(
     wrap(api::default_speaker_for_front(context_json, system_json, body_id, front_id))
 }
 
+#[wasm_bindgen(js_name = defaultSpeakerForFrontWithLineage)]
+pub fn default_speaker_for_front_with_lineage(
+    context_json: &str,
+    system_json: &str,
+    body_id: &str,
+    front_id: &str,
+    rows_json: &str,
+    choices_json: &str,
+    at: f64,
+) -> Result<String, JsError> {
+    wrap(api::default_speaker_for_front_with_lineage(
+        context_json,
+        system_json,
+        body_id,
+        front_id,
+        rows_json,
+        choices_json,
+        at as i64,
+    ))
+}
+
 #[wasm_bindgen(js_name = readReaders)]
 pub fn read_readers(per_member: bool, fronting_json: &str) -> Result<String, JsError> {
     wrap(api::read_readers(per_member, fronting_json))

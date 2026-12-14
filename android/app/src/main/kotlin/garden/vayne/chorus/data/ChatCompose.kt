@@ -8,8 +8,12 @@ import uniffi.chorus_ffi.compose
 object ChatCompose {
     data class Preview(val source: String, val text: String, val authors: List<String>)
 
-    fun members(model: Model, accountId: String) = model.active.filter {
-        it.createdByAccountId == null || it.createdByAccountId == accountId
+    fun members(model: Model, accountId: String): List<Member> {
+        val liveTargets = model.lineage?.currentIds(model.active.map { it.id })?.toSet()
+        return model.active.filter {
+            (it.createdByAccountId == null || it.createdByAccountId == accountId) &&
+                (liveTargets == null || it.id in liveTargets)
+        }
     }
 
     private fun composed(

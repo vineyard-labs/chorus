@@ -13,6 +13,7 @@
   import { screens } from '../lazy-screens';
   import { dualsOf } from '../duals';
   import { actingOpts, bodyPresence, frontLayers } from '../front-view';
+import { activeViewers, memberVisible } from '../hidden';
   import { authorCards, spaceTitle, type SpaceInfo } from '../spaces';
   import { defaultLevel, SPECIAL_LOOK, specialSubtitle } from '../special';
   import { privateSides } from '../chat-manage';
@@ -87,21 +88,23 @@
     // members inside a fronting subsystem count as here (D-092)
     const switched = bodyPresence(projection, sync.accountId);
     const front = switched;
-    const inside = chatMembers(projection, sync.accountId);
+    const inside = chatMembers(projection, sync.accountId, lineage);
     const own = new Set(members(projection).map((m) => m.id));
+    const active = activeViewers(switched, lineage);
     const list: Row[] = [];
     for (const c of all) {
       const space = ss.find((s) => s.id === c.space_id);
       // a member's private chats only while one of them is here (D-097)
-      if (!privateVisible(c, space, front, viewingAs, organize.hidePrivate, (m) => own.has(m), switched, inside)) continue;
+      if (!privateVisible(c, space, front, viewingAs, organize.hidePrivate, (m) => own.has(m), switched, inside, lineage)) continue;
+      const latest = latestMessage(projection, c.id, (m) => memberVisible(m, space?.kind, active, viewingAs, lineage, (id) => own.has(id)));
       // cleared for us: gone until something newer arrives
       const cleared = organize.hidden.get(c.id);
-      if (cleared !== undefined && (latestMessage(projection, c.id)?.occurred_at ?? 0) <= cleared) continue;
-      list.push(row(c, space, all, prefs, own));
+      if (cleared !== undefined && (latest?.occurred_at ?? 0) <= cleared) continue;
+      list.push(row(c, space, all, prefs, own, latest));
     }
     return orderChats(list, organize.pins);
   });
-  function row(c: ChannelRow, space: SpaceRow | undefined, all: ChannelRow[], prefs: NonNullable<Projection['rows']['pref']>, own: Set<string>): Row {
+  function row(c: ChannelRow, space: SpaceRow | undefined, all: ChannelRow[], prefs: NonNullable<Projection['rows']['pref']>, own: Set<string>, latest: MessageRow | undefined): Row {
     {
       const f = folderOf(c, space);
       const siblings = all.filter((o) => o.space_id === c.space_id && o.kind !== 'thread').length;
@@ -113,7 +116,6 @@
         : space?.kind === 'dm' ? spaceTitle(space, directory.get(space.id), sync.accountId)
         : space?.kind === 'shared' ? (siblings > 1 ? `${space.name} · ${c.name}` : space.name)
         : c.name;
-      const latest = latestMessage(projection, c.id);
       // a DM between two of our own members already says who: show only the words
       const preview = previewOf(latest, (id) => (people.has(id) ? nameOf(id) : ''), c.kind !== 'member_dm', lineage);
       const notify = (prefs[`${sync.accountId}||notify_channel:${c.id}`] ?? prefs[`||notify_channel:${c.id}`])?.fields.value;

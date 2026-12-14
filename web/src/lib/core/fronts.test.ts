@@ -46,7 +46,7 @@ describe('named-front conformance through the actual wasm bridge', () => {
           got = core.readReadersForFront(args[0] as boolean, args[1] as FrontPresence[], args[2] as string[]);
           break;
         case 'default_speaker_for_front':
-          got = core.defaultSpeakerForFront(args[0] as SpeakerContext, args[1] as FrontSystem, args[2] as string, args[3] as string);
+          got = core.defaultSpeakerForFrontWithLineage(args[0] as SpeakerContext, args[1] as FrontSystem, args[2] as string, args[3] as string, '', null, 0);
           break;
         case 'stage_plan':
           got = JSON.parse(stagePlan(JSON.stringify(args[0]), JSON.stringify(args[1])));

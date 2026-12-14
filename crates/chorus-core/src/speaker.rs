@@ -345,15 +345,15 @@ pub fn default_speaker(c: &SpeakerContext) -> Vec<String> {
     primary.or(first).map(|f| vec![f.member_id.clone()]).unwrap_or_default()
 }
 
-/// Channel-selected front (Body when absent), using that front's configured authorship layers.
-/// Only the supplied sendable members may speak. Explicit member/latch/person behavior remains
-/// the same; unavailable/deleted fronts provide no automatic candidates.
-pub fn default_speaker_for_front(
+/// Applies a configured front's authorship pool (`system`, falling back to `body_id`) to `c`.
+/// Unavailable/deleted fronts leave `eligible_fronting` as an empty pool so `self_member`, sticky
+/// `member`, and `latch` continue to select a speaker while automatic front fallback yields none.
+fn context_for_front(
     c: &SpeakerContext,
     system: &crate::front_system::System,
     body_id: &str,
     front_id: Option<&str>,
-) -> Vec<String> {
+) -> SpeakerContext {
     let id = front_id.unwrap_or(body_id);
     let resolved = system.resolve();
     let candidates: Vec<_> = resolved
@@ -370,7 +370,42 @@ pub fn default_speaker_for_front(
     } else {
         c.eligible_fronting = Some(candidates);
     }
-    default_speaker(&c)
+    c
+}
+
+/// Channel-selected front (Body when absent), using that front's configured authorship layers.
+/// Only the supplied sendable members may speak. Explicit member/latch/person behavior remains
+/// the same; unavailable/deleted fronts provide no automatic candidates.
+pub fn default_speaker_for_front(
+    c: &SpeakerContext,
+    system: &crate::front_system::System,
+    body_id: &str,
+    front_id: Option<&str>,
+) -> Vec<String> {
+    default_speaker(&context_for_front(c, system, body_id, front_id))
+}
+
+/// Unified client & core default-speaker choke point (D-443, D-074, D-080, D-103, IDENTITY §4.4):
+/// applies the configured front's authorship pool when `system` is present, then runs
+/// [`default_speaker_from_choices`] when `choices` is supplied or [`default_speaker_with_lineage`]
+/// otherwise. Raw ids in `c`, `system`, and `choices` are read through `lineage` once at `at`.
+pub fn default_speaker_for_front_with_lineage(
+    c: &SpeakerContext,
+    system: Option<&crate::front_system::System>,
+    body_id: Option<&str>,
+    front_id: Option<&str>,
+    lineage: &crate::identity::lineage::Lineage,
+    choices: Option<&[String]>,
+    at: i64,
+) -> Vec<String> {
+    let scoped = match (system, body_id) {
+        (Some(sys), Some(body)) => context_for_front(c, sys, body, front_id),
+        _ => c.clone(),
+    };
+    match choices {
+        Some(list) => default_speaker_from_choices(&scoped, list, lineage, at),
+        None => default_speaker_with_lineage(&scoped, lineage, at),
+    }
 }
 
 /// Recorded member ids read through lineage (`Current` at `at`, IDENTITY §4.4), keeping only the
@@ -752,5 +787,49 @@ mod tests {
         let bounded_c = SpeakerContext { member: Some("temp".into()), ..c };
         assert_eq!(default_speaker_with_lineage(&bounded_c, &lineage, 150), vec!["standin"]);
         assert_eq!(default_speaker_with_lineage(&bounded_c, &lineage, 250), vec!["temp"]);
+
+        // Unified entry with missing configured front still honors choices, self, and sticky member (Fox M1)
+        let sys = crate::front_system::System::default();
+        assert_eq!(
+            default_speaker_for_front_with_lineage(
+                &SpeakerContext { members: alive.clone(), ..Default::default() },
+                Some(&sys),
+                Some("body"),
+                Some("missing_front"),
+                &lineage,
+                Some(&["gone".into(), "moss".into()]),
+                150,
+            ),
+            vec!["fern"]
+        );
+        assert_eq!(
+            default_speaker_for_front_with_lineage(
+                &SpeakerContext {
+                    mode: Autoproxy::Member,
+                    member: Some("wren".into()),
+                    members: alive.clone(),
+                    ..Default::default()
+                },
+                Some(&sys),
+                Some("body"),
+                Some("missing_front"),
+                &lineage,
+                None,
+                150,
+            ),
+            vec!["ember"]
+        );
+        assert_eq!(
+            default_speaker_for_front_with_lineage(
+                &SpeakerContext { self_member: Some("ember".into()), members: alive, ..Default::default() },
+                Some(&sys),
+                Some("body"),
+                Some("missing_front"),
+                &lineage,
+                None,
+                150,
+            ),
+            vec!["ember"]
+        );
     }
 }

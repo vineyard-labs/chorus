@@ -14,6 +14,7 @@
   import { paletteStyle } from '../stage-text';
   import { sync, type Projection } from '../sync/client';
   import { bodyPresence } from '../front-view';
+  import { lineageOf } from '../lineage';
   import RichText from './RichText.svelte';
   import AttachmentView from './AttachmentView.svelte';
   import AvatarImage from './AvatarImage.svelte';
@@ -53,10 +54,12 @@
 
   const channel = $derived(channels(projection).find((c) => c.id === channelId));
   const space = $derived(spaces(projection).find((s) => s.id === channel?.space_id));
-  const activeMembers = $derived(activeViewers(bodyPresence(projection, sync.accountId)));
+  const lineage = $derived(lineageOf(projection));
+  const ownIds = $derived(new Set(members(projection).map((m) => m.id)));
+  const activeMembers = $derived(activeViewers(bodyPresence(projection, sync.accountId), lineage));
   // a private chat that isn't ours to see now stages nothing (D-097, D-098)
   const open = $derived(chatShown(projection, sync.accountId)(channel));
-  const list = $derived(open ? messages(projection, channelId).filter((m) => !m.deleted && memberVisible(m, space?.kind, activeMembers, viewingAs)) : []);
+  const list = $derived(open ? messages(projection, channelId).filter((m) => !m.deleted && memberVisible(m, space?.kind, activeMembers, viewingAs, lineage, (id) => ownIds.has(id))) : []);
   const byId = $derived(new Map(list.map((m) => [m.id, m])));
   const people = $derived(new Map(members(projection).map((m) => [m.id, m])));
   const authors = $derived([...new Set(list.flatMap((m) => m.authors))].map((id) => stageAuthor(id, people.get(id))));

@@ -32,14 +32,23 @@ object ChatOrganize {
      * with a subsystem is everyone inside's too ([inside], [Subsystems.including]).
      */
     fun privateVisible(channel: ChatChannel, space: ChatSpace, front: List<Entry>, viewingAs: String?, hidePrivate: Boolean,
-        own: Set<String>? = null, inside: (List<String>) -> List<String> = { it }): Boolean {
+        own: Set<String>? = null, inside: (List<String>) -> List<String> = { it }, lineage: Lineage? = null): Boolean {
         if (channel.invalidMembership) return false
         val mine = own?.let { ChatManage.sides(channel, space, it)?.mine }
-        if (!mine.isNullOrEmpty()) return here(front, inside(mine))
-        if (!hidePrivate || !isPrivate(channel, space)) return true
+        if (!mine.isNullOrEmpty()) {
+            val live = inside(mine)
+            return live.isNotEmpty() && here(front, live.toSet(), lineage)
+        }
+        val priv = isPrivate(channel, space)
+        if (!priv) return true
+        if (!hidePrivate) {
+            return lineage == null || channel.memberIds.isEmpty() || inside(channel.memberIds).isNotEmpty()
+        }
         val members = inside(channel.memberIds)
+        if (channel.memberIds.isNotEmpty() && members.isEmpty()) return false
+        // Selected Read as identity is already a live member id (core identity/access.rs:563 compares directly).
         if (viewingAs != null && viewingAs in members) return true
-        return here(front, members)
+        return here(front, members.toSet(), lineage)
     }
 
     /**
@@ -51,17 +60,18 @@ object ChatOrganize {
         val spaces = model.spaces.associateBy { it.id }
         val channels = model.channels.associateBy { it.id }
         val messageChannel = model.searchMessages.associate { it.id to it.channelId }
+        val loadedChannel = model.chatMessages.values.asSequence().flatten().associate { it.id to it.channelId }
         fun ok(id: String?, depth: Int): Boolean {
             val c = channels[id ?: return false] ?: return false
             if (c.invalidMembership) return false
             if (c.kind == "thread" && depth < 4) {
-                val home = c.parentMessageId?.let { messageChannel[it] }
+                val home = c.parentMessageId?.let { loadedChannel[it] ?: messageChannel[it] }
                 return home != null && ok(home, depth + 1)
             }
             if (c.kind == "thread") return false
             val space = spaces[c.spaceId] ?: return false
             return privateVisible(c, space, model.current, viewingAs, model.accountPrefs.hidePrivate, own,
-                inside = { Subsystems.including(model, it) })
+                inside = { Subsystems.including(model, it) }, lineage = model.lineage)
         }
         return { ok(it, 0) }
     }
@@ -76,10 +86,11 @@ object ChatOrganize {
         val base = shown(model, viewingAs)
         val byChannel = model.channels.associateBy { it.id }
         val parents = model.searchMessages.associate { it.id to it.channelId }
+        val loadedParents = model.chatMessages.values.asSequence().flatten().associate { it.id to it.channelId }
         fun permitted(id: String?, seen: MutableSet<String>): Boolean {
             val c = byChannel[id] ?: return false
             if (c.invalidMembership || seen.size > 256 || !seen.add(c.id)) return false
-            return if (c.kind == "thread") permitted(parents[c.parentMessageId], seen)
+            return if (c.kind == "thread") permitted(loadedParents[c.parentMessageId] ?: parents[c.parentMessageId], seen)
                 else ChannelPermissions.canView(model.channelPermissionState, c, account)
         }
         return { id -> base(id) && permitted(id, HashSet()) }
@@ -92,7 +103,7 @@ object ChatOrganize {
         if (!shown(model, viewingAs)(message.channelId)) return null
         val channel = model.channels.firstOrNull { it.id == message.channelId } ?: return null
         val space = model.spaces.firstOrNull { it.id == channel.spaceId } ?: return null
-        if (!memberVisible(message, space.kind, model.current, viewingAs) || !accountVisible(message, space.kind, accountId)) return null
+        if (!memberVisible(message, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds) || !accountVisible(message, space.kind, accountId)) return null
         if (model.accountPrefs.hiddenChats[message.channelId]?.let { message.occurredAt <= it } == true) return null
         return message
     }
@@ -108,8 +119,17 @@ object ChatOrganize {
         return channel.kind == "thread" || channel.memberIds.isNotEmpty()
     }
 
-    private fun here(front: List<Entry>, members: List<String>) =
-        front.any { it.subjectType == "member" && (it.level == "front" || it.level == "cocon") && it.subjectId in members }
+    private fun here(front: List<Entry>, target: Set<String>, lineage: Lineage? = null): Boolean {
+        for (e in front) {
+            if (e.subjectType != "member" || (e.level != "front" && e.level != "cocon")) continue
+            if (lineage == null) {
+                if (e.subjectId in target) return true
+            } else {
+                if (lineage.current(e.subjectId).any { it in target }) return true
+            }
+        }
+        return false
+    }
 
     /** Still archived: nothing newer than when it was archived (a new message brings it back). */
     fun archived(archivedAt: Long?, latestAt: Long?): Boolean = archivedAt != null && (latestAt ?: 0L) <= archivedAt

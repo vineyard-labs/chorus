@@ -285,7 +285,7 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                             val holders = model.ownActive.filter { Subsystems.groupOf(model, it.id) != null }
                             if (holders.isEmpty()) item { RemapText("No one here has a subsystem yet.") }
                             pickMembers(picker, holders, listOfNotNull(draft.root), false, {
-                                "${Subsystems.including(model, listOf(it.id), model.ownMemberIds).size - 1} members inside"
+                                "${Subsystems.including(model, listOf(it.id), model.ownMemberIds, lineage = null).size - 1} members inside"
                             }) {
                                 if (draft.root != it) {
                                     draft = draft.copy(root = it)

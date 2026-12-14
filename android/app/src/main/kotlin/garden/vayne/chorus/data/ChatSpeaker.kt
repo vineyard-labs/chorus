@@ -2,8 +2,7 @@ package garden.vayne.chorus.data
 
 import org.json.JSONArray
 import org.json.JSONObject
-import uniffi.chorus_ffi.defaultSpeaker
-import uniffi.chorus_ffi.defaultSpeakerForFront
+import uniffi.chorus_ffi.defaultSpeakerForFrontWithLineage
 
 /** [frontId] is the channel's selected front (`authorship_front:<channel>`); null = Body. */
 data class SpeakerDefault(val mode: String = "front", val memberId: String? = null, val frontId: String? = null,
@@ -34,30 +33,66 @@ object ChatSpeaker {
     fun frontOf(model: Model, channelId: String): String? =
         model.namedFronts?.let { named -> model.speakerDefaults[channelId]?.frontId ?: named.bodyId }
 
+    private fun entryJson(e: Entry) = JSONObject()
+        .put("member_id", e.subjectId).put("is_primary", e.isPrimary).put("level", e.level)
+
     fun pick(
         model: Model,
         channelId: String,
-        core: (String) -> String = ::defaultSpeaker,
-        forFront: (String, String, String, String) -> String = ::defaultSpeakerForFront,
+        withLineage: (String, String, String, String, String, String, Long) -> String = ::defaultSpeakerForFrontWithLineage,
     ): String? {
         val setting = model.speakerDefaults[channelId] ?: SpeakerDefault()
-        // several chosen speakers: the first one we may write as is the default (core knows one sticky member)
-        val first = setting.members.firstOrNull { id -> model.active.any { it.id == id } }
-        val choice = if (setting.mode != "members") setting else if (first != null) setting.copy(mode = "member", memberId = first) else setting.copy(mode = "front")
-        val context = JSONObject().put("mode", choice.mode).put("member", choice.memberId ?: JSONObject.NULL)
-            .put("self_member", model.members.firstOrNull { it.isSelf && !it.archived }?.id ?: JSONObject.NULL)
-            .put("fronting", JSONArray().apply {
-                model.current.filter { it.subjectType == "member" }.forEach { entry ->
-                    put(JSONObject().put("member_id", entry.subjectId).put("is_primary", entry.isPrimary).put("level", entry.level))
-                }
-            })
-            .put("last_authors", JSONArray(model.lastAuthorsByChannel[channelId].orEmpty()))
-            .put("members", JSONArray(model.active.map { it.id }))
+        val lineage = model.lineage
+        val liveTargets = lineage?.currentIds(model.active.map { it.id })?.toSet()
+        val writableMembers = model.active.filter { liveTargets == null || it.id in liveTargets }
+        val writableIds = writableMembers.mapTo(LinkedHashSet()) { it.id }
+        val selfId = model.members.firstOrNull { it.isSelf && !it.archived && (liveTargets == null || it.id in liveTargets) }?.id
+        val lastAuthors = model.lastAuthorsByChannel[channelId].orEmpty()
         val named = model.namedFronts
-        val result = if (named == null) core(context.toString())
-            else forFront(context.toString(), named.systemJson, named.bodyId, frontOf(model, channelId).orEmpty())
+        val mode = if (setting.mode == "members") "front" else setting.mode
+        val context = JSONObject().put("mode", mode)
+            .put("member", if (setting.mode == "member") (setting.memberId ?: JSONObject.NULL) else JSONObject.NULL)
+            .put("self_member", selfId ?: JSONObject.NULL)
+            .put("fronting", JSONArray().apply {
+                model.current.filter { it.subjectType == "member" }.forEach { put(entryJson(it)) }
+            })
+            .put("last_authors", JSONArray(lastAuthors))
+            .put("members", JSONArray(writableIds.toList()))
+        val choicesJson = if (setting.mode == "members") JSONArray(setting.members).toString() else ""
+        val result = withLineage(
+            context.toString(),
+            named?.systemJson.orEmpty(),
+            named?.bodyId.orEmpty(),
+            frontOf(model, channelId).orEmpty(),
+            lineage?.rawRows.orEmpty(),
+            choicesJson,
+            lineage?.at ?: 0L,
+        )
         return JSONArray(result).optString(0).ifEmpty { null }
     }
+
+    /** Honor an already-writable chip pick before remapping stale picks (handles A <-> B swaps once). */
+    fun resolvePick(chosen: String?, writableIds: Set<String>, lineage: Lineage?): String? {
+        if (chosen.isNullOrEmpty()) return null
+        if (chosen in writableIds) return chosen
+        return lineage?.current(chosen)?.firstOrNull { it in writableIds }
+    }
+
+    /** Shared chip/action/composer speaker pick for Chat (Astra H2). */
+    fun selectedSpeaker(
+        chosen: String?,
+        writableIds: Set<String>,
+        keptMine: List<String>?,
+        defaultAuthorId: String?,
+        here: List<String>,
+        closedForUs: Boolean,
+        lineage: Lineage?,
+    ): String? = ChatManage.keptSpeaker(
+        keptMine,
+        resolvePick(chosen, writableIds, lineage) ?: defaultAuthorId,
+        here,
+        closedForUs = closedForUs,
+    )
 
     private val MODES = setOf("off", "front", "latch", "member", "members")
 
@@ -85,7 +120,8 @@ object ChatSpeaker {
             "latch" -> model.lastAuthorsByChannel[channelId].orEmpty()
             else -> emptyList()
         }
-        return ids.distinct().filter { it in writable }
+        val resolve: (String) -> List<String> = model.lineage?.let { l -> l::current } ?: { listOf(it) }
+        return ids.flatMap(resolve).distinct().filter { it in writable }
     }
 
     /** Separate from [payload] so changing the front never overwrites the autoproxy mode. */

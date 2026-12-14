@@ -3,6 +3,7 @@ import { channels, spaces, members, messageById, type MessageRow } from './data'
 import { bodyPresence } from './front-view';
 import { activeViewers, memberVisible } from './hidden';
 import { chatPrefs, privateVisible } from './chat-list';
+import { lineageOf } from './lineage';
 import type { Poll, PollTally } from './polls';
 import type { MemberRow } from './data';
 import type { Projection } from './sync/client';
@@ -11,9 +12,11 @@ import type { Projection } from './sync/client';
 export function searchView(p: Projection, account: string, ancestors: ReadonlyMap<string, MessageRow> = new Map()): (m: MessageRow | undefined) => boolean {
   const cs = new Map(channels(p).map(c => [c.id, c]));
   const ss = new Map(spaces(p).map(s => [s.id, s]));
-  const front = bodyPresence(p, account), active = activeViewers(front);
+  const front = bodyPresence(p, account);
   const own = new Set(members(p).map(m => m.id));
-  const inside = chatMembers(p, account);
+  const lineage = lineageOf(p, account);
+  const active = activeViewers(front, lineage);
+  const inside = chatMembers(p, account, lineage);
   const prefs = chatPrefs(p.rows.pref ?? {}, account);
   // who is in each space, `space|account`: joins and leaves are the projection's `space_member` set,
   // keyed `space|{"account_id":…}`; its `space_member` rows only carry `space.set_role`
@@ -53,7 +56,7 @@ export function searchView(p: Projection, account: string, ancestors: ReadonlyMa
     }
     if (c.kind === 'thread') {
       if (!c.parent_message_id || !view(localOrAncestor(c.parent_message_id), seen)) return false;
-    } else if (!privateVisible(c, s, front, null, true, id => own.has(id), front, inside)) return false;
+    } else if (!privateVisible(c, s, front, null, true, id => own.has(id), front, inside, lineage)) return false;
     const cutoff = prefs.hidden.get(c.id);
     if (cutoff != null && m.occurred_at <= cutoff) return false;
     const raw = p.rows.message?.[m.id]?.fields.visibility ?? m.visibility;
@@ -63,7 +66,7 @@ export function searchView(p: Projection, account: string, ancestors: ReadonlyMa
     if (mode === 'system_only' && m.account_id && m.account_id !== account) return false;
     if (mode === 'members') {
       if (m.account_id && m.account_id !== account) return false;
-      if (!memberVisible(m, 'internal', active, null)) return false;
+      if (!memberVisible(m, 'internal', active, null, lineage, id => own.has(id))) return false;
     } else if (mode && !['all', 'system_only'].includes(mode)) return false;
     return true;
   }

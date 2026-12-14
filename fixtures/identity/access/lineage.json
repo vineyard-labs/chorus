@@ -458,7 +458,9 @@
         "dm_a": { "id": "dm_a", "kind": "member_dm", "space": "dm", "listed": ["a"] },
         "dm_b": { "id": "dm_b", "kind": "member_dm", "space": "dm", "listed": ["b"] },
         "dm_c": { "id": "dm_c", "kind": "member_dm", "space": "dm", "listed": ["c"] },
-        "dm_sub": { "id": "dm_sub", "kind": "member_dm", "space": "dm", "listed": ["garden"] }
+        "dm_sub": { "id": "dm_sub", "kind": "member_dm", "space": "dm", "listed": ["garden"] },
+        "int_a": { "id": "int_a", "kind": "member_dm", "space": "internal", "listed": ["a"] },
+        "int_b": { "id": "int_b", "kind": "member_dm", "space": "internal", "listed": ["b"] }
       },
       "expect": {
         "counted": {
@@ -493,6 +495,70 @@
           { "call": "may_speak", "channel": "dm_sub", "member": "fern", "expect": true },
           { "call": "may_speak", "channel": "dm_sub", "member": "garden", "expect": false },
           { "call": "may_speak", "channel": "dm_sub", "member": "moss", "expect": false },
+          {
+            "call": "chat",
+            "channel": "int_a",
+            "reader": "b",
+            "expect": {
+              "visible": true,
+              "kept": ["b"],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "int_a", "member": "a" } },
+                { "lineage": { "remap": "r1", "entry": "s1", "from": "a" } },
+                "read_as"
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "int_a",
+            "reader": "a",
+            "expect": {
+              "visible": false,
+              "kept": ["b"],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "int_a", "member": "a" } },
+                { "lineage": { "remap": "r1", "entry": "s1", "from": "a" } },
+                { "default": { "rule": "hide_private" } }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "int_b",
+            "reader": "a",
+            "expect": {
+              "visible": true,
+              "kept": ["a"],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "int_b", "member": "b" } },
+                { "lineage": { "remap": "r1", "entry": "s2", "from": "b" } },
+                "read_as"
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "int_b",
+            "reader": "b",
+            "expect": {
+              "visible": false,
+              "kept": ["a"],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "int_b", "member": "b" } },
+                { "lineage": { "remap": "r1", "entry": "s2", "from": "b" } },
+                { "default": { "rule": "hide_private" } }
+              ]
+            }
+          },
           { "call": "audience", "listed": ["garden"], "expect": { "only": ["grove"] } }
         ]
       }

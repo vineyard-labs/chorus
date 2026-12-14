@@ -5,7 +5,7 @@
   import { core, type Composed, type Entity } from '../core';
   import RichText from './RichText.svelte';
   import { messages as allMessages, channels, contentWarningsAutoExpand, customEmojis, lastRead, latestMessage, members, messageById, messagePage, pinnedMessages, reactions, readPerMember, segmentParsing, shareReads, spaces, threadSummaries, unread, type MessageRow, type QuoteValue, type SnapshotItem, type TextRange } from '../data';
-  import { activeViewers, memberVisible } from '../hidden';
+  import { activeViewers, filterOlderMessages, memberVisible } from '../hidden';
   import { router } from '../router.svelte';
   import { quoteForTarget, snapshot } from '../selection';
   import { editedSegments, segmentRich } from '../segments';
@@ -28,7 +28,7 @@
   import AttachmentView from './AttachmentView.svelte';
   import AttachSheet from './AttachSheet.svelte';
   import { linkTo } from '../share-links';
-  import { expandFront } from '../subsystems';
+  import { chatMembers, expandFront } from '../subsystems';
   import Icon from './Icon.svelte';
   import EmptyState from './kit/EmptyState.svelte';
   import UnderlineTabs from './kit/UnderlineTabs.svelte';
@@ -50,8 +50,9 @@
   import { startFrom } from '../new-chat';
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
-  import { chatShown, privacyChannel } from '../chat-visible';
-  import { andNames, asRead, authorIds, authorText, lineageOf, privateWith, readMarks, subjectLine } from '../lineage';
+  import { canSendNow, chatShown, latestEditableMessage, privacyChannel } from '../chat-visible';
+  import { executeStagedSend, type SendSnapshot } from '../chat-send';
+  import { andNames, asRead, authorIds, authorText, closedFor, closedLine, COMPOSER_CLOSED, lineageOf, nextClosedAnnouncement, privateWith, readMarks, resolveMemberPool, subjectLine, type ClosedAnnouncementState } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
   import { editDraft, inputDraft, markupDraft, parseComposer, updateDraft, mentionAt, mentionChoices, replaceSelection, unicodeEmoji, type MentionChoice, type ComposerDraft } from '../chat-composer';
   import { groups } from '../data';
@@ -130,13 +131,21 @@
     const home = ss.find((s) => s.id === channel.space_id);
     const where = home?.kind === 'dm' ? home.name ?? 'Direct message' : channel.kind === 'member_dm' ? channel.name ?? undefined
       : home?.kind === 'shared' ? `${home.name} · #${channel.name}` : `#${channel.name}`;
-    return memberVisible(found, home?.kind, activeMembers, viewingAs) ? { ...found, channel_name: where } : undefined;
+    return canSeeMsg(found, home?.kind) ? { ...found, channel_name: where } : undefined;
   }
   const spaceChannels = $derived(allChannels.filter((c) => c.space_id === space?.id && !c.archived && c.kind !== 'thread' && shownNow(c)));
   // a private chat in a DM (D-098): whose it is on our side and theirs
   const ownIds = $derived(new Set(members(projection).map((m) => m.id)));
+  const lineage = $derived(lineageOf(projection));
   const privacyRoot = $derived(privacyChannel(projection, current));
   const sides = $derived(privacyRoot && space ? privateSides(privacyRoot, space, (id) => ownIds.has(id)) : null);
+  const closedIds = $derived(sides?.mine.length ? sides.mine : privacyRoot && space?.kind === 'internal' && privacyRoot.member_ids?.length ? privacyRoot.member_ids : []);
+  const closedForUs = $derived(closedFor(lineage, closedIds));
+  const isDmClosed = $derived(!!closedForUs && !!sides);
+  const closedKey = $derived(closedForUs && closedIds.length ? (closedForUs.remapId ?? closedForUs.memberIds.join(',')) : null);
+  let closedAnnouncementState: ClosedAnnouncementState = { closedKey: null };
+  let liveClosed = $state('');
+  const allowedMine = $derived(sides?.mine.length ? chatMembers(projection, sync.accountId, lineage)(sides.mine) : []);
   // someone's private chat that isn't ours to look at now: its words stay out, and nothing is marked read
   const lockedOut = $derived(!!current && !shownNow(current));
   // only the newest pages are built and in the DOM; scrolling up adds older ones (SPEC §9: pages
@@ -180,10 +189,12 @@
     .map((e) => ({ member_id: e.subject_id, is_primary: !!e.is_primary, level: e.level })));
   // a person account always speaks as its self member (D-003)
   const self = $derived(selfMember(projection));
-  const activeMembers = $derived(activeViewers(fronting));
+  const activeMembers = $derived(activeViewers(fronting, lineage));
+  const canSeeMsg = (m: { visibility?: MessageRow['visibility'] }, homeKind: string | undefined) =>
+    memberVisible(m, homeKind, activeMembers, viewingAs, lineage, (id) => ownIds.has(id));
   // a chat cleared for us (D-097) keeps its earlier messages out of view
   const clearedAt = $derived(current ? chatPrefs(projection.rows.pref ?? {}, sync.accountId).hidden.get(current.id) : undefined);
-  const visibleMsgs = $derived(lockedOut ? [] : msgs.filter((m) => memberVisible(m, space?.kind, activeMembers, viewingAs) &&
+  const visibleMsgs = $derived(lockedOut ? [] : msgs.filter((m) => canSeeMsg(m, space?.kind) &&
     (clearedAt === undefined || m.occurred_at > clearedAt)));
   // this account's speakers for the channel (D-074, D-103): pref `autoproxy:<channel id>`
   type Autoproxy = SpeakerMode;
@@ -197,20 +208,28 @@
   }
   // the speaker chip before anyone picks: one rule in core (SPEC §5.2)
   // in a private chat only its members of ours speak (D-098; the server refuses anyone else)
-  const ownSenders = $derived(members(projection).filter((m) => canWriteAs(projection, m.id, sync.accountId) &&
-    (!sides?.mine.length || sides.mine.includes(m.id))));
+  const liveTargets = $derived(lineage ? new Set(lineage.currentIds(members(projection).map((m) => m.id))) : null);
+  const ownSenders = $derived(closedForUs ? [] : members(projection).filter((m) =>
+    canWriteAs(projection, m.id, sync.accountId) &&
+    (sides?.mine.length ? allowedMine.includes(m.id) : !liveTargets || liveTargets.has(m.id))));
   const lastOwnAuthors = $derived(msgs.findLast((m) => m.account_id === sync.accountId && !m.deleted)?.authors ?? []);
+  const liveFronting = $derived(resolveMemberPool(lineage, frontingMembers));
   // the room's speakers (D-103): the composer offers each with a tap; their messages sit on our side
-  const roomSpeakerIds = $derived(roomSpeakers(autoproxy, { fronting: frontingMembers, lastAuthors: lastOwnAuthors,
-    writable: (id) => ownSenders.some((m) => m.id === id) }));
+  const roomSpeakerIds = $derived(roomSpeakers(autoproxy, {
+    fronting: frontingMembers,
+    lastAuthors: lastOwnAuthors,
+    writable: (id) => ownSenders.some((m) => m.id === id),
+    resolve: (id) => (lineage ? lineage.current(id) : [id]),
+  }));
   // several chosen speakers: the first is the default (core knows one sticky member)
   const defaults = $derived(channelSpeaker(projection, sync.accountId, current?.id ?? '', {
-    mode: autoproxy.mode === 'members' ? (roomSpeakerIds.length ? 'member' : 'front') : autoproxy.mode,
-    member: (autoproxy.mode === 'members' ? roomSpeakerIds[0] : autoproxy.member) ?? null, self_member: self?.id ?? null,
+    mode: autoproxy.mode === 'members' ? 'front' : autoproxy.mode,
+    member: autoproxy.member ?? null,
+    self_member: self?.id ?? null,
     fronting: frontingMembers,
     last_authors: lastOwnAuthors,
     members: ownSenders.map((m) => m.id),
-  }));
+  }, lineage, autoproxy.mode === 'members' ? autoproxy.members : null));
   // the channel's front (D-080/D-085): authorship, @front, per-member reads and chat alerts
   const frontChoices = $derived(channelFrontChoices(projection, sync.accountId));
   const channelFront = $derived(current ? channelFrontId(projection, sync.accountId, current.id) : sync.accountId);
@@ -219,17 +238,23 @@
     sync.create('pref.set', sync.accountScope, null, { device: '', key: channelFrontKey(current.id), value: front });
   }
   let chosen = $state<string | null>(null);
-  const speaker = $derived(chosen ?? (sides?.mine.length
-    ? defaults.find((d) => sides.mine.includes(d)) ?? sides.mine.find((id) => fronting.some((e) => e.subject_id === id)) ?? sides.mine[0]
-    : defaults[0]) ?? null);
-  const defaultAuthors = $derived(chosen ? [chosen] : sides?.mine.length ? (speaker ? [speaker] : []) : defaults);
+  const pickedSpeaker = $derived(chosen
+    ? (ownSenders.some((m) => m.id === chosen) ? chosen : lineage?.current(chosen).find((id) => ownSenders.some((m) => m.id === id)) ?? null)
+    : null);
+  const speaker = $derived(pickedSpeaker ?? (closedForUs
+    ? null
+    : sides?.mine.length
+      ? defaults.find((d) => allowedMine.includes(d)) ?? allowedMine.find((id) => liveFronting.some((e) => e.member_id === id)) ?? allowedMine[0]
+      : defaults[0]) ?? null);
+  const defaultAuthors = $derived(pickedSpeaker ? [pickedSpeaker] : sides?.mine.length ? (speaker ? [speaker] : []) : defaults);
   const speakers = $derived(
     ownSenders.map((m) => ({ member_id: m.id, sigils: m.sigils, proxy_tags: m.proxy_tags })),
   );
   // who sits on our side: the room's speakers and whoever speaks now, with everyone inside any of
   // them that is a subsystem (D-102: the only place a subsystem's members count as fronting with it)
   const alignedIds = $derived(new Set(expandFront(projection, sync.accountId,
-    [...new Set([...roomSpeakerIds, ...(speaker ? [speaker] : [])])].map((id) => ({ subject_type: 'member', subject_id: id, level: 'front', is_primary: false })))
+    [...new Set([...roomSpeakerIds, ...(speaker ? [speaker] : [])])].map((id) => ({ subject_type: 'member', subject_id: id, level: 'front', is_primary: false })),
+    lineage)
     .entries.filter((e) => e.subject_type === 'member').map((e) => e.subject_id)));
   // members by the name everyone may see (never a private full name, D-126), with their handles
   const ownHandles = $derived(memberHandles(projection, sync.accountId));
@@ -460,8 +485,27 @@
     } catch (error) { emojiError = String(error); }
   }
   let activeChannelId: string | undefined;
+  let channelSwitchSeq = 0;
+  function composerSignature(): string {
+    return JSON.stringify([
+      current?.id ?? '',
+      draft,
+      cw,
+      visibilityMode,
+      visibleTo,
+      replyTo?.id ?? '',
+      quoting ? $state.snapshot(quoting) : null,
+      pending.map((p) => `${p.file.name}:${p.file.size}:${p.alt}:${p.spoiler}`),
+      pollOn,
+      pollOptions,
+      pollMultiple,
+      isHandover ? [hoNext, hoItems] : null,
+      editing?.id ?? '',
+    ]);
+  }
   $effect(() => {
     if (current?.id === activeChannelId) return;
+    channelSwitchSeq++;
     untrack(() => {
       saveDraft(activeChannelId, beforeEdit ?? draftProvenance);
       draftDoc = restoreDraft(current?.id);
@@ -497,8 +541,9 @@
 
   // a browser tab keeps a window of messages (SYNC §6.5): older history comes over REST, on
   // request, shown read-only above what this device holds
-  interface OlderMessage { id: string; authors: string[]; text: string; entities: Entity[]; cw: string | null; occurred_at: number }
+  interface OlderMessage { id: string; authors: string[]; text: string; entities: Entity[]; cw: string | null; visibility?: MessageRow['visibility']; occurred_at: number }
   let older = $state<OlderMessage[]>([]);
+  const visibleOlder = $derived(filterOlderMessages(older, lockedOut, (o) => canSeeMsg(o, space?.kind)));
   let olderDone = $state(false);
   let olderBusy = $state(false);
   let olderError = $state('');
@@ -695,59 +740,97 @@
     const pollDraft = pollOn && gates.poll ? pollPayload(pollOptions, pollMultiple) : {};
     pollError = pollDraft.error ?? '';
     if (pollDraft.error) return;
-    const authors = messageAuthors;
-    const attachmentIds: string[] = [];
-    try {
-      for (const item of pending) {
-        const original = await stageBlob(item.file, item.file.type, sync.accountId);
-        const thumb = await imageThumbnail(item.file);
-        const thumbnail = thumb ? await stageBlob(thumb, thumb.type, sync.accountId) : null;
-        const id = sync.newId();
-        sync.create('attachment.create', scope, id, {
-          blob_hash: original.hash, filename: item.file.name, mime: original.mime, size: item.file.size,
-          ...(thumbnail ? { thumb_blob_hash: thumbnail.hash } : {}),
-          alt_text: item.alt, is_spoiler: item.spoiler,
-        });
-        attachmentIds.push(id);
-      }
-      uploadError = '';
-    } catch (error) {
-      uploadError = `Could not queue the attachment: ${String(error)}`;
-      return;
-    }
-    stopTyping();
-    sync.create('message.send', scope, sync.newId(), {
-      channel_id: current.id,
+    const targetChannel = current;
+    const targetSpace = space;
+    const targetScope = scope;
+    const authors = [...messageAuthors];
+    const quoteChan = quoting ? quoteSourceChannelId : undefined;
+    const replyChan = replyTo?.channel_id;
+    const initialCheck = canSendNow(projection, sync.accountId, targetChannel.id, authors, {
+      viewingAs, quoteSourceChannelId: quoteChan, replyChannelId: replyChan,
+    });
+    if (!initialCheck.ok) { uploadError = initialCheck.reason ?? ''; return; }
+    const snap: SendSnapshot = {
+      channelId: targetChannel.id,
+      scope: targetScope,
+      switchSeq: channelSwitchSeq,
+      signature: composerSignature(),
       authors,
       text: preview?.rich.text ?? '',
-      entities: preview?.rich.entities ?? [],
-      ...(preview && preview.segments.length > 1 ? { segments: preview.segments } : {}),
-      ...(attachmentIds.length ? { attachments: attachmentIds } : {}),
-      ...(replyTo ? { reply_to: replyTo.id } : {}),
-      ...(quoting ? { quote: quoteForTarget(quoting, quoteSourceSpaceId || current.space_id, current.space_id) } : {}),
-      ...(cw.trim() ? { cw: cw.trim() } : {}),
-      ...(visibilityMode === 'members' ? { visibility: { mode: 'members', member_ids: visibleTo } } :
-        visibilityMode === 'system_only' && gates.aside ? { visibility: { mode: 'system_only' } } : {}),
-      ...(pollDraft.poll ? { poll: pollDraft.poll } : {}),
-      // every send from the Handover composer is a handover, so Home lists it
-      ...(isHandover ? { handover: sendDef(hoNext, hoItems) } : {}),
-      sent_offline: sync.status !== 'live',
-    });
-    draft = '';
-    cw = '';
-    pollOn = false;
-    pollOptions = ['', ''];
-    pollMultiple = false;
-    visibilityMode = afterSend(visibilityMode) as typeof visibilityMode;
-    visibleTo = [];
-    pending = [];
-    hoNext = hoEditor = false; hoItems = [];
+      entities: [...(preview?.rich.entities ?? [])],
+      segments: preview && preview.segments.length > 1 ? structuredClone($state.snapshot(preview.segments)) as unknown[] : undefined,
+      pending: pending.map((item) => ({ file: item.file, alt: item.alt, spoiler: item.spoiler })),
+      replyToId: replyTo?.id,
+      quote: quoting ? quoteForTarget(quoting, quoteSourceSpaceId || targetSpace?.id || targetChannel.space_id, targetChannel.space_id) : undefined,
+      cw: cw.trim() || undefined,
+      visibility: visibilityMode === 'members'
+        ? { mode: 'members', member_ids: [...visibleTo] }
+        : visibilityMode === 'system_only' && gates.aside
+          ? { mode: 'system_only' }
+          : undefined,
+      poll: pollDraft.poll,
+      handover: isHandover ? sendDef(hoNext, hoItems) : undefined,
+      sentOffline: sync.status !== 'live',
+    };
+    const viewingAsSnap = viewingAs;
+    let res;
+    try {
+      res = await executeStagedSend(snap, {
+        stagePending: async (items) => {
+          const out = [];
+          for (const item of items) {
+            const original = await stageBlob(item.file, item.file.type, sync.accountId);
+            const thumb = await imageThumbnail(item.file);
+            const thumbnail = thumb ? await stageBlob(thumb, thumb.type, sync.accountId) : null;
+            out.push({
+              blob_hash: original.hash, filename: item.file.name, mime: original.mime, size: item.file.size,
+              ...(thumbnail ? { thumb_blob_hash: thumbnail.hash } : {}),
+              alt_text: item.alt, is_spoiler: item.spoiler,
+            });
+          }
+          if (current?.id === snap.channelId && channelSwitchSeq === snap.switchSeq) uploadError = '';
+          return out;
+        },
+        isLiveValid: () => current?.id === snap.channelId && channelSwitchSeq === snap.switchSeq && composerSignature() === snap.signature,
+        checkNow: () => canSendNow(projection, sync.accountId, snap.channelId, snap.authors, {
+          viewingAs: viewingAsSnap, quoteSourceChannelId: quoteChan, replyChannelId: replyChan,
+        }),
+        createOp: (kind, opScope, id, payload) => { sync.create(kind, opScope, id, payload); },
+        newId: () => sync.newId(),
+        afterSend: stopTyping,
+        clearSnapDraft: (channelId) => {
+          saveDraft(channelId, { text: '', entities: [] });
+          if (current?.id !== channelId) return;
+          draft = '';
+          cw = '';
+          pollOn = false;
+          pollOptions = ['', ''];
+          pollMultiple = false;
+          visibilityMode = afterSend(visibilityMode) as typeof visibilityMode;
+          visibleTo = [];
+          pending = [];
+          hoNext = hoEditor = false; hoItems = [];
+          chosen = null;
+          replyTo = null;
+          quoting = null;
+          quoteSourceSpaceId = '';
+          quoteSensitive = false;
+        },
+      });
+    } catch (error) {
+      if (current?.id === snap.channelId && channelSwitchSeq === snap.switchSeq) {
+        uploadError = `Could not queue the attachment: ${String(error)}`;
+      }
+      return;
+    }
+    if (res.aborted) return;
+    if (!res.sent) {
+      if (current?.id === snap.channelId && channelSwitchSeq === snap.switchSeq) {
+        uploadError = res.reason ?? 'This chat is no longer available.';
+      }
+      return;
+    }
     if (sync.status === 'live') void flushUploads(sync.device);
-    chosen = null;
-    replyTo = null;
-    quoting = null;
-    quoteSourceSpaceId = '';
-    quoteSensitive = false;
   }
 
   function onkey(e: KeyboardEvent) {
@@ -758,7 +841,7 @@
       if (e.key === 'Escape') { e.preventDefault(); dismissedMention = `${draft}|${cursor}`; return; }
     }
     if (e.key === 'ArrowUp' && !draft && !editing && !replyTo && !quoting && !pending.length && !pollOn && !lockedOut) {
-      const latest = visibleMsgs.findLast((m) => !m.deleted && m.account_id === sync.accountId && (!sides?.mine.length || m.authors.every((id) => sides.mine.includes(id))));
+      const latest = latestEditableMessage(visibleMsgs, sync.accountId, new Set(ownSenders.map((m) => m.id)), lineage);
       if (latest) { e.preventDefault(); startEdit(latest); } return;
     }
     if (e.key === 'Escape' && (emojiPicker || completion.length)) { emojiPicker = false; e.preventDefault(); return; }
@@ -843,6 +926,7 @@
     const target = allChannels.find((c) => c.id === targetId);
     const items = forwarding;
     if (lockedOut || !target || !shownNow(target) || target.archived || !items || !speaker || !current) return;
+    if (!canSendNow(projection, sync.accountId, target.id, [speaker], { viewingAs }).ok) return;
     const targetScope = scopeOf(target.space_id);
     const attachments = items.flatMap((item) => item.attachments ?? []).map((a) => {
       const id = sync.newId();
@@ -946,9 +1030,15 @@
   // the front exactly as switched (D-102: subsystems expand only for which side a bubble sits on)
   const shownFront = $derived({ entries: fronting, via: new Map<string, string>() });
   // the conversation's face and words (Figma F5.21 header and info)
-  // whose each of our records is (IDENTITY §4.2); null without a remap
-  const lineage = $derived(lineageOf(projection));
   const nameOf = (id: string) => { const m = people.get(id); return m?.display_name ?? m?.name ?? 'Someone'; };
+  const closedText = $derived(closedForUs ? closedLine(closedForUs.memberIds, nameOf) : null);
+  $effect(() => {
+    const res = nextClosedAnnouncement(closedAnnouncementState, current?.id, closedKey, closedText ?? '');
+    const switchedChannel = res.state.channelId !== closedAnnouncementState.channelId;
+    closedAnnouncementState = res.state;
+    if (res.announce) liveClosed = res.announce;
+    else if (!closedKey || switchedChannel) liveClosed = '';
+  });
   const systemName = $derived(String(projection.rows.system?.[sync.accountId]?.fields.name ?? 'your system'));
   const roomTitle = $derived(lockedOut ? 'Private chat' : current?.kind === 'thread' ? 'Thread'
     : sides?.theirs.length ? sides.theirs.map(nameOf).join(' & ')
@@ -959,14 +1049,21 @@
   // a channel is named with its # (Figma F5.16); a chat that carries a person's or a space's name is not
   const headTitle = $derived(!lockedOut && current && current.kind !== 'thread' && current.kind !== 'member_dm' && !current.special && roomTitle === current.name && space?.kind !== 'dm' ? `# ${roomTitle}` : roomTitle);
   const roomSubtitle = $derived.by(() => {
-    if (lockedOut) return 'Opens while its member is here';
     if (current?.kind === 'thread') return parentChannel ? `in #${parentChannel.name}` : '';
+    if (closedForUs) {
+      if (sides && space) return `Private chat · ${spaceTitle(space, directory.get(space.id), sync.accountId)}`;
+      return space?.kind === 'internal' && !homeHidden ? `Internal · only ${systemName}` : '';
+    }
+    if (lockedOut) return 'Opens while its member is here';
     if (current?.special) {
       const line = specialSubtitle(current.special, homeHidden);
       return current.special === 'handover' && line ? `${line} · ${roomMembers.length} members` : line ?? '';
     }
-    if (sides && space) return sides.mine.length ? `Private · ${sides.mine.map(nameOf).join(' & ')}`
-      : `Private chat · ${spaceTitle(space, directory.get(space.id), sync.accountId)}`;
+    if (sides && space) {
+      const liveMine = lineage ? lineage.currentIds(sides.mine) : sides.mine;
+      return liveMine.length ? `Private · ${liveMine.map(nameOf).join(' & ')}`
+        : `Private chat · ${spaceTitle(space, directory.get(space.id), sync.accountId)}`;
+    }
     if (current?.topic) return current.topic;
     if (space?.kind === 'internal') {
       const here = shownFront.entries.filter((e) => e.subject_type === 'member' && people.has(e.subject_id)).map((e) => nameOf(e.subject_id));
@@ -1139,7 +1236,7 @@
     if (at >= 0 && at < first) shown = page.total - at + PAGE / 2;
   });
   const pinned = $derived(
-    current && !lockedOut ? pinnedMessages(projection, current.id).filter((m) => memberVisible(m, space?.kind, activeMembers, viewingAs)) : [],
+    current && !lockedOut ? pinnedMessages(projection, current.id).filter((m) => canSeeMsg(m, space?.kind)) : [],
   );
   const reacts = $derived(reactions(projection));
 
@@ -1178,7 +1275,7 @@
     if (!latest) return;
     // the account, and with "track reading per member" whoever is fronting (core decides)
     const marks = new Map(marksHere.map((m) => [m.member, m.at]));
-    for (const reader of channelReaders(projection, sync.accountId, current.id, perMember, frontingMembers, ownSenders.map((m) => m.id))) {
+    for (const reader of channelReaders(projection, sync.accountId, current.id, perMember, liveFronting, ownSenders.map((m) => m.id))) {
       const at = reader === '' ? lastRead(projection, current.id, sync.accountId) : marks.get(reader) ?? 0;
       const key = `${current.id}|${reader}`;
       if (latest.occurred_at <= at || marked.get(key) === latest.id) continue;
@@ -1490,6 +1587,7 @@
         </details>
       {/if}
     </header>
+    <p class="sr-only" aria-live="polite">{liveClosed}</p>
     {#if searchHere && current}
       <div class="search-overlay">{#key current.id}<Search {projection} {dark} channelId={current.id} onclose={() => searchHere = false}
         onopen={(m) => { searchHere = false; void tick().then(() => showMessage(m)); }} />{/key}</div>
@@ -1522,7 +1620,7 @@
     {#if current?.kind === 'thread'}
       <div class="thread-origin">
         <span>Original message</span>
-        {#if threadParent && memberVisible(threadParent, space?.kind, activeMembers, viewingAs)}
+        {#if threadParent && canSeeMsg(threadParent, space?.kind)}
           <strong>{authorText(lineage, threadParent, (a) => people.get(a)?.name ?? 'Someone')}</strong>
           <p>{threadParent.deleted ? 'Message deleted' : threadParent.cw ? `Content warning: ${threadParent.cw}` : threadParent.text.slice(0, 240)}</p>
         {:else}
@@ -1537,7 +1635,7 @@
         <button class="ghost older" onclick={showOlder}>Show older messages ({first})</button>
       {/if}
       {#if focusId && !visibleMsgs.some((m) => m.id === focusId)}
-        {#if history && memberVisible(history, ss.find((s) => s.id === history?.space_id)?.kind, activeMembers, viewingAs)}
+        {#if history && canSeeMsg(history, ss.find((s) => s.id === history?.space_id)?.kind)}
           <article class="history-message" data-message-id={history.id}>
             <span class="hint">From server history · {new Date(history.occurred_at).toLocaleString()}</span>
             <strong>{authorText(lineage, history, (id) => people.get(id)?.name ?? 'Someone')}</strong>
@@ -1556,14 +1654,18 @@
         </button>
         {#if olderError}<p class="hint" role="status">{olderError}</p>{/if}
       {/if}
-      {#each lockedOut ? [] : older as o (o.id)}
+      {#each visibleOlder as o (o.id)}
         <article class="older">
           <span class="who">{authorText(lineage, o, (id) => people.get(id)?.name ?? 'Someone')}</span>
           <time>{new Date(o.occurred_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</time>
           {#if o.cw}<div class="hint">Content warning: {o.cw}</div>{:else}<p><RichText text={o.text} entities={o.entities} emoji={emojiById} /></p>{/if}
         </article>
       {/each}
-      {#if lockedOut}
+      {#if isDmClosed && closedForUs && closedText}
+        <div class="service closure">
+          {#if closedForUs.remapId}<a href="#/members/remap/{encodeURIComponent(closedForUs.remapId)}">{closedText}</a>{:else}<span>{closedText}</span>{/if}
+        </div>
+      {:else if lockedOut}
         <div class="locked" role="status">
           <span class="lock-disc"><Icon name="lock" size={28} /></span>
           <strong>This chat is private</strong>
@@ -1589,7 +1691,7 @@
           tag={tagOf(m)}
           {people}
           {dark}
-          lookup={(id) => { const found = messageById(projection, id); return found && memberVisible(found, space?.kind, activeMembers, viewingAs) ? found : undefined; }}
+          lookup={(id) => { const found = messageById(projection, id); return found && canSeeMsg(found, space?.kind) ? found : undefined; }}
           mine={m.account_id === sync.accountId}
           right={alignsRight(asRead(lineage, [m])[0], sync.accountId, alignedIds)}
           onreply={() => { replyTo = m; quoting = null; editing = null; editingParts = null; box?.focus(); }}
@@ -1639,7 +1741,7 @@
     {/if}
     {#if mentionedUnread.length && !lockedOut}<button class="jump-latest jump-mention" onclick={jumpMention} aria-label="{mentionedUnread.length} unread {mentionedUnread.length === 1 ? 'mention' : 'mentions'}{readerName ? ` for ${readerName}` : ''}">@ · {mentionedUnread.length}</button>{/if}
     {#if (!atLatest || returnTo) && !lockedOut}<button class="jump-latest" onclick={jumpLatest} aria-label={returnTo ? 'Back to where you jumped from' : `Jump to latest${pendingUnread ? `, ${pendingUnread} unread` : ''}`}>{returnTo ? '↓ Back' : `↓ Latest${pendingUnread ? ` · ${pendingUnread}` : ''}`}</button>{/if}
-    {#if notSent.length}
+    {#if !lockedOut && notSent.length}
       <ul class="not-sent" aria-label="Messages not sent">
         {#each notSent as issue (issue.id)}
           <li>
@@ -1662,7 +1764,7 @@
       </div>
     {/if}
 
-    {#if optionsOpen && !editing}
+    {#if !lockedOut && optionsOpen && !editing}
       <div class="msg-options" role="group" aria-label="Message options">
         <label>Content warning <input aria-label="Content warning" bind:value={cw} placeholder="Optional label" /></label>
         {#if gates.poll}
@@ -1697,7 +1799,7 @@
       </div>
     {/if}
 
-    {#if pending.length}
+    {#if !lockedOut && pending.length}
       <div class="pending-files" aria-label="Attachments ready to send">
         {#each pending as item, i (item.file.name + i)}
           <div class="pending-file">
@@ -1709,7 +1811,7 @@
         {/each}
       </div>
     {/if}
-    {#if uploadError}<p class="upload-error" role="alert">{uploadError}</p>{/if}
+    {#if !lockedOut && uploadError}<p class="upload-error" role="alert">{uploadError}</p>{/if}
     {#if !lockedOut && !editing && roomSpeakerIds.length > 1}
       <div class="speaker-chips" role="radiogroup" aria-label="Who is speaking">
         {#each roomSpeakerIds as id (id)}
@@ -1824,6 +1926,8 @@
       <button class="send" class:ready={editing ? true : canSend} onclick={() => void send()} aria-label={editing ? 'Save' : aside ? 'Send as aside' : 'Send'} title={editing ? 'Save' : aside ? 'Send as aside' : 'Send'}
         disabled={editing ? (editingParts ? !editingParts.some((part) => part.trim()) : !draft.trim()) : !canSend}><Icon name={editing ? 'read' : 'send'} size={20} /></button>
     </div>
+    {:else if isDmClosed}
+      <p class="composer-closed">{COMPOSER_CLOSED}</p>
     {/if}
     </div>
   </section>
@@ -1833,9 +1937,11 @@
       <div class="info-hero">
         <span class="room-symbol" style={roomDisc.style}>{#if roomDisc.icon}<Icon name={roomDisc.icon} size={32} />{:else if roomDisc.member}<AvatarImage hash={roomDisc.member.avatar_blob} glyph={roomDisc.glyph} name={roomTitle} />{:else if roomDisc.blob}<AvatarImage hash={roomDisc.blob} glyph={roomDisc.glyph} name={roomTitle} />{:else}{roomDisc.glyph}{/if}</span>
         <h2>{roomTitle}</h2>
-        {#if !homeHidden}<p class="info-kind">{space?.kind === 'internal' ? `Internal · only ${systemName}` : sides ? roomSubtitle : space?.kind === 'dm' ? 'Direct message'
+        {#if closedForUs && closedText}
+          <p class="info-kind info-closed">{#if closedForUs.remapId}<a href="#/members/remap/{encodeURIComponent(closedForUs.remapId)}">{closedText}</a>{:else}{closedText}{/if}</p>
+        {:else if !homeHidden}<p class="info-kind">{space?.kind === 'internal' ? `Internal · only ${systemName}` : sides ? roomSubtitle : space?.kind === 'dm' ? 'Direct message'
           : spaceChannels.length > 1 ? `Shared · ${space?.name ?? 'space'}` : `Group · ${accountsLabel(directory.get(space?.id ?? '')?.accounts ?? []) || 'shared'}`}</p>{/if}
-        {#if current?.topic}<p class="info-topic">{current.topic}</p>{/if}
+        {#if current?.topic && !lockedOut}<p class="info-topic">{current.topic}</p>{/if}
       </div>
       <div class="info-actions" hidden={lockedOut}>
         <button onclick={() => setNotifyLevel(notifyLevel === 'none' ? (space?.kind === 'dm' || current?.special === 'handover' ? 'all' : 'mentions') : 'none')} aria-pressed={notifyLevel === 'none'}>
@@ -1851,6 +1957,7 @@
           onchanged={() => dirTick++} oneditgroup={() => (editingGroup = true)} onpermissions={() => (spacePerms = true)}
           oneditchannel={canEditChannel && !(groupEditable && spaceChannels.length <= 1) ? () => (editingChannel = true) : undefined} />
       {/if}
+      {#if !lockedOut}
       <div class="info-tabs"><UnderlineTabs tabs={infoTabs} bind:value={infoTab} label="Chat info" /></div>
       {#if infoShown === 'members'}
         <div class="info-members">
@@ -1879,6 +1986,7 @@
           <a class="info-poll" href="#/chat/{current?.id}/{poll.id}" onclick={() => { if (window.innerWidth < 1280) showInfo = false; }}>
             <Icon name="poll" size={18} /><span class="info-name">{poll.title}<small>{poll.closed ? 'Closed' : 'Open'} · {poll.votes} {poll.votes === 1 ? 'vote' : 'votes'}</small></span></a>
         {:else}<EmptyState icon="poll" label="No polls" />{/each}
+      {/if}
       {/if}
     </aside>
   {/if}
@@ -2216,8 +2324,16 @@
   .list { padding: var(--s-2) var(--s-4) var(--s-3); gap: 0; }
   /* a short chat sits at the bottom, by the composer, like any messenger */
   .list::before { content: ''; flex: 1 0 0; }
+  .list:has(> .service.closure)::before { flex: 0 0 0; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
   .service { display: flex; justify-content: center; margin: 10px 0 var(--s-1); }
-  .service span { padding: 3px var(--s-3); border-radius: var(--r-full); background: color-mix(in srgb, var(--surface-2) 85%, transparent); color: var(--ink-2); font-size: var(--fs-xs); line-height: 17px; font-weight: 500; }
+  .service span, .service a { padding: 3px var(--s-3); border-radius: var(--r-full); background: color-mix(in srgb, var(--surface-2) 85%, transparent); color: var(--ink-2); font-size: var(--fs-xs); line-height: 17px; font-weight: 500; text-decoration: none; }
+  .service.closure { margin: auto 0; }
+  .service.closure a { color: var(--accent); }
+  .service.closure a:hover { text-decoration: underline; }
+  .info-closed a { color: var(--accent); text-decoration: none; }
+  .info-closed a:hover { text-decoration: underline; }
+  .composer-closed { margin: 0; padding: var(--s-3) var(--s-4); text-align: center; color: var(--ink-3); font-size: var(--fs-xs); border-top: 1px solid var(--line); }
   .composer { align-items: center; gap: var(--s-2); padding: var(--s-2); }
   .composer .chip-wrap { flex: none; }
   .send-as { display: grid; place-items: center; padding: 2px; border: 1.5px solid var(--accent); border-radius: 50%; background: none; cursor: pointer; }

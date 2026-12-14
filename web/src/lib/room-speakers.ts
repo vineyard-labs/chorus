@@ -26,7 +26,11 @@ export interface RoomFront { member_id: string; is_primary: boolean; level: stri
 
 /** Who speaks here: everyone fronting or co-conscious (primary first) in `front` mode, the chosen
  * members, the one member, or the authors of our latest message; only those we may write as. */
-export function roomSpeakers(s: SpeakerSetting, ctx: { fronting: RoomFront[]; lastAuthors: string[]; writable: (id: string) => boolean }): string[] {
+export function roomSpeakers(
+  s: SpeakerSetting,
+  ctx: { fronting: RoomFront[]; lastAuthors: string[]; writable: (id: string) => boolean; resolve?: (id: string) => string[] },
+): string[] {
+  const resolve = ctx.resolve ?? ((id: string) => [id]);
   const ids = s.mode === 'front'
     ? [...ctx.fronting].filter((f) => f.level === 'front' || f.level === 'cocon')
       .sort((a, b) => Number(b.is_primary) - Number(a.is_primary)).map((f) => f.member_id)
@@ -34,7 +38,7 @@ export function roomSpeakers(s: SpeakerSetting, ctx: { fronting: RoomFront[]; la
     : s.mode === 'member' ? (s.member ? [s.member] : [])
     : s.mode === 'latch' ? ctx.lastAuthors
     : [];
-  return [...new Set(ids)].filter(ctx.writable);
+  return [...new Set(ids.flatMap(resolve))].filter(ctx.writable);
 }
 
 /** Does a message sit on our side? Ours, and by one of `aligned` (the room's speakers, whoever is

@@ -398,6 +398,38 @@ pub fn default_speaker_for_front(
     )))
 }
 
+/// Default speaker with optional front system, projected lineage rows, and `members`-mode choices
+/// (D-443 single core choke point across WASM and UniFFI).
+pub fn default_speaker_for_front_with_lineage(
+    context_json: &str,
+    system_json: &str,
+    body_id: &str,
+    front_id: &str,
+    rows_json: &str,
+    choices_json: &str,
+    at: i64,
+) -> Result<String, String> {
+    let context: crate::speaker::SpeakerContext = parse("speaker context", context_json)?;
+    let system: Option<crate::front_system::System> =
+        if system_json.is_empty() { None } else { Some(parse("front system", system_json)?) };
+    let lineage =
+        if rows_json.is_empty() { crate::identity::lineage::Lineage::default() } else { lineage_rows(rows_json)? };
+    let choices: Option<Vec<String>> = if choices_json.is_empty() || choices_json == "null" {
+        None
+    } else {
+        Some(parse("speaker choices", choices_json)?)
+    };
+    Ok(js(&crate::speaker::default_speaker_for_front_with_lineage(
+        &context,
+        system.as_ref(),
+        (!body_id.is_empty()).then_some(body_id),
+        (!front_id.is_empty()).then_some(front_id),
+        &lineage,
+        choices.as_deref(),
+        at,
+    )))
+}
+
 /// Who a read marks (SPEC §5.3): `[{member_id, is_primary, level}]` fronting → reader ids (JSON
 /// array; `""` = the account, then members fronting or co-con when `per_member`).
 pub fn read_readers(per_member: bool, fronting_json: &str) -> Result<String, String> {

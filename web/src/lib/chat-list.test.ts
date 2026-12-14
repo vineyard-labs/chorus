@@ -1,6 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { loadCore } from './core';
+import { Lineage } from './lineage';
 import { ARCHIVED, byActivity, chatPrefs, jumpBack, pushJump, stillArchived, chatTime, dayLabel, folderOf, frontEvents, HIDDEN, HIDE_PRIVATE, hideSpoilers, isPrivate, movePin, orderChats, PINS, previewOf, privateVisible, togglePin, dmFace, groupsInto, isSpaceEntry, withSpaces } from './chat-list';
 import type { ChannelRow, MessageRow, SpaceRow } from './data';
+import type { Projection } from './sync/client';
+
+beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
 
 const space = (kind: SpaceRow['kind']): SpaceRow => ({ id: kind, kind, name: kind });
 const channel = (kind: ChannelRow['kind'] = 'text'): ChannelRow => ({ id: 'c', space_id: 's', kind, name: 'general', archived: false });
@@ -177,5 +183,69 @@ describe('spaces as one entry, like Telegram forums (owner, 2026-11-06)', () => 
     const rows = [row('x', 40), club, row('y', 60)];
     expect(orderChats(rows, []).map((r) => r.id)).toEqual(['y', 'space:club', 'x']);
     expect(orderChats(rows, ['x', 'b']).map((r) => r.id)).toEqual(['x', 'space:club', 'y']);
+  });
+  it('resolves Current lineage for kept DMs, ended chats, and swaps', () => {
+    const row = (fields: Record<string, unknown>) => ({ exists: true, fields });
+    const proj = {
+      opaque: 0, fronts: {},
+      rows: {
+        remap: {
+          r1: row({ id: 'r1', account_id: 'acct', effective_at: 100, until_at: null, scope: 'partial', root_id: null, maintainer_id: null, reversed_at: null, hlc: '000000000001-0000-00000001' }),
+        },
+        remap_entry: {
+          'r1|e1': row({ remap_id: 'r1', entry_id: 'e1', position: 0, mode: 'replaced', past: 'keep', counts: 'merged', handles: 'keep' }),
+          'r1|e2': row({ remap_id: 'r1', entry_id: 'e2', position: 1, mode: 'ended', past: 'keep', counts: 'merged', handles: 'keep' }),
+          'r1|e3': row({ remap_id: 'r1', entry_id: 'e3', position: 2, mode: 'replaced', past: 'keep', counts: 'merged', handles: 'keep' }),
+          'r1|e4': row({ remap_id: 'r1', entry_id: 'e4', position: 3, mode: 'replaced', past: 'keep', counts: 'merged', handles: 'keep' }),
+        },
+        remap_member: {
+          'r1|e1|f0': row({ remap_id: 'r1', entry_id: 'e1', side: 'from', member_id: 'wren', position: 0 }),
+          'r1|e1|t0': row({ remap_id: 'r1', entry_id: 'e1', side: 'to', member_id: 'ember', position: 0 }),
+          'r1|e2|f0': row({ remap_id: 'r1', entry_id: 'e2', side: 'from', member_id: 'gone', position: 0 }),
+          'r1|e3|f0': row({ remap_id: 'r1', entry_id: 'e3', side: 'from', member_id: 'swA', position: 0 }),
+          'r1|e3|t0': row({ remap_id: 'r1', entry_id: 'e3', side: 'to', member_id: 'swB', position: 0 }),
+          'r1|e4|f0': row({ remap_id: 'r1', entry_id: 'e4', side: 'from', member_id: 'swB', position: 0 }),
+          'r1|e4|t0': row({ remap_id: 'r1', entry_id: 'e4', side: 'to', member_id: 'swA', position: 0 }),
+        },
+      },
+    } as unknown as Projection;
+    const lineage = new Lineage(proj, 'acct', 150);
+    const dmSpace = space('dm'), homeSpace = space('internal');
+    const own = (id: string) => ['wren', 'ember', 'gone', 'swA', 'swB'].includes(id);
+    const f = (id: string) => [{ subject_type: 'member', subject_id: id, level: 'front', is_primary: true }];
+    const inside = (ids: string[]) => lineage.currentIds(ids);
+
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['wren'] }, dmSpace, f('ember'), null, true, own, f('ember'), inside, lineage)).toBe(true);
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['wren'] }, dmSpace, f('wren'), null, true, own, f('wren'), inside, lineage)).toBe(true);
+    // Ended chat hides even when hidePrivate is false or reader is set
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['gone'] }, dmSpace, f('ember'), 'gone', false, own, f('ember'), inside, lineage)).toBe(false);
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['gone'] }, homeSpace, f('ember'), 'gone', false, own, f('ember'), inside, lineage)).toBe(false);
+    // Swap (swA -> swB, swB -> swA): each side resolves once without swapping back
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['swA'] }, dmSpace, f('swA'), null, true, own, f('swA'), inside, lineage)).toBe(true);
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['swA'] }, dmSpace, f('swB'), null, true, own, f('swB'), inside, lineage)).toBe(false);
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['swB'] }, dmSpace, f('swB'), null, true, own, f('swB'), inside, lineage)).toBe(true);
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['swB'] }, dmSpace, f('swA'), null, true, own, f('swA'), inside, lineage)).toBe(false);
+
+    // Astra H1: Read as compares selected live ID directly without mapping twice on swapped internal chats
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['swA'] }, homeSpace, f('ember'), 'swB', true, own, f('ember'), inside, lineage)).toBe(true);
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['swA'] }, homeSpace, f('ember'), 'swA', true, own, f('ember'), inside, lineage)).toBe(false);
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['swB'] }, homeSpace, f('ember'), 'swA', true, own, f('ember'), inside, lineage)).toBe(true);
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['swB'] }, homeSpace, f('ember'), 'swB', true, own, f('ember'), inside, lineage)).toBe(false);
+  });
+
+  it('skips subsystem expansion without remaps when hidePrivate is off and expands at most once per row otherwise', () => {
+    const home = { kind: 'internal' };
+    const ch = { kind: 'member_dm', member_ids: ['kai'] };
+    const front = [{ subject_type: 'member', subject_id: 'moss', level: 'front', is_primary: true }];
+    let calls = 0;
+    const counted = (ids: string[]) => { calls++; return ids; };
+    const rows = Array.from({ length: 100 }, () => ch);
+
+    for (const r of rows) privateVisible(r, home, front, null, false, undefined, front, counted, null);
+    expect(calls).toBe(0);
+
+    calls = 0;
+    for (const r of rows) privateVisible(r, home, front, null, true, undefined, front, counted, null);
+    expect(calls).toBe(100);
   });
 });

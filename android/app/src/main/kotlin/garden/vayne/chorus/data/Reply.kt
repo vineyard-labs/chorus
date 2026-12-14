@@ -37,20 +37,66 @@ object Reply {
 
     /**
      * Who speaks: the primary fronting member, else the first fronting member, else the only
-     * active member (legacy) or person self member (configured); `null` when nobody clearly fits.
+     * active live member (legacy) or person self member (configured); `null` when nobody clearly fits.
      */
-    fun speaker(model: Model): Member? {
-        // a configured account uses Body's authorship pool; a custom layer gains no fronting role
+    fun speaker(model: Model): Member? = speakerFor(model, null)
+
+    /** The speaker for a reply: [replyAs] read through `Current` lineage while active, else [speaker]. */
+    fun speaker(model: Model, replyAs: String?): Member? = speaker(model, replyAs, null)
+
+    internal fun speakerFor(model: Model, allowed: Set<String>?): Member? {
         val body = model.namedFronts?.let { n -> n.resolved[n.bodyId]?.takeIf { !it.deleted } }
-        val fronting = if (model.namedFronts != null) body?.authorship.orEmpty().filter { it.subjectType == "member" }.map { it.displayEntry() }
+        val rawFronting = if (model.namedFronts != null) body?.authorship.orEmpty().filter { it.subjectType == "member" }.map { it.displayEntry() }
             else model.current.filter { it.subjectType == "member" && it.level == "front" }
+        val fronting = Lineage.resolveEntries(model.lineage, rawFronting)
+        val liveTargets = model.lineage?.currentIds(model.active.map { it.id })?.toSet()
+        val liveActive = model.active.filter { (liveTargets == null || it.id in liveTargets) && (allowed == null || it.id in allowed) }
         val id = (fronting.firstOrNull { it.isPrimary } ?: fronting.firstOrNull())?.subjectId
-        return id?.let { model.member(it) } ?: model.active.singleOrNull()?.takeIf { model.namedFronts == null || it.isSelf }
+        return id?.let { pick -> liveActive.firstOrNull { it.id == pick } }
+            ?: liveActive.singleOrNull()?.takeIf { model.namedFronts == null || it.isSelf }
     }
 
-    /** The speaker for a reply: the mentioned member when the push named one still active. */
-    fun speaker(model: Model, replyAs: String?): Member? =
-        replyAs?.let { id -> model.active.firstOrNull { it.id == id } } ?: speaker(model)
+    /** The speaker for a reply: [replyAs] read through `Current` lineage while active/permitted, else [speakerFor]. */
+    fun speaker(model: Model, replyAs: String?, allowed: Set<String>?): Member? {
+        val liveTargets = model.lineage?.currentIds(model.active.map { it.id })?.toSet()
+        val writableIds = model.active
+            .filter { (liveTargets == null || it.id in liveTargets) && (allowed == null || it.id in allowed) }
+            .mapTo(LinkedHashSet()) { it.id }
+        val picked = ChatSpeaker.resolvePick(replyAs, writableIds, model.lineage)?.let { id -> model.member(id) }
+        return picked ?: speakerFor(model, allowed)
+    }
+
+    sealed class Outcome {
+        data class Ready(val speaker: Member, val payload: JSONObject) : Outcome()
+        data class Refused(val message: String) : Outcome()
+    }
+
+    /** Validate closed_for_us, channel openability (incl. thread ancestry), and permitted speaker via the one choke point. */
+    fun prepare(model: Model, accountId: String, channelId: String, messageId: String?, replyAs: String?, text: String): Outcome {
+        val channel = model.channels.firstOrNull { it.id == channelId }
+            ?: return Outcome.Refused("Open Chorus to reply")
+        if (ChatManage.closedUi(channel, model, model.knownMemberIds) != null || !ChatOrganize.openable(model, null, accountId)(channelId)) {
+            return Outcome.Refused("Open Chorus to reply")
+        }
+        val sides = ChatManage.inheritedSides(channel, model, model.knownMemberIds)
+        val writable = ChatCompose.members(model, accountId)
+            .filter { sides?.mine.isNullOrEmpty() || it.id in sides!!.mine }
+            .mapTo(LinkedHashSet()) { it.id }
+        val who = speaker(model, replyAs, writable)
+            ?: return Outcome.Refused("Nobody is fronting; open Chorus to reply")
+        val check = ChatManage.canSendNow(model, channelId, accountId, listOf(who.id))
+        if (!check.ok) return Outcome.Refused("Open Chorus to reply")
+        return Outcome.Ready(who, payload(channelId, messageId, who.id, text))
+    }
+
+    /** The send turn's work for a quick reply (the one path [onReceive] runs in [Chorus.sendValidated]):
+     * [prepare] against the turn's model, then the one op, or none when refused. */
+    internal fun build(latest: Model, accountId: String, channelId: String, spaceScope: String, messageId: String?,
+        replyAs: String?, text: String, newId: () -> String): Pair<List<ChatManage.QueuedOp>, Outcome> =
+        when (val out = prepare(latest, accountId, channelId, messageId, replyAs, text)) {
+            is Outcome.Refused -> emptyList<ChatManage.QueuedOp>() to out
+            is Outcome.Ready -> listOf(ChatManage.QueuedOp("message.send", newId(), out.payload, spaceScope)) to out
+        }
 
     /** The payload for the reply op. */
     fun payload(channelId: String, replyTo: String?, author: String, text: String): JSONObject = JSONObject()
@@ -90,14 +136,14 @@ object Reply {
         scope.launch {
             val result = try {
                 val chorus = Chorus.get(app)
-                val model = chorus.awaitModel()
-                val who = speaker(model, intent.getStringExtra(EXTRA_AS))
-                if (who == null) {
-                    "Nobody is fronting; open Chorus to reply"
-                } else {
-                    val op = payload(channel, intent.getStringExtra(EXTRA_MESSAGE), who.id, text)
-                    chorus.create("message.send", chorus.newId(), op, scope = space)
-                    "Sent as ${who.shownName}"
+                val msgId = intent.getStringExtra(EXTRA_MESSAGE)
+                val replyAs = intent.getStringExtra(EXTRA_AS)
+                val outcome = chorus.sendValidated { latest, acct ->
+                    build(latest, acct, channel, space, msgId, replyAs, text, chorus::newId)
+                }
+                when (outcome) {
+                    is Outcome.Refused -> outcome.message
+                    is Outcome.Ready -> "Sent as ${outcome.speaker.shownName}"
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "reply failed", e)
