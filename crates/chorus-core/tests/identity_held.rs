@@ -423,3 +423,22 @@ fn permutations(v: &mut Vec<i64>, k: usize, f: &mut dyn FnMut(&[i64])) {
         v.swap(k, i);
     }
 }
+
+/// Astra r2 M3: a resolution a device has not had acked is provisional. Its apply shows on that
+/// device, but never enters the evidence: if the server rejects it, a rebuild of the acked log from
+/// that evidence equals a clean replay.
+#[test]
+fn a_provisional_resolution_never_enters_the_evidence() {
+    let late = split_kit(3, 3, "phone", 1);
+    let acked_ops = vec![holds(1, 1), switch_to(2, 2, "pc", &["kit"], 2000), late.clone()];
+    let mut pending = review(4, 0, &format!("held:{}", late.id), "apply");
+    pending.seq = None;
+    let mut with_pending = acked_ops.clone();
+    with_pending.push(pending);
+    let shown = held::fold(ACCT, &with_pending, &held::Evidence::default());
+    assert_eq!(shown.outcomes[&late.id], held::Outcome::Applied, "the writing device shows it applied");
+    let clean = held::fold(ACCT, &acked_ops, &held::Evidence::default());
+    let rebuilt = held::fold(ACCT, &acked_ops, &shown.evidence);
+    assert_eq!(verdicts(&rebuilt), verdicts(&clean));
+    assert_eq!(rebuilt.never_applied.iter().collect::<Vec<_>>(), [&late.id]);
+}

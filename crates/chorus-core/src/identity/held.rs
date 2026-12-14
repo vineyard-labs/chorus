@@ -376,6 +376,9 @@ struct State<'a> {
     participating: BTreeSet<String>,
     applied: BTreeSet<String>,
     ever_won: BTreeSet<String>,
+    /// Ops applied, and resolutions that won, only through ops not yet acked: shown on the writing
+    /// device, never evidence (a rejected op never happened; Astra r2 M3).
+    provisional: BTreeSet<String>,
     t_held: Option<i64>,
     /// The evidence pins the turn-on: every acked op this fold judges arrived after it.
     epoch_on: bool,
@@ -540,14 +543,14 @@ impl State<'_> {
     fn settle(&mut self, op: &str, decider: &str, seq: Option<i64>) {
         let fresh = !self.pinned(decider);
         if fresh {
-            match self.outcome(op) {
-                Outcome::Applied => {
-                    self.applied.insert(op.into());
-                }
-                Outcome::Replaced { by } if !by.is_empty() => {
-                    self.applied.insert(op.into());
-                }
-                _ => {}
+            let folds = match self.outcome(op) {
+                Outcome::Applied => true,
+                Outcome::Replaced { by } => !by.is_empty(),
+                _ => false,
+            };
+            if folds {
+                let into = if seq.is_some() { &mut self.applied } else { &mut self.provisional };
+                into.insert(op.into());
             }
         }
         let Some(&i) = self.remap_at.get(op) else { return };
@@ -834,7 +837,9 @@ fn resolve(st: &mut State, o: &Op) {
     }
     let by = o.payload["by"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
     st.regs.insert(item.into(), Reg { hlc: o.hlc, op_id: o.id.clone(), resolution, by });
-    if !st.pinned(&o.id) {
+    if o.seq.is_none() {
+        st.provisional.insert(o.id.clone());
+    } else if !st.pinned(&o.id) {
         st.ever_won.insert(o.id.clone());
     }
     if st.items.contains_key(item) {
@@ -875,7 +880,8 @@ fn finish(mut st: State, ops: &[&Op], t_held_op: Option<String>, through: Option
             st.items[i].at_ingest && matches!(st.items[i].reason, Reason::Late | Reason::Unsettled | Reason::Lineage)
         });
         let companions = st.remap_at.get(op).is_some_and(|&i| st.remaps[i].companions);
-        if !held_at_ingest || companions || st.applied.contains(op) {
+        // a provisional apply shows the op applied on this device: not erasable while it stands
+        if !held_at_ingest || companions || st.applied.contains(op) || st.provisional.contains(op) {
             continue;
         }
         let item_prefix = format!("{ITEM_PREFIX}{op}");
@@ -888,7 +894,8 @@ fn finish(mut st: State, ops: &[&Op], t_held_op: Option<String>, through: Option
             // one of O's items (allowed) or another op's (not about O at all)
             if p.kind == "front.review_resolve" && p.v == 2 {
                 let own = p.payload["review_id"].as_str().is_some_and(|r| r.starts_with(&item_prefix));
-                return !own && names(&p.payload["by"], op, &item_prefix) && st.ever_won.contains(&p.id);
+                let won = st.ever_won.contains(&p.id) || st.provisional.contains(&p.id);
+                return !own && names(&p.payload["by"], op, &item_prefix) && won;
             }
             (entity.is_some() && p.entity() == entity.as_deref()) || names(&p.payload, op, &item_prefix)
         });
