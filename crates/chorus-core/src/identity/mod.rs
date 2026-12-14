@@ -818,8 +818,17 @@ impl From<Effects> for EffectOverrides {
 }
 
 impl EffectOverrides {
-    pub(crate) fn merged_one_shown(&self, ty: &Effects) -> Option<OneShown> {
-        self.one_shown.clone().merge_over(ty.one_shown.clone())
+    pub fn is_all_inherit(&self) -> bool {
+        self.see.is_inherit()
+            && self.act.is_inherit()
+            && self.inseparable.is_inherit()
+            && self.one_shown.is_inherit()
+            && self.side.is_inherit()
+            && self.shown.is_inherit()
+            && self.present.is_inherit()
+            && self.listed.is_inherit()
+            && self.posts.is_inherit()
+            && self.see_messages.is_inherit()
     }
 
     fn merge_dir(ov: Override<DirectedOverride>, ty: Option<Directed>) -> Option<Directed> {
@@ -859,7 +868,7 @@ impl EffectOverrides {
             see: Self::merge_dir(self.see, ty.see),
             act: Self::merge_dir(self.act, ty.act),
             inseparable: self.inseparable.merge_over(ty.inseparable),
-            one_shown: self.merged_one_shown(ty),
+            one_shown: self.one_shown.clone().merge_over(ty.one_shown.clone()),
             side: Self::merge_dir(self.side, ty.side),
             shown: Self::merge_dir(self.shown, ty.shown),
             present: Self::merge_present(&self.present, ty.present.as_ref()),
