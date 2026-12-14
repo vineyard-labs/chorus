@@ -134,6 +134,13 @@ def cargo_test(profile, extra):
     return ['cargo', 'test', '--workspace', '--profile', profile, '--', *extra]
 
 
+def perf_args(name):
+    """libtest arguments that run one budget test. Core's benches are `#[ignore]`d so a plain
+    `cargo test` never times them; without `--include-ignored` the perf pass reported them as
+    ignored and passed without measuring anything (found 2026-12-15, wave-1 batch)."""
+    return ['--include-ignored', '--nocapture', name]
+
+
 def listed_tests(profile):
     """The test names cargo would run, so both test lists are checked against the real names."""
     cmd = ['cargo', 'test', '--workspace', '--profile', profile, '--', '--list']
@@ -290,7 +297,7 @@ def main():
         if perf:
             # only the budget and load-sensitive tests, each alone and in series (merges, deploys)
             for name in timing_tests(profile):
-                run(cargo_test(profile, ['--nocapture', name]), env=env)
+                run(cargo_test(profile, perf_args(name)), env=env)
         else:
             # both lists are skipped: they fail for another checkout's compile, not the commit
             skip = [a for name in timing_tests(profile) for a in ('--skip', name)]

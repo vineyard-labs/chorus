@@ -5109,3 +5109,14 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   before starting the full export. Checking once left an empty document on the emulator.
 - Back can hide a Material sheet before its dismiss callback. On Keep editing, mount the drawer
   again with the retained step and draft so the selection stays visible.
+
+## `verify.py --perf` silently skipped core's ignored benches (2026-12-15, Claude Opus 5.5)
+
+- Core's speed benches (`identity::tests::resolve_500_members`, `front_history`/`front_effective`
+  `ten_thousand_*`) are `#[ignore = "release performance check"]` so a plain `cargo test` never
+  times them. The perf pass ran each `TIMING_TESTS` name with `--nocapture <name>` only, so libtest
+  reported them as `ignored` and the pass went green without measuring anything. Every gate since
+  4fb74b47 (2026-11-29) has this gap; writers' own bench runs (with `--ignored`) were the only check.
+- Fixed: `verify.perf_args` adds `--include-ignored` (scripts/test_verify.py guards it). Each list
+  entry already matches exactly one test (`listed_tests`), so nothing else ignored is swept in.
+- Reading a gate log: a budget test that says `ignored` in the perf section is a gate bug, not a pass.

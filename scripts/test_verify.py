@@ -43,5 +43,12 @@ class ChangedBaseTests(unittest.TestCase):
         self.assertIn([sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"], commands)
 
 
-if __name__ == "__main__":
+class PerfArgsTests(unittest.TestCase):
+    def test_perf_pass_runs_ignored_benches(self):
+        # resolve_500_members and the front benches are #[ignore]d; the perf pass must still run them
+        self.assertIn('--include-ignored', verify.perf_args('resolve_500_members'))
+        self.assertEqual(verify.perf_args('x')[-1], 'x')
+
+
+if __name__ == '__main__':
     unittest.main()
