@@ -95,41 +95,33 @@ class ReplyTest {
         assertEquals(LineageFixture.ember, ready.speaker.id)
     }
 
-    @Test fun quickReplyRevalidatesInsideAtomicDispatcherBeforeEnqueue() = runBlocking {
-        val perms = ChannelPermissions.snapshot(org.json.JSONObject().put("rows", org.json.JSONObject()
-            .put("space", org.json.JSONObject().put("dm", org.json.JSONObject().put("exists", true)
-                .put("fields", org.json.JSONObject().put("kind", "dm").put("owner_account_id", LineageFixture.ME))))))
-        val dm = ChatSpace("dm", "dm", "Robin")
-        val ch = ChatChannel("ch_priv", "dm", "member_dm", "Private", null, listOf(LineageFixture.ash))
-        fun modelWith(ended: Boolean): Model {
-            val base = if (ended) LineageFixture.model(LineageFixture.Remap(LineageFixture.Change(listOf(LineageFixture.ash), emptyList(), "ended")))
-            else LineageFixture.model()
-            return Model(
-                base.members, base.groups, base.membership,
-                listOf(Entry("member", LineageFixture.ash, "front", true)),
-                base.since, base.switches,
-                spaces = listOf(dm), channels = listOf(ch), channelPermissionState = perms, lineage = base.lineage,
-            )
-        }
+    /** A quick reply as onReceive sends it: the production reader, then [Reply.build], in one store turn. */
+    private fun quickReply(read: () -> Model): Pair<Reply.Outcome?, List<ChatManage.QueuedOp>> = runBlocking {
         val disp = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val queued = mutableListOf<ChatManage.QueuedOp>()
         try {
-            val live = modelWith(ended = true)
-            val queued = mutableListOf<ChatManage.QueuedOp>()
-            val outcome = Reply.sendValidated(
-                dispatcher = disp,
-                readLatest = { live to LineageFixture.ME },
-                channelId = "ch_priv",
-                spaceScope = "space:dm",
-                messageId = null,
-                replyAs = LineageFixture.ash,
-                text = "hello",
-                newId = { "op1" },
-                commit = { queued += it },
-            )
-            assertEquals(Reply.Outcome.Refused("Open Chorus to reply"), outcome)
-            assertTrue(queued.isEmpty())
+            val outcome = ChatManage.runValidatedSend(disp, readLatest = { read() to LineageFixture.ME },
+                validateAndBuild = { latest, acct -> Reply.build(latest, acct, "ch", "space:dm", "m0", LineageFixture.ash, "hello") { "op1" } },
+                commit = { queued += it })
+            outcome to queued
         } finally {
             disp.close()
         }
+    }
+
+    @Test fun quickReplyThroughTheProductionReaderSendsAsTheKeptSpeakerAndRefusesOnceTheyEnd() {
+        val cache = KeptToAsh.projected()
+        val current = Model.parse(cache, LineageFixture.ME, now = LineageFixture.NOW)
+        // open: one reply, as Ash, to the notified message
+        val (sent, ops) = quickReply { Chorus.readForSend(false, false, current, cache, { cache.toString() }, LineageFixture.ME, LineageFixture.NOW).sendModel }
+        assertEquals(LineageFixture.ash, (sent as Reply.Outcome.Ready).speaker.id)
+        assertEquals(listOf("message.send"), ops.map { it.kind })
+        assertEquals("m0", ops.single().payload.getString("reply_to"))
+        assertEquals(listOf(LineageFixture.ash), ops.single().payload.getJSONArray("authors").let { a -> List(a.length()) { a.getString(it) } })
+        // a sync update ends Ash while its rebuild is queued behind the reply: refused, nothing queued
+        val replica = KeptToAsh.projected(KeptToAsh.ashEnds)
+        val (refused, none) = quickReply { Chorus.readForSend(false, true, current, cache, { replica.toString() }, LineageFixture.ME, LineageFixture.NOW).sendModel }
+        assertEquals(Reply.Outcome.Refused("Open Chorus to reply"), refused)
+        assertTrue(none.isEmpty())
     }
 }

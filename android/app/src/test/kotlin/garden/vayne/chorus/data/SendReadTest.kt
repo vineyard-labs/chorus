@@ -14,9 +14,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.Executors
 
-/** The model a send is checked against (Chorus.sendValidated's reader): never older than the replica. */
-class SendReadTest {
-    /** A DM whose private chat is kept to Ash alone, over the fixture's real projection. */
+/** A DM space "dm" whose private chat "ch" is kept to Ash alone, Ash and Wren fronting, over the fixture's real projection. */
+internal object KeptToAsh {
     private fun withDm(p: JSONObject): JSONObject {
         val rows = p.getJSONObject("rows")
         rows.put("space", JSONObject().put("dm", JSONObject().put("exists", true).put("fields", JSONObject()
@@ -30,7 +29,14 @@ class SendReadTest {
     private val front = listOf(LineageFixture.Op(NOW - 1000, "front.switch", LineageFixture.recordId(900), JSONObject().put("entries",
         JSONArray(listOf(ash, LineageFixture.wren).mapIndexed { i, id -> JSONObject().put("subject_type", "member").put("subject_id", id)
             .put("level", "front").put("is_primary", i == 0) }))))
-    private fun projected(vararg remaps: LineageFixture.Remap) = withDm(LineageFixture.projected(remaps.toList(), front))
+    fun projected(vararg remaps: LineageFixture.Remap) = withDm(LineageFixture.projected(remaps.toList(), front))
+    /** A sync update: Ash's lineage ends, a little after the switch. */
+    val ashEnds = LineageFixture.Remap(LineageFixture.Change(listOf(ash), emptyList(), "ended"), at = NOW - 500)
+}
+
+/** The model a send is checked against (Chorus.sendValidated's reader): never older than the replica. */
+class SendReadTest {
+    private fun projected(vararg remaps: LineageFixture.Remap) = KeptToAsh.projected(*remaps)
 
     private fun check(model: Model) = ChatManage.canSendNow(model, "ch", ME, listOf(ash))
 
@@ -58,7 +64,7 @@ class SendReadTest {
         val current = Model.parse(cache, ME, now = NOW)
         assertTrue(check(current).ok)
         // a sync update ends Ash; its rebuild is queued behind this send, so only the replica has it
-        val replica = projected(LineageFixture.Remap(LineageFixture.Change(listOf(ash), emptyList(), "ended"), at = NOW - 500))
+        val replica = projected(KeptToAsh.ashEnds)
         val (committed, err) = send { Chorus.readForSend(false, true, current, cache, { replica.toString() }, ME, NOW).sendModel }
         assertTrue("refused: $err", err is IllegalStateException)
         assertEquals(ChatManage.COMPOSER_CLOSED, err?.message)

@@ -9,7 +9,6 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -90,27 +89,14 @@ object Reply {
         return Outcome.Ready(who, payload(channelId, messageId, who.id, text))
     }
 
-    internal suspend fun sendValidated(
-        dispatcher: CoroutineDispatcher,
-        readLatest: () -> Pair<Model, String>,
-        channelId: String,
-        spaceScope: String,
-        messageId: String?,
-        replyAs: String?,
-        text: String,
-        newId: () -> String,
-        commit: (List<ChatManage.QueuedOp>) -> Unit,
-    ): Outcome = ChatManage.runValidatedSend(
-        dispatcher = dispatcher,
-        readLatest = readLatest,
-        validateAndBuild = { latest, acct ->
-            when (val out = prepare(latest, acct, channelId, messageId, replyAs, text)) {
-                is Outcome.Refused -> emptyList<ChatManage.QueuedOp>() to out
-                is Outcome.Ready -> listOf(ChatManage.QueuedOp("message.send", newId(), out.payload, spaceScope)) to out
-            }
-        },
-        commit = commit,
-    )
+    /** The send turn's work for a quick reply (the one path [onReceive] runs in [Chorus.sendValidated]):
+     * [prepare] against the turn's model, then the one op, or none when refused. */
+    internal fun build(latest: Model, accountId: String, channelId: String, spaceScope: String, messageId: String?,
+        replyAs: String?, text: String, newId: () -> String): Pair<List<ChatManage.QueuedOp>, Outcome> =
+        when (val out = prepare(latest, accountId, channelId, messageId, replyAs, text)) {
+            is Outcome.Refused -> emptyList<ChatManage.QueuedOp>() to out
+            is Outcome.Ready -> listOf(ChatManage.QueuedOp("message.send", newId(), out.payload, spaceScope)) to out
+        }
 
     /** The payload for the reply op. */
     fun payload(channelId: String, replyTo: String?, author: String, text: String): JSONObject = JSONObject()
@@ -153,10 +139,7 @@ object Reply {
                 val msgId = intent.getStringExtra(EXTRA_MESSAGE)
                 val replyAs = intent.getStringExtra(EXTRA_AS)
                 val outcome = chorus.sendValidated { latest, acct ->
-                    when (val out = prepare(latest, acct, channel, msgId, replyAs, text)) {
-                        is Outcome.Refused -> emptyList<ChatManage.QueuedOp>() to out
-                        is Outcome.Ready -> listOf(ChatManage.QueuedOp("message.send", chorus.newId(), out.payload, space)) to out
-                    }
+                    build(latest, acct, channel, space, msgId, replyAs, text, chorus::newId)
                 }
                 when (outcome) {
                     is Outcome.Refused -> outcome.message
