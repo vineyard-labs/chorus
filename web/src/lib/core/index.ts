@@ -134,10 +134,7 @@ export const core = {
    *  §5.4.1). Only `lib/duals.ts` asks (D-443). */
   identityShown: (projection: Json, accountId: string, at: number): Shown => JSON.parse(wasm.identityShown(JSON.stringify(projection), accountId, at)),
   feedParse: (q: string): Json => JSON.parse(wasm.feedParse(q)),
-  /** Who the speaker chip shows before anyone picks (SPEC §5.2, D-074). */
-  defaultSpeaker: (context: SpeakerContext): string[] => JSON.parse(wasm.defaultSpeaker(JSON.stringify(context))),
-  defaultSpeakerForFront: (context: SpeakerContext, system: FrontSystem, bodyId: string, frontId = ''): string[] =>
-    JSON.parse(wasm.defaultSpeakerForFront(JSON.stringify(context), JSON.stringify(system), bodyId, frontId)),
+  /** Who the speaker chip shows before anyone picks, resolved through lineage (SPEC §5.2, D-074). */
   defaultSpeakerForFrontWithLineage: (
     context: SpeakerContext,
     system: FrontSystem | null,
