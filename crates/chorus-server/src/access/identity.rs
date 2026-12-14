@@ -348,7 +348,42 @@ impl ChatReader {
 /// empty for an account with no remap row (one indexed lookup). Otherwise from this thread's cache,
 /// keyed on the account's config revision, which every remap op bumps (`Touch::Config`): one load
 /// per revision per thread, never one per message or per recipient (I3f r2 finding 6).
+///
+/// Inside [`lineage_scope`] (one notification decision) an account's handle is read once and
+/// reused, so a mention of many members asks SQL once, not once per target (I3f r3, Astra r2 6).
 pub fn lineage(conn: &Connection, account: &str) -> anyhow::Result<Rc<chorus_core::identity::lineage::Lineage>> {
+    if let Some(held) = LINEAGE_SCOPE.with(|s| s.borrow().as_ref().and_then(|m| m.get(account).cloned())) {
+        return Ok(held);
+    }
+    let lineage = lineage_unscoped(conn, account)?;
+    LINEAGE_SCOPE.with(|s| {
+        if let Some(m) = s.borrow_mut().as_mut() {
+            m.insert(account.to_string(), lineage.clone());
+        }
+    });
+    Ok(lineage)
+}
+
+/// Runs `f` with request-local lineage handles: every [`lineage`] inside reads an account once.
+/// Only for work that writes no remap row while it runs (`activity::on_op`, `process_due`); a
+/// nested scope joins the outer one.
+pub(crate) fn lineage_scope<R>(f: impl FnOnce() -> R) -> R {
+    if LINEAGE_SCOPE.with(|s| s.borrow().is_some()) {
+        return f();
+    }
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            LINEAGE_SCOPE.with(|s| *s.borrow_mut() = None);
+        }
+    }
+    LINEAGE_SCOPE.with(|s| *s.borrow_mut() = Some(std::collections::HashMap::new()));
+    let _end = End;
+    f()
+}
+
+fn lineage_unscoped(conn: &Connection, account: &str) -> anyhow::Result<Rc<chorus_core::identity::lineage::Lineage>> {
+    LINEAGE_PROBES.with(|n| n.set(n.get() + 1));
     if !crate::remap::has_any(conn, account)? {
         return Ok(Rc::new(chorus_core::identity::lineage::Lineage::default()));
     }
@@ -1609,6 +1644,20 @@ fn bump_chats(conn: &Connection, finder: &str, key: &str, seq: i64, o: &Op) -> a
 thread_local! {
     static LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static LINEAGE_LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LINEAGE_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`lineage_scope`]'s handles by account; `None` outside a scope.
+    static LINEAGE_SCOPE: std::cell::RefCell<Option<std::collections::HashMap<String, LineageHandle>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+type LineageHandle = Rc<chorus_core::identity::lineage::Lineage>;
+
+/// How many times [`lineage`] asked SQL whether an account has remaps (`remap::has_any`) on this
+/// thread. The cost test pins that a notification decision asks once per account, not once per
+/// mention target (I3f r3, Astra r2 6); nothing else reads it.
+#[doc(hidden)]
+pub fn lineage_probes_on_this_thread() -> u64 {
+    LINEAGE_PROBES.with(std::cell::Cell::get)
 }
 
 /// How many times [`lineage`] read an account's remap rows on this thread (a cache miss). The cost

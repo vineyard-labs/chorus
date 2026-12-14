@@ -322,6 +322,11 @@ fn own_kind(
 
 /// Queue notifications for a freshly accepted op (inside the ingest transaction).
 pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
+    // one lineage handle per account for the whole decision (I3f r3, Astra r2 6)
+    crate::access::identity::lineage_scope(|| on_op_scoped(conn, o, now))
+}
+
+fn on_op_scoped(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
     let Some(author) = o.account_id.as_deref() else { return Ok(()) };
     // a configured account's Body presence edits (D-080) count like the legacy switch kinds
     let body_change = o.kind == "front.change"
@@ -1242,6 +1247,11 @@ fn refresh_poll_nudge(
 
 /// Deliver due activity notifications; returns the pushes to send after the lock is released.
 pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outbound>> {
+    // one lineage handle per account across the batch: delivery writes no remap row
+    crate::access::identity::lineage_scope(|| process_due_scoped(conn, now))
+}
+
+fn process_due_scoped(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outbound>> {
     let mut st = conn.prepare_cached(
         "SELECT id, recipient_account_id, payload, kind, source_op_id FROM notification
          WHERE kind IN ('mention', 'dm', 'reply', 'message', 'member_dm', 'own_switch', 'post', 'post_reply', 'poll_nudge', 'alert_request', 'alert_accepted', 'handover')

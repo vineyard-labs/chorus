@@ -1062,6 +1062,43 @@ fn reply_as_at_delivery_follows_the_pref_and_the_original_mention_only() {
     assert_eq!(reply_as(&w, &m2), None, "turned off while queued: no suggestion");
 }
 
+/// I3f r3 (Astra r2 6): one notification decision asks SQL for an account's remaps once, not once
+/// per mention target: a group mention reaching 3 or 12 of our members (none with a rule of its
+/// own, so each falls back through lineage) costs the same few probes.
+#[test]
+fn a_group_mention_asks_for_remaps_once_per_account_not_per_target() {
+    use chorus_server::access::identity::lineage_probes_on_this_thread;
+    let probes = |n: usize| -> u64 {
+        let mut w = World::new();
+        w.enable_ident2();
+        let a = w.account("system", "alpha");
+        let b = w.account("person", "bravo");
+        let b_self = w.member(&b, "Bravo");
+        let group = w.group(&a, "Choir", "group");
+        for i in 0..n {
+            let m = w.member(&a, &format!("Singer{i}"));
+            w.group_member(&a, &group, &m);
+        }
+        let shared = w.space(&a, "shared", "Club");
+        w.join(&a, &shared, &b);
+        let ch = w.channel(&a, &shared, "text", "general", json!({}));
+        let at = w.at();
+        let before = lineage_probes_on_this_thread();
+        let entities = json!({ "entities": [World::mention_group(&group)] });
+        let m = w.say_at(&b, &shared, &ch, &[&b_self], "all of you", at, entities);
+        let after = lineage_probes_on_this_thread();
+        let queued = w.count(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND json_extract(payload, '$.message_id') = ?2",
+            &[&a, &m],
+        );
+        assert_eq!(queued, 1, "the group mention reaches alpha");
+        after - before
+    };
+    let (few, many) = (probes(3), probes(12));
+    assert_eq!(few, many, "probes do not grow with the targets ({few} for 3, {many} for 12)");
+    assert!(many <= 4, "a handful per decision, got {many}");
+}
+
 /// I3f r2 (F8): a REST send decides everything at its own `now`, the reply target too. A chat kept
 /// to Wren while Wren → Ember applies (until a bound that is long past by the wall clock): Ember
 /// fronts, so at the send's `now` the chat and the message to reply to are there for us; by the
