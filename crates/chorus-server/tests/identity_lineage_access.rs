@@ -923,6 +923,95 @@ fn a_reply_target_is_judged_at_the_sends_now_not_the_wall_clock() {
     assert!(matches!(sent, Ok(Some(_))), "the reply is judged when it is sent: {sent:?}");
 }
 
+/// I3f r2 (F9): kept-chat access through a merge (two members → one), a split beyond the sticky
+/// speaker (one → two: both heirs see and speak, either fronting opens it), and the reversal of an
+/// `ended` remap, which gives the closed chat back.
+#[test]
+fn merged_split_and_reversed_ended_remaps_carry_kept_chat_access() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let ash = w.member(&a, "Ash");
+    let birch = w.member(&a, "Birch");
+    let cedar = w.member(&a, "Cedar");
+    let dune = w.member(&a, "Dune");
+    let elm = w.member(&a, "Elm");
+    let fir = w.member(&a, "Fir");
+    let gone = w.member(&a, "Gone");
+    let (space, _) = dm(&mut w, &a, &b);
+    let ch_ash = w.private_channel(&a, &space, "AshDM", &[&ash]);
+    let ch_birch = w.private_channel(&a, &space, "BirchDM", &[&birch]);
+    let ch_dune = w.private_channel(&a, &space, "DuneDM", &[&dune]);
+    let ch_gone = w.private_channel(&a, &space, "GoneDM", &[&gone]);
+    let t = w.at();
+    create_remap(
+        &mut w,
+        &a,
+        t,
+        None,
+        json!([
+            remap_entry("merge", &[&ash, &birch], &[&cedar], "replaced"),
+            remap_entry("split", &[&dune], &[&elm, &fir], "replaced"),
+        ]),
+    );
+    let t = w.at();
+    let ended = create_remap(&mut w, &a, t, None, json!([remap_entry("end", &[&gone], &[], "ended")]));
+    let pa = Principal::owner(&a);
+    let kept_to = |w: &World, ch: &str, now: i64| match identity::policy(&w.c, &a, ch, now).unwrap().kept {
+        Kept::Members(m) => Some(m.as_slice().to_vec()),
+        _ => None,
+    };
+    let send_as = |w: &mut World, ch: &str, who: &str| -> bool {
+        let now = w.at();
+        let input =
+            messages::MessageIn { text: "hi".into(), authors: Some(vec![who.to_string()]), ..Default::default() };
+        matches!(messages::send(&w.c, &pa, ch, &input, now), Ok(Some(_)))
+    };
+    let shown = |w: &mut World, ch: &str| -> bool {
+        let now = w.at();
+        let mut view = CurrentView::new_at(&w.c, &pa, now).unwrap();
+        view.channel_visible(ch).unwrap() && view.kept_chat_visible(ch).unwrap()
+    };
+
+    // merged: Cedar holds both old chats and speaks in each
+    w.legacy_switch(&a, json!([World::entry("front", &cedar)]));
+    for ch in [&ch_ash, &ch_birch] {
+        let now = w.at();
+        assert_eq!(kept_to(&w, ch, now), Some(vec![cedar.clone()]));
+        assert!(shown(&mut w, ch), "the merged heir sees each chat");
+        assert!(send_as(&mut w, ch, &cedar), "and speaks in it");
+    }
+    assert!(!shown(&mut w, &ch_dune), "Cedar does not hold Dune's chat");
+
+    // split beyond the sticky speaker: either heir fronting opens it, and both speak
+    for (fronting, other) in [(&elm, &fir), (&fir, &elm)] {
+        w.legacy_switch(&a, json!([World::entry("front", fronting)]));
+        assert!(shown(&mut w, &ch_dune), "a split heir fronting opens the chat");
+        assert!(send_as(&mut w, &ch_dune, fronting) && send_as(&mut w, &ch_dune, other), "both heirs speak");
+        // a write recorded as Dune reads as its heirs (§4.11), so it stands; a bystander does not
+        assert!(send_as(&mut w, &ch_dune, &dune));
+        assert!(!send_as(&mut w, &ch_dune, &cedar), "Cedar is not Dune's heir");
+        // with no author named, the default speaker is an heir the chat allows
+        let now = w.at();
+        let input = messages::MessageIn { text: "default".into(), ..Default::default() };
+        let sent = messages::send(&w.c, &pa, &ch_dune, &input, now).unwrap().expect("sent");
+        let author = sent.op.payload["authors"][0].as_str().unwrap_or_default().to_string();
+        assert!(author == *elm || author == *fir, "default speaker {author} is a split heir");
+    }
+
+    // ended, then reversed: closed for us, then Gone's again
+    w.legacy_switch(&a, json!([World::entry("front", &gone)]));
+    let now = w.at();
+    assert_eq!(identity::policy(&w.c, &a, &ch_gone, now).unwrap().kept, Kept::Closed);
+    assert!(!shown(&mut w, &ch_gone));
+    reverse_remap(&mut w, &a, &ended, true);
+    let now = w.at();
+    assert_eq!(kept_to(&w, &ch_gone, now), Some(vec![gone.clone()]));
+    assert!(shown(&mut w, &ch_gone), "the reversal reopens the chat");
+    assert!(send_as(&mut w, &ch_gone, &gone), "and Gone speaks there again");
+}
+
 /// I3f r2 (F6): an account with remaps pays for them once per remap revision on a thread, not per
 /// message, per recipient or per request: a run of mentions fanned out reads the remap rows at most
 /// once, a new revision (a reversal) once more, and a second `CurrentView` loads no `Config`.

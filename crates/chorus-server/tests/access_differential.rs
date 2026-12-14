@@ -5587,6 +5587,134 @@ fn reg_i3f_remaps_in_differential_agree_with_reference() {
     run_case(&spec, &case_num, &steps).expect("I3f remap differential regression failed");
 }
 
+/// I3f r2 (F9): a differential run across a remap's `until_at`. Alpha fronts m0 and writes a
+/// message whose audience is m1; then m1 → m0 (`replaced`) holds for 2.5 s of the run's clock. The
+/// server and the reference are compared on both sides of the bound by the time-exact readers
+/// (`CurrentView::new_at` for every account and message, the write probes, the notification
+/// checks, delivery at the run's clock). The REST reads of the ordinary read matrix judge at the
+/// wall clock, which is past the bound from the start, so they are not run once the bounded remap
+/// exists; the generator keeps its windows on one side of both clocks for that reason. The run
+/// checks that the bound changes the reference's answer, so the crossing is not vacuous.
+#[test]
+fn reg_i3f_a_run_across_until_at_agrees_with_reference_on_both_sides() {
+    let init = InitConfig {
+        seed: 0x13f_0002,
+        d_is_admin: false,
+        has_guest_c: true,
+        follow_b_to_a: true,
+        open_restore_early: false,
+        build_deep_thread: false,
+        identity_level: false,
+    };
+    let run = || -> Result<(), TestCaseError> {
+        let mut h = WorldHarness::new(&init);
+        let steps = [
+            GenStep::FrontSwitch { actor: 0, member_sel: 0, clear: false },
+            GenStep::SendMessage {
+                actor: 0,
+                dev: 0,
+                ch: 0,
+                vis: MsgVis::MembersGroupOrFirst,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: false,
+            },
+            GenStep::SendMessage {
+                actor: 1,
+                dev: 0,
+                ch: 3,
+                vis: MsgVis::All,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: true,
+            },
+        ];
+        let mut audience_msg = None;
+        for (idx, step) in steps.iter().enumerate() {
+            let before = h.messages.len();
+            h.run_step(step, idx)?;
+            if idx == 1 {
+                audience_msg = h.messages.get(before).map(|m| m.id.clone());
+            }
+        }
+        let audience_msg = audience_msg.expect("alpha's message to m1 is accepted");
+        let (m0, m1) = (h.accounts[0].members[0].clone(), h.accounts[0].members[1].clone());
+        let rid = h.next_id(88);
+        let scope = format!("account:{}", h.accounts[0].id);
+        let until = h.now + 2_500;
+        let payload = json!({
+            "effective_at": h.now - 10_000,
+            "until_at": until,
+            "scope": "partial",
+            "entries": [{
+                "id": "e1", "from": [m1], "to": [m0], "mode": "replaced",
+                "past": "keep", "counts": "split", "handles": "keep",
+            }],
+        });
+        let op = h.next_op(0, 0, "remap.create", &scope, Some(&rid), payload);
+        let step_idx = steps.len();
+        assert!(h.submit_op_and_compare(0, 0, op, false, step_idx)?, "the bounded remap is accepted");
+        h.remaps.push((0, rid));
+        let alpha = h.owner_subject(0);
+        let mut seen = Vec::new();
+        for (side, step_idx) in [("before until_at", step_idx + 1), ("after until_at", step_idx + 2)] {
+            if side == "after until_at" {
+                h.now = until + 1_000;
+            }
+            assert_eq!(side == "before until_at", h.now < until);
+            let w = h.world_snapshot();
+            seen.push(can(&w, &alpha, Action::Find, &Object::Message(audience_msg.clone()), h.now).is_allowed());
+            h.check_time_exact_reads(step_idx)?;
+            let all: BTreeSet<String> = h.messages.iter().map(|m| m.id.clone()).collect();
+            let chs: BTreeSet<String> = h.channels.iter().map(|(c, _)| c.clone()).collect();
+            h.check_write_probes(&chs, &all, step_idx)?;
+            let now = h.now;
+            db_op(&h.env, |conn| chorus_server::activity::process_due(conn, now).unwrap());
+            h.check_notifications(step_idx, false)?;
+        }
+        assert_eq!(seen, [true, false], "m1's audience reaches alpha's front (m0) only while m1 → m0 holds");
+        Ok(())
+    };
+    run().expect("I3f crossing-until_at differential failed");
+}
+
+impl WorldHarness {
+    /// The read matrix's time-exact half at the run's clock: every account's `CurrentView`
+    /// (`new_at(self.now)`) on every message against the reference's `Find`, classified as the
+    /// matrix classifies it.
+    fn check_time_exact_reads(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
+        let w = self.world_snapshot();
+        let msgs: Vec<String> = self.messages.iter().map(|m| m.id.clone()).collect();
+        db_op(&self.env, |conn| -> Result<(), TestCaseError> {
+            for a_idx in 0..self.accounts.len() {
+                let acct = &self.accounts[a_idx].id;
+                let subj = self.owner_subject(a_idx);
+                let p = ServerPrincipal::owner(acct);
+                for mid in &msgs {
+                    let ref_find = can(&w, &subj, Action::Find, &Object::Message(mid.clone()), self.now);
+                    let srv = CurrentView::new_at(conn, &p, self.now).unwrap().message(mid).unwrap();
+                    if srv != ref_find.is_allowed() {
+                        handle_drift(
+                            classify_read_drift(&w, acct, mid, srv, ref_find.is_allowed(), true, self.now),
+                            "differential",
+                            &format!("CurrentView::message at {} acct={acct} msg={mid} srv={srv}", self.now),
+                            None,
+                            Some(&ref_find),
+                            self.seed,
+                            step_idx,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Proptest differential check with `Remap` and `RemapReverse` steps mixed into generated logs
 /// (I3f, D-443): verifies `World::from_log` and the server agree across random remap sequences.
 #[test]
