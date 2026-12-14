@@ -254,3 +254,93 @@ fn the_front_op_predicate_is_written_once() {
     );
     assert_eq!(predicate("front bounds"), spelled[0], "and it is the one in the source");
 }
+
+/// R2a1 r4 (Astra Low, Fox L1, IDENTITY §3.6): a reachable v1 relink. A v1 row gets an unmarked v2
+/// `ends` patch (ingest accepts it: only a `form: "v2"` mark forbids a later v1 write), then a
+/// newer v1 relink. The v1 write is the winning link control, so its columns name the row's ends:
+/// the older v2 `ends` leave no `relation_end` rows, live or rebuilt, and the device projection
+/// of the same ops reads the same pair.
+#[test]
+fn a_v1_relink_after_an_unmarked_v2_ends_patch_leaves_no_stale_relation_ends() {
+    use chorus_core::hlc::Hlc;
+    use chorus_core::op::Op;
+    use chorus_core::time::{ClockSample, TimeSource};
+
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let scope = format!("account:{a}");
+    let mut ops: Vec<Op> = Vec::new();
+    let mut push = |w: &mut World, kind: &str, entity: &str, v: u32, payload: serde_json::Value| {
+        let at = w.at();
+        let o = Op {
+            id: chorus_core::id::new_id(at as u64, [0x3c; 10]),
+            kind: kind.into(),
+            v,
+            scope: scope.clone(),
+            entity_id: Some(entity.into()),
+            hlc: Hlc::new(at as u64, 0, 1),
+            device_at: at,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload,
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+        };
+        let s = chorus_server::ingest::Session {
+            caps: Vec::new(),
+            account_id: a.clone(),
+            device_id: "phone".into(),
+            sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
+        };
+        let (r, new) = chorus_server::ingest::accept(&w.c, &s, o, at, false).unwrap();
+        assert!(r.error.is_none(), "{kind} v{v}: {:?}", r.error);
+        ops.push(new.expect("accepted").op);
+    };
+    let [m1, m2, m3, m4, ty, row] = std::array::from_fn(|_| w.id());
+    for (m, name) in [(&m1, "a"), (&m2, "b"), (&m3, "c"), (&m4, "d")] {
+        push(&mut w, "member.create", m, 1, json!({"name": name}));
+    }
+    push(&mut w, "reltype.set", &ty, 1, json!({"name": "Mentor", "is_symmetric": false}));
+    let v1 = |to: &str| json!({"type_id": ty, "from_member_id": m1, "to_kind": "member", "to_id": to});
+    push(&mut w, "relationship.set", &row, 1, v1(&m2));
+    let unmarked = json!({"ends": [
+        {"role": "from", "kind": "member", "id": m1},
+        {"role": "to", "kind": "member", "id": m3},
+    ]});
+    push(&mut w, "relationship.set", &row, 2, unmarked);
+    push(&mut w, "relationship.set", &row, 1, v1(&m4));
+
+    let check = |c: &rusqlite::Connection, when: &str| {
+        let (from, to): (String, String) = c
+            .query_row("SELECT from_member_id, to_id FROM relationship WHERE id = ?1", [&row], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((from.as_str(), to.as_str()), (m1.as_str(), m4.as_str()), "{when}: the v1 columns");
+        let ends: Vec<String> = c
+            .prepare("SELECT end_id FROM relation_end WHERE relationship_id = ?1 ORDER BY idx")
+            .unwrap()
+            .query_map([&row], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(ends.is_empty(), "{when}: no relation_end rows from the outranked v2 ends: {ends:?}");
+    };
+    check(&w.c, "live");
+    chorus_server::project::rebuild(&mut w.c).unwrap();
+    check(&w.c, "rebuilt");
+
+    // The device projection of the same ops reads the v1 pair.
+    let cfg = chorus_core::identity::device_config(&chorus_core::model::project(ops.iter()).canonical(), &a);
+    let rel = cfg.relations.iter().find(|r| r.id == row).expect("the row");
+    let ends: Vec<(&str, chorus_core::identity::EndRole)> = rel.ends.iter().map(|e| (e.id.as_str(), e.role)).collect();
+    use chorus_core::identity::EndRole::{From, To};
+    assert_eq!(ends, vec![(m1.as_str(), From), (m4.as_str(), To)], "the device agrees");
+}
