@@ -437,6 +437,34 @@ pub fn default_speaker_with_lineage(
     default_speaker(&resolved)
 }
 
+/// `members` mode's default (D-103): the first of the room's ordered `choices` that still has a
+/// live heir (read through `lineage` once, `Current` at `at`), as that heir alone; a person's own
+/// member first, as always; and only once every choice is exhausted, the resolved front, exactly as
+/// [`default_speaker_with_lineage`] falls back. The chosen heir is returned, never resolved again,
+/// so a swap A ↔ B maps A's choice to B once (I3f r3, Astra r2 2).
+pub fn default_speaker_from_choices(
+    c: &SpeakerContext,
+    choices: &[String],
+    lineage: &crate::identity::lineage::Lineage,
+    at: i64,
+) -> Vec<String> {
+    if let Some(me) = c.self_member.as_ref().filter(|m| c.members.contains(m)) {
+        return vec![me.clone()];
+    }
+    for choice in choices {
+        let first = if lineage.remaps.is_empty() {
+            c.members.contains(choice).then(|| choice.clone())
+        } else {
+            live_heirs(lineage, std::slice::from_ref(choice), &c.members, at).into_iter().next()
+        };
+        if let Some(first) = first {
+            return vec![first];
+        }
+    }
+    let exhausted = SpeakerContext { mode: Autoproxy::Member, member: None, ..c.clone() };
+    default_speaker_with_lineage(&exhausted, lineage, at)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

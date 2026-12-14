@@ -65,6 +65,28 @@ fn rows_beyond_containment_turn_the_listing_fast_paths_off() {
     assert!(identity::beyond_containment(&[row("o", identity::contains_type_id("other"))], "acct"));
 }
 
+/// I3f r3 (Astra r2 4, IDENTITY §4.4): the reply-as choice wants a unique active, non-author,
+/// allowed member per mention; another account's member, an archived one or an author is none.
+#[test]
+fn reply_as_mentioned_wants_one_active_non_author_speaker() {
+    let cfg: identity::Config = serde_json::from_value(json!({
+        "account_id": "acct",
+        "members": {"a": {"id": "a"}, "b": {"id": "b"}, "old": {"id": "old", "archived": true}},
+    }))
+    .unwrap();
+    let open = access::Speakers::Open;
+    let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let pick = |m: &[&str], authors: &[&str], s: &access::Speakers| {
+        access::reply_as_mentioned(&cfg, s, &ids(m), &ids(authors), 0)
+    };
+    assert_eq!(pick(&["a"], &[], &open).as_deref(), Some("a"));
+    assert_eq!(pick(&["a"], &["a"], &open), None, "an author is not suggested");
+    assert_eq!(pick(&["a", "b"], &["a"], &open).as_deref(), Some("b"), "the next mention then");
+    assert_eq!(pick(&["old"], &[], &open), None, "an archived member is not suggested");
+    assert_eq!(pick(&["elsewhere"], &[], &open), None, "not one of ours");
+    assert_eq!(pick(&["a"], &[], &access::Speakers::Closed), None, "nobody the chat lets speak");
+}
+
 #[test]
 fn acting_is_decided_only_at_live_rows() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/identity");

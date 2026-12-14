@@ -274,7 +274,7 @@ const MESSAGE_ROWS: &[(&str, &str, &str, Row)] = &[
     ("search.rs", "message_by_id", "GET /search/messages/{id}: the message's card", |f, v, m| {
         search::message_by_id(&f.w.c, &Principal::owner(v), m).unwrap().is_some()
     }),
-    ("activity.rs", "on_op", "a message notification is queued for the viewer", notified),
+    ("activity.rs", "on_op_scoped", "a message notification is queued for the viewer", notified),
     ("activity.rs", "queue", "the same queue, over the fan-out's one chain cache", notified),
     ("access/notify.rs", "may", "a due message notification is still delivered", |f, v, m| {
         let p = json!({"message_id": m, "channel_id": channel_of(f, m)});
@@ -511,7 +511,7 @@ fn a_caller_that_drops_its_check_fails_its_row() {
             ids.contains(&m.to_owned())
         }),
         ("app/sync.rs", "fan_out", "a fan-out to every device holding the scope", |_, _, _| true),
-        ("activity.rs", "on_op", "a notification to every account holding the scope", |f, v, _| {
+        ("activity.rs", "on_op_scoped", "a notification to every account holding the scope", |f, v, _| {
             ingest::can_access(&f.w.c, v, &format!("space:{}", f.space)).unwrap()
         }),
     ];

@@ -605,6 +605,30 @@ fn sticky_speakers_inherit_through_lineage_in_messages_send() {
     w.say(&a, &home, &ch8, &[&wren], "before");
     w.pref(&a, &format!("autoproxy:{ch8}"), json!({"mode": "latch"}));
     assert_eq!(send_default(&mut w, &ch8), vec![ember], "latch through lineage");
+    // I3f r3 (Astra r2 2): an ended first choice (its member row still live) gives way to the next
+    // choice with a live heir; the front speaks only once every choice is exhausted (D-103)
+    let ch9 = w.channel(&a, &home, "text", "c9", json!({}));
+    w.pref(&a, &format!("autoproxy:{ch9}"), json!({"mode": "members", "members": [&gone, &kai]}));
+    assert_eq!(send_default(&mut w, &ch9), vec![kai.clone()], "members mode: the next choice, not the front");
+    let ch10 = w.channel(&a, &home, "text", "c10", json!({}));
+    w.pref(&a, &format!("autoproxy:{ch10}"), json!({"mode": "members", "members": [&gone]}));
+    assert_eq!(send_default(&mut w, &ch10), vec![other.clone()], "every choice exhausted: the front");
+    // a swapped choice is read through lineage once: SwapA's choice speaks as SwapB
+    let (swap_a, swap_b) = (w.member(&a, "SwapA"), w.member(&a, "SwapB"));
+    let t = w.at();
+    create_remap(
+        &mut w,
+        &a,
+        t,
+        None,
+        json!([
+            remap_entry("sa", &[&swap_a], &[&swap_b], "replaced"),
+            remap_entry("sb", &[&swap_b], &[&swap_a], "replaced"),
+        ]),
+    );
+    let ch11 = w.channel(&a, &home, "text", "c11", json!({}));
+    w.pref(&a, &format!("autoproxy:{ch11}"), json!({"mode": "members", "members": [&swap_a, &kai]}));
+    assert_eq!(send_default(&mut w, &ch11), vec![swap_b], "a swapped choice is mapped once");
 }
 
 /// I3f r2 (Fox H1, Astra 2): a recorded speaker is read through lineage (`Current` at the write's
@@ -824,6 +848,39 @@ fn an_offline_dm_is_judged_at_its_written_time_across_remap_boundaries() {
     }
 }
 
+/// I3f r3 (Astra r2 3): a message written while its chat was closed for us (the only kept member
+/// ended, bounded, no maintainer) and synced after `until_at` queues no member DM, though the chat
+/// is kept to that member again now: the decision at the message's time does not borrow today's
+/// kept list.
+#[test]
+fn a_message_written_inside_a_bounded_ending_queues_no_member_dm_after_it() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let b_self = w.member(&b, "Bravo");
+    let wren = w.member(&a, "Wren");
+    w.pref(&a, &format!("notify_member:{wren}"), json!({"dms": "always"}));
+    let (space, _general) = dm(&mut w, &a, &b);
+    let ch = w.private_channel(&a, &space, "Kept", &[&wren]);
+    let t1 = w.at();
+    let t2 = t1 + 50_000;
+    create_remap(&mut w, &a, t1, Some(t2), json!([remap_entry("end", &[&wren], &[], "ended")]));
+    let written = w.at();
+    let count = |w: &World, m: &String| {
+        w.count(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1
+               AND json_extract(payload, '$.message_id') = ?2",
+            &[&a, &m],
+        )
+    };
+    let inside = w.say_late(&b, &space, &ch, &[&b_self], "written while closed", written, t2 + 10_000);
+    assert_eq!(count(&w, &inside), 0, "closed at its time: no alert, not today's kept member's");
+    // the control: one written after the ending, under the same rule, pings
+    let after = w.say_late(&b, &space, &ch, &[&b_self], "written after", t2 + 11_000, t2 + 12_000);
+    assert_eq!(count(&w, &after), 1, "kept to Wren again: Wren's always rule pings");
+}
+
 /// I3f r2 (Astra 5): "reply as the mentioned member" in an open room is chosen again at delivery,
 /// from the original mention and authors through the same helper as at enqueue: a member replaced
 /// before delivery is replied as by its heir, an ended one by nobody, a reversal gives it back.
@@ -889,6 +946,159 @@ fn a_queued_inline_reply_speaker_is_chosen_again_at_delivery() {
     assert_eq!(reply_as(&w, &m3).as_deref(), Some(wren.as_str()), "a reversal gives the reply back");
 }
 
+/// I3f r3 (Astra r2 4, IDENTITY §4.4): a mention suggests a reply member only when it maps to
+/// exactly one active heir that is not an author and may speak. A split into two such heirs
+/// suggests nobody; a single heir is suggested; a split where one heir is archived suggests the
+/// other. (Author exclusion needs one of our members to write the message, and our own messages
+/// queue us nothing; core's unit test covers it.)
+#[test]
+fn reply_as_needs_one_unique_eligible_heir_per_mention() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let b_self = w.member(&b, "Bravo");
+    let (moss, fern, ivy) = (w.member(&a, "Moss"), w.member(&a, "Fern"), w.member(&a, "Ivy"));
+    let (sky, cloud, rain) = (w.member(&a, "Sky"), w.member(&a, "Cloud"), w.member(&a, "Rain"));
+    let (wren, ember, ash) = (w.member(&a, "Wren"), w.member(&a, "Ember"), w.member(&a, "Ash"));
+    let other = w.member(&a, "Other");
+    let shared = w.space(&a, "shared", "Club");
+    w.join(&a, &shared, &b);
+    let ch = w.channel(&a, &shared, "text", "general", json!({}));
+    w.pref(&a, "notify_chat", json!({"reply_as_mentioned": true}));
+    w.legacy_switch(&a, json!([World::entry("front", &other)]));
+    let t = w.at();
+    create_remap(
+        &mut w,
+        &a,
+        t,
+        None,
+        json!([
+            remap_entry("two", &[&moss], &[&fern, &ivy], "replaced"),
+            remap_entry("one", &[&sky], &[&rain], "replaced"),
+            remap_entry("archived", &[&wren], &[&ember, &ash], "replaced"),
+        ]),
+    );
+    w.archive(&a, &ash);
+    use rusqlite::OptionalExtension;
+    let reply_as = |w: &mut World, writer: &str, authors: &[&str], mentioned: &str| -> Option<String> {
+        let at = w.at();
+        let entities = json!([World::mention(mentioned)]);
+        let m = w.say_at(writer, &shared, &ch, authors, "hey", at, json!({ "entities": entities }));
+        let raw: Option<String> = w
+            .c
+            .query_row(
+                "SELECT payload FROM notification WHERE recipient_account_id = ?1 AND json_extract(payload, '$.message_id') = ?2",
+                rusqlite::params![&a, &m],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        let payload: Value = serde_json::from_str(raw.as_deref()?).unwrap();
+        payload["reply_as"].as_str().map(str::to_string)
+    };
+    assert_eq!(reply_as(&mut w, &b, &[&b_self], &moss), None, "two eligible heirs: no suggestion");
+    assert_eq!(reply_as(&mut w, &b, &[&b_self], &sky), Some(rain), "one eligible heir is suggested");
+    // a split whose heirs include an archived one: Cloud mentioned directly is the only active heir
+    assert_eq!(reply_as(&mut w, &b, &[&b_self], &cloud), Some(cloud), "unremapped: the member itself");
+    assert_eq!(reply_as(&mut w, &b, &[&b_self], &wren), Some(ember), "an archived heir is not eligible");
+}
+
+/// I3f r3 (Astra r2 5): at delivery the reply-as suggestion of an open chat is derived only from
+/// the original message while `reply_as_mentioned` is on, and cleared when it is turned off: the
+/// queued id is never resolved again (under a swap A ↔ B that would turn B back into A).
+#[test]
+fn reply_as_at_delivery_follows_the_pref_and_the_original_mention_only() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let b_self = w.member(&b, "Bravo");
+    let (swap_a, swap_b) = (w.member(&a, "SwapA"), w.member(&a, "SwapB"));
+    let other = w.member(&a, "Other");
+    let shared = w.space(&a, "shared", "Club");
+    w.join(&a, &shared, &b);
+    let ch = w.channel(&a, &shared, "text", "general", json!({}));
+    w.pref(&a, "notify_chat", json!({"reply_as_mentioned": true}));
+    w.legacy_switch(&a, json!([World::entry("front", &other)]));
+    let t = w.at();
+    create_remap(
+        &mut w,
+        &a,
+        t,
+        None,
+        json!([
+            remap_entry("sa", &[&swap_a], &[&swap_b], "replaced"),
+            remap_entry("sb", &[&swap_b], &[&swap_a], "replaced"),
+        ]),
+    );
+    let mention = |w: &mut World| -> String {
+        let at = w.at();
+        w.say_at(&b, &shared, &ch, &[&b_self], "hey", at, json!({ "entities": [World::mention(&swap_a)] }))
+    };
+    let reply_as = |w: &World, m: &str| -> Option<String> {
+        let raw: String = w
+            .c
+            .query_row(
+                "SELECT payload FROM notification WHERE recipient_account_id = ?1 AND json_extract(payload, '$.message_id') = ?2",
+                rusqlite::params![&a, m],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<Value>(&raw).unwrap()["reply_as"].as_str().map(str::to_string)
+    };
+    // on throughout: SwapA's mention reads as SwapB when queued and still at delivery
+    let m1 = mention(&mut w);
+    assert_eq!(reply_as(&w, &m1).as_deref(), Some(swap_b.as_str()), "SwapA's mention reads as SwapB");
+    let now = w.at();
+    activity::process_due(&w.c, now).unwrap();
+    assert_eq!(reply_as(&w, &m1).as_deref(), Some(swap_b.as_str()), "still SwapB at delivery, not mapped back");
+    // queued while on, turned off before delivery: no suggestion
+    let m2 = mention(&mut w);
+    assert_eq!(reply_as(&w, &m2).as_deref(), Some(swap_b.as_str()));
+    w.pref(&a, "notify_chat", json!({"reply_as_mentioned": false}));
+    let now = w.at();
+    activity::process_due(&w.c, now).unwrap();
+    assert_eq!(reply_as(&w, &m2), None, "turned off while queued: no suggestion");
+}
+
+/// I3f r3 (Astra r2 6): one notification decision asks SQL for an account's remaps once, not once
+/// per mention target: a group mention reaching 3 or 12 of our members (none with a rule of its
+/// own, so each falls back through lineage) costs the same few probes.
+#[test]
+fn a_group_mention_asks_for_remaps_once_per_account_not_per_target() {
+    use chorus_server::access::identity::lineage_probes_on_this_thread;
+    let probes = |n: usize| -> u64 {
+        let mut w = World::new();
+        w.enable_ident2();
+        let a = w.account("system", "alpha");
+        let b = w.account("person", "bravo");
+        let b_self = w.member(&b, "Bravo");
+        let group = w.group(&a, "Choir", "group");
+        for i in 0..n {
+            let m = w.member(&a, &format!("Singer{i}"));
+            w.group_member(&a, &group, &m);
+        }
+        let shared = w.space(&a, "shared", "Club");
+        w.join(&a, &shared, &b);
+        let ch = w.channel(&a, &shared, "text", "general", json!({}));
+        let at = w.at();
+        let before = lineage_probes_on_this_thread();
+        let entities = json!({ "entities": [World::mention_group(&group)] });
+        let m = w.say_at(&b, &shared, &ch, &[&b_self], "all of you", at, entities);
+        let after = lineage_probes_on_this_thread();
+        let queued = w.count(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND json_extract(payload, '$.message_id') = ?2",
+            &[&a, &m],
+        );
+        assert_eq!(queued, 1, "the group mention reaches alpha");
+        after - before
+    };
+    let (few, many) = (probes(3), probes(12));
+    assert_eq!(few, many, "probes do not grow with the targets ({few} for 3, {many} for 12)");
+    assert!(many <= 4, "a handful per decision, got {many}");
+}
+
 /// I3f r2 (F8): a REST send decides everything at its own `now`, the reply target too. A chat kept
 /// to Wren while Wren → Ember applies (until a bound that is long past by the wall clock): Ember
 /// fronts, so at the send's `now` the chat and the message to reply to are there for us; by the
@@ -921,6 +1131,60 @@ fn a_reply_target_is_judged_at_the_sends_now_not_the_wall_clock() {
     };
     let sent = messages::send(&w.c, &pa, &ch, &input, now);
     assert!(matches!(sent, Ok(Some(_))), "the reply is judged when it is sent: {sent:?}");
+}
+
+/// The access reference's `find` (D-445) over this database's log: the definition REST and search
+/// must agree with.
+fn reference_find(w: &World, account: &str, message: &str, now: i64) -> bool {
+    use chorus_core::access::reference as r;
+    let ops = chorus_server::oplog::applied_after(&w.c, 0, usize::MAX).unwrap();
+    let mut facts = r::Facts::default();
+    let mut st = w.c.prepare("SELECT id, kind FROM account").unwrap();
+    let rows = st.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).unwrap();
+    for (id, kind) in rows.map(Result::unwrap) {
+        facts.accounts.insert(id.clone(), r::AccountRecord { id, kind, exists: true, ..Default::default() });
+    }
+    let world = r::World::from_log(&ops, &facts);
+    r::can(&world, &r::Subject::owner(account, false), r::Action::Find, &r::Object::Message(message.into()), now)
+        .is_allowed()
+}
+
+/// I3f r3 (Astra r2 1): the front handed to the kept-chat predicate is the account's access pool on
+/// every path. With `identity.fronting_layers` = ["front"], a member who is only co-conscious keeps
+/// no chat open, whether or not the account has ever had a remap (an unrelated remap, created and
+/// reversed, used to switch REST and search between two fronts).
+#[test]
+fn the_kept_chat_front_is_the_access_pool_before_during_and_after_an_unrelated_remap() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let b_self = w.member(&b, "Bravo");
+    let wren = w.member(&a, "Wren");
+    let other = w.member(&a, "Other");
+    let (x1, x2) = (w.member(&a, "X1"), w.member(&a, "X2"));
+    w.pref(&a, "identity.fronting_layers", json!(["front"]));
+    w.legacy_switch(&a, json!([World::entry("front", &other), World::entry("cocon", &wren)]));
+    let (space, _) = dm(&mut w, &a, &b);
+    let ch = w.private_channel(&a, &space, "WrenDM", &[&wren]);
+    let msg = w.say(&b, &space, &ch, &[&b_self], "pool_parity_kw for wren");
+    let pa = Principal::owner(&a);
+    let answers = |w: &mut World| {
+        let now = w.at();
+        let mut view = CurrentView::new_at(&w.c, &pa, now).unwrap();
+        let rest = (view.kept_chat_visible(&ch).unwrap(), view.message(&msg).unwrap());
+        let found =
+            search::messages(&w.c, &pa, &MessageQuery { q: "pool_parity_kw".into(), ..Default::default() }).unwrap();
+        let search = !found["items"].as_array().unwrap().is_empty();
+        (rest, search, reference_find(w, &a, &msg, now))
+    };
+    let hidden = ((false, false), false, false);
+    assert_eq!(answers(&mut w), hidden, "before any remap");
+    let t = w.at();
+    let rid = create_remap(&mut w, &a, t, None, json!([remap_entry("u", &[&x1], &[&x2], "replaced")]));
+    assert_eq!(answers(&mut w), hidden, "during an unrelated remap");
+    reverse_remap(&mut w, &a, &rid, true);
+    assert_eq!(answers(&mut w), hidden, "after it is reversed");
 }
 
 /// I3f r2 (F9): kept-chat access through a merge (two members → one), a split beyond the sticky

@@ -322,6 +322,11 @@ fn own_kind(
 
 /// Queue notifications for a freshly accepted op (inside the ingest transaction).
 pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
+    // one lineage handle per account for the whole decision (I3f r3, Astra r2 6)
+    crate::access::identity::lineage_scope(|| on_op_scoped(conn, o, now))
+}
+
+fn on_op_scoped(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
     let Some(author) = o.account_id.as_deref() else { return Ok(()) };
     // a configured account's Body presence edits (D-080) count like the legacy switch kinds
     let body_change = o.kind == "front.change"
@@ -444,7 +449,9 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         // §5.8: whom the alert is for, who fronted and their rules are one decision at the
         // message's time (I3f r2, Astra 4: an offline message crossing a remap's start or end was
         // judged with the kept set of now against the front of then). The policy of now above only
-        // suppresses a chat that is closed now.
+        // suppresses a chat that is closed now. A chat closed at the message's time alerts nobody,
+        // and one open then kept nobody's member rule: neither borrows today's kept list
+        // (I3f r3, Astra r2 3).
         let at = o.time();
         let kept = if at == now {
             kept_now
@@ -452,7 +459,7 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
             let walk = chains.walk(conn, channel_id)?;
             match crate::access::identity::policy_walked(conn, a, channel_id, &walk, at)?.kept {
                 Kept::Members(then) => then,
-                Kept::Open | Kept::Closed => kept_now,
+                Kept::Open | Kept::Closed => continue,
             }
         };
         let front = fronting(conn, a, channel_id, at)?;
@@ -1146,29 +1153,26 @@ fn reply_as_mentioned(
     policy: &chorus_core::identity::access::ChatPolicy,
     at: i64,
 ) -> anyhow::Result<Option<String>> {
-    let raw_authors: Vec<String> = source
-        .get("authors")
+    let ids = |v: Option<&Value>| -> Vec<String> {
+        v.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+    };
+    let authors = ids(source.get("authors"));
+    let mentioned: Vec<String> = source
+        .get("entities")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
+        .filter(|e| {
+            e.get("type").and_then(Value::as_str) == Some("mention")
+                && e.get("target_type").and_then(Value::as_str) == Some("member")
+        })
+        .filter_map(|e| e.get("target_id").and_then(Value::as_str).map(str::to_string))
         .collect();
-    let authors = crate::access::identity::resolve_current(conn, recipient, &raw_authors, at)?;
-    for e in source.get("entities").and_then(Value::as_array).into_iter().flatten() {
-        if e.get("type").and_then(Value::as_str) == Some("mention")
-            && e.get("target_type").and_then(Value::as_str) == Some("member")
-            && let Some(m) = e.get("target_id").and_then(Value::as_str)
-            && account_of_member(conn, m)?.as_deref() == Some(recipient)
-        {
-            for heir in crate::access::identity::resolve_current(conn, recipient, &[m.to_string()], at)? {
-                if !authors.contains(&heir) && policy.speakers.allows(Some(&heir)) {
-                    return Ok(Some(heir));
-                }
-            }
-        }
+    if mentioned.is_empty() {
+        return Ok(None);
     }
-    Ok(None)
+    // core keeps the recipient's own members among `mentioned` and applies §4.4's unique rule
+    crate::access::identity::reply_as_mentioned(conn, recipient, &policy.speakers, &mentioned, &authors, at)
 }
 
 fn format_whom(names: &[String]) -> Option<String> {
@@ -1243,6 +1247,11 @@ fn refresh_poll_nudge(
 
 /// Deliver due activity notifications; returns the pushes to send after the lock is released.
 pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outbound>> {
+    // one lineage handle per account across the batch: delivery writes no remap row
+    crate::access::identity::lineage_scope(|| process_due_scoped(conn, now))
+}
+
+fn process_due_scoped(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outbound>> {
     let mut st = conn.prepare_cached(
         "SELECT id, recipient_account_id, payload, kind, source_op_id FROM notification
          WHERE kind IN ('mention', 'dm', 'reply', 'message', 'member_dm', 'own_switch', 'post', 'post_reply', 'poll_nudge', 'alert_request', 'alert_accepted', 'handover')
@@ -1346,28 +1355,22 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
                         payload_changed = true;
                     } else if matches!(kind.as_str(), "mention" | "dm" | "reply" | "message" | "member_dm") {
                         // who an inline reply speaks as is chosen again now, the way `queue` chose
-                        // it: from the mention, or else the queued speaker read through lineage, so
-                        // a remap made, ended or reversed since enqueue is honoured (I3f r2, Astra 5)
-                        let source = match source_op_id.as_deref() {
-                            Some(op_id) => crate::oplog::by_id(conn, op_id)?,
-                            None => None,
-                        };
+                        // it, so a remap made, ended or reversed since enqueue is honoured (I3f r2,
+                        // Astra 5). In an open chat only a mention suggests one: derived from the
+                        // original message while the pref is on, and nothing when it is off or the
+                        // message is gone. The queued id is never read through lineage again: it
+                        // is already an heir, and a swap would map it back (I3f r3, Astra r2 5).
                         let queued = p.get("reply_as").and_then(Value::as_str).map(str::to_string);
-                        let chosen = match &source {
-                            Some(op) if reply_as_mentioned_on(conn, &recipient)? => {
-                                reply_as_mentioned(conn, &recipient, &op.payload, &policy, now)?
-                            }
-                            _ => match &queued {
-                                Some(m) => crate::access::identity::resolve_current(
-                                    conn,
-                                    &recipient,
-                                    std::slice::from_ref(m),
-                                    now,
-                                )?
-                                .into_iter()
-                                .find(|h| policy.speakers.allows(Some(h))),
+                        let chosen = if reply_as_mentioned_on(conn, &recipient)? {
+                            match source_op_id.as_deref() {
+                                Some(op_id) => match crate::oplog::by_id(conn, op_id)? {
+                                    Some(op) => reply_as_mentioned(conn, &recipient, &op.payload, &policy, now)?,
+                                    None => None,
+                                },
                                 None => None,
-                            },
+                            }
+                        } else {
+                            None
                         };
                         if chosen != queued {
                             match &chosen {

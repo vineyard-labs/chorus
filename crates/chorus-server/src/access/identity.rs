@@ -285,25 +285,20 @@ impl ChatReader {
         Ok(Some(access::chat(&config, resolution.counted.value(), &chats, channel, None).visible))
     }
 
-    /// The reader's `(front, audience_front)` sets for `CurrentView`:
-    /// - With nothing beyond the listing ([`beyond_listing`]), calls `legacy_front` directly with
-    ///   zero resolver overhead.
-    /// - Otherwise resolves stages 1–3 at `self.at` so fronting members read through lineage
-    ///   (`Current`) and `audience_front` holds every stored own member id whose `access::audience`
-    ///   intersects `counted.here`, keeping Rust (`CurrentView::audience`) and SQL
-    ///   (`find_message_sql`) 100% equivalent to the core reference evaluator.
-    pub(crate) fn front_and_audience_front<E>(
+    /// The reader's `(front, audience_front)` sets for `CurrentView`, always from the warm
+    /// resolution at `self.at` (stages 1–3, [`identity`]): `front` is the account's `access` pool
+    /// (fronting members read through lineage, `identity.fronting_layers` and the configured
+    /// `access` selection applied), and `audience_front` holds every stored own member id whose
+    /// `access::audience` intersects `counted.here`, keeping Rust (`CurrentView::audience`) and SQL
+    /// (`find_message_sql`) equal to the core reference evaluator.
+    ///
+    /// There is no listing-only shortcut here: the raw front + co-conscious rows are not the access
+    /// pool once the account selects other layers, so a shortcut made an unrelated remap (created,
+    /// then reversed) change what REST and search show (I3f r3, Astra r2 finding 1).
+    pub(crate) fn front_and_audience_front(
         &mut self,
         conn: &Connection,
-        legacy_front: impl FnOnce() -> Result<std::collections::HashSet<String>, E>,
-    ) -> Result<(std::collections::HashSet<String>, std::collections::HashSet<String>), E>
-    where
-        E: From<anyhow::Error>,
-    {
-        if !self.beyond_listing(conn)? {
-            let f = legacy_front()?;
-            return Ok((f.clone(), f));
-        }
+    ) -> anyhow::Result<(std::collections::HashSet<String>, std::collections::HashSet<String>)> {
         let account = self.account.clone();
         let (config, resolution) = self.identity(conn)?;
         let counted = resolution.counted.value();
@@ -353,7 +348,42 @@ impl ChatReader {
 /// empty for an account with no remap row (one indexed lookup). Otherwise from this thread's cache,
 /// keyed on the account's config revision, which every remap op bumps (`Touch::Config`): one load
 /// per revision per thread, never one per message or per recipient (I3f r2 finding 6).
+///
+/// Inside [`lineage_scope`] (one notification decision) an account's handle is read once and
+/// reused, so a mention of many members asks SQL once, not once per target (I3f r3, Astra r2 6).
 pub fn lineage(conn: &Connection, account: &str) -> anyhow::Result<Rc<chorus_core::identity::lineage::Lineage>> {
+    if let Some(held) = LINEAGE_SCOPE.with(|s| s.borrow().as_ref().and_then(|m| m.get(account).cloned())) {
+        return Ok(held);
+    }
+    let lineage = lineage_unscoped(conn, account)?;
+    LINEAGE_SCOPE.with(|s| {
+        if let Some(m) = s.borrow_mut().as_mut() {
+            m.insert(account.to_string(), lineage.clone());
+        }
+    });
+    Ok(lineage)
+}
+
+/// Runs `f` with request-local lineage handles: every [`lineage`] inside reads an account once.
+/// Only for work that writes no remap row while it runs (`activity::on_op`, `process_due`); a
+/// nested scope joins the outer one.
+pub(crate) fn lineage_scope<R>(f: impl FnOnce() -> R) -> R {
+    if LINEAGE_SCOPE.with(|s| s.borrow().is_some()) {
+        return f();
+    }
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            LINEAGE_SCOPE.with(|s| *s.borrow_mut() = None);
+        }
+    }
+    LINEAGE_SCOPE.with(|s| *s.borrow_mut() = Some(std::collections::HashMap::new()));
+    let _end = End;
+    f()
+}
+
+fn lineage_unscoped(conn: &Connection, account: &str) -> anyhow::Result<Rc<chorus_core::identity::lineage::Lineage>> {
+    LINEAGE_PROBES.with(|n| n.set(n.get() + 1));
     if !crate::remap::has_any(conn, account)? {
         return Ok(Rc::new(chorus_core::identity::lineage::Lineage::default()));
     }
@@ -404,6 +434,21 @@ pub fn resolve_current(conn: &Connection, account: &str, ids: &[String], at: i64
         return Ok(Vec::new());
     }
     Ok(chorus_core::identity::lineage::resolve_current(lineage(conn, account)?.as_ref(), ids, at))
+}
+
+/// "Reply as the mentioned member" for `account` (IDENTITY §4.4): core's one rule,
+/// `identity::access::reply_as_mentioned`, over the warm identity's members and lineage (a unique
+/// active, non-author heir the chat's `speakers` allow, or nobody). The caller checks the pref.
+pub fn reply_as_mentioned(
+    conn: &Connection,
+    account: &str,
+    speakers: &access::Speakers,
+    mentioned: &[String],
+    authors: &[String],
+    at: i64,
+) -> anyhow::Result<Option<String>> {
+    let (config, _) = identity(conn, account, at)?;
+    Ok(access::reply_as_mentioned(&config, speakers, mentioned, authors, at))
 }
 
 /// THE server choke point for `notify_member:<id>` (IDENTITY §4.4, D-443): checks the heir's own
@@ -457,23 +502,31 @@ pub fn default_speaker(
         conn.prepare_cached(PREF_VALUE)?.query_row(params![account, key], |r| r.get(0)).optional()?;
     let val = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
     let word = |k: &str| val.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-    (c.mode, c.member) = match val.get("mode").and_then(Value::as_str) {
-        Some("off") => (Autoproxy::Off, None),
-        Some("latch") => (Autoproxy::Latch, None),
-        Some("member") => (Autoproxy::Member, word("member").or_else(|| word("member_id"))),
+    let lineage = lineage(conn, account)?;
+    let chosen = match val.get("mode").and_then(Value::as_str) {
+        // core picks among the ordered choices, through lineage, before any fallback (D-103)
         Some("members") => {
-            let chosen = val.get("members").or_else(|| val.get("member_ids")).and_then(Value::as_array);
-            let first = chosen
+            let choices: Vec<String> = val
+                .get("members")
+                .or_else(|| val.get("member_ids"))
+                .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(Value::as_str)
-                .find(|id| c.members.iter().any(|m| m == id))
-                .map(str::to_string);
-            (Autoproxy::Member, first)
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            c.mode = Autoproxy::Member;
+            chorus_core::speaker::default_speaker_from_choices(&c, &choices, lineage.as_ref(), at)
         }
-        _ => (Autoproxy::Front, None),
+        mode => {
+            (c.mode, c.member) = match mode {
+                Some("off") => (Autoproxy::Off, None),
+                Some("latch") => (Autoproxy::Latch, None),
+                Some("member") => (Autoproxy::Member, word("member").or_else(|| word("member_id"))),
+                _ => (Autoproxy::Front, None),
+            };
+            chorus_core::speaker::default_speaker_with_lineage(&c, lineage.as_ref(), at)
+        }
     };
-    let chosen = chorus_core::speaker::default_speaker_with_lineage(&c, lineage(conn, account)?.as_ref(), at);
     Ok((c.mode != Autoproxy::Off || !chosen.is_empty()).then_some(chosen))
 }
 
@@ -1591,6 +1644,20 @@ fn bump_chats(conn: &Connection, finder: &str, key: &str, seq: i64, o: &Op) -> a
 thread_local! {
     static LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static LINEAGE_LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LINEAGE_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`lineage_scope`]'s handles by account; `None` outside a scope.
+    static LINEAGE_SCOPE: std::cell::RefCell<Option<std::collections::HashMap<String, LineageHandle>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+type LineageHandle = Rc<chorus_core::identity::lineage::Lineage>;
+
+/// How many times [`lineage`] asked SQL whether an account has remaps (`remap::has_any`) on this
+/// thread. The cost test pins that a notification decision asks once per account, not once per
+/// mention target (I3f r3, Astra r2 6); nothing else reads it.
+#[doc(hidden)]
+pub fn lineage_probes_on_this_thread() -> u64 {
+    LINEAGE_PROBES.with(std::cell::Cell::get)
 }
 
 /// How many times [`lineage`] read an account's remap rows on this thread (a cache miss). The cost
