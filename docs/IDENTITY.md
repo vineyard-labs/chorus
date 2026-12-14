@@ -779,8 +779,8 @@ their columns (or `HANDLED` entries: `ends` → `relation_end`, `entries` → `r
 
 ### 3.4 `PROJECTION_VERSION` and caches
 
-`projector::PROJECTION_VERSION` (now 12; 10 is D-488 phase 2C's whole-copy snapshot digest, see SYNC
-§7.3; 11 is I3a remaps; 12 is D1a relations v2 and Dual groups) goes up once in each slice that changes what core
+`projector::PROJECTION_VERSION` (now 13; 10 is D-488 phase 2C's whole-copy snapshot digest, see SYNC
+§7.3; 11 is I3a remaps; 12 is D1a relations v2 and Dual groups; 13 is I2a1's explicit event versions) goes up once in each slice that changes what core
 recognizes: I1 (relationship and type v2), I2 (the held set inside `front_systems`, review v2), I3
 (remaps), I4 (general effects and time_rules), I5 (compositions), I6 (v3 front changes, locks, layer following), I7 (view rules). Saved
 web projections then rebuild from their retained ops (FRONTS "Saved web UI projections"); nothing

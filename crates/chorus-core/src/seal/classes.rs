@@ -501,6 +501,9 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("front.amend", "entries"),
     ("front.review_resolve", "review_id"),
     ("front.review_resolve", "resolution"),
+    // IDENTITY §3.2: v2's held resolutions, read by the server's held ledger (I2)
+    ("front.review_resolve", "by"),
+    ("front.review_resolve", "companion_action"),
     ("front.define", "follow_source"),
     ("front.define", "authorship_layers"),
     ("front.define", "notification_layers"),
@@ -523,6 +526,8 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("front.change", "occurred_at"),
     ("front.change", "effective_at"),
     ("front.change", "history_only"),
+    // IDENTITY §3.2: v2's held items a replacement stands in for (I2)
+    ("front.change", "replaces"),
     // §2.2 spaces, channels and their permissions
     ("space.create", "kind"),
     ("space.create", "color"),
@@ -900,7 +905,7 @@ pub const SEALED_AHEAD: &[(&str, &str, KeyRule)] = &[("card.set", "card", KeyRul
 /// sharing rule, or the profile's `members.view`, that the server must enforce. Their value stays
 /// plain; every other key's value is content and is sealed (Private).
 pub const SERVER_READ_PREF_KEYS: &[&str] =
-    &["notify_chat", "share_typing", "share_reads", "follow_ceiling", "members.view"];
+    &["notify_chat", "share_typing", "share_reads", "follow_ceiling", "members.view", crate::identity::held::HOLDS_ON];
 
 /// The prefixed preference keys the server reads (§2.2): `notify_channel:<id>`,
 /// `notify_member:<id>`, `member_subsystem:<id>`, `authorship_front:<id>`.
@@ -2098,6 +2103,11 @@ mod tests {
                 "note":"Corrected."}),
             ),
             ("front.review_resolve", json!({"review_id":"rev_1","resolution":"keep_both"})),
+            ("front.review_resolve", json!({"review_id":"held:op_11#lineage","resolution":"replaced","by":["op_12"]})),
+            (
+                "front.review_resolve",
+                json!({"review_id":"held:op_13","resolution":"discard","companion_action":"release"}),
+            ),
             (
                 "front.define",
                 json!({"name":"Body","follow_source":"frt_1","authorship_layers":["quiet"],
@@ -2122,6 +2132,12 @@ mod tests {
             ),
             ("front.change", json!({"action":"retract","target_op_id":"op_9"})),
             ("front.change", json!({"action":"resume"})),
+            (
+                "front.change",
+                json!({"action":"switch","entries":[{"subject_type":"member","subject_id":"mem_kai",
+                "layer_id":"front","is_primary":true}],"effective_at":1790000000000i64,"history_only":true,
+                "replaces":["held:op_11#lineage"]}),
+            ),
             (
                 "front.change",
                 json!({"action":"amend","target_op_id":"op_10","occurred_at":1790000000000i64,"entries":[],"note":"Fix"}),
@@ -3156,6 +3172,7 @@ mod tests {
             "member_subsystem:mem_kai",
             "authorship_front:frt_body",
             "members.view",
+            "identity.holds_on",
         ] {
             let pref = json!({"device": "", "key": key, "value": {"a": 1}});
             let c = classify("pref.set", &pref).unwrap();
@@ -3259,6 +3276,7 @@ mod tests {
                 "effective_at",
                 "history_only",
                 "note",
+                "replaces",
             ],
         ),
         (
@@ -3268,7 +3286,7 @@ mod tests {
         ("front.layer", &["layer_id", "name", "level", "deleted"]),
         ("front.remove", &["subject_type", "subject_id", "based_on", "notify", "note"]),
         ("front.retract", &["target_op_id"]),
-        ("front.review_resolve", &["review_id", "resolution"]),
+        ("front.review_resolve", &["review_id", "resolution", "by", "companion_action"]),
         ("front.switch", &["entries", "based_on", "notify", "note"]),
         ("front.unretract", &["target_op_id"]),
         ("front.update", &["subject_type", "subject_id", "level", "is_primary", "position", "based_on", "note"]),

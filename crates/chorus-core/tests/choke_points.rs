@@ -222,3 +222,121 @@ fn the_map_scan_catches_each_way_the_rule_is_broken() {
         assert!(standard_maps("sync.rs", source).is_empty(), "{source} was caught");
     }
 }
+
+// ---- the held item grammar lives in `identity::held` -------------------------------------------
+//
+// D-443, IDENTITY §8.1: what a `held:` review id names (`held:<op>`, `#lineage`, `#unsettled`, a
+// locked key) is `identity::held::parse_item`'s and `item_id`'s answer. `op::validate_new`, the
+// D-037 card store (`front::review_resolution`), the front fold and the ledger ask it; a second
+// parser would let one of them read an item another refuses. Test code is not scanned.
+
+const HELD: &str = "identity/held.rs";
+
+/// Every line of `source` outside `identity/held.rs` that spells the held item grammar itself.
+fn held_grammar(file: &str, source: &str) -> Vec<String> {
+    if file == HELD {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (number, line) in production_lines(source) {
+        let code = line.split("//").next().unwrap_or_default();
+        if ["\"held:", "held:{", "\"#lineage", "\"#unsettled", "#lineage\"", "#unsettled\""]
+            .iter()
+            .any(|p| code.contains(p))
+        {
+            found.push(format!("{}: {}", number + 1, line.trim()));
+        }
+    }
+    found
+}
+
+/// `source`'s lines (numbered from 0) without its `#[cfg(test)]` items: each one ends at its `;`
+/// or at the brace that closes it, and the code after it is scanned again (Astra r2 L8).
+fn production_lines(source: &str) -> Vec<(usize, &str)> {
+    let mut lines = Vec::new();
+    // inside a test item: its brace depth, and whether its body has opened yet
+    let mut test_item: Option<(i32, bool)> = None;
+    for (number, line) in source.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or_default();
+        let mut rest = code;
+        if test_item.is_none() {
+            let Some(at) = code.find("#[cfg(test)]") else {
+                lines.push((number, line));
+                continue;
+            };
+            lines.push((number, &line[..at]));
+            rest = &code[at + "#[cfg(test)]".len()..];
+            test_item = Some((0, false));
+        }
+        let Some((depth, opened)) = test_item.as_mut() else { continue };
+        for c in rest.chars() {
+            match c {
+                '{' => {
+                    *depth += 1;
+                    *opened = true;
+                }
+                '}' => *depth -= 1,
+                ';' if !*opened && *depth == 0 => *opened = true,
+                _ => {}
+            }
+        }
+        if *opened && *depth <= 0 {
+            test_item = None;
+        }
+    }
+    lines
+}
+
+#[test]
+fn only_identity_held_spells_held_item_ids() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    sources(&src, &mut files);
+    files.sort();
+    let mut seen = false;
+    let mut offenders = Vec::new();
+    for path in &files {
+        let rel = path.strip_prefix(&src).expect("under src").to_string_lossy().replace('\\', "/");
+        if rel.ends_with("/tests.rs") {
+            continue;
+        }
+        seen |= rel == HELD;
+        let text = std::fs::read_to_string(path).expect("read");
+        for site in held_grammar(&rel, &text) {
+            offenders.push(format!("src/{rel}:{site}"));
+        }
+    }
+    assert!(seen, "the scan did not find {HELD}");
+    assert!(
+        offenders.is_empty(),
+        "these spell held item ids outside identity::held; ask held::parse_item / held::item_id / \
+         held::is_item instead (D-443):\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn the_held_grammar_scan_catches_each_way_the_rule_is_broken() {
+    for source in [
+        "fn f(id: &str) -> bool { id.starts_with(\"held:\") }",
+        "let item = format!(\"held:{op}\");",
+        "let lineage = format!(\"{item}#lineage\");",
+        "if part == \"#unsettled\" { }",
+        // production code after a test helper or module is still production code (Astra r2 L8)
+        "#[cfg(test)]\nfn helper() -> &'static str { \"held:op_1\" }\nfn f(id: &str) -> bool { id.starts_with(\"held:\") }",
+        "#[cfg(test)]\nmod tests {\n    fn g() {\n        let _ = \"held:op_1\";\n    }\n}\n\nfn f(id: &str) -> bool { id.starts_with(\"held:\") }",
+        "#[cfg(test)]\nuse std::fmt;\nfn f(id: &str) -> bool { id.starts_with(\"held:\") }",
+    ] {
+        assert!(!held_grammar("op.rs", source).is_empty(), "{source} was not caught");
+    }
+    for source in [
+        "fn f(id: &str) -> bool { crate::identity::held::is_item(id) }",
+        "// a \"held:\" review id is held::parse_item's",
+        "fn f() {}\n#[cfg(test)]\nmod tests {\n    const X: &str = \"held:op_1\";\n}",
+        "#[cfg(test)]\nmod tests {\n    fn g(x: bool) {\n        if x {\n            let _ = \"held:op_1\";\n        }\n    }\n}\nfn f() {}",
+        "#[cfg(test)]\nuse std::fmt;\n#[cfg(test)]\nfn helper() -> &'static str { \"held:op_1\" }\nfn f() {}",
+    ] {
+        assert!(held_grammar("op.rs", source).is_empty(), "{source} was caught");
+    }
+    assert!(held_grammar(HELD, "pub const ITEM_PREFIX: &str = \"held:\";").is_empty());
+}
