@@ -5,7 +5,7 @@
   import { core, type Composed, type Entity } from '../core';
   import RichText from './RichText.svelte';
   import { messages as allMessages, channels, contentWarningsAutoExpand, customEmojis, lastRead, latestMessage, members, messageById, messagePage, pinnedMessages, reactions, readPerMember, segmentParsing, shareReads, spaces, threadSummaries, unread, type MessageRow, type QuoteValue, type SnapshotItem, type TextRange } from '../data';
-  import { activeViewers, memberVisible } from '../hidden';
+  import { activeViewers, filterOlderMessages, memberVisible } from '../hidden';
   import { router } from '../router.svelte';
   import { quoteForTarget, snapshot } from '../selection';
   import { editedSegments, segmentRich } from '../segments';
@@ -541,8 +541,9 @@
 
   // a browser tab keeps a window of messages (SYNC §6.5): older history comes over REST, on
   // request, shown read-only above what this device holds
-  interface OlderMessage { id: string; authors: string[]; text: string; entities: Entity[]; cw: string | null; occurred_at: number }
+  interface OlderMessage { id: string; authors: string[]; text: string; entities: Entity[]; cw: string | null; visibility?: MessageRow['visibility']; occurred_at: number }
   let older = $state<OlderMessage[]>([]);
+  const visibleOlder = $derived(filterOlderMessages(older, lockedOut, (o) => canSeeMsg(o, space?.kind)));
   let olderDone = $state(false);
   let olderBusy = $state(false);
   let olderError = $state('');
@@ -1653,7 +1654,7 @@
         </button>
         {#if olderError}<p class="hint" role="status">{olderError}</p>{/if}
       {/if}
-      {#each lockedOut ? [] : older as o (o.id)}
+      {#each visibleOlder as o (o.id)}
         <article class="older">
           <span class="who">{authorText(lineage, o, (id) => people.get(id)?.name ?? 'Someone')}</span>
           <time>{new Date(o.occurred_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</time>

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { loadCore } from './core';
 import { latestMessage } from './data';
-import { activeViewers, memberVisible } from './hidden';
+import { activeViewers, filterOlderMessages, memberVisible } from './hidden';
 import { Lineage } from './lineage';
 import { searchView } from './search-view';
 import type { Projection } from './sync/client';
@@ -87,5 +87,46 @@ describe('soft member message view', () => {
     // Search view hides `m2` when `gone` is ended
     const search = searchView(p, 'acct');
     expect(search({ id: 'm2', channel_id: 'ch', account_id: 'acct', authors: ['other'], text: 'gone secret needle', entities: [], segments: [], occurred_at: 200, attachments: [], deleted: false, edited: false, pinned: false, sent_offline: false, visibility: { mode: 'members', member_ids: ['gone'] } })).toBe(false);
+  });
+
+  it('filters loaded older history pages reactively across replacement, ending, and reversal while keeping raw pagination', () => {
+    const row = (fields: Record<string, unknown>) => ({ exists: true, fields, clocks: {} });
+    const baseProj = (mode: 'replaced' | 'ended', reversed: boolean) => ({
+      opaque: 1,
+      fronts: { acct: { current: [{ subject_type: 'member', subject_id: 'ember', level: 'front', is_primary: true }] } },
+      rows: {
+        member: {
+          a: row({ id: 'a', account_id: 'acct', name: 'A', deleted_at: null, archived_at: null }),
+          ember: row({ id: 'ember', account_id: 'acct', name: 'Ember', deleted_at: null, archived_at: null }),
+        },
+        remap: {
+          r1: row({ id: 'r1', account_id: 'acct', effective_at: 50, until_at: null, scope: 'partial', root_id: null, maintainer_id: null, reversed_at: reversed ? 300 : null, hlc: '000000000001-0000-00000001' }),
+        },
+        remap_entry: {
+          'r1|e1': row({ remap_id: 'r1', entry_id: 'e1', position: 0, mode, past: 'keep', counts: 'merged', handles: 'keep' }),
+        },
+        remap_member: mode === 'replaced'
+          ? {
+              'r1|e1|f0': row({ remap_id: 'r1', entry_id: 'e1', side: 'from', member_id: 'a', position: 0 }),
+              'r1|e1|t0': row({ remap_id: 'r1', entry_id: 'e1', side: 'to', member_id: 'ember', position: 0 }),
+            }
+          : { 'r1|e1|f0': row({ remap_id: 'r1', entry_id: 'e1', side: 'from', member_id: 'a', position: 0 }) },
+      },
+    } as unknown as Projection);
+    const loadedPage = [
+      { id: 'old1', occurred_at: 10, visibility: { mode: 'members', member_ids: ['a'] } },
+      { id: 'old2', occurred_at: 20, visibility: { mode: 'all' } },
+    ];
+    const own = (id: string) => id === 'a' || id === 'ember';
+    // Replaced (`a -> ember`): ember fronts -> sees old1 and old2
+    const linReplaced = new Lineage(baseProj('replaced', false), 'acct', 200);
+    expect(filterOlderMessages(loadedPage, false, (m) => memberVisible(m, 'internal', activeViewers([{ subject_type: 'member', subject_id: 'ember', level: 'front' }], linReplaced), null, linReplaced, own)).map((m) => m.id)).toEqual(['old1', 'old2']);
+    // Ended (`a -> []`): even with ember fronting or Read as a, old1 is hidden while loadedPage[0].occurred_at stays 10
+    const linEnded = new Lineage(baseProj('ended', false), 'acct', 200);
+    expect(filterOlderMessages(loadedPage, false, (m) => memberVisible(m, 'internal', activeViewers([{ subject_type: 'member', subject_id: 'ember', level: 'front' }], linEnded), 'a', linEnded, own)).map((m) => m.id)).toEqual(['old2']);
+    expect(loadedPage[0].occurred_at).toBe(10);
+    // Reversed remap: a fronts again -> old1 reappears on the already-loaded page
+    const linReversed = new Lineage(baseProj('ended', true), 'acct', 400);
+    expect(filterOlderMessages(loadedPage, false, (m) => memberVisible(m, 'internal', activeViewers([{ subject_type: 'member', subject_id: 'a', level: 'front' }], linReversed), null, linReversed, own)).map((m) => m.id)).toEqual(['old1', 'old2']);
   });
 });

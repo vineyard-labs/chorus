@@ -20,6 +20,14 @@ export function memberVisible(
   return (viewingAs !== null && allowed.includes(viewingAs)) || [...active].some((id) => allowed.includes(id));
 }
 
+export function filterOlderMessages<T extends Pick<MessageRow, 'visibility'>>(
+  items: readonly T[],
+  lockedOut: boolean,
+  canSee: (item: T) => boolean,
+): T[] {
+  return lockedOut ? [] : items.filter(canSee);
+}
+
 export function activeViewers(
   front: { subject_type: string; subject_id: string; level: string }[],
   lineage: Lineage | null = null,
