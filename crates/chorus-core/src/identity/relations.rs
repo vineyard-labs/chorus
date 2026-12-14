@@ -304,6 +304,19 @@ impl RelationshipProvenance {
         }
     }
 
+    /// Whether projected row `row_id` is deleted (IDENTITY §3.6, R2a1 r2 Astra H2). `tombstoned`
+    /// is the row's LWW `deleted_at`, which only a delete ever sets. The stable legacy Contains row
+    /// with a link clock follows its winning explicit link control both ways, before the pref
+    /// competes with it: an explicit write newer than an unlink relinks it. Every other row keeps
+    /// its tombstone, and an explicit delete always deletes.
+    pub fn row_deleted(&self, account: &str, row_id: &str, ends: Option<&Value>, tombstoned: bool) -> bool {
+        if self.link_hlc.is_some() && is_legacy_contains_row(account, row_id, ends) {
+            self.explicit_deleted
+        } else {
+            tombstoned || self.explicit_deleted
+        }
+    }
+
     /// Fold one already-validated `relationship.*` op into provenance (order-independent).
     pub fn observe(&mut self, op: &Op) {
         match op.kind.as_str() {
@@ -564,9 +577,9 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
                 if f["explicit_ends"].is_array() {
                     data["ends"] = f["explicit_ends"].clone();
                 }
-                if f["explicit_deleted"] == true || f["explicit_deleted"] == 1 {
-                    data["deleted"] = Value::Bool(true);
-                }
+                let prov = f.as_object().map(RelationshipProvenance::from_fields).unwrap_or_default();
+                data["deleted"] =
+                    Value::Bool(prov.row_deleted(account, id, data.get("ends"), !f["deleted_at"].is_null()));
                 if let Ok(mut row) = serde_json::from_value::<Relation>(data) {
                     if row.ends.is_empty() {
                         let (Some(from), Some(to)) = (f["from_member_id"].as_str(), f["to_id"].as_str()) else {

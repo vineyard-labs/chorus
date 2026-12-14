@@ -275,3 +275,203 @@ fn exclusive_reads_a_bool_or_a_role_d521() {
     assert!(!peer.exclusive_valid(), "a role on a symmetric type names no end");
     assert!(RelType { exclusive: Exclusive::All, ..peer }.exclusive_valid());
 }
+
+/// One account's ops for the stable-bridge tests: `op(n, ms, node, kind, v, entity, payload)`.
+fn bridge_op(
+    n: u8,
+    ms: u64,
+    node: u32,
+    kind: &str,
+    v: u32,
+    entity: Option<&str>,
+    payload: Value,
+) -> chorus_core::op::Op {
+    let op: chorus_core::op::Op = serde_json::from_value(json!({
+        "id": chorus_core::id::new_id(ms, [n; 10]),
+        "kind": kind,
+        "v": v,
+        "scope": format!("account:{}", bridge_acct()),
+        "entity_id": entity,
+        "hlc": chorus_core::hlc::Hlc::new(ms, 0, node),
+        "device_at": ms,
+        "account_id": bridge_acct(),
+        "device_id": format!("dev{node}"),
+        "payload": payload,
+    }))
+    .unwrap();
+    assert!(
+        matches!(chorus_core::op::validate_new(&op), Ok(chorus_core::op::Known::Yes(_))),
+        "invalid op {op:?}: {:?}",
+        chorus_core::op::validate_new(&op)
+    );
+    op
+}
+
+fn bridge_acct() -> String {
+    chorus_core::id::new_id(1_790_000_000_000, [1; 10])
+}
+
+/// Whether `inner` reaches `member` on See through a Contains row (the group holds `member`).
+fn contained_by(ops: &[&chorus_core::op::Op], member: &str, inner: &str) -> bool {
+    let acct = bridge_acct();
+    let cfg = device_config(&chorus_core::model::project(ops.iter().copied()).canonical(), &acct);
+    let body = chorus_core::front_system::Front::new(acct.clone(), "Body".into());
+    let system = chorus_core::front_system::System {
+        layers: chorus_core::map::Map::new(),
+        fronts: chorus_core::sort::map([(acct.clone(), body)]),
+    };
+    let presence = chorus_core::front_projection::Current { resolved: system.resolve(), system };
+    let out = identity::resolve(&cfg, &identity::Moment { at: 1_790_000_200_000, presence: &presence, reader: None });
+    let see = out.counted.value().edges.get(&identity::Effect::See).cloned().unwrap_or_default();
+    see.iter().any(|e| e.from == inner && e.to == member)
+}
+
+/// R2a1 r2 (Astra H2, IDENTITY §3.6): the stable legacy Contains row is unlinked, then relinked by
+/// a newer pref (dual-written with its migration row) and a still newer ordinary explicit write.
+/// The explicit write is the winning link control, so the row is live again with its explicit
+/// target, whatever order the relink batch arrives in, with or without a delayed stale migration
+/// write, incrementally or rebuilt from scratch. An ordinary (non-bridge) row's tombstone stays.
+#[test]
+fn winning_explicit_relink_revives_the_stable_contains_row() {
+    let acct = bridge_acct();
+    let id = |n: u8| chorus_core::id::new_id(1_790_000_000_000, [n; 10]);
+    let (m, p1, p2, g1, g2) = (id(10), id(11), id(12), id(20), id(21));
+    let contains = identity::contains_type_id(&acct);
+    let legacy = identity::legacy_contains_id(&acct, &m);
+    let ends = |g: &str| json!([{"role": "from", "kind": "member", "id": m}, {"role": "to", "kind": "group", "id": g}]);
+    let base = 1_790_000_100_000u64;
+    let (tv1, tv2) = {
+        let (_, [v1, v2]) = identity::template_patches(&acct, "contains").unwrap();
+        (v1, v2)
+    };
+    let setup = vec![
+        bridge_op(40, base, 1, "member.create", 1, Some(&m), json!({"name": "m"})),
+        bridge_op(41, base + 1, 1, "member.create", 1, Some(&p1), json!({"name": "p1"})),
+        bridge_op(42, base + 2, 1, "member.create", 1, Some(&p2), json!({"name": "p2"})),
+        bridge_op(43, base + 3, 1, "group.create", 1, Some(&g1), json!({"name": "G1", "kind": "subsystem"})),
+        bridge_op(44, base + 4, 1, "group.create", 1, Some(&g2), json!({"name": "G2", "kind": "subsystem"})),
+        bridge_op(45, base + 5, 1, "group.add_member", 1, Some(&g1), json!({"member_id": p1})),
+        bridge_op(46, base + 6, 1, "group.add_member", 1, Some(&g2), json!({"member_id": p2})),
+        bridge_op(47, base + 7, 1, "reltype.set", 1, Some(&contains), tv1),
+        bridge_op(48, base + 8, 1, "reltype.set", 2, Some(&contains), tv2),
+        // linked to G1 by an explicit write
+        bridge_op(
+            50,
+            base + 1000,
+            1,
+            "relationship.set",
+            2,
+            Some(&legacy),
+            json!({"form": "v2", "type_id": contains, "ends": ends(&g1)}),
+        ),
+    ];
+    let pref = |n: u8, ms: u64, g: &str| {
+        bridge_op(
+            n,
+            ms,
+            2,
+            "pref.set",
+            1,
+            None,
+            json!({"device": "", "key": format!("member_subsystem:{m}"), "value": g}),
+        )
+    };
+    let unlink = bridge_op(60, base + 2000, 1, "relationship.delete", 1, Some(&legacy), json!({}));
+    let pref_g2 = pref(61, base + 3000, &g2);
+    let dual_write = bridge_op(
+        62,
+        base + 3000,
+        2,
+        "relationship.set",
+        2,
+        Some(&legacy),
+        json!({"form": "v2", "type_id": contains, "ends": ends(&g2), "migration_source": pref_g2.id}),
+    );
+    let explicit = bridge_op(
+        63,
+        base + 4000,
+        3,
+        "relationship.set",
+        2,
+        Some(&legacy),
+        json!({"form": "v2", "type_id": contains, "ends": ends(&g2)}),
+    );
+    // An older device materializes the first pref late, at a higher clock.
+    let stale_pref = pref(64, base + 900, &g1);
+    let delayed_migration = bridge_op(
+        65,
+        base + 9000,
+        4,
+        "relationship.set",
+        2,
+        Some(&legacy),
+        json!({"form": "v2", "type_id": contains, "ends": ends(&g1), "migration_source": stale_pref.id}),
+    );
+
+    // Every arrival order of the unlink and the relink batch, with and without the delayed write.
+    let batch = [&unlink, &pref_g2, &dual_write, &explicit];
+    let orders: [[usize; 4]; 8] = [
+        [0, 1, 2, 3],
+        [0, 3, 1, 2],
+        [0, 3, 2, 1],
+        [0, 2, 3, 1],
+        [3, 2, 1, 0],
+        [1, 2, 0, 3],
+        [3, 0, 1, 2],
+        [2, 3, 0, 1],
+    ];
+    for delayed in [false, true] {
+        for order in orders {
+            let mut ops: Vec<&chorus_core::op::Op> = setup.iter().collect();
+            ops.push(&stale_pref);
+            ops.extend(order.iter().map(|&i| batch[i]));
+            if delayed {
+                ops.insert(setup.len(), &delayed_migration);
+            }
+            assert!(contained_by(&ops, &m, &p2), "explicit relink to G2 is live (order {order:?}, delayed {delayed})");
+            assert!(!contained_by(&ops, &m, &p1), "no G1 (order {order:?}, delayed {delayed})");
+
+            // The incremental projector, one op at a time in this arrival order, agrees.
+            let mut projector = chorus_core::projector::Projector::new();
+            for k in 1..=ops.len() {
+                projector.sync(ops[..k].iter().copied());
+            }
+            projector.materialize();
+            let incremental = device_config(&projector.projection().canonical(), &acct);
+            let rebuilt = device_config(&chorus_core::model::project(ops.iter().copied()).canonical(), &acct);
+            assert_eq!(incremental, rebuilt, "incremental equals rebuild (order {order:?}, delayed {delayed})");
+        }
+    }
+
+    // With no relink after it, the unlink holds.
+    let mut ops: Vec<&chorus_core::op::Op> = setup.iter().collect();
+    ops.push(&unlink);
+    assert!(!contained_by(&ops, &m, &p1) && !contained_by(&ops, &m, &p2), "the unlink holds");
+
+    // An ordinary Contains row at another id keeps its tombstone even when a newer explicit write
+    // follows: only the stable bridge is relinked by link control.
+    let other = id(30);
+    let mut ops: Vec<chorus_core::op::Op> = setup.clone();
+    ops.push(bridge_op(
+        70,
+        base + 1500,
+        1,
+        "relationship.set",
+        2,
+        Some(&other),
+        json!({"form": "v2", "type_id": contains, "ends": ends(&g2)}),
+    ));
+    ops.push(bridge_op(71, base + 2000, 1, "relationship.delete", 1, Some(&other), json!({})));
+    ops.push(bridge_op(
+        72,
+        base + 4000,
+        1,
+        "relationship.set",
+        2,
+        Some(&other),
+        json!({"form": "v2", "type_id": contains, "ends": ends(&g2)}),
+    ));
+    ops.retain(|o| o.entity_id.as_deref() != Some(legacy.as_str()));
+    let refs: Vec<&chorus_core::op::Op> = ops.iter().collect();
+    assert!(!contained_by(&refs, &m, &p2), "an ordinary row's tombstone stays");
+}
