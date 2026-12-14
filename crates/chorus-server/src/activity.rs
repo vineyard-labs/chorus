@@ -1098,7 +1098,7 @@ fn queue(
         // Advanced "reply as mentioned member" (§7): an inline reply speaks as the recipient's
         // member this message names (not one of its authors) instead of whoever is fronting
         if reply_as_mentioned_on(conn, &recipient)?
-            && let Some(member) = reply_as_mentioned(conn, &recipient, p, &policy, now)?
+            && let Some(member) = reply_as_mentioned(conn, &recipient, p, policy, now)?
         {
             payload["reply_as"] = json!(member);
         }
@@ -1358,9 +1358,14 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
                                 reply_as_mentioned(conn, &recipient, &op.payload, &policy, now)?
                             }
                             _ => match &queued {
-                                Some(m) => crate::access::identity::resolve_current(conn, &recipient, &[m.clone()], now)?
-                                    .into_iter()
-                                    .find(|h| policy.speakers.allows(Some(h))),
+                                Some(m) => crate::access::identity::resolve_current(
+                                    conn,
+                                    &recipient,
+                                    std::slice::from_ref(m),
+                                    now,
+                                )?
+                                .into_iter()
+                                .find(|h| policy.speakers.allows(Some(h))),
                                 None => None,
                             },
                         };
