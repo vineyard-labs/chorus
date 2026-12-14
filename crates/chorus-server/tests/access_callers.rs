@@ -868,18 +868,23 @@ fn every_lineage_consumer_agrees_across_replaced_and_ended_remaps() {
         }
         assert!(!pol.speakers.allows(Some(rejected)), "{label}: policy refuses {rejected}");
 
-        // 2. Write path (ingest::accept -> perms::write_decision_at)
+        // 2. Write path (ingest::accept -> perms::write_decision_at): a member outside the kept
+        // set is refused; a write recorded as a member the active speaker took over from reads as
+        // the active speaker (§4.11, I3f r2) and stands
         let bad_id = w.id();
         let why = w.refused(
             &alice,
             "message.send",
             &dm_scope,
             &bad_id,
-            json!({"channel_id": kept_dm, "authors": [rejected], "text": "no"}),
+            json!({"channel_id": kept_dm, "authors": [other], "text": "no"}),
         );
         assert!(why.contains("only they can speak here"), "{label}: write refusal: {why}");
         if let Some(sp) = active {
             w.say(&alice, &dm_space, &kept_dm, &[sp], "ok");
+            if sp != wren {
+                w.say(&alice, &dm_space, &kept_dm, &[&wren], "recorded as wren");
+            }
         }
 
         // 3. CurrentView + search::messages + REST messages + blob::can_read

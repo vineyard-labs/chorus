@@ -1147,6 +1147,16 @@ judged again.
   Wren before the remap reached this device"; several heirs: all of them, marked the same; an
   `ended` member: nobody, and history keeps it as recorded. I2 later holds such front ops
   (`lineage`, §4.10) from its watermark on.
+- **Who may speak** (D-098, D-264): a write's stored speakers (a send's authors and segments, an
+  edit's folded attribution, a reaction's `member_id`) are each read through Current at the
+  write's time, by one core rule (`Speakers::allows_recorded`, which the server's
+  `speaker_denial` and the reference's G7 both ask). A speaker list admits a recorded id that is
+  itself listed (a live choice is never mapped twice: after a swap A ↔ B, B speaks in A's chat) or
+  whose heirs all are (the heir edits and un-reacts the old member's records, and an old device's
+  send stands); an `ended` id has no heir and stays refused. An exclusion is hard on the recorded
+  id and on every heir, so excluding Wren also refuses an offline send recorded as Wren after
+  Wren → Ember. Nothing is rewritten and no privilege is added: the account could write as the
+  heir anyway.
 - **The batch** (I3b; `fixtures/remap_batch/`, the words in `docs/REMAP_SHEET.md`): creates,
   archives, handle removals, handle additions, group additions, the `remap.create` naming them all
   in `companion_ids`, then the retractions of switches moved to Trash (not companions). The device

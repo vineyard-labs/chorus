@@ -2048,14 +2048,9 @@ fn g7_identity_write(
     let chats = w.chats_for(author);
     let policy = id_access::server_chat_policy(cfg, res.counted.value(), &chats, &cid);
 
-    let allowed = if eff.attribution.is_empty() {
-        policy.speakers.allows(None)
-    } else {
-        eff.attribution.iter().all(|unit| match unit.as_slice() {
-            [] => policy.speakers.allows(None),
-            speakers => speakers.iter().all(|sp| policy.speakers.allows(Some(sp))),
-        })
-    };
+    // §4.11: stored speakers read through the author's lineage at the policy's `now`, by the one
+    // core rule the server's `speaker_denial` asks too
+    let allowed = policy.speakers.allows_recorded(&cfg.lineage, &eff.attribution, now);
     if !allowed {
         return record_write_fail(trace, Gate::G7Identity, "speakers_policy", "forbidden", text.into());
     }

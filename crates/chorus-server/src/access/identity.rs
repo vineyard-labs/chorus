@@ -333,21 +333,22 @@ impl ChatReader {
     }
 }
 
-/// THE server choke point for resolving recorded member ids under `Reading::Current` at `at`
-/// (IDENTITY §4.4, D-443). Fast-paths accounts with no remaps without loading `Lineage`.
-pub fn resolve_current(conn: &Connection, account: &str, ids: &[String], at: i64) -> anyhow::Result<Vec<String>> {
-    if ids.is_empty() || !crate::remap::has_any(conn, account)? {
-        let mut out = Vec::with_capacity(ids.len());
-        let mut seen = std::collections::HashSet::with_capacity(ids.len());
-        for id in ids {
-            if seen.insert(id.as_str()) {
-                out.push(id.clone());
-            }
-        }
-        return Ok(out);
+/// THE server answer to "what are this account's remaps" (IDENTITY §4.4, D-443): its `Lineage`,
+/// empty for an account with no remap row.
+pub fn lineage(conn: &Connection, account: &str) -> anyhow::Result<Rc<chorus_core::identity::lineage::Lineage>> {
+    if !crate::remap::has_any(conn, account)? {
+        return Ok(Rc::new(chorus_core::identity::lineage::Lineage::default()));
     }
-    let lineage = crate::remap::load(conn, account)?;
-    Ok(chorus_core::identity::lineage::resolve_current(&lineage, ids, at))
+    Ok(Rc::new(crate::remap::load(conn, account)?))
+}
+
+/// THE server choke point for resolving recorded member ids under `Reading::Current` at `at`
+/// (IDENTITY §4.4, D-443).
+pub fn resolve_current(conn: &Connection, account: &str, ids: &[String], at: i64) -> anyhow::Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(chorus_core::identity::lineage::resolve_current(lineage(conn, account)?.as_ref(), ids, at))
 }
 
 /// THE server choke point for `notify_member:<id>` (IDENTITY §4.4, D-443): checks the heir's own
@@ -2081,15 +2082,10 @@ pub(crate) fn speaker_denial(
             .query_row([&channel], |r| r.get(0))?;
         return Ok(exists.then(|| refusal(dm)));
     }
+    // §4.11: the stored speakers are read through the author's lineage at the same `now` as the
+    // policy (core's one rule for recorded attribution; the reference's G7 asks it too)
     let units = attribution(conn, o)?;
-    let allowed = if units.is_empty() {
-        policy.speakers.allows(None)
-    } else {
-        units.iter().all(|unit| match unit.as_slice() {
-            [] => policy.speakers.allows(None),
-            speakers => speakers.iter().all(|speaker| policy.speakers.allows(Some(speaker))),
-        })
-    };
+    let allowed = policy.speakers.allows_recorded(lineage(conn, author)?.as_ref(), &units, now);
     Ok((!allowed).then(|| refusal(dm)))
 }
 

@@ -200,6 +200,50 @@ impl Speakers {
             _ => false,
         }
     }
+
+    /// THE rule for a write's stored attribution (D-098, D-264, IDENTITY §4.4, §4.11; I3f r2): may
+    /// these recorded speakers stand here at `at`? `units` is the write's attribution (one list
+    /// per segment; empty, or an empty unit, is unattributed). Each recorded id is also read
+    /// through `lineage` (`Current` at `at`): ops are stored unchanged, so an edit of a message
+    /// recorded as Wren, a reaction removed as Wren, or a send from a device that had not seen
+    /// Wren → Ember is Ember's.
+    ///
+    /// - A speaker list (`Members`) admits a recorded id that is itself a speaker (a live choice,
+    ///   never mapped a second time: after a swap A ↔ B the chat kept to A is B's, and B is
+    ///   chosen) or whose heirs are all speakers (an older record of A). An `ended` id has no heirs
+    ///   and stays refused.
+    /// - An exclusion (`Except`) is hard on every effective author: the recorded id and each of
+    ///   its heirs. An exclusion of Wren moved to Ember, so an offline send as Wren is refused.
+    ///
+    /// This grants no privilege: the account could already write as the heir.
+    pub fn allows_recorded(&self, lineage: &lineage::Lineage, units: &[Vec<String>], at: i64) -> bool {
+        let one = |member: &str| -> bool {
+            match self {
+                Self::Open => true,
+                Self::Closed => false,
+                Self::Members(_) => {
+                    self.allows(Some(member)) || {
+                        let heirs = lineage::resolve(lineage, member, 0, at, Reading::Current).ids;
+                        !heirs.is_empty() && heirs.iter().all(|h| self.allows(Some(h)))
+                    }
+                }
+                Self::Except(_) => {
+                    self.allows(Some(member))
+                        && lineage::resolve(lineage, member, 0, at, Reading::Current)
+                            .ids
+                            .iter()
+                            .all(|h| self.allows(Some(h)))
+                }
+            }
+        };
+        if units.is_empty() {
+            return self.allows(None);
+        }
+        units.iter().all(|unit| match unit.as_slice() {
+            [] => self.allows(None),
+            speakers => speakers.iter().all(|s| one(s)),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -669,4 +713,59 @@ pub fn profile_posts(cfg: &Config, c: &Counted, member: &str) -> Vec<String> {
     let edges = c.edges.get(&Effect::Posts).map(Vec::as_slice).unwrap_or(&[]);
     let _ = cfg;
     reach(&seeds, Effect::Posts, edges, Walk::With).into_iter().map(|e| e.member).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::lineage::{Lineage, Remap, RemapEntry, RemapMode};
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// I3f r2: a recorded speaker reads through lineage (`Current`), a live choice is not mapped
+    /// twice, an ended one stays refused, and an exclusion is hard on every effective author.
+    #[test]
+    fn recorded_speakers_read_through_lineage_once() {
+        let entry = |id: &str, from: &[&str], to: &[&str], mode: RemapMode| RemapEntry {
+            id: id.into(),
+            from: ids(from),
+            to: ids(to),
+            mode,
+            ..Default::default()
+        };
+        let l = Lineage {
+            remaps: vec![Remap {
+                id: "r".into(),
+                effective_at: 100,
+                entries: vec![
+                    entry("e1", &["wren"], &["ember"], RemapMode::Replaced),
+                    entry("e2", &["gone"], &[], RemapMode::Ended),
+                    entry("e3", &["a"], &["b"], RemapMode::Replaced),
+                    entry("e4", &["b"], &["a"], RemapMode::Replaced),
+                ],
+                ..Default::default()
+            }],
+        };
+        let one = |m: &str| vec![ids(&[m])];
+        let kept = Speakers::Members(NonEmptyMembers::from_ids(ids(&["ember", "b"])).unwrap());
+        assert!(kept.allows_recorded(&l, &one("wren"), 150), "an old record of wren is ember's");
+        assert!(!kept.allows_recorded(&l, &one("wren"), 50), "before the remap wren is wren");
+        assert!(kept.allows_recorded(&l, &one("ember"), 150));
+        assert!(kept.allows_recorded(&l, &one("b"), 150), "the live choice after a swap stands");
+        assert!(kept.allows_recorded(&l, &one("a"), 150), "an old record of a reads as b");
+        assert!(!kept.allows_recorded(&l, &one("other"), 150));
+        // a chat listing [gone, ember] reads as [ember]: an ended id has no heir there
+        assert!(!kept.allows_recorded(&l, &one("gone"), 150), "an ended id has no heir");
+        assert!(!kept.allows_recorded(&l, &[ids(&["ember"]), ids(&["other"])], 150), "every unit");
+        assert!(!kept.allows_recorded(&l, &[], 150), "unattributed needs an open chat");
+
+        let except = Speakers::Except(NonEmptyMembers::from_ids(ids(&["ember"])).unwrap());
+        assert!(!except.allows_recorded(&l, &one("wren"), 150), "the exclusion follows wren onto ember");
+        assert!(except.allows_recorded(&l, &one("wren"), 50));
+        assert!(except.allows_recorded(&l, &one("gone"), 150), "an ended author is excluded by nobody");
+        assert!(Speakers::Open.allows_recorded(&l, &[], 150));
+        assert!(!Speakers::Closed.allows_recorded(&l, &one("ember"), 150));
+    }
 }

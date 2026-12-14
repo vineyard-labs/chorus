@@ -114,13 +114,14 @@ fn heir_inherits_d098_speaking_across_all_modes_bounds_reversals_swaps_and_subsy
         );
     };
 
-    // Replaced & recreated: heir speaks, original refused.
+    // Replaced & recreated: heir speaks; a write recorded as the original reads as the heir
+    // (§4.11, I3f r2), so it stands too; a bystander is refused.
     w.say(&a, &space, &ch_rep, &[&ember], "ember speaks");
-    try_refused(&mut w, &ch_rep, &wren);
+    w.say(&a, &space, &ch_rep, &[&wren], "recorded as wren, read as ember");
     try_refused(&mut w, &ch_rep, &bystander);
 
     w.say(&a, &space, &ch_rec, &[&fern], "fern speaks");
-    try_refused(&mut w, &ch_rec, &moss);
+    w.say(&a, &space, &ch_rec, &[&moss], "recorded as moss, read as fern");
 
     // Shared: both original and heir speak.
     w.say(&a, &space, &ch_sh, &[&sky], "sky speaks");
@@ -131,23 +132,27 @@ fn heir_inherits_d098_speaking_across_all_modes_bounds_reversals_swaps_and_subsy
     w.say(&a, &space, &ch_dorm, &[&sleepy], "sleepy speaks");
     w.say(&a, &space, &ch_unk, &[&mystery], "mystery speaks");
 
-    // Swap: each takes the other's chat without double-swapping.
+    // Swap: each takes the other's chat without double-swapping; the chat's policy names the heir
+    // alone, and a record of the original reads as that heir.
     w.say(&a, &space, &ch_sw_a, &[&swap_b], "b in a's chat");
-    try_refused(&mut w, &ch_sw_a, &swap_a);
     w.say(&a, &space, &ch_sw_b, &[&swap_a], "a in b's chat");
-    try_refused(&mut w, &ch_sw_b, &swap_b);
+    let now = w.at();
+    let p_sw_a = identity::policy(&w.c, &a, &ch_sw_a, now).unwrap();
+    assert!(p_sw_a.speakers.allows(Some(&swap_b)) && !p_sw_a.speakers.allows(Some(&swap_a)));
 
-    // Remapped subsystem + remapped part: both heirs speak; originals refused.
+    // Remapped subsystem + remapped part: both heirs speak; the policy no longer names the
+    // originals, whose records read as the heirs.
     w.say(&a, &space, &ch_sub, &[&grove], "grove speaks");
     w.say(&a, &space, &ch_sub, &[&part_new], "part_new speaks");
-    try_refused(&mut w, &ch_sub, &garden);
-    try_refused(&mut w, &ch_sub, &part_old);
+    let p_sub = identity::policy(&w.c, &a, &ch_sub, now).unwrap();
+    assert!(!p_sub.speakers.allows(Some(&garden)) && !p_sub.speakers.allows(Some(&part_old)));
+    try_refused(&mut w, &ch_sub, &bystander);
 
     // Thread under a kept chat inherits the lineage policy too.
     let parent = w.say(&b, &space, &ch_rep, &[&b_self], "peer parent");
     let thread = w.channel(&b, &space, "thread", "T", json!({"parent_message_id": parent}));
     w.say(&a, &space, &thread, &[&ember], "ember in thread");
-    try_refused(&mut w, &thread, &wren);
+    try_refused(&mut w, &thread, &bystander);
 
     // Reversal immediately restores original speakers.
     reverse_remap(&mut w, &a, &r_main, true);
@@ -569,6 +574,118 @@ fn sticky_speakers_inherit_through_lineage_in_messages_send() {
     assert_eq!(send_default(&mut w, &ch1), vec![ember], "replaced sticky speaker resolves to heir");
     assert_eq!(send_default(&mut w, &ch2), vec![fern, ivy], "split sticky speaker resolves to all heirs");
     assert_eq!(send_default(&mut w, &ch3), vec![other], "ended sticky speaker falls back to front");
+}
+
+/// I3f r2 (Fox H1, Astra 2): a recorded speaker is read through lineage (`Current` at the write's
+/// `now`, §4.11) before the D-098 and D-264 speaker rules judge it. The heir edits and un-reacts the
+/// old member's records, an unsynced device's old-id send is the heir's, a live choice after a swap
+/// is not mapped a second time, and a hard exclusion follows the excluded member onto every heir.
+#[test]
+fn recorded_speakers_read_through_lineage_for_edits_reactions_old_ids_swaps_and_exclusions() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let b_self = w.member(&b, "Bravo");
+    let wren = w.member(&a, "Wren");
+    let ember = w.member(&a, "Ember");
+    let other = w.member(&a, "Other");
+    let gone = w.member(&a, "Gone");
+    let swap_a = w.member(&a, "SwapA");
+    let swap_b = w.member(&a, "SwapB");
+
+    let (space, _general) = dm(&mut w, &a, &b);
+    let scope = format!("space:{space}");
+    let ch = w.private_channel(&a, &space, "Kept", &[&wren, &gone]);
+    let ch_swap = w.private_channel(&a, &space, "SwapKept", &[&swap_a]);
+    let shared = w.space(&a, "shared", "Room");
+    w.join(&a, &shared, &b);
+    let shared_scope = format!("space:{shared}");
+    let ch_ex = w.channel(&a, &shared, "text", "excluded", json!({}));
+    w.pref(&a, &format!("chat_exclude:{ch_ex}"), json!([wren]));
+
+    // before the remap: Wren writes and reacts in the kept chat
+    let old = w.say(&a, &space, &ch, &[&wren], "before the remap");
+    let react = w.id();
+    let reaction = json!({"target_type": "message", "target_id": old, "emoji": "✨", "member_id": wren});
+    w.op(&a, "reaction.add", &scope, &react, reaction.clone());
+    let peer = w.say(&b, &space, &ch, &[&b_self], "peer");
+
+    let t = w.at();
+    create_remap(
+        &mut w,
+        &a,
+        t,
+        None,
+        json!([
+            remap_entry("e1", &[&wren], &[&ember], "replaced"),
+            remap_entry("e2", &[&gone], &[], "ended"),
+            remap_entry("e3", &[&swap_a], &[&swap_b], "replaced"),
+            remap_entry("e4", &[&swap_b], &[&swap_a], "replaced"),
+        ]),
+    );
+
+    // the heir edits the message recorded as Wren (the fold keeps the creating op's authors, D-227)
+    w.op(&a, "message.edit", &scope, &old, json!({"text": "edited by the heir", "entities": []}));
+    // and removes the reaction recorded as Wren
+    w.op(&a, "reaction.remove", &scope, &react, reaction);
+    // a device that had not seen the remap sends as Wren: stored unchanged, read as Ember (§4.11)
+    let offline = w.id();
+    w.op(&a, "message.send", &scope, &offline, json!({"channel_id": ch, "authors": [wren], "text": "offline"}));
+    // a reaction from that device, as Wren, on the peer's message
+    let r2 = w.id();
+    w.op(
+        &a,
+        "reaction.add",
+        &scope,
+        &r2,
+        json!({"target_type": "message", "target_id": peer, "emoji": "✨", "member_id": wren}),
+    );
+    // the heir speaks as itself; a member outside the kept set and the ended one still cannot
+    w.say(&a, &space, &ch, &[&ember], "ember");
+    for speaker in [&other, &gone] {
+        let mid = w.id();
+        assert_eq!(
+            w.refused(&a, "message.send", &scope, &mid, json!({"channel_id": ch, "authors": [speaker], "text": "no"})),
+            D098_REFUSAL
+        );
+    }
+    // a segment by a member outside the kept set is refused even beside an allowed author
+    let mid = w.id();
+    assert_eq!(
+        w.refused(
+            &a,
+            "message.send",
+            &scope,
+            &mid,
+            json!({"channel_id": ch, "authors": [wren, other], "text": "ab",
+                   "segments": [{"offset": 0, "length": 1, "authors": [wren]}, {"offset": 1, "length": 1, "authors": [other]}]})
+        ),
+        D098_REFUSAL
+    );
+
+    // a swap: the live choice (SwapB, who now holds SwapA's chat) is not mapped a second time,
+    // and an old device's SwapA reads as SwapB
+    w.say(&a, &space, &ch_swap, &[&swap_b], "live choice after the swap");
+    w.say(&a, &space, &ch_swap, &[&swap_a], "old device after the swap");
+
+    // Astra 2: Wren is excluded from a shared room; the exclusion moved to Ember, and an offline
+    // send recorded as Wren reads as Ember, so it is refused too; Other still speaks
+    for speaker in [&wren, &ember] {
+        let mid = w.id();
+        assert!(
+            w.refused(
+                &a,
+                "message.send",
+                &shared_scope,
+                &mid,
+                json!({"channel_id": ch_ex, "authors": [speaker], "text": "no"})
+            )
+            .contains("closed to some of your members"),
+            "{speaker} is excluded through lineage"
+        );
+    }
+    w.say(&a, &shared, &ch_ex, &[&other], "other speaks");
 }
 
 #[test]
