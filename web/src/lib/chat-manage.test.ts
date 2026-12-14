@@ -1,6 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { loadCore } from './core';
 import { canEditSpace, canInvite, channelChanges, channelCreate, draftOf, draftProblem, existingMemberDm, existingPrivate, privateSides, roleIn } from './chat-manage';
+import { canSendNow } from './chat-visible';
 import type { ChannelRow } from './data';
+import type { Projection } from './sync/client';
+
+beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
 
 const ch = (id: string, kind: ChannelRow['kind'], member_ids?: string[], space_id = 's'): ChannelRow =>
   ({ id, space_id, kind, name: id, member_ids, archived: false });
@@ -56,5 +62,44 @@ describe('chat management', () => {
     expect(canEditSpace('dm', 'owner')).toBe(false);
     expect(canInvite('shared', 'admin')).toBe(false);
     expect(canInvite('shared', 'owner')).toBe(true);
+  });
+
+  it('guards every send path through canSendNow across closed_for_us, attachment re-check, ended authors, and missing thread ancestry', () => {
+    const row = (fields: Record<string, unknown>) => ({ exists: true, fields, clocks: {} });
+    const proj = (opts: { ended?: boolean; withParentMsg?: boolean } = {}): Projection => ({
+      opaque: 1,
+      fronts: { acct: { current: [{ subject_type: 'member', subject_id: 'wren', level: 'front', is_primary: true }] } },
+      sets: { space_member: { 'dm1|{"account_id":"acct"}': true } },
+      rows: {
+        member: {
+          wren: row({ id: 'wren', account_id: 'acct', name: 'Wren', deleted_at: null, archived_at: null }),
+          other: row({ id: 'other', account_id: 'acct', name: 'Other', deleted_at: null, archived_at: null }),
+        },
+        space: { dm1: row({ id: 'dm1', kind: 'dm', name: 'Robin' }) },
+        channel: {
+          ch1: row({ id: 'ch1', space_id: 'dm1', kind: 'member_dm', name: 'Private', member_ids: ['wren'] }),
+          th1: row({ id: 'th1', space_id: 'dm1', kind: 'thread', name: 'Thread', parent_message_id: 'pm1' }),
+        },
+        message: opts.withParentMsg === false ? {} : {
+          pm1: row({ id: 'pm1', channel_id: 'ch1', account_id: 'acct', authors: ['wren'], text: 'root', entities: [], segments: [], occurred_at: 10 }),
+        },
+        remap: opts.ended ? { r1: row({ id: 'r1', account_id: 'acct', effective_at: 100, until_at: null, scope: 'partial', root_id: null, maintainer_id: null, reversed_at: null, hlc: '000000000001-0000-00000001' }) } : {},
+        remap_entry: opts.ended ? { 'r1|e1': row({ remap_id: 'r1', entry_id: 'e1', position: 0, mode: 'ended', past: 'keep', counts: 'merged', handles: 'keep' }) } : {},
+        remap_member: opts.ended ? { 'r1|e1|f0': row({ remap_id: 'r1', entry_id: 'e1', side: 'from', member_id: 'wren', position: 0 }) } : {},
+      },
+    } as unknown as Projection);
+
+    // Before sync closure (e.g. when attachment staging starts), ch1 and th1 are open for wren
+    expect(canSendNow(proj(), 'acct', 'ch1', ['wren'], { now: 200 }).ok).toBe(true);
+    expect(canSendNow(proj(), 'acct', 'th1', ['wren'], { now: 200 }).ok).toBe(true);
+    // Disallowed non-kept speaker fails
+    expect(canSendNow(proj(), 'acct', 'ch1', ['other'], { now: 200 }).ok).toBe(false);
+    // Missing thread parent ancestry fails closed
+    expect(canSendNow(proj({ withParentMsg: false }), 'acct', 'th1', ['wren'], { now: 200 }).ok).toBe(false);
+    // Sync delivers ending remap while attachment finishes staging -> latest projection refuses ch1 and th1
+    const closed = canSendNow(proj({ ended: true }), 'acct', 'ch1', ['wren'], { now: 200 });
+    expect(closed.ok).toBe(false);
+    expect(closed.reason).toBe("You can't write here any more.");
+    expect(canSendNow(proj({ ended: true }), 'acct', 'th1', ['wren'], { now: 200 }).ok).toBe(false);
   });
 });

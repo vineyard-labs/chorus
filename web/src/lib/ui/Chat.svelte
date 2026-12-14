@@ -50,7 +50,7 @@
   import { startFrom } from '../new-chat';
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
-  import { chatShown, privacyChannel } from '../chat-visible';
+  import { canSendNow, chatShown, privacyChannel } from '../chat-visible';
   import { andNames, asRead, authorIds, authorText, closedFor, closedLine, lineageOf, privateWith, readMarks, resolveMemberPool, subjectLine } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
   import { editDraft, inputDraft, markupDraft, parseComposer, updateDraft, mentionAt, mentionChoices, replaceSelection, unicodeEmoji, type MentionChoice, type ComposerDraft } from '../chat-composer';
@@ -715,36 +715,59 @@
     const pollDraft = pollOn && gates.poll ? pollPayload(pollOptions, pollMultiple) : {};
     pollError = pollDraft.error ?? '';
     if (pollDraft.error) return;
-    const authors = messageAuthors;
-    const attachmentIds: string[] = [];
+    const targetChannel = current;
+    const targetSpace = space;
+    const targetScope = scope;
+    const authors = [...messageAuthors];
+    const quoteChan = quoting ? quoteSourceChannelId : undefined;
+    const replyChan = replyTo?.channel_id;
+    const initialCheck = canSendNow(projection, sync.accountId, targetChannel.id, authors, {
+      viewingAs, quoteSourceChannelId: quoteChan, replyChannelId: replyChan,
+    });
+    if (!initialCheck.ok) { uploadError = initialCheck.reason ?? ''; return; }
+    const staged: {
+      blob_hash: string; filename: string; mime: string; size: number;
+      thumb_blob_hash?: string; alt_text: string; is_spoiler: boolean;
+    }[] = [];
     try {
       for (const item of pending) {
         const original = await stageBlob(item.file, item.file.type, sync.accountId);
         const thumb = await imageThumbnail(item.file);
         const thumbnail = thumb ? await stageBlob(thumb, thumb.type, sync.accountId) : null;
-        const id = sync.newId();
-        sync.create('attachment.create', scope, id, {
+        staged.push({
           blob_hash: original.hash, filename: item.file.name, mime: original.mime, size: item.file.size,
           ...(thumbnail ? { thumb_blob_hash: thumbnail.hash } : {}),
           alt_text: item.alt, is_spoiler: item.spoiler,
         });
-        attachmentIds.push(id);
       }
       uploadError = '';
     } catch (error) {
       uploadError = `Could not queue the attachment: ${String(error)}`;
       return;
     }
+    const latestCheck = canSendNow(projection, sync.accountId, targetChannel.id, authors, {
+      viewingAs, quoteSourceChannelId: quoteChan, replyChannelId: replyChan,
+    });
+    if (!latestCheck.ok) {
+      uploadError = latestCheck.reason ?? 'This chat is no longer available.';
+      return;
+    }
+    const attachmentIds: string[] = [];
+    for (const payload of staged) {
+      const id = sync.newId();
+      sync.create('attachment.create', targetScope, id, payload);
+      attachmentIds.push(id);
+    }
     stopTyping();
-    sync.create('message.send', scope, sync.newId(), {
-      channel_id: current.id,
-      authors,
+    sync.create('message.send', targetScope, sync.newId(), {
+      channel_id: targetChannel.id,
+      authors: latestCheck.authors,
       text: preview?.rich.text ?? '',
       entities: preview?.rich.entities ?? [],
       ...(preview && preview.segments.length > 1 ? { segments: preview.segments } : {}),
       ...(attachmentIds.length ? { attachments: attachmentIds } : {}),
       ...(replyTo ? { reply_to: replyTo.id } : {}),
-      ...(quoting ? { quote: quoteForTarget(quoting, quoteSourceSpaceId || current.space_id, current.space_id) } : {}),
+      ...(quoting ? { quote: quoteForTarget(quoting, quoteSourceSpaceId || targetSpace?.id || targetChannel.space_id, targetChannel.space_id) } : {}),
       ...(cw.trim() ? { cw: cw.trim() } : {}),
       ...(visibilityMode === 'members' ? { visibility: { mode: 'members', member_ids: visibleTo } } :
         visibilityMode === 'system_only' && gates.aside ? { visibility: { mode: 'system_only' } } : {}),
@@ -863,6 +886,7 @@
     const target = allChannels.find((c) => c.id === targetId);
     const items = forwarding;
     if (lockedOut || !target || !shownNow(target) || target.archived || !items || !speaker || !current) return;
+    if (!canSendNow(projection, sync.accountId, target.id, [speaker], { viewingAs }).ok) return;
     const targetScope = scopeOf(target.space_id);
     const attachments = items.flatMap((item) => item.attachments ?? []).map((a) => {
       const id = sync.newId();

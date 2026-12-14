@@ -347,7 +347,14 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     BackHandler(active && infoOpen) { infoOpen = false }
     LaunchedEffect(sharedDraft?.id, channel?.id, chorus.device?.accountId) {
         val incoming = sharedDraft ?: return@LaunchedEffect
-        if (channel?.id != sharedChannel || chorus.device == null) return@LaunchedEffect
+        val target = channel ?: return@LaunchedEffect
+        if (target.id != sharedChannel || chorus.device == null) return@LaunchedEffect
+        val acct = chorus.device?.accountId.orEmpty()
+        if (!ChatOrganize.openable(model, viewingAs, acct)(target.id) || ChatManage.closedUi(target, model, model.knownMemberIds) != null) {
+            error = "Can't share into this chat right now."
+            onShareConsumed()
+            return@LaunchedEffect
+        }
         if (incoming.text.isNotBlank()) draft = listOf(draft, incoming.text).filter { it.isNotBlank() }.joinToString("\n")
         // a space that doesn't let us send photos and files takes the text only (D-133)
         val mayAttach = SpacePerms.gates(SpacePerms.here(model.channelPermissionState, model.spaceRoles, space, space?.id?.let { directory[it] },
@@ -719,6 +726,9 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         actions.launch {
             try {
                 val scope = "space:${row.space.id}"
+                check(ChatManage.canSendNow(chorus.model.value, row.channel.id, chorus.device?.accountId.orEmpty(), listOf(speaker)).ok) {
+                    "These messages or that chat are no longer available."
+                }
                 val ids = items.flatMap { it.attachments }.map { a ->
                     check(stillHere(items)) { "These messages or that chat are no longer available." }
                     chorus.newId().also { id -> chorus.create("attachment.create", id, ChatForward.attachmentCopy(a), scope = scope) }
@@ -748,8 +758,9 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 val scope = "space:${row.space.id}"
                 fun checkAccess() {
                     val latest = chorus.model.value
-                    check(ChatOrganize.actionMessage(latest, message.id, viewingAs, chorus.device?.accountId.orEmpty()) == message &&
-                        ChatOrganize.shown(latest, viewingAs)(row.channel.id)) { "This message or chat is no longer available." }
+                    val acct = chorus.device?.accountId.orEmpty()
+                    check(ChatOrganize.actionMessage(latest, message.id, viewingAs, acct) == message &&
+                        ChatManage.canSendNow(latest, row.channel.id, acct, listOf(speaker)).ok) { "This message or chat is no longer available." }
                 }
                 checkAccess()
                 val ids = message.attachments.map { a ->
@@ -1491,29 +1502,74 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     (paneSides?.mine.isNullOrEmpty() || draft.isBlank() || currentPreview?.authors?.all { it in paneSides!!.mine } == true)
             fun sendNow() {
                 val speakerId = author?.id
+                val targetChannelId = channel.id
+                val targetSpaceId = space.id
+                val isThread = channel.kind == "thread"
+                val parentChannel = threadParentChannel
+                val parentMsg = threadParent
+                val sendAlso = alsoSend && isThread
+                val draftSnapshot = draft
+                val cwSnapshot = cw
+                val audienceSnapshot = audience
+                val visibleToSnapshot = visibleTo.toSet()
+                val replyTargetId = target?.id
+                val quotingSnapshot = quoting.toList()
+                val quotePartSnapshot = quotePart
+                val checklistSnapshot = checklist.toList()
+                val checklistReadySnapshot = checklistReady
+                val handoverSnapshot = handoverMode
+                val handoverNextSnapshot = handoverNext
+                val pollOnSnapshot = pollOn && gates.poll
+                val pollOptionsSnapshot = pollOptions.toList()
+                val pollMultipleSnapshot = pollMultiple
+                val precheck = ChatManage.canSendNow(
+                    chorus.model.value, targetChannelId, senderAccount, listOfNotNull(speakerId),
+                    quotedIds = quotingSnapshot.map { it.id }, viewingAs = viewingAs,
+                )
+                if (!precheck.ok) { error = precheck.reason; return }
                 busy = true
                 error = null
                 actions.launch {
                     try {
-                        val scope = "space:${space.id}"
-                        val attachmentIds = attachments.map { a -> sendAttachment(chorus, ctx, a, scope) }
-                        // a quote from a chat that has since locked doesn't go
-                        val quoted = quoting.filter { ChatOrganize.actionMessage(chorus.model.value, it.id, viewingAs, senderAccount) == it }
-                        check(quoted.size == quoting.size) { "A quoted message is no longer available." }
-                        val payload = ChatCompose.payload(model, channel.id, speakerId, draft, cw,
-                            if (audience == "system_only" && !gates.aside) "all" else audience, visibleTo.toSet(), space.kind, replyTo = target?.id, attachmentIds = attachmentIds,
-                            accountId = senderAccount, allowEmpty = checklistReady,
-                            quote = quoted.takeIf { it.isNotEmpty() }?.let { q -> ChatForward.quote(q, ChatForward.sourceName(model.channels.find { it.id == q.first().channelId }, space.id), quotePart) })
-                        // every send from the Handover composer is a handover, so Home lists it (docs/handoff/d132-clients.md section 6)
-                        if (handoverMode) payload.put("handover", Handover.sendDef(handoverNext, checklist))
-                        if (pollOn && gates.poll) payload.put("poll", Polls.draft(pollOptions.toList(), pollMultiple).getOrThrow())
+                        val scope = "space:$targetSpaceId"
+                        val stagedFiles = attachments.map { a -> stageAttachment(chorus, ctx, a) }
+                        val latest = chorus.model.value
+                        val liveTarget = latest.channels.find { it.id == targetChannelId }
+                            ?: throw IllegalStateException("This chat is no longer available.")
+                        val liveSpace = latest.spaces.find { it.id == liveTarget.spaceId }
+                            ?: throw IllegalStateException("This chat is no longer available.")
+                        val liveGates = SpacePerms.gates(SpacePerms.here(latest.channelPermissionState, latest.spaceRoles, liveSpace,
+                            directory[liveSpace.id], liveTarget, parentChannel, senderAccount))
+                        val effectiveAudience = if (audienceSnapshot == "system_only" && !liveGates.aside) "all" else audienceSnapshot
+                        val attachmentIds = List(stagedFiles.size) { chorus.newId() }
+                        val quoted = quotingSnapshot.filter { ChatOrganize.actionMessage(latest, it.id, viewingAs, senderAccount) == it }
+                        check(quoted.size == quotingSnapshot.size) { "A quoted message is no longer available." }
+                        val payload = ChatCompose.payload(latest, liveTarget.id, speakerId, draftSnapshot, cwSnapshot,
+                            effectiveAudience, visibleToSnapshot, liveSpace.kind, replyTo = replyTargetId, attachmentIds = attachmentIds,
+                            accountId = senderAccount, allowEmpty = checklistReadySnapshot,
+                            quote = quoted.takeIf { it.isNotEmpty() }?.let { q -> ChatForward.quote(q, ChatForward.sourceName(latest.channels.find { it.id == q.first().channelId }, liveSpace.id), quotePartSnapshot) })
+                        val payloadAuthors = payload.getJSONArray("authors").let { a -> List(a.length()) { a.getString(it) } }
+                        val sendCheck = ChatManage.canSendNow(latest, liveTarget.id, senderAccount, payloadAuthors,
+                            quotedIds = quoted.map { it.id }, viewingAs = viewingAs)
+                        check(sendCheck.ok) { sendCheck.reason ?: "This chat is no longer available." }
+                        val alsoPayload = if (sendAlso && parentChannel != null && parentMsg != null) {
+                            val liveParent = latest.channels.find { it.id == parentChannel.id }
+                                ?: throw IllegalStateException("Parent chat is no longer available.")
+                            val p = ChatCompose.payload(latest, liveParent.id, speakerId, draftSnapshot, cwSnapshot,
+                                effectiveAudience, visibleToSnapshot, liveSpace.kind, replyTo = parentMsg.id, attachmentIds = attachmentIds, accountId = senderAccount)
+                            val alsoAuthors = p.getJSONArray("authors").let { a -> List(a.length()) { a.getString(it) } }
+                            val alsoCheck = ChatManage.canSendNow(latest, liveParent.id, senderAccount, alsoAuthors, viewingAs = viewingAs)
+                            check(alsoCheck.ok) { alsoCheck.reason ?: "Parent chat is no longer available." }
+                            liveParent to p
+                        } else null
+                        if (handoverSnapshot) payload.put("handover", Handover.sendDef(handoverNextSnapshot, checklistSnapshot))
+                        if (pollOnSnapshot && liveGates.poll) payload.put("poll", Polls.draft(pollOptionsSnapshot, pollMultipleSnapshot).getOrThrow())
+                        stagedFiles.forEachIndexed { index, staged -> createStagedAttachment(chorus, staged, attachmentIds[index], scope) }
                         chorus.create("message.send", chorus.newId(), payload, scope = scope)
                         history.sent(); jumpTo = null; followNext = true
-                        val alsoTo = threadParentChannel?.takeIf { alsoSend && channel.kind == "thread" }
-                        val parent = threadParent
-                        if (alsoTo != null && parent != null) chorus.create("message.send", chorus.newId(),
-                            ChatCompose.payload(model, alsoTo.id, speakerId, draft, cw, audience, visibleTo.toSet(), space.kind,
-                                replyTo = parent.id, attachmentIds = attachmentIds, accountId = senderAccount), scope = scope)
+                        alsoPayload?.let { (parentCh, p) ->
+                            chorus.create("message.send", chorus.newId(), p.put("channel_id", parentCh.id), scope = scope)
+                        }
                         alsoSend = false
                         handoverNext = false; checklist = emptyList(); checklistOpen = false
                         pollOn = false; pollMultiple = false
@@ -2440,13 +2496,15 @@ internal data class PendingAttachment(val uri: Uri, val name: String, val mime: 
     }
 }
 
-/**
- * Copy one picked file into the upload queue (with a thumbnail for images) and record its
- * attachment; the message that lists it is written right after, and [UploadWork] sends the bytes.
- */
-internal suspend fun sendAttachment(chorus: Chorus, ctx: android.content.Context, a: PendingAttachment,
-    scope: String? = null, opKind: String = "attachment.create", expectedEditorOwner: String? = null): String {
-    check(expectedEditorOwner == null || expectedEditorOwner == chorus.editorOwner) { "The account changed. Reopen this draft in its account." }
+internal data class StagedAttachment(
+    val source: PendingAttachment,
+    val hash: String,
+    val mime: String,
+    val size: Long,
+    val thumbHash: String?,
+)
+
+internal suspend fun stageAttachment(chorus: Chorus, ctx: android.content.Context, a: PendingAttachment): StagedAttachment {
     val account = chorus.device?.accountId ?: throw IllegalStateException("Not signed in.")
     val staged = withContext(Dispatchers.IO) {
         val input = ctx.contentResolver.openInputStream(a.uri) ?: throw IllegalStateException("Can't read ${a.name}.")
@@ -2455,11 +2513,34 @@ internal suspend fun sendAttachment(chorus: Chorus, ctx: android.content.Context
     val thumb = if (a.mime.startsWith("image/")) withContext(Dispatchers.IO) {
         Blobs.pendingFile(ctx, staged.hash)?.let { Blobs.thumbnail(ctx, it, account) }
     } else null
-    val id = chorus.newId()
-    val payload = JSONObject().put("blob_hash", staged.hash).put("filename", a.name).put("mime", staged.mime)
-        .put("size", staged.size).put("alt_text", a.alt.trim()).put("is_spoiler", a.spoiler)
-    if (thumb != null) payload.put("thumb_blob_hash", thumb.hash)
+    return StagedAttachment(a, staged.hash, staged.mime, staged.size, thumb?.hash)
+}
+
+internal suspend fun createStagedAttachment(
+    chorus: Chorus,
+    staged: StagedAttachment,
+    id: String,
+    scope: String? = null,
+    opKind: String = "attachment.create",
+    expectedEditorOwner: String? = null,
+) {
+    val account = chorus.device?.accountId ?: throw IllegalStateException("Not signed in.")
+    val payload = JSONObject().put("blob_hash", staged.hash).put("filename", staged.source.name).put("mime", staged.mime)
+        .put("size", staged.size).put("alt_text", staged.source.alt.trim()).put("is_spoiler", staged.source.spoiler)
+    if (staged.thumbHash != null) payload.put("thumb_blob_hash", staged.thumbHash)
     chorus.create(opKind, id, payload, scope = scope ?: "account:$account", expectedEditorOwner = expectedEditorOwner)
+}
+
+/**
+ * Copy one picked file into the upload queue (with a thumbnail for images) and record its
+ * attachment; the message that lists it is written right after, and [UploadWork] sends the bytes.
+ */
+internal suspend fun sendAttachment(chorus: Chorus, ctx: android.content.Context, a: PendingAttachment,
+    scope: String? = null, opKind: String = "attachment.create", expectedEditorOwner: String? = null): String {
+    check(expectedEditorOwner == null || expectedEditorOwner == chorus.editorOwner) { "The account changed. Reopen this draft in its account." }
+    val staged = stageAttachment(chorus, ctx, a)
+    val id = chorus.newId()
+    createStagedAttachment(chorus, staged, id, scope, opKind, expectedEditorOwner)
     return id
 }
 

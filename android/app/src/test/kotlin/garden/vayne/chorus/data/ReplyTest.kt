@@ -41,4 +41,53 @@ class ReplyTest {
         assertEquals("kai", Reply.speaker(model(all, cur), "old")?.id)
         assertEquals("kai", Reply.speaker(model(all, cur), null)?.id)
     }
+
+    @Test fun staleReplyAsUsesLineageAndEndedFallsBackOrRefuses() {
+        val base = LineageFixture.model(LineageFixture.Remap(
+            LineageFixture.Change(listOf(LineageFixture.wren), listOf(LineageFixture.ember), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.ash), emptyList(), "ended"),
+        ))
+        val m = Model(
+            base.members, base.groups, base.membership,
+            listOf(Entry("member", LineageFixture.kai, "front", true)),
+            base.since, base.switches, lineage = base.lineage,
+        )
+        // Replaced `wren` resolves through lineage to `ember`, even when `kai` fronts
+        assertEquals(LineageFixture.ember, Reply.speaker(m, LineageFixture.wren)?.id)
+        // Ended `ash` must never be returned as `ash` even if still un-archived in `active`
+        assertEquals(LineageFixture.kai, Reply.speaker(m, LineageFixture.ash)?.id)
+
+        // Quick reply prepare() checks latest channel & inherited policy and fails closed (Astra H3, Fox M2)
+        val perms = ChannelPermissions.snapshot(org.json.JSONObject().put("rows", org.json.JSONObject()
+            .put("space", org.json.JSONObject().put("dm", org.json.JSONObject().put("exists", true)
+                .put("fields", org.json.JSONObject().put("kind", "dm").put("owner_account_id", LineageFixture.ME))))))
+        val dm = ChatSpace("dm", "dm", "Robin")
+        val chOpen = ChatChannel("ch_open", "dm", "member_dm", "Open", null, listOf(LineageFixture.wren))
+        val chEnd = ChatChannel("ch_end", "dm", "member_dm", "Ended", null, listOf(LineageFixture.ash))
+        val thEnd = ChatChannel("th_end", "dm", "thread", "ClosedThread", "m_end")
+        val thMissing = ChatChannel("th_missing", "dm", "thread", "MissingThread", "m_missing")
+        val mEnd = ChatMessage("m_end", "ch_end", listOf(LineageFixture.ash), "old", 10L, null, "all", emptySet(), LineageFixture.ME, null, emptyList())
+        val richModel = Model(
+            base.members, base.groups, base.membership,
+            listOf(Entry("member", LineageFixture.ember, "front", true)),
+            base.since, base.switches,
+            spaces = listOf(dm),
+            channels = listOf(chOpen, chEnd, thEnd, thMissing),
+            chatMessages = mapOf("ch_end" to listOf(mEnd)),
+            channelPermissionState = perms,
+            lineage = base.lineage,
+        )
+        // Stale notification on ended D-098 chat refuses and never says "Sent as Ash"
+        assertEquals(Reply.Outcome.Refused("Open Chorus to reply"),
+            Reply.prepare(richModel, LineageFixture.ME, "ch_end", "m_end", LineageFixture.ash, "hello"))
+        // Closed parent thread refuses
+        assertEquals(Reply.Outcome.Refused("Open Chorus to reply"),
+            Reply.prepare(richModel, LineageFixture.ME, "th_end", "m_end", LineageFixture.ember, "hello"))
+        // Missing thread parent ancestry refuses
+        assertEquals(Reply.Outcome.Refused("Open Chorus to reply"),
+            Reply.prepare(richModel, LineageFixture.ME, "th_missing", "m_missing", LineageFixture.ember, "hello"))
+        // Open kept channel with pre-remap reply_as=`wren` resolves once to `ember`
+        val ready = Reply.prepare(richModel, LineageFixture.ME, "ch_open", null, LineageFixture.wren, "hi") as Reply.Outcome.Ready
+        assertEquals(LineageFixture.ember, ready.speaker.id)
+    }
 }

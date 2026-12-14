@@ -60,11 +60,12 @@ object ChatOrganize {
         val spaces = model.spaces.associateBy { it.id }
         val channels = model.channels.associateBy { it.id }
         val messageChannel = model.searchMessages.associate { it.id to it.channelId }
+        val loadedChannel = model.chatMessages.values.asSequence().flatten().associate { it.id to it.channelId }
         fun ok(id: String?, depth: Int): Boolean {
             val c = channels[id ?: return false] ?: return false
             if (c.invalidMembership) return false
             if (c.kind == "thread" && depth < 4) {
-                val home = c.parentMessageId?.let { messageChannel[it] }
+                val home = c.parentMessageId?.let { loadedChannel[it] ?: messageChannel[it] }
                 return home != null && ok(home, depth + 1)
             }
             if (c.kind == "thread") return false
@@ -85,10 +86,11 @@ object ChatOrganize {
         val base = shown(model, viewingAs)
         val byChannel = model.channels.associateBy { it.id }
         val parents = model.searchMessages.associate { it.id to it.channelId }
+        val loadedParents = model.chatMessages.values.asSequence().flatten().associate { it.id to it.channelId }
         fun permitted(id: String?, seen: MutableSet<String>): Boolean {
             val c = byChannel[id] ?: return false
             if (c.invalidMembership || seen.size > 256 || !seen.add(c.id)) return false
-            return if (c.kind == "thread") permitted(parents[c.parentMessageId], seen)
+            return if (c.kind == "thread") permitted(loadedParents[c.parentMessageId] ?: parents[c.parentMessageId], seen)
                 else ChannelPermissions.canView(model.channelPermissionState, c, account)
         }
         return { id -> base(id) && permitted(id, HashSet()) }

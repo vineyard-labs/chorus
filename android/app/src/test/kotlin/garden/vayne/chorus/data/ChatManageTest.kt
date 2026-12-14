@@ -71,4 +71,40 @@ class ChatManageTest {
         assertEquals(emptyList<String>(), ChatManage.inheritedSides(ended, model, own)?.mine)
         assertEquals(null, ChatManage.keptSpeaker(emptyList(), LineageFixture.ember, listOf(LineageFixture.ember), closedForUs = true))
     }
+
+    @Test fun canSendNowAndShareableChannelsFailClosedOnEndedChatsAndMissingThreads() {
+        val m = LineageFixture.model(LineageFixture.Remap(
+            LineageFixture.Change(listOf(LineageFixture.ash), emptyList(), "ended"),
+        ))
+        val perms = ChannelPermissions.snapshot(org.json.JSONObject().put("rows", org.json.JSONObject()
+            .put("space", org.json.JSONObject().put("dm", org.json.JSONObject().put("exists", true)
+                .put("fields", org.json.JSONObject().put("kind", "dm").put("owner_account_id", LineageFixture.ME))))))
+        val dm = ChatSpace("dm", "dm", "Robin")
+        val openDm = ChatChannel("ch_open", "dm", "member_dm", "Open", null, listOf(LineageFixture.wren))
+        val endedDm = ChatChannel("ch_end", "dm", "member_dm", "Ended", null, listOf(LineageFixture.ash))
+        val endedThread = ChatChannel("th_end", "dm", "thread", "Thread", "pm_end")
+        val missingThread = ChatChannel("th_missing", "dm", "thread", "Missing", "pm_gone")
+        val rootMsg = ChatMessage("pm_end", "ch_end", listOf(LineageFixture.ash), "hi", 10L, null, "all", emptySet(), LineageFixture.ME, null, emptyList())
+        val model = Model(
+            m.members, m.groups, m.membership,
+            listOf(Entry("member", LineageFixture.wren, "front", true)),
+            m.since, m.switches,
+            spaces = listOf(dm),
+            channels = listOf(openDm, endedDm, endedThread, missingThread),
+            chatMessages = mapOf("ch_end" to listOf(rootMsg)),
+            channelPermissionState = perms,
+            lineage = m.lineage,
+        )
+
+        assertTrue(ChatManage.canSendNow(model, "ch_open", LineageFixture.ME, listOf(LineageFixture.wren)).ok)
+        assertFalse(ChatManage.canSendNow(model, "ch_open", LineageFixture.ME, listOf(LineageFixture.ash)).ok)
+        val endCheck = ChatManage.canSendNow(model, "ch_end", LineageFixture.ME, listOf(LineageFixture.ash))
+        assertFalse(endCheck.ok)
+        assertEquals("You can't write here any more.", endCheck.reason)
+        // Closed thread parent & missing thread parent both fail closed (Astra H3/H4)
+        assertFalse(ChatManage.canSendNow(model, "th_end", LineageFixture.ME, listOf(LineageFixture.ash)).ok)
+        assertFalse(ChatManage.canSendNow(model, "th_missing", LineageFixture.ME, listOf(LineageFixture.wren)).ok)
+        // Shareable channels exclude ended/closed and threads
+        assertEquals(listOf("ch_open"), ChatManage.shareableChannels(model, LineageFixture.ME).map { it.id })
+    }
 }

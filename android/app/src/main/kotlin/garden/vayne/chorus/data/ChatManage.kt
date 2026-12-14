@@ -11,11 +11,24 @@ object ChatManage {
     /** The sides of a private chat: our members it is kept to, and the other account's. */
     data class Sides(val mine: List<String>, val theirs: List<String>)
     data class ClosedChatState(val text: String, val composerLine: String, val remapId: String?)
+    data class SendCheck(val ok: Boolean, val reason: String? = null, val authors: List<String> = emptyList())
 
     fun closedUi(channel: ChatChannel, model: Model, own: Set<String>): ClosedChatState? {
         val closed = Lineage.closedFor(model.lineage, keptMembers(channel, model, own)) ?: return null
         val text = Lineage.closedLine(closed.memberIds, model::memberName)
-        return ClosedChatState(text = text, composerLine = "Nobody can speak here — $text.", remapId = closed.remapId)
+        return ClosedChatState(text = text, composerLine = "You can't write here any more.", remapId = closed.remapId)
+    }
+
+    private fun parentChannel(channel: ChatChannel, model: Model): ChatChannel? {
+        var current = channel
+        val seen = HashSet<String>()
+        while (current.kind == "thread" && seen.add(current.id)) {
+            val parentChannelId = model.searchMessages.firstOrNull { it.id == current.parentMessageId }?.channelId
+                ?: model.chatMessages.values.asSequence().flatten().firstOrNull { it.id == current.parentMessageId }?.channelId
+                ?: return null
+            current = model.channels.firstOrNull { it.id == parentChannelId } ?: return null
+        }
+        return current
     }
 
     /** A channel in a DM space whose `member_ids` name someone; null when it isn't one. D-098 is for
@@ -28,27 +41,69 @@ object ChatManage {
 
     /** Raw kept member ids for [channel] (resolving thread ancestry), used to detect `closed_for_us`. */
     fun keptMembers(channel: ChatChannel, model: Model, own: Set<String>): List<String> {
-        var current = channel
-        val seen = HashSet<String>()
-        while (current.kind == "thread" && seen.add(current.id)) {
-            val parent = model.searchMessages.firstOrNull { it.id == current.parentMessageId } ?: return emptyList()
-            current = model.channels.firstOrNull { it.id == parent.channelId } ?: return emptyList()
-        }
-        val space = model.spaces.firstOrNull { it.id == current.spaceId }
-        return if (space?.kind == "internal") current.memberIds else sides(current, space, own)?.mine.orEmpty()
+        val root = parentChannel(channel, model) ?: return emptyList()
+        val space = model.spaces.firstOrNull { it.id == root.spaceId }
+        return if (space?.kind == "internal") root.memberIds else sides(root, space, own)?.mine.orEmpty()
     }
 
     /** Threads inherit the parent channel's speaker restriction as well as visibility. Our side
      * includes everyone inside a listed subsystem, resolved through lineage, as the server does. */
     fun inheritedSides(channel: ChatChannel, model: Model, own: Set<String>): Sides? {
-        var current = channel
-        val seen = HashSet<String>()
-        while (current.kind == "thread" && seen.add(current.id)) {
-            val parent = model.searchMessages.firstOrNull { it.id == current.parentMessageId } ?: return null
-            current = model.channels.firstOrNull { it.id == parent.channelId } ?: return null
-        }
-        return sides(current, model.spaces.firstOrNull { it.id == current.spaceId }, own)
+        val root = parentChannel(channel, model) ?: return null
+        return sides(root, model.spaces.firstOrNull { it.id == root.spaceId }, own)
             ?.let { it.copy(mine = Subsystems.including(model, it.mine)) }
+    }
+
+    /**
+     * One send-time choke point across composer, async attachment staging, extra thread sends,
+     * forwards, share-to, and inline notification replies: fails closed when closed for us, hidden,
+     * missing thread parent ancestry, or using any author no longer permitted at send time.
+     */
+    fun canSendNow(
+        model: Model,
+        channelId: String,
+        accountId: String,
+        authors: List<String>,
+        quotedIds: List<String> = emptyList(),
+        replyToChannelId: String? = null,
+        viewingAs: String? = null,
+    ): SendCheck {
+        val channel = model.channels.firstOrNull { it.id == channelId }
+            ?: return SendCheck(false, "This chat is no longer available.")
+        if (channel.invalidMembership) return SendCheck(false, "This chat is no longer available.")
+        if (channel.kind == "thread" && parentChannel(channel, model) == null) {
+            return SendCheck(false, "This thread is no longer available.")
+        }
+        closedUi(channel, model, model.knownMemberIds)?.let { closed ->
+            return SendCheck(false, closed.composerLine)
+        }
+        val openable = ChatOrganize.openable(model, viewingAs, accountId)
+        if (!openable(channelId)) {
+            return SendCheck(false, "This chat is private.")
+        }
+        if (replyToChannelId != null && (!openable(replyToChannelId) ||
+                model.channels.firstOrNull { it.id == replyToChannelId }?.let { closedUi(it, model, model.knownMemberIds) != null } == true)) {
+            return SendCheck(false, "The message you are replying to is no longer available.")
+        }
+        if (quotedIds.any { ChatOrganize.actionMessage(model, it, viewingAs, accountId) == null }) {
+            return SendCheck(false, "A quoted message is no longer available.")
+        }
+        val sides = inheritedSides(channel, model, model.knownMemberIds)
+        val writable = ChatCompose.members(model, accountId)
+            .filter { sides?.mine.isNullOrEmpty() || it.id in sides!!.mine }
+            .mapTo(LinkedHashSet()) { it.id }
+        if (authors.isEmpty() || authors.any { it !in writable }) {
+            return SendCheck(false, "Choose one of your members to speak.")
+        }
+        return SendCheck(true, authors = authors)
+    }
+
+    /** Channels open and writable right now for external share-to choosers. */
+    fun shareableChannels(model: Model, accountId: String): List<ChatChannel> {
+        val openable = ChatOrganize.openable(model, null, accountId)
+        return model.channels.filter { c ->
+            c.kind != "thread" && openable(c.id) && closedUi(c, model, model.knownMemberIds) == null
+        }
     }
 
     /** Our private chat in this DM as [member] alone, if there is one. */

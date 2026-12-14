@@ -677,6 +677,7 @@ private fun ShareChooser(draft: SharedDraft, model: Model, accountId: String?, o
             }
         }
     }
+    val shareChannels = remember(model, accountId) { garden.vayne.chorus.data.ChatManage.shareableChannels(model, accountId.orEmpty()) }
     Column(Modifier.fillMaxSize().background(p.bg)) {
         // F5.20's forward list: where this goes, no sentence
         garden.vayne.chorus.ui.SubpageBar("Share into Chorus", listOfNotNull("Text".takeIf { draft.text.isNotBlank() },
@@ -685,9 +686,9 @@ private fun ShareChooser(draft: SharedDraft, model: Model, accountId: String?, o
             if (model.active.any { it.createdByAccountId == null || it.createdByAccountId == accountId }) item {
                 garden.vayne.chorus.ui.FormCard { Target("Journal", "Post or entry", garden.vayne.chorus.designsystem.R.drawable.ic_book, onPost) }
             }
-            if (model.channels.isNotEmpty()) item {
+            if (shareChannels.isNotEmpty()) item {
                 garden.vayne.chorus.ui.FormCard {
-                    model.channels.forEachIndexed { i, channel ->
+                    shareChannels.forEachIndexed { i, channel ->
                         if (i > 0) garden.vayne.chorus.ui.FormDivider()
                         // Handover and Notes are listed as themselves; a person's Notes space is no place to name (D-132)
                         if (channel.special != null) Target(channel.name, garden.vayne.chorus.data.Special.subtitle(channel.special, model.isPerson),
@@ -696,7 +697,7 @@ private fun ShareChooser(draft: SharedDraft, model: Model, accountId: String?, o
                     }
                 }
             }
-            if (model.active.isEmpty() && model.channels.isEmpty()) item {
+            if (model.active.isEmpty() && shareChannels.isEmpty()) item {
                 garden.vayne.chorus.ui.EmptyState(garden.vayne.chorus.designsystem.R.drawable.ic_share, "Nothing to share into")
             }
         }
