@@ -854,10 +854,11 @@ fn finish(mut st: State, ops: &[&Op], t_held_op: Option<String>, through: Option
             if p.id == *op {
                 return false;
             }
+            // a resolution names O only through a winning `by` that lists it: its own review id is
+            // one of O's items (allowed) or another op's (not about O at all)
             if p.kind == "front.review_resolve" && p.v == 2 {
                 let own = p.payload["review_id"].as_str().is_some_and(|r| r.starts_with(&item_prefix));
-                let in_by = names(&p.payload["by"], op, &item_prefix);
-                return !own && (!in_by || st.ever_won.contains(&p.id));
+                return !own && names(&p.payload["by"], op, &item_prefix) && st.ever_won.contains(&p.id);
             }
             (entity.is_some() && p.entity() == entity.as_deref()) || names(&p.payload, op, &item_prefix)
         });

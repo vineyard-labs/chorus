@@ -1522,6 +1522,172 @@
     "selected": [],
     "never_applied": []
    }
+  },
+  {
+   "name": "two held switches resolved independently are both never applied",
+   "why": "§8.7 condition 3 counts only resolutions of the op's own items (and by lists that won): discarding one held switch names nothing about another",
+   "ops": [
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000001",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000003e8-0000-00000001",
+     "device_at": 1000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "",
+      "key": "identity.holds_on",
+      "value": true
+     },
+     "seq": 1
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000002",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000007d0-0000-00000001",
+     "device_at": 2000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "kit"
+        ],
+        "to": [
+         "kb",
+         "kc"
+        ],
+        "mode": "recreated",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000102",
+     "seq": 2
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000003",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000bb8-0000-00000001",
+     "device_at": 3000,
+     "seen_seq": 0,
+     "device_id": "phone",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2000
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 3
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000004",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000fa0-0000-00000001",
+     "device_at": 4000,
+     "seen_seq": 0,
+     "device_id": "phone",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 3000
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 4
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000005",
+     "kind": "front.review_resolve",
+     "v": 2,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000001388-0000-00000001",
+     "device_at": 5000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "review_id": "held:0192f8c2-0000-7000-8000-000000000003#lineage",
+      "resolution": "discard"
+     },
+     "seq": 5
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000006",
+     "kind": "front.review_resolve",
+     "v": 2,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000001770-0000-00000001",
+     "device_at": 6000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "review_id": "held:0192f8c2-0000-7000-8000-000000000004#lineage",
+      "resolution": "hold"
+     },
+     "seq": 6
+    }
+   ],
+   "expect": {
+    "t_held": 1,
+    "items": [
+     {
+      "item_id": "held:0192f8c2-0000-7000-8000-000000000003#lineage",
+      "op_id": "0192f8c2-0000-7000-8000-000000000003",
+      "reason": "lineage",
+      "detail": [
+       "kit"
+      ],
+      "at_ingest": true,
+      "decided_by": "0192f8c2-0000-7000-8000-000000000003",
+      "resolution": "discard"
+     },
+     {
+      "item_id": "held:0192f8c2-0000-7000-8000-000000000004#lineage",
+      "op_id": "0192f8c2-0000-7000-8000-000000000004",
+      "reason": "lineage",
+      "detail": [
+       "kit"
+      ],
+      "at_ingest": true,
+      "decided_by": "0192f8c2-0000-7000-8000-000000000004",
+      "resolution": "hold"
+     }
+    ],
+    "out": [
+     "0192f8c2-0000-7000-8000-000000000003",
+     "0192f8c2-0000-7000-8000-000000000004"
+    ],
+    "selected": [],
+    "never_applied": [
+     "0192f8c2-0000-7000-8000-000000000003",
+     "0192f8c2-0000-7000-8000-000000000004"
+    ]
+   }
   }
  ]
 }
