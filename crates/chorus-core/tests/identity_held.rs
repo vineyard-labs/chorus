@@ -188,6 +188,34 @@ fn held_ledger_fixtures() {
     }
 }
 
+/// §8.3: the front fold under the ledger's mask leaves the held op out and takes the selected
+/// replacement in at the original time; the unselected one stays out; the index agrees.
+#[test]
+fn masked_fold_skips_held_ops_and_takes_selected_replacements() {
+    let data: Value = serde_json::from_str(include_str!("../../../fixtures/identity/held/ledger.json")).unwrap();
+    let case = data["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "placing a lineage-held switch selects its replacement")
+        .unwrap();
+    let ops: Vec<Op> = serde_json::from_value(case["ops"].clone()).unwrap();
+    let ledger = held::fold(ACCT, &ops, &held::Evidence::default());
+    let (held_op, chosen, other) = (&ops[2], &ops[3], &ops[4]);
+    let folded = front_history::fold_masked(ACCT, &ops, &ledger.mask);
+    let rows: Vec<(&str, i64)> =
+        folded.histories[ACCT].switches.iter().map(|r| (r.id.as_str(), r.occurred_at)).collect();
+    assert_eq!(rows, [(chosen.id.as_str(), 2000)]);
+    assert!(rows.iter().all(|(id, _)| *id != held_op.id && *id != other.id));
+    let index = chorus_core::front_projection::Index::from_ops_masked(ACCT, &ops, &ledger.mask, ledger.through);
+    assert_eq!((&index.current.system, &index.current.resolved), (&folded.system, &folded.resolved));
+    assert_eq!(index.guard.ledger, Some(6));
+    // with no ledger, nothing is placed and the held op still folds as recorded (step 1)
+    let plain = front_history::fold(ACCT, &ops);
+    let plain: Vec<&str> = plain.histories[ACCT].switches.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(plain, [held_op.id.as_str()]);
+}
+
 fn acked(n: u64, seq: i64, device: &str, kind: &str, v: u32, entity: Option<&str>, payload: Value) -> Op {
     serde_json::from_value(json!({
         "id": format!("0192f8c2-0000-7000-8000-{n:012x}"), "kind": kind, "v": v,
