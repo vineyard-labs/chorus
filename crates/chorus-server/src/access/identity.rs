@@ -401,6 +401,21 @@ pub fn resolve_current(conn: &Connection, account: &str, ids: &[String], at: i64
     Ok(chorus_core::identity::lineage::resolve_current(lineage(conn, account)?.as_ref(), ids, at))
 }
 
+/// "Reply as the mentioned member" for `account` (IDENTITY §4.4): core's one rule,
+/// `identity::access::reply_as_mentioned`, over the warm identity's members and lineage (a unique
+/// active, non-author heir the chat's `speakers` allow, or nobody). The caller checks the pref.
+pub fn reply_as_mentioned(
+    conn: &Connection,
+    account: &str,
+    speakers: &access::Speakers,
+    mentioned: &[String],
+    authors: &[String],
+    at: i64,
+) -> anyhow::Result<Option<String>> {
+    let (config, _) = identity(conn, account, at)?;
+    Ok(access::reply_as_mentioned(&config, speakers, mentioned, authors, at))
+}
+
 /// THE server choke point for `notify_member:<id>` (IDENTITY §4.4, D-443): checks the heir's own
 /// rule for `which` (`"mentions"` | `"dms"`) first, then falls back through `lineage::ancestors`
 /// (most recent ancestor first), else defaults (`"dms" => "fronting"`, others `"always"`).

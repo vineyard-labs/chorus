@@ -1148,29 +1148,26 @@ fn reply_as_mentioned(
     policy: &chorus_core::identity::access::ChatPolicy,
     at: i64,
 ) -> anyhow::Result<Option<String>> {
-    let raw_authors: Vec<String> = source
-        .get("authors")
+    let ids = |v: Option<&Value>| -> Vec<String> {
+        v.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+    };
+    let authors = ids(source.get("authors"));
+    let mentioned: Vec<String> = source
+        .get("entities")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
+        .filter(|e| {
+            e.get("type").and_then(Value::as_str) == Some("mention")
+                && e.get("target_type").and_then(Value::as_str) == Some("member")
+        })
+        .filter_map(|e| e.get("target_id").and_then(Value::as_str).map(str::to_string))
         .collect();
-    let authors = crate::access::identity::resolve_current(conn, recipient, &raw_authors, at)?;
-    for e in source.get("entities").and_then(Value::as_array).into_iter().flatten() {
-        if e.get("type").and_then(Value::as_str) == Some("mention")
-            && e.get("target_type").and_then(Value::as_str) == Some("member")
-            && let Some(m) = e.get("target_id").and_then(Value::as_str)
-            && account_of_member(conn, m)?.as_deref() == Some(recipient)
-        {
-            for heir in crate::access::identity::resolve_current(conn, recipient, &[m.to_string()], at)? {
-                if !authors.contains(&heir) && policy.speakers.allows(Some(&heir)) {
-                    return Ok(Some(heir));
-                }
-            }
-        }
+    if mentioned.is_empty() {
+        return Ok(None);
     }
-    Ok(None)
+    // core keeps the recipient's own members among `mentioned` and applies §4.4's unique rule
+    crate::access::identity::reply_as_mentioned(conn, recipient, &policy.speakers, &mentioned, &authors, at)
 }
 
 fn format_whom(names: &[String]) -> Option<String> {

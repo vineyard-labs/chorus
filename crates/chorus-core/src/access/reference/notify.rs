@@ -222,15 +222,9 @@ fn mentioned_reply_as(
     if pref.value.get("reply_as_mentioned").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let lineage = w.identity_configs.get(recipient).map(|c| &c.lineage);
-    let authors_resolved: Vec<String> = match lineage {
-        Some(l) if !l.remaps.is_empty() => {
-            let raw: Vec<String> = author_ids.iter().map(|s| (*s).to_string()).collect();
-            crate::identity::lineage::resolve_current(l, &raw, now)
-        }
-        _ => author_ids.iter().map(|s| (*s).to_string()).collect(),
-    };
-    for m in source
+    let cfg = w.identity_configs.get(recipient)?;
+    let authors: Vec<String> = author_ids.iter().map(|s| (*s).to_string()).collect();
+    let mentioned: Vec<String> = source
         .payload
         .get("entities")
         .and_then(Value::as_array)
@@ -241,20 +235,11 @@ fn mentioned_reply_as(
                 && e.get("target_type").and_then(Value::as_str) == Some("member")
         })
         .filter_map(|e| e.get("target_id").and_then(Value::as_str))
-    {
-        if !w.members.get(m).is_some_and(|rec| rec.account_id == recipient) {
-            continue;
-        }
-        let heirs: Vec<String> = match lineage {
-            Some(l) if !l.remaps.is_empty() => crate::identity::lineage::resolve_current(l, &[m.to_string()], now),
-            _ => vec![m.to_string()],
-        };
-        if let Some(heir) = heirs.into_iter().find(|h| !authors_resolved.contains(h) && policy.speakers.allows(Some(h)))
-        {
-            return Some(heir);
-        }
-    }
-    None
+        .filter(|m| w.members.get(*m).is_some_and(|rec| rec.account_id == recipient))
+        .map(str::to_string)
+        .collect();
+    // the server's rule exactly: core's one §4.4 choice (I3f r3, Astra r2 4)
+    id_access::reply_as_mentioned(cfg, &policy.speakers, &mentioned, &authors, now)
 }
 
 fn chat_policy(w: &World, account: &str, channel: &str, now: i64) -> id_access::ChatPolicy {

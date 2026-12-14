@@ -252,6 +252,33 @@ pub struct ChatPolicy {
     pub speakers: Speakers,
 }
 
+/// THE "reply as the mentioned member" choice (IDENTITY §4.4, `notify_chat.reply_as_mentioned`;
+/// server `activity` and the reference's `notify_payload` both ask it): for each mention of one of
+/// `cfg`'s own members, in order, its heirs (`Current` at `at`) that are active, not among the
+/// message's `authors` (read through lineage too) and allowed by `speakers`. The first mention
+/// with exactly one such heir supplies it; a mention with none, or with two or more (a split whose
+/// heirs could each reply), supplies nothing: no suggested reply rather than a guess
+/// (I3f r3, Astra r2 4).
+pub fn reply_as_mentioned(
+    cfg: &Config,
+    speakers: &Speakers,
+    mentioned: &[String],
+    authors: &[String],
+    at: i64,
+) -> Option<String> {
+    let authors = lineage::resolve_current(&cfg.lineage, authors, at);
+    for m in mentioned.iter().filter(|m| cfg.members.contains_key(m.as_str())) {
+        let mut eligible = lineage::resolve_current(&cfg.lineage, std::slice::from_ref(m), at)
+            .into_iter()
+            .filter(|h| cfg.members.get(h.as_str()).is_some_and(|rec| rec.active()))
+            .filter(|h| !authors.contains(h) && speakers.allows(Some(h)));
+        if let (Some(one), None) = (eligible.next(), eligible.next()) {
+            return Some(one);
+        }
+    }
+    None
+}
+
 /// Client display and the server's switched D-155 paths handle malformed shared lists differently.
 #[derive(Clone, Copy)]
 enum Membership {

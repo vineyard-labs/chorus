@@ -946,6 +946,64 @@ fn a_queued_inline_reply_speaker_is_chosen_again_at_delivery() {
     assert_eq!(reply_as(&w, &m3).as_deref(), Some(wren.as_str()), "a reversal gives the reply back");
 }
 
+/// I3f r3 (Astra r2 4, IDENTITY §4.4): a mention suggests a reply member only when it maps to
+/// exactly one active heir that is not an author and may speak. A split into two such heirs
+/// suggests nobody; a single heir is suggested; a split where one heir is archived suggests the
+/// other. (Author exclusion needs one of our members to write the message, and our own messages
+/// queue us nothing; core's unit test covers it.)
+#[test]
+fn reply_as_needs_one_unique_eligible_heir_per_mention() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let b_self = w.member(&b, "Bravo");
+    let (moss, fern, ivy) = (w.member(&a, "Moss"), w.member(&a, "Fern"), w.member(&a, "Ivy"));
+    let (sky, cloud, rain) = (w.member(&a, "Sky"), w.member(&a, "Cloud"), w.member(&a, "Rain"));
+    let (wren, ember, ash) = (w.member(&a, "Wren"), w.member(&a, "Ember"), w.member(&a, "Ash"));
+    let other = w.member(&a, "Other");
+    let shared = w.space(&a, "shared", "Club");
+    w.join(&a, &shared, &b);
+    let ch = w.channel(&a, &shared, "text", "general", json!({}));
+    w.pref(&a, "notify_chat", json!({"reply_as_mentioned": true}));
+    w.legacy_switch(&a, json!([World::entry("front", &other)]));
+    let t = w.at();
+    create_remap(
+        &mut w,
+        &a,
+        t,
+        None,
+        json!([
+            remap_entry("two", &[&moss], &[&fern, &ivy], "replaced"),
+            remap_entry("one", &[&sky], &[&rain], "replaced"),
+            remap_entry("archived", &[&wren], &[&ember, &ash], "replaced"),
+        ]),
+    );
+    w.archive(&a, &ash);
+    use rusqlite::OptionalExtension;
+    let reply_as = |w: &mut World, writer: &str, authors: &[&str], mentioned: &str| -> Option<String> {
+        let at = w.at();
+        let entities = json!([World::mention(mentioned)]);
+        let m = w.say_at(writer, &shared, &ch, authors, "hey", at, json!({ "entities": entities }));
+        let raw: Option<String> = w
+            .c
+            .query_row(
+                "SELECT payload FROM notification WHERE recipient_account_id = ?1 AND json_extract(payload, '$.message_id') = ?2",
+                rusqlite::params![&a, &m],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        let payload: Value = serde_json::from_str(raw.as_deref()?).unwrap();
+        payload["reply_as"].as_str().map(str::to_string)
+    };
+    assert_eq!(reply_as(&mut w, &b, &[&b_self], &moss), None, "two eligible heirs: no suggestion");
+    assert_eq!(reply_as(&mut w, &b, &[&b_self], &sky), Some(rain), "one eligible heir is suggested");
+    // a split whose heirs include an archived one: Cloud mentioned directly is the only active heir
+    assert_eq!(reply_as(&mut w, &b, &[&b_self], &cloud), Some(cloud), "unremapped: the member itself");
+    assert_eq!(reply_as(&mut w, &b, &[&b_self], &wren), Some(ember), "an archived heir is not eligible");
+}
+
 /// I3f r2 (F8): a REST send decides everything at its own `now`, the reply target too. A chat kept
 /// to Wren while Wren → Ember applies (until a bound that is long past by the wall clock): Ember
 /// fronts, so at the send's `now` the chat and the message to reply to are there for us; by the

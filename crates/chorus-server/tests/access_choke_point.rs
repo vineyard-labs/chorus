@@ -891,11 +891,6 @@ const RULES: &[Rule] = &[
                 func: "poll_nudge_payload",
                 reason: "reference evaluator: nudged members read through lineage",
             },
-            FnAllow {
-                file: "crates/chorus-core/src/access/reference/notify.rs",
-                func: "mentioned_reply_as",
-                reason: "reference evaluator: inline reply speaker read through lineage",
-            },
         ],
         patterns: &[
             MatchKind::CodePath("remap::load"),
@@ -942,11 +937,21 @@ const RULES: &[Rule] = &[
                 func: "run",
                 reason: "the test-only full graph fixture runner asserts `audience` outcomes (integration's D1a)",
             },
+            FnAllow {
+                file: "crates/chorus-server/src/access/identity.rs",
+                func: "reply_as_mentioned",
+                reason: "the server's one ask of core's §4.4 reply-as choice (I3f r3)",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/access/reference/notify.rs",
+                func: "mentioned_reply_as",
+                reason: "reference evaluator: the same §4.4 reply-as choice for `notify_payload`",
+            },
         ],
         patterns: &[
             MatchKind::Imported {
                 module: "identity::access",
-                names: &["kept_open", "audience", "may_keep", "kept_for"],
+                names: &["kept_open", "audience", "may_keep", "kept_for", "reply_as_mentioned"],
             },
             MatchKind::FnDef("kept_for"),
             MatchKind::FnDef("with_parts"),
