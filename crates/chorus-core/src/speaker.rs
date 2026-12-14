@@ -373,9 +373,9 @@ pub fn default_speaker_for_front(
     default_speaker(&c)
 }
 
-/// Resolve a channel's sticky speaker ids (`autoproxy:<channel>` `member` or `members`) through
-/// lineage (`Current` at `at`, IDENTITY §4.4), keeping only live sendable members in `alive`.
-pub fn sticky_speakers(
+/// Recorded member ids read through lineage (`Current` at `at`, IDENTITY §4.4), keeping only the
+/// live sendable members in `alive`, in order without repeats.
+fn live_heirs(
     lineage: &crate::identity::lineage::Lineage,
     stored: &[String],
     alive: &[String],
@@ -385,8 +385,9 @@ pub fn sticky_speakers(
 }
 
 /// [`default_speaker`] with recorded member ids (sticky speaker, latch authors, and fronting
-/// entries) read through `lineage` (`Current` at `at`, IDENTITY §4.4). If a sticky member splits,
-/// every live heir is returned in lineage order; if they ended, falls back to the resolved front.
+/// entries) read through `lineage` (`Current` at `at`, IDENTITY §4.4): THE default speaker on the
+/// server too (D-074, D-103; `access::identity::default_speaker`). A sticky member is one speaker
+/// (D-103: the first): if it splits, its first live heir; if it ended, the resolved front.
 pub fn default_speaker_with_lineage(
     c: &SpeakerContext,
     lineage: &crate::identity::lineage::Lineage,
@@ -402,15 +403,14 @@ pub fn default_speaker_with_lineage(
     match c.mode {
         Autoproxy::Off => return Vec::new(),
         Autoproxy::Member => {
-            if let Some(m) = &c.member {
-                let heirs = sticky_speakers(lineage, std::slice::from_ref(m), &c.members, at);
-                if !heirs.is_empty() {
-                    return heirs;
-                }
+            if let Some(m) = &c.member
+                && let Some(first) = live_heirs(lineage, std::slice::from_ref(m), &c.members, at).into_iter().next()
+            {
+                return vec![first];
             }
         }
         Autoproxy::Latch => {
-            let last = sticky_speakers(lineage, &c.last_authors, &c.members, at);
+            let last = live_heirs(lineage, &c.last_authors, &c.members, at);
             if !last.is_empty() {
                 return last;
             }
@@ -708,10 +708,13 @@ mod tests {
         assert_eq!(default_speaker_with_lineage(&c, &lineage, 150), vec!["ember"]);
         assert_eq!(default_speaker_with_lineage(&c, &lineage, 50), vec!["wren"], "before effective_at");
 
-        // Split sticky speaker -> all live heirs
-        assert_eq!(sticky_speakers(&lineage, &["moss".into()], &alive, 150), vec!["fern", "ivy"]);
+        // Split sticky speaker -> its first live heir only (D-103: one default speaker)
+        assert_eq!(live_heirs(&lineage, &["moss".into()], &alive, 150), vec!["fern", "ivy"]);
         let split_c = SpeakerContext { member: Some("moss".into()), ..c.clone() };
-        assert_eq!(default_speaker_with_lineage(&split_c, &lineage, 150), vec!["fern", "ivy"]);
+        assert_eq!(default_speaker_with_lineage(&split_c, &lineage, 150), vec!["fern"]);
+        let fern_gone: Vec<String> = alive.iter().filter(|m| *m != "fern").cloned().collect();
+        let split_c2 = SpeakerContext { members: fern_gone, ..split_c.clone() };
+        assert_eq!(default_speaker_with_lineage(&split_c2, &lineage, 150), vec!["ivy"], "first live heir");
 
         // Ended sticky speaker -> falls back to resolved front
         let ended_c = SpeakerContext { member: Some("gone".into()), fronting: vec![f("wren")], ..c.clone() };

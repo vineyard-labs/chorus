@@ -885,14 +885,14 @@ const RULES: &[Rule] = &[
             reason: "lists `notify_member:` as a plain-key prefix for sealing (not a rule read)",
         }],
     },
-    // IDENTITY §4.4 (I3f, D-443): `autoproxy:<channel>` sticky speakers are read in one place
-    // (`sticky_speakers`) so every caller inherits through `lineage::resolve_current`.
+    // IDENTITY §4.4 (I3f, D-443): `autoproxy:<channel>` is read in one place
+    // (`default_speaker`), which hands it to core's one default-speaker rule with the lineage.
     Rule {
-        name: "autoproxy: pref reads: only `access::identity::sticky_speakers` (D-443)",
+        name: "autoproxy: pref reads: only `access::identity::default_speaker` (D-443)",
         fn_allow: &[FnAllow {
             file: "crates/chorus-server/src/access/identity.rs",
-            func: "sticky_speakers",
-            reason: "the one reader of `autoproxy:<channel>` sticky speakers with §4.4 lineage",
+            func: "default_speaker",
+            reason: "the one reader of `autoproxy:<channel>`, handing it to core's default speaker rule",
         }],
         patterns: &[MatchKind::StringSubstr("autoproxy:")],
         allow: &[],

@@ -929,13 +929,7 @@ fn every_lineage_consumer_agrees_across_replaced_and_ended_remaps() {
             );
         }
 
-        // 5. Sticky speakers (autoproxy: in messages::send + access::identity::sticky_speakers)
-        let expected_sticky: Vec<String> = active.map(|s| vec![s.to_string()]).unwrap_or_default();
-        assert_eq!(
-            identity::sticky_speakers(&w.c, &alice, &sticky_ch, now).unwrap(),
-            expected_sticky,
-            "{label}: sticky_speakers"
-        );
+        // 5. Sticky speakers (autoproxy: in messages::send through access::identity::default_speaker)
         let sent = messages::send(
             &w.c,
             &pa,

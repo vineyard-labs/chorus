@@ -571,9 +571,40 @@ fn sticky_speakers_inherit_through_lineage_in_messages_send() {
         acc.op.payload["authors"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
     };
 
-    assert_eq!(send_default(&mut w, &ch1), vec![ember], "replaced sticky speaker resolves to heir");
-    assert_eq!(send_default(&mut w, &ch2), vec![fern, ivy], "split sticky speaker resolves to all heirs");
-    assert_eq!(send_default(&mut w, &ch3), vec![other], "ended sticky speaker falls back to front");
+    assert_eq!(send_default(&mut w, &ch1), vec![ember.clone()], "replaced sticky speaker resolves to heir");
+    // D-103 (I3f r2, Fox M1, Astra 1): the default is one speaker, the first; a split sticky
+    // member speaks as its first heir, never as all of them (authors are permanent, D-227)
+    assert_eq!(send_default(&mut w, &ch2), vec![fern.clone()], "split sticky speaker: the first heir only");
+    assert_eq!(send_default(&mut w, &ch3), vec![other.clone()], "ended sticky speaker falls back to front");
+
+    // `members` mode with no remap: the first chosen speaker alone, not every room speaker
+    let kai = w.member(&a, "Kai");
+    let robin = w.member(&a, "Robin");
+    let left = w.member(&a, "Left");
+    let ch4 = w.channel(&a, &home, "text", "c4", json!({}));
+    w.pref(&a, &format!("autoproxy:{ch4}"), json!({"mode": "members", "members": [&robin, &kai]}));
+    assert_eq!(send_default(&mut w, &ch4), vec![robin.clone()], "members mode: the first chosen speaker");
+    // an unavailable first choice (deleted) gives way to the next one we may write as
+    let ch5 = w.channel(&a, &home, "text", "c5", json!({}));
+    w.pref(&a, &format!("autoproxy:{ch5}"), json!({"mode": "members", "members": [&left, &kai]}));
+    w.delete(&a, &left);
+    assert_eq!(send_default(&mut w, &ch5), vec![kai.clone()], "members mode: the first we may write as");
+    // `members` naming a remapped member speaks as its heir, once
+    let ch6 = w.channel(&a, &home, "text", "c6", json!({}));
+    w.pref(&a, &format!("autoproxy:{ch6}"), json!({"mode": "members", "members": [&moss, &kai]}));
+    assert_eq!(send_default(&mut w, &ch6), vec![fern.clone()], "members mode through lineage");
+    // `off` names nobody (D-074): the API asks for authors instead of guessing
+    let ch7 = w.channel(&a, &home, "text", "c7", json!({}));
+    w.pref(&a, &format!("autoproxy:{ch7}"), json!({"mode": "off"}));
+    let now = w.at();
+    let e = messages::send(&w.c, &pa, &ch7, &messages::MessageIn { text: "hi".into(), ..Default::default() }, now)
+        .unwrap_err();
+    assert!(e.to_string().contains("say who writes it"), "{e}");
+    // `latch`: the authors of our latest message here, read through lineage
+    let ch8 = w.channel(&a, &home, "text", "c8", json!({}));
+    w.say(&a, &home, &ch8, &[&wren], "before");
+    w.pref(&a, &format!("autoproxy:{ch8}"), json!({"mode": "latch"}));
+    assert_eq!(send_default(&mut w, &ch8), vec![ember], "latch through lineage");
 }
 
 /// I3f r2 (Fox H1, Astra 2): a recorded speaker is read through lineage (`Current` at the write's

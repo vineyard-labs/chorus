@@ -385,48 +385,44 @@ pub fn member_notify_rule(
     Ok(if which == "dms" { "fronting".into() } else { "always".into() })
 }
 
-/// THE server choke point for `autoproxy:<channel>` sticky speakers (IDENTITY §4.4, D-443): reads
-/// `member` or `members` mode, resolves through `lineage::resolve_current` at `at`, and keeps live
-/// (non-deleted) members of `account`.
-pub fn sticky_speakers(conn: &Connection, account: &str, channel: &str, at: i64) -> anyhow::Result<Vec<String>> {
+/// THE server answer to "who speaks here by default" (D-074, D-103, IDENTITY §4.4, D-443): the
+/// account's `autoproxy:<channel>` pref read into `c` (`mode`, and the sticky `member`), then core's
+/// one rule, [`chorus_core::speaker::default_speaker_with_lineage`], with the account's lineage at
+/// `at`. The caller fills the rest of `c` (who fronts, the latest authors here, who may speak).
+/// `members` mode reaches core as `member` with the first chosen speaker the account may still
+/// write as (D-103), so a REST send never writes every room speaker as a co-author. `None`: the
+/// room is set to `off`, nobody by default.
+pub fn default_speaker(
+    conn: &Connection,
+    account: &str,
+    channel: &str,
+    mut c: chorus_core::speaker::SpeakerContext,
+    at: i64,
+) -> anyhow::Result<Option<Vec<String>>> {
+    use chorus_core::speaker::Autoproxy;
     let key = format!("autoproxy:{channel}");
     let raw: Option<String> =
         conn.prepare_cached(PREF_VALUE)?.query_row(params![account, key], |r| r.get(0)).optional()?;
-    let Some(val) = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
-        return Ok(Vec::new());
-    };
-    let stored: Vec<String> = match val.get("mode").and_then(Value::as_str) {
-        Some("member") => val
-            .get("member")
-            .or_else(|| val.get("member_id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(|s| vec![s.to_string()])
-            .unwrap_or_default(),
-        Some("members") => val
-            .get("members")
-            .or_else(|| val.get("member_ids"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
-    };
-    if stored.is_empty() {
-        return Ok(Vec::new());
-    }
-    let resolved = resolve_current(conn, account, &stored, at)?;
-    let mut live_st = conn.prepare_cached(LIVE_MEMBER)?;
-    let mut out = Vec::with_capacity(resolved.len());
-    for id in resolved {
-        if live_st.query_row(params![account, &id], |r| r.get::<_, bool>(0))? {
-            out.push(id);
+    let val = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
+    let word = |k: &str| val.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    (c.mode, c.member) = match val.get("mode").and_then(Value::as_str) {
+        Some("off") => (Autoproxy::Off, None),
+        Some("latch") => (Autoproxy::Latch, None),
+        Some("member") => (Autoproxy::Member, word("member").or_else(|| word("member_id"))),
+        Some("members") => {
+            let chosen = val.get("members").or_else(|| val.get("member_ids")).and_then(Value::as_array);
+            let first = chosen
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .find(|id| c.members.iter().any(|m| m == id))
+                .map(str::to_string);
+            (Autoproxy::Member, first)
         }
-    }
-    Ok(out)
+        _ => (Autoproxy::Front, None),
+    };
+    let chosen = chorus_core::speaker::default_speaker_with_lineage(&c, lineage(conn, account)?.as_ref(), at);
+    Ok((c.mode != Autoproxy::Off || !chosen.is_empty()).then_some(chosen))
 }
 
 /// Stage 4 through a cold load and resolve.
@@ -1754,10 +1750,6 @@ const STATES: &str = "SELECT id, deleted_at IS NOT NULL FROM custom_state WHERE 
 /// Keyed `(account_id, device_id, key)`: one account-wide pref value.
 const PREF_VALUE: &str = "SELECT value FROM pref WHERE account_id = ?1 AND device_id = '' AND key = ?2";
 
-/// Primary-key lookup on `member` (`member_account` / PK): whether `id` is a non-deleted member of `account`.
-const LIVE_MEMBER: &str =
-    "SELECT EXISTS(SELECT 1 FROM member WHERE id = ?2 AND account_id = ?1 AND deleted_at IS NULL)";
-
 /// Keyed `(account_id, device_id, key)`: one account's own preferences.
 const PREFS: &str = "SELECT key, value, hlc FROM pref WHERE account_id = ?1 AND device_id = '' ORDER BY key";
 
@@ -1898,7 +1890,6 @@ pub fn statements() -> Vec<(&'static str, String)> {
         ("states", STATES.to_string()),
         ("prefs", PREFS.to_string()),
         ("pref value", PREF_VALUE.to_string()),
-        ("live member", LIVE_MEMBER.to_string()),
         ("excluded channels", EXCLUDED_CHANNELS.to_string()),
         ("space for policy", SPACE_FOR_POLICY.to_string()),
         ("identity row", IDENTITY_ROW.to_string()),

@@ -287,45 +287,81 @@ fn member_id(conn: &Connection, account: &str, who: &str) -> Result<String, Data
     }
 }
 
-/// Who speaks by default: first the channel's sticky speakers (`autoproxy:<channel>`, read
-/// through lineage, IDENTITY §4.4), else the primary fronter, else the first fronting member
-/// (each read through lineage), else the one member of a person account. A configured account
-/// (D-080) uses the authorship pool of the channel's selected front instead of the legacy Body tables.
+/// Who speaks by default (D-074, D-103, API.md): the channel's speaker setting through core's one
+/// rule (`access::identity::default_speaker`, lineage read at `now`): a person account's own
+/// member; else the sticky member (the first chosen one in `members` mode), `latch`'s latest
+/// authors here, or nobody for `off`; else the primary fronter, else the first member fronting.
+/// A configured account (D-080) offers the authorship pool of the channel's selected front instead
+/// of the legacy Body tables. An unconfigured account nobody fronts for, with one live member,
+/// speaks as that member.
 fn default_authors(conn: &Connection, account: &str, channel: &str, now: i64) -> Result<Vec<String>, DataError> {
-    let sticky = crate::access::identity::sticky_speakers(conn, account, channel, now)?;
-    if !sticky.is_empty() {
-        return Ok(sticky);
-    }
+    use chorus_core::speaker::{Fronter, SpeakerContext};
     let current = crate::fronts::current(conn, account)?;
     let configured = current.is_some();
-    let raw_fronting: Vec<String> = if let Some(current) = current {
+    let mut c = SpeakerContext::default();
+    if let Some(current) = current {
         let front = crate::fronts::channel_front(conn, account, channel)?;
         let pool = match current.resolved.get(&front).filter(|f| !f.deleted) {
             Some(f) => crate::fronts::owned_presence(conn, account, &f.authorship)?,
             None => Vec::new(),
         };
-        let mut members: Vec<_> = pool.iter().filter(|p| p.subject_type == SubjectType::Member).collect();
-        members.sort_by_key(|p| !p.is_primary);
-        members.into_iter().map(|p| p.subject_id.clone()).collect()
+        c.eligible_fronting = Some(
+            pool.iter()
+                .filter(|p| p.subject_type == SubjectType::Member)
+                .map(|p| Fronter {
+                    member_id: p.subject_id.clone(),
+                    is_primary: p.is_primary,
+                    level: p.layer_id.clone(),
+                })
+                .collect(),
+        );
     } else {
+        c.fronting = conn
+            .prepare_cached(
+                "SELECT subject_id, is_primary FROM front_interval WHERE account_id=?1 AND subject_type='member'
+                   AND end_at IS NULL AND level='front' ORDER BY is_primary DESC, position",
+            )?
+            .query_map([account], |r| {
+                Ok(Fronter { member_id: r.get(0)?, is_primary: r.get(1)?, level: "front".into() })
+            })?
+            .collect::<Result<_, _>>()?;
+    }
+    c.members = conn
+        .prepare_cached("SELECT id FROM member WHERE account_id=?1 AND deleted_at IS NULL ORDER BY id")?
+        .query_map([account], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    c.self_member = conn
+        .prepare_cached(
+            "SELECT m.id FROM member m JOIN account a ON a.id = m.account_id AND a.kind = 'person'
+             WHERE m.account_id=?1 AND m.is_self AND m.deleted_at IS NULL ORDER BY m.id LIMIT 1",
+        )?
+        .query_row([account], |r| r.get(0))
+        .optional()?;
+    c.last_authors = conn
+        .prepare_cached(
+            "SELECT member_id FROM message_author WHERE message_id = (
+                SELECT id FROM message WHERE channel_id=?1 AND account_id=?2 AND deleted_at IS NULL
+                ORDER BY occurred_at DESC, id DESC LIMIT 1)
+             ORDER BY position",
+        )?
+        .query_map(params![channel, account], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let fallback = match crate::access::identity::default_speaker(conn, account, channel, c, now)? {
+        Some(chosen) if !chosen.is_empty() => return Ok(chosen),
+        Some(_) => !configured,
+        // `off` names nobody (D-074)
+        None => false,
+    };
+    // an unconfigured account nobody fronts for, with exactly one live member, speaks as it
+    let own: Vec<String> = if fallback {
         conn.prepare_cached(
-            "SELECT subject_id FROM front_interval WHERE account_id=?1 AND subject_type='member' AND end_at IS NULL
-               AND level='front' ORDER BY is_primary DESC, position",
+            "SELECT id FROM member WHERE account_id=?1 AND deleted_at IS NULL AND archived_at IS NULL LIMIT 2",
         )?
         .query_map([account], |r| r.get(0))?
-        .collect::<Result<Vec<String>, _>>()?
+        .collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
     };
-    let resolved_fronting = crate::access::identity::resolve_current(conn, account, &raw_fronting, now)?;
-    if let Some(id) = resolved_fronting.into_iter().next() {
-        return Ok(vec![id]);
-    }
-    let own: Vec<String> = conn
-        .prepare(
-            "SELECT id FROM member WHERE account_id=?1 AND deleted_at IS NULL AND archived_at IS NULL
-            AND (?2 = 0 OR (is_self AND EXISTS (SELECT 1 FROM account WHERE id=?1 AND kind='person')))",
-        )?
-        .query_map(params![account, configured], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
     match own.as_slice() {
         [one] => Ok(vec![one.clone()]),
         _ => Err(DataError::Bad("nobody is fronting; say who writes it with authors".into())),

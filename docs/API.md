@@ -585,8 +585,12 @@ The switch becomes an ordinary `front.switch` op attributed to `token:<token id>
 from a session), so devices, followers, the stream and webhooks see it like a switch from the app.
 The answer is `201 {switch_id, op_id, occurred_at}`, plus `front` if the caller may `read:front`.
 **`POST /channels/{id}/messages`** is implemented (`messages.rs`): API tokens need
-`write:messages`. `authors` are member ids or names of the account's own members (default: the
-primary fronter, else a person account's own member); `format` is `markup` (default, parsed with
+`write:messages`. `authors` are member ids or names of the account's own members (default: one
+speaker, by the apps' default-speaker rule, core `speaker::default_speaker` read through lineage
+(D-074, D-103, IDENTITY §4.4): a person account's own member; else the room's sticky member (in
+`members` mode the first chosen one the account may still write as; a member split by a remap
+speaks as its first heir), `latch`'s latest authors, or nobody for `off`; else the primary fronter,
+else the first member fronting. With nobody, the send asks for `authors`); `format` is `markup` (default, parsed with
 the apps' parser, mentioning your own members and the server's emoji), `plain` or `entities`;
 `reply_to` must be a message you can read. It becomes an ordinary `message.send` op attributed to
 `token:<id>` and answers `201 {message_id, op_id, message}`.

@@ -40,8 +40,10 @@
 //!    channel's flags, the resolver hides it (IAN1 Q5).
 //! 3. Nothing fronts and the account has one live member — today's `default_author` falls back to
 //!    it, stage 3's authorship pool is empty.
-//! 4. A person account with someone fronting — the resolver speaks as the person's own member
-//!    (D-003 "always the speaker"), today's `default_author` as the fronting member.
+//! 4. (Closed by I3f r2.) A person account with someone fronting — both speak as the person's own
+//!    member (D-003 "always the speaker"): the REST default is core's `default_speaker` rule now.
+//! 5. A deleted member in the authorship pool — the resolver's stage 3 pool still names it; the
+//!    REST default (core's `default_speaker`, D-074) skips a member that cannot speak.
 
 mod common;
 
@@ -111,6 +113,10 @@ const LONE_MEMBER: &str = "today's `default_author` falls back to the account's 
 /// cannot sit below `front`: `front::normalize` keeps at most one, on the `front` level, so a
 /// `co-conscious` primary is not a shape today's data can hold.)
 const PERSON_SELF: &str = "a person account speaks as its own member (D-003 `always the speaker`); today's `default_author` prefers whatever is fronting";
+
+/// DIFFERENCE 5 (I3f r2): the REST default is core's `default_speaker` (D-074), which skips a
+/// member that cannot speak (deleted); stage 3's authorship pool takes entries as recorded.
+const DELETED_FRONTER: &str = "a deleted member fronting: stage 3's pool still names it, today's default (core `default_speaker`, D-074) skips it";
 
 fn joined(ids: &[String]) -> String {
     ids.join(",")
@@ -347,6 +353,7 @@ fn differences_speaker(w: &World, viewer: &str, channel: &str, now: i64) -> Vec<
         let known = match (&mine, &today) {
             (None, Some(_)) if alive == 1 => Some(LONE_MEMBER),
             (Some(m), _) if loaded.config.members.get(m).is_some_and(|m| m.is_self) => Some(PERSON_SELF),
+            (Some(m), _) if loaded.config.members.get(m).is_some_and(|m| m.deleted) => Some(DELETED_FRONTER),
             _ => None,
         };
         return vec![Diff {
@@ -571,9 +578,9 @@ fn an_archived_or_deleted_channel_is_the_known_difference() {
     }
 }
 
-/// A person account with someone fronting: the resolver speaks as the person's own member (D-003
-/// "always the speaker"), today's `default_author` as the fronting member (DIFFERENCE 4, both
-/// answers).
+/// A person account with someone fronting: the resolver and the REST default both speak as the
+/// person's own member (D-003 "always the speaker"; DIFFERENCE 4, closed by I3f r2: the REST default
+/// is core's `default_speaker` rule).
 #[test]
 fn a_person_account_speaks_as_its_own_member_over_the_fronting_one() {
     let mut w = World::new();
@@ -590,11 +597,9 @@ fn a_person_account_speaks_as_its_own_member_over_the_fronting_one() {
     let now = w.at();
 
     let diffs = differences_speaker(&w, &b, &room, now);
-    // DIFFERENCE 4: both answers.
-    assert_eq!(diffs.len(), 1, "{diffs:?}");
-    assert_eq!(diffs[0].known, Some(PERSON_SELF));
-    assert_eq!(diffs[0].resolver, robin, "the person's own member");
-    assert_eq!(diffs[0].today, rin, "the fronting member");
+    assert!(diffs.is_empty(), "{diffs:?}");
+    assert_eq!(today_speaker(&w, &b, &room, now).as_deref(), Some(robin.as_str()), "the person's own member");
+    let _ = rin;
 }
 
 /// Nothing fronts and the account has one live member: today's `default_author` falls back to it,
