@@ -101,7 +101,7 @@ object ChatOrganize {
         if (!shown(model, viewingAs)(message.channelId)) return null
         val channel = model.channels.firstOrNull { it.id == message.channelId } ?: return null
         val space = model.spaces.firstOrNull { it.id == channel.spaceId } ?: return null
-        if (!memberVisible(message, space.kind, model.current, viewingAs) || !accountVisible(message, space.kind, accountId)) return null
+        if (!memberVisible(message, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds) || !accountVisible(message, space.kind, accountId)) return null
         if (model.accountPrefs.hiddenChats[message.channelId]?.let { message.occurredAt <= it } == true) return null
         return message
     }

@@ -130,7 +130,7 @@
     const home = ss.find((s) => s.id === channel.space_id);
     const where = home?.kind === 'dm' ? home.name ?? 'Direct message' : channel.kind === 'member_dm' ? channel.name ?? undefined
       : home?.kind === 'shared' ? `${home.name} · #${channel.name}` : `#${channel.name}`;
-    return memberVisible(found, home?.kind, activeMembers, viewingAs) ? { ...found, channel_name: where } : undefined;
+    return canSeeMsg(found, home?.kind) ? { ...found, channel_name: where } : undefined;
   }
   const spaceChannels = $derived(allChannels.filter((c) => c.space_id === space?.id && !c.archived && c.kind !== 'thread' && shownNow(c)));
   // a private chat in a DM (D-098): whose it is on our side and theirs
@@ -184,10 +184,12 @@
     .map((e) => ({ member_id: e.subject_id, is_primary: !!e.is_primary, level: e.level })));
   // a person account always speaks as its self member (D-003)
   const self = $derived(selfMember(projection));
-  const activeMembers = $derived(activeViewers(fronting));
+  const activeMembers = $derived(activeViewers(fronting, lineage));
+  const canSeeMsg = (m: { visibility?: MessageRow['visibility'] }, homeKind: string | undefined) =>
+    memberVisible(m, homeKind, activeMembers, viewingAs, lineage, (id) => ownIds.has(id));
   // a chat cleared for us (D-097) keeps its earlier messages out of view
   const clearedAt = $derived(current ? chatPrefs(projection.rows.pref ?? {}, sync.accountId).hidden.get(current.id) : undefined);
-  const visibleMsgs = $derived(lockedOut ? [] : msgs.filter((m) => memberVisible(m, space?.kind, activeMembers, viewingAs) &&
+  const visibleMsgs = $derived(lockedOut ? [] : msgs.filter((m) => canSeeMsg(m, space?.kind) &&
     (clearedAt === undefined || m.occurred_at > clearedAt)));
   // this account's speakers for the channel (D-074, D-103): pref `autoproxy:<channel id>`
   type Autoproxy = SpeakerMode;
@@ -1160,7 +1162,7 @@
     if (at >= 0 && at < first) shown = page.total - at + PAGE / 2;
   });
   const pinned = $derived(
-    current && !lockedOut ? pinnedMessages(projection, current.id).filter((m) => memberVisible(m, space?.kind, activeMembers, viewingAs)) : [],
+    current && !lockedOut ? pinnedMessages(projection, current.id).filter((m) => canSeeMsg(m, space?.kind)) : [],
   );
   const reacts = $derived(reactions(projection));
 
@@ -1543,7 +1545,7 @@
     {#if current?.kind === 'thread'}
       <div class="thread-origin">
         <span>Original message</span>
-        {#if threadParent && memberVisible(threadParent, space?.kind, activeMembers, viewingAs)}
+        {#if threadParent && canSeeMsg(threadParent, space?.kind)}
           <strong>{authorText(lineage, threadParent, (a) => people.get(a)?.name ?? 'Someone')}</strong>
           <p>{threadParent.deleted ? 'Message deleted' : threadParent.cw ? `Content warning: ${threadParent.cw}` : threadParent.text.slice(0, 240)}</p>
         {:else}
@@ -1558,7 +1560,7 @@
         <button class="ghost older" onclick={showOlder}>Show older messages ({first})</button>
       {/if}
       {#if focusId && !visibleMsgs.some((m) => m.id === focusId)}
-        {#if history && memberVisible(history, ss.find((s) => s.id === history?.space_id)?.kind, activeMembers, viewingAs)}
+        {#if history && canSeeMsg(history, ss.find((s) => s.id === history?.space_id)?.kind)}
           <article class="history-message" data-message-id={history.id}>
             <span class="hint">From server history · {new Date(history.occurred_at).toLocaleString()}</span>
             <strong>{authorText(lineage, history, (id) => people.get(id)?.name ?? 'Someone')}</strong>
@@ -1614,7 +1616,7 @@
           tag={tagOf(m)}
           {people}
           {dark}
-          lookup={(id) => { const found = messageById(projection, id); return found && memberVisible(found, space?.kind, activeMembers, viewingAs) ? found : undefined; }}
+          lookup={(id) => { const found = messageById(projection, id); return found && canSeeMsg(found, space?.kind) ? found : undefined; }}
           mine={m.account_id === sync.accountId}
           right={alignsRight(asRead(lineage, [m])[0], sync.accountId, alignedIds)}
           onreply={() => { replyTo = m; quoting = null; editing = null; editingParts = null; box?.focus(); }}

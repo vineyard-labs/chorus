@@ -12,9 +12,10 @@ import type { Projection } from './sync/client';
 export function searchView(p: Projection, account: string, ancestors: ReadonlyMap<string, MessageRow> = new Map()): (m: MessageRow | undefined) => boolean {
   const cs = new Map(channels(p).map(c => [c.id, c]));
   const ss = new Map(spaces(p).map(s => [s.id, s]));
-  const front = bodyPresence(p, account), active = activeViewers(front);
+  const front = bodyPresence(p, account);
   const own = new Set(members(p).map(m => m.id));
   const lineage = lineageOf(p, account);
+  const active = activeViewers(front, lineage);
   const inside = chatMembers(p, account, lineage);
   const prefs = chatPrefs(p.rows.pref ?? {}, account);
   // who is in each space, `space|account`: joins and leaves are the projection's `space_member` set,
@@ -65,7 +66,7 @@ export function searchView(p: Projection, account: string, ancestors: ReadonlyMa
     if (mode === 'system_only' && m.account_id && m.account_id !== account) return false;
     if (mode === 'members') {
       if (m.account_id && m.account_id !== account) return false;
-      if (!memberVisible(m, 'internal', active, null)) return false;
+      if (!memberVisible(m, 'internal', active, null, lineage, id => own.has(id))) return false;
     } else if (mode && !['all', 'system_only'].includes(mode)) return false;
     return true;
   }

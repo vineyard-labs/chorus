@@ -175,8 +175,15 @@ class AccessLineageFixtureTest {
                             q.getBoolean("expect"), q.getString("member") in senders)
                     }
                     "audience" -> {
-                        val got = strings(q.getJSONArray("listed")).flatMap { model.lineage!!.current(it) }.distinct()
-                        assertEquals("$name / audience", strings(q.getJSONObject("expect").getJSONArray("only")), got)
+                        val listed = strings(q.getJSONArray("listed"))
+                        val expectedOnly = strings(q.getJSONObject("expect").getJSONArray("only"))
+                        val got = listed.flatMap { model.lineage!!.current(it) }.distinct()
+                        assertEquals("$name / audience", expectedOnly, got)
+                        val msg = ChatMessage("m", "open", emptyList(), "hi", 1L, null, "members", listed.toSet(), acct, null, emptyList())
+                        for (id in model.knownMemberIds) {
+                            assertEquals("$name / audience visible($id)", id in expectedOnly,
+                                memberVisible(msg, "internal", emptyList(), id, model.lineage, model.knownMemberIds))
+                        }
                     }
                 }
             }

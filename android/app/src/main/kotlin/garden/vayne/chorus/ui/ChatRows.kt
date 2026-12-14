@@ -35,7 +35,7 @@ internal fun chatListRows(model: Model, viewingAs: String?, accountId: String, d
                 inside = { garden.vayne.chorus.data.Subsystems.including(model, it) }, lineage = model.lineage)) return@mapNotNull null
         val clearedAt = prefs.hiddenChats[candidate.id]
         val visible = model.chatMessages[candidate.id].orEmpty().filter {
-            memberVisible(it, home.kind, model.current, viewingAs) && accountVisible(it, home.kind, accountId) &&
+            memberVisible(it, home.kind, model.current, viewingAs, model.lineage, ownIds) && accountVisible(it, home.kind, accountId) &&
                 (clearedAt == null || it.occurredAt > clearedAt)
         }
         // cleared for us: gone until something newer arrives

@@ -337,7 +337,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         value = null
         if (thread == null || home == null || s == null) return@produceState
         value = model.chatMessages[home.id].orEmpty().find {
-            it.id == thread.parentMessageId && memberVisible(it, s.kind, model.current, viewingAs) &&
+            it.id == thread.parentMessageId && memberVisible(it, s.kind, model.current, viewingAs, model.lineage, model.knownMemberIds) &&
                 accountVisible(it, s.kind, chorus.device?.accountId.orEmpty())
         } ?: chorus.stageWindow(home.id, 10_000, s.kind, model.current, viewingAs).messages.find { it.id == thread.parentMessageId }
     }
@@ -495,7 +495,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val locked = channel != null && !shownNow(channel.id)
     val shownMessages = if (locked) emptyList() else history.messages(model,model.chatMessages[channel?.id].orEmpty()).filter {
         (loadedHistory==null || jumpVisibility.message(it)) &&
-        space != null && memberVisible(it, space.kind, model.current, viewingAs) &&
+        space != null && memberVisible(it, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds) &&
             accountVisible(it, space.kind, chorus.device?.accountId.orEmpty()) && (clearedAt == null || it.occurredAt > clearedAt)
     }
     // Notes (F5.19): All, #tags most used first, #from chats; core finds the tags
@@ -623,7 +623,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         val window = stageWindow?.takeIf { it.channelId == channel.id && it.accountId == chorus.device?.accountId &&
             it.spaceKind == space?.kind && it.viewingAs == viewingAs && it.front == model.current }?.window
         val stageMessages = window?.messages?.filter {
-            space != null && memberVisible(it, space.kind, model.current, viewingAs) &&
+            space != null && memberVisible(it, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds) &&
                 accountVisible(it, space.kind, chorus.device?.accountId.orEmpty()) && (clearedAt == null || it.occurredAt > clearedAt)
         } ?: messages
         ChatStage(chorus, channel, stageMessages, model, foreignAuthors, capturing,
@@ -1109,7 +1109,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         }
         // F5.2: the pinned banner; tapping shows the pin and steps to the next one
         val pins = if (paneLocked) emptyList() else model.pinnedMessages[channel?.id].orEmpty().filter {
-            space != null && memberVisible(it, space.kind, model.current, viewingAs) &&
+            space != null && memberVisible(it, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds) &&
                 accountVisible(it, space.kind, chorus.device?.accountId.orEmpty())
         }
         var pinStep by remember(channel?.id) { mutableStateOf(0) }

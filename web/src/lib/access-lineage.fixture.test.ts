@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { loadCore } from './core';
 import { privateVisible } from './chat-list';
+import { memberVisible } from './hidden';
 import { privateSides } from './chat-manage';
 import { members as liveMembers } from './data';
 import { closedFor, Lineage, resolveMemberPool } from './lineage';
@@ -140,6 +141,10 @@ describe('identity/access/lineage.json conformance on web', () => {
           expect(senders.includes(q.member), `${c.name} / ${q.channel} may_speak(${q.member})`).toBe(q.expect);
         } else if (q.call === 'audience') {
           expect(lineage.currentIds(q.listed), `${c.name} / audience`).toEqual(q.expect.only);
+          const msg = { visibility: { mode: 'members', member_ids: q.listed } };
+          for (const id of own) {
+            expect(memberVisible(msg, 'internal', [], id, lineage, (m) => own.has(m)), `${c.name} / audience visible(${id})`).toBe(q.expect.only.includes(id));
+          }
         }
       }
     });

@@ -29,7 +29,7 @@ class SearchVisibility(private val model: Model, private val account: String, pr
         if (model.accountPrefs.hiddenChats[c.id]?.let { m.occurredAt <= it } == true) return false
         if (m.visibilityMode !in listOf("all","system_only","members")) return false
         if (m.visibilityMode != "all" && m.accountId != null && m.accountId != account) return false
-        return memberVisible(m,"internal",model.current,null) && accountVisible(m,s.kind,account)
+        return memberVisible(m, "internal", model.current, null, model.lineage, own) && accountVisible(m, s.kind, account)
     }
     private val order=compareBy<SearchDocument> {it.occurredAt}.thenBy {it.id}
     private val grouped by lazy { model.searchMessages.filter(::document).groupBy {it.channelId}.mapValues {it.value.sortedWith(order)} }

@@ -624,8 +624,9 @@ class Chorus private constructor(private val ctx: Context) {
         val p = projectionCache ?: replica?.projection()?.let(::JSONObject)
             ?: return@withContext ChannelWindow(emptyList(), false)
         val accountId = device?.accountId.orEmpty()
+        val currentModel = _model.value
         Model.channelWindow(p, channelId, limit) { message ->
-            memberVisible(message, spaceKind, front, viewingAs) && accountVisible(message, spaceKind, accountId)
+            memberVisible(message, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds) && accountVisible(message, spaceKind, accountId)
         }
     }
 
