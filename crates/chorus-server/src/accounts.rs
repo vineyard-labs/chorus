@@ -229,16 +229,17 @@ pub fn suspended_count(conn: &Connection) -> anyhow::Result<i64> {
 
 // ─── the account's sealed state (ENCRYPTION §9.1, E2a) ───────────────────────
 
-/// Every capability an account can need on this server ([`mark_sealed`]; `ident2` from its first
-/// remap, IDENTITY §11.1, [`add_need`]).
-const CAPS: [&str; 2] = [chorus_core::sync::CAP_SEAL1, chorus_core::sync::CAP_IDENT2];
-
-/// What the server keeps of a hello's `caps`: the names it knows, once each. A hello may be as long as a
-/// frame, and its caps stay with the device's row, its session and its socket; a name no account can
-/// need here decides nothing. A newer core's other names are let go, never refused, and it states
-/// them again to a newer server, which it reaches by a new hello.
+/// What the server keeps of a hello's `caps`: the names enabled in this release
+/// (`chorus_core::sync::ENABLED_CAPS_FOR_RELEASE`), once each. A hello may be as long as a frame,
+/// and its caps stay with the device's row, its session and its socket; a name no account can need
+/// here decides nothing. A newer core's other names are let go, never refused, and it states them
+/// again to a newer server, which it reaches by a new hello.
 pub fn known_caps(stated: &[String]) -> Vec<String> {
-    CAPS.iter().filter(|c| stated.iter().any(|s| s == *c)).map(|c| c.to_string()).collect()
+    chorus_core::sync::ENABLED_CAPS_FOR_RELEASE
+        .iter()
+        .filter(|c| stated.iter().any(|s| s == *c))
+        .map(|c| c.to_string())
+        .collect()
 }
 
 /// What a device of `account` must state in `hello.caps` to write and to be sent envelopes
@@ -357,38 +358,96 @@ pub fn write_bar(conn: &Connection, account: &str, device: Option<&str>) -> anyh
 }
 
 /// The projection of an applied `key.root` (`keys::project`): `sealed_at` is set once (first
-/// wins) and `needs` gains `seal1`, which it never loses. Sorted with none twice.
-pub fn mark_sealed(conn: &Connection, account: &str, at: i64) -> anyhow::Result<()> {
-    add_need(conn, account, chorus_core::sync::CAP_SEAL1)?;
+/// wins) and `needs` grows via [`sync_needs`]. Sorted with none twice.
+pub fn mark_sealed(conn: &Connection, account: &str, o: &chorus_core::op::Op) -> anyhow::Result<()> {
+    sync_needs(conn, account, std::iter::once(o))?;
     conn.prepare_cached("UPDATE account SET sealed_at = coalesce(sealed_at, ?2) WHERE id = ?1")?
-        .execute(params![account, at])?;
+        .execute(params![account, o.time()])?;
     Ok(())
 }
 
-/// `needs` gains `cap`, which it never loses: the one writer of the column's growth (the gate
-/// compares it with each device's caps, [`gate`]). `seal1` from the first applied root
-/// ([`mark_sealed`]); `ident2` from the first applied `remap.create` or `remap.reverse` (IDENTITY
-/// §11.1, `remap::project`). Derived from applied ops, so a rebuild ([`reset_sealed`]) derives it
-/// again. Sorted with none twice; an account with no row is left alone.
-pub fn add_need(conn: &Connection, account: &str, cap: &str) -> anyhow::Result<()> {
-    let mut needs = needs(conn, account)?;
-    if needs.iter().any(|n| n == cap) {
+/// The server's single choke point for growing `account.needs` (IDENTITY §11.1, D-443, D-536).
+/// Derives capabilities via `chorus_core::sync::needs_for` under `ENABLED_CAPS_FOR_RELEASE` and
+/// merges them monotonically into `account.needs` (sorted, deduplicated, preserving prior needs).
+pub fn sync_needs<'a>(
+    conn: &Connection,
+    account: &str,
+    ops_with_prefix: impl IntoIterator<Item = &'a chorus_core::op::Op>,
+) -> anyhow::Result<()> {
+    sync_needs_with(conn, account, ops_with_prefix, chorus_core::sync::ENABLED_CAPS_FOR_RELEASE)
+}
+
+/// Parameterized variant of [`sync_needs`] for atomic deploy backfills and activation tests
+/// (D-536): derives capabilities under `enabled_caps` and merges them into `account.needs`
+/// without removing any previously recorded capability.
+pub fn sync_needs_with<'a>(
+    conn: &Connection,
+    account: &str,
+    ops_with_prefix: impl IntoIterator<Item = &'a chorus_core::op::Op>,
+    enabled_caps: &[&str],
+) -> anyhow::Result<()> {
+    let derived = chorus_core::sync::needs_for(ops_with_prefix, enabled_caps);
+    if derived.is_empty() {
         return Ok(());
     }
-    needs.push(cap.to_string());
-    needs.sort();
+    let mut cur = needs(conn, account)?;
+    let mut changed = false;
+    for cap in derived {
+        if !cur.iter().any(|n| n == &cap) {
+            cur.push(cap);
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    cur.sort();
     conn.prepare_cached("UPDATE account SET needs = ?2 WHERE id = ?1")?
-        .execute(params![account, serde_json::to_string(&needs)?])?;
+        .execute(params![account, serde_json::to_string(&cur)?])?;
+    Ok(())
+}
+
+/// Atomic deploy backfill (D-536): scans every account's applied account-scoped ops (in seq order,
+/// full account prefix) through [`sync_needs_with`] under `enabled_caps`, preserving all prior
+/// `account.needs` entries. Unadmitted `key.*` ops (`keys::admitted`) are skipped.
+pub fn backfill_needs(conn: &Connection, enabled_caps: &[&str]) -> anyhow::Result<()> {
+    let accounts: Vec<String> = {
+        let mut st = conn.prepare("SELECT id FROM account")?;
+        st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    for acct in accounts {
+        let scope = format!("account:{acct}");
+        let all = crate::oplog::for_scope_kinds(conn, &scope, "")?;
+        let mut ops = Vec::with_capacity(all.len());
+        for o in all {
+            if o.kind.starts_with("key.") && !crate::keys::admitted(conn, &o)? {
+                continue;
+            }
+            ops.push(o);
+        }
+        sync_needs_with(conn, &acct, ops.iter(), enabled_caps)?;
+    }
     Ok(())
 }
 
 /// Before a rebuild replays the log (`project::rebuild_on`, which a rebuild, a purge's rebuild and a
-/// `rebuild_swap`'s fresh file all run): every account plain again, so only the roots the log still
-/// holds seal one. A database whose root op was purged ends unsealed. `needs` holds only what the
-/// replay derives (`seal1`, `ident2`); a later stage's capability that is not derived must be kept
-/// here.
+/// `rebuild_swap`'s fresh file all run): clears `sealed_at` and strips only the capabilities in
+/// `ENABLED_CAPS_FOR_RELEASE` from `account.needs` so replay re-derives them while preserving any
+/// previously recorded capability outside this release's enabled set (D-536).
 pub fn reset_sealed(conn: &Connection) -> anyhow::Result<()> {
-    conn.execute("UPDATE account SET sealed_at = NULL, needs = '[]' WHERE sealed_at IS NOT NULL OR needs <> '[]'", [])?;
+    let rows: Vec<(String, String)> = {
+        let mut st = conn.prepare("SELECT id, needs FROM account WHERE sealed_at IS NOT NULL OR needs <> '[]'")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+    };
+    let enabled = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE;
+    for (id, raw) in rows {
+        let mut kept: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        kept.retain(|c| !enabled.contains(&c.as_str()));
+        kept.sort();
+        kept.dedup();
+        conn.prepare_cached("UPDATE account SET sealed_at = NULL, needs = ?2 WHERE id = ?1")?
+            .execute(params![id, serde_json::to_string(&kept)?])?;
+    }
     Ok(())
 }
 

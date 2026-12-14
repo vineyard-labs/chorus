@@ -893,7 +893,7 @@ impl WorldHarness {
                     kind: (*kind).into(),
                     is_admin,
                     suspended: false,
-                    needs_ident_level: 0,
+                    needs: Vec::new(),
                     avatar_blob: None,
                     display_name: None,
                     handle: Some(handle.into()),
@@ -903,7 +903,7 @@ impl WorldHarness {
         // the negative control for review r4 high 4: account 0 requires identity level 2, so its
         // level-1 device sessions are refused `upgrade_required` by the reference's G1
         if init.identity_level {
-            reflog.accounts.get_mut(&a_id).unwrap().needs_ident_level = 2;
+            reflog.accounts.get_mut(&a_id).unwrap().needs = vec![chorus_core::sync::CAP_IDENT2.into()];
         }
         let mut h_a = BTreeSet::new();
         h_a.insert(a_id.clone());
@@ -1467,7 +1467,6 @@ impl WorldHarness {
             account: self.accounts[idx].id.clone(),
             principal: Principal::Device {
                 device_id: self.accounts[idx].devices[dev_idx].0.clone(),
-                ident_level: if self.ident2_devices { 2 } else { 1 },
                 caps: if self.ident2_devices { vec![chorus_core::sync::CAP_IDENT2.into()] } else { Vec::new() },
             },
             is_admin: self.accounts[idx].is_admin,
@@ -2523,10 +2522,14 @@ impl WorldHarness {
             }
         }
         let mut raised = w.clone();
-        raised.accounts.get_mut(acct).expect("the author's account").needs_ident_level = 2;
+        let raised_needs = &mut raised.accounts.get_mut(acct).expect("the author's account").needs;
+        if !raised_needs.iter().any(|c| c == chorus_core::sync::CAP_IDENT2) {
+            raised_needs.push(chorus_core::sync::CAP_IDENT2.into());
+            raised_needs.sort();
+        }
         let below_subj = Subject {
             account: subj.account.clone(),
-            principal: Principal::Device { device_id: device_id.clone(), ident_level: 1, caps: Vec::new() },
+            principal: Principal::Device { device_id: device_id.clone(), caps: Vec::new() },
             is_admin: subj.is_admin,
         };
         asked
@@ -2536,7 +2539,16 @@ impl WorldHarness {
                 let (below, at_level) = db_op(&self.env, |conn| {
                     let ask = |caps: &[&str]| {
                         with_savepoint(conn, "below_level_sp", || {
-                            chorus_server::accounts::add_need(conn, acct, chorus_core::sync::CAP_IDENT2).unwrap();
+                            let mut cur = chorus_server::accounts::needs(conn, acct).unwrap();
+                            if !cur.iter().any(|c| c == chorus_core::sync::CAP_IDENT2) {
+                                cur.push(chorus_core::sync::CAP_IDENT2.into());
+                                cur.sort();
+                                conn.execute(
+                                    "UPDATE account SET needs = ?2 WHERE id = ?1",
+                                    rusqlite::params![acct, serde_json::to_string(&cur).unwrap()],
+                                )
+                                .unwrap();
+                            }
                             let mut s = make_session(acct, device_id, now, 0);
                             s.caps = caps.iter().map(|c| c.to_string()).collect();
                             ingest::accept(conn, &s, op.clone(), now, mode == Mode::Replay).unwrap().0

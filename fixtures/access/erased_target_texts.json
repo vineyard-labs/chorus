@@ -264,7 +264,7 @@
           "avatar_blob": null,
           "is_admin": false,
           "suspended": false,
-          "needs_ident_level": 0,
+          "needs": [],
           "exists": true
         },
         "01a0c450-6c02-7202-8202-020202020202": {
@@ -275,7 +275,7 @@
           "avatar_blob": null,
           "is_admin": false,
           "suspended": false,
-          "needs_ident_level": 0,
+          "needs": [],
           "exists": true
         },
         "01a0c450-6c03-7303-8303-030303030303": {
@@ -286,7 +286,7 @@
           "avatar_blob": null,
           "is_admin": false,
           "suspended": false,
-          "needs_ident_level": 0,
+          "needs": [],
           "exists": true
         }
       },
@@ -294,7 +294,9 @@
       "op_meta": {},
       "purged": {},
       "follower_front_views": [],
-      "restore_windows": []
+      "restore_windows": [],
+      "devices": {},
+      "key_records_after_seq": null
     }
   },
   "queries": [
@@ -305,7 +307,16 @@
         "principal": {
           "kind": "device",
           "device_id": "device",
-          "ident_level": 255
+          "caps": [
+            "seal1",
+            "ident1",
+            "ident2",
+            "ident3",
+            "ident4",
+            "ident4m",
+            "ident5",
+            "ident6"
+          ]
         },
         "is_admin": false
       },
@@ -340,7 +351,16 @@
         "principal": {
           "kind": "device",
           "device_id": "device",
-          "ident_level": 255
+          "caps": [
+            "seal1",
+            "ident1",
+            "ident2",
+            "ident3",
+            "ident4",
+            "ident4m",
+            "ident5",
+            "ident6"
+          ]
         },
         "is_admin": false
       },
@@ -375,7 +395,16 @@
         "principal": {
           "kind": "device",
           "device_id": "device",
-          "ident_level": 255
+          "caps": [
+            "seal1",
+            "ident1",
+            "ident2",
+            "ident3",
+            "ident4",
+            "ident4m",
+            "ident5",
+            "ident6"
+          ]
         },
         "is_admin": false
       },
@@ -407,7 +436,16 @@
         "principal": {
           "kind": "device",
           "device_id": "device",
-          "ident_level": 255
+          "caps": [
+            "seal1",
+            "ident1",
+            "ident2",
+            "ident3",
+            "ident4",
+            "ident4m",
+            "ident5",
+            "ident6"
+          ]
         },
         "is_admin": false
       },
@@ -439,7 +477,16 @@
         "principal": {
           "kind": "device",
           "device_id": "device",
-          "ident_level": 255
+          "caps": [
+            "seal1",
+            "ident1",
+            "ident2",
+            "ident3",
+            "ident4",
+            "ident4m",
+            "ident5",
+            "ident6"
+          ]
         },
         "is_admin": false
       },
@@ -471,7 +518,16 @@
         "principal": {
           "kind": "device",
           "device_id": "device",
-          "ident_level": 255
+          "caps": [
+            "seal1",
+            "ident1",
+            "ident2",
+            "ident3",
+            "ident4",
+            "ident4m",
+            "ident5",
+            "ident6"
+          ]
         },
         "is_admin": false
       },
@@ -508,7 +564,16 @@
         "principal": {
           "kind": "device",
           "device_id": "device",
-          "ident_level": 255
+          "caps": [
+            "seal1",
+            "ident1",
+            "ident2",
+            "ident3",
+            "ident4",
+            "ident4m",
+            "ident5",
+            "ident6"
+          ]
         },
         "is_admin": false
       },
@@ -545,7 +610,16 @@
         "principal": {
           "kind": "device",
           "device_id": "device",
-          "ident_level": 255
+          "caps": [
+            "seal1",
+            "ident1",
+            "ident2",
+            "ident3",
+            "ident4",
+            "ident4m",
+            "ident5",
+            "ident6"
+          ]
         },
         "is_admin": false
       },
@@ -579,7 +653,16 @@
         "principal": {
           "kind": "device",
           "device_id": "device",
-          "ident_level": 255
+          "caps": [
+            "seal1",
+            "ident1",
+            "ident2",
+            "ident3",
+            "ident4",
+            "ident4m",
+            "ident5",
+            "ident6"
+          ]
         },
         "is_admin": false
       },

@@ -130,6 +130,87 @@ pub(super) fn is_contains(id: &str, account: &str) -> bool {
     id == CONTAINS_RELTYPE || id == contains_type_id(account)
 }
 
+/// Whether `type_id` is `account`'s Contains type (stable id or legacy `"contains"`).
+pub fn is_contains_type(account: &str, type_id: &str) -> bool {
+    is_contains(type_id, account)
+}
+
+/// Whether `type_id` is one of the non-Contains D-540 starter templates (`dual`, `equivalent`,
+/// `overseer`), all of which are functional types (§5.4, §11.1).
+pub fn is_functional_template(account: &str, type_id: &str) -> bool {
+    matches!(template(account, type_id), Some("dual" | "equivalent" | "overseer"))
+}
+
+/// Whether `row_id` is `account`'s stable legacy Contains link row for its `from` member (§3.6).
+pub fn is_legacy_contains_row(account: &str, row_id: &str, ends: Option<&Value>) -> bool {
+    let Some(arr) = ends.and_then(Value::as_array) else { return false };
+    arr.iter().any(|e| {
+        e.get("role").and_then(Value::as_str) == Some("from")
+            && e.get("kind").and_then(Value::as_str) == Some("member")
+            && e.get("id").and_then(Value::as_str).is_some_and(|m| row_id == legacy_contains_id(account, m))
+    })
+}
+
+/// Whether a folded `reltype.set` field map for `Contains` matches §5.4's shipped template
+/// (ignoring v1 cosmetic fields like `name`/`color`/`icon` and absent v2 fields in partial writes).
+pub fn contains_type_matches_template(fields: &serde_json::Map<String, Value>) -> bool {
+    let directed_eq = |v: &Value, expected: Directed| {
+        serde_json::from_value::<Directed>(v.clone()).ok().is_some_and(|d| d == expected)
+    };
+    let is_off_directed = |v: &Value| {
+        v.is_null()
+            || serde_json::from_value::<Directed>(v.clone())
+                .ok()
+                .is_some_and(|d| d == Directed::OFF || d == Directed::default())
+    };
+    for (k, v) in fields {
+        let ok = match k.as_str() {
+            "name" | "inverse_name" | "color" | "icon" | "deleted_at" | "created_at" | "account_id" | "clocks" => true,
+            "is_symmetric" => v == false || v.as_i64() == Some(0),
+            "arity" => v == "pair",
+            "directional" => v == true,
+            "reciprocal" => v == false,
+            "transitive" => v == true,
+            "exclusive" => v == "from",
+            "template" => v == "contains",
+            "priority" => v.as_i64() == Some(0),
+            "ends" => *v == serde_json::json!({"from": ["member"], "to": ["group"]}),
+            "see" | "act" | "side" => directed_eq(v, Directed::BACK),
+            "posts" => directed_eq(v, Directed::FORWARD),
+            "inseparable" => v.is_null() || v == false,
+            "one_shown" => v.is_null() || v == "off",
+            "shown" | "listed" | "see_messages" => is_off_directed(v),
+            "present" => v.is_null() || v == "off",
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a `reltype.set` field map carries any non-null effect (active effect or explicit veto).
+/// A Basic name-only custom type (v1 fields only, or v2 with absent/null effects) returns `false`.
+pub fn reltype_fields_are_functional(fields: &serde_json::Map<String, Value>) -> bool {
+    EFFECT_KEYS.iter().any(|k| fields.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+/// Whether `see_messages` is enabled or explicitly overridden on a payload (`reltype.set` or
+/// `relationship.set`, D-265 / §11.1).
+pub fn payload_enables_see_messages(payload: &serde_json::Map<String, Value>, is_type: bool) -> bool {
+    let Some(v) = payload.get("see_messages") else { return false };
+    if !is_type {
+        // Any explicit override on a row (including null defer, "off" veto, or direction) counts.
+        return v.as_str() != Some("inherit");
+    }
+    if v.is_null() {
+        return false;
+    }
+    // On a type, any non-off `see_messages` value enables it (templates write `"off"`).
+    serde_json::from_value::<Directed>(v.clone()).ok().is_none_or(|d| d != Directed::OFF && d != Directed::default())
+}
+
 /// Whether `relations` hold a row other than Contains (I3f r2 merge, Fox clash 2). A reader that
 /// answers from D-098's listing alone (the server's no-remap fast paths) is right only while this is
 /// false and the account has no remaps: any other row may reach stage 3, and step 2 lets its

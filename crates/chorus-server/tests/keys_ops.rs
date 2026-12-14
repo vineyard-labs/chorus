@@ -875,7 +875,6 @@ fn reference_judges(w: &reference::World, caps: &[&str], o: &Op) -> String {
         account: A.into(),
         principal: reference::Principal::Device {
             device_id: "dev_alpha".into(),
-            ident_level: 0,
             caps: caps.iter().map(|c| (*c).to_string()).collect(),
         },
         is_admin: false,

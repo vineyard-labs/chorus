@@ -1248,8 +1248,29 @@ fn a32_no_root_or_private_key_is_readable_from_the_servers_data() {
 fn a37_a_device_without_seal1_receives_no_envelope_and_pushes_nothing() {
     use chorus_server::access::read::Reader;
     let w = World::new();
-    chorus_server::accounts::mark_sealed(&w.c, &w.alice, 1).unwrap();
     let alice = w.alice.clone();
+    let key_root = Op {
+        id: new_id(1, [76; 10]),
+        kind: "key.root".into(),
+        v: 1,
+        scope: format!("account:{alice}"),
+        entity_id: None,
+        hlc: Hlc::new(1, 0, 1),
+        device_at: 1,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"epoch": 1}),
+        seq: None,
+        account_id: Some(alice.clone()),
+        device_id: Some("d1".into()),
+        occurred_at: Some(1),
+        received_at: Some(1),
+    };
+    chorus_server::accounts::mark_sealed(&w.c, &alice, &key_root).unwrap();
     let member = w.id();
     // nothing can push an envelope before E3: straight into the log
     let mut o = Op {

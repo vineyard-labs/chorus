@@ -65,6 +65,8 @@ enum MatchKind {
     /// importing the name (`use …::module::{name as n}`, then `n(…)`), a glob import of the module
     /// included (I3f r2 F7). The `use` items themselves are not hits; their uses are.
     Imported { module: &'static str, names: &'static [&'static str] },
+    /// Numeric capability parsing (e.g. `strip_prefix("ident")...parse()`), banned by D-536.
+    NumericCapLevel,
 }
 
 /// A hit allowed only inside one named function (or `const` item) of one file (review r3 medium 2):
@@ -396,6 +398,11 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-core/src/identity/conformance.rs",
                 func: "run",
                 reason: "the test-only full graph fixture runner asserts may_speak outcomes",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/sync.rs",
+                func: "needs_for",
+                reason: "D-536/§11.1 capability derivation checks chat_exclude: pref key for ident4",
             },
         ],
         patterns: &[
@@ -785,6 +792,26 @@ const RULES: &[Rule] = &[
             },
         ],
     },
+    // IDENTITY §11.1 (R2a1, D-536, D-443): `account.needs` grows only through `accounts::sync_needs`
+    // (backed by `chorus_core::sync::needs_for`); no caller may bypass it with `add_need`.
+    Rule {
+        name: "D-536: account.needs grows only through accounts::sync_needs (no add_need)",
+        fn_allow: &[],
+        patterns: &[MatchKind::CodeWord("add_need")],
+        allow: &[],
+    },
+    // IDENTITY §11.1 (R2a1, D-536, D-443): capability gating uses exact capability sets via
+    // `sync::gates_met`, never numeric `ident_level` / `needs_ident_level` comparisons or parsing.
+    Rule {
+        name: "D-536: exact capability sets only (no numeric ident level gating)",
+        fn_allow: &[],
+        patterns: &[
+            MatchKind::CodeWord("ident_level"),
+            MatchKind::CodeWord("needs_ident_level"),
+            MatchKind::NumericCapLevel,
+        ],
+        allow: &[],
+    },
     // IDENTITY §11.2 (I3u): what a device below its account's identity level may still push.
     Rule {
         name: "what a device below its level may push: `accounts::below_level_may_push`, asked by ingest",
@@ -1133,6 +1160,26 @@ fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
                 k < end && src.prod_chars[k..end].iter().collect::<String>() == name
             })
             .collect(),
+        MatchKind::NumericCapLevel => {
+            let mut out = Vec::new();
+            for &(st, en) in &src.lexed.strings {
+                if in_ranges(st, &src.test_ranges) {
+                    continue;
+                }
+                let lit: String = src.lexed.chars[st..en].iter().collect();
+                if lit.trim_matches('"') == "ident" {
+                    let pos = st.min(src.prod_chars.len());
+                    let start = src.prod_chars[..pos].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+                    let end =
+                        src.prod_chars[pos..].iter().position(|&c| c == '\n').map_or(src.prod_chars.len(), |i| pos + i);
+                    let line: String = src.prod_chars[start..end].iter().collect();
+                    if line.contains("strip_prefix") && line.contains("parse") {
+                        out.push(st);
+                    }
+                }
+            }
+            out
+        }
     }
 }
 
@@ -1491,6 +1538,19 @@ fn shortcut() -> &'static str { \"SELECT mode FROM remap_entry\" }",
              fn f(c: &C, k: &K) -> Readers { audience(c, k, None) }",
         ),
         ("crates/chorus-core/src/identity/expand.rs", "pub fn kept_for() -> Vec<String> { Vec::new() }"),
+        // D-536 (R2a1): planted bypasses for `add_need(` and numeric capability level gating.
+        (
+            "crates/chorus-server/src/api_rogue_need.rs",
+            r#"pub fn f(c: &C) { crate::accounts::add_need(c, "a", "ident4"); }"#,
+        ),
+        (
+            "crates/chorus-core/src/api_rogue_level.rs",
+            "pub fn f(ident_level: u8, needs_ident_level: u8) -> bool { ident_level < needs_ident_level }",
+        ),
+        (
+            "crates/chorus-server/src/api_rogue_parse_level.rs",
+            r#"pub fn f(cap: &str) -> u8 { cap.strip_prefix("ident").unwrap().parse().unwrap() }"#,
+        ),
         // Non-access / comment / test module mentions must NEVER falsely fail
         (
             "crates/chorus-server/src/innocent_clean.rs",
@@ -1546,6 +1606,9 @@ fn shortcut() -> &'static str { \"SELECT mode FROM remap_entry\" }",
         "asked by `access::identity` (D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_kept.rs` (fn `f`)",
         "asked by `access::identity` (D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_audience.rs` (fn `f`)",
         "asked by `access::identity` (D-443)] pattern leaked outside allow-list in `crates/chorus-core/src/identity/expand.rs` (fn `kept_for`)",
+        "api_rogue_need.rs",
+        "api_rogue_level.rs",
+        "api_rogue_parse_level.rs",
     ] {
         assert!(
             violations.iter().any(|v| v.contains(expected_file)),

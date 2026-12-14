@@ -167,7 +167,7 @@ pub const ADMITTED_AFTER: &str = "key_records_after_seq";
 /// Whether a stored key record was admitted by the checks of its time ([`ADMITTED_AFTER`]). A record
 /// is judged once, when it is stored, and never again against today's devices: this is the memory of
 /// that judgement a rebuild needs. A database without the line admits nothing.
-fn admitted(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
+pub(crate) fn admitted(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
     let after: Option<i64> = conn
         .prepare_cached("SELECT CAST(value AS INTEGER) FROM server_meta WHERE key = ?1")?
         .query_row([ADMITTED_AFTER], |r| r.get(0))
@@ -270,7 +270,7 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             for e in &r.recovery {
                 insert_recovery(conn, account, e, &o.id)?;
             }
-            crate::accounts::mark_sealed(conn, account, o.time())?;
+            crate::accounts::mark_sealed(conn, account, o)?;
         }
         Record::Wrap(w) => {
             let applied = state.root_kid(account, &w.kid);

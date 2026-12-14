@@ -3154,8 +3154,9 @@ mod tests {
             occurred_at: Some(now),
             received_at: Some(now),
         };
+        let key_root = Op { kind: "key.root".into(), payload: json!({"epoch": 1}), ..sealed.clone() };
         conn.execute_batch("BEGIN").unwrap();
-        crate::accounts::mark_sealed(&conn, &account, now).unwrap();
+        crate::accounts::mark_sealed(&conn, &account, &key_root).unwrap();
         oplog::insert(&conn, &sealed, false, true).unwrap();
         conn.execute_batch("COMMIT").unwrap();
         (account, sealed.id)

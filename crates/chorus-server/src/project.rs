@@ -280,10 +280,16 @@ pub fn entity(conn: &Connection, table: &str, id: &str) -> anyhow::Result<()> {
 
 /// [`entity`] over a given set of the entity's ops (all of them).
 fn entity_from(conn: &Connection, table: &str, id: &str, ops: Vec<Op>) -> anyhow::Result<()> {
-    match prepare(&writable(conn, table)?, table, id, ops)? {
-        Some(p) => write(conn, &p),
-        None => Ok(()),
+    let sync_account = matches!(table, "relationship" | "relationship_type")
+        .then(|| ops.iter().find_map(|o| account_of(&o.scope).map(str::to_string)))
+        .flatten();
+    if let Some(p) = prepare(&writable(conn, table)?, table, id, ops.clone())? {
+        write(conn, &p)?;
+        if let Some(account) = sync_account {
+            crate::accounts::sync_needs(conn, &account, ops.iter())?;
+        }
     }
+    Ok(())
 }
 
 /// An entity row computed from its ops, ready to write. Computing it doesn't touch the
@@ -1829,6 +1835,9 @@ fn project_pref(conn: &Connection, o: &Op) -> anyhow::Result<()> {
            value = excluded.value, hlc = excluded.hlc, op_id = excluded.op_id",
         params![account, device, key, val, o.hlc.to_string(), o.id],
     )?;
+    if let Some(acct) = account_of(&o.scope) {
+        crate::accounts::sync_needs(conn, acct, std::iter::once(o))?;
+    }
     Ok(())
 }
 
@@ -3907,21 +3916,31 @@ mod tests {
             json!({"device": "", "key": format!("member_subsystem:{m_tie}"), "value": g1}),
         );
 
+        struct ProvRow {
+            cseq: Option<i64>,
+            chlc: Option<String>,
+            lhlc: Option<String>,
+            lop: Option<String>,
+            exp_ends: Option<String>,
+            exp_del: Option<i64>,
+        }
         let verify_sql = |c: &Connection| {
             // Case 1: explicit target G2 preserved in explicit_ends, link_hlc, link_op_id, relation_end.
-            let (cseq, chlc, lhlc, lop, exp_ends, exp_del): (
-                Option<i64>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<i64>,
-            ) = c
+            let ProvRow { cseq, chlc, lhlc, lop, exp_ends, exp_del } = c
                 .query_row(
                     "SELECT created_seq, created_hlc, link_hlc, link_op_id, explicit_ends, explicit_deleted \
                      FROM relationship WHERE id = ?1",
                     [&legacy_sub],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                    |r| {
+                        Ok(ProvRow {
+                            cseq: r.get(0)?,
+                            chlc: r.get(1)?,
+                            lhlc: r.get(2)?,
+                            lop: r.get(3)?,
+                            exp_ends: r.get(4)?,
+                            exp_del: r.get(5)?,
+                        })
+                    },
                 )
                 .unwrap();
             assert_eq!(cseq, e1.seq);

@@ -157,7 +157,9 @@ pub struct AccountRecord {
     pub avatar_blob: Option<String>,
     pub is_admin: bool,
     pub suspended: bool,
-    pub needs_ident_level: u8,
+    /// Exact capability names this account needs (ENCRYPTION §9.1, IDENTITY §11.1, D-536).
+    #[serde(default)]
+    pub needs: Vec<String>,
     #[serde(default = "default_true")]
     pub exists: bool,
 }
@@ -698,23 +700,36 @@ impl World {
                 }
             }
         }
+        let mut ops_by_account: BTreeMap<String, Vec<&Op>> = BTreeMap::new();
         for &o in valid_ops {
-            if matches!(o.kind.as_str(), "remap.create" | "remap.reverse") {
-                if let Some(acct) = o.scope.strip_prefix("account:") {
-                    let acc = self.accounts.entry(acct.to_string()).or_insert_with(|| AccountRecord {
-                        id: acct.to_string(),
-                        kind: "system".into(),
-                        exists: true,
-                        ..AccountRecord::default()
-                    });
-                    acc.needs_ident_level = acc.needs_ident_level.max(2);
-                }
-                if o.kind == "remap.create"
-                    && let Some(id) = o.entity()
-                {
-                    self.remaps.insert(id.to_string());
+            if let Some(acct) = o.scope.strip_prefix("account:")
+                && (!o.kind.starts_with("key.") || self.facts.key_record_admitted(o))
+            {
+                ops_by_account.entry(acct.to_string()).or_default().push(o);
+            }
+            if o.kind == "remap.create"
+                && let Some(id) = o.entity()
+            {
+                self.remaps.insert(id.to_string());
+            }
+        }
+        for (acct, acct_ops) in ops_by_account {
+            let derived = crate::sync::needs_for(acct_ops, crate::sync::ENABLED_CAPS_FOR_RELEASE);
+            if derived.is_empty() {
+                continue;
+            }
+            let acc = self.accounts.entry(acct.clone()).or_insert_with(|| AccountRecord {
+                id: acct,
+                kind: "system".into(),
+                exists: true,
+                ..AccountRecord::default()
+            });
+            for cap in derived {
+                if !acc.needs.iter().any(|n| n == &cap) {
+                    acc.needs.push(cap);
                 }
             }
+            acc.needs.sort();
         }
         for (id, row) in proj.rows.get("member").into_iter().flatten() {
             if !row.exists {

@@ -3202,7 +3202,7 @@ mod tests {
             conn.execute(&format!("UPDATE account SET {broken} WHERE id = ?1"), [KEYED]).unwrap();
             let error = format!("{:#}", create(&cfg, None).unwrap_err());
             assert!(error.contains("projection mismatch after rebuild: account"), "{broken}: {error}");
-            crate::accounts::mark_sealed(&conn, KEYED, key_root.time()).unwrap();
+            crate::accounts::mark_sealed(&conn, KEYED, &key_root).unwrap();
         }
         let before = sealed_state(&conn);
         drop(conn);
