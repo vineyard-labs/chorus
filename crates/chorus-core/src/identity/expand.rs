@@ -707,7 +707,13 @@ fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row<'_>]) -> Hidden
                 }
             }
         } else {
-            for (raw_end, (_, mut end)) in row.ends.iter().zip(expand_ends(cfg, row, at)) {
+            let expanded = expand_ends(cfg, row, at);
+            // The same §5.3 rule as `edges`: the row is inactive for display too, so it hides,
+            // groups and vetoes nothing; its exclusivity claims stay (R2a1 r2, Astra M1).
+            if inactive_after_expansion(&expanded) {
+                continue;
+            }
+            for (raw_end, (_, mut end)) in row.ends.iter().zip(expanded) {
                 end.retain(|id| cfg.members.get(id).is_some_and(|m| m.active()));
                 for id in &end {
                     if !group.members.contains(id) {
@@ -894,9 +900,7 @@ fn edges(cfg: &Config, at: i64, rows: &[Row<'_>]) -> Graph {
                 return None; // Handled directly from `row.ends` with zero allocations.
             }
             let expanded = expand_ends(cfg, row, at);
-            // §5.3: "Empty expanded ends make the row inactive but do not restart exclusivity
-            // selection."
-            if expanded.iter().any(|(_, ids)| ids.is_empty()) {
+            if inactive_after_expansion(&expanded) {
                 return None;
             }
             let (froms, tos, peers) = roles(row, &expanded);
@@ -1642,6 +1646,12 @@ fn exclusivity<'a>(cfg: &'a Config, at: i64, rows: Vec<Row<'a>>) -> (Vec<Row<'a>
 /// today's `with_parts`. The stored membership is not changed: adding an heir to the group is a
 /// real op the remap sheet offers, for display and handle paths. A `state` end never expands,
 /// because blend-state presence is I6, so a row that only has one is inactive.
+/// §5.3: "Empty expanded ends make the row inactive but do not restart exclusivity selection."
+/// The one answer, after exclusivity, for both the effect graph (`edges`) and display (`display`).
+fn inactive_after_expansion(expanded: &[(EndRole, Vec<String>)]) -> bool {
+    expanded.iter().any(|(_, ids)| ids.is_empty())
+}
+
 fn expand_ends(cfg: &Config, row: &Row<'_>, at: i64) -> Vec<(EndRole, Vec<String>)> {
     let no_remaps = cfg.lineage.remaps.is_empty();
     let mut out: Vec<(EndRole, Vec<String>)> = Vec::with_capacity(row.ends.len());

@@ -879,6 +879,81 @@ fn one_shown_co_heir_exclusion_applies_to_all_types_not_group_ends_d538() {
     assert!(c.hidden_lists.contains("m2") && !c.hidden_lists.contains("m1"), "group end members still compete");
 }
 
+/// R2a1 r2 (Astra M1, IDENTITY §5.3): a `one_shown` row whose group end expands to nobody is
+/// inactive, for display too: it hides no one, groups no one and vetoes nothing, while its
+/// exclusivity claims stay. Once the group has a member, the row acts.
+#[test]
+fn empty_group_end_makes_a_one_shown_row_inactive_for_display() {
+    let peer = |kind: EndKind, id: &str| End { role: EndRole::Peer, kind, id: id.into() };
+    let ty = |id: &str, priority: i32, one_shown: OneShown, exclusive: Exclusive| RelType {
+        id: id.into(),
+        is_symmetric: true,
+        priority,
+        exclusive,
+        effects: Effects { one_shown: Some(one_shown), ..Default::default() },
+        ..Default::default()
+    };
+    let on = || OneShown::In(vec![ShowScope::Fronts, ShowScope::Lists]);
+    let config = |group: &[&str], types: Vec<RelType>, relations: Vec<Relation>| {
+        let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+        for id in ["a", "b", "c"] {
+            cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+        }
+        cfg.groups.insert(
+            "g".into(),
+            Group {
+                id: "g".into(),
+                kind: GroupKind::Group,
+                members: group.iter().map(|m| m.to_string()).collect(),
+                ..Default::default()
+            },
+        );
+        cfg.types = types.into_iter().map(|t| (t.id.clone(), t)).collect();
+        cfg.relations = relations;
+        cfg
+    };
+    let row = |id: &str, type_id: &str, ends: Vec<End>| Relation {
+        id: id.into(),
+        type_id: type_id.into(),
+        ends,
+        ..Default::default()
+    };
+    let presence = quiet_body(vec![entry("a", "front"), entry("b", "front")]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let hidden = |cfg: &Config| {
+        let c = resolve(cfg, &moment).counted;
+        (c.value().hidden_lists.clone(), c.value().hidden_fronts.clone())
+    };
+    let abg = || vec![peer(EndKind::Member, "a"), peer(EndKind::Member, "b"), peer(EndKind::Group, "g")];
+
+    // One row: a, b and an empty group. Nobody is hidden until the group has a member.
+    let types = vec![ty("t", 10, on(), Exclusive::Off)];
+    let (lists, fronts) = hidden(&config(&[], types.clone(), vec![row("r", "t", abg())]));
+    assert!(lists.is_empty() && fronts.is_empty(), "empty group end: no suppression ({lists:?}, {fronts:?})");
+    let (lists, _) = hidden(&config(&["c"], types, vec![row("r", "t", abg())]));
+    assert!(lists.contains("b") && !lists.contains("a"), "the group filled: the row acts ({lists:?})");
+
+    // No veto: a higher-priority `one_shown: off` row with an empty group end does not stop a
+    // lower-priority row from hiding b.
+    let types = vec![ty("veto", 50, OneShown::Off, Exclusive::Off), ty("t", 10, on(), Exclusive::Off)];
+    let rows = vec![
+        row("r_veto", "veto", abg()),
+        row("r_on", "t", vec![peer(EndKind::Member, "a"), peer(EndKind::Member, "b")]),
+    ];
+    let (lists, _) = hidden(&config(&[], types.clone(), rows.clone()));
+    assert!(lists.contains("b"), "an inactive row vetoes nothing ({lists:?})");
+    let (lists, _) = hidden(&config(&["c"], types, rows));
+    assert!(lists.is_empty(), "the group filled: the veto acts ({lists:?})");
+
+    // Claims stay: an exclusive type's inactive row still holds a and b, so a later row of that
+    // type is set aside and hides no one (§5.3: empty ends do not restart exclusivity).
+    let types = vec![ty("x", 10, on(), Exclusive::All)];
+    let rows =
+        vec![row("r1", "x", abg()), row("r2", "x", vec![peer(EndKind::Member, "a"), peer(EndKind::Member, "b")])];
+    let (lists, fronts) = hidden(&config(&[], types, rows));
+    assert!(lists.is_empty() && fronts.is_empty(), "claims retained: r2 stays aside ({lists:?})");
+}
+
 #[test]
 fn acting_widens_to_all_types_only_with_ident4() {
     let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
