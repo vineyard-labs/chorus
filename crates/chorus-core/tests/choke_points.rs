@@ -238,10 +238,7 @@ fn held_grammar(file: &str, source: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut found = Vec::new();
-    for (number, line) in source.lines().enumerate() {
-        if line.trim_start().starts_with("#[cfg(test)]") {
-            break;
-        }
+    for (number, line) in production_lines(source) {
         let code = line.split("//").next().unwrap_or_default();
         if ["\"held:", "held:{", "\"#lineage", "\"#unsettled", "#lineage\"", "#unsettled\""]
             .iter()
@@ -251,6 +248,43 @@ fn held_grammar(file: &str, source: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// `source`'s lines (numbered from 0) without its `#[cfg(test)]` items: each one ends at its `;`
+/// or at the brace that closes it, and the code after it is scanned again (Astra r2 L8).
+fn production_lines(source: &str) -> Vec<(usize, &str)> {
+    let mut lines = Vec::new();
+    // inside a test item: its brace depth, and whether its body has opened yet
+    let mut test_item: Option<(i32, bool)> = None;
+    for (number, line) in source.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or_default();
+        let mut rest = code;
+        if test_item.is_none() {
+            let Some(at) = code.find("#[cfg(test)]") else {
+                lines.push((number, line));
+                continue;
+            };
+            lines.push((number, &line[..at]));
+            rest = &code[at + "#[cfg(test)]".len()..];
+            test_item = Some((0, false));
+        }
+        let Some((depth, opened)) = test_item.as_mut() else { continue };
+        for c in rest.chars() {
+            match c {
+                '{' => {
+                    *depth += 1;
+                    *opened = true;
+                }
+                '}' => *depth -= 1,
+                ';' if !*opened && *depth == 0 => *opened = true,
+                _ => {}
+            }
+        }
+        if *opened && *depth <= 0 {
+            test_item = None;
+        }
+    }
+    lines
 }
 
 #[test]
@@ -288,6 +322,10 @@ fn the_held_grammar_scan_catches_each_way_the_rule_is_broken() {
         "let item = format!(\"held:{op}\");",
         "let lineage = format!(\"{item}#lineage\");",
         "if part == \"#unsettled\" { }",
+        // production code after a test helper or module is still production code (Astra r2 L8)
+        "#[cfg(test)]\nfn helper() -> &'static str { \"held:op_1\" }\nfn f(id: &str) -> bool { id.starts_with(\"held:\") }",
+        "#[cfg(test)]\nmod tests {\n    fn g() {\n        let _ = \"held:op_1\";\n    }\n}\n\nfn f(id: &str) -> bool { id.starts_with(\"held:\") }",
+        "#[cfg(test)]\nuse std::fmt;\nfn f(id: &str) -> bool { id.starts_with(\"held:\") }",
     ] {
         assert!(!held_grammar("op.rs", source).is_empty(), "{source} was not caught");
     }
@@ -295,6 +333,8 @@ fn the_held_grammar_scan_catches_each_way_the_rule_is_broken() {
         "fn f(id: &str) -> bool { crate::identity::held::is_item(id) }",
         "// a \"held:\" review id is held::parse_item's",
         "fn f() {}\n#[cfg(test)]\nmod tests {\n    const X: &str = \"held:op_1\";\n}",
+        "#[cfg(test)]\nmod tests {\n    fn g(x: bool) {\n        if x {\n            let _ = \"held:op_1\";\n        }\n    }\n}\nfn f() {}",
+        "#[cfg(test)]\nuse std::fmt;\n#[cfg(test)]\nfn helper() -> &'static str { \"held:op_1\" }\nfn f() {}",
     ] {
         assert!(held_grammar("op.rs", source).is_empty(), "{source} was caught");
     }
