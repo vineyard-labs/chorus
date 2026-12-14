@@ -8,6 +8,7 @@
   import { channels, members, selfMember, type ChannelRow, type MemberRow, type SpaceRow } from '../data';
   import { canEditSpace, canInvite, existingPrivate, privateSides, roleIn } from '../chat-manage';
   import { canWriteAs } from '../posts';
+import { closedFor, lineageOf } from '../lineage';
   import { accountName, addToSpace, connections, leaveSpace, spaceFronts, type SpaceAccount, type SpaceFrontEntry, type SpaceInfo } from '../spaces';
   import { canSetPermissions, canShare, permsFor } from '../space-perms';
   import { discGlyph, frontsByAccount, REFRESH_MS } from '../space-fronts';
@@ -104,7 +105,8 @@
   // ── private chats in a DM (D-098) ──
   const ours = $derived(new Set(members(projection).map((m) => m.id)));
   const own = (id: string) => ours.has(id);
-  const writers = $derived(members(projection).filter((m) => !m.deleted && !m.archived && canWriteAs(projection, m.id, me)));
+  const lineage = $derived(lineageOf(projection, me));
+  const writers = $derived(members(projection).filter((m) => !m.deleted && !m.archived && canWriteAs(projection, m.id, me) && (!lineage || lineage.current(m.id).includes(m.id))));
   const privates = $derived(space.kind === 'dm'
     ? channels(projection, space.id).filter((c) => !c.archived && c.kind === 'member_dm' && isShown(c))
     : []);
@@ -169,7 +171,13 @@
   </ul>
 {:else if space.kind === 'dm'}
   {#if sides?.mine.length}
-    <p class="note"><Icon name="lock" size={16} /> Private to {sides.mine.map(nameOf).join(' & ')}. It shows only while they're fronting or co-conscious, and only they write here. This is privacy within your system, not a lock: you all share this account.</p>
+    {@const liveMine = lineage ? lineage.currentIds(sides.mine) : sides.mine}
+    {@const closed = closedFor(lineage, sides.mine)}
+    {#if closed}
+      <p class="note"><Icon name="lock" size={16} /> Nobody can speak here anymore.</p>
+    {:else}
+      <p class="note"><Icon name="lock" size={16} /> Private to {liveMine.map(nameOf).join(' & ')}. It shows only while they're fronting or co-conscious, and only they write here. This is privacy within your system, not a lock: you all share this account.</p>
+    {/if}
   {:else if sides?.theirs.length}
     <p class="note"><Icon name="lock" size={16} /> A private chat with {sides.theirs.map(nameOf).join(' & ')}: the rest of their system doesn't see it.</p>
   {/if}

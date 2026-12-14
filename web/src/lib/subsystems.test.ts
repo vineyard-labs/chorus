@@ -1,10 +1,14 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, it } from 'vitest';
+import { beforeAll, expect, it } from 'vitest';
+import { loadCore } from './core';
+import { Lineage } from './lineage';
 import { partsOf } from './member-directory';
 import { chatMembers, directParts, expandFront, memberSubsystems, profilePostAuthors, subsystemParts } from './subsystems';
 import type { Projection } from './sync/client';
+
+beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
 
 const row = (fields: Record<string, unknown>) => ({ exists: true, fields });
 // garden (a member) is subsystem g with kai and wren inside; wren is subsystem w with moss inside;
@@ -126,4 +130,37 @@ it('every container of a shared group brings its parts, never the other containe
   expect(expandFront(dual, 'acct', [e('member', 'san', 'front', true)]).entries.map((x) => x.subject_id)).toEqual(['san', 'ivy']);
   expect(chatMembers(dual, 'acct')(['fox'])).toEqual(['fox', 'ivy']);
   expect(chatMembers(dual, 'acct')(['ivy'])).toEqual(['ivy']);
+});
+
+it('chatMembers resolves Current lineage through containers and subsystem parts', () => {
+  const subProj = {
+    opaque: 0, fronts: {},
+    sets: { group_membership: { 'g1|{"member_id":"moss"}': true, 'g2|{"member_id":"moss"}': true } },
+    rows: {
+      member: Object.fromEntries(['garden', 'grove', 'moss', 'fern', 'gone'].map((id) => [id, row({ id, account_id: 'acct', deleted_at: null, archived_at: null })])),
+      member_group: { g1: row({ id: 'g1', account_id: 'acct', kind: 'subsystem' }), g2: row({ id: 'g2', account_id: 'acct', kind: 'subsystem' }) },
+      pref: {
+        'acct||member_subsystem:garden': row({ account_id: 'acct', key: 'member_subsystem:garden', value: 'g1' }),
+        'acct||member_subsystem:gone': row({ account_id: 'acct', key: 'member_subsystem:gone', value: 'g2' }),
+      },
+      remap: { r1: row({ id: 'r1', account_id: 'acct', effective_at: 100, until_at: null, scope: 'partial', root_id: null, maintainer_id: null, reversed_at: null, hlc: '000000000001-0000-00000001' }) },
+      remap_entry: {
+        'r1|e1': row({ remap_id: 'r1', entry_id: 'e1', position: 0, mode: 'replaced', past: 'keep', counts: 'merged', handles: 'keep' }),
+        'r1|e2': row({ remap_id: 'r1', entry_id: 'e2', position: 1, mode: 'replaced', past: 'keep', counts: 'merged', handles: 'keep' }),
+        'r1|e3': row({ remap_id: 'r1', entry_id: 'e3', position: 2, mode: 'ended', past: 'keep', counts: 'merged', handles: 'keep' }),
+      },
+      remap_member: {
+        'r1|e1|f0': row({ remap_id: 'r1', entry_id: 'e1', side: 'from', member_id: 'garden', position: 0 }),
+        'r1|e1|t0': row({ remap_id: 'r1', entry_id: 'e1', side: 'to', member_id: 'grove', position: 0 }),
+        'r1|e2|f0': row({ remap_id: 'r1', entry_id: 'e2', side: 'from', member_id: 'moss', position: 0 }),
+        'r1|e2|t0': row({ remap_id: 'r1', entry_id: 'e2', side: 'to', member_id: 'fern', position: 0 }),
+        'r1|e3|f0': row({ remap_id: 'r1', entry_id: 'e3', side: 'from', member_id: 'gone', position: 0 }),
+      },
+    },
+  } as unknown as Projection;
+  const lineage = new Lineage(subProj, 'acct', 150);
+  const inChat = chatMembers(subProj, 'acct', lineage);
+  expect(inChat(['garden'])).toEqual(['grove', 'fern']);
+  expect(inChat(['moss'])).toEqual(['fern']);
+  expect(inChat(['gone'])).toEqual([]);
 });

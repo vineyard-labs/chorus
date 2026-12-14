@@ -189,6 +189,20 @@ export class Lineage {
   /** §4.2 `Current`: who `id` is now; nobody when their lineage ended. */
   current(id: string): string[] { return this.named.has(id) ? this.today(id).ids : [id]; }
 
+  /** §4.2 `Current` over a list, preserving first-seen order without duplicates. */
+  currentIds(ids: Iterable<string>): string[] {
+    const out = new Set<string>();
+    for (const id of ids) for (const heir of this.current(id)) out.add(heir);
+    return [...out];
+  }
+
+  /** Remap id that ended `id`'s lineage when no current heir remains (`closed_for_us` notice link). */
+  endedBy(id: string): string | null {
+    if (!this.named.has(id)) return null;
+    const h = this.today(id);
+    return h.ids.length ? null : (h.why.at(-1)?.lineage.remap ?? null);
+  }
+
   private today(id: string): Heirs { return (this.now ??= this.ask(this.named, this.at, 'current')).get(id)!; }
 
   /** The change that last moved `id` on, when it is in force. */
@@ -213,6 +227,36 @@ export class Lineage {
     return [...this.byEntry.values()].filter((e) => e.effective_at <= this.at && (e.from.includes(id) || e.to.includes(id)))
       .sort((a, b) => a.effective_at - b.effective_at);
   }
+}
+
+/** §4.5: when all of our kept members in a private chat ended with no live heirs, return them and
+ * the ending remap id so Chat / Chat info can show `"<name> is no longer present"`. */
+export function closedFor(
+  l: Lineage | null | undefined,
+  mine: readonly string[],
+): { memberIds: string[]; remapId: string | null } | null {
+  if (!l || !mine.length) return null;
+  const uniq = [...new Set(mine)];
+  if (uniq.some((id) => l.current(id).length > 0)) return null;
+  const remapId = uniq.map((id) => l.endedBy(id)).find((id): id is string => !!id) ?? null;
+  return { memberIds: uniq, remapId };
+}
+
+/** Expand member entries in a front/presence pool through `Current` lineage, OR-ing `is_primary`. */
+export function resolveMemberPool<T extends { member_id: string; is_primary?: boolean }>(
+  l: Lineage | null | undefined,
+  entries: readonly T[],
+): T[] {
+  if (!l) return [...entries];
+  const byId = new Map<string, T>();
+  for (const e of entries) {
+    for (const id of l.current(e.member_id)) {
+      const prev = byId.get(id);
+      if (prev) prev.is_primary = Boolean(prev.is_primary || e.is_primary);
+      else byId.set(id, { ...e, member_id: id });
+    }
+  }
+  return [...byId.values()];
 }
 
 /** Calls `update` once at `until`: a timer holds 24 days at most, and may fire a moment early. */
@@ -283,7 +327,7 @@ export function mentionReads(l: Lineage | null | undefined, id: string, writtenA
 }
 
 /** Our members' read marks in a chat, through lineage. */
-export function readMarks(p: Projection, channelId: string, me: string): ReadMark[] {
+export const readMarks = (p: Projection, channelId: string, me: string): ReadMark[] => {
   const marks = memberMarks(p, channelId, me);
   return lineageOf(p, me)?.marks(marks) ?? marks;
 }

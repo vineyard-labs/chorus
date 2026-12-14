@@ -28,7 +28,7 @@
   import AttachmentView from './AttachmentView.svelte';
   import AttachSheet from './AttachSheet.svelte';
   import { linkTo } from '../share-links';
-  import { expandFront } from '../subsystems';
+  import { chatMembers, expandFront } from '../subsystems';
   import Icon from './Icon.svelte';
   import EmptyState from './kit/EmptyState.svelte';
   import UnderlineTabs from './kit/UnderlineTabs.svelte';
@@ -51,7 +51,7 @@
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
   import { chatShown, privacyChannel } from '../chat-visible';
-  import { andNames, asRead, authorIds, authorText, lineageOf, privateWith, readMarks, subjectLine } from '../lineage';
+  import { andNames, asRead, authorIds, authorText, closedFor, lineageOf, privateWith, readMarks, resolveMemberPool, subjectLine } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
   import { editDraft, inputDraft, markupDraft, parseComposer, updateDraft, mentionAt, mentionChoices, replaceSelection, unicodeEmoji, type MentionChoice, type ComposerDraft } from '../chat-composer';
   import { groups } from '../data';
@@ -135,8 +135,12 @@
   const spaceChannels = $derived(allChannels.filter((c) => c.space_id === space?.id && !c.archived && c.kind !== 'thread' && shownNow(c)));
   // a private chat in a DM (D-098): whose it is on our side and theirs
   const ownIds = $derived(new Set(members(projection).map((m) => m.id)));
+  const lineage = $derived(lineageOf(projection));
   const privacyRoot = $derived(privacyChannel(projection, current));
   const sides = $derived(privacyRoot && space ? privateSides(privacyRoot, space, (id) => ownIds.has(id)) : null);
+  const closedIds = $derived(sides?.mine.length ? sides.mine : privacyRoot && space?.kind === 'internal' && privacyRoot.member_ids?.length ? privacyRoot.member_ids : []);
+  const closedForUs = $derived(closedFor(lineage, closedIds));
+  const allowedMine = $derived(sides?.mine.length ? chatMembers(projection, sync.accountId, lineage)(sides.mine) : []);
   // someone's private chat that isn't ours to look at now: its words stay out, and nothing is marked read
   const lockedOut = $derived(!!current && !shownNow(current));
   // only the newest pages are built and in the DOM; scrolling up adds older ones (SPEC §9: pages
@@ -197,20 +201,27 @@
   }
   // the speaker chip before anyone picks: one rule in core (SPEC §5.2)
   // in a private chat only its members of ours speak (D-098; the server refuses anyone else)
-  const ownSenders = $derived(members(projection).filter((m) => canWriteAs(projection, m.id, sync.accountId) &&
-    (!sides?.mine.length || sides.mine.includes(m.id))));
+  const ownSenders = $derived(closedForUs ? [] : members(projection).filter((m) =>
+    canWriteAs(projection, m.id, sync.accountId) &&
+    (sides?.mine.length ? allowedMine.includes(m.id) : !lineage || lineage.current(m.id).includes(m.id))));
   const lastOwnAuthors = $derived(msgs.findLast((m) => m.account_id === sync.accountId && !m.deleted)?.authors ?? []);
+  const liveFronting = $derived(resolveMemberPool(lineage, frontingMembers));
   // the room's speakers (D-103): the composer offers each with a tap; their messages sit on our side
-  const roomSpeakerIds = $derived(roomSpeakers(autoproxy, { fronting: frontingMembers, lastAuthors: lastOwnAuthors,
-    writable: (id) => ownSenders.some((m) => m.id === id) }));
+  const roomSpeakerIds = $derived(roomSpeakers(autoproxy, {
+    fronting: frontingMembers,
+    lastAuthors: lastOwnAuthors,
+    writable: (id) => ownSenders.some((m) => m.id === id),
+    resolve: (id) => (lineage ? lineage.current(id) : [id]),
+  }));
   // several chosen speakers: the first is the default (core knows one sticky member)
   const defaults = $derived(channelSpeaker(projection, sync.accountId, current?.id ?? '', {
-    mode: autoproxy.mode === 'members' ? (roomSpeakerIds.length ? 'member' : 'front') : autoproxy.mode,
-    member: (autoproxy.mode === 'members' ? roomSpeakerIds[0] : autoproxy.member) ?? null, self_member: self?.id ?? null,
+    mode: autoproxy.mode === 'members' ? 'front' : autoproxy.mode,
+    member: autoproxy.member ?? null,
+    self_member: self?.id ?? null,
     fronting: frontingMembers,
     last_authors: lastOwnAuthors,
     members: ownSenders.map((m) => m.id),
-  }));
+  }, lineage, autoproxy.mode === 'members' ? autoproxy.members : null));
   // the channel's front (D-080/D-085): authorship, @front, per-member reads and chat alerts
   const frontChoices = $derived(channelFrontChoices(projection, sync.accountId));
   const channelFront = $derived(current ? channelFrontId(projection, sync.accountId, current.id) : sync.accountId);
@@ -219,17 +230,23 @@
     sync.create('pref.set', sync.accountScope, null, { device: '', key: channelFrontKey(current.id), value: front });
   }
   let chosen = $state<string | null>(null);
-  const speaker = $derived(chosen ?? (sides?.mine.length
-    ? defaults.find((d) => sides.mine.includes(d)) ?? sides.mine.find((id) => fronting.some((e) => e.subject_id === id)) ?? sides.mine[0]
-    : defaults[0]) ?? null);
-  const defaultAuthors = $derived(chosen ? [chosen] : sides?.mine.length ? (speaker ? [speaker] : []) : defaults);
+  const pickedSpeaker = $derived(chosen
+    ? (ownSenders.some((m) => m.id === chosen) ? chosen : lineage?.current(chosen).find((id) => ownSenders.some((m) => m.id === id)) ?? null)
+    : null);
+  const speaker = $derived(pickedSpeaker ?? (closedForUs
+    ? null
+    : sides?.mine.length
+      ? defaults.find((d) => allowedMine.includes(d)) ?? allowedMine.find((id) => liveFronting.some((e) => e.member_id === id)) ?? allowedMine[0]
+      : defaults[0]) ?? null);
+  const defaultAuthors = $derived(pickedSpeaker ? [pickedSpeaker] : sides?.mine.length ? (speaker ? [speaker] : []) : defaults);
   const speakers = $derived(
     ownSenders.map((m) => ({ member_id: m.id, sigils: m.sigils, proxy_tags: m.proxy_tags })),
   );
   // who sits on our side: the room's speakers and whoever speaks now, with everyone inside any of
   // them that is a subsystem (D-102: the only place a subsystem's members count as fronting with it)
   const alignedIds = $derived(new Set(expandFront(projection, sync.accountId,
-    [...new Set([...roomSpeakerIds, ...(speaker ? [speaker] : [])])].map((id) => ({ subject_type: 'member', subject_id: id, level: 'front', is_primary: false })))
+    [...new Set([...roomSpeakerIds, ...(speaker ? [speaker] : [])])].map((id) => ({ subject_type: 'member', subject_id: id, level: 'front', is_primary: false })),
+    lineage)
     .entries.filter((e) => e.subject_type === 'member').map((e) => e.subject_id)));
   // members by the name everyone may see (never a private full name, D-126), with their handles
   const ownHandles = $derived(memberHandles(projection, sync.accountId));
@@ -946,8 +963,6 @@
   // the front exactly as switched (D-102: subsystems expand only for which side a bubble sits on)
   const shownFront = $derived({ entries: fronting, via: new Map<string, string>() });
   // the conversation's face and words (Figma F5.21 header and info)
-  // whose each of our records is (IDENTITY §4.2); null without a remap
-  const lineage = $derived(lineageOf(projection));
   const nameOf = (id: string) => { const m = people.get(id); return m?.display_name ?? m?.name ?? 'Someone'; };
   const systemName = $derived(String(projection.rows.system?.[sync.accountId]?.fields.name ?? 'your system'));
   const roomTitle = $derived(lockedOut ? 'Private chat' : current?.kind === 'thread' ? 'Thread'
@@ -1178,7 +1193,7 @@
     if (!latest) return;
     // the account, and with "track reading per member" whoever is fronting (core decides)
     const marks = new Map(marksHere.map((m) => [m.member, m.at]));
-    for (const reader of channelReaders(projection, sync.accountId, current.id, perMember, frontingMembers, ownSenders.map((m) => m.id))) {
+    for (const reader of channelReaders(projection, sync.accountId, current.id, perMember, liveFronting, ownSenders.map((m) => m.id))) {
       const at = reader === '' ? lastRead(projection, current.id, sync.accountId) : marks.get(reader) ?? 0;
       const key = `${current.id}|${reader}`;
       if (latest.occurred_at <= at || marked.get(key) === latest.id) continue;

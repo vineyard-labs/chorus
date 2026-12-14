@@ -116,14 +116,14 @@
     const prefs = projection.rows.pref ?? {};
     const organize = chatPrefs(prefs, accountId);
     const switched = bodyPresence(projection, accountId);
-    const inside = chatMembers(projection, accountId);
+    const inside = chatMembers(projection, accountId, lineage);
     const mine = new Set(members(projection).map((m) => m.id));
     const ss = spaces(projection);
     const names = new Map(members(projection).map((m) => [m.id, m.display_name ?? m.name]));
     const out: Chat[] = [];
     for (const c of all) {
       const space = ss.find((s) => s.id === c.space_id);
-      if (!privateVisible(c, space, switched, null, organize.hidePrivate, (m) => mine.has(m), switched, inside)) continue;
+      if (!privateVisible(c, space, switched, null, organize.hidePrivate, (m) => mine.has(m), switched, inside, lineage)) continue;
       const latest = latestMessage(projection, c.id);
       const cleared = organize.hidden.get(c.id);
       if (cleared !== undefined && (latest?.occurred_at ?? 0) <= cleared) continue;

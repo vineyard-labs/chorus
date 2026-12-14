@@ -5,6 +5,7 @@ import { chatMembers } from './subsystems';
 import { channels, members, messageById, spaces, type ChannelRow } from './data';
 import { chatPrefs, privateVisible } from './chat-list';
 import { bodyPresence } from './front-view';
+import { lineageOf } from './lineage';
 import type { Projection } from './sync/client';
 
 /** Resolve thread privacy through every ancestor, refusing incomplete or cyclic ancestry. */
@@ -24,7 +25,8 @@ export function privacyChannel(p: Projection, channel: ChannelRow | undefined, b
 
 export function chatShown(p: Projection, accountId: string, viewingAs: string | null = null): (c: ChannelRow | undefined) => boolean {
   const own = new Set(members(p).map((m) => m.id));
-  const inside = chatMembers(p, accountId);
+  const lineage = lineageOf(p, accountId);
+  const inside = chatMembers(p, accountId, lineage);
   const switched = bodyPresence(p, accountId);
   // the front exactly as switched for both (D-102)
   const front = switched;
@@ -34,7 +36,7 @@ export function chatShown(p: Projection, accountId: string, viewingAs: string | 
   const shown = (channel: ChannelRow | undefined): boolean => {
     const c = privacyChannel(p, channel, byId);
     if (!c || !bySpace.has(c.space_id)) return false;
-    return privateVisible(c, bySpace.get(c.space_id), front, viewingAs, hidePrivate, (m) => own.has(m), switched, inside);
+    return privateVisible(c, bySpace.get(c.space_id), front, viewingAs, hidePrivate, (m) => own.has(m), switched, inside, lineage);
   };
   return (c) => shown(c);
 }

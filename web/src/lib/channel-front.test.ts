@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { beforeAll, expect, it } from 'vitest';
 import { loadCore } from './core';
+import { Lineage } from './lineage';
 import { channelFrontChoices, channelFrontId, channelReaders, channelSpeaker } from './channel-front';
 import type { Projection } from './sync/client';
 
@@ -40,4 +41,56 @@ it('keeps legacy defaults for an unconfigured account', () => {
   const fronting = [{ member_id: 'kai', is_primary: false, level: 'front' }];
   expect(channelSpeaker(p, account, 'c', { mode: 'front', fronting, members: ['kai'] })).toEqual(['kai']);
   expect(channelReaders(p, account, 'c', true, fronting, ['kai'])).toEqual(['', 'kai']);
+});
+
+it('resolves Current lineage for channelSpeaker across configured fronts, splits, swaps, and endings', () => {
+  const row = (fields: Record<string, unknown>) => ({ exists: true, fields });
+  const base = load();
+  const wren = quiet;
+  const ember = '0192f8c2-0000-7000-8000-0000000000b2';
+  const moss = '0192f8c2-0000-7000-8000-0000000000b3';
+  const fern = '0192f8c2-0000-7000-8000-0000000000b4';
+  const ivy = '0192f8c2-0000-7000-8000-0000000000b5';
+  const gone = '0192f8c2-0000-7000-8000-0000000000b6';
+  const swapA = '0192f8c2-0000-7000-8000-0000000000b7';
+  const swapB = '0192f8c2-0000-7000-8000-0000000000b8';
+  const live = [ember, fern, ivy, swapA, swapB];
+  const p: Projection = {
+    ...base,
+    rows: {
+      ...base.rows,
+      remap: { r1: row({ id: 'r1', account_id: account, effective_at: 100, until_at: null, scope: 'partial', root_id: null, maintainer_id: null, reversed_at: null, hlc: '000000000001-0000-00000001' }) },
+      remap_entry: {
+        'r1|e1': row({ remap_id: 'r1', entry_id: 'e1', position: 0, mode: 'replaced', past: 'keep', counts: 'merged', handles: 'keep' }),
+        'r1|e2': row({ remap_id: 'r1', entry_id: 'e2', position: 1, mode: 'replaced', past: 'keep', counts: 'merged', handles: 'keep' }),
+        'r1|e3': row({ remap_id: 'r1', entry_id: 'e3', position: 2, mode: 'ended', past: 'keep', counts: 'merged', handles: 'keep' }),
+        'r1|e4': row({ remap_id: 'r1', entry_id: 'e4', position: 3, mode: 'replaced', past: 'keep', counts: 'merged', handles: 'keep' }),
+        'r1|e5': row({ remap_id: 'r1', entry_id: 'e5', position: 4, mode: 'replaced', past: 'keep', counts: 'merged', handles: 'keep' }),
+      },
+      remap_member: {
+        'r1|e1|f0': row({ remap_id: 'r1', entry_id: 'e1', side: 'from', member_id: wren, position: 0 }),
+        'r1|e1|t0': row({ remap_id: 'r1', entry_id: 'e1', side: 'to', member_id: ember, position: 0 }),
+        'r1|e2|f0': row({ remap_id: 'r1', entry_id: 'e2', side: 'from', member_id: moss, position: 0 }),
+        'r1|e2|t0': row({ remap_id: 'r1', entry_id: 'e2', side: 'to', member_id: fern, position: 0 }),
+        'r1|e2|t1': row({ remap_id: 'r1', entry_id: 'e2', side: 'to', member_id: ivy, position: 1 }),
+        'r1|e3|f0': row({ remap_id: 'r1', entry_id: 'e3', side: 'from', member_id: gone, position: 0 }),
+        'r1|e4|f0': row({ remap_id: 'r1', entry_id: 'e4', side: 'from', member_id: swapA, position: 0 }),
+        'r1|e4|t0': row({ remap_id: 'r1', entry_id: 'e4', side: 'to', member_id: swapB, position: 0 }),
+        'r1|e5|f0': row({ remap_id: 'r1', entry_id: 'e5', side: 'from', member_id: swapB, position: 0 }),
+        'r1|e5|t0': row({ remap_id: 'r1', entry_id: 'e5', side: 'to', member_id: swapA, position: 0 }),
+      },
+    },
+  };
+  const lineage = new Lineage(p, account, 150);
+
+  // Configured account: front_systems has wren (`quiet`) in authorship pool -> must resolve to ember
+  expect(channelSpeaker(p, account, 'c', { mode: 'front', members: live }, lineage)).toEqual([ember]);
+  // Split sticky/choices: picks ONLY the first heir (`fern`), never `[fern, ivy]`
+  expect(channelSpeaker(p, account, 'c', { mode: 'member', member: moss, members: live }, lineage)).toEqual([fern]);
+  expect(channelSpeaker(p, account, 'c', { mode: 'front', members: live }, lineage, [gone, moss])).toEqual([fern]);
+  // Ended sticky falls back to front (`ember`)
+  expect(channelSpeaker(p, account, 'c', { mode: 'member', member: gone, members: live }, lineage)).toEqual([ember]);
+  // Swap on legacy account resolves once (`swapA -> swapB`)
+  const legacy = { ...p, front_systems: undefined };
+  expect(channelSpeaker(legacy, account, 'c', { mode: 'front', fronting: [{ member_id: swapA, is_primary: true, level: 'front' }], members: live }, lineage)).toEqual([swapB]);
 });

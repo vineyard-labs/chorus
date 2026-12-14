@@ -87,13 +87,13 @@
     // members inside a fronting subsystem count as here (D-092)
     const switched = bodyPresence(projection, sync.accountId);
     const front = switched;
-    const inside = chatMembers(projection, sync.accountId);
+    const inside = chatMembers(projection, sync.accountId, lineage);
     const own = new Set(members(projection).map((m) => m.id));
     const list: Row[] = [];
     for (const c of all) {
       const space = ss.find((s) => s.id === c.space_id);
       // a member's private chats only while one of them is here (D-097)
-      if (!privateVisible(c, space, front, viewingAs, organize.hidePrivate, (m) => own.has(m), switched, inside)) continue;
+      if (!privateVisible(c, space, front, viewingAs, organize.hidePrivate, (m) => own.has(m), switched, inside, lineage)) continue;
       // cleared for us: gone until something newer arrives
       const cleared = organize.hidden.get(c.id);
       if (cleared !== undefined && (latestMessage(projection, c.id)?.occurred_at ?? 0) <= cleared) continue;

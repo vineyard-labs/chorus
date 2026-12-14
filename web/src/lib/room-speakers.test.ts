@@ -29,4 +29,19 @@ describe('room speakers', () => {
     expect(alignsRight({ account_id: 'me', authors: ['june'] }, 'me', aligned)).toBe(false);
     expect(alignsRight({ account_id: 'them', authors: ['kai'] }, 'me', aligned)).toBe(false);
   });
+  it('resolves Current lineage across front, members, member, and latch modes', () => {
+    const map: Record<string, string[]> = { wren: ['ember'], moss: ['fern', 'ivy'], gone: [] };
+    const resolve = (id: string) => map[id] ?? [id];
+    const writable = (id: string) => ['ember', 'fern', 'ivy'].includes(id);
+    const ctx = {
+      fronting: [{ member_id: 'wren', level: 'front', is_primary: true }],
+      lastAuthors: ['wren', 'gone'],
+      writable,
+      resolve,
+    };
+    expect(roomSpeakers(readSetting({ mode: 'front' }), ctx)).toEqual(['ember']);
+    expect(roomSpeakers(readSetting({ mode: 'members', members: ['moss', 'gone', 'wren'] }), ctx)).toEqual(['fern', 'ivy', 'ember']);
+    expect(roomSpeakers(readSetting({ mode: 'member', member: 'wren' }), ctx)).toEqual(['ember']);
+    expect(roomSpeakers(readSetting({ mode: 'latch' }), ctx)).toEqual(['ember']);
+  });
 });
