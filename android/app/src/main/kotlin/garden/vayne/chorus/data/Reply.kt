@@ -9,6 +9,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -75,6 +76,9 @@ object Reply {
     fun prepare(model: Model, accountId: String, channelId: String, messageId: String?, replyAs: String?, text: String): Outcome {
         val channel = model.channels.firstOrNull { it.id == channelId }
             ?: return Outcome.Refused("Open Chorus to reply")
+        if (ChatManage.closedUi(channel, model, model.knownMemberIds) != null || !ChatOrganize.openable(model, null, accountId)(channelId)) {
+            return Outcome.Refused("Open Chorus to reply")
+        }
         val sides = ChatManage.inheritedSides(channel, model, model.knownMemberIds)
         val writable = ChatCompose.members(model, accountId)
             .filter { sides?.mine.isNullOrEmpty() || it.id in sides!!.mine }
@@ -85,6 +89,28 @@ object Reply {
         if (!check.ok) return Outcome.Refused("Open Chorus to reply")
         return Outcome.Ready(who, payload(channelId, messageId, who.id, text))
     }
+
+    internal suspend fun sendValidated(
+        dispatcher: CoroutineDispatcher,
+        readLatest: () -> Pair<Model, String>,
+        channelId: String,
+        spaceScope: String,
+        messageId: String?,
+        replyAs: String?,
+        text: String,
+        newId: () -> String,
+        commit: (List<ChatManage.QueuedOp>) -> Unit,
+    ): Outcome = ChatManage.runValidatedSend(
+        dispatcher = dispatcher,
+        readLatest = readLatest,
+        validateAndBuild = { latest, acct ->
+            when (val out = prepare(latest, acct, channelId, messageId, replyAs, text)) {
+                is Outcome.Refused -> emptyList<ChatManage.QueuedOp>() to out
+                is Outcome.Ready -> listOf(ChatManage.QueuedOp("message.send", newId(), out.payload, spaceScope)) to out
+            }
+        },
+        commit = commit,
+    )
 
     /** The payload for the reply op. */
     fun payload(channelId: String, replyTo: String?, author: String, text: String): JSONObject = JSONObject()
@@ -124,13 +150,17 @@ object Reply {
         scope.launch {
             val result = try {
                 val chorus = Chorus.get(app)
-                val model = chorus.awaitModel()
-                when (val out = prepare(model, chorus.device?.accountId.orEmpty(), channel, intent.getStringExtra(EXTRA_MESSAGE), intent.getStringExtra(EXTRA_AS), text)) {
-                    is Outcome.Refused -> out.message
-                    is Outcome.Ready -> {
-                        chorus.create("message.send", chorus.newId(), out.payload, scope = space)
-                        "Sent as ${out.speaker.shownName}"
+                val msgId = intent.getStringExtra(EXTRA_MESSAGE)
+                val replyAs = intent.getStringExtra(EXTRA_AS)
+                val outcome = chorus.sendValidated { latest, acct ->
+                    when (val out = prepare(latest, acct, channel, msgId, replyAs, text)) {
+                        is Outcome.Refused -> emptyList<ChatManage.QueuedOp>() to out
+                        is Outcome.Ready -> listOf(ChatManage.QueuedOp("message.send", chorus.newId(), out.payload, space)) to out
                     }
+                }
+                when (outcome) {
+                    is Outcome.Refused -> outcome.message
+                    is Outcome.Ready -> "Sent as ${outcome.speaker.shownName}"
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "reply failed", e)

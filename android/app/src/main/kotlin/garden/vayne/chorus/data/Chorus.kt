@@ -267,6 +267,54 @@ class Chorus private constructor(private val ctx: Context) {
             out.getJSONObject("op").getString("id")
         }
 
+    /**
+     * Validate [validateAndBuild] against the live store-thread model and commit all produced ops in
+     * one synchronous store-dispatcher turn with no suspension gap in between.
+     */
+    internal suspend fun <T> sendValidated(
+        expectedEditorOwner: String? = null,
+        validateAndBuild: (Model, String) -> Pair<List<ChatManage.QueuedOp>, T>,
+    ): T = ChatManage.runValidatedSend(
+        dispatcher = dispatcher,
+        readLatest = {
+            check(expectedEditorOwner == null || editorOwner == expectedEditorOwner) { "The account changed. Reopen this draft in its account." }
+            check(_status.value != Status.StorageError) { "The local replica could not be saved." }
+            val r = replica ?: error("not set up")
+            val account = device?.accountId.orEmpty()
+            val latest = if (!rebuildPending.get()) _model.value else {
+                val p = projectionCache ?: JSONObject(r.projection())
+                Model.parse(p, account, now = System.currentTimeMillis(), lineage = _model.value.lineage)
+            }
+            latest to account
+        },
+        validateAndBuild = validateAndBuild,
+        commit = { ops ->
+            val r = replica ?: error("not set up")
+            val now = deviceNow()
+            val frames = mutableListOf<JSONArray>()
+            for (spec in ops) {
+                val acting = Trash.actingMember(spec.kind, _model.value)
+                val n = JSONObject().put("kind", spec.kind).put("scope", spec.scope)
+                    .put("entity_id", spec.entityId ?: JSONObject.NULL)
+                    .put("payload", spec.payload).put("member_id", acting ?: JSONObject.NULL)
+                    .put("user_time", JSONObject.NULL)
+                val out = JSONObject(r.createRecords(n.toString(), now, bytes()))
+                frames += out.getJSONArray("frames")
+            }
+            try {
+                store.save(r.takeRecordChanges())
+            } catch (e: Exception) {
+                storageFailed(e)
+                throw e
+            }
+            rebuild()
+            refreshHeld(r)
+            for (f in frames) sendAll(f)
+            syncReady.value = false
+            SyncWork.enqueue(ctx)
+        },
+    )
+
     internal suspend fun remapContext(includeHistory: Boolean = false) = withContext(dispatcher) {
         val account = checkNotNull(device).accountId
         val r = checkNotNull(replica)

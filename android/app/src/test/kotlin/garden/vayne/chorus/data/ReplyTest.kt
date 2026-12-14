@@ -1,8 +1,12 @@
 package garden.vayne.chorus.data
 
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.Executors
 
 class ReplyTest {
     private fun m(id: String, archived: Boolean = false) = Member(id, id.uppercase(), null, null, "#C0694E", emptyList(), null, archived)
@@ -89,5 +93,43 @@ class ReplyTest {
         // Open kept channel with pre-remap reply_as=`wren` resolves once to `ember`
         val ready = Reply.prepare(richModel, LineageFixture.ME, "ch_open", null, LineageFixture.wren, "hi") as Reply.Outcome.Ready
         assertEquals(LineageFixture.ember, ready.speaker.id)
+    }
+
+    @Test fun quickReplyRevalidatesInsideAtomicDispatcherBeforeEnqueue() = runBlocking {
+        val perms = ChannelPermissions.snapshot(org.json.JSONObject().put("rows", org.json.JSONObject()
+            .put("space", org.json.JSONObject().put("dm", org.json.JSONObject().put("exists", true)
+                .put("fields", org.json.JSONObject().put("kind", "dm").put("owner_account_id", LineageFixture.ME))))))
+        val dm = ChatSpace("dm", "dm", "Robin")
+        val ch = ChatChannel("ch_priv", "dm", "member_dm", "Private", null, listOf(LineageFixture.ash))
+        fun modelWith(ended: Boolean): Model {
+            val base = if (ended) LineageFixture.model(LineageFixture.Remap(LineageFixture.Change(listOf(LineageFixture.ash), emptyList(), "ended")))
+            else LineageFixture.model()
+            return Model(
+                base.members, base.groups, base.membership,
+                listOf(Entry("member", LineageFixture.ash, "front", true)),
+                base.since, base.switches,
+                spaces = listOf(dm), channels = listOf(ch), channelPermissionState = perms, lineage = base.lineage,
+            )
+        }
+        val disp = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        try {
+            val live = modelWith(ended = true)
+            val queued = mutableListOf<ChatManage.QueuedOp>()
+            val outcome = Reply.sendValidated(
+                dispatcher = disp,
+                readLatest = { live to LineageFixture.ME },
+                channelId = "ch_priv",
+                spaceScope = "space:dm",
+                messageId = null,
+                replyAs = LineageFixture.ash,
+                text = "hello",
+                newId = { "op1" },
+                commit = { queued += it },
+            )
+            assertEquals(Reply.Outcome.Refused("Open Chorus to reply"), outcome)
+            assertTrue(queued.isEmpty())
+        } finally {
+            disp.close()
+        }
     }
 }

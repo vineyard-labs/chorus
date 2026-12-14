@@ -1,10 +1,13 @@
 package garden.vayne.chorus.data
 
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.Executors
 
 class ChatManageTest {
     private val dm = ChatSpace("d", "dm", "dm")
@@ -106,5 +109,101 @@ class ChatManageTest {
         assertFalse(ChatManage.canSendNow(model, "th_missing", LineageFixture.ME, listOf(LineageFixture.wren)).ok)
         // Shareable channels exclude ended/closed and threads
         assertEquals(listOf("ch_open"), ChatManage.shareableChannels(model, LineageFixture.ME).map { it.id })
+    }
+
+    @Test fun runValidatedSendAbortsWithoutOpsWhenClosureOrSpeakerRevocationLandsBeforeDispatcherCommit() = runBlocking {
+        val perms = ChannelPermissions.snapshot(org.json.JSONObject().put("rows", org.json.JSONObject()
+            .put("space", org.json.JSONObject().put("dm", org.json.JSONObject().put("exists", true)
+                .put("fields", org.json.JSONObject().put("kind", "dm").put("owner_account_id", LineageFixture.ME))))))
+        val dm = ChatSpace("dm", "dm", "Robin")
+        val openDm = ChatChannel("ch_open", "dm", "member_dm", "Open", null, listOf(LineageFixture.wren))
+        val parentDm = ChatChannel("ch_parent", "dm", "member_dm", "Parent", null, listOf(LineageFixture.ash))
+        val th = ChatChannel("th1", "dm", "thread", "Thread", "pm1")
+        val rootMsg = ChatMessage("pm1", "ch_parent", listOf(LineageFixture.ash), "hi", 10L, null, "all", emptySet(), LineageFixture.ME, null, emptyList())
+        val front = listOf(Entry("member", LineageFixture.wren, "front", true), Entry("member", LineageFixture.ash, "front", false))
+
+        fun buildModel(endAsh: Boolean, removeWren: Boolean): Model {
+            val remaps = buildList {
+                if (endAsh) add(LineageFixture.Remap(LineageFixture.Change(listOf(LineageFixture.ash), emptyList(), "ended")))
+                if (removeWren) add(LineageFixture.Remap(LineageFixture.Change(listOf(LineageFixture.wren), emptyList(), "ended")))
+            }.toTypedArray()
+            val m = LineageFixture.model(*remaps)
+            return Model(
+                m.members, m.groups, m.membership, front, m.since, m.switches,
+                spaces = listOf(dm),
+                channels = listOf(openDm, parentDm, th),
+                chatMessages = mapOf("ch_parent" to listOf(rootMsg)),
+                channelPermissionState = perms,
+                lineage = m.lineage,
+            )
+        }
+
+        val disp = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        try {
+            var storeModel = buildModel(endAsh = false, removeWren = false)
+            val committed1 = mutableListOf<ChatManage.QueuedOp>()
+            assertTrue(ChatManage.canSendNow(storeModel, "ch_parent", LineageFixture.ME, listOf(LineageFixture.ash)).ok)
+            storeModel = buildModel(endAsh = true, removeWren = false)
+            val err1 = runCatching {
+                ChatManage.runValidatedSend(
+                    dispatcher = disp,
+                    readLatest = { storeModel to LineageFixture.ME },
+                    validateAndBuild = { latest, acct ->
+                        val chk = ChatManage.canSendNow(latest, "ch_parent", acct, listOf(LineageFixture.ash))
+                        check(chk.ok) { chk.reason ?: "denied" }
+                        listOf(
+                            ChatManage.QueuedOp("attachment.create", "att1", org.json.JSONObject(), "space:dm"),
+                            ChatManage.QueuedOp("message.send", "msg1", org.json.JSONObject(), "space:dm"),
+                        ) to Unit
+                    },
+                    commit = { ops -> committed1 += ops },
+                )
+            }
+            assertTrue(err1.isFailure)
+            assertTrue(committed1.isEmpty())
+
+            val committed2 = mutableListOf<ChatManage.QueuedOp>()
+            val err2 = runCatching {
+                ChatManage.runValidatedSend(
+                    dispatcher = disp,
+                    readLatest = { storeModel to LineageFixture.ME },
+                    validateAndBuild = { latest, acct ->
+                        val mainChk = ChatManage.canSendNow(latest, "ch_open", acct, listOf(LineageFixture.wren))
+                        check(mainChk.ok) { mainChk.reason ?: "denied" }
+                        val alsoChk = ChatManage.canSendNow(latest, "ch_parent", acct, listOf(LineageFixture.ash))
+                        check(alsoChk.ok) { alsoChk.reason ?: "denied" }
+                        listOf(
+                            ChatManage.QueuedOp("message.send", "msg_main", org.json.JSONObject(), "space:dm"),
+                            ChatManage.QueuedOp("message.send", "msg_also", org.json.JSONObject(), "space:dm"),
+                        ) to Unit
+                    },
+                    commit = { ops -> committed2 += ops },
+                )
+            }
+            assertTrue(err2.isFailure)
+            assertTrue(committed2.isEmpty())
+
+            storeModel = buildModel(endAsh = false, removeWren = true)
+            val committed3 = mutableListOf<ChatManage.QueuedOp>()
+            val err3 = runCatching {
+                ChatManage.runValidatedSend(
+                    dispatcher = disp,
+                    readLatest = { storeModel to LineageFixture.ME },
+                    validateAndBuild = { latest, acct ->
+                        val chk = ChatManage.canSendNow(latest, "ch_open", acct, listOf(LineageFixture.wren))
+                        check(chk.ok) { chk.reason ?: "denied" }
+                        listOf(
+                            ChatManage.QueuedOp("attachment.create", "att_copy", org.json.JSONObject(), "space:dm"),
+                            ChatManage.QueuedOp("message.forward", "fwd1", org.json.JSONObject(), "space:dm"),
+                        ) to Unit
+                    },
+                    commit = { ops -> committed3 += ops },
+                )
+            }
+            assertTrue(err3.isFailure)
+            assertTrue(committed3.isEmpty())
+        } finally {
+            disp.close()
+        }
     }
 }

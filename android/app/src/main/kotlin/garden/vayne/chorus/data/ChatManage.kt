@@ -1,5 +1,7 @@
 package garden.vayne.chorus.data
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -12,7 +14,21 @@ object ChatManage {
     data class Sides(val mine: List<String>, val theirs: List<String>)
     data class ClosedChatState(val text: String, val composerLine: String?, val remapId: String?, val isDm: Boolean)
     data class SendCheck(val ok: Boolean, val reason: String? = null, val authors: List<String> = emptyList())
+    data class QueuedOp(val kind: String, val entityId: String?, val payload: JSONObject, val scope: String)
     data class ClosedAnnouncementState(val channelId: String? = null, val closedKey: String? = null)
+
+    /** Run validation and op construction against the latest store-thread model atomically before committing [commit]. */
+    suspend fun <T> runValidatedSend(
+        dispatcher: CoroutineDispatcher,
+        readLatest: () -> Pair<Model, String>,
+        validateAndBuild: (Model, String) -> Pair<List<QueuedOp>, T>,
+        commit: (List<QueuedOp>) -> Unit,
+    ): T = withContext(dispatcher) {
+        val (latest, account) = readLatest()
+        val (ops, result) = validateAndBuild(latest, account)
+        if (ops.isNotEmpty()) commit(ops)
+        result
+    }
 
     const val COMPOSER_CLOSED = "You can't write here any more."
 

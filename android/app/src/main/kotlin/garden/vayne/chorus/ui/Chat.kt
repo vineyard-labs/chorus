@@ -727,15 +727,21 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         actions.launch {
             try {
                 val scope = "space:${row.space.id}"
-                check(ChatManage.canSendNow(chorus.model.value, row.channel.id, chorus.device?.accountId.orEmpty(), listOf(speaker)).ok) {
-                    "These messages or that chat are no longer available."
+                chorus.sendValidated { latest, acct ->
+                    check(items.all { ChatOrganize.actionMessage(latest, it.id, viewingAs, acct) == it } &&
+                        ChatManage.canSendNow(latest, row.channel.id, acct, listOf(speaker), quotedIds = items.map { it.id }, viewingAs = viewingAs).ok) {
+                        "These messages or that chat are no longer available."
+                    }
+                    val ids = ArrayList<String>()
+                    val ops = ArrayList<ChatManage.QueuedOp>()
+                    for (a in items.flatMap { it.attachments }) {
+                        val id = chorus.newId()
+                        ids += id
+                        ops += ChatManage.QueuedOp("attachment.create", id, ChatForward.attachmentCopy(a), scope)
+                    }
+                    ops += ChatManage.QueuedOp("message.forward", chorus.newId(), ChatForward.bundle(row.channel.id, speaker, items, ChatForward.sourceName(from, row.space.id), ids, comment, showAuthors), scope)
+                    ops to Unit
                 }
-                val ids = items.flatMap { it.attachments }.map { a ->
-                    check(stillHere(items)) { "These messages or that chat are no longer available." }
-                    chorus.newId().also { id -> chorus.create("attachment.create", id, ChatForward.attachmentCopy(a), scope = scope) }
-                }
-                check(stillHere(items)) { "These messages or that chat are no longer available." }
-                chorus.create("message.forward", chorus.newId(), ChatForward.bundle(row.channel.id, speaker, items, ChatForward.sourceName(from, row.space.id), ids, comment, showAuthors), scope = scope)
                 bundleForward = emptyList()
                 openChat(row)
                 history.sent(); jumpTo = null; followNext = true
@@ -757,19 +763,21 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         actions.launch {
             try {
                 val scope = "space:${row.space.id}"
-                fun checkAccess() {
-                    val latest = chorus.model.value
-                    val acct = chorus.device?.accountId.orEmpty()
+                chorus.sendValidated { latest, acct ->
                     check(ChatOrganize.actionMessage(latest, message.id, viewingAs, acct) == message &&
-                        ChatManage.canSendNow(latest, row.channel.id, acct, listOf(speaker)).ok) { "This message or chat is no longer available." }
+                        ChatManage.canSendNow(latest, row.channel.id, acct, listOf(speaker), quotedIds = listOf(message.id), viewingAs = viewingAs).ok) {
+                        "This message or chat is no longer available."
+                    }
+                    val ids = ArrayList<String>()
+                    val ops = ArrayList<ChatManage.QueuedOp>()
+                    for (a in message.attachments) {
+                        val id = chorus.newId()
+                        ids += id
+                        ops += ChatManage.QueuedOp("attachment.create", id, ChatForward.attachmentCopy(a), scope)
+                    }
+                    ops += ChatManage.QueuedOp("message.forward", chorus.newId(), ChatForward.payload(row.channel.id, speaker, message, ChatForward.sourceName(from, row.space.id), ids, comment, showAuthors), scope)
+                    ops to Unit
                 }
-                checkAccess()
-                val ids = message.attachments.map { a ->
-                    checkAccess()
-                    chorus.newId().also { id -> chorus.create("attachment.create", id, ChatForward.attachmentCopy(a), scope = scope) }
-                }
-                checkAccess()
-                chorus.create("message.forward", chorus.newId(), ChatForward.payload(row.channel.id, speaker, message, ChatForward.sourceName(from, row.space.id), ids, comment, showAuthors), scope = scope)
                 forwarding = null
                 openChat(row)
                 history.sent(); jumpTo = null; followNext = true
@@ -1543,43 +1551,45 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     try {
                         val scope = "space:$targetSpaceId"
                         val stagedFiles = attachments.map { a -> stageAttachment(chorus, ctx, a) }
-                        val latest = chorus.model.value
-                        val liveTarget = latest.channels.find { it.id == targetChannelId }
-                            ?: throw IllegalStateException("This chat is no longer available.")
-                        val liveSpace = latest.spaces.find { it.id == liveTarget.spaceId }
-                            ?: throw IllegalStateException("This chat is no longer available.")
-                        val liveGates = SpacePerms.gates(SpacePerms.here(latest.channelPermissionState, latest.spaceRoles, liveSpace,
-                            directory[liveSpace.id], liveTarget, parentChannel, senderAccount))
-                        val effectiveAudience = if (audienceSnapshot == "system_only" && !liveGates.aside) "all" else audienceSnapshot
                         val attachmentIds = List(stagedFiles.size) { chorus.newId() }
-                        val quoted = quotingSnapshot.filter { ChatOrganize.actionMessage(latest, it.id, viewingAs, senderAccount) == it }
-                        check(quoted.size == quotingSnapshot.size) { "A quoted message is no longer available." }
-                        val payload = ChatCompose.payload(latest, liveTarget.id, speakerId, draftSnapshot, cwSnapshot,
-                            effectiveAudience, visibleToSnapshot, liveSpace.kind, replyTo = replyTargetId, attachmentIds = attachmentIds,
-                            accountId = senderAccount, allowEmpty = checklistReadySnapshot,
-                            quote = quoted.takeIf { it.isNotEmpty() }?.let { q -> ChatForward.quote(q, ChatForward.sourceName(latest.channels.find { it.id == q.first().channelId }, liveSpace.id), quotePartSnapshot) })
-                        val payloadAuthors = payload.getJSONArray("authors").let { a -> List(a.length()) { a.getString(it) } }
-                        val sendCheck = ChatManage.canSendNow(latest, liveTarget.id, senderAccount, payloadAuthors,
-                            quotedIds = quoted.map { it.id }, viewingAs = viewingAs)
-                        check(sendCheck.ok) { sendCheck.reason ?: "This chat is no longer available." }
-                        val alsoPayload = if (sendAlso && parentChannel != null && parentMsg != null) {
-                            val liveParent = latest.channels.find { it.id == parentChannel.id }
-                                ?: throw IllegalStateException("Parent chat is no longer available.")
-                            val p = ChatCompose.payload(latest, liveParent.id, speakerId, draftSnapshot, cwSnapshot,
-                                effectiveAudience, visibleToSnapshot, liveSpace.kind, replyTo = parentMsg.id, attachmentIds = attachmentIds, accountId = senderAccount)
-                            val alsoAuthors = p.getJSONArray("authors").let { a -> List(a.length()) { a.getString(it) } }
-                            val alsoCheck = ChatManage.canSendNow(latest, liveParent.id, senderAccount, alsoAuthors, viewingAs = viewingAs)
-                            check(alsoCheck.ok) { alsoCheck.reason ?: "Parent chat is no longer available." }
-                            liveParent to p
-                        } else null
-                        if (handoverSnapshot) payload.put("handover", Handover.sendDef(handoverNextSnapshot, checklistSnapshot))
-                        if (pollOnSnapshot && liveGates.poll) payload.put("poll", Polls.draft(pollOptionsSnapshot, pollMultipleSnapshot).getOrThrow())
-                        stagedFiles.forEachIndexed { index, staged -> createStagedAttachment(chorus, staged, attachmentIds[index], scope) }
-                        chorus.create("message.send", chorus.newId(), payload, scope = scope)
-                        history.sent(); jumpTo = null; followNext = true
-                        alsoPayload?.let { (parentCh, p) ->
-                            chorus.create("message.send", chorus.newId(), p.put("channel_id", parentCh.id), scope = scope)
+                        chorus.sendValidated { latest, senderAcct ->
+                            val liveTarget = latest.channels.find { it.id == targetChannelId }
+                                ?: throw IllegalStateException("This chat is no longer available.")
+                            val liveSpace = latest.spaces.find { it.id == liveTarget.spaceId }
+                                ?: throw IllegalStateException("This chat is no longer available.")
+                            val liveGates = SpacePerms.gates(SpacePerms.here(latest.channelPermissionState, latest.spaceRoles, liveSpace,
+                                directory[liveSpace.id], liveTarget, parentChannel, senderAcct))
+                            val effectiveAudience = if (audienceSnapshot == "system_only" && !liveGates.aside) "all" else audienceSnapshot
+                            val quoted = quotingSnapshot.filter { ChatOrganize.actionMessage(latest, it.id, viewingAs, senderAcct) == it }
+                            check(quoted.size == quotingSnapshot.size) { "A quoted message is no longer available." }
+                            val payload = ChatCompose.payload(latest, liveTarget.id, speakerId, draftSnapshot, cwSnapshot,
+                                effectiveAudience, visibleToSnapshot, liveSpace.kind, replyTo = replyTargetId, attachmentIds = attachmentIds,
+                                accountId = senderAcct, allowEmpty = checklistReadySnapshot,
+                                quote = quoted.takeIf { it.isNotEmpty() }?.let { q -> ChatForward.quote(q, ChatForward.sourceName(latest.channels.find { it.id == q.first().channelId }, liveSpace.id), quotePartSnapshot) })
+                            val payloadAuthors = payload.getJSONArray("authors").let { a -> List(a.length()) { a.getString(it) } }
+                            val sendCheck = ChatManage.canSendNow(latest, liveTarget.id, senderAcct, payloadAuthors,
+                                quotedIds = quoted.map { it.id }, viewingAs = viewingAs)
+                            check(sendCheck.ok) { sendCheck.reason ?: "This chat is no longer available." }
+                            val alsoOp = if (sendAlso && parentChannel != null && parentMsg != null) {
+                                val liveParent = latest.channels.find { it.id == parentChannel.id }
+                                    ?: throw IllegalStateException("Parent chat is no longer available.")
+                                val p = ChatCompose.payload(latest, liveParent.id, speakerId, draftSnapshot, cwSnapshot,
+                                    effectiveAudience, visibleToSnapshot, liveSpace.kind, replyTo = parentMsg.id, attachmentIds = attachmentIds, accountId = senderAcct)
+                                val alsoAuthors = p.getJSONArray("authors").let { a -> List(a.length()) { a.getString(it) } }
+                                val alsoCheck = ChatManage.canSendNow(latest, liveParent.id, senderAcct, alsoAuthors, viewingAs = viewingAs)
+                                check(alsoCheck.ok) { alsoCheck.reason ?: "Parent chat is no longer available." }
+                                ChatManage.QueuedOp("message.send", chorus.newId(), p.put("channel_id", liveParent.id), scope)
+                            } else null
+                            if (handoverSnapshot) payload.put("handover", Handover.sendDef(handoverNextSnapshot, checklistSnapshot))
+                            if (pollOnSnapshot && liveGates.poll) payload.put("poll", Polls.draft(pollOptionsSnapshot, pollMultipleSnapshot).getOrThrow())
+                            val ops = buildList {
+                                stagedFiles.forEachIndexed { index, staged -> add(stagedAttachmentOp(staged, attachmentIds[index], scope)) }
+                                add(ChatManage.QueuedOp("message.send", chorus.newId(), payload, scope))
+                                alsoOp?.let(::add)
+                            }
+                            ops to Unit
                         }
+                        history.sent(); jumpTo = null; followNext = true
                         alsoSend = false
                         handoverNext = false; checklist = emptyList(); checklistOpen = false
                         pollOn = false; pollMultiple = false
@@ -2526,6 +2536,13 @@ internal suspend fun stageAttachment(chorus: Chorus, ctx: android.content.Contex
     return StagedAttachment(a, staged.hash, staged.mime, staged.size, thumb?.hash)
 }
 
+internal fun stagedAttachmentOp(staged: StagedAttachment, id: String, scope: String, opKind: String = "attachment.create"): ChatManage.QueuedOp {
+    val payload = JSONObject().put("blob_hash", staged.hash).put("filename", staged.source.name).put("mime", staged.mime)
+        .put("size", staged.size).put("alt_text", staged.source.alt.trim()).put("is_spoiler", staged.source.spoiler)
+    if (staged.thumbHash != null) payload.put("thumb_blob_hash", staged.thumbHash)
+    return ChatManage.QueuedOp(opKind, id, payload, scope)
+}
+
 internal suspend fun createStagedAttachment(
     chorus: Chorus,
     staged: StagedAttachment,
@@ -2535,10 +2552,8 @@ internal suspend fun createStagedAttachment(
     expectedEditorOwner: String? = null,
 ) {
     val account = chorus.device?.accountId ?: throw IllegalStateException("Not signed in.")
-    val payload = JSONObject().put("blob_hash", staged.hash).put("filename", staged.source.name).put("mime", staged.mime)
-        .put("size", staged.size).put("alt_text", staged.source.alt.trim()).put("is_spoiler", staged.source.spoiler)
-    if (staged.thumbHash != null) payload.put("thumb_blob_hash", staged.thumbHash)
-    chorus.create(opKind, id, payload, scope = scope ?: "account:$account", expectedEditorOwner = expectedEditorOwner)
+    val op = stagedAttachmentOp(staged, id, scope ?: "account:$account", opKind)
+    chorus.create(op.kind, op.entityId, op.payload, scope = op.scope, expectedEditorOwner = expectedEditorOwner)
 }
 
 /**
