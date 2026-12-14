@@ -444,7 +444,9 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         // §5.8: whom the alert is for, who fronted and their rules are one decision at the
         // message's time (I3f r2, Astra 4: an offline message crossing a remap's start or end was
         // judged with the kept set of now against the front of then). The policy of now above only
-        // suppresses a chat that is closed now.
+        // suppresses a chat that is closed now. A chat closed at the message's time alerts nobody,
+        // and one open then kept nobody's member rule: neither borrows today's kept list
+        // (I3f r3, Astra r2 3).
         let at = o.time();
         let kept = if at == now {
             kept_now
@@ -452,7 +454,7 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
             let walk = chains.walk(conn, channel_id)?;
             match crate::access::identity::policy_walked(conn, a, channel_id, &walk, at)?.kept {
                 Kept::Members(then) => then,
-                Kept::Open | Kept::Closed => kept_now,
+                Kept::Open | Kept::Closed => continue,
             }
         };
         let front = fronting(conn, a, channel_id, at)?;

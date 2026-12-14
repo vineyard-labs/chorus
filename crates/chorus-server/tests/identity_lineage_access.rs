@@ -848,6 +848,39 @@ fn an_offline_dm_is_judged_at_its_written_time_across_remap_boundaries() {
     }
 }
 
+/// I3f r3 (Astra r2 3): a message written while its chat was closed for us (the only kept member
+/// ended, bounded, no maintainer) and synced after `until_at` queues no member DM, though the chat
+/// is kept to that member again now: the decision at the message's time does not borrow today's
+/// kept list.
+#[test]
+fn a_message_written_inside_a_bounded_ending_queues_no_member_dm_after_it() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let b_self = w.member(&b, "Bravo");
+    let wren = w.member(&a, "Wren");
+    w.pref(&a, &format!("notify_member:{wren}"), json!({"dms": "always"}));
+    let (space, _general) = dm(&mut w, &a, &b);
+    let ch = w.private_channel(&a, &space, "Kept", &[&wren]);
+    let t1 = w.at();
+    let t2 = t1 + 50_000;
+    create_remap(&mut w, &a, t1, Some(t2), json!([remap_entry("end", &[&wren], &[], "ended")]));
+    let written = w.at();
+    let count = |w: &World, m: &String| {
+        w.count(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1
+               AND json_extract(payload, '$.message_id') = ?2",
+            &[&a, &m],
+        )
+    };
+    let inside = w.say_late(&b, &space, &ch, &[&b_self], "written while closed", written, t2 + 10_000);
+    assert_eq!(count(&w, &inside), 0, "closed at its time: no alert, not today's kept member's");
+    // the control: one written after the ending, under the same rule, pings
+    let after = w.say_late(&b, &space, &ch, &[&b_self], "written after", t2 + 11_000, t2 + 12_000);
+    assert_eq!(count(&w, &after), 1, "kept to Wren again: Wren's always rule pings");
+}
+
 /// I3f r2 (Astra 5): "reply as the mentioned member" in an open room is chosen again at delivery,
 /// from the original mention and authors through the same helper as at enqueue: a member replaced
 /// before delivery is replied as by its heir, an ended one by nobody, a reversal gives it back.
