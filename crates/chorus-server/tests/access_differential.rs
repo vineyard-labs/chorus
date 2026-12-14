@@ -387,6 +387,18 @@ enum GenStep {
         dt_ms: i64,
         deliver: bool,
     },
+    Remap {
+        actor: u8,
+        mode: u8,
+        from_idx: u8,
+        to_idx: u8,
+        temporal: u8,
+    },
+    RemapReverse {
+        actor: u8,
+        which: u8,
+        reversed: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -463,6 +475,16 @@ fn step_strategy() -> impl Strategy<Value = GenStep> {
         ).prop_map(|(kind, actor, ch, msg)| GenStep::HostileOp { kind, actor, ch, msg }),
         2 => (prop_oneof![Just(1_000i64), Just(60_000i64), Just(600_000i64)], any::<bool>())
             .prop_map(|(dt_ms, deliver)| GenStep::DeliverAndAdvance { dt_ms, deliver }),
+    ]
+}
+
+fn step_strategy_with_remaps() -> impl Strategy<Value = GenStep> {
+    prop_oneof![
+        8 => step_strategy(),
+        2 => (any::<u8>(), 0u8..=5, any::<u8>(), any::<u8>(), 0u8..=3)
+            .prop_map(|(actor, mode, from_idx, to_idx, temporal)| GenStep::Remap { actor, mode, from_idx, to_idx, temporal }),
+        1 => (any::<u8>(), any::<u8>(), any::<bool>())
+            .prop_map(|(actor, which, reversed)| GenStep::RemapReverse { actor, which, reversed }),
     ]
 }
 
@@ -824,6 +846,11 @@ struct WorldHarness {
     /// A.5 (ii): tracked rows already judged at a `Deliver` (delivered or cancelled), so a later
     /// clock never re-judges a historical delivery against the world as it became.
     decided_notifs: BTreeSet<String>,
+    /// Whether devices in this run state `CAP_IDENT2` (`!init.identity_level`, so generated remaps
+    /// let accounts keep writing while the `identity_level` negative control keeps level-1 devices).
+    ident2_devices: bool,
+    /// Accepted `(owner_acct_idx, remap_id)` pairs created during this run, for `RemapReverse`.
+    remaps: Vec<(usize, String)>,
 }
 
 type BuiltOp = (usize, usize, Op, bool, Option<MsgMeta>, Option<(String, String)>);
@@ -959,6 +986,8 @@ impl WorldHarness {
             decided_notifs: BTreeSet::new(),
             rung: BTreeSet::new(),
             wants_touched: BTreeSet::new(),
+            ident2_devices: !init.identity_level,
+            remaps: Vec::new(),
         };
         w.bootstrap(init);
         w
@@ -1425,13 +1454,21 @@ impl WorldHarness {
         Subject::owner(&self.accounts[idx].id, self.accounts[idx].is_admin)
     }
 
+    fn session(&self, acct: &str, dev: &str, now: i64) -> ingest::Session {
+        let mut s = make_session(acct, dev, now, 0);
+        if self.ident2_devices {
+            s.caps.push(chorus_core::sync::CAP_IDENT2.to_string());
+        }
+        s
+    }
+
     fn device_subject(&self, idx: usize, dev_idx: usize) -> Subject {
         Subject {
             account: self.accounts[idx].id.clone(),
             principal: Principal::Device {
                 device_id: self.accounts[idx].devices[dev_idx].0.clone(),
-                ident_level: 1,
-                caps: Vec::new(),
+                ident_level: if self.ident2_devices { 2 } else { 1 },
+                caps: if self.ident2_devices { vec![chorus_core::sync::CAP_IDENT2.into()] } else { Vec::new() },
             },
             is_admin: self.accounts[idx].is_admin,
         }
@@ -1776,6 +1813,11 @@ impl WorldHarness {
                         if let Some(c) = opt_new_ch {
                             touched_chs.insert(c.0.clone());
                             self.channels.push(c);
+                        }
+                        if matches!(step, GenStep::Remap { .. })
+                            && let Some(rid) = &eid_hint
+                        {
+                            self.remaps.push((actor, rid.clone()));
                         }
                     }
                     if let Some(c) = ch_hint {
@@ -2336,6 +2378,69 @@ impl WorldHarness {
                     }
                 }
             }
+            GenStep::Remap { actor, mode, from_idx, to_idx, temporal } => {
+                // Pick one of the multi-member system accounts (0 = alpha, 2 = charlie).
+                let a = if actor % 2 == 0 { 0 } else { 2 };
+                let members = &self.accounts[a].members;
+                if members.len() < 2 {
+                    return None;
+                }
+                let fi = (*from_idx as usize) % members.len();
+                let mut ti = (*to_idx as usize) % members.len();
+                if ti == fi {
+                    ti = (ti + 1) % members.len();
+                }
+                let from_id = members[fi].clone();
+                let to_id = members[ti].clone();
+                let (mode_str, to_arr) = match mode % 6 {
+                    0 => ("replaced", json!([to_id])),
+                    1 => ("recreated", json!([to_id])),
+                    2 => ("shared", json!([to_id])),
+                    3 => ("dormant", json!([])),
+                    4 => ("unknown", json!([])),
+                    _ => ("ended", json!([])),
+                };
+                // Pick temporal windows that have the same active/inactive state at both synthetic
+                // `self.now` and wall-clock `now_ms()` (REST reads like `messages::one` use wall clock).
+                let real_now = chorus_server::now_ms();
+                let (effective_at, until_at) = match temporal % 4 {
+                    0 => (self.now - 10_000, None),
+                    1 => (self.now - 10_000, Some(real_now + 86_400_000)),
+                    2 => (self.now - 20_000, Some(self.now - 5_000)),
+                    _ => (real_now + 86_400_000, None),
+                };
+                let rid = self.next_id(88);
+                let scope = format!("account:{}", self.accounts[a].id);
+                let mut payload = json!({
+                    "effective_at": effective_at,
+                    "scope": "partial",
+                    "entries": [{
+                        "id": "e1",
+                        "from": [from_id],
+                        "to": to_arr,
+                        "mode": mode_str,
+                        "past": "keep",
+                        "counts": "split",
+                        "handles": "keep",
+                    }],
+                });
+                if let Some(u) = until_at {
+                    payload["until_at"] = json!(u);
+                }
+                let op = self.next_op(a, 0, "remap.create", &scope, Some(&rid), payload);
+                Some((a, 0, op, false, None, None))
+            }
+            GenStep::RemapReverse { actor, which, reversed } => {
+                if self.remaps.is_empty() {
+                    return None;
+                }
+                let (owner, rid) = self.remaps[(*which as usize) % self.remaps.len()].clone();
+                // 80% owner reversing their own remap, 20% foreign actor (must be refused).
+                let a = if actor % 5 == 0 { (owner + 1) % self.accounts.len() } else { owner };
+                let scope = format!("account:{}", self.accounts[a].id);
+                let op = self.next_op(a, 0, "remap.reverse", &scope, Some(&rid), json!({ "reversed": reversed }));
+                Some((a, 0, op, false, None, None))
+            }
             GenStep::DeliverAndAdvance { .. }
             | GenStep::FollowAction { .. }
             | GenStep::PurgeMessage { .. }
@@ -2359,10 +2464,9 @@ impl WorldHarness {
         // §4.2 idempotent acks): the server replays the *original* op's ack and must never apply this
         // payload, so the reference's judgement of the replay does not apply.
         if let Some(prior) = self.reflog.ops.iter().find(|e| e.id == op.id).cloned() {
-            let (ack, accepted) = db_op(&self.env, |conn| {
-                let s = make_session(&acct, &dev_id, now, 0);
-                ingest::accept(conn, &s, op.clone(), now, restore_flag).unwrap()
-            });
+            let s = self.session(&acct, &dev_id, now);
+            let (ack, accepted) =
+                db_op(&self.env, |conn| ingest::accept(conn, &s, op.clone(), now, restore_flag).unwrap());
             if accepted.is_some() {
                 return Err(TestCaseError::fail(format!(
                     "REPLAYED OP APPLIED AGAIN seed={} step={step_idx}: id={} kind={} replayed kind={}",
@@ -2384,8 +2488,8 @@ impl WorldHarness {
 
         // asked of the state the op meets, so before it is stored
         let before = self.below_level_answers(&w, &subj, &op, mode);
+        let s = self.session(&acct, &dev_id, now);
         let (ack, accepted) = db_op(&self.env, |conn| {
-            let s = make_session(&acct, &dev_id, now, 0);
             let (ack, accepted) = ingest::accept(conn, &s, op.clone(), now, restore_flag).unwrap();
             (planted_ack(conn, &op, ack), accepted)
         });
@@ -2420,10 +2524,15 @@ impl WorldHarness {
         }
         let mut raised = w.clone();
         raised.accounts.get_mut(acct).expect("the author's account").needs_ident_level = 2;
+        let below_subj = Subject {
+            account: subj.account.clone(),
+            principal: Principal::Device { device_id: device_id.clone(), ident_level: 1, caps: Vec::new() },
+            is_admin: subj.is_admin,
+        };
         asked
             .into_iter()
             .map(|op| {
-                let reference = judge_write(&raised, subj, &op, mode, now);
+                let reference = judge_write(&raised, &below_subj, &op, mode, now);
                 let (below, at_level) = db_op(&self.env, |conn| {
                     let ask = |caps: &[&str]| {
                         with_savepoint(conn, "below_level_sp", || {
@@ -2578,7 +2687,7 @@ ref={ref_ans:#?}",
                     let srv_one = messages::one(conn, &owner_p, mid).unwrap().is_some()
                         || (plant() == Plant::PreJoinAsideShown && planted_pre_join_aside(&w, acct, mid));
                     let srv_tok_one = messages::one(conn, &tok_p, mid).unwrap().is_some();
-                    let mut cv = CurrentView::new(conn, &owner_p).unwrap();
+                    let mut cv = CurrentView::new_at(conn, &owner_p, self.now).unwrap();
                     let srv_cv = cv.message(mid).unwrap()
                         || (plant() == Plant::ClearedSearchShown && planted_cleared(&w, acct, mid));
 
@@ -2706,9 +2815,9 @@ ref={ref_ans:#?}",
                     let probe =
                         make_op(op_id, op_kind, &meta.scope, entity, now, (counter % 60_000) as u16, 77, payload);
                     let ref_ans = judge_write(&w, &subj, &probe, Mode::Live, now);
+                    let s = self.session(&acct, &dev, now);
                     let srv_ack = db_op(&self.env, |conn| {
                         with_savepoint(conn, "probe_sp", || {
-                            let s = make_session(&acct, &dev, now, 0);
                             planted_ack(conn, &probe, ingest::accept(conn, &s, probe.clone(), now, false).unwrap().0)
                         })
                     });
@@ -2731,9 +2840,9 @@ ref={ref_ans:#?}",
                     json!({"channel_id": cid, "authors": [self.accounts[a_idx].members[0]], "text": "probe", "entities": [], "attachments": []}),
                 );
                 let ref_ans = judge_write(&w, &subj, &probe, Mode::Live, now);
+                let s = self.session(&acct, &dev, now);
                 let srv_ack = db_op(&self.env, |conn| {
                     with_savepoint(conn, "probe_send_sp", || {
-                        let s = make_session(&acct, &dev, now, 0);
                         planted_ack(conn, &probe, ingest::accept(conn, &s, probe.clone(), now, false).unwrap().0)
                     })
                 });
@@ -2928,8 +3037,8 @@ ref={ref_ans:#?}",
                 };
                 let op_h = build(t_h, 0);
                 let op_u = build(t_u, 1);
+                let s = self.session(&acct, &dev, now);
                 let (ack_h, ack_u) = db_op(&self.env, |conn| {
-                    let s = make_session(&acct, &dev, now, 0);
                     let h = with_savepoint(conn, "oracle_h", || {
                         planted_ack(conn, &op_h, ingest::accept(conn, &s, op_h.clone(), now, false).unwrap().0)
                     });
@@ -3067,8 +3176,8 @@ ref={ref_ans:#?}",
                             self.probe_variant(actor, kind, &shape, slot.field, &unknown, 2, step_idx as u64 * 16 + n);
                         let op_h = Op { scope: scope.clone(), ..op_h };
                         let op_u = Op { scope, ..op_u };
+                        let s = self.session(&acct, &dev, now);
                         let (ack_h, ack_u) = db_op(&self.env, |conn| {
-                            let s = make_session(&acct, &dev, now, 0);
                             let h = with_savepoint(conn, "named_h", || {
                                 planted_ack(conn, &op_h, ingest::accept(conn, &s, op_h.clone(), now, false).unwrap().0)
                             });
@@ -4143,7 +4252,7 @@ ref={ref_ans:#?}",
                 }
                 for m in &self.messages {
                     out.push(messages::one(c, &p, &m.id).unwrap().unwrap_or(Value::Null));
-                    let mut cv = CurrentView::new(c, &p).unwrap();
+                    let mut cv = CurrentView::new_at(c, &p, self.now).unwrap();
                     out.push(json!(cv.message(&m.id).unwrap()));
                 }
                 let q = MessageQuery { q: "msg".into(), ..Default::default() };
@@ -5388,5 +5497,265 @@ fn access_differential_matches_reference() {
         && let Err(msg) = drift().assert_no_stale("differential")
     {
         panic!("{msg}");
+    }
+}
+
+/// Deterministic differential regression for I3f: exercises `replaced`, `shared`, `ended`, bounded
+/// remaps, and `remap.reverse` directly through `WorldHarness` across writes, reads, search, and
+/// notifications, verifying zero unlisted drift against `World::from_log`.
+#[test]
+fn reg_i3f_remaps_in_differential_agree_with_reference() {
+    let spec = TestCaseSpec {
+        init: InitConfig {
+            seed: 0x13f_0001,
+            d_is_admin: false,
+            has_guest_c: true,
+            follow_b_to_a: true,
+            open_restore_early: false,
+            build_deep_thread: false,
+            identity_level: false,
+        },
+        steps: vec![
+            // Switch alpha to m1, remap m0 -> m1 (replaced, active unbounded), write & read in DM
+            GenStep::FrontSwitch { actor: 0, member_sel: 1, clear: false },
+            GenStep::Remap { actor: 0, mode: 0, from_idx: 0, to_idx: 1, temporal: 0 },
+            GenStep::SendMessage {
+                actor: 0,
+                dev: 0,
+                ch: 3,
+                vis: MsgVis::All,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: true,
+            },
+            GenStep::SendMessage {
+                actor: 1,
+                dev: 0,
+                ch: 3,
+                vis: MsgVis::All,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: false,
+            },
+            GenStep::SendMessage {
+                actor: 0,
+                dev: 0,
+                ch: 0,
+                vis: MsgVis::MembersGroupOrFirst,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: false,
+            },
+            GenStep::DeliverAndAdvance { dt_ms: 5_000, deliver: true },
+            // Reverse the remap, write & deliver again
+            GenStep::RemapReverse { actor: 0, which: 0, reversed: true },
+            GenStep::SendMessage {
+                actor: 0,
+                dev: 0,
+                ch: 3,
+                vis: MsgVis::All,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: false,
+            },
+            // Bounded active shared remap + expired bounded remap + ended remap
+            GenStep::Remap { actor: 0, mode: 2, from_idx: 0, to_idx: 1, temporal: 1 },
+            GenStep::Remap { actor: 2, mode: 0, from_idx: 0, to_idx: 1, temporal: 2 },
+            GenStep::Remap { actor: 0, mode: 5, from_idx: 0, to_idx: 1, temporal: 0 },
+            GenStep::SendMessage {
+                actor: 1,
+                dev: 0,
+                ch: 3,
+                vis: MsgVis::All,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: false,
+            },
+            GenStep::DeliverAndAdvance { dt_ms: 5_000, deliver: true },
+        ],
+    };
+    let case_num = AtomicU64::new(0);
+    let steps = AtomicU64::new(0);
+    run_case(&spec, &case_num, &steps).expect("I3f remap differential regression failed");
+}
+
+/// I3f r2 (F9): a differential run across a remap's `until_at`. Alpha fronts m0 and writes a
+/// message whose audience is m1; then m1 → m0 (`replaced`) holds for 2.5 s of the run's clock. The
+/// server and the reference are compared on both sides of the bound by the time-exact readers
+/// (`CurrentView::new_at` for every account and message, the write probes, the notification
+/// checks, delivery at the run's clock). The REST reads of the ordinary read matrix judge at the
+/// wall clock, which is past the bound from the start, so they are not run once the bounded remap
+/// exists; the generator keeps its windows on one side of both clocks for that reason. The run
+/// checks that the bound changes the reference's answer, so the crossing is not vacuous.
+#[test]
+fn reg_i3f_a_run_across_until_at_agrees_with_reference_on_both_sides() {
+    let init = InitConfig {
+        seed: 0x13f_0002,
+        d_is_admin: false,
+        has_guest_c: true,
+        follow_b_to_a: true,
+        open_restore_early: false,
+        build_deep_thread: false,
+        identity_level: false,
+    };
+    let run = || -> Result<(), TestCaseError> {
+        let mut h = WorldHarness::new(&init);
+        let steps = [
+            GenStep::FrontSwitch { actor: 0, member_sel: 0, clear: false },
+            GenStep::SendMessage {
+                actor: 0,
+                dev: 0,
+                ch: 0,
+                vis: MsgVis::MembersGroupOrFirst,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: false,
+            },
+            GenStep::SendMessage {
+                actor: 1,
+                dev: 0,
+                ch: 3,
+                vis: MsgVis::All,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: true,
+            },
+        ];
+        let mut audience_msg = None;
+        for (idx, step) in steps.iter().enumerate() {
+            let before = h.messages.len();
+            h.run_step(step, idx)?;
+            if idx == 1 {
+                audience_msg = h.messages.get(before).map(|m| m.id.clone());
+            }
+        }
+        let audience_msg = audience_msg.expect("alpha's message to m1 is accepted");
+        let (m0, m1) = (h.accounts[0].members[0].clone(), h.accounts[0].members[1].clone());
+        let rid = h.next_id(88);
+        let scope = format!("account:{}", h.accounts[0].id);
+        let until = h.now + 2_500;
+        let payload = json!({
+            "effective_at": h.now - 10_000,
+            "until_at": until,
+            "scope": "partial",
+            "entries": [{
+                "id": "e1", "from": [m1], "to": [m0], "mode": "replaced",
+                "past": "keep", "counts": "split", "handles": "keep",
+            }],
+        });
+        let op = h.next_op(0, 0, "remap.create", &scope, Some(&rid), payload);
+        let step_idx = steps.len();
+        assert!(h.submit_op_and_compare(0, 0, op, false, step_idx)?, "the bounded remap is accepted");
+        h.remaps.push((0, rid));
+        let alpha = h.owner_subject(0);
+        let mut seen = Vec::new();
+        for (side, step_idx) in [("before until_at", step_idx + 1), ("after until_at", step_idx + 2)] {
+            if side == "after until_at" {
+                h.now = until + 1_000;
+            }
+            assert_eq!(side == "before until_at", h.now < until);
+            let w = h.world_snapshot();
+            seen.push(can(&w, &alpha, Action::Find, &Object::Message(audience_msg.clone()), h.now).is_allowed());
+            h.check_time_exact_reads(step_idx)?;
+            let all: BTreeSet<String> = h.messages.iter().map(|m| m.id.clone()).collect();
+            let chs: BTreeSet<String> = h.channels.iter().map(|(c, _)| c.clone()).collect();
+            h.check_write_probes(&chs, &all, step_idx)?;
+            let now = h.now;
+            db_op(&h.env, |conn| chorus_server::activity::process_due(conn, now).unwrap());
+            h.check_notifications(step_idx, false)?;
+        }
+        assert_eq!(seen, [true, false], "m1's audience reaches alpha's front (m0) only while m1 → m0 holds");
+        Ok(())
+    };
+    run().expect("I3f crossing-until_at differential failed");
+}
+
+impl WorldHarness {
+    /// The read matrix's time-exact half at the run's clock: every account's `CurrentView`
+    /// (`new_at(self.now)`) on every message against the reference's `Find`, classified as the
+    /// matrix classifies it.
+    fn check_time_exact_reads(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
+        let w = self.world_snapshot();
+        let msgs: Vec<String> = self.messages.iter().map(|m| m.id.clone()).collect();
+        db_op(&self.env, |conn| -> Result<(), TestCaseError> {
+            for a_idx in 0..self.accounts.len() {
+                let acct = &self.accounts[a_idx].id;
+                let subj = self.owner_subject(a_idx);
+                let p = ServerPrincipal::owner(acct);
+                for mid in &msgs {
+                    let ref_find = can(&w, &subj, Action::Find, &Object::Message(mid.clone()), self.now);
+                    let srv = CurrentView::new_at(conn, &p, self.now).unwrap().message(mid).unwrap();
+                    if srv != ref_find.is_allowed() {
+                        handle_drift(
+                            classify_read_drift(&w, acct, mid, srv, ref_find.is_allowed(), true, self.now),
+                            "differential",
+                            &format!("CurrentView::message at {} acct={acct} msg={mid} srv={srv}", self.now),
+                            None,
+                            Some(&ref_find),
+                            self.seed,
+                            step_idx,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Proptest differential check with `Remap` and `RemapReverse` steps mixed into generated logs
+/// (I3f, D-443): verifies `World::from_log` and the server agree across random remap sequences.
+#[test]
+fn access_differential_with_remaps_matches_reference() {
+    let cases = configured_cases().min(12);
+    let seed: u64 = 0x13f_acce_5501;
+    let cfg = PropConfig {
+        cases,
+        rng_algorithm: RngAlgorithm::ChaCha,
+        rng_seed: RngSeed::Fixed(seed),
+        max_shrink_iters: 30,
+        max_shrink_time: 15_000,
+        failure_persistence: None,
+        ..PropConfig::default()
+    };
+    let remap_spec = (
+        (any::<u64>(), any::<bool>(), any::<bool>(), any::<bool>(), Just(false), Just(false)),
+        prop::collection::vec(step_strategy_with_remaps(), 12..=20),
+    )
+        .prop_map(
+            |((seed, d_is_admin, has_guest_c, follow_b_to_a, open_restore_early, build_deep_thread), steps)| {
+                TestCaseSpec {
+                    init: InitConfig {
+                        seed,
+                        d_is_admin,
+                        has_guest_c,
+                        follow_b_to_a,
+                        open_restore_early,
+                        build_deep_thread,
+                        identity_level: false,
+                    },
+                    steps,
+                }
+            },
+        );
+    let case_num = AtomicU64::new(0);
+    let steps = AtomicU64::new(0);
+    let mut runner = TestRunner::new(cfg);
+    if let Err(e) = runner.run(&remap_spec, |spec| run_case(&spec, &case_num, &steps)) {
+        panic!("access_differential_with_remaps failed: {e}");
     }
 }

@@ -2052,14 +2052,9 @@ fn g7_identity_write(
     let chats = w.chats_for(author);
     let policy = id_access::server_chat_policy(cfg, res.counted.value(), &chats, &cid);
 
-    let allowed = if eff.attribution.is_empty() {
-        policy.speakers.allows(None)
-    } else {
-        eff.attribution.iter().all(|unit| match unit.as_slice() {
-            [] => policy.speakers.allows(None),
-            speakers => speakers.iter().all(|sp| policy.speakers.allows(Some(sp))),
-        })
-    };
+    // §4.11: stored speakers read through the author's lineage at the policy's `now`, by the one
+    // core rule the server's `speaker_denial` asks too
+    let allowed = policy.speakers.allows_recorded(&cfg.lineage, &eff.attribution, now);
     if !allowed {
         return record_write_fail(trace, Gate::G7Identity, "speakers_policy", "forbidden", text.into());
     }
@@ -2655,19 +2650,33 @@ fn check_account_entity_refs(w: &World, author: &str, op: &Op) -> Option<String>
                 return Some("that relationship type belongs to another account".into());
             }
         }
-        // IDENTITY §3.2 (I3a): every member a remap names is the author's own (the server's
-        // `remap::refusal`, its first rule; its companions, full scope and second create need the
-        // op log and stay server-side until the reference models remaps, I3f)
+        // IDENTITY §3.2 (I3a/I3f): every check `remap::refusal` runs beyond `op::validate_new`:
+        // own members, own companion ops, immutable create id, and full-scope live-member coverage.
         "remap.create" => {
             let Ok(r) = serde_json::from_value::<crate::identity::lineage::Remap>(op.payload.clone()) else {
                 return None;
             };
-            let named = r.entries.iter().flat_map(|e| e.from.iter().chain(e.to.iter())).chain(r.root.iter());
-            if named
-                .chain(r.maintainer.iter())
-                .any(|m| w.members.get(m.as_str()).is_some_and(|x| x.account_id != author))
-            {
+            let mut named: Vec<&str> =
+                r.entries.iter().flat_map(|e| e.from.iter().chain(e.to.iter())).map(String::as_str).collect();
+            named.extend(r.root.as_deref());
+            named.extend(r.maintainer.as_deref());
+            if named.iter().any(|m| w.members.get(*m).is_some_and(|x| x.account_id != author)) {
                 return Some(crate::identity::lineage::FOREIGN_MEMBER.into());
+            }
+            if r.companion_ids.iter().any(|id| {
+                w.seen_ops.get(id.as_str()).and_then(|o| o.account_id.as_deref()).is_some_and(|a| a != author)
+            }) {
+                return Some("This remap names a change of another account.".into());
+            }
+            if op.entity().is_some_and(|id| w.remaps.contains(id)) {
+                return Some("that remap already exists".into());
+            }
+            if r.scope == crate::identity::lineage::RemapScope::Full
+                && w.members
+                    .values()
+                    .any(|m| m.account_id == author && !m.deleted && !m.archived && !named.contains(&m.id.as_str()))
+            {
+                return Some(crate::identity::lineage::FULL_NAMES_EVERY_MEMBER.into());
             }
         }
         "message.send" | "message.edit" | "message.forward" | "post.create" | "post.edit" => {

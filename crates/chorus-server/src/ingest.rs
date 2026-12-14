@@ -379,7 +379,7 @@ fn judge(
         ));
     }
     // channel permissions, read-only, speaker policy, and early-edit holds (perms.rs, D-047, D-271)
-    if !preserved && let Some(denial) = crate::perms::write_decision(conn, &author, &o)? {
+    if !preserved && let Some(denial) = crate::perms::write_decision_at(conn, &author, &o, now)? {
         return Ok((denial_ack(&o, denial), None));
     }
     // ACCESS.md §2.2: a restore replay asks only G5's same-space and reference checks (the

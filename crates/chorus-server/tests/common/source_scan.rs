@@ -135,6 +135,81 @@ pub fn lex(text: &str) -> Lexed {
     Lexed { chars, code, strings }
 }
 
+/// Whether the token at `at` is a path segment, a field or a method (`x::name`, `x.name`), not a use
+/// of an imported name.
+pub fn preceded_by_path(code: &[char], at: usize) -> bool {
+    let mut k = at;
+    while k > 0 && code[k - 1].is_whitespace() {
+        k -= 1;
+    }
+    k > 0 && (code[k - 1] == '.' || (code[k - 1] == ':' && k > 1 && code[k - 2] == ':'))
+}
+
+/// A use tree with whitespace dropped except around `as`.
+pub fn tidy(tree: &str) -> String {
+    let words: Vec<&str> = tree.split_whitespace().collect();
+    let mut s = words.join(" ");
+    for p in ["::", "{", "}", ","] {
+        s = s.replace(&format!(" {p}"), p).replace(&format!("{p} "), p);
+    }
+    s
+}
+
+/// Every leaf of a use tree as `(full path, local name)`.
+pub fn expand_use(tree: &str, prefix: &str, out: &mut Vec<(String, String)>) {
+    let tree = tree.trim();
+    if tree.is_empty() {
+        return;
+    }
+    if let Some(open) = tree.find('{') {
+        let head = &tree[..open];
+        let inner = &tree[open + 1..tree.rfind('}').unwrap_or(tree.len())];
+        let mut depth = 0usize;
+        let mut from = 0;
+        for (k, c) in inner.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    expand_use(&inner[from..k], &format!("{prefix}{head}"), out);
+                    from = k + 1;
+                }
+                _ => {}
+            }
+        }
+        expand_use(&inner[from..], &format!("{prefix}{head}"), out);
+        return;
+    }
+    let (path, alias) = match tree.split_once(" as ") {
+        Some((p, a)) => (p, Some(a.to_owned())),
+        None => (tree, None),
+    };
+    let mut full = format!("{prefix}{path}");
+    if let Some(stripped) = full.strip_suffix("::self") {
+        full = stripped.to_owned();
+    }
+    let alias = alias.unwrap_or_else(|| full.rsplit("::").next().unwrap_or_default().to_owned());
+    out.push((full, alias));
+}
+
+/// One `use` item: `(start, end, leaves)`, its leaves `(full path, local name)`.
+pub type UseItem = (usize, usize, Vec<(String, String)>);
+
+/// Every `use` item in `code`, its leaves as [`expand_use`] gives them (grouped and renamed imports
+/// included).
+pub fn use_items(code: &[char]) -> Vec<UseItem> {
+    let mut out = Vec::new();
+    for at in keyword_at(code, "use") {
+        let end = (at..code.len()).find(|&k| code[k] == ';').unwrap_or(code.len());
+        let tree: String = code[at + 3..end].iter().collect();
+        let mut leaves = Vec::new();
+        expand_use(&tidy(&tree), "", &mut leaves);
+        let leaves = leaves.into_iter().map(|(p, a)| (p.trim_start_matches("::").to_owned(), a)).collect();
+        out.push((at, end, leaves));
+    }
+    out
+}
+
 /// The index just past the `}` matching the `{` at `open` (or the end of the file).
 pub fn block_end(code: &[char], open: usize) -> usize {
     let mut depth = 0usize;

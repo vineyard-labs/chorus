@@ -287,41 +287,83 @@ fn member_id(conn: &Connection, account: &str, who: &str) -> Result<String, Data
     }
 }
 
-/// Who speaks by default: the primary fronter, else the first fronting member, else the one
-/// member of a person account. A configured account (D-080) uses the authorship pool of the
-/// channel's selected front instead of the legacy Body tables.
-fn default_author(conn: &Connection, account: &str, channel: &str) -> Result<String, DataError> {
+/// Who speaks by default (D-074, D-103, API.md): the channel's speaker setting through core's one
+/// rule (`access::identity::default_speaker`, lineage read at `now`): a person account's own
+/// member; else the sticky member (the first chosen one in `members` mode), `latch`'s latest
+/// authors here, or nobody for `off`; else the primary fronter, else the first member fronting.
+/// A configured account (D-080) offers the authorship pool of the channel's selected front instead
+/// of the legacy Body tables. An unconfigured account nobody fronts for, with one live member,
+/// speaks as that member.
+fn default_authors(conn: &Connection, account: &str, channel: &str, now: i64) -> Result<Vec<String>, DataError> {
+    use chorus_core::speaker::{Fronter, SpeakerContext};
     let current = crate::fronts::current(conn, account)?;
     let configured = current.is_some();
-    let fronting: Option<String> = if let Some(current) = current {
+    let mut c = SpeakerContext::default();
+    if let Some(current) = current {
         let front = crate::fronts::channel_front(conn, account, channel)?;
         let pool = match current.resolved.get(&front).filter(|f| !f.deleted) {
             Some(f) => crate::fronts::owned_presence(conn, account, &f.authorship)?,
             None => Vec::new(),
         };
-        let members: Vec<_> = pool.iter().filter(|p| p.subject_type == SubjectType::Member).collect();
-        members.iter().find(|p| p.is_primary).or(members.first()).map(|p| p.subject_id.clone())
+        c.eligible_fronting = Some(
+            pool.iter()
+                .filter(|p| p.subject_type == SubjectType::Member)
+                .map(|p| Fronter {
+                    member_id: p.subject_id.clone(),
+                    is_primary: p.is_primary,
+                    level: p.layer_id.clone(),
+                })
+                .collect(),
+        );
     } else {
-        conn.query_row(
-            "SELECT subject_id FROM front_interval WHERE account_id=?1 AND subject_type='member' AND end_at IS NULL
-               AND level='front' ORDER BY is_primary DESC, position LIMIT 1",
-            [account],
-            |r| r.get(0),
-        )
-        .optional()?
-    };
-    if let Some(m) = fronting {
-        return Ok(m);
+        c.fronting = conn
+            .prepare_cached(
+                "SELECT subject_id, is_primary FROM front_interval WHERE account_id=?1 AND subject_type='member'
+                   AND end_at IS NULL AND level='front' ORDER BY is_primary DESC, position",
+            )?
+            .query_map([account], |r| {
+                Ok(Fronter { member_id: r.get(0)?, is_primary: r.get(1)?, level: "front".into() })
+            })?
+            .collect::<Result<_, _>>()?;
     }
-    let own: Vec<String> = conn
-        .prepare(
-            "SELECT id FROM member WHERE account_id=?1 AND deleted_at IS NULL AND archived_at IS NULL
-            AND (?2 = 0 OR (is_self AND EXISTS (SELECT 1 FROM account WHERE id=?1 AND kind='person')))",
-        )?
-        .query_map(params![account, configured], |r| r.get(0))?
+    c.members = conn
+        .prepare_cached("SELECT id FROM member WHERE account_id=?1 AND deleted_at IS NULL ORDER BY id")?
+        .query_map([account], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
+    c.self_member = conn
+        .prepare_cached(
+            "SELECT m.id FROM member m JOIN account a ON a.id = m.account_id AND a.kind = 'person'
+             WHERE m.account_id=?1 AND m.is_self AND m.deleted_at IS NULL ORDER BY m.id LIMIT 1",
+        )?
+        .query_row([account], |r| r.get(0))
+        .optional()?;
+    c.last_authors = conn
+        .prepare_cached(
+            "SELECT member_id FROM message_author WHERE message_id = (
+                SELECT id FROM message WHERE channel_id=?1 AND account_id=?2 AND deleted_at IS NULL
+                ORDER BY occurred_at DESC, id DESC LIMIT 1)
+             ORDER BY position",
+        )?
+        .query_map(params![channel, account], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let fallback = match crate::access::identity::default_speaker(conn, account, channel, c, now)? {
+        Some(chosen) if !chosen.is_empty() => return Ok(chosen),
+        Some(_) => !configured,
+        // `off` names nobody (D-074)
+        None => false,
+    };
+    // an unconfigured account nobody fronts for, with exactly one live member, speaks as it
+    let own: Vec<String> = if fallback {
+        conn.prepare_cached(
+            "SELECT id FROM member WHERE account_id=?1 AND deleted_at IS NULL AND archived_at IS NULL LIMIT 2",
+        )?
+        .query_map([account], |r| r.get(0))?
+        .collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
     match own.as_slice() {
-        [one] => Ok(one.clone()),
+        [one] => Ok(vec![one.clone()]),
         _ => Err(DataError::Bad("nobody is fronting; say who writes it with authors".into())),
     }
 }
@@ -362,7 +404,9 @@ pub fn send(
     // D-098: a chat kept to members none of whom front is not there for this reader. Saying why
     // (400, "kept to some of your members") would name it, and a send-as a listed member used to
     // write into it: both are a 404 with nothing written.
-    if !kept_chat_visible(conn, p, channel)? {
+    // one view at the send's own `now` judges the chat and the message it replies to (I3f r2 F8)
+    let mut view = crate::access::read::CurrentView::new_at(conn, p, now)?;
+    if !view.kept_chat_visible(channel)? {
         return Ok(None);
     }
     let (text, entities) = match input.format.as_deref().unwrap_or("markup") {
@@ -385,11 +429,15 @@ pub fn send(
         Some(list) if !list.is_empty() => {
             list.iter().map(|a| member_id(conn, &p.account_id, a)).collect::<Result<Vec<_>, _>>()?
         }
-        _ => vec![default_author(conn, &p.account_id, channel)?],
+        _ => default_authors(conn, &p.account_id, channel, now)?,
     };
     let mut payload = json!({"channel_id": channel, "authors": authors, "text": text, "entities": entities});
     if let Some(r) = &input.reply_to {
-        if one(conn, p, r)?.is_none() {
+        let seen = match one_in_view(conn, p, r)? {
+            Some(m) => view.kept_chat_visible(m["channel_id"].as_str().unwrap_or_default())?,
+            None => false,
+        };
+        if !seen {
             return Err(DataError::Bad("reply_to isn't a message you can see".into()));
         }
         payload["reply_to"] = json!(r);
@@ -433,6 +481,10 @@ mod tests {
         .unwrap();
         o.seq = Some(crate::oplog::insert(conn, &o, false, false).unwrap());
         crate::fronts::after_op(conn, &o).unwrap();
+    }
+
+    fn default_author(conn: &Connection, account: &str, channel: &str) -> Result<String, DataError> {
+        default_authors(conn, account, channel, T as i64).map(|mut v| v.remove(0))
     }
 
     #[test]

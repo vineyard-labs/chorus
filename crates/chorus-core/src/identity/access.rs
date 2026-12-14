@@ -15,6 +15,7 @@ use crate::map::{Map as BTreeMap, Set as BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::expand::{Counted, Entry, Pool, Walk, reach};
+use super::lineage::{self, Reading};
 use super::{Config, Effect, Reason};
 
 /// D-442: threads nest at most this many levels under a root channel (root = depth 0, threads at
@@ -199,6 +200,50 @@ impl Speakers {
             _ => false,
         }
     }
+
+    /// THE rule for a write's stored attribution (D-098, D-264, IDENTITY §4.4, §4.11; I3f r2): may
+    /// these recorded speakers stand here at `at`? `units` is the write's attribution (one list
+    /// per segment; empty, or an empty unit, is unattributed). Each recorded id is also read
+    /// through `lineage` (`Current` at `at`): ops are stored unchanged, so an edit of a message
+    /// recorded as Wren, a reaction removed as Wren, or a send from a device that had not seen
+    /// Wren → Ember is Ember's.
+    ///
+    /// - A speaker list (`Members`) admits a recorded id that is itself a speaker (a live choice,
+    ///   never mapped a second time: after a swap A ↔ B the chat kept to A is B's, and B is
+    ///   chosen) or whose heirs are all speakers (an older record of A). An `ended` id has no heirs
+    ///   and stays refused.
+    /// - An exclusion (`Except`) is hard on every effective author: the recorded id and each of
+    ///   its heirs. An exclusion of Wren moved to Ember, so an offline send as Wren is refused.
+    ///
+    /// This grants no privilege: the account could already write as the heir.
+    pub fn allows_recorded(&self, lineage: &lineage::Lineage, units: &[Vec<String>], at: i64) -> bool {
+        let one = |member: &str| -> bool {
+            match self {
+                Self::Open => true,
+                Self::Closed => false,
+                Self::Members(_) => {
+                    self.allows(Some(member)) || {
+                        let heirs = lineage::resolve(lineage, member, 0, at, Reading::Current).ids;
+                        !heirs.is_empty() && heirs.iter().all(|h| self.allows(Some(h)))
+                    }
+                }
+                Self::Except(_) => {
+                    self.allows(Some(member))
+                        && lineage::resolve(lineage, member, 0, at, Reading::Current)
+                            .ids
+                            .iter()
+                            .all(|h| self.allows(Some(h)))
+                }
+            }
+        };
+        if units.is_empty() {
+            return self.allows(None);
+        }
+        units.iter().all(|unit| match unit.as_slice() {
+            [] => self.allows(None),
+            speakers => speakers.iter().all(|s| one(s)),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,9 +311,9 @@ impl Answer {
 }
 
 /// §5.7: `chat_exclude:<channel>` for this channel and, for a thread, its parent channel's, the
-/// outermost first ("the parent channel's together with its own"). Ids are used as stored; their
-/// lineage reading (§5.7, Current) needs the moment stage 4's signature does not carry yet and
-/// lands with I3. Entries naming members that are not ours are ignored, as today.
+/// outermost first ("the parent channel's together with its own"), read through lineage
+/// (`Current` at `c.at`, §4.4/§5.7). Entries naming members that are not ours are ignored, and an
+/// `ended` member's exclusion drops.
 pub fn exclusions(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> Vec<String> {
     // Only `chat_exclude` entries start the list (the closure below adds to it, never seeds it):
     // with none, there is nothing to find on the chain, so it is not walked (a thread at depth n
@@ -301,8 +346,13 @@ pub fn exclusions(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> Ve
     let mut out: Vec<String> = Vec::new();
     for ch in chain.iter().rev() {
         for id in cfg.prefs.chat_exclude.get(ch).into_iter().flatten() {
-            if cfg.members.contains_key(id.as_str()) && !out.contains(id) {
-                out.push(id.clone());
+            if !cfg.members.contains_key(id.as_str()) {
+                continue;
+            }
+            for heir in lineage::resolve(&cfg.lineage, id, 0, c.at, Reading::Current).ids {
+                if !out.contains(&heir) {
+                    out.push(heir);
+                }
             }
         }
     }
@@ -408,25 +458,18 @@ fn chat_at(
     let malformed = chat.listed.is_err();
     let indeterminate = malformed && !membership.ignores_malformed(chat.space);
     let listed: &[String] = chat.listed.as_ref().map(Vec::as_slice).unwrap_or(&[]);
-    // Only our own members can be listed on our side (today's `listed_in` joins `member`).
-    let own: Vec<&String> = listed.iter().filter(|id| cfg.members.contains_key(id.as_str())).collect();
-    let seeds: Pool = own
-        .iter()
-        .map(|m| Entry {
-            member: (*m).clone(),
-            layers: Vec::new(),
-            primary: false,
-            why: vec![Reason::Listed { chat: chat.id.clone(), member: (*m).clone() }],
-        })
-        .collect();
+    let own = own_listed(cfg, listed);
+    let (seeds, listed_why) = listed_seeds(cfg, c, &chat.id, &own);
     let limits = matches!(chat.space, SpaceKind::Internal | SpaceKind::Dm) && !malformed;
-    let see = c.edges.get(&Effect::See).map(Vec::as_slice).unwrap_or(&[]);
     let act = c.edges.get(&Effect::Act).map(Vec::as_slice).unwrap_or(&[]);
-    let kept_pool: Pool = if limits { reach(&seeds, Effect::See, see, Walk::Against) } else { Vec::new() };
+    let kept_pool: Pool = if limits { kept_pool(c, &seeds) } else { Vec::new() };
     let kept: Vec<String> = kept_pool.iter().map(|e| e.member.clone()).collect();
-    // A D-098 limit comes from our listed members. Reachability and exclusions may reduce the
+    // §4.5: all our listed members ended with no maintainer -> hidden and closed for us.
+    let closed_for_us = limits && !own.is_empty() && kept.is_empty();
+    // A D-098 limit comes from our listed members. Lineage ending or exclusions may empty the
     // resulting speaker set without making the chat open.
-    let speaker_limited = limits && chat.space == SpaceKind::Dm && !seeds.is_empty();
+    let speaker_limited =
+        limits && chat.space == SpaceKind::Dm && keeps(chat.space, chat.kind, listed, !own.is_empty());
     let mut speakers: Vec<String> = if speaker_limited {
         reach(&seeds, Effect::Act, act, Walk::Against).into_iter().map(|e| e.member).collect()
     } else {
@@ -451,10 +494,10 @@ fn chat_at(
     if !internal {
         speakers.retain(|m| !excluded.contains(m));
     }
-    // The reasons of the answer: each listed member (only where the list limits), then every edge
-    // that put an inferred member there, once, then the rule that decided visibility (§1.5).
-    let mut why: Vec<Reason> =
-        if limits { seeds.iter().flat_map(|e| e.why.iter().cloned()).collect() } else { Vec::new() };
+    // The reasons of the answer: each listed member (only where the list limits) plus any lineage
+    // steps, then every edge that put an inferred member there, once, then the rule that decided
+    // visibility (§1.5).
+    let mut why: Vec<Reason> = if limits { listed_why } else { Vec::new() };
     for reason in kept_pool.iter().flat_map(|e| e.why.iter()) {
         if matches!(reason, Reason::Edge { .. }) && !why.contains(reason) {
             why.push(reason.clone());
@@ -474,11 +517,15 @@ fn chat_at(
         // UI11b: malformed membership is never an unrestricted list.
         decision.push(Reason::Default { rule: "malformed" });
         false
+    } else if closed_for_us {
+        // §4.5: our listed members all ended with no maintainer: hidden even when hide_private is
+        // off or Read as is set, and nobody in our system may speak.
+        decision.push(Reason::Default { rule: "no_longer_present" });
+        false
     } else {
         match chat.space {
             SpaceKind::Internal => {
-                let private = chat.kind == ChannelKind::MemberDm || !listed.is_empty();
-                if !private {
+                if !keeps(chat.space, chat.kind, listed, !own.is_empty()) {
                     decision.push(Reason::Default { rule: "not_limited" });
                     true
                 } else if !cfg.prefs.hide_private {
@@ -512,7 +559,7 @@ fn chat_at(
     };
     why.extend(decision);
     Answer {
-        access: ChatAccess { visible, kept, speakers, closed_for_us: false, why },
+        access: ChatAccess { visible, kept, speakers, closed_for_us, why },
         determined: !indeterminate,
         malformed,
         excluded,
@@ -602,18 +649,100 @@ pub fn side(cfg: &Config, c: &Counted, speakers: &[String]) -> BTreeSet<String> 
     out
 }
 
+/// Our own members among a chat's `listed` ids (today's `listed_in` joins `member`): archived and
+/// deleted ones included, others' never.
+fn own_listed<'a>(cfg: &Config, listed: &'a [String]) -> Vec<&'a String> {
+    listed.iter().filter(|id| cfg.members.contains_key(id.as_str())).collect()
+}
+
+/// D-097/D-098: whether a chat's well-formed `listed` keeps it to some of our members. In our own
+/// space a member DM or any list does; in a DM space a list naming one of ours (`own`) does; in a
+/// shared space `member_ids` has no such effect (D-155). The one rule [`chat_at`] and
+/// [`kept_open`] both read.
+fn keeps(space: SpaceKind, kind: ChannelKind, listed: &[String], own: bool) -> bool {
+    match space {
+        SpaceKind::Internal => kind == ChannelKind::MemberDm || !listed.is_empty(),
+        SpaceKind::Dm => own,
+        SpaceKind::Shared | SpaceKind::Other => false,
+    }
+}
+
+/// Whether [`keeps`] could hold for some account: `false` means the chat is open to every reader
+/// whoever its listed members are, so a caller need not resolve anyone to answer [`kept_open`].
+pub fn may_keep(space: SpaceKind, kind: ChannelKind, listed: &[String]) -> bool {
+    keeps(space, kind, listed, !listed.is_empty())
+}
+
+/// The kept set's seeds: our listed members `own` read through lineage (`Current` at `c.at`,
+/// §4.4), each once, with the reasons (the listing, then the lineage steps).
+fn listed_seeds(cfg: &Config, c: &Counted, chat: &str, own: &[&String]) -> (Pool, Vec<Reason>) {
+    let mut seeds: Pool = Vec::new();
+    let mut seen_seeds: BTreeSet<String> = BTreeSet::new();
+    let mut listed_why: Vec<Reason> = Vec::new();
+    for m in own {
+        let listed_reason = Reason::Listed { chat: chat.to_string(), member: (*m).clone() };
+        listed_why.push(listed_reason.clone());
+        let (paths, step_why) = lineage::paths_and_why(&cfg.lineage, m, 0, c.at, Reading::Current);
+        for reason in step_why {
+            if !listed_why.contains(&reason) {
+                listed_why.push(reason);
+            }
+        }
+        for (heir, steps) in paths {
+            if seen_seeds.insert(heir.clone()) {
+                let mut why = vec![listed_reason.clone()];
+                why.extend(steps);
+                seeds.push(Entry { member: heir, layers: Vec::new(), primary: false, why });
+            }
+        }
+    }
+    (seeds, listed_why)
+}
+
+/// §4.4/§5.7: the kept set from its seeds, everyone reaching them through `Effect::See`.
+fn kept_pool(c: &Counted, seeds: &Pool) -> Pool {
+    let see = c.edges.get(&Effect::See).map(Vec::as_slice).unwrap_or(&[]);
+    reach(seeds, Effect::See, see, Walk::Against)
+}
+
+/// D-097/D-098, THE kept-chat predicate for a reader that brings its own front (D-443): open when
+/// the chat keeps nothing ([`keeps`]), otherwise while `front` holds one of its kept set, which is
+/// [`chat_at`]'s own (lineage, then `see`). Unlike [`chat`] it reads no `hide_private` and no "Read
+/// as": search and the REST readers always use the recorded current front. `listed` is one hop's
+/// well-formed `member_ids`; the caller handles a malformed list and the thread chain.
+pub fn kept_open(
+    cfg: &Config,
+    c: &Counted,
+    chat: &str,
+    space: SpaceKind,
+    kind: ChannelKind,
+    listed: &[String],
+    front: impl Fn(&str) -> bool,
+) -> bool {
+    let own = own_listed(cfg, listed);
+    if !keeps(space, kind, listed, !own.is_empty()) {
+        return true;
+    }
+    let (seeds, _) = listed_seeds(cfg, c, chat, &own);
+    kept_pool(c, &seeds).iter().any(|e| front(&e.member))
+}
+
 /// §1.3 stage 4 / D-265: who a message's `members` audience reaches. No `members` audience is
-/// `Any`; a list is read through lineage (ids as stored for now: their Current reading needs the
-/// moment stage 4 does not carry, as for exclusions) and then everyone reaching a listed member
-/// through `see_messages` edges, the listed members first in their own order. `see` and `present`
-/// never widen an audience (`see_messages` is the one widening path, §1.4).
+/// `Any`; a list is read through lineage (`Current` at `c.at`, §4.4) and then everyone reaching a
+/// listed member through `see_messages` edges, the listed members first in their own order. `see`
+/// and `present` never widen an audience (`see_messages` is the one widening path, §1.4). If every
+/// listed member has ended, the result is `Readers::Only([])` (never `Readers::Any`).
 pub fn audience(cfg: &Config, c: &Counted, listed: Option<&[String]>) -> Readers {
     let Some(listed) = listed else { return Readers::Any };
-    let seeds: Pool = listed
-        .iter()
-        .filter(|id| cfg.members.contains_key(id.as_str()))
-        .map(|m| Entry { member: m.clone(), layers: Vec::new(), primary: false, why: Vec::new() })
-        .collect();
+    let mut seen = BTreeSet::new();
+    let mut seeds: Pool = Vec::new();
+    for id in listed.iter().filter(|id| cfg.members.contains_key(id.as_str())) {
+        for heir in lineage::resolve(&cfg.lineage, id, 0, c.at, Reading::Current).ids {
+            if seen.insert(heir.clone()) {
+                seeds.push(Entry { member: heir, layers: Vec::new(), primary: false, why: Vec::new() });
+            }
+        }
+    }
     let edges = c.edges.get(&Effect::SeeMessages).map(Vec::as_slice).unwrap_or(&[]);
     Readers::Only(reach(&seeds, Effect::SeeMessages, edges, Walk::Against).into_iter().map(|e| e.member).collect())
 }
@@ -625,4 +754,59 @@ pub fn profile_posts(cfg: &Config, c: &Counted, member: &str) -> Vec<String> {
     let edges = c.edges.get(&Effect::Posts).map(Vec::as_slice).unwrap_or(&[]);
     let _ = cfg;
     reach(&seeds, Effect::Posts, edges, Walk::With).into_iter().map(|e| e.member).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::lineage::{Lineage, Remap, RemapEntry, RemapMode};
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// I3f r2: a recorded speaker reads through lineage (`Current`), a live choice is not mapped
+    /// twice, an ended one stays refused, and an exclusion is hard on every effective author.
+    #[test]
+    fn recorded_speakers_read_through_lineage_once() {
+        let entry = |id: &str, from: &[&str], to: &[&str], mode: RemapMode| RemapEntry {
+            id: id.into(),
+            from: ids(from),
+            to: ids(to),
+            mode,
+            ..Default::default()
+        };
+        let l = Lineage {
+            remaps: vec![Remap {
+                id: "r".into(),
+                effective_at: 100,
+                entries: vec![
+                    entry("e1", &["wren"], &["ember"], RemapMode::Replaced),
+                    entry("e2", &["gone"], &[], RemapMode::Ended),
+                    entry("e3", &["a"], &["b"], RemapMode::Replaced),
+                    entry("e4", &["b"], &["a"], RemapMode::Replaced),
+                ],
+                ..Default::default()
+            }],
+        };
+        let one = |m: &str| vec![ids(&[m])];
+        let kept = Speakers::Members(NonEmptyMembers::from_ids(ids(&["ember", "b"])).unwrap());
+        assert!(kept.allows_recorded(&l, &one("wren"), 150), "an old record of wren is ember's");
+        assert!(!kept.allows_recorded(&l, &one("wren"), 50), "before the remap wren is wren");
+        assert!(kept.allows_recorded(&l, &one("ember"), 150));
+        assert!(kept.allows_recorded(&l, &one("b"), 150), "the live choice after a swap stands");
+        assert!(kept.allows_recorded(&l, &one("a"), 150), "an old record of a reads as b");
+        assert!(!kept.allows_recorded(&l, &one("other"), 150));
+        // a chat listing [gone, ember] reads as [ember]: an ended id has no heir there
+        assert!(!kept.allows_recorded(&l, &one("gone"), 150), "an ended id has no heir");
+        assert!(!kept.allows_recorded(&l, &[ids(&["ember"]), ids(&["other"])], 150), "every unit");
+        assert!(!kept.allows_recorded(&l, &[], 150), "unattributed needs an open chat");
+
+        let except = Speakers::Except(NonEmptyMembers::from_ids(ids(&["ember"])).unwrap());
+        assert!(!except.allows_recorded(&l, &one("wren"), 150), "the exclusion follows wren onto ember");
+        assert!(except.allows_recorded(&l, &one("wren"), 50));
+        assert!(except.allows_recorded(&l, &one("gone"), 150), "an ended author is excluded by nobody");
+        assert!(Speakers::Open.allows_recorded(&l, &[], 150));
+        assert!(!Speakers::Closed.allows_recorded(&l, &one("ember"), 150));
+    }
 }

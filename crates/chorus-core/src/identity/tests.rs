@@ -383,3 +383,146 @@ fn a_null_fronting_layers_pref_reads_as_the_default() {
     let set: Prefs = serde_json::from_str("{\"fronting_layers\":[\"front\",\"quiet\"]}").unwrap();
     assert_eq!(set.fronting_layers(), ["front", "quiet"]);
 }
+
+#[test]
+fn lineage_resolve_current_and_ancestors_cover_all_modes_chains_swaps_bounds_and_reversals() {
+    use super::lineage::{Lineage, Remap, RemapEntry, RemapMode, RemapScope, ancestors, resolve_current};
+
+    let entry = |id: &str, from: &[&str], to: &[&str], mode: RemapMode| RemapEntry {
+        id: id.into(),
+        from: from.iter().map(|s| (*s).into()).collect(),
+        to: to.iter().map(|s| (*s).into()).collect(),
+        mode,
+        ..Default::default()
+    };
+    let remap = |id: &str, eff: i64, until: Option<i64>, reversed: bool, entries: Vec<RemapEntry>| Remap {
+        id: id.into(),
+        effective_at: eff,
+        until_at: until,
+        scope: RemapScope::Partial,
+        entries,
+        reversed,
+        ..Default::default()
+    };
+
+    // All six modes at once + chains + bounded + reversed.
+    let l = Lineage {
+        remaps: vec![
+            remap(
+                "r1",
+                100,
+                None,
+                false,
+                vec![
+                    entry("e1", &["wren"], &["ember"], RemapMode::Replaced),
+                    entry("e2", &["moss"], &["fern"], RemapMode::Recreated),
+                    entry("e3", &["sky"], &["cloud"], RemapMode::Shared),
+                    entry("e4", &["sleepy"], &[], RemapMode::Dormant),
+                    entry("e5", &["mystery"], &[], RemapMode::Unknown),
+                    entry("e6", &["gone"], &[], RemapMode::Ended),
+                ],
+            ),
+            // Chain: ember -> ash at 200
+            remap("r2", 200, None, false, vec![entry("e7", &["ember"], &["ash"], RemapMode::Replaced)]),
+            // Bounded: fern -> ivy for [150, 250)
+            remap("r3", 150, Some(250), false, vec![entry("e8", &["fern"], &["ivy"], RemapMode::Replaced)]),
+            // Reversed: cloud -> ghost (must be ignored)
+            remap("r4", 100, None, true, vec![entry("e9", &["cloud"], &["ghost"], RemapMode::Replaced)]),
+        ],
+    };
+
+    let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        resolve_current(&l, &s(&["wren", "moss", "sky", "sleepy", "mystery", "gone"]), 120),
+        s(&["ember", "fern", "sky", "cloud", "sleepy", "mystery"])
+    );
+    assert_eq!(resolve_current(&l, &s(&["wren", "moss"]), 220), s(&["ash", "ivy"]));
+    assert_eq!(resolve_current(&l, &s(&["wren", "moss"]), 300), s(&["ash", "fern"]), "bounded r3 expires at 250");
+
+    // Ancestors: most-recent first; ended and reversed produce none.
+    assert_eq!(ancestors(&l, "ember", 120), s(&["wren"]));
+    assert_eq!(ancestors(&l, "ash", 220), s(&["ember", "wren"]), "chain returns immediate ancestor first");
+    assert_eq!(ancestors(&l, "ivy", 220), s(&["fern", "moss"]));
+    assert_eq!(ancestors(&l, "ivy", 300), s(&[]), "expired bounded remap has no active ancestor");
+    assert_eq!(ancestors(&l, "fern", 300), s(&["moss"]));
+    assert_eq!(ancestors(&l, "cloud", 220), s(&["sky"]), "shared gives from as ancestor of to");
+    assert_eq!(ancestors(&l, "ghost", 220), s(&[]), "reversed remap ignored");
+    assert_eq!(ancestors(&l, "gone", 220), s(&[]), "ended member has no ancestor");
+    assert_eq!(ancestors(&l, "sleepy", 220), s(&[]), "dormant keeps self, no other ancestor");
+    assert_eq!(ancestors(&l, "mystery", 220), s(&[]), "unknown keeps self, no other ancestor");
+
+    // Swap in a single remap: a -> b, b -> a must not swap back.
+    let swap = Lineage {
+        remaps: vec![remap(
+            "rs",
+            100,
+            None,
+            false,
+            vec![entry("s1", &["a"], &["b"], RemapMode::Replaced), entry("s2", &["b"], &["a"], RemapMode::Replaced)],
+        )],
+    };
+    assert_eq!(resolve_current(&swap, &s(&["a"]), 100), s(&["b"]));
+    assert_eq!(resolve_current(&swap, &s(&["b"]), 100), s(&["a"]));
+    assert_eq!(ancestors(&swap, "a", 100), s(&["b"]));
+    assert_eq!(ancestors(&swap, "b", 100), s(&["a"]));
+
+    // Chained into ended: a -> b at 100, b -> ended at 200 -> ancestors(b, 200) is empty.
+    let chained_end = Lineage {
+        remaps: vec![
+            remap("c1", 100, None, false, vec![entry("ce1", &["a"], &["b"], RemapMode::Replaced)]),
+            remap("c2", 200, None, false, vec![entry("ce2", &["b"], &[], RemapMode::Ended)]),
+        ],
+    };
+    assert_eq!(ancestors(&chained_end, "b", 200), s(&[]));
+}
+
+#[test]
+fn remap_preview_swap_does_not_swap_back() {
+    use super::access::{ChannelKind, Chat, SpaceKind};
+    use super::lineage::{Remap, RemapEntry, RemapMode, RemapScope};
+    use super::remap::{Inputs, preview};
+
+    let mut cfg = Config { account_id: "acct".into(), ..Config::default() };
+    for id in ["a", "b"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Member::default() });
+    }
+    let swap = Remap {
+        id: "rswap".into(),
+        effective_at: 100,
+        scope: RemapScope::Partial,
+        entries: vec![
+            RemapEntry {
+                id: "e1".into(),
+                from: vec!["a".into()],
+                to: vec!["b".into()],
+                mode: RemapMode::Replaced,
+                ..Default::default()
+            },
+            RemapEntry {
+                id: "e2".into(),
+                from: vec!["b".into()],
+                to: vec!["a".into()],
+                mode: RemapMode::Replaced,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut chats = access::Chats::new();
+    chats.insert(
+        "c1".into(),
+        Chat {
+            id: "c1".into(),
+            kind: ChannelKind::MemberDm,
+            space: SpaceKind::Dm,
+            listed: Ok(vec!["a".into()]),
+            ..Default::default()
+        },
+    );
+    let system = crate::front_system::System::legacy("acct", Vec::new());
+    let presence = crate::front_projection::Current { resolved: system.resolve(), system };
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let diff = preview(&cfg, &moment, &chats, &Inputs::default(), &swap);
+    assert_eq!(diff.gains.iter().map(|m| m.heir.as_str()).collect::<Vec<_>>(), vec!["b"]);
+    assert_eq!(diff.losses.iter().map(|m| m.member.as_str()).collect::<Vec<_>>(), vec!["a"]);
+}

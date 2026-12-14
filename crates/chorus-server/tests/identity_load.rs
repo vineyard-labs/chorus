@@ -142,6 +142,55 @@ fn a_named_front_with_configured_layers_loads_as_stage_2_reads_it() {
 }
 
 #[test]
+fn remaps_load_into_config_lineage_and_respect_reversal() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "a");
+    let wren = w.member(&a, "Wren");
+    let ember = w.member(&a, "Ember");
+    let scope = format!("account:{a}");
+    let effective_at = w.at();
+    let remap_id = chorus_core::id::new_id(effective_at as u64, [7; 10]);
+    w.op(
+        &a,
+        "remap.create",
+        &scope,
+        &remap_id,
+        json!({
+            "effective_at": effective_at,
+            "scope": "partial",
+            "entries": [{
+                "id": "e1",
+                "from": [wren],
+                "to": [ember],
+                "mode": "replaced",
+                "past": "keep",
+                "counts": "split",
+                "handles": "keep"
+            }]
+        }),
+    );
+
+    let at = w.at();
+    let loaded = chorus_server::access::identity::load(&w.c, &a, at).unwrap();
+    assert_eq!(loaded.config.lineage.remaps.len(), 1);
+    let r = &loaded.config.lineage.remaps[0];
+    assert_eq!(r.id, remap_id);
+    assert_eq!(r.effective_at, effective_at);
+    assert!(!r.reversed);
+    assert_eq!(r.entries.len(), 1);
+    assert_eq!(r.entries[0].from, vec![wren.clone()]);
+    assert_eq!(r.entries[0].to, vec![ember.clone()]);
+    assert_eq!(r.entries[0].mode, chorus_core::identity::lineage::RemapMode::Replaced);
+
+    w.op(&a, "remap.reverse", &scope, &remap_id, json!({"reversed": true}));
+    let at = w.at();
+    let after = chorus_server::access::identity::load(&w.c, &a, at).unwrap();
+    assert_eq!(after.config.lineage.remaps.len(), 1);
+    assert!(after.config.lineage.remaps[0].reversed);
+}
+
+#[test]
 fn every_statement_is_a_lookup_or_a_bounded_read() {
     let w = World::new();
     for (name, sql) in chorus_server::access::identity::statements() {

@@ -17,7 +17,9 @@ use chorus_server::access::{blob, export, notify, read, redact, scope};
 use chorus_server::api_data::Principal;
 use chorus_server::{activity, app, ingest, messages, notifier, oplog, receipts, search, spaces};
 use common::identity::{NOW, World};
-use common::source_scan::{block_end, collect_rs_files, is_ident, keyword_at, lex, starts_with_at, test_module_ranges};
+use common::source_scan::{
+    block_end, collect_rs_files, is_ident, keyword_at, lex, preceded_by_path, starts_with_at, test_module_ranges,
+};
 use serde_json::json;
 
 struct Fixture {
@@ -532,13 +534,8 @@ fn read_references(text: &str) -> BTreeSet<(String, String)> {
     // the `use` items: which local names mean `access::read` (the module) or one of its items
     let mut modules: BTreeSet<String> = BTreeSet::new();
     let mut items: BTreeMap<String, String> = BTreeMap::new();
-    for at in keyword_at(&code, "use") {
-        let end = (at..code.len()).find(|&k| code[k] == ';').unwrap_or(code.len());
-        let tree: String = code[at + 3..end].iter().collect();
-        let mut leaves = Vec::new();
-        expand_use(&tidy(&tree), "", &mut leaves);
+    for (at, end, leaves) in common::source_scan::use_items(&code) {
         for (path, alias) in leaves {
-            let path = path.trim_start_matches("::").to_owned();
             if path == "crate::access::read" {
                 modules.insert(alias);
             } else if let Some(name) = path.strip_prefix("crate::access::read::") {
@@ -596,63 +593,6 @@ fn skip_path_ws(code: &[char], mut i: usize) -> usize {
         i += 1;
     }
     i
-}
-
-/// Whether the token at `at` is a path segment, a field or a method (`x::name`, `x.name`), not a use
-/// of an imported name.
-fn preceded_by_path(code: &[char], at: usize) -> bool {
-    let mut k = at;
-    while k > 0 && code[k - 1].is_whitespace() {
-        k -= 1;
-    }
-    k > 0 && (code[k - 1] == '.' || (code[k - 1] == ':' && k > 1 && code[k - 2] == ':'))
-}
-
-/// A use tree with whitespace dropped except around `as`.
-fn tidy(tree: &str) -> String {
-    let words: Vec<&str> = tree.split_whitespace().collect();
-    let mut s = words.join(" ");
-    for p in ["::", "{", "}", ","] {
-        s = s.replace(&format!(" {p}"), p).replace(&format!("{p} "), p);
-    }
-    s
-}
-
-/// Every leaf of a use tree as `(full path, local name)`.
-fn expand_use(tree: &str, prefix: &str, out: &mut Vec<(String, String)>) {
-    let tree = tree.trim();
-    if tree.is_empty() {
-        return;
-    }
-    if let Some(open) = tree.find('{') {
-        let head = &tree[..open];
-        let inner = &tree[open + 1..tree.rfind('}').unwrap_or(tree.len())];
-        let mut depth = 0usize;
-        let mut from = 0;
-        for (k, c) in inner.char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                ',' if depth == 0 => {
-                    expand_use(&inner[from..k], &format!("{prefix}{head}"), out);
-                    from = k + 1;
-                }
-                _ => {}
-            }
-        }
-        expand_use(&inner[from..], &format!("{prefix}{head}"), out);
-        return;
-    }
-    let (path, alias) = match tree.split_once(" as ") {
-        Some((p, a)) => (p, Some(a.to_owned())),
-        None => (tree, None),
-    };
-    let mut full = format!("{prefix}{path}");
-    if let Some(stripped) = full.strip_suffix("::self") {
-        full = stripped.to_owned();
-    }
-    let alias = alias.unwrap_or_else(|| full.rsplit("::").next().unwrap_or_default().to_owned());
-    out.push((full, alias));
 }
 
 /// `(start, end, name)` of every `fn` item with a body: from the `fn` keyword (so its signature
@@ -812,4 +752,170 @@ fn a_poll_vote_reads_a_message_exactly_as_rest_does() {
     let damaged_answer = chorus_server::polls::vote_denied(&f.w.c, &bob, &on_damaged, at).unwrap();
     let unknown_answer = chorus_server::polls::vote_denied(&f.w.c, &bob, &on_unknown, at).unwrap();
     assert_eq!(damaged_answer, unknown_answer, "a poll vote tells a hidden damaged row apart from an unknown id");
+}
+
+/// D-443 caller matrix for I3f (access through lineage): drives every server consumer surface over
+/// one world across three states — before remap (original `wren`), after `replaced` (heir `ember`),
+/// and after `ended` (closed for us) — asserting every surface gives the exact labelled answer.
+#[test]
+fn every_lineage_consumer_agrees_across_replaced_and_ended_remaps() {
+    use chorus_core::identity::access::Kept;
+    use chorus_server::access::identity;
+
+    let mut w = World::new();
+    w.enable_ident2();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let bob_self = w.member(&bob, "Bob");
+    let wren = w.member(&alice, "Wren");
+    let ember = w.member(&alice, "Ember");
+    let other = w.member(&alice, "Other");
+    let (dm_space, _general) = common::identity::dm(&mut w, &alice, &bob);
+    let kept_dm = w.private_channel(&alice, &dm_space, "Private", &[&wren]);
+    let home = common::identity::internal(&mut w, &alice);
+    let sticky_ch = w.channel(&alice, &home, "text", "sticky", json!({}));
+
+    w.pref(&alice, &format!("notify_member:{wren}"), json!({"dms": "always", "mentions": "always"}));
+    w.pref(&alice, &format!("autoproxy:{sticky_ch}"), json!({"mode": "member", "member": wren}));
+
+    let peer_msg = w.say(&bob, &dm_space, &kept_dm, &[&bob_self], "lineage_matrix_token");
+    w.c.execute(
+        "INSERT INTO attachment(id, account_id, blob_hash, created_at) VALUES ('att-lm', ?1, 'hash-lm', 0)",
+        [&bob],
+    )
+    .unwrap();
+    w.c.execute(
+        "INSERT INTO item_attachment(owner_type, owner_id, attachment_id, position) VALUES ('message', ?1, 'att-lm', 0)",
+        [&peer_msg],
+    )
+    .unwrap();
+
+    let pa = Principal::owner(&alice);
+    let dm_scope = format!("space:{dm_space}");
+
+    // Helper: assert every consumer surface matches the labelled expectation for (active_speaker, visible_when_speaker_fronts).
+    let check_matrix = |w: &mut World, label: &str, active: Option<&str>, rejected: &str| {
+        let fronter = active.unwrap_or(&other);
+        w.legacy_switch(&alice, json!([World::entry("front", fronter)]));
+        let now = w.at();
+        let open = active.is_some();
+
+        // 1. access::identity::policy
+        let pol = identity::policy(&w.c, &alice, &kept_dm, now).unwrap();
+        assert_eq!(matches!(pol.kept, Kept::Closed), !open, "{label}: policy.kept");
+        if let Some(sp) = active {
+            assert!(pol.speakers.allows(Some(sp)), "{label}: policy allows {sp}");
+        }
+        assert!(!pol.speakers.allows(Some(rejected)), "{label}: policy refuses {rejected}");
+
+        // 2. Write path (ingest::accept -> perms::write_decision_at): a member outside the kept
+        // set is refused; a write recorded as a member the active speaker took over from reads as
+        // the active speaker (§4.11, I3f r2) and stands
+        let bad_id = w.id();
+        let why = w.refused(
+            &alice,
+            "message.send",
+            &dm_scope,
+            &bad_id,
+            json!({"channel_id": kept_dm, "authors": [other], "text": "no"}),
+        );
+        assert!(why.contains("only they can speak here"), "{label}: write refusal: {why}");
+        if let Some(sp) = active {
+            w.say(&alice, &dm_space, &kept_dm, &[sp], "ok");
+            if sp != wren {
+                w.say(&alice, &dm_space, &kept_dm, &[&wren], "recorded as wren");
+            }
+        }
+
+        // 3. CurrentView + search::messages + REST messages + blob::can_read
+        let now = w.at();
+        let mut cv = read::CurrentView::new_at(&w.c, &pa, now).unwrap();
+        assert_eq!(cv.channel_visible(&kept_dm).unwrap(), open, "{label}: CurrentView::channel_visible");
+        assert_eq!(cv.kept_chat_visible(&kept_dm).unwrap(), open, "{label}: CurrentView::kept_chat_visible");
+        assert_eq!(cv.message(&peer_msg).unwrap(), open, "{label}: CurrentView::message");
+        let hits = search::messages(
+            &w.c,
+            &pa,
+            &search::MessageQuery { q: "lineage_matrix_token".into(), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(hits["items"].as_array().unwrap().len(), usize::from(open), "{label}: search::messages");
+        assert_eq!(messages::one(&w.c, &pa, &peer_msg).unwrap().is_some(), open, "{label}: messages::one");
+        assert_eq!(
+            messages::list(&w.c, &pa, &kept_dm, &messages::Page::default()).unwrap().is_some(),
+            open,
+            "{label}: messages::list"
+        );
+        assert_eq!(blob::can_read(&w.c, &alice, "hash-lm", &bob).unwrap(), open, "{label}: blob::can_read");
+
+        // 4. Notifications (activity::on_op + notify_member fallback)
+        let ping_msg = w.say(&bob, &dm_space, &kept_dm, &[&bob_self], "ping");
+        let notif: Option<String> = w
+            .c
+            .query_row(
+                "SELECT payload FROM notification WHERE recipient_account_id = ?1 AND json_extract(payload, '$.message_id') = ?2",
+                rusqlite::params![&alice, &ping_msg],
+                |r| r.get(0),
+            )
+            .ok();
+        assert_eq!(notif.is_some(), open, "{label}: activity notification queued");
+        if let (Some(raw), Some(sp)) = (notif, active) {
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["reply_as"].as_str(), Some(sp), "{label}: notification reply_as");
+            assert_eq!(
+                identity::member_notify_rule(&w.c, &alice, sp, "dms", now).unwrap(),
+                "always",
+                "{label}: notify_member rule inherited"
+            );
+        }
+
+        // 5. Sticky speakers (autoproxy: in messages::send through access::identity::default_speaker)
+        let sent = messages::send(
+            &w.c,
+            &pa,
+            &sticky_ch,
+            &messages::MessageIn { text: "auto".into(), ..Default::default() },
+            now,
+        )
+        .unwrap()
+        .expect("sticky send");
+        let authors: Vec<String> =
+            sent.op.payload["authors"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        assert_eq!(authors, vec![fronter.to_string()], "{label}: messages::send default author");
+    };
+
+    // State 1: before any remap (wren active, ember rejected).
+    check_matrix(&mut w, "before remap", Some(&wren), &ember);
+
+    // State 2: wren replaced by ember (ember inherits every surface, wren rejected).
+    let rm1 = w.id();
+    let t1 = w.at();
+    w.op(
+        &alice,
+        "remap.create",
+        &format!("account:{alice}"),
+        &rm1,
+        json!({
+            "effective_at": t1,
+            "scope": "partial",
+            "entries": [{ "id": "e1", "from": [wren], "to": [ember], "mode": "replaced", "past": "keep" }]
+        }),
+    );
+    check_matrix(&mut w, "after replaced", Some(&ember), &wren);
+
+    // State 3: ember ended (every surface closes; sticky falls back to front).
+    let rm2 = w.id();
+    let t2 = w.at();
+    w.op(
+        &alice,
+        "remap.create",
+        &format!("account:{alice}"),
+        &rm2,
+        json!({
+            "effective_at": t2,
+            "scope": "partial",
+            "entries": [{ "id": "e2", "from": [ember], "to": [], "mode": "ended", "past": "keep" }]
+        }),
+    );
+    check_matrix(&mut w, "after ended", None, &ember);
 }

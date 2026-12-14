@@ -5,7 +5,7 @@
 //!   (migration 0042), and the account's needs gain `ident2` (§11.1, through `accounts::add_need`);
 //! - [`load`]: those rows for one account, handed to `chorus_core::identity::lineage::from_rows`, the
 //!   one reader of the remap tables on devices and here (D-443; `tests/access_choke_point.rs` guards
-//!   it). Nothing reads lineage yet: `identity_load` fills `Config.lineage` from it in I3f;
+//!   it). `access::identity` fills `Config.lineage` from it (I3f);
 //! - [`refusal`]: what ingest refuses beyond `op::validate_new` (`ingest::foreign_reference` asks it):
 //!   another account's member or companion op, a `scope: full` remap leaving out a live member, a
 //!   second create for the same id.
@@ -96,16 +96,40 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     crate::accounts::add_need(conn, account, chorus_core::sync::CAP_IDENT2)
 }
 
+const REMAPS: &str = "SELECT id, effective_at, until_at, scope, root_id, maintainer_id, visibility, companion_ids,
+               reversed_at, hlc
+             FROM remap WHERE account_id = ?1 AND op_id IS NOT NULL";
+
+const REMAP_ENTRIES: &str = "SELECT e.remap_id, e.entry_id, e.position, e.mode, e.past, e.counts, e.handles
+             FROM remap_entry e JOIN remap r ON r.id = e.remap_id WHERE r.account_id = ?1";
+
+const REMAP_MEMBERS: &str = "SELECT m.remap_id, m.entry_id, m.side, m.member_id, m.position
+             FROM remap_member m JOIN remap r ON r.id = m.remap_id WHERE r.account_id = ?1";
+
+const HAS_ANY: &str = "SELECT EXISTS(SELECT 1 FROM remap WHERE account_id = ?1 AND op_id IS NOT NULL)";
+
+/// Whether `account` has any projected remap row (an indexed lookup on `remap_account`). Used by
+/// `access::identity` to keep the no-remap fast path zero-overhead for accounts without remaps.
+pub fn has_any(conn: &Connection, account: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(HAS_ANY)?.query_row([account], |r| r.get(0))
+}
+
+/// Every read statement `remap` runs for the identity loader, for the plan test.
+pub fn statements() -> Vec<(&'static str, String)> {
+    vec![
+        ("remaps", REMAPS.to_string()),
+        ("remap entries", REMAP_ENTRIES.to_string()),
+        ("remap members", REMAP_MEMBERS.to_string()),
+        ("has any remap", HAS_ANY.to_string()),
+    ]
+}
+
 /// The account's lineage from its remap rows: the server's one SQL read of `remap_entry` and
 /// `remap_member`, handed to `lineage::from_rows` (D-443). A row whose create has not arrived is
 /// left out.
 pub fn load(conn: &Connection, account: &str) -> anyhow::Result<Lineage> {
     let remaps: Vec<RemapRow> = conn
-        .prepare_cached(
-            "SELECT id, effective_at, until_at, scope, root_id, maintainer_id, visibility, companion_ids,
-               reversed_at, hlc
-             FROM remap WHERE account_id = ?1 AND op_id IS NOT NULL",
-        )?
+        .prepare_cached(REMAPS)?
         .query_map([account], |r| {
             let json = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
             Ok(RemapRow {
@@ -123,10 +147,7 @@ pub fn load(conn: &Connection, account: &str) -> anyhow::Result<Lineage> {
         })?
         .collect::<Result<_, _>>()?;
     let entries: Vec<EntryRow> = conn
-        .prepare_cached(
-            "SELECT e.remap_id, e.entry_id, e.position, e.mode, e.past, e.counts, e.handles
-             FROM remap_entry e JOIN remap r ON r.id = e.remap_id WHERE r.account_id = ?1",
-        )?
+        .prepare_cached(REMAP_ENTRIES)?
         .query_map([account], |r| {
             Ok(EntryRow {
                 remap_id: r.get(0)?,
@@ -140,10 +161,7 @@ pub fn load(conn: &Connection, account: &str) -> anyhow::Result<Lineage> {
         })?
         .collect::<Result<_, _>>()?;
     let members: Vec<MemberRow> = conn
-        .prepare_cached(
-            "SELECT m.remap_id, m.entry_id, m.side, m.member_id, m.position
-             FROM remap_member m JOIN remap r ON r.id = m.remap_id WHERE r.account_id = ?1",
-        )?
+        .prepare_cached(REMAP_MEMBERS)?
         .query_map([account], |r| {
             Ok(MemberRow {
                 remap_id: r.get(0)?,

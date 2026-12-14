@@ -373,6 +373,70 @@ pub fn default_speaker_for_front(
     default_speaker(&c)
 }
 
+/// Recorded member ids read through lineage (`Current` at `at`, IDENTITY §4.4), keeping only the
+/// live sendable members in `alive`, in order without repeats.
+fn live_heirs(
+    lineage: &crate::identity::lineage::Lineage,
+    stored: &[String],
+    alive: &[String],
+    at: i64,
+) -> Vec<String> {
+    crate::identity::lineage::resolve_current(lineage, stored, at).into_iter().filter(|m| alive.contains(m)).collect()
+}
+
+/// [`default_speaker`] with recorded member ids (sticky speaker, latch authors, and fronting
+/// entries) read through `lineage` (`Current` at `at`, IDENTITY §4.4): THE default speaker on the
+/// server too (D-074, D-103; `access::identity::default_speaker`). A sticky member is one speaker
+/// (D-103: the first): if it splits, its first live heir; if it ended, the resolved front.
+pub fn default_speaker_with_lineage(
+    c: &SpeakerContext,
+    lineage: &crate::identity::lineage::Lineage,
+    at: i64,
+) -> Vec<String> {
+    if lineage.remaps.is_empty() {
+        return default_speaker(c);
+    }
+    let alive = |m: &String| c.members.contains(m);
+    if let Some(me) = c.self_member.as_ref().filter(|m| alive(m)) {
+        return vec![me.clone()];
+    }
+    match c.mode {
+        Autoproxy::Off => return Vec::new(),
+        Autoproxy::Member => {
+            if let Some(m) = &c.member
+                && let Some(first) = live_heirs(lineage, std::slice::from_ref(m), &c.members, at).into_iter().next()
+            {
+                return vec![first];
+            }
+        }
+        Autoproxy::Latch => {
+            let last = live_heirs(lineage, &c.last_authors, &c.members, at);
+            if !last.is_empty() {
+                return last;
+            }
+        }
+        Autoproxy::Front => {}
+    }
+    let resolve_pool = |pool: &[Fronter]| -> Vec<Fronter> {
+        let mut out: Vec<Fronter> = Vec::new();
+        for f in pool {
+            for heir in crate::identity::lineage::resolve_current(lineage, std::slice::from_ref(&f.member_id), at) {
+                if let Some(existing) = out.iter_mut().find(|e| e.member_id == heir) {
+                    existing.is_primary |= f.is_primary;
+                } else {
+                    out.push(Fronter { member_id: heir, is_primary: f.is_primary, level: f.level.clone() });
+                }
+            }
+        }
+        out
+    };
+    let mut resolved = c.clone();
+    resolved.mode = Autoproxy::Front;
+    resolved.fronting = resolve_pool(&c.fronting);
+    resolved.eligible_fronting = c.eligible_fronting.as_ref().map(|p| resolve_pool(p));
+    default_speaker(&resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,5 +653,76 @@ mod tests {
             };
             assert_eq!(default_speaker_for_front(&old, &system, "body", None), super::default_speaker(&old));
         }
+    }
+
+    #[test]
+    fn default_speaker_and_sticky_speakers_follow_lineage() {
+        use crate::identity::lineage::{Lineage, Remap, RemapEntry, RemapMode, RemapScope};
+
+        let remap = |id: &str, eff: i64, until: Option<i64>, reversed: bool, entries: Vec<RemapEntry>| Remap {
+            id: id.into(),
+            effective_at: eff,
+            until_at: until,
+            scope: RemapScope::Partial,
+            entries,
+            reversed,
+            ..Default::default()
+        };
+        let entry = |id: &str, from: &[&str], to: &[&str], mode: RemapMode| RemapEntry {
+            id: id.into(),
+            from: from.iter().map(|s| (*s).into()).collect(),
+            to: to.iter().map(|s| (*s).into()).collect(),
+            mode,
+            ..Default::default()
+        };
+        let lineage = Lineage {
+            remaps: vec![
+                remap(
+                    "r1",
+                    100,
+                    None,
+                    false,
+                    vec![
+                        entry("e1", &["wren"], &["ember"], RemapMode::Replaced),
+                        entry("e2", &["moss"], &["fern", "ivy"], RemapMode::Replaced),
+                        entry("e3", &["gone"], &[], RemapMode::Ended),
+                    ],
+                ),
+                remap("r2", 100, Some(200), false, vec![entry("e4", &["temp"], &["standin"], RemapMode::Replaced)]),
+            ],
+        };
+        let alive: Vec<String> = ["wren", "ember", "moss", "fern", "ivy", "gone", "temp", "standin", "front_m"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let f = |m: &str| Fronter { member_id: m.into(), is_primary: true, level: "front".into() };
+
+        // Sticky speaker replaced -> heir inherits
+        let c = SpeakerContext {
+            mode: Autoproxy::Member,
+            member: Some("wren".into()),
+            fronting: vec![f("front_m")],
+            members: alive.clone(),
+            ..Default::default()
+        };
+        assert_eq!(default_speaker_with_lineage(&c, &lineage, 150), vec!["ember"]);
+        assert_eq!(default_speaker_with_lineage(&c, &lineage, 50), vec!["wren"], "before effective_at");
+
+        // Split sticky speaker -> its first live heir only (D-103: one default speaker)
+        assert_eq!(live_heirs(&lineage, &["moss".into()], &alive, 150), vec!["fern", "ivy"]);
+        let split_c = SpeakerContext { member: Some("moss".into()), ..c.clone() };
+        assert_eq!(default_speaker_with_lineage(&split_c, &lineage, 150), vec!["fern"]);
+        let fern_gone: Vec<String> = alive.iter().filter(|m| *m != "fern").cloned().collect();
+        let split_c2 = SpeakerContext { members: fern_gone, ..split_c.clone() };
+        assert_eq!(default_speaker_with_lineage(&split_c2, &lineage, 150), vec!["ivy"], "first live heir");
+
+        // Ended sticky speaker -> falls back to resolved front
+        let ended_c = SpeakerContext { member: Some("gone".into()), fronting: vec![f("wren")], ..c.clone() };
+        assert_eq!(default_speaker_with_lineage(&ended_c, &lineage, 150), vec!["ember"]);
+
+        // Bounded sticky speaker expires at until_at
+        let bounded_c = SpeakerContext { member: Some("temp".into()), ..c };
+        assert_eq!(default_speaker_with_lineage(&bounded_c, &lineage, 150), vec!["standin"]);
+        assert_eq!(default_speaker_with_lineage(&bounded_c, &lineage, 250), vec!["temp"]);
     }
 }

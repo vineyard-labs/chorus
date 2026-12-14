@@ -638,7 +638,7 @@ fn one_exclusion_answer_serves_the_fanout_and_search() {
         |w: &World, ch: &str| policy_walked(&w.c, &a, ch, &ancestry::walk(&w.c, ch).unwrap(), now).unwrap().kept;
     let visible = |w: &World, ch: &str| {
         let walk = ancestry::walk(&w.c, ch).unwrap();
-        ChatReader::new(&a, now).visible(&w.c, ch, walk.hops()).unwrap()
+        ChatReader::new(&a, now).visible(&w.c, ch, &space, walk.hops()).unwrap()
     };
 
     // control: no exclusion anywhere

@@ -613,6 +613,12 @@ pub(crate) fn replay_refusal(
 /// arrived yet, D3 r7 Group C). This is the live path only: `ingest` skips it in a restore replay
 /// (`ACCESS.md` §2.2), so its holds are built in the live mode.
 pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<WriteDenial>> {
+    write_decision_at(conn, author, o, crate::now_ms())
+}
+
+/// [`write_decision`] judged at `now` (threads the op's evaluation clock into G7 identity/lineage
+/// checks so bounded and future remaps evaluate at `now` rather than wall clock).
+pub fn write_decision_at(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow::Result<Option<WriteDenial>> {
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
     let row: Option<(String, Option<String>)> = conn
         .prepare_cached("SELECT owner_account_id, kind FROM space WHERE id = ?1")?
@@ -839,8 +845,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // private chats (D-098) are a DM's only (D-155), but an exclusion is hard in any chat outside
     // our own space (D-264): `private_chat` still leaves `member_ids` alone outside a DM.
     if !matches!(kind.as_deref(), None | Some("internal"))
-        && let Some(why) =
-            crate::access::identity::speaker_denial(conn, author, o, space, kind.as_deref(), crate::now_ms())?
+        && let Some(why) = crate::access::identity::speaker_denial(conn, author, o, space, kind.as_deref(), now)?
     {
         return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", why)));
     }

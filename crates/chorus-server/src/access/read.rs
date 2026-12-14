@@ -702,6 +702,9 @@ pub struct CurrentView<'a> {
     pub(in crate::access) p: &'a Principal,
     pub(in crate::access) chat_reader: crate::access::identity::ChatReader,
     pub(in crate::access) front: HashSet<String>,
+    /// Stored own member ids whose `access::audience` reaches the current front (equals `front`
+    /// when the account has no remaps; resolved through lineage otherwise so Rust and SQL agree).
+    pub(in crate::access) audience_front: HashSet<String>,
     pub(in crate::access) channels: HashMap<String, bool>,
     /// The D-098 verdict per channel, cached for this request (the front cannot change inside one).
     pub(in crate::access) kept: HashMap<String, bool>,
@@ -714,19 +717,26 @@ pub struct CurrentView<'a> {
 
 impl<'a> CurrentView<'a> {
     pub fn new(conn: &'a Connection, p: &'a Principal) -> Result<Self, DataError> {
-        let front = crate::api_data::current_front(conn, &Principal::owner(&p.account_id))?;
-        let front = front["front"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|e| e["subject_type"] == "member" && matches!(e["level"].as_str(), Some("front" | "cocon")))
-            .filter_map(|e| e["subject_id"].as_str().map(str::to_string))
-            .collect();
+        Self::new_at(conn, p, crate::now_ms())
+    }
+    pub fn new_at(conn: &'a Connection, p: &'a Principal, at: i64) -> Result<Self, DataError> {
+        let mut chat_reader = crate::access::identity::ChatReader::new(&p.account_id, at);
+        let (front, audience_front) = chat_reader.front_and_audience_front(conn, || -> Result<_, DataError> {
+            let front = crate::api_data::current_front(conn, &Principal::owner(&p.account_id))?;
+            Ok(front["front"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|e| e["subject_type"] == "member" && matches!(e["level"].as_str(), Some("front" | "cocon")))
+                .filter_map(|e| e["subject_id"].as_str().map(str::to_string))
+                .collect())
+        })?;
         Ok(Self {
             conn,
             p,
-            chat_reader: crate::access::identity::ChatReader::new(&p.account_id, crate::now_ms()),
+            chat_reader,
             front,
+            audience_front,
             channels: HashMap::new(),
             kept: HashMap::new(),
             selection: None,
@@ -767,7 +777,7 @@ impl<'a> CurrentView<'a> {
         // stage 4 (`identity::access::chat`) judges every chat a shortcut cannot answer, as the
         // reference's G7 does for `find` (D-188, D-264; 1a review r3); it only ever narrows what
         // the rules below allow
-        if self.chat_reader.visible(self.conn, id, &hops)? == Some(false) {
+        if self.chat_reader.visible(self.conn, id, &space_id, &hops)? == Some(false) {
             self.channels.insert(id.to_string(), false);
             return Ok(false);
         }
@@ -830,9 +840,9 @@ impl<'a> CurrentView<'a> {
             } else {
                 // Search always uses the recorded current front, regardless of the chat-list toggle
                 // (the one kept-chat predicate, shared with `kept_chat_visible`).
-                hop_ok = crate::access::identity::kept_chat_rule(
+                hop_ok = self.chat_reader.kept_chat_rule(
                     self.conn,
-                    &self.p.account_id,
+                    ch_id,
                     &step.channel.kind,
                     &space_kind,
                     &listed,
@@ -937,9 +947,9 @@ impl<'a> CurrentView<'a> {
                 ok = match listed {
                     None => false,
                     Some(_) if step.channel.deleted => false,
-                    Some(listed) if idx + 1 == hops.len() => crate::access::identity::kept_chat_rule(
+                    Some(listed) if idx + 1 == hops.len() => self.chat_reader.kept_chat_rule(
                         self.conn,
-                        &self.p.account_id,
+                        &step.channel.id,
                         &step.channel.kind,
                         &space_kind,
                         &listed,
@@ -967,7 +977,7 @@ impl<'a> CurrentView<'a> {
             }
         }
         let cutoffs = self.every_cutoff()?;
-        let s = (json!(allowed).to_string(), json!(self.front).to_string(), json!(cutoffs).to_string());
+        let s = (json!(allowed).to_string(), json!(self.audience_front).to_string(), json!(cutoffs).to_string());
         self.selection = Some(s.clone());
         Ok(s)
     }

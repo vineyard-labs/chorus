@@ -945,6 +945,11 @@ rewritten: every reference keeps the id it was written with and is read through 
 | Member states, profile parts, field values, `visibility`, `notify_policy` | no | — | the heir's own; `recreated` offers to copy audiences (ticked) and field values (unticked) |
 | Follows, buckets, channel and space permissions | no | — | account-level; a remap never changes another account's access |
 
+A `notify_member:` rule is the stored rule of the member it names; lineage only supplies a
+fallback for an heir that has none. So after a swap A ↔ B a mention of A pings B under B's own
+stored rule whenever B has one, not under A's; A's rule applies to B only while B has no rule
+of its own (I3f r2 finding 10 records this as the current behaviour, not a new decision).
+
 ### 4.5 The maintainer, dangling references, and "no longer present"
 
 A reference is **dangling** when its Current reading is nobody (an `ended` entry).
@@ -1182,6 +1187,25 @@ judged again.
   Wren before the remap reached this device"; several heirs: all of them, marked the same; an
   `ended` member: nobody, and history keeps it as recorded. I2 later holds such front ops
   (`lineage`, §4.10) from its watermark on.
+- **Who may speak** (D-098, D-264): a write's stored speakers (a send's authors and segments, an
+  edit's folded attribution, a reaction's `member_id`) are each read through Current at the
+  write's time, by one core rule (`Speakers::allows_recorded`, which the server's
+  `speaker_denial` and the reference's G7 both ask). A speaker list admits a recorded id that is
+  itself listed (a live choice is never mapped twice: after a swap A ↔ B, B speaks in A's chat) or
+  whose heirs all are (the heir edits and un-reacts the old member's records, and an old device's
+  send stands); an `ended` id has no heir and stays refused. An exclusion is hard on the recorded
+  id and on every heir, so excluding Wren also refuses an offline send recorded as Wren after
+  Wren → Ember. Nothing is rewritten and no privilege is added: the account could write as the
+  heir anyway.
+- **One kept set** (D-097, D-098, D-443): whether a reader's front holds a kept chat is core's
+  `kept_open`, which shares `chat_at`'s kept set (listed members read through lineage, then
+  `see`), for every account, with remaps or without; there is no second (SQL) copy. A chat that
+  can keep nothing (`may_keep`) is answered without resolving anyone.
+- **Cost** (SPEC §9, ACCESS §4.3): the server's readers take stages 1–3 from the identity cache
+  (`ChatReader` asks `access::identity::identity`, its chats one space at a time), and
+  `access::identity::lineage` keeps an account's `Lineage` per config revision (every remap op
+  bumps it), so a page, a fan-out or a delivery run reads the remap rows once per revision per
+  thread. An account without remaps pays one indexed lookup to learn that.
 - **The batch** (I3b; `fixtures/remap_batch/`, the words in `docs/REMAP_SHEET.md`): creates,
   archives, handle removals, handle additions, group additions, the `remap.create` naming them all
   in `companion_ids`, then the retractions of switches moved to Trash (not companions). The device

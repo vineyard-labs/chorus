@@ -402,6 +402,8 @@ pub struct World {
     pub share_reads_since: BTreeMap<String, Option<i64>>,
     /// Identity configs built from projected state per account (`config` parts).
     pub identity_configs: BTreeMap<String, Config>,
+    /// Created remap ids (`remap.create`), for §3.2's immutability check.
+    pub remaps: BTreeSet<String>,
     /// Stage 1's key state (E2a): applied roots, key devices and recovery keys folded from the
     /// accepted `key.*` ops the server admitted ([`Facts::key_records_after_seq`]) by the server's
     /// projection rule, plus the registered devices of [`Facts::devices`]; read by the shared
@@ -431,7 +433,7 @@ impl World {
         w.load_social_and_posts(&proj, &valid_ops);
         w.load_prefs_and_reads(&valid_ops, facts);
         w.load_front_ops(&valid_ops);
-        w.build_identity_configs();
+        w.build_identity_configs(&proj);
         w
     }
 
@@ -693,6 +695,24 @@ impl World {
                 }
                 if row.fields.contains_key("avatar_blob") {
                     acc.avatar_blob = row.fields.get("avatar_blob").and_then(Value::as_str).map(str::to_string);
+                }
+            }
+        }
+        for &o in valid_ops {
+            if matches!(o.kind.as_str(), "remap.create" | "remap.reverse") {
+                if let Some(acct) = o.scope.strip_prefix("account:") {
+                    let acc = self.accounts.entry(acct.to_string()).or_insert_with(|| AccountRecord {
+                        id: acct.to_string(),
+                        kind: "system".into(),
+                        exists: true,
+                        ..AccountRecord::default()
+                    });
+                    acc.needs_ident_level = acc.needs_ident_level.max(2);
+                }
+                if o.kind == "remap.create"
+                    && let Some(id) = o.entity()
+                {
+                    self.remaps.insert(id.to_string());
                 }
             }
         }
@@ -1306,7 +1326,7 @@ impl World {
         }
     }
 
-    fn build_identity_configs(&mut self) {
+    fn build_identity_configs(&mut self, proj: &model::Projection) {
         let mut acct_ids: BTreeSet<String> = self.accounts.keys().cloned().collect();
         for m in self.members.values() {
             acct_ids.insert(m.account_id.clone());
@@ -1400,6 +1420,7 @@ impl World {
                 .collect();
             let types: BTreeMap<String, RelType> = BTreeMap::new();
             let relations: Vec<Relation> = Vec::new();
+            let lineage = identity::lineage::from_projection(proj, &acct);
             self.identity_configs.insert(
                 acct.clone(),
                 Config {
@@ -1411,6 +1432,7 @@ impl World {
                     types,
                     relations,
                     prefs,
+                    lineage,
                     ..Config::default()
                 },
             );

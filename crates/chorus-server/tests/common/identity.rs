@@ -26,6 +26,8 @@ pub struct World {
     pub c: Connection,
     /// Scratch ids a test creates once and looks up again (a space, a channel).
     pub memo: std::collections::HashMap<String, String>,
+    /// Session capabilities stated on pushes (`CAP_IDENT2` when a test writes after a remap).
+    pub caps: Vec<String>,
     n: u32,
 }
 
@@ -33,7 +35,15 @@ impl World {
     pub fn new() -> World {
         let mut c = db::open_memory().unwrap();
         db::migrate(&mut c).unwrap();
-        World { c, memo: std::collections::HashMap::new(), n: 0 }
+        World { c, memo: std::collections::HashMap::new(), caps: Vec::new(), n: 0 }
+    }
+
+    /// State `ident2` on this world's pushes (for tests that keep writing after a remap).
+    pub fn enable_ident2(&mut self) {
+        let cap = chorus_core::sync::CAP_IDENT2.to_string();
+        if !self.caps.contains(&cap) {
+            self.caps.push(cap);
+        }
     }
 
     /// A fresh unique id for anything a test names itself.
@@ -46,6 +56,23 @@ impl World {
 
     #[allow(clippy::too_many_arguments)]
     fn op_at(&mut self, who: &str, device: &str, at: i64, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
+        self.op_late(who, device, at, at, kind, scope, entity, payload)
+    }
+
+    /// An op written on the device at `at` that reaches the server only at `now` (an offline
+    /// device catching up): its `occurred_at` is `at`, and the server judges it at `now`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn op_late(
+        &mut self,
+        who: &str,
+        device: &str,
+        at: i64,
+        now: i64,
+        kind: &str,
+        scope: &str,
+        entity: &str,
+        payload: Value,
+    ) -> Op {
         self.n += 1;
         let o = Op {
             id: new_id(at as u64, [self.n as u8; 10]),
@@ -69,14 +96,33 @@ impl World {
             received_at: None,
         };
         let s = ingest::Session {
-            caps: Vec::new(),
+            caps: self.caps.clone(),
             account_id: who.into(),
             device_id: device.into(),
-            sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
+            sample: ClockSample { server_time: now, mono: None, boot_id: None, offset_ms: 0 },
         };
-        let (r, new) = ingest::accept(&self.c, &s, o, at, false).unwrap();
+        let (r, new) = ingest::accept(&self.c, &s, o, now, false).unwrap();
         assert!(r.error.is_none(), "{kind} by {who}: {:?}", r.error);
         new.expect("accepted").op
+    }
+
+    /// A message written at `at` on a device that had been offline, reaching the server at `now`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn say_late(
+        &mut self,
+        writer: &str,
+        space: &str,
+        channel: &str,
+        authors: &[&str],
+        text: &str,
+        at: i64,
+        now: i64,
+    ) -> String {
+        let id = self.id();
+        let scope = format!("space:{space}");
+        let payload = json!({"channel_id": channel, "authors": authors, "text": text, "entities": []});
+        self.op_late(writer, "phone", at, now, "message.send", &scope, &id, payload);
+        id
     }
 
     /// The next timestamp, one tick past the last op.
@@ -122,7 +168,7 @@ impl World {
             received_at: None,
         };
         let s = ingest::Session {
-            caps: Vec::new(),
+            caps: self.caps.clone(),
             account_id: who.into(),
             device_id: "phone".into(),
             sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },

@@ -40,6 +40,14 @@ pub(super) fn is_contains(id: &str, account: &str) -> bool {
     id == CONTAINS_RELTYPE || id == contains_type_id(account)
 }
 
+/// Whether `relations` hold a row other than Contains (I3f r2 merge, Fox clash 2). A reader that
+/// answers from D-098's listing alone (the server's no-remap fast paths) is right only while this is
+/// false and the account has no remaps: any other row may reach stage 3, and step 2 lets its
+/// `see`/`act` change who is kept. Contains is what the legacy `member_subsystem:` pref states too.
+pub fn beyond_containment(relations: &[Relation], account: &str) -> bool {
+    relations.iter().any(|r| !is_contains(&r.type_id, account))
+}
+
 pub fn acting(ty: &RelType, account: &str) -> Acting {
     if is_contains(&ty.id, account) { Acting::All } else { Acting::Display }
 }

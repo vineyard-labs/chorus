@@ -41,6 +41,30 @@ fn dual_groups() {
     }
 }
 
+/// I3f r2 merge (Fox, clash 2): the server's no-remap fast paths read D-098's listing alone, so they
+/// hold only while no relation row other than Contains reaches stage 3. Core says which rows those
+/// are; a Dual row turns them off even though it acts on display only today, so step 2 cannot widen
+/// `see`/`act` past a fast path that ignores the graph.
+#[test]
+fn rows_beyond_containment_turn_the_listing_fast_paths_off() {
+    let row = |id: &str, type_id: String| identity::Relation {
+        id: id.into(),
+        type_id,
+        ends: Vec::new(),
+        since_at: None,
+        until_at: None,
+        ..serde_json::from_value(json!({"id": id, "type_id": "x"})).unwrap()
+    };
+    let contains = row("c", identity::contains_type_id("acct"));
+    let legacy = row("l", identity::CONTAINS_RELTYPE.into());
+    let dual = row("d", RelType::dual("acct").id);
+    assert!(!identity::beyond_containment(&[], "acct"));
+    assert!(!identity::beyond_containment(&[contains.clone(), legacy.clone()], "acct"));
+    assert!(identity::beyond_containment(&[contains, legacy, dual], "acct"));
+    // another account's Contains id is no Contains here
+    assert!(identity::beyond_containment(&[row("o", identity::contains_type_id("other"))], "acct"));
+}
+
 #[test]
 fn acting_is_decided_only_at_live_rows() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/identity");
