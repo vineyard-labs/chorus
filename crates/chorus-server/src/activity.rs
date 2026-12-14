@@ -1097,32 +1097,10 @@ fn queue(
         });
         // Advanced "reply as mentioned member" (§7): an inline reply speaks as the recipient's
         // member this message names (not one of its authors) instead of whoever is fronting
-        if pref(conn, &recipient, "notify_chat")?.and_then(|v| v.get("reply_as_mentioned").and_then(Value::as_bool))
-            == Some(true)
+        if reply_as_mentioned_on(conn, &recipient)?
+            && let Some(member) = reply_as_mentioned(conn, &recipient, p, &policy, now)?
         {
-            let raw_authors: Vec<String> = p
-                .get("authors")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-            let resolved_authors = crate::access::identity::resolve_current(conn, &recipient, &raw_authors, now)?;
-            'reply_as: for e in p.get("entities").and_then(Value::as_array).into_iter().flatten() {
-                if e.get("type").and_then(Value::as_str) == Some("mention")
-                    && e.get("target_type").and_then(Value::as_str) == Some("member")
-                    && let Some(m) = e.get("target_id").and_then(Value::as_str)
-                    && account_of_member(conn, m)?.as_deref() == Some(recipient.as_str())
-                {
-                    for heir in crate::access::identity::resolve_current(conn, &recipient, &[m.to_string()], now)? {
-                        if !resolved_authors.contains(&heir) && policy.speakers.allows(Some(&heir)) {
-                            payload["reply_as"] = json!(heir);
-                            break 'reply_as;
-                        }
-                    }
-                }
-            }
+            payload["reply_as"] = json!(member);
         }
         // D-098: title the chat for its first kept member. Pick an eligible member for an
         // inline reply, since the kept set and speaker list can differ. Keep the base title so
@@ -1149,6 +1127,48 @@ fn queue(
         .execute(params![id, recipient, kind, o.id, serde_json::to_string(&payload)?, now])?;
     }
     Ok(())
+}
+
+fn reply_as_mentioned_on(conn: &Connection, recipient: &str) -> anyhow::Result<bool> {
+    Ok(pref(conn, recipient, "notify_chat")?.and_then(|v| v.get("reply_as_mentioned").and_then(Value::as_bool))
+        == Some(true))
+}
+
+/// The member an inline reply to the message `source` speaks as under "reply as mentioned member"
+/// (§7): the first of the recipient's members it mentions, read through lineage at `at`, that is
+/// not one of its (equally read) authors and that `policy`'s speakers allow. `queue` asks it at
+/// enqueue and `process_due` again at delivery, so a remap made, ended or reversed in between
+/// changes who replies (I3f r2, Astra 5).
+fn reply_as_mentioned(
+    conn: &Connection,
+    recipient: &str,
+    source: &Value,
+    policy: &chorus_core::identity::access::ChatPolicy,
+    at: i64,
+) -> anyhow::Result<Option<String>> {
+    let raw_authors: Vec<String> = source
+        .get("authors")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let authors = crate::access::identity::resolve_current(conn, recipient, &raw_authors, at)?;
+    for e in source.get("entities").and_then(Value::as_array).into_iter().flatten() {
+        if e.get("type").and_then(Value::as_str) == Some("mention")
+            && e.get("target_type").and_then(Value::as_str) == Some("member")
+            && let Some(m) = e.get("target_id").and_then(Value::as_str)
+            && account_of_member(conn, m)?.as_deref() == Some(recipient)
+        {
+            for heir in crate::access::identity::resolve_current(conn, recipient, &[m.to_string()], at)? {
+                if !authors.contains(&heir) && policy.speakers.allows(Some(&heir)) {
+                    return Ok(Some(heir));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn format_whom(names: &[String]) -> Option<String> {
@@ -1324,6 +1344,37 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
                             continue;
                         }
                         payload_changed = true;
+                    } else if matches!(kind.as_str(), "mention" | "dm" | "reply" | "message" | "member_dm") {
+                        // who an inline reply speaks as is chosen again now, the way `queue` chose
+                        // it: from the mention, or else the queued speaker read through lineage, so
+                        // a remap made, ended or reversed since enqueue is honoured (I3f r2, Astra 5)
+                        let source = match source_op_id.as_deref() {
+                            Some(op_id) => crate::oplog::by_id(conn, op_id)?,
+                            None => None,
+                        };
+                        let queued = p.get("reply_as").and_then(Value::as_str).map(str::to_string);
+                        let chosen = match &source {
+                            Some(op) if reply_as_mentioned_on(conn, &recipient)? => {
+                                reply_as_mentioned(conn, &recipient, &op.payload, &policy, now)?
+                            }
+                            _ => match &queued {
+                                Some(m) => crate::access::identity::resolve_current(conn, &recipient, &[m.clone()], now)?
+                                    .into_iter()
+                                    .find(|h| policy.speakers.allows(Some(h))),
+                                None => None,
+                            },
+                        };
+                        if chosen != queued {
+                            match &chosen {
+                                Some(m) => p["reply_as"] = json!(m),
+                                None => {
+                                    if let Some(obj) = p.as_object_mut() {
+                                        obj.remove("reply_as");
+                                    }
+                                }
+                            }
+                            payload_changed = true;
+                        }
                     }
                     payload_changed |= crate::access::notify::payload(conn, &mut p, &policy)?;
                 }

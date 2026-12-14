@@ -824,6 +824,71 @@ fn an_offline_dm_is_judged_at_its_written_time_across_remap_boundaries() {
     }
 }
 
+/// I3f r2 (Astra 5): "reply as the mentioned member" in an open room is chosen again at delivery,
+/// from the original mention and authors through the same helper as at enqueue: a member replaced
+/// before delivery is replied as by its heir, an ended one by nobody, a reversal gives it back.
+#[test]
+fn a_queued_inline_reply_speaker_is_chosen_again_at_delivery() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let b_self = w.member(&b, "Bravo");
+    let wren = w.member(&a, "Wren");
+    let ember = w.member(&a, "Ember");
+    let other = w.member(&a, "Other");
+    let shared = w.space(&a, "shared", "Club");
+    w.join(&a, &shared, &b);
+    let ch = w.channel(&a, &shared, "text", "general", json!({}));
+    w.pref(&a, "notify_chat", json!({"reply_as_mentioned": true}));
+    w.legacy_switch(&a, json!([World::entry("front", &other)]));
+
+    let mention = |w: &mut World, members: &[&str]| -> String {
+        let at = w.at();
+        let entities: Vec<Value> = members.iter().map(|m| World::mention(m)).collect();
+        w.say_at(&b, &shared, &ch, &[&b_self], "hey", at, json!({ "entities": entities }))
+    };
+    let reply_as = |w: &World, m: &str| -> Option<String> {
+        let raw: String = w
+            .c
+            .query_row(
+                "SELECT payload FROM notification WHERE recipient_account_id = ?1 AND json_extract(payload, '$.message_id') = ?2",
+                rusqlite::params![&a, m],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<Value>(&raw).unwrap()["reply_as"].as_str().map(str::to_string)
+    };
+
+    // queued as Wren, Wren → Ember before delivery: Ember replies
+    let m1 = mention(&mut w, &[&wren]);
+    assert_eq!(reply_as(&w, &m1).as_deref(), Some(wren.as_str()));
+    let t = w.at();
+    let r1 = create_remap(&mut w, &a, t, None, json!([remap_entry("e1", &[&wren], &[&ember], "replaced")]));
+    let now = w.at();
+    activity::process_due(&w.c, now).unwrap();
+    assert_eq!(reply_as(&w, &m1).as_deref(), Some(ember.as_str()), "the heir replies");
+
+    // queued as Ember (Wren read through lineage), then Ember ended: nobody to reply as
+    let m2 = mention(&mut w, &[&wren]);
+    assert_eq!(reply_as(&w, &m2).as_deref(), Some(ember.as_str()));
+    let t = w.at();
+    let r2 = create_remap(&mut w, &a, t, None, json!([remap_entry("e2", &[&ember], &[], "ended")]));
+    let now = w.at();
+    activity::process_due(&w.c, now).unwrap();
+    assert_eq!(reply_as(&w, &m2), None, "an ended member replies as nobody");
+
+    // queued while both remaps apply (Wren has no heir, so Other, named second, replies), then
+    // both reversed: Wren, named first, replies again
+    let m3 = mention(&mut w, &[&wren, &other]);
+    assert_eq!(reply_as(&w, &m3).as_deref(), Some(other.as_str()));
+    reverse_remap(&mut w, &a, &r2, true);
+    reverse_remap(&mut w, &a, &r1, true);
+    let now = w.at();
+    activity::process_due(&w.c, now).unwrap();
+    assert_eq!(reply_as(&w, &m3).as_deref(), Some(wren.as_str()), "a reversal gives the reply back");
+}
+
 #[test]
 fn identity_cache_stays_equal_to_cold_resolve_across_remaps_and_bounds() {
     let mut w = World::new();
