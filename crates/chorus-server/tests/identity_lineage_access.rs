@@ -719,6 +719,48 @@ fn recorded_speakers_read_through_lineage_for_edits_reactions_old_ids_swaps_and_
     w.say(&a, &shared, &ch_ex, &[&other], "other speaks");
 }
 
+/// I3f r2 (Astra 3): `@front` after a swap is read through lineage once. A fronts, A ↔ B swap:
+/// `@front` is B now, under B's own rule; resolving it twice would read A's rule instead.
+#[test]
+fn front_mentions_after_a_swap_resolve_once_under_the_heirs_rule() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let swap_a = w.member(&a, "SwapA");
+    let swap_b = w.member(&a, "SwapB");
+    let writer = w.member(&a, "Writer");
+    let home = internal(&mut w, &a);
+    let room = w.channel(&a, &home, "text", "notes", json!({}));
+    w.legacy_switch(&a, json!([World::entry("front", &swap_a)]));
+    let t = w.at();
+    create_remap(
+        &mut w,
+        &a,
+        t,
+        None,
+        json!([
+            remap_entry("e1", &[&swap_a], &[&swap_b], "replaced"),
+            remap_entry("e2", &[&swap_b], &[&swap_a], "replaced"),
+        ]),
+    );
+    let pings = |w: &mut World| -> i64 {
+        let at = w.at();
+        let m = w.say_at(&a, &home, &room, &[&writer], "@front", at, json!({"entities": [World::mention_front(None)]}));
+        w.count(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND json_extract(payload, '$.message_id') = ?2",
+            &[&a, &m],
+        )
+    };
+    // `@front` is SwapB (SwapA reads as SwapB): SwapB's own rule says never
+    w.pref(&a, &format!("notify_member:{swap_a}"), json!({"mentions": "always"}));
+    w.pref(&a, &format!("notify_member:{swap_b}"), json!({"mentions": "never"}));
+    assert_eq!(pings(&mut w), 0, "a muted heir must not ring through the other side of the swap");
+    // and the other way round
+    w.pref(&a, &format!("notify_member:{swap_a}"), json!({"mentions": "never"}));
+    w.pref(&a, &format!("notify_member:{swap_b}"), json!({"mentions": "always"}));
+    assert_eq!(pings(&mut w), 1, "the heir's own rule rings");
+}
+
 #[test]
 fn identity_cache_stays_equal_to_cold_resolve_across_remaps_and_bounds() {
     let mut w = World::new();

@@ -206,24 +206,21 @@ impl chorus_core::mentions::Directory for Directory<'_> {
         let subgroups = list("SELECT id FROM member_group WHERE effective_parent_id = ?1 AND deleted_at IS NULL");
         Some((account, members, subgroups))
     }
-    /// D-085: a configured account's `@front` is the `mentions` pool of the channel's front,
-    /// read through lineage (`Current` at `t`, IDENTITY §4.4).
+    /// D-085: a configured account's `@front` is the `mentions` pool of the channel's front. The
+    /// ids are as recorded, like every other mention target: each caller reads them through
+    /// lineage once (I3f r2, Astra 3; resolving here too mapped a swap back).
     fn fronting_at(&self, account: &str, t: i64) -> Vec<String> {
-        let raw = if let Ok(Some(members)) =
-            crate::fronts::purpose_members(self.conn, account, self.channel, "mentions", t)
-        {
-            members
-        } else {
-            self.conn
-                .prepare_cached(
-                    "SELECT subject_id FROM front_interval WHERE account_id = ?1 AND subject_type = 'member'
-                     AND level IN ('front', 'cocon') AND start_at <= ?2 AND (end_at IS NULL OR end_at > ?2)
-                     ORDER BY position",
-                )
-                .and_then(|mut st| st.query_map(params![account, t], |r| r.get(0))?.collect::<Result<Vec<String>, _>>())
-                .unwrap_or_default()
-        };
-        crate::access::identity::resolve_current(self.conn, account, &raw, t).unwrap_or(raw)
+        if let Ok(Some(members)) = crate::fronts::purpose_members(self.conn, account, self.channel, "mentions", t) {
+            return members;
+        }
+        self.conn
+            .prepare_cached(
+                "SELECT subject_id FROM front_interval WHERE account_id = ?1 AND subject_type = 'member'
+                 AND level IN ('front', 'cocon') AND start_at <= ?2 AND (end_at IS NULL OR end_at > ?2)
+                 ORDER BY position",
+            )
+            .and_then(|mut st| st.query_map(params![account, t], |r| r.get(0))?.collect::<Result<Vec<String>, _>>())
+            .unwrap_or_default()
     }
 }
 
