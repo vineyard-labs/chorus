@@ -83,9 +83,14 @@ Rules:
   those ids. Filtered per-account digests can change when projections disappear; their cache is
   cleared with the purge. Core treats such an op as opaque (`op::is_purged`): stored, never projected, on the
   server and on every device that receives it, and a device may not send one (`op::validate_new`).
-  Apps cannot purge (D-053). Everything else that
-  can hold the target's content is declared in `data_locations.rs` (D-443, D-457) and erased in
-  the same transaction; the file is then rewritten so its free pages keep nothing.
+  Apps cannot purge applied history (D-053). The one narrow exception is **D-262** (`IDENTITY.md`
+  §8.7): a `front.review_resolve` v2 batch with `resolution: "erase"` for every whole-op held item
+  of a **never-applied** held op triggers the exact same transactional `purge.rs` +
+  `data_locations.rs` + export-invalidation + free-page-scrub + `data/purge.log` path inside one
+  write transaction, and is refused for any op that was ever applied or replaced by a folded op.
+  Everything else that can hold the target's content is declared in `data_locations.rs` (D-443,
+  D-457) and erased in the same transaction; the file is then rewritten so its free pages keep
+  nothing.
 - A new table, or a new text/blob column on a table that is not a projection, must be declared in
   `crates/chorus-server/src/data_locations.rs` (content, or plain with a reason, and its purge
   rule); `the_schema_holds_no_unregistered_user_content` fails until it is.
