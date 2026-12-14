@@ -44,6 +44,7 @@ export class Lineage {
   /** The next moment an answer changes on its own: a remap dated later starts, or one ends. */
   readonly until: number;
   private readonly rows: { remaps: unknown[]; entries: unknown[]; members: unknown[] };
+  private rowsJsonCache: string | undefined;
   private readonly byEntry = new Map<string, Change>();
   /** Everyone a change starts from: any other id reads as itself, with no call. */
   private readonly named = new Set<string>();
@@ -82,6 +83,8 @@ export class Lineage {
   }
 
   get empty(): boolean { return !this.named.size; }
+  /** Serialized projected remap tables for core entry points that read lineage alongside another rule. */
+  get rawRowsJson(): string { return (this.rowsJsonCache ??= JSON.stringify(this.rows)); }
 
   private ask(ids: Iterable<string>, writtenAt: number, reading: LineageReading): Map<string, Heirs> {
     const items = [...ids].map((id) => ({ id, written_at: writtenAt }));

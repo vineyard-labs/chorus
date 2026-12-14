@@ -139,6 +139,27 @@ pub fn default_speaker_for_front(
     wrap(api::default_speaker_for_front(&context_json, &system_json, &body_id, &front_id))
 }
 
+#[uniffi::export]
+pub fn default_speaker_for_front_with_lineage(
+    context_json: String,
+    system_json: String,
+    body_id: String,
+    front_id: String,
+    rows_json: String,
+    choices_json: String,
+    at: i64,
+) -> Result<String, CoreError> {
+    wrap(api::default_speaker_for_front_with_lineage(
+        &context_json,
+        &system_json,
+        &body_id,
+        &front_id,
+        &rows_json,
+        &choices_json,
+        at,
+    ))
+}
+
 /// Who a read marks (SPEC §5.3 "track reading per member"): fronting JSON
 /// (`[{member_id, is_primary, level}]`) → reader ids (`""` = the account, then the members
 /// fronting or co-con when `per_member`); send one `read.mark` per reader.

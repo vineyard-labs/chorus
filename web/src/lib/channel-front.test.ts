@@ -93,4 +93,13 @@ it('resolves Current lineage for channelSpeaker across configured fronts, splits
   // Swap on legacy account resolves once (`swapA -> swapB`)
   const legacy = { ...p, front_systems: undefined };
   expect(channelSpeaker(legacy, account, 'c', { mode: 'front', fronting: [{ member_id: swapA, is_primary: true, level: 'front' }], members: live }, lineage)).toEqual([swapB]);
+
+  // Missing channel front on configured account still picks choices / self / sticky member (Fox M1)
+  const missingFront = {
+    ...p,
+    rows: { ...p.rows, pref: { ...p.rows.pref, [`${account}||authorship_front:missing`]: row({ value: 'unknown_front' }) } },
+  };
+  expect(channelSpeaker(missingFront, account, 'missing', { mode: 'front', members: live }, lineage, [moss])).toEqual([fern]);
+  expect(channelSpeaker(missingFront, account, 'missing', { mode: 'member', member: wren, members: live }, lineage)).toEqual([ember]);
+  expect(channelSpeaker(missingFront, account, 'missing', { mode: 'front', self_member: ember, members: live }, lineage)).toEqual([ember]);
 });

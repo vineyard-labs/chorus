@@ -29,6 +29,8 @@ data class Byline(val ids: List<String>, val seps: List<String>, val recorded: L
  */
 class Lineage private constructor(private val rows: String, val me: String, val at: Long, changes: List<Change>,
     private val ask: (String, String, Long, String) -> String) {
+    /** Serialized projected remap tables for core entry points that read lineage alongside another rule. */
+    internal val rawRows: String get() = rows
     /** One change of a remap that is not reversed. */
     data class Change(val remap: String, val entry: String, val mode: String, val from: List<String>, val to: List<String>,
         val effectiveAt: Long, val untilAt: Long?)

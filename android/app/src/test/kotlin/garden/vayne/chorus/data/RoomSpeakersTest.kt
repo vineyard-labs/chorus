@@ -29,13 +29,12 @@ class RoomSpeakersTest {
             .put("a||autoproxy:c", JSONObject().put("exists", true).put("fields", JSONObject().put("value", payload.getJSONObject("value"))))))
         val setting = ChatSpeaker.preferences(projection, "a", listOf(ChatChannel("c", "s", "text", "general", null)))["c"]!!
         assertEquals(listOf("rin", "june"), setting.members)
-        val picked = ChatSpeaker.pick(model(setting), "c", core = { input ->
-            val context = JSONObject(input)
-            assertEquals("member", context.getString("mode"))
-            assertEquals("rin", context.getString("member"))
+        val picked = ChatSpeaker.pick(model(setting), "c", withLineage = { _, _, _, _, _, choices, _ ->
+            assertEquals("""["rin","june"]""", choices)
             """["rin"]"""
         })
         assertEquals("rin", picked)
+        assertEquals("rin", ChatSpeaker.pick(model(setting), "c"))
     }
 
     @Test fun ourMessagesByAnySpeakerSitOnOurSide() {

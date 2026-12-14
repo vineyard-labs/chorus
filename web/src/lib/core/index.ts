@@ -138,6 +138,24 @@ export const core = {
   defaultSpeaker: (context: SpeakerContext): string[] => JSON.parse(wasm.defaultSpeaker(JSON.stringify(context))),
   defaultSpeakerForFront: (context: SpeakerContext, system: FrontSystem, bodyId: string, frontId = ''): string[] =>
     JSON.parse(wasm.defaultSpeakerForFront(JSON.stringify(context), JSON.stringify(system), bodyId, frontId)),
+  defaultSpeakerForFrontWithLineage: (
+    context: SpeakerContext,
+    system: FrontSystem | null,
+    bodyId: string,
+    frontId: string,
+    rowsJson: string,
+    choices: readonly string[] | null,
+    at: number,
+  ): string[] =>
+    JSON.parse(wasm.defaultSpeakerForFrontWithLineage(
+      JSON.stringify(context),
+      system ? JSON.stringify(system) : '',
+      bodyId,
+      frontId,
+      rowsJson,
+      choices ? JSON.stringify(choices) : '',
+      at,
+    )),
   /** Who a read marks: `''` (the account), then the members reading with it (SPEC §5.3). */
   readReaders: (perMember: boolean, fronting: { member_id: string; is_primary: boolean; level: string }[]): string[] =>
     JSON.parse(wasm.readReaders(perMember, JSON.stringify(fronting))),
