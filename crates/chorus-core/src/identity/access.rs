@@ -780,8 +780,11 @@ pub fn profile_posts(cfg: &Config, c: &Counted, member: &str) -> Vec<String> {
     let mut out = vec![member.to_string()];
     let edges = c.edges.get(&Effect::Posts).map(Vec::as_slice).unwrap_or(&[]);
     for e in edges {
-        if e.from == member && cfg.members.get(&e.to).is_some_and(|m| m.active()) && !out.contains(&e.to) {
-            out.push(e.to.clone());
+        if e.from == member
+            && cfg.members.get(e.to.as_str()).is_some_and(|m| m.active())
+            && !out.iter().any(|o| e.to == *o)
+        {
+            out.push(e.to.to_string());
         }
     }
     out

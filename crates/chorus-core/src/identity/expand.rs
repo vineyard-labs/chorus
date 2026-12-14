@@ -62,14 +62,82 @@ pub enum EdgeKind {
     Transitive,
 }
 
+/// An id in an [`Edge`]: one shared allocation per member, row or type per resolve, cloned by
+/// count instead of copied, because a 500-member account's stage 3 holds thousands of edges
+/// (IDENTITY_STEP2 §3 performance gates, R2a1 r2). It reads, compares, orders and serializes
+/// exactly like the string it holds.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EdgeId(std::sync::Arc<str>);
+
+impl EdgeId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for EdgeId {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for EdgeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl std::fmt::Display for EdgeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for EdgeId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl From<&str> for EdgeId {
+    fn from(s: &str) -> Self {
+        EdgeId(s.into())
+    }
+}
+
+impl From<String> for EdgeId {
+    fn from(s: String) -> Self {
+        EdgeId(s.into())
+    }
+}
+
+impl PartialEq<str> for EdgeId {
+    fn eq(&self, other: &str) -> bool {
+        *self.0 == *other
+    }
+}
+
+impl PartialEq<&str> for EdgeId {
+    fn eq(&self, other: &&str) -> bool {
+        *self.0 == **other
+    }
+}
+
+impl PartialEq<String> for EdgeId {
+    fn eq(&self, other: &String) -> bool {
+        *self.0 == **other
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Edge {
-    pub from: String,
-    pub to: String,
-    pub relation: String,
+    pub from: EdgeId,
+    pub to: EdgeId,
+    pub relation: EdgeId,
     /// The type id of the row that decided this pair, for [`Reason::Edge`] (§1.5). Stage 4 sees
     /// only `Counted`, so the type travels with the edge.
-    pub reltype: String,
+    pub reltype: EdgeId,
     pub kind: EdgeKind,
     /// The deciding type's `transitive` flag (§5.1): §5.3 step 5 lets a path use at most one edge
     /// whose flag is false.
@@ -139,7 +207,7 @@ pub(super) fn counted_for<const FULL_GRAPH: bool>(cfg: &Config, fronts: &Fronts,
     let active: Vec<_> =
         fronts.fronts.iter().filter(|(_, f)| !f.deleted).map(|(id, f)| (id.as_str(), f.effective.as_slice())).collect();
     let hidden = display(cfg, &active, at, &rows);
-    let Graph { effects: edges, present: present_edges, inseparable } = edges(cfg, at, &rows);
+    let Graph { effects: edges, present: present_edges, inseparable, closed } = edges(cfg, at, &rows);
     let body = cfg.account_id.as_str();
     let front = fronts.fronts.get(body).filter(|f| !f.deleted);
     let _ = front;
@@ -186,7 +254,6 @@ pub(super) fn counted_for<const FULL_GRAPH: bool>(cfg: &Config, fronts: &Fronts,
         Some(list) if !list.is_empty() && !here.is_empty() => reach_against_sorted(&here, Effect::Shown, list),
         _ => here.clone(),
     };
-    let closed = closed_cycles(&edges, &present_edges);
     Settle::Settled {
         value: Counted {
             at,
@@ -214,42 +281,41 @@ pub(super) fn counted_for<const FULL_GRAPH: bool>(cfg: &Config, fronts: &Fronts,
 /// through more than one relation ([`has_cycle_through_two_relations`]); components are sorted, and
 /// reported in a stable order.
 pub fn closed_cycles(edges: &BTreeMap<Effect, Vec<Edge>>, present: &BTreeMap<String, Vec<Edge>>) -> Vec<Vec<String>> {
-    // Filter to graphs with at least 2 distinct relations (a single-relation graph cannot have a
-    // cycle through two relations) and deduplicate identical `(from, to, relation)` graphs so
-    // effects that share the same edge topology (e.g. Dual's 7 direct + 5 present effects) run
-    // Tarjan once instead of 12 times.
-    let mut graphs: Vec<&[Edge]> = Vec::new();
-    for list in edges.values().chain(present.values()).map(Vec::as_slice) {
-        if list.len() < 2 {
+    let all = || edges.values().chain(present.values()).flat_map(|l| l.iter());
+    // Intern member and relation ids once in sorted `Vec`s.
+    let mut names: Vec<&str> = all().flat_map(|e| [e.from.as_str(), e.to.as_str()]).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut relations: Vec<&str> = all().map(|e| e.relation.as_str()).collect();
+    relations.sort_unstable();
+    relations.dedup();
+    let at = |list: &[&str], id: &str| list.binary_search(&id).unwrap() as u32;
+    let lists: Vec<Vec<(u32, u32, u32)>> = edges
+        .values()
+        .chain(present.values())
+        .map(|l| l.iter().map(|e| (at(&names, &e.from), at(&names, &e.to), at(&relations, &e.relation))).collect())
+        .collect();
+    cycles_of(names.len(), &lists, |i| names[i].to_string())
+}
+
+/// Tarjan over each graph of `(from, to, relation)` indices below `n`; each strongly connected
+/// component with a cycle through two relations, as its sorted ids, once, in a stable order.
+///
+/// Only graphs with at least two distinct relations can hold one (a single-relation graph cannot
+/// have a cycle through two relations), and each topology runs once, so effects that share one
+/// edge set (e.g. Dual's 7 direct + 5 present effects) run Tarjan once.
+fn cycles_of(n: usize, lists: &[Vec<(u32, u32, u32)>], name: impl Fn(usize) -> String) -> Vec<Vec<String>> {
+    let mut graphs: Vec<&[(u32, u32, u32)]> = Vec::new();
+    for list in lists.iter().map(Vec::as_slice) {
+        if list.len() < 2 || list.iter().all(|e| e.2 == list[0].2) || graphs.contains(&list) {
             continue;
         }
-        let first_rel = list[0].relation.as_str();
-        if list.iter().all(|e| e.relation == first_rel) {
-            continue;
-        }
-        let duplicate = graphs.iter().any(|prev| {
-            prev.len() == list.len()
-                && prev.iter().zip(list).all(|(a, b)| a.from == b.from && a.to == b.to && a.relation == b.relation)
-        });
-        if !duplicate {
-            graphs.push(list);
-        }
+        graphs.push(list);
     }
     if graphs.is_empty() {
         return Vec::new();
     }
-    // Intern all member ids once in a cache-friendly sorted Vec.
-    let mut names: Vec<&str> = Vec::new();
-    for list in &graphs {
-        for e in *list {
-            names.push(e.from.as_str());
-            names.push(e.to.as_str());
-        }
-    }
-    names.sort_unstable();
-    names.dedup();
-    let n = names.len();
-    let mut adjacency: Vec<Vec<(usize, &str)>> = vec![Vec::new(); n];
+    let mut adjacency: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n];
     let mut touched: Vec<usize> = Vec::new();
     let mut index: Vec<usize> = vec![usize::MAX; n];
     let mut low: Vec<usize> = vec![0; n];
@@ -266,13 +332,12 @@ pub fn closed_cycles(edges: &BTreeMap<Effect, Vec<Edge>>, present: &BTreeMap<Str
 
     for list in graphs {
         touched.clear();
-        for e in list {
-            let u = names.binary_search(&e.from.as_str()).unwrap();
-            let v = names.binary_search(&e.to.as_str()).unwrap();
+        for &(u, v, rel) in list {
+            let (u, v) = (u as usize, v as usize);
             if adjacency[u].is_empty() {
                 touched.push(u);
             }
-            adjacency[u].push((v, e.relation.as_str()));
+            adjacency[u].push((v, rel));
         }
         let mut counter = 0usize;
         for &start in &touched {
@@ -316,7 +381,7 @@ pub fn closed_cycles(edges: &BTreeMap<Effect, Vec<Edge>>, present: &BTreeMap<Str
                                 &mut seen_gen,
                                 &mut todo,
                             ) {
-                                let mut owned: Vec<String> = component.iter().map(|&i| names[i].to_string()).collect();
+                                let mut owned: Vec<String> = component.iter().map(|&i| name(i)).collect();
                                 sort::ord(&mut owned);
                                 cycles.insert(owned);
                             }
@@ -354,7 +419,7 @@ fn strongly_connected(edges: &[Edge]) -> Vec<Vec<String>> {
 /// answer is narrower than "any simple cycle": a cycle that alternates R, R', R, R' around four or
 /// more nodes is missed, which only under-reports the Advanced note and never changes an answer.
 fn has_cycle_through_two_relations(
-    adjacency: &[Vec<(usize, &str)>],
+    adjacency: &[Vec<(usize, u32)>],
     component: &[usize],
     in_comp: &mut [u32],
     stamp: u32,
@@ -365,7 +430,7 @@ fn has_cycle_through_two_relations(
     for &u in component {
         in_comp[u] = stamp;
     }
-    let mut first_rel: Option<&str> = None;
+    let mut first_rel: Option<u32> = None;
     let mut multi_rel = false;
     let mut inside_count = 0usize;
     for &u in component {
@@ -501,11 +566,11 @@ fn reach_against_sorted(seeds: &Pool, effect: Effect, edges: &[Edge]) -> Pool {
                 continue;
             }
             let reason = Reason::Edge {
-                relation: e.relation.clone(),
-                reltype: e.reltype.clone(),
+                relation: e.relation.to_string(),
+                reltype: e.reltype.to_string(),
                 effect,
-                from: e.from.clone(),
-                to: e.to.clone(),
+                from: e.from.to_string(),
+                to: e.to.to_string(),
             };
             let mut chain = Vec::with_capacity(why.len() + 1);
             chain.push(reason);
@@ -552,11 +617,11 @@ fn reach_indexed(seeds: &Pool, effect: Effect, next: &BTreeMap<&str, Vec<&Edge>>
                 continue;
             }
             let reason = Reason::Edge {
-                relation: e.relation.clone(),
-                reltype: e.reltype.clone(),
+                relation: e.relation.to_string(),
+                reltype: e.reltype.to_string(),
                 effect,
-                from: e.from.clone(),
-                to: e.to.clone(),
+                from: e.from.to_string(),
+                to: e.to.to_string(),
             };
             let mut chain = Vec::with_capacity(why.len() + 1);
             match walk {
@@ -637,6 +702,8 @@ struct Graph {
 
     /// Member → its `inseparable` class (§5.3 step 5).
     inseparable: BTreeMap<String, BTreeSet<String>>,
+    /// [`closed_cycles`] of `effects` and `present`.
+    closed: Vec<Vec<String>>,
 }
 
 #[derive(Default, serde::Serialize, Debug, PartialEq, Eq)]
@@ -908,31 +975,41 @@ fn edges(cfg: &Config, at: i64, rows: &[Row<'_>]) -> Graph {
         })
         .collect();
 
-    let mut direct_claims: [Vec<Claim<'_>>; 7] = Default::default();
-    let mut present_claims: [Vec<Claim<'_>>; 5] = Default::default();
-    let mut inseparable_claims: Vec<Claim<'_>> = Vec::new();
-    let mut pairs: Vec<(&str, &str, Option<bool>)> = Vec::new();
+    // Members by index in string order, so claims sort on integers (R2a1 r2 perf).
+    let names = Names::of(cfg);
+    let rank = winner_rank(rows);
+    let mut direct_claims: [Vec<Claim>; 7] = Default::default();
+    let mut present_claims: [Vec<Claim>; 5] = Default::default();
+    let mut inseparable_claims: Vec<Claim> = Vec::new();
+    // Every pair every row gives, in one arena that claims point into.
+    let mut pairs: Vec<Pair<'_>> = Vec::new();
     let mut direct_froms: Vec<&str> = Vec::new();
     let mut direct_tos: Vec<&str> = Vec::new();
     let mut direct_peers: Vec<&str> = Vec::new();
+    let mut ix: Vec<u32> = Vec::new();
+    let mut iy: Vec<u32> = Vec::new();
 
-    for (row, expanded) in rows.iter().zip(&expanded_rows) {
-        pairs.clear();
+    for (ri, (row, expanded)) in rows.iter().zip(&expanded_rows).enumerate() {
+        let ri = ri as u32;
+        let first = pairs.len();
         if let Some(ExpandedRow { froms, tos, peers }) = expanded {
             if row.directional && !row.symmetric {
-                for x in froms {
-                    for y in tos {
+                names.indices(froms.iter().map(String::as_str), &mut ix);
+                names.indices(tos.iter().map(String::as_str), &mut iy);
+                for (x, &xi) in froms.iter().zip(&ix) {
+                    for (y, &yi) in tos.iter().zip(&iy) {
                         if x != y {
-                            pairs.push((x.as_str(), y.as_str(), Some(true)));
-                            pairs.push((y.as_str(), x.as_str(), Some(false)));
+                            pairs.push(Pair { x, y, xi, yi, forward: Some(true) });
+                            pairs.push(Pair { x: y, y: x, xi: yi, yi: xi, forward: Some(false) });
                         }
                     }
                 }
             } else {
-                for x in peers {
-                    for y in peers {
+                names.indices(peers.iter().map(String::as_str), &mut ix);
+                for (x, &xi) in peers.iter().zip(&ix) {
+                    for (y, &yi) in peers.iter().zip(&ix) {
                         if x != y {
-                            pairs.push((x.as_str(), y.as_str(), None));
+                            pairs.push(Pair { x, y, xi, yi, forward: None });
                         }
                     }
                 }
@@ -963,19 +1040,22 @@ fn edges(cfg: &Config, at: i64, rows: &[Row<'_>]) -> Graph {
                 }
             }
             if row.directional && !row.symmetric {
-                for &x in &direct_froms {
-                    for &y in &direct_tos {
+                names.indices(direct_froms.iter().copied(), &mut ix);
+                names.indices(direct_tos.iter().copied(), &mut iy);
+                for (&x, &xi) in direct_froms.iter().zip(&ix) {
+                    for (&y, &yi) in direct_tos.iter().zip(&iy) {
                         if x != y {
-                            pairs.push((x, y, Some(true)));
-                            pairs.push((y, x, Some(false)));
+                            pairs.push(Pair { x, y, xi, yi, forward: Some(true) });
+                            pairs.push(Pair { x: y, y: x, xi: yi, yi: xi, forward: Some(false) });
                         }
                     }
                 }
             } else {
-                for &x in &direct_peers {
-                    for &y in &direct_peers {
+                names.indices(direct_peers.iter().copied(), &mut ix);
+                for (&x, &xi) in direct_peers.iter().zip(&ix) {
+                    for (&y, &yi) in direct_peers.iter().zip(&ix) {
                         if x != y {
-                            pairs.push((x, y, None));
+                            pairs.push(Pair { x, y, xi, yi, forward: None });
                         }
                     }
                 }
@@ -985,10 +1065,12 @@ fn edges(cfg: &Config, at: i64, rows: &[Row<'_>]) -> Graph {
         }
         // §5.3 step 5: `inseparable` resolves unordered pairs by step 4's priority before taking
         // connected components, so higher-priority `false` overrides lower-priority `true`.
+        let (mine, rr) = (first..pairs.len(), rank[ri as usize]);
+        let at = |pi: usize| (pi as u32, &pairs[pi]);
         if has_true_inseparable && let Some(val) = row.effects.inseparable {
-            for &(x, y, _) in &pairs {
-                if x < y {
-                    claim(&mut inseparable_claims, row, x, y, Some(val));
+            for (pi, p) in mine.clone().map(at) {
+                if p.x < p.y {
+                    claim(&mut inseparable_claims, ri, rr, pi, p, Some(val));
                 }
             }
         }
@@ -1003,9 +1085,8 @@ fn edges(cfg: &Config, at: i64, rows: &[Row<'_>]) -> Graph {
             }
             let Some(value) = row.effects.of(effect) else { continue };
             let list = &mut direct_claims[i];
-            for &(x, y, forward) in &pairs {
-                let value = read(value, forward);
-                claim(list, row, x, y, value);
+            for (pi, p) in mine.clone().map(at) {
+                claim(list, ri, rr, pi, p, read(value, p.forward));
             }
         }
         match &row.effects.present {
@@ -1017,8 +1098,8 @@ fn edges(cfg: &Config, at: i64, rows: &[Row<'_>]) -> Graph {
                         continue;
                     }
                     let list = &mut present_claims[i];
-                    for &(x, y, _) in &pairs {
-                        claim(list, row, x, y, Some(false));
+                    for (pi, p) in mine.clone().map(at) {
+                        claim(list, ri, rr, pi, p, Some(false));
                     }
                 }
             }
@@ -1029,30 +1110,47 @@ fn edges(cfg: &Config, at: i64, rows: &[Row<'_>]) -> Graph {
                     }
                     let Some(value) = by_purpose.get(purpose) else { continue };
                     let list = &mut present_claims[i];
-                    for &(x, y, forward) in &pairs {
-                        let value = read(value, forward);
-                        claim(list, row, x, y, value);
+                    for (pi, p) in mine.clone().map(at) {
+                        claim(list, ri, rr, pi, p, read(value, p.forward));
                     }
                 }
             }
         }
     }
+    let by_index = !names.missed.get();
+    let mut ids = EdgeIds::new(names.sorted.len(), rows.len());
+    // With every endpoint a member, each resolved graph is also kept as `(from, to, relation)`
+    // indices for the closed-cycle check, a relation as the first row with its id.
+    let relation = same_id_rows(rows);
+    let mut triples: Vec<Vec<(u32, u32, u32)>> = Vec::new();
+    let mut resolve = |claims: Vec<Claim>| {
+        let list = resolve_effect_claims(claims, &pairs, rows, by_index, &mut ids);
+        if by_index && !list.is_empty() {
+            triples.push(list.iter().map(|&(xi, yi, ri, _)| (xi, yi, relation[ri as usize])).collect());
+        }
+        list.into_iter().map(|(_, _, _, edge)| edge).collect::<Vec<Edge>>()
+    };
     let mut effects = BTreeMap::new();
     for (i, claims) in direct_claims.into_iter().enumerate() {
-        let list = resolve_effect_claims(claims);
+        let list = resolve(claims);
         if !list.is_empty() {
             effects.insert(DIRECT_EFFECTS[i], list);
         }
     }
     let mut present = BTreeMap::new();
     for (i, claims) in present_claims.into_iter().enumerate() {
-        let list = resolve_effect_claims(claims);
+        let list = resolve(claims);
         if !list.is_empty() {
             present.insert(PURPOSES[i].to_string(), list);
         }
     }
-    let inseparable = resolve_inseparable_classes(inseparable_claims);
-    Graph { effects, present, inseparable }
+    let closed = if by_index {
+        cycles_of(names.sorted.len(), &triples, |i| names.sorted[i].to_string())
+    } else {
+        closed_cycles(&effects, &present)
+    };
+    let inseparable = resolve_inseparable_classes(inseparable_claims, &pairs);
+    Graph { effects, present, inseparable, closed }
 }
 
 type UnexpandedKey = (EndKind, String);
@@ -1153,27 +1251,26 @@ fn unit_is_reciprocal(cfg: &Config, at: i64, unit: &[Row<'_>]) -> bool {
 /// §5.3 step 5: resolve `inseparable` unordered pairs by step 4's priority, then compute
 /// undirected connected components via dense integer union-find. Each member maps to its whole
 /// class, itself included.
-fn resolve_inseparable_classes(mut claims: Vec<Claim<'_>>) -> BTreeMap<String, BTreeSet<String>> {
+fn resolve_inseparable_classes<'a>(mut claims: Vec<Claim>, arena: &[Pair<'a>]) -> BTreeMap<String, BTreeSet<String>> {
     if claims.is_empty() {
         return BTreeMap::new();
     }
+    let xy = |c: &Claim| (arena[c.pi as usize].x, arena[c.pi as usize].y);
     claims.sort_unstable_by(|a, b| {
-        (a.y, a.x)
-            .cmp(&(b.y, b.x))
-            .then_with(|| b.row.priority.cmp(&a.row.priority))
-            .then_with(|| a.row.type_id.cmp(&b.row.type_id))
-            .then_with(|| a.row.id.cmp(&b.row.id))
+        let ((ax, ay), (bx, by)) = (xy(a), xy(b));
+        (ay, ax).cmp(&(by, bx)).then_with(|| a.rank.cmp(&b.rank))
     });
     let mut pairs: Vec<(&str, &str)> = Vec::new();
     let mut prev_key: Option<(&str, &str)> = None;
-    for c in claims {
-        let key = (c.y, c.x);
+    for c in &claims {
+        let (x, y) = xy(c);
+        let key = (y, x);
         if prev_key == Some(key) {
             continue;
         }
         prev_key = Some(key);
         if c.value {
-            pairs.push((c.x, c.y));
+            pairs.push((x, y));
         }
     }
     if pairs.is_empty() {
@@ -1219,38 +1316,48 @@ fn resolve_inseparable_classes(mut claims: Vec<Claim<'_>>) -> BTreeMap<String, B
 /// Step 4: for each ordered pair of one effect the highest priority whose value is not null
 /// decides; ties by (type id, row id) ascending. A winning `false` removes what a lower row would
 /// give, and leaves no edge.
-fn resolve_effect_claims(mut claims: Vec<Claim<'_>>) -> Vec<Edge> {
+///
+/// Claims sort by `(to, from)`, then winner first ([`winner_rank`]), which is directly the final
+/// edge order. `by_index`: every endpoint is a member of `Config`, so its [`Names`] index orders
+/// exactly as its id does and the sort runs on integers; otherwise it compares the ids.
+fn resolve_effect_claims<'a>(
+    mut claims: Vec<Claim>,
+    arena: &[Pair<'a>],
+    rows: &'a [Row<'a>],
+    by_index: bool,
+    ids: &mut EdgeIds<'a>,
+) -> Vec<(u32, u32, u32, Edge)> {
     if claims.is_empty() {
         return Vec::new();
     }
-    // Sort by (to, from), then winner-first (priority desc, type_id asc, row_id asc).
-    // Ordering by (to, from) directly produces the final edge order without a second sort.
-    claims.sort_unstable_by(|a, b| {
-        (a.y, a.x)
-            .cmp(&(b.y, b.x))
-            .then_with(|| b.row.priority.cmp(&a.row.priority))
-            .then_with(|| a.row.type_id.cmp(&b.row.type_id))
-            .then_with(|| a.row.id.cmp(&b.row.id))
-    });
-    let mut edges = Vec::with_capacity(claims.len());
-    let mut prev_key: Option<(&str, &str)> = None;
-    for c in claims {
-        let key = (c.y, c.x);
-        if prev_key == Some(key) {
-            continue;
-        }
-        prev_key = Some(key);
-        if !c.value {
-            continue;
-        }
-        edges.push(Edge {
-            from: c.x.to_string(),
-            to: c.y.to_string(),
-            relation: c.row.id.to_string(),
-            reltype: c.row.type_id.to_string(),
-            kind: EdgeKind::Direct,
-            transitive: c.row.transitive,
+    if by_index {
+        claims.sort_unstable_by_key(|c| (c.key, c.rank));
+    } else {
+        claims.sort_unstable_by(|a, b| {
+            let (pa, pb) = (&arena[a.pi as usize], &arena[b.pi as usize]);
+            (pa.y, pa.x).cmp(&(pb.y, pb.x)).then_with(|| a.rank.cmp(&b.rank))
         });
+    }
+    let mut edges = Vec::with_capacity(claims.len());
+    let mut prev: Option<&Pair<'a>> = None;
+    for c in &claims {
+        let p = &arena[c.pi as usize];
+        let same = prev.is_some_and(|q| if by_index { (q.yi, q.xi) == (p.yi, p.xi) } else { (q.y, q.x) == (p.y, p.x) });
+        prev = Some(p);
+        if same || !c.value {
+            continue;
+        }
+        let row = &rows[c.ri as usize];
+        let (relation, reltype) = ids.row(c.ri, row);
+        let edge = Edge {
+            from: ids.member(p.xi, p.x),
+            to: ids.member(p.yi, p.y),
+            relation,
+            reltype,
+            kind: EdgeKind::Direct,
+            transitive: row.transitive,
+        };
+        edges.push((p.xi, p.yi, c.ri, edge));
     }
     edges
 }
@@ -1258,16 +1365,125 @@ fn resolve_effect_claims(mut claims: Vec<Claim<'_>>) -> Vec<Edge> {
 const DIRECT_EFFECTS: [Effect; 7] =
     [Effect::See, Effect::SeeMessages, Effect::Act, Effect::Side, Effect::Shown, Effect::Listed, Effect::Posts];
 
-struct Claim<'a> {
+/// One ordered pair a row gives, with both members' [`Names`] indices.
+struct Pair<'a> {
     x: &'a str,
     y: &'a str,
-    value: bool,
-    row: &'a Row<'a>,
+    xi: u32,
+    yi: u32,
+    forward: Option<bool>,
 }
 
-fn claim<'a>(out: &mut Vec<Claim<'a>>, row: &'a Row<'a>, x: &'a str, y: &'a str, value: Option<bool>) {
+/// One row's value for one pair of one effect: `key` orders by `(to, from)` index, `rank` is the
+/// row's [`winner_rank`], `pi` the pair in the arena, `ri` the row's index in `rows`.
+struct Claim {
+    key: u64,
+    rank: u32,
+    pi: u32,
+    ri: u32,
+    value: bool,
+}
+
+fn claim(out: &mut Vec<Claim>, ri: u32, rank: u32, pi: u32, p: &Pair<'_>, value: Option<bool>) {
     if let Some(value) = value {
-        out.push(Claim { x, y, value, row });
+        out.push(Claim { key: u64::from(p.yi) << 32 | u64::from(p.xi), rank, pi, ri, value });
+    }
+}
+
+/// For each row, the first row with the same id: the closed-cycle check's relation.
+fn same_id_rows(rows: &[Row<'_>]) -> Vec<u32> {
+    let mut order: Vec<u32> = (0..rows.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| rows[a as usize].id.cmp(&rows[b as usize].id).then(a.cmp(&b)));
+    let mut out = vec![0; rows.len()];
+    let mut first = 0;
+    for (k, &ri) in order.iter().enumerate() {
+        if k == 0 || rows[ri as usize].id != rows[order[k - 1] as usize].id {
+            first = ri;
+        }
+        out[ri as usize] = first;
+    }
+    out
+}
+
+/// Each row's place in step 4's winner order: priority descending, then type id, then row id.
+fn winner_rank(rows: &[Row<'_>]) -> Vec<u32> {
+    let mut order: Vec<u32> = (0..rows.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let (a, b) = (&rows[a as usize], &rows[b as usize]);
+        b.priority.cmp(&a.priority).then_with(|| a.type_id.cmp(&b.type_id)).then_with(|| a.id.cmp(&b.id))
+    });
+    let mut rank = vec![0; rows.len()];
+    for (place, &ri) in order.iter().enumerate() {
+        rank[ri as usize] = place as u32;
+    }
+    rank
+}
+
+/// The account's member ids in string order (`Config.members` is ordered): an endpoint's index
+/// orders exactly as its id. An endpoint that is no member gets [`Names::MISS`] and sets `missed`,
+/// and its claims then sort by id.
+struct Names<'a> {
+    sorted: Vec<&'a str>,
+    missed: std::cell::Cell<bool>,
+}
+
+impl<'a> Names<'a> {
+    const MISS: u32 = u32::MAX;
+
+    fn of(cfg: &'a Config) -> Self {
+        Names { sorted: cfg.members.keys().map(String::as_str).collect(), missed: std::cell::Cell::new(false) }
+    }
+
+    fn indices<'s>(&self, ids: impl Iterator<Item = &'s str>, out: &mut Vec<u32>) {
+        out.clear();
+        for id in ids {
+            out.push(match self.sorted.binary_search(&id) {
+                Ok(i) => i as u32,
+                Err(_) => {
+                    self.missed.set(true);
+                    Self::MISS
+                }
+            });
+        }
+    }
+}
+
+/// One shared [`EdgeId`] per member, row and type of one `edges` call, so equal ids are one
+/// allocation.
+struct EdgeIds<'a> {
+    members: Vec<Option<EdgeId>>,
+    others: BTreeMap<&'a str, EdgeId>,
+    rows: Vec<Option<(EdgeId, EdgeId)>>,
+    row_ids: BTreeMap<&'a str, EdgeId>,
+    types: BTreeMap<&'a str, EdgeId>,
+}
+
+impl<'a> EdgeIds<'a> {
+    fn new(members: usize, rows: usize) -> Self {
+        EdgeIds {
+            members: vec![None; members],
+            others: BTreeMap::new(),
+            rows: vec![None; rows],
+            row_ids: BTreeMap::new(),
+            types: BTreeMap::new(),
+        }
+    }
+
+    fn member(&mut self, index: u32, id: &'a str) -> EdgeId {
+        if index == Names::MISS {
+            return self.others.entry(id).or_insert_with(|| EdgeId::from(id)).clone();
+        }
+        self.members[index as usize].get_or_insert_with(|| EdgeId::from(id)).clone()
+    }
+
+    fn row(&mut self, ri: u32, row: &'a Row<'a>) -> (EdgeId, EdgeId) {
+        if let Some(ids) = &self.rows[ri as usize] {
+            return ids.clone();
+        }
+        let id = self.row_ids.entry(&row.id).or_insert_with(|| EdgeId::from(&*row.id)).clone();
+        let ty = self.types.entry(&row.type_id).or_insert_with(|| EdgeId::from(&*row.type_id)).clone();
+        self.rows[ri as usize] = Some((id.clone(), ty.clone()));
+        (id, ty)
     }
 }
 
