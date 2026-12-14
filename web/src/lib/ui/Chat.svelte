@@ -51,7 +51,7 @@
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
   import { chatShown, privacyChannel } from '../chat-visible';
-  import { andNames, asRead, authorIds, authorText, closedFor, lineageOf, privateWith, readMarks, resolveMemberPool, subjectLine } from '../lineage';
+  import { andNames, asRead, authorIds, authorText, closedFor, closedLine, lineageOf, privateWith, readMarks, resolveMemberPool, subjectLine } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
   import { editDraft, inputDraft, markupDraft, parseComposer, updateDraft, mentionAt, mentionChoices, replaceSelection, unicodeEmoji, type MentionChoice, type ComposerDraft } from '../chat-composer';
   import { groups } from '../data';
@@ -964,6 +964,7 @@
   const shownFront = $derived({ entries: fronting, via: new Map<string, string>() });
   // the conversation's face and words (Figma F5.21 header and info)
   const nameOf = (id: string) => { const m = people.get(id); return m?.display_name ?? m?.name ?? 'Someone'; };
+  const closedText = $derived(closedForUs ? closedLine(closedForUs.memberIds, nameOf) : null);
   const systemName = $derived(String(projection.rows.system?.[sync.accountId]?.fields.name ?? 'your system'));
   const roomTitle = $derived(lockedOut ? 'Private chat' : current?.kind === 'thread' ? 'Thread'
     : sides?.theirs.length ? sides.theirs.map(nameOf).join(' & ')
@@ -974,14 +975,18 @@
   // a channel is named with its # (Figma F5.16); a chat that carries a person's or a space's name is not
   const headTitle = $derived(!lockedOut && current && current.kind !== 'thread' && current.kind !== 'member_dm' && !current.special && roomTitle === current.name && space?.kind !== 'dm' ? `# ${roomTitle}` : roomTitle);
   const roomSubtitle = $derived.by(() => {
+    if (closedText) return closedText;
     if (lockedOut) return 'Opens while its member is here';
     if (current?.kind === 'thread') return parentChannel ? `in #${parentChannel.name}` : '';
     if (current?.special) {
       const line = specialSubtitle(current.special, homeHidden);
       return current.special === 'handover' && line ? `${line} · ${roomMembers.length} members` : line ?? '';
     }
-    if (sides && space) return sides.mine.length ? `Private · ${sides.mine.map(nameOf).join(' & ')}`
-      : `Private chat · ${spaceTitle(space, directory.get(space.id), sync.accountId)}`;
+    if (sides && space) {
+      const liveMine = lineage ? lineage.currentIds(sides.mine) : sides.mine;
+      return liveMine.length ? `Private · ${liveMine.map(nameOf).join(' & ')}`
+        : `Private chat · ${spaceTitle(space, directory.get(space.id), sync.accountId)}`;
+    }
     if (current?.topic) return current.topic;
     if (space?.kind === 'internal') {
       const here = shownFront.entries.filter((e) => e.subject_type === 'member' && people.has(e.subject_id)).map((e) => nameOf(e.subject_id));
@@ -1578,7 +1583,11 @@
           {#if o.cw}<div class="hint">Content warning: {o.cw}</div>{:else}<p><RichText text={o.text} entities={o.entities} emoji={emojiById} /></p>{/if}
         </article>
       {/each}
-      {#if lockedOut}
+      {#if closedForUs && closedText}
+        <div class="service closure">
+          {#if closedForUs.remapId}<a href="#/members/remap/{closedForUs.remapId}">{closedText}</a>{:else}<span>{closedText}</span>{/if}
+        </div>
+      {:else if lockedOut}
         <div class="locked" role="status">
           <span class="lock-disc"><Icon name="lock" size={28} /></span>
           <strong>This chat is private</strong>
@@ -1839,6 +1848,8 @@
       <button class="send" class:ready={editing ? true : canSend} onclick={() => void send()} aria-label={editing ? 'Save' : aside ? 'Send as aside' : 'Send'} title={editing ? 'Save' : aside ? 'Send as aside' : 'Send'}
         disabled={editing ? (editingParts ? !editingParts.some((part) => part.trim()) : !draft.trim()) : !canSend}><Icon name={editing ? 'read' : 'send'} size={20} /></button>
     </div>
+    {:else if closedForUs && closedText}
+      <p class="composer-closed">Nobody can speak here — {closedText}.</p>
     {/if}
     </div>
   </section>
@@ -1848,9 +1859,11 @@
       <div class="info-hero">
         <span class="room-symbol" style={roomDisc.style}>{#if roomDisc.icon}<Icon name={roomDisc.icon} size={32} />{:else if roomDisc.member}<AvatarImage hash={roomDisc.member.avatar_blob} glyph={roomDisc.glyph} name={roomTitle} />{:else if roomDisc.blob}<AvatarImage hash={roomDisc.blob} glyph={roomDisc.glyph} name={roomTitle} />{:else}{roomDisc.glyph}{/if}</span>
         <h2>{roomTitle}</h2>
-        {#if !homeHidden}<p class="info-kind">{space?.kind === 'internal' ? `Internal · only ${systemName}` : sides ? roomSubtitle : space?.kind === 'dm' ? 'Direct message'
+        {#if closedForUs && closedText}
+          <p class="info-kind info-closed">{#if closedForUs.remapId}<a href="#/members/remap/{closedForUs.remapId}">{closedText}</a>{:else}{closedText}{/if}</p>
+        {:else if !homeHidden}<p class="info-kind">{space?.kind === 'internal' ? `Internal · only ${systemName}` : sides ? roomSubtitle : space?.kind === 'dm' ? 'Direct message'
           : spaceChannels.length > 1 ? `Shared · ${space?.name ?? 'space'}` : `Group · ${accountsLabel(directory.get(space?.id ?? '')?.accounts ?? []) || 'shared'}`}</p>{/if}
-        {#if current?.topic}<p class="info-topic">{current.topic}</p>{/if}
+        {#if current?.topic && !lockedOut}<p class="info-topic">{current.topic}</p>{/if}
       </div>
       <div class="info-actions" hidden={lockedOut}>
         <button onclick={() => setNotifyLevel(notifyLevel === 'none' ? (space?.kind === 'dm' || current?.special === 'handover' ? 'all' : 'mentions') : 'none')} aria-pressed={notifyLevel === 'none'}>
@@ -1866,6 +1879,7 @@
           onchanged={() => dirTick++} oneditgroup={() => (editingGroup = true)} onpermissions={() => (spacePerms = true)}
           oneditchannel={canEditChannel && !(groupEditable && spaceChannels.length <= 1) ? () => (editingChannel = true) : undefined} />
       {/if}
+      {#if !lockedOut}
       <div class="info-tabs"><UnderlineTabs tabs={infoTabs} bind:value={infoTab} label="Chat info" /></div>
       {#if infoShown === 'members'}
         <div class="info-members">
@@ -1894,6 +1908,7 @@
           <a class="info-poll" href="#/chat/{current?.id}/{poll.id}" onclick={() => { if (window.innerWidth < 1280) showInfo = false; }}>
             <Icon name="poll" size={18} /><span class="info-name">{poll.title}<small>{poll.closed ? 'Closed' : 'Open'} · {poll.votes} {poll.votes === 1 ? 'vote' : 'votes'}</small></span></a>
         {:else}<EmptyState icon="poll" label="No polls" />{/each}
+      {/if}
       {/if}
     </aside>
   {/if}
@@ -2232,7 +2247,13 @@
   /* a short chat sits at the bottom, by the composer, like any messenger */
   .list::before { content: ''; flex: 1 0 0; }
   .service { display: flex; justify-content: center; margin: 10px 0 var(--s-1); }
-  .service span { padding: 3px var(--s-3); border-radius: var(--r-full); background: color-mix(in srgb, var(--surface-2) 85%, transparent); color: var(--ink-2); font-size: var(--fs-xs); line-height: 17px; font-weight: 500; }
+  .service span, .service a { padding: 3px var(--s-3); border-radius: var(--r-full); background: color-mix(in srgb, var(--surface-2) 85%, transparent); color: var(--ink-2); font-size: var(--fs-xs); line-height: 17px; font-weight: 500; text-decoration: none; }
+  .service.closure { margin: auto 0; }
+  .service.closure a { color: var(--accent); }
+  .service.closure a:hover { text-decoration: underline; }
+  .info-closed a { color: var(--accent); text-decoration: none; }
+  .info-closed a:hover { text-decoration: underline; }
+  .composer-closed { margin: 0; padding: var(--s-3) var(--s-4); text-align: center; color: var(--ink-3); font-size: var(--fs-xs); border-top: 1px solid var(--line); }
   .composer { align-items: center; gap: var(--s-2); padding: var(--s-2); }
   .composer .chip-wrap { flex: none; }
   .send-as { display: grid; place-items: center; padding: 2px; border: 1.5px solid var(--accent); border-radius: 50%; background: none; cursor: pointer; }

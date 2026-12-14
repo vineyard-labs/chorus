@@ -229,6 +229,10 @@ export class Lineage {
   }
 }
 
+/** §4.5 closure sentence: `"<name> is no longer present"` or `"<A> and <B> are no longer present"`. */
+export const closedLine = (memberIds: readonly string[], name: (id: string) => string): string =>
+  `${andNames(memberIds.map(name))} ${memberIds.length === 1 ? 'is' : 'are'} no longer present`;
+
 /** §4.5: when all of our kept members in a private chat ended with no live heirs, return them and
  * the ending remap id so Chat / Chat info can show `"<name> is no longer present"`. */
 export function closedFor(
