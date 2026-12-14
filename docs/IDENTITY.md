@@ -815,7 +815,8 @@ user edit to repair a stale migration; the projected row follows the pref while 
 The materialization is the whole row: a `migration_source` write that does not itself name the
 Contains type and the exact pair at the stable id (a sparse edit, or a row of another type there)
 is an ordinary link control with its own clock, so the answer never depends on arrival order
-(R2a1 r4).
+(R2a1 r4). Because such a write can point the row away from the pref that an old device reads, it
+sets `ident1` (§11.1), so projection, the resolver and the gate read it alike (R2a1 r5).
 
 New clients **write both** on an explicit link/unlink: an ordinary (non-migration) ends edit or
 tombstone/restore and the matching pref value in one batch. Projection persists the winning
@@ -830,7 +831,12 @@ reference the same stable row; their source ids are provenance only. From the sa
 candidates and their total order are identical; arrival order and the migrating device's clock
 cannot replace a newer user intent. Additional Contains rows are ordinary rows; this bridge applies
 only to the stable legacy link: a row of the Contains type at that id whose ends are exactly the
-`from` member and one `to` group, in either order (R2a1 r4).
+`from` member and one `to` group, in either order (R2a1 r4). Core answers that in one predicate,
+`identity::is_stable_bridge`, which projection, the gate and the resolver all ask (D-443). Any other
+row at that id (another type, an extra end) is an ordinary row in all three: the pref never
+competes with it, so it never takes the pref's group, an unlink never hides it and a newer pref
+never restores it once deleted. The pref then acts as though no row were there and adds its own
+Contains link under the same id beside that row (R2a1 r5).
 
 **Several members, one group (D-521).** Prefs are keyed by member, so two members may name the same
 group G (the halves of a dual sharing their subsystem, §5.4.1). Each migrates to its own stable row
@@ -2678,7 +2684,9 @@ sets **no** capability. The migration of §3.6 sets no capability (old devices k
 Contains template written unchanged, nor the stable legacy link row (`contains:<m>`, with exactly the
 `from` member `m` → `to` group pair, in either order) written with
 only `form`, `type_id`, `ends`, `note`, `to_label`, `visibility` or `migration_source` beside its
-pref (§3.6's dual write). `view.rule` sets none (it is soft and device-only; an old device ignores
+pref (§3.6's dual write). A `migration_source` write that is not itself the whole row (no Contains
+`type_id` or not the exact pair in its own payload) is a link control, not a pref copy, and sets
+`ident1` (R2a1 r5). `view.rule` sets none (it is soft and device-only; an old device ignores
 it harmlessly). `identity.fronting_layers` (D-260) sets a level only when it is narrower than the
 default: then it narrows the `access` pool, so members' private chats hide on our updated
 devices and in the server's search and pings, while an old device keeps its hard-coded

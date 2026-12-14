@@ -654,10 +654,25 @@ pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_
                         if has_ident4_row_field {
                             add(CAP_IDENT4);
                         }
-                        // Only the stable legacy row is §3.6's pref copy: `migration_source`
-                        // exempts no other row (R2a1 r2, Astra H3).
+                        // Only the stable bridge is what a pref-only reader sees: any other Contains
+                        // row, at any id or of any other shape, needs ident1 (R2a1 r2, Astra H3;
+                        // r4, Astra High).
                         let ends = p.get("ends").or_else(|| rel_ends.get(&row_key));
-                        if ends.is_some() && !crate::identity::is_legacy_contains_row(acct, entity, ends) {
+                        if ends.is_some()
+                            && !crate::identity::is_stable_bridge(
+                                acct,
+                                entity,
+                                Some(tid),
+                                crate::identity::RowEnds::Raw(ends),
+                            )
+                        {
+                            add(CAP_IDENT1);
+                        }
+                        // A sourced write that is no pref copy is a link control in projection
+                        // and the resolver: it can point the bridge away from the pref, which a
+                        // pref-only reader would still follow (R2a1 r5, Astra).
+                        if p.get("migration_source").is_some_and(|v| !v.is_null()) && !crate::identity::is_pref_copy(o)
+                        {
                             add(CAP_IDENT1);
                         }
                     } else {

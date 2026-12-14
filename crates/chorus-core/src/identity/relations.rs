@@ -141,21 +141,59 @@ pub fn is_functional_template(account: &str, type_id: &str) -> bool {
     matches!(template(account, type_id), Some("dual" | "equivalent" | "overseer"))
 }
 
-/// Whether `row_id` with `ends` is `account`'s stable legacy Contains link row (§3.6): exactly
-/// two ends, in either order, a `from` member `m` and a `to` group, at `legacy_contains_id(m)`.
-/// Any other shape at that id (an extra `from` or `to` end, a `to` that is no group) is an
-/// ordinary row, which the pref cannot express (R2a1 r4, Astra High).
-pub fn is_legacy_contains_row(account: &str, row_id: &str, ends: Option<&Value>) -> bool {
-    let Some([a, b]) = ends.and_then(Value::as_array).map(Vec::as_slice) else { return false };
-    let is = |e: &Value, role: &str, kind: &str| {
-        e.get("role").and_then(Value::as_str) == Some(role) && e.get("kind").and_then(Value::as_str) == Some(kind)
+/// A row's ends as a caller holds them: the raw `ends` JSON of an op or projected row, or the
+/// decoded ends of a resolver row.
+#[derive(Clone, Copy, Debug)]
+pub enum RowEnds<'a> {
+    Raw(Option<&'a Value>),
+    Decoded(&'a [End]),
+}
+
+/// IDENTITY §3.6, the one definition of the bridge (D-443): whether row `row_id` of type `type_id`
+/// with `ends` is `account`'s stable legacy Contains link, the one row the `member_subsystem:` pref
+/// competes with. It is the Contains type, with exactly two ends, in either order, a `from` member
+/// `m` and a `to` group, at `legacy_contains_id(m)`. Any other row at that id (another type, an
+/// extra end, a `to` that is no group) is an ordinary row, which the pref cannot express: the pref
+/// never consumes it, retargets it or restores it (R2a1 r4 and r5, Astra High). Projection
+/// (`row_deleted`, `observe` through [`is_pref_copy`]), the gate (`needs_for`) and the resolver
+/// (`containment_links`) all ask this.
+pub fn is_stable_bridge(account: &str, row_id: &str, type_id: Option<&str>, ends: RowEnds) -> bool {
+    if !type_id.is_some_and(|t| is_contains(t, account)) {
+        return false;
+    }
+    // The raw adapter: an end that does not decode is no member or group end.
+    let decoded: Vec<End>;
+    let ends: &[End] = match ends {
+        RowEnds::Decoded(ends) => ends,
+        RowEnds::Raw(raw) => {
+            let Some(arr) = raw.and_then(Value::as_array) else { return false };
+            let Ok(ends) = arr.iter().map(End::deserialize).collect::<Result<Vec<End>, _>>() else {
+                return false;
+            };
+            decoded = ends;
+            &decoded
+        }
     };
-    let from_member = |e: &Value| {
-        is(e, "from", "member")
-            && e.get("id").and_then(Value::as_str).is_some_and(|m| row_id == legacy_contains_id(account, m))
-    };
-    let to_group = |e: &Value| is(e, "to", "group") && e.get("id").and_then(Value::as_str).is_some();
+    let [a, b] = ends else { return false };
+    let from_member =
+        |e: &End| e.role == EndRole::From && e.kind == EndKind::Member && row_id == legacy_contains_id(account, &e.id);
+    let to_group = |e: &End| e.role == EndRole::To && e.kind == EndKind::Group;
     (from_member(a) && to_group(b)) || (from_member(b) && to_group(a))
+}
+
+/// IDENTITY §3.6: whether `op` is a materialized copy of the `member_subsystem:` pref, which
+/// carries no link clock of its own. That is a `relationship.set` with a non-null
+/// `migration_source` that is, by its own payload, the whole bridge row ([`is_stable_bridge`]: the
+/// Contains type and the exact pair). The write alone decides, so the answer never depends on
+/// which of the row's ops arrived first; any other sourced write (sparse, another type, another
+/// shape or id) is an ordinary link control, and the gate counts it as one (R2a1 r5).
+pub fn is_pref_copy(op: &Op) -> bool {
+    op.kind == "relationship.set"
+        && op.payload.get("migration_source").is_some_and(|v| !v.is_null())
+        && op.scope.strip_prefix("account:").zip(op.entity()).is_some_and(|(account, row)| {
+            let type_id = op.payload.get("type_id").and_then(Value::as_str);
+            is_stable_bridge(account, row, type_id, RowEnds::Raw(op.payload.get("ends")))
+        })
 }
 
 /// Whether a folded `reltype.set` field map for `Contains` matches §5.4's shipped template
@@ -338,10 +376,7 @@ impl RelationshipProvenance {
         ends: Option<&Value>,
         tombstoned: bool,
     ) -> bool {
-        if self.link_hlc.is_some()
-            && type_id.is_some_and(|t| is_contains(t, account))
-            && is_legacy_contains_row(account, row_id, ends)
-        {
+        if self.link_hlc.is_some() && is_stable_bridge(account, row_id, type_id, RowEnds::Raw(ends)) {
             self.explicit_deleted
         } else {
             tombstoned || self.explicit_deleted
@@ -363,17 +398,10 @@ impl RelationshipProvenance {
                 // the whole row, so the write itself must name the Contains type and the exact
                 // pair: a sparse sourced edit, or one of another type, keeps its link clock, and
                 // the answer never depends on which of the row's ops arrived first (R2a1 r4).
-                let explicit_ends = op.payload.get("ends").filter(|v| v.is_array());
-                let contains_typed = |account: &str| {
-                    op.payload.get("type_id").and_then(Value::as_str).is_some_and(|t| is_contains(t, account))
-                };
-                let is_migration = op.payload.get("migration_source").is_some_and(|v| !v.is_null())
-                    && op.scope.strip_prefix("account:").zip(op.entity()).is_some_and(|(account, row)| {
-                        contains_typed(account) && is_legacy_contains_row(account, row, explicit_ends)
-                    });
-                if is_migration {
+                if is_pref_copy(op) {
                     return;
                 }
+                let explicit_ends = op.payload.get("ends").filter(|v| v.is_array());
                 let v1_ends =
                     op.v == 1 && (op.payload.get("from_member_id").is_some() || op.payload.get("to_id").is_some());
                 if (explicit_ends.is_some() || v1_ends)

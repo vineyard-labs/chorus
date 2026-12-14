@@ -1797,9 +1797,12 @@ struct Link {
 /// greatest clock wins; a pref-sourced row carries no link clock of its own, so the pref decides
 /// it. An equal clock is decided by the smaller op id ([`link_after`]).
 ///
-/// The row at the stable legacy id competes with the pref **whatever its ends are**: a row that lost
-/// its `to` group (or its ends entirely) is still the account's link control, so a winning row
-/// without a usable group end means no link, and the older pref does not come back.
+/// Only the bridge competes with the pref ([`super::is_stable_bridge`]: the Contains type with
+/// exactly the `from` member → `to` group pair at the stable id). Any other row at that id (another
+/// type, an extra end, a `to` that is no group) is an ordinary row: the pref never consumes it,
+/// retargets it or restores it, and the pref adds its own Contains link beside it, under the same
+/// §3.6 id, as though no row were there (R2a1 r5, Astra High). A winning bridge whose group is no
+/// usable subsystem means no link, and the older pref does not come back.
 ///
 /// Today's `with_parts` only expands a group whose kind is `subsystem` and that is not deleted, so
 /// a pref naming any other group is no link at all; an explicit row expands whatever live group
@@ -1812,8 +1815,10 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
     // Only the stable legacy link competes with the pref (§3.6): an additional row of any type is
     // an ordinary row, even a member to group row of the Contains type at another id.
     let by_id: BTreeMap<&str, &Relation> = sort::map(cfg.relations.iter().map(|r| (r.id.as_str(), r)));
-    let legacy = |member: &str| -> Option<&Relation> {
-        by_id.get(super::legacy_contains_id(&cfg.account_id, member).as_str()).copied()
+    let bridge = |relation: &str| -> Option<&Relation> {
+        by_id.get(relation).copied().filter(|r| {
+            super::is_stable_bridge(&cfg.account_id, &r.id, Some(&r.type_id), super::RowEnds::Decoded(&r.ends))
+        })
     };
     let pref_group = |value: &Option<String>| -> Option<String> {
         value
@@ -1821,21 +1826,9 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
             .filter(|g| cfg.groups.get(*g).is_some_and(|group| group.kind == GroupKind::Subsystem && !group.deleted))
             .cloned()
     };
-    // Every member the bridge could speak for: those with a pref write, and those whose stable
-    // legacy row exists (even one whose ends no longer name it — it is inactive as a row, but it is
-    // still the later link control).
-    let mut members: BTreeSet<String> = sort::set(cfg.prefs.member_subsystem.keys().cloned());
-    for r in &cfg.relations {
-        if let Some(m) = member_of(r)
-            && r.id == super::legacy_contains_id(&cfg.account_id, m)
-        {
-            members.insert(m.to_string());
-        }
-    }
-    for member in &members {
-        let row = legacy(member);
+    for (member, (value, clock, op)) in &cfg.prefs.member_subsystem {
         let relation = super::legacy_contains_id(&cfg.account_id, member);
-        let Some((value, clock, op)) = cfg.prefs.member_subsystem.get(member) else { continue };
+        let row = bridge(&relation);
         let wins = match row {
             Some(row) => {
                 link_after((*clock, Some(op.as_str())), (row.link_clock.unwrap_or_default(), row.link_op.as_deref()))

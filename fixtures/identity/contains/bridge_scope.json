@@ -149,8 +149,53 @@
       }
     },
     {
-      "name": "a newer legacy row with no group end stops the bridge",
-      "why": "§3.6: the row at the stable legacy id competes with the pref whatever its ends are, and a winning row with no group end is no link",
+      "name": "a newer legacy link to a deleted group stops the bridge",
+      "why": "§3.6: the stable legacy link wins over the older pref, and a winning link whose group is gone is no link: the older pref does not come back",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "fern": { "id": "fern" } },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] },
+          "gGone": { "id": "gGone", "kind": "subsystem", "deleted": true, "members": ["fern"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gGone" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ],
+        "prefs": { "member_subsystem": { "garden": ["gA", "000000000001-0000-00000001"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["garden"] } },
+      "expect": {
+        "counted": { "here": [], "shown": [], "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } } },
+        "queries": [
+          { "call": "profile_posts", "member": "garden", "expect": ["garden"] },
+          { "call": "may_speak", "channel": "c", "member": "garden", "expect": true }
+        ]
+      }
+    },
+    {
+      "name": "a newer from-only row at the stable id is no bridge, so the older pref still links",
+      "why": "§3.6 (R2a1 r5): only the Contains row with exactly the from member and one to group is the bridge; any other row at that id is ordinary (here degenerate and inactive), and the pref adds its own link. Admission never writes a from-only row",
       "config": {
         "account_id": "acct",
         "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
@@ -180,16 +225,26 @@
       "presence": { "layers": {}, "fronts": {} },
       "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["garden"] } },
       "expect": {
-        "counted": { "here": [], "shown": [], "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } } },
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [{ "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
         "queries": [
-          { "call": "profile_posts", "member": "garden", "expect": ["garden"] },
+          { "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] },
           { "call": "may_speak", "channel": "c", "member": "garden", "expect": true }
         ]
       }
     },
     {
-      "name": "a pref newer than a legacy row with no group end is no link either",
-      "why": "§3.6/§5.3 step 3: the pref wins, but the row it replaces has no `to` group to fill, so no pair arises",
+      "name": "a pref newer than a from-only row at the stable id links on its own",
+      "why": "§3.6 (R2a1 r5): the pref never competes with a row that is no bridge, whichever clock is newer",
       "config": {
         "account_id": "acct",
         "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
@@ -219,9 +274,19 @@
       "presence": { "layers": {}, "fronts": {} },
       "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["garden"] } },
       "expect": {
-        "counted": { "here": [], "shown": [], "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } } },
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [{ "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
         "queries": [
-          { "call": "profile_posts", "member": "garden", "expect": ["garden"] },
+          { "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] },
           { "call": "may_speak", "channel": "c", "member": "garden", "expect": true }
         ]
       }

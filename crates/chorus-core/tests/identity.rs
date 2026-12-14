@@ -572,6 +572,201 @@ fn a_non_contains_row_at_the_stable_id_is_no_bridge() {
         let link = projected.row("relationship", &legacy).and_then(|r| r.fields.get("link_op_id")).cloned();
         assert_eq!(link, Some(json!(sourced.id)), "and so does the projected row");
     }
+
+    // R2a1 r5 (Astra High): with a `member_subsystem:` pref, the resolver's pref competition takes
+    // only the bridge. The Overseer row never consumes the pref, never inherits its target and is
+    // never restored by it; the pref adds its own Contains link (at the same §3.6 id), whichever
+    // clock is newer, and an unlink takes nothing from the Overseer row.
+    let (p1, g1, g3) = (id(11), id(20), id(22));
+    let with_g1 = [
+        bridge_op(41, base + 1, 1, "member.create", 1, Some(&p1), json!({"name": "p1"})),
+        bridge_op(43, base + 3, 1, "group.create", 1, Some(&g1), json!({"name": "G1", "kind": "subsystem"})),
+        bridge_op(45, base + 5, 1, "group.add_member", 1, Some(&g1), json!({"member_id": p1})),
+        bridge_op(49, base + 9, 1, "group.create", 1, Some(&g3), json!({"name": "G3", "kind": "subsystem"})),
+    ];
+    let pref = |n: u8, ms: u64, value: Value| {
+        bridge_op(
+            n,
+            ms,
+            3,
+            "pref.set",
+            1,
+            None,
+            json!({"device": "", "key": format!("member_subsystem:{m}"), "value": value}),
+        )
+    };
+    let resolved = |ops: &[&chorus_core::op::Op]| {
+        let mut cfg = device_config(&chorus_core::model::project(ops.iter().copied()).canonical(), &acct);
+        cfg.release_caps = Some(IDENT4_RELEASE);
+        let body = chorus_core::front_system::Front::new(acct.clone(), "Body".into());
+        let system = chorus_core::front_system::System {
+            layers: chorus_core::map::Map::new(),
+            fronts: chorus_core::sort::map([(acct.clone(), body)]),
+        };
+        let presence = chorus_core::front_projection::Current { resolved: system.resolve(), system };
+        let at = 1_790_000_200_000;
+        let out = identity::resolve(&cfg, &identity::Moment { at, presence: &presence, reader: None });
+        let see = out.counted.value().edges.get(&identity::Effect::See).cloned().unwrap_or_default();
+        let pairs: Vec<(String, String)> = see.iter().map(|e| (e.from.to_string(), e.to.to_string())).collect();
+        (pairs, identity::expand::row_views(&cfg, at).0)
+    };
+    let has = |pairs: &[(String, String)], from: &str, to: &str| pairs.iter().any(|(f, t)| f == from && t == to);
+    let older = pref(70, base + 500, json!(g1));
+    let newer = pref(71, base + 3000, json!(g1));
+    for deleted in [false, true] {
+        for (clock, pref_op) in [("older", &older), ("newer", &newer)] {
+            let mut ops = refs.clone();
+            ops.extend(with_g1.iter());
+            if deleted {
+                ops.push(&delete);
+            }
+            ops.push(pref_op);
+            let (see, _) = resolved(&ops);
+            let case = format!("deleted {deleted}, {clock} pref");
+            assert_eq!(has(&see, &m, &p2), !deleted, "{case}: the Overseer row acts on its own target, or not at all");
+            assert!(!has(&see, &m, &p1), "{case}: the Overseer row never takes the pref's target");
+            assert!(has(&see, &p1, &m), "{case}: the pref adds its own Contains link");
+        }
+    }
+    // A newer unlink takes nothing from the Overseer row.
+    let unlink = pref(72, base + 3000, Value::Null);
+    let mut ops = refs.clone();
+    ops.extend(with_g1.iter());
+    ops.push(&unlink);
+    let (see, _) = resolved(&ops);
+    assert!(has(&see, &m, &p2), "an unlink pref does not suppress the Overseer row");
+    assert!(!has(&see, &p1, &m));
+
+    // A Contains row at the stable id with an extra `to` end is no bridge either: a newer pref
+    // neither retargets it nor revives it once deleted.
+    let (cv1, cv2) = {
+        let (_, [v1, v2]) = identity::template_patches(&acct, "contains").unwrap();
+        (v1, v2)
+    };
+    let contains = identity::contains_type_id(&acct);
+    let types = [
+        bridge_op(73, base + 10, 1, "reltype.set", 1, Some(&contains), cv1),
+        bridge_op(74, base + 11, 1, "reltype.set", 2, Some(&contains), cv2),
+    ];
+    let extra = json!([
+        {"role": "from", "kind": "member", "id": m},
+        {"role": "to", "kind": "group", "id": g2},
+        {"role": "to", "kind": "group", "id": g3},
+    ]);
+    let three = bridge_op(
+        75,
+        base + 1000,
+        1,
+        "relationship.set",
+        2,
+        Some(&legacy),
+        json!({"form": "v2", "type_id": contains, "ends": extra}),
+    );
+    for deleted in [false, true] {
+        let mut ops: Vec<&chorus_core::op::Op> = setup[..6].iter().collect();
+        ops.extend(with_g1.iter().chain(&types));
+        ops.push(&three);
+        if deleted {
+            ops.push(&delete);
+        }
+        ops.push(&newer);
+        let (see, views) = resolved(&ops);
+        assert!(has(&see, &p1, &m) || views.iter().any(|v| v.ends.len() == 3), "the pref or the row holds m");
+        for v in views.iter().filter(|v| v.id == legacy) {
+            let inherited = v.ends.len() != 2 && v.ends.iter().any(|e| e.id == g1);
+            assert!(!inherited, "deleted {deleted}: the three-end row never takes the pref's target: {v:?}");
+            assert!(!(deleted && v.ends.len() == 3), "deleted {deleted}: the pref never revives it: {v:?}");
+        }
+    }
+}
+
+/// R2a1 r5 (Astra, last paragraph): a sparse sourced edit on a real stable pair targets G2 while an
+/// older pref says G1. It is no §3.6 materialization (that is the whole row), so projection keeps
+/// it as an explicit link control, the resolver follows it to G2 over the older pref, and the gate
+/// asks ident1, because a device that reads only the pref would still see G1.
+#[test]
+fn a_sparse_sourced_edit_on_the_stable_pair_is_a_link_control_everywhere() {
+    let acct = bridge_acct();
+    let id = |n: u8| chorus_core::id::new_id(1_790_000_000_000, [n; 10]);
+    let (m, p1, p2, g1, g2) = (id(10), id(11), id(12), id(20), id(21));
+    let contains = identity::contains_type_id(&acct);
+    let legacy = identity::legacy_contains_id(&acct, &m);
+    let ends = |g: &str| json!([{"role": "from", "kind": "member", "id": m}, {"role": "to", "kind": "group", "id": g}]);
+    let base = 1_790_000_100_000u64;
+    let (tv1, tv2) = {
+        let (_, [v1, v2]) = identity::template_patches(&acct, "contains").unwrap();
+        (v1, v2)
+    };
+    let pref_g1 = bridge_op(
+        60,
+        base + 500,
+        2,
+        "pref.set",
+        1,
+        None,
+        json!({"device": "", "key": format!("member_subsystem:{m}"), "value": g1}),
+    );
+    let ops = [
+        bridge_op(40, base, 1, "member.create", 1, Some(&m), json!({"name": "m"})),
+        bridge_op(41, base + 1, 1, "member.create", 1, Some(&p1), json!({"name": "p1"})),
+        bridge_op(42, base + 2, 1, "member.create", 1, Some(&p2), json!({"name": "p2"})),
+        bridge_op(43, base + 3, 1, "group.create", 1, Some(&g1), json!({"name": "G1", "kind": "subsystem"})),
+        bridge_op(44, base + 4, 1, "group.create", 1, Some(&g2), json!({"name": "G2", "kind": "subsystem"})),
+        bridge_op(45, base + 5, 1, "group.add_member", 1, Some(&g1), json!({"member_id": p1})),
+        bridge_op(46, base + 6, 1, "group.add_member", 1, Some(&g2), json!({"member_id": p2})),
+        bridge_op(47, base + 7, 1, "reltype.set", 1, Some(&contains), tv1),
+        bridge_op(48, base + 8, 1, "reltype.set", 2, Some(&contains), tv2),
+        pref_g1.clone(),
+        // §3.6's materialization of that pref: the whole row, a pref copy.
+        bridge_op(
+            61,
+            base + 600,
+            2,
+            "relationship.set",
+            2,
+            Some(&legacy),
+            json!({"form": "v2", "type_id": contains, "ends": ends(&g1), "migration_source": pref_g1.id}),
+        ),
+    ];
+    let sparse = bridge_op(
+        62,
+        base + 700,
+        4,
+        "relationship.set",
+        2,
+        Some(&legacy),
+        json!({"form": "v2", "ends": ends(&g2), "migration_source": pref_g1.id}),
+    );
+    let all: Vec<&chorus_core::op::Op> = ops.iter().chain([&sparse]).collect();
+
+    // The materialization alone is a pref copy everywhere: no link clock, no capability.
+    let copy_only: Vec<&chorus_core::op::Op> = ops.iter().collect();
+    let release: &[&str] =
+        &[chorus_core::sync::CAP_SEAL1, chorus_core::sync::CAP_IDENT1, chorus_core::sync::CAP_IDENT2];
+    assert!(!chorus_core::sync::needs_for(copy_only.iter().copied(), release).contains(&"ident1".to_string()));
+    assert_eq!(identity::fold_legacy_contains_link([&ops[10]]).link_hlc, None);
+
+    // Projection: the sparse sourced edit is the winning explicit link control, to G2.
+    let prov = identity::fold_legacy_contains_link([&ops[10], &sparse]);
+    assert_eq!(prov.link_op_id.as_deref(), Some(sparse.id.as_str()));
+    assert_eq!(prov.explicit_ends, Some(ends(&g2)));
+    // Resolver: the row's link clock is newer than the pref's, so the row holds m in G2.
+    let cfg = device_config(&chorus_core::model::project(all.iter().copied()).canonical(), &acct);
+    let body = chorus_core::front_system::Front::new(acct.clone(), "Body".into());
+    let system = chorus_core::front_system::System {
+        layers: chorus_core::map::Map::new(),
+        fronts: chorus_core::sort::map([(acct.clone(), body)]),
+    };
+    let presence = chorus_core::front_projection::Current { resolved: system.resolve(), system };
+    let out = identity::resolve(&cfg, &identity::Moment { at: 1_790_000_200_000, presence: &presence, reader: None });
+    let see = out.counted.value().edges.get(&identity::Effect::See).cloned().unwrap_or_default();
+    assert!(see.iter().any(|e| e.from == p2 && e.to == m), "the resolver follows the explicit G2");
+    assert!(!see.iter().any(|e| e.from == p1 && e.to == m), "not the older pref's G1");
+    // Gate: a pref-only reader would see G1, so the account needs ident1.
+    assert!(
+        chorus_core::sync::needs_for(all.iter().copied(), release).contains(&"ident1".to_string()),
+        "a sourced write that is no pref copy needs ident1"
+    );
 }
 
 /// R2a1 r2 (Fox L1): a v1 `relationship.set` that wins link control states the row's ends in its
