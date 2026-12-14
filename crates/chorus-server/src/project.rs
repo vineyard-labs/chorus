@@ -555,7 +555,9 @@ fn write(conn: &Connection, p: &Prepared) -> anyhow::Result<()> {
             exec(conn, "DELETE FROM relation_end WHERE relationship_id=?1", [id])?;
             // IDENTITY §3.6: when explicit link controls exist, index `explicit_ends` so a delayed
             // higher-HLC migration_source write cannot overwrite the explicit target in relation_end.
-            let ends_val = fields.get("explicit_ends").filter(|v| v.is_array()).or_else(|| fields.get("ends"));
+            // A winning v1 control names its ends in its own fields, not in an older `ends` (Fox L1).
+            let prov = chorus_core::identity::RelationshipProvenance::from_fields(fields);
+            let ends_val = prov.link_ends(fields.get("ends").filter(|v| v.is_array()));
             for (idx, end) in ends_val.and_then(Value::as_array).into_iter().flatten().enumerate() {
                 exec(
                     conn,

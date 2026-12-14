@@ -475,3 +475,62 @@ fn winning_explicit_relink_revives_the_stable_contains_row() {
     let refs: Vec<&chorus_core::op::Op> = ops.iter().collect();
     assert!(!contained_by(&refs, &m, &p2), "an ordinary row's tombstone stays");
 }
+
+/// R2a1 r2 (Fox L1): a v1 `relationship.set` that wins link control states the row's ends in its
+/// own fields; the older v2 `ends` it outranks no longer speak for the row.
+#[test]
+fn a_winning_v1_relink_is_not_overruled_by_older_v2_ends() {
+    let acct = bridge_acct();
+    let id = |n: u8| chorus_core::id::new_id(1_790_000_000_000, [n; 10]);
+    let (a, b, c, ty, row) = (id(10), id(11), id(12), id(30), id(31));
+    let base = 1_790_000_100_000u64;
+    let peers = |x: &str, y: &str| json!([{"role": "peer", "kind": "member", "id": x}, {"role": "peer", "kind": "member", "id": y}]);
+    let ops = [
+        bridge_op(40, base, 1, "member.create", 1, Some(&a), json!({"name": "a"})),
+        bridge_op(41, base + 1, 1, "member.create", 1, Some(&b), json!({"name": "b"})),
+        bridge_op(42, base + 2, 1, "member.create", 1, Some(&c), json!({"name": "c"})),
+        bridge_op(43, base + 3, 1, "reltype.set", 1, Some(&ty), json!({"name": "Friend", "is_symmetric": true})),
+        bridge_op(
+            50,
+            base + 1000,
+            1,
+            "relationship.set",
+            2,
+            Some(&row),
+            json!({"form": "v2", "type_id": ty, "ends": peers(&a, &b)}),
+        ),
+        bridge_op(
+            51,
+            base + 2000,
+            2,
+            "relationship.set",
+            1,
+            Some(&row),
+            json!({"type_id": ty, "from_member_id": a, "to_kind": "member", "to_id": c}),
+        ),
+    ];
+    let ends_of = |ops: &[chorus_core::op::Op]| {
+        let cfg = device_config(&chorus_core::model::project(ops.iter()).canonical(), &acct);
+        let r = cfg.relations.iter().find(|r| r.id == row).expect("row");
+        let mut ids: Vec<String> = r.ends.iter().map(|e| e.id.clone()).collect();
+        ids.sort();
+        ids
+    };
+    let mut want = vec![a.clone(), c.clone()];
+    want.sort();
+    assert_eq!(ends_of(&ops), want, "the winning v1 write names a and c");
+    // The v2 write still wins when it is the newer control.
+    let mut newer_v2 = ops.to_vec();
+    newer_v2.push(bridge_op(
+        52,
+        base + 3000,
+        1,
+        "relationship.set",
+        2,
+        Some(&row),
+        json!({"form": "v2", "ends": peers(&a, &b)}),
+    ));
+    let mut want = vec![a.clone(), b.clone()];
+    want.sort();
+    assert_eq!(ends_of(&newer_v2), want);
+}

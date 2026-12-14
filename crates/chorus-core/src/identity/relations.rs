@@ -304,6 +304,19 @@ impl RelationshipProvenance {
         }
     }
 
+    /// The ends a projected row reads, given its LWW `ends` field (IDENTITY §3.6, R2a1 r2 Fox L1):
+    /// the winning explicit control's ends; none when that control is a v1 write, whose ends are
+    /// its own `from_member_id` / `to_id` fields (an older v2 `ends` it outranks no longer speaks
+    /// for the row); the LWW field while no explicit control has won. One answer for
+    /// `device_config` and the server's `relation_end` index.
+    pub fn link_ends<'a>(&'a self, lww: Option<&'a Value>) -> Option<&'a Value> {
+        match &self.explicit_ends {
+            Some(ends) => Some(ends),
+            None if self.link_hlc.is_some() && !self.explicit_deleted => None,
+            None => lww,
+        }
+    }
+
     /// Whether projected row `row_id` is deleted (IDENTITY §3.6, R2a1 r2 Astra H2). `tombstoned`
     /// is the row's LWW `deleted_at`, which only a delete ever sets. The stable legacy Contains row
     /// with a link clock follows its winning explicit link control both ways, before the pref
@@ -581,10 +594,14 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
                 if !f["link_op_id"].is_null() {
                     data["link_op"] = f["link_op_id"].clone();
                 }
-                if f["explicit_ends"].is_array() {
-                    data["ends"] = f["explicit_ends"].clone();
-                }
                 let prov = f.as_object().map(RelationshipProvenance::from_fields).unwrap_or_default();
+                let ends = prov.link_ends(f.get("ends").filter(|v| v.is_array())).cloned();
+                if let Some(fields) = data.as_object_mut() {
+                    match ends {
+                        Some(ends) => fields.insert("ends".into(), ends),
+                        None => fields.remove("ends"),
+                    };
+                }
                 data["deleted"] =
                     Value::Bool(prov.row_deleted(account, id, data.get("ends"), !f["deleted_at"].is_null()));
                 if let Ok(mut row) = serde_json::from_value::<Relation>(data) {
