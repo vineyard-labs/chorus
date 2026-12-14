@@ -121,3 +121,14 @@ breadth-first (`with_parts`' append order).
 Write what the document says, not what the resolver prints. If they disagree, re-derive from the
 document before changing either; a deliberate change to a pinned answer is a decision entry, not an
 edit.
+
+## Held changes (`held/`)
+
+`held/ledger.json` pins the I2 held-changes ledger (`identity::held::fold`, `docs/IDENTITY.md` §8,
+§4.3, §4.10; slice I2a1). Each case is an account's acked ops as full envelopes and the ledger's
+answer: `t_held`, the items (sorted by item id, with reason, detail, `decided_by`, `at_ingest` and
+the winning resolution), the ops the front fold leaves out, the replacements it takes in, and the
+ops D-262 may erase. They are op-level cases with their own runner
+(`crates/chorus-core/tests/identity_held.rs`, which also replays each case reversed and rebuilt from
+its evidence); the resolver runner skips the directory, as it does `lineage/records/`. The ids and
+clocks are spelled out by a script; the expectations were written by hand from the rules.

@@ -1171,7 +1171,16 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
         // a member's state (D-138): its shape, so a malformed audience never reaches a friend
         "pref.set" => {
             if let Some(key) = p.get("key").and_then(Value::as_str) {
-                if key == "identity.fronting_layers" {
+                if key == crate::identity::held::HOLDS_ON {
+                    // IDENTITY §3.2/§8.2: an account-scoped bool; its first `true` is the immutable
+                    // turn-on `T_held` (a later `false` is accepted and ignored by the ledger)
+                    if p.get("device").and_then(Value::as_str) != Some("") {
+                        return bad("identity.holds_on is account-wide (device \"\")");
+                    }
+                    if !p.get("value").is_some_and(Value::is_boolean) {
+                        return bad("identity.holds_on is true or false");
+                    }
+                } else if key == "identity.fronting_layers" {
                     // D-260/§3.2: null or absent is the default; otherwise a list of 1–16 unique
                     // layer ids. An empty list is refused: a setting naming no layer would
                     // silently empty the fronting count, the chat-alert pool and `access`.

@@ -905,7 +905,7 @@ pub const SEALED_AHEAD: &[(&str, &str, KeyRule)] = &[("card.set", "card", KeyRul
 /// sharing rule, or the profile's `members.view`, that the server must enforce. Their value stays
 /// plain; every other key's value is content and is sealed (Private).
 pub const SERVER_READ_PREF_KEYS: &[&str] =
-    &["notify_chat", "share_typing", "share_reads", "follow_ceiling", "members.view"];
+    &["notify_chat", "share_typing", "share_reads", "follow_ceiling", "members.view", crate::identity::held::HOLDS_ON];
 
 /// The prefixed preference keys the server reads (§2.2): `notify_channel:<id>`,
 /// `notify_member:<id>`, `member_subsystem:<id>`, `authorship_front:<id>`.
@@ -3172,6 +3172,7 @@ mod tests {
             "member_subsystem:mem_kai",
             "authorship_front:frt_body",
             "members.view",
+            "identity.holds_on",
         ] {
             let pref = json!({"device": "", "key": key, "value": {"a": 1}});
             let c = classify("pref.set", &pref).unwrap();

@@ -3,6 +3,7 @@
 use chorus_core::front_history;
 use chorus_core::hlc::Hlc;
 use chorus_core::id::new_id;
+use chorus_core::identity::held;
 use chorus_core::op::{self, Known, Op};
 use serde_json::{Value, json};
 
@@ -140,4 +141,140 @@ fn event_version_explicit_dispatch_and_old_core_replay() {
     assert_eq!(card(&d037, 1), Some(("rev_1".into(), "keep_both".into())));
     assert_eq!(card(&held, 2), None);
     assert_eq!(card(&json!({"review_id": held_item, "resolution": "keep_both"}), 1), None);
+}
+
+// ─── the ledger ──────────────────────────────────────────────────────────────
+
+/// §3.2: `identity.holds_on` is an account-scoped bool (a later `false` is accepted and ignored by
+/// the ledger), and plain: the server's ingest ledger reads it.
+#[test]
+fn holds_on_is_an_account_wide_bool_the_server_reads() {
+    let pref = |p: Value| op::validate_new(&front_op(40, "pref.set", 1, p));
+    assert!(pref(json!({"device": "", "key": "identity.holds_on", "value": true})).is_ok());
+    assert!(pref(json!({"device": "", "key": "identity.holds_on", "value": false})).is_ok());
+    assert!(pref(json!({"device": "phone", "key": "identity.holds_on", "value": true})).is_err());
+    assert!(pref(json!({"device": "", "key": "identity.holds_on", "value": "yes"})).is_err());
+    assert!(pref(json!({"device": "", "key": "identity.holds_on", "value": null})).is_err());
+    assert!(chorus_core::seal::classes::server_reads_pref(held::HOLDS_ON));
+}
+
+const ACCT: &str = "0192f8c2-0000-7000-8000-0000000000a1";
+
+/// The parts of a ledger the fixtures pin (`fixtures/identity/held/ledger.json`).
+fn summary(l: &held::Ledger) -> Value {
+    json!({
+        "t_held": l.t_held,
+        "items": l.items.iter().map(|i| json!({
+            "item_id": i.item_id, "op_id": i.op_id, "reason": i.reason, "detail": i.detail,
+            "at_ingest": i.at_ingest, "decided_by": i.decided_by, "resolution": i.resolution,
+        })).collect::<Vec<_>>(),
+        "out": l.mask.out, "selected": l.mask.selected, "never_applied": l.never_applied,
+    })
+}
+
+#[test]
+fn held_ledger_fixtures() {
+    let data: Value = serde_json::from_str(include_str!("../../../fixtures/identity/held/ledger.json")).unwrap();
+    assert_eq!(data["account_id"], ACCT);
+    for case in data["cases"].as_array().unwrap() {
+        let ops: Vec<Op> = serde_json::from_value(case["ops"].clone()).unwrap();
+        let ledger = held::fold(ACCT, &ops, &held::Evidence::default());
+        assert_eq!(summary(&ledger), case["expect"], "{}", case["name"]);
+        // replica delivery order never matters: the ledger replays the acked prefix in seq order
+        let reversed: Vec<Op> = ops.iter().rev().cloned().collect();
+        assert_eq!(held::fold(ACCT, &reversed, &held::Evidence::default()), ledger, "{} (reversed)", case["name"]);
+        // and a rebuild handed its evidence back decides the same
+        assert_eq!(held::fold(ACCT, &ops, &ledger.evidence), ledger, "{} (rebuilt)", case["name"]);
+    }
+}
+
+fn acked(n: u64, seq: i64, device: &str, kind: &str, v: u32, entity: Option<&str>, payload: Value) -> Op {
+    serde_json::from_value(json!({
+        "id": format!("0192f8c2-0000-7000-8000-{n:012x}"), "kind": kind, "v": v,
+        "scope": format!("account:{ACCT}"), "entity_id": entity, "hlc": Hlc::new(n * 1000, 0, 1),
+        "device_at": n * 1000, "seq": seq, "seen_seq": 0, "device_id": device, "payload": payload,
+    }))
+    .unwrap()
+}
+
+/// §8.2 `T_held`, the pre-cutover evidence rule (IDENTITY_STEP2 §3 row 2): an offline split that
+/// arrives after the turn-on is held `late` by switches recorded meanwhile, including one from
+/// before the turn-on (frozen prefix evidence). Applying it holds the post-cutover switch it splits
+/// (`lineage`, applied history), but the pre-cutover switch keeps its recorded reading: it folds,
+/// is never an item, and its fold is the one it had before the split arrived. A rebuild whose seqs
+/// a restore reassigned (SYNC §7.3) decides the same from the evidence.
+#[test]
+fn late_split_over_pre_cutover_switch_not_retroactively_held() {
+    let body = Some(ACCT);
+    let switch = |n, seq, member: &str, at| {
+        let entries = json!([{"subject_type": "member", "subject_id": member, "layer_id": "front"}]);
+        acked(
+            n,
+            seq,
+            "pc",
+            "front.change",
+            1,
+            body,
+            json!({"action": "switch", "entries": entries, "effective_at": at}),
+        )
+    };
+    let pre = switch(1, 1, "kit", 1500);
+    let holds_on =
+        acked(2, 2, "pc", "pref.set", 1, None, json!({"device": "", "key": "identity.holds_on", "value": true}));
+    let post = switch(3, 3, "kit", 2000);
+    let split = acked(
+        4,
+        4,
+        "phone",
+        "remap.create",
+        1,
+        Some(&uid(400)),
+        json!({"effective_at": 1000, "scope": "partial",
+        "entries": [{"id": "e1", "from": ["kit"], "to": ["kb", "kc"], "mode": "recreated", "past": "heirs"}]}),
+    );
+    let late = format!("held:{}", split.id);
+    let apply =
+        acked(5, 5, "phone", "front.review_resolve", 2, None, json!({"review_id": late, "resolution": "apply"}));
+    let ops = vec![pre.clone(), holds_on.clone(), post.clone(), split.clone(), apply.clone()];
+
+    let ledger = held::fold(ACCT, &ops, &held::Evidence::default());
+    assert_eq!(ledger.t_held, Some(2));
+    let items: Vec<(&str, held::Reason, bool)> =
+        ledger.items.iter().map(|i| (i.op_id.as_str(), i.reason, i.at_ingest)).collect();
+    assert_eq!(
+        items,
+        [(post.id.as_str(), held::Reason::Lineage, false), (split.id.as_str(), held::Reason::Late, true)]
+    );
+    assert_eq!(ledger.items[1].detail, [pre.id.clone(), post.id.clone()], "the pre-cutover switch is evidence");
+    assert_eq!(ledger.items[0].decided_by, apply.id, "found when the held split was applied");
+    assert!(!ledger.items.iter().any(|i| i.op_id == pre.id), "never retroactively held");
+    assert_eq!(ledger.outcomes[&split.id], held::Outcome::Applied);
+    assert_eq!(ledger.mask.out.iter().collect::<Vec<_>>(), [&post.id]);
+    assert!(ledger.never_applied.is_empty(), "both were applied history");
+    // the split now applies to the account's readers, and the pre-cutover switch is still in the
+    // front fold exactly as it was before the split arrived
+    assert!(ledger.remap_out.is_empty());
+    let history = front_history::fold_masked(ACCT, &ops, &ledger.mask);
+    let before = front_history::fold(ACCT, [&pre]);
+    let rows: Vec<&str> = history.histories[ACCT].switches.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(rows, [pre.id.as_str()]);
+    assert_eq!(history.histories[ACCT], before.histories[ACCT]);
+
+    // a held split that is never applied holds nothing retroactively either
+    let waiting = held::fold(ACCT, &ops[..4], &held::Evidence::default());
+    assert_eq!(waiting.items.len(), 1);
+    assert_eq!(waiting.remap_out.iter().collect::<Vec<_>>(), [&uid(400)]);
+
+    // a restore reassigns every seq (SYNC §7.3): here the pre-cutover switch comes back last, after
+    // the turn-on. Judged afresh it would be held; handed the evidence, nothing changes.
+    let mut restored = ops.clone();
+    for (o, seq) in restored.iter_mut().zip([105, 101, 102, 103, 104]) {
+        o.seq = Some(seq);
+    }
+    let rebuilt = held::fold(ACCT, &restored, &ledger.evidence);
+    assert_eq!(rebuilt.items, ledger.items);
+    assert_eq!(rebuilt.mask, ledger.mask);
+    assert_eq!(rebuilt.never_applied, ledger.never_applied);
+    let fresh = held::fold(ACCT, &restored, &held::Evidence::default());
+    assert_ne!(fresh.items, ledger.items, "without the evidence a reordered restore decides differently");
 }

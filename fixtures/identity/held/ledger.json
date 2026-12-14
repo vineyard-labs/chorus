@@ -1,0 +1,1527 @@
+{
+ "description": "The I2 held-changes ledger (identity::held::fold, IDENTITY §8, §4.3, §4.10; I2a1). Each case is an account's ops (full envelopes, any order) and the ledger: T_held, the items (sorted by item id), the ops the front fold leaves out, the replacements it takes in, and the ops D-262 may erase.",
+ "account_id": "0192f8c2-0000-7000-8000-0000000000a1",
+ "cases": [
+  {
+   "name": "before the turn-on nothing is held",
+   "why": "§4.11/§8.2: without identity.holds_on = true an old-id switch reads through lineage as in step 1",
+   "ops": [
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000001",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000003e8-0000-00000001",
+     "device_at": 1000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "kit"
+        ],
+        "to": [
+         "kb",
+         "kc"
+        ],
+        "mode": "recreated",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000101",
+     "seq": 1
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000002",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000007d0-0000-00000001",
+     "device_at": 2000,
+     "seen_seq": 0,
+     "device_id": "phone",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2000
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 2
+    }
+   ],
+   "expect": {
+    "t_held": null,
+    "items": [],
+    "out": [],
+    "selected": [],
+    "never_applied": []
+   }
+  },
+  {
+   "name": "an old-id switch after a split is held lineage; a rename is not",
+   "why": "§4.10: several heirs (or none) at the op's time hold it `lineage`; one heir folds as the heir",
+   "ops": [
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000001",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000003e8-0000-00000001",
+     "device_at": 1000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "",
+      "key": "identity.holds_on",
+      "value": true
+     },
+     "seq": 1
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000002",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000007d0-0000-00000001",
+     "device_at": 2000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "kit"
+        ],
+        "to": [
+         "kb",
+         "kc"
+        ],
+        "mode": "recreated",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       },
+       {
+        "id": "e2",
+        "from": [
+         "ash"
+        ],
+        "to": [
+         "ash2"
+        ],
+        "mode": "replaced",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000102",
+     "seq": 2
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000003",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000bb8-0000-00000001",
+     "device_at": 3000,
+     "seen_seq": 0,
+     "device_id": "phone",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       },
+       {
+        "subject_type": "member",
+        "subject_id": "moss",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2000
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 3
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000004",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000fa0-0000-00000001",
+     "device_at": 4000,
+     "seen_seq": 0,
+     "device_id": "phone",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "ash",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2500
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 4
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000005",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000001388-0000-00000001",
+     "device_at": 5000,
+     "seen_seq": 0,
+     "device_id": "phone",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 500
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 5
+    }
+   ],
+   "expect": {
+    "t_held": 1,
+    "items": [
+     {
+      "item_id": "held:0192f8c2-0000-7000-8000-000000000003#lineage",
+      "op_id": "0192f8c2-0000-7000-8000-000000000003",
+      "reason": "lineage",
+      "detail": [
+       "kit"
+      ],
+      "at_ingest": true,
+      "decided_by": "0192f8c2-0000-7000-8000-000000000003",
+      "resolution": null
+     }
+    ],
+    "out": [
+     "0192f8c2-0000-7000-8000-000000000003"
+    ],
+    "selected": [],
+    "never_applied": [
+     "0192f8c2-0000-7000-8000-000000000003"
+    ]
+   }
+  },
+  {
+   "name": "an ended member has no heir",
+   "why": "§4.10: none → held lineage",
+   "ops": [
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000001",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000003e8-0000-00000001",
+     "device_at": 1000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "",
+      "key": "identity.holds_on",
+      "value": true
+     },
+     "seq": 1
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000002",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000007d0-0000-00000001",
+     "device_at": 2000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "kit"
+        ],
+        "to": [],
+        "mode": "ended",
+        "past": "keep",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000102",
+     "seq": 2
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000003",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000bb8-0000-00000001",
+     "device_at": 3000,
+     "seen_seq": 0,
+     "device_id": "phone",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2000
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 3
+    }
+   ],
+   "expect": {
+    "t_held": 1,
+    "items": [
+     {
+      "item_id": "held:0192f8c2-0000-7000-8000-000000000003#lineage",
+      "op_id": "0192f8c2-0000-7000-8000-000000000003",
+      "reason": "lineage",
+      "detail": [
+       "kit"
+      ],
+      "at_ingest": true,
+      "decided_by": "0192f8c2-0000-7000-8000-000000000003",
+      "resolution": null
+     }
+    ],
+    "out": [
+     "0192f8c2-0000-7000-8000-000000000003"
+    ],
+    "selected": [],
+    "never_applied": [
+     "0192f8c2-0000-7000-8000-000000000003"
+    ]
+   }
+  },
+  {
+   "name": "a late remap is held, discarded, and never applied",
+   "why": "§4.10: switches another device recorded meanwhile name its from member after effective_at; discard keeps it out (Trash) and D-262 may erase it",
+   "ops": [
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000001",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000003e8-0000-00000001",
+     "device_at": 1000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "",
+      "key": "identity.holds_on",
+      "value": true
+     },
+     "seq": 1
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000002",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000007d0-0000-00000001",
+     "device_at": 2000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2000
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 2
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000003",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000bb8-0000-00000001",
+     "device_at": 3000,
+     "seen_seq": 1,
+     "device_id": "phone",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "kit"
+        ],
+        "to": [
+         "kb",
+         "kc"
+        ],
+        "mode": "recreated",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000103",
+     "seq": 3
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000004",
+     "kind": "front.review_resolve",
+     "v": 2,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000fa0-0000-00000001",
+     "device_at": 4000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "review_id": "held:0192f8c2-0000-7000-8000-000000000003",
+      "resolution": "discard"
+     },
+     "seq": 4
+    }
+   ],
+   "expect": {
+    "t_held": 1,
+    "items": [
+     {
+      "item_id": "held:0192f8c2-0000-7000-8000-000000000003",
+      "op_id": "0192f8c2-0000-7000-8000-000000000003",
+      "reason": "late",
+      "detail": [
+       "0192f8c2-0000-7000-8000-000000000002"
+      ],
+      "at_ingest": true,
+      "decided_by": "0192f8c2-0000-7000-8000-000000000003",
+      "resolution": "discard"
+     }
+    ],
+    "out": [
+     "0192f8c2-0000-7000-8000-000000000003"
+    ],
+    "selected": [],
+    "never_applied": [
+     "0192f8c2-0000-7000-8000-000000000003"
+    ]
+   }
+  },
+  {
+   "name": "a late remap is not held by a switch its device had seen, nor by one before its date",
+   "why": "§8.2's recorded-meanwhile test: L.seen_seq < M.seq, M on another device, at or after effective_at",
+   "ops": [
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000001",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000003e8-0000-00000001",
+     "device_at": 1000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "",
+      "key": "identity.holds_on",
+      "value": true
+     },
+     "seq": 1
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000002",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000007d0-0000-00000001",
+     "device_at": 2000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2000
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 2
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000003",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000bb8-0000-00000001",
+     "device_at": 3000,
+     "seen_seq": 0,
+     "device_id": "tablet",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 500
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 3
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000004",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000fa0-0000-00000001",
+     "device_at": 4000,
+     "seen_seq": 0,
+     "device_id": "phone",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2500
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 4
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000005",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000001388-0000-00000001",
+     "device_at": 5000,
+     "seen_seq": 2,
+     "device_id": "phone",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "kit"
+        ],
+        "to": [
+         "kb",
+         "kc"
+        ],
+        "mode": "recreated",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000105",
+     "seq": 5
+    }
+   ],
+   "expect": {
+    "t_held": 1,
+    "items": [],
+    "out": [],
+    "selected": [],
+    "never_applied": []
+   }
+  },
+  {
+   "name": "concurrent remaps that touch: the later by seq is held",
+   "why": "§4.3: neither device had seen the other and a from meets a from or to; disjoint ones both apply",
+   "ops": [
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000001",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000003e8-0000-00000001",
+     "device_at": 1000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "",
+      "key": "identity.holds_on",
+      "value": true
+     },
+     "seq": 1
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000002",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000007d0-0000-00000001",
+     "device_at": 2000,
+     "seen_seq": 1,
+     "device_id": "pc",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "kit"
+        ],
+        "to": [
+         "kb",
+         "kc"
+        ],
+        "mode": "recreated",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000102",
+     "seq": 2
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000003",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000bb8-0000-00000001",
+     "device_at": 3000,
+     "seen_seq": 1,
+     "device_id": "phone",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "kc"
+        ],
+        "to": [
+         "kz"
+        ],
+        "mode": "replaced",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000103",
+     "seq": 3
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000004",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000fa0-0000-00000001",
+     "device_at": 4000,
+     "seen_seq": 1,
+     "device_id": "tablet",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "ash"
+        ],
+        "to": [
+         "ash2"
+        ],
+        "mode": "replaced",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000104",
+     "seq": 4
+    }
+   ],
+   "expect": {
+    "t_held": 1,
+    "items": [
+     {
+      "item_id": "held:0192f8c2-0000-7000-8000-000000000003",
+      "op_id": "0192f8c2-0000-7000-8000-000000000003",
+      "reason": "late",
+      "detail": [
+       "0192f8c2-0000-7000-8000-000000000002"
+      ],
+      "at_ingest": true,
+      "decided_by": "0192f8c2-0000-7000-8000-000000000003",
+      "resolution": null
+     }
+    ],
+    "out": [
+     "0192f8c2-0000-7000-8000-000000000003"
+    ],
+    "selected": [],
+    "never_applied": [
+     "0192f8c2-0000-7000-8000-000000000003"
+    ]
+   }
+  },
+  {
+   "name": "a late split applied after the turn-on never holds a pre-cutover switch",
+   "why": "§8.2 T_held: ops at or before it keep their recorded reading even when a late split is applied later; a post-cutover switch it splits is held lineage (applied history, so never erasable)",
+   "ops": [
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000001",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000003e8-0000-00000001",
+     "device_at": 1000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 1500
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 1
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000002",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000007d0-0000-00000001",
+     "device_at": 2000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "",
+      "key": "identity.holds_on",
+      "value": true
+     },
+     "seq": 2
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000003",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000bb8-0000-00000001",
+     "device_at": 3000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2000
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 3
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000004",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000fa0-0000-00000001",
+     "device_at": 4000,
+     "seen_seq": 0,
+     "device_id": "phone",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "kit"
+        ],
+        "to": [
+         "kb",
+         "kc"
+        ],
+        "mode": "recreated",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000104",
+     "seq": 4
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000005",
+     "kind": "front.review_resolve",
+     "v": 2,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000001388-0000-00000001",
+     "device_at": 5000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "review_id": "held:0192f8c2-0000-7000-8000-000000000004",
+      "resolution": "apply"
+     },
+     "seq": 5
+    }
+   ],
+   "expect": {
+    "t_held": 2,
+    "items": [
+     {
+      "item_id": "held:0192f8c2-0000-7000-8000-000000000003#lineage",
+      "op_id": "0192f8c2-0000-7000-8000-000000000003",
+      "reason": "lineage",
+      "detail": [
+       "kit"
+      ],
+      "at_ingest": false,
+      "decided_by": "0192f8c2-0000-7000-8000-000000000005",
+      "resolution": null
+     },
+     {
+      "item_id": "held:0192f8c2-0000-7000-8000-000000000004",
+      "op_id": "0192f8c2-0000-7000-8000-000000000004",
+      "reason": "late",
+      "detail": [
+       "0192f8c2-0000-7000-8000-000000000001",
+       "0192f8c2-0000-7000-8000-000000000003"
+      ],
+      "at_ingest": true,
+      "decided_by": "0192f8c2-0000-7000-8000-000000000004",
+      "resolution": "apply"
+     }
+    ],
+    "out": [
+     "0192f8c2-0000-7000-8000-000000000003"
+    ],
+    "selected": [],
+    "never_applied": []
+   }
+  },
+  {
+   "name": "placing a lineage-held switch selects its replacement",
+   "why": "§8.5: a history_only front.change v2 replacement folds only once a winning replaced resolution lists it; the original then counts as applied in its place",
+   "ops": [
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000001",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000003e8-0000-00000001",
+     "device_at": 1000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "",
+      "key": "identity.holds_on",
+      "value": true
+     },
+     "seq": 1
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000002",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000007d0-0000-00000001",
+     "device_at": 2000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "kit"
+        ],
+        "to": [
+         "kb",
+         "kc"
+        ],
+        "mode": "recreated",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000102",
+     "seq": 2
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000003",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000bb8-0000-00000001",
+     "device_at": 3000,
+     "seen_seq": 0,
+     "device_id": "phone",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2000
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 3
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000004",
+     "kind": "front.change",
+     "v": 2,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000fa0-0000-00000001",
+     "device_at": 4000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "action": "switch",
+      "history_only": true,
+      "effective_at": 2000,
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kb",
+        "layer_id": "front"
+       }
+      ],
+      "replaces": [
+       "held:0192f8c2-0000-7000-8000-000000000003#lineage"
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 4
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000005",
+     "kind": "front.change",
+     "v": 2,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000001388-0000-00000001",
+     "device_at": 5000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "action": "switch",
+      "history_only": true,
+      "effective_at": 2000,
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kc",
+        "layer_id": "front"
+       }
+      ],
+      "replaces": [
+       "held:0192f8c2-0000-7000-8000-000000000003#lineage"
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 5
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000006",
+     "kind": "front.review_resolve",
+     "v": 2,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000001770-0000-00000001",
+     "device_at": 6000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "review_id": "held:0192f8c2-0000-7000-8000-000000000003#lineage",
+      "resolution": "replaced",
+      "by": [
+       "0192f8c2-0000-7000-8000-000000000004"
+      ]
+     },
+     "seq": 6
+    }
+   ],
+   "expect": {
+    "t_held": 1,
+    "items": [
+     {
+      "item_id": "held:0192f8c2-0000-7000-8000-000000000003#lineage",
+      "op_id": "0192f8c2-0000-7000-8000-000000000003",
+      "reason": "lineage",
+      "detail": [
+       "kit"
+      ],
+      "at_ingest": true,
+      "decided_by": "0192f8c2-0000-7000-8000-000000000003",
+      "resolution": "replaced"
+     }
+    ],
+    "out": [
+     "0192f8c2-0000-7000-8000-000000000003"
+    ],
+    "selected": [
+     "0192f8c2-0000-7000-8000-000000000004"
+    ],
+    "never_applied": []
+   }
+  },
+  {
+   "name": "the turn-on is the first account-scoped true; a later false is ignored",
+   "why": "§3.2/§8.2: T_held is immutable once set; a device-scoped pref is not the turn-on",
+   "ops": [
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000001",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000003e8-0000-00000001",
+     "device_at": 1000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "phone",
+      "key": "identity.holds_on",
+      "value": true
+     },
+     "seq": 1
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000002",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000007d0-0000-00000001",
+     "device_at": 2000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "",
+      "key": "identity.holds_on",
+      "value": true
+     },
+     "seq": 2
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000003",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000bb8-0000-00000001",
+     "device_at": 3000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "",
+      "key": "identity.holds_on",
+      "value": false
+     },
+     "seq": 3
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000004",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000fa0-0000-00000001",
+     "device_at": 4000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "kit"
+        ],
+        "to": [
+         "kb",
+         "kc"
+        ],
+        "mode": "recreated",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000104",
+     "seq": 4
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000005",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000001388-0000-00000001",
+     "device_at": 5000,
+     "seen_seq": 0,
+     "device_id": "phone",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2000
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 5
+    }
+   ],
+   "expect": {
+    "t_held": 2,
+    "items": [
+     {
+      "item_id": "held:0192f8c2-0000-7000-8000-000000000005#lineage",
+      "op_id": "0192f8c2-0000-7000-8000-000000000005",
+      "reason": "lineage",
+      "detail": [
+       "kit"
+      ],
+      "at_ingest": true,
+      "decided_by": "0192f8c2-0000-7000-8000-000000000005",
+      "resolution": null
+     }
+    ],
+    "out": [
+     "0192f8c2-0000-7000-8000-000000000005"
+    ],
+    "selected": [],
+    "never_applied": [
+     "0192f8c2-0000-7000-8000-000000000005"
+    ]
+   }
+  },
+  {
+   "name": "a resolution that arrives before its item applies once the item exists",
+   "why": "§8.5: resolution validation defers to the complete prefix; each item is an LWW register",
+   "ops": [
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000001",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000003e8-0000-00000001",
+     "device_at": 1000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "",
+      "key": "identity.holds_on",
+      "value": true
+     },
+     "seq": 1
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000002",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000007d0-0000-00000001",
+     "device_at": 2000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "kit"
+        ],
+        "to": [
+         "kb",
+         "kc"
+        ],
+        "mode": "recreated",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000102",
+     "seq": 2
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000003",
+     "kind": "front.review_resolve",
+     "v": 2,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000bb8-0000-00000001",
+     "device_at": 3000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "review_id": "held:0192f8c2-0000-7000-8000-000000000004#lineage",
+      "resolution": "discard"
+     },
+     "seq": 3
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000004",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000fa0-0000-00000001",
+     "device_at": 4000,
+     "seen_seq": 0,
+     "device_id": "phone",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2000
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 4
+    }
+   ],
+   "expect": {
+    "t_held": 1,
+    "items": [
+     {
+      "item_id": "held:0192f8c2-0000-7000-8000-000000000004#lineage",
+      "op_id": "0192f8c2-0000-7000-8000-000000000004",
+      "reason": "lineage",
+      "detail": [
+       "kit"
+      ],
+      "at_ingest": true,
+      "decided_by": "0192f8c2-0000-7000-8000-000000000004",
+      "resolution": "discard"
+     }
+    ],
+    "out": [
+     "0192f8c2-0000-7000-8000-000000000004"
+    ],
+    "selected": [],
+    "never_applied": [
+     "0192f8c2-0000-7000-8000-000000000004"
+    ]
+   }
+  },
+  {
+   "name": "applied once is applied: hold after apply is never erasable",
+   "why": "§8.7 condition 2: a late remap applied even for a moment is history",
+   "ops": [
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000001",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000003e8-0000-00000001",
+     "device_at": 1000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "",
+      "key": "identity.holds_on",
+      "value": true
+     },
+     "seq": 1
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000002",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000007d0-0000-00000001",
+     "device_at": 2000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "moss",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2000
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 2
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000003",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000bb8-0000-00000001",
+     "device_at": 3000,
+     "seen_seq": 1,
+     "device_id": "phone",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "moss"
+        ],
+        "to": [
+         "fern"
+        ],
+        "mode": "replaced",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000103",
+     "seq": 3
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000004",
+     "kind": "front.review_resolve",
+     "v": 2,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000fa0-0000-00000001",
+     "device_at": 4000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "review_id": "held:0192f8c2-0000-7000-8000-000000000003",
+      "resolution": "apply"
+     },
+     "seq": 4
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000005",
+     "kind": "front.review_resolve",
+     "v": 2,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000001388-0000-00000001",
+     "device_at": 5000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "review_id": "held:0192f8c2-0000-7000-8000-000000000003",
+      "resolution": "hold"
+     },
+     "seq": 5
+    }
+   ],
+   "expect": {
+    "t_held": 1,
+    "items": [
+     {
+      "item_id": "held:0192f8c2-0000-7000-8000-000000000003",
+      "op_id": "0192f8c2-0000-7000-8000-000000000003",
+      "reason": "late",
+      "detail": [
+       "0192f8c2-0000-7000-8000-000000000002"
+      ],
+      "at_ingest": true,
+      "decided_by": "0192f8c2-0000-7000-8000-000000000003",
+      "resolution": "hold"
+     }
+    ],
+    "out": [
+     "0192f8c2-0000-7000-8000-000000000003"
+    ],
+    "selected": [],
+    "never_applied": []
+   }
+  },
+  {
+   "name": "an op something else names is not erasable",
+   "why": "§8.7 condition 3: a retraction naming the held switch keeps it out of D-262",
+   "ops": [
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000001",
+     "kind": "pref.set",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000003e8-0000-00000001",
+     "device_at": 1000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "device": "",
+      "key": "identity.holds_on",
+      "value": true
+     },
+     "seq": 1
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000002",
+     "kind": "remap.create",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "0000000007d0-0000-00000001",
+     "device_at": 2000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "effective_at": 1000,
+      "scope": "partial",
+      "entries": [
+       {
+        "id": "e1",
+        "from": [
+         "kit"
+        ],
+        "to": [
+         "kb",
+         "kc"
+        ],
+        "mode": "recreated",
+        "past": "heirs",
+        "counts": "merged",
+        "handles": "keep"
+       }
+      ]
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-000000000102",
+     "seq": 2
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000003",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000bb8-0000-00000001",
+     "device_at": 3000,
+     "seen_seq": 0,
+     "device_id": "phone",
+     "payload": {
+      "action": "switch",
+      "entries": [
+       {
+        "subject_type": "member",
+        "subject_id": "kit",
+        "layer_id": "front"
+       }
+      ],
+      "effective_at": 2000
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 3
+    },
+    {
+     "id": "0192f8c2-0000-7000-8000-000000000004",
+     "kind": "front.change",
+     "v": 1,
+     "scope": "account:0192f8c2-0000-7000-8000-0000000000a1",
+     "hlc": "000000000fa0-0000-00000001",
+     "device_at": 4000,
+     "seen_seq": 0,
+     "device_id": "pc",
+     "payload": {
+      "action": "retract",
+      "target_op_id": "0192f8c2-0000-7000-8000-000000000003"
+     },
+     "entity_id": "0192f8c2-0000-7000-8000-0000000000a1",
+     "seq": 4
+    }
+   ],
+   "expect": {
+    "t_held": 1,
+    "items": [
+     {
+      "item_id": "held:0192f8c2-0000-7000-8000-000000000003#lineage",
+      "op_id": "0192f8c2-0000-7000-8000-000000000003",
+      "reason": "lineage",
+      "detail": [
+       "kit"
+      ],
+      "at_ingest": true,
+      "decided_by": "0192f8c2-0000-7000-8000-000000000003",
+      "resolution": null
+     }
+    ],
+    "out": [
+     "0192f8c2-0000-7000-8000-000000000003"
+    ],
+    "selected": [],
+    "never_applied": []
+   }
+  }
+ ]
+}

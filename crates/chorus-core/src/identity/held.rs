@@ -10,9 +10,16 @@
 //! The held item id grammar (`held:<op id>[#part]`, §8.1) lives here and nowhere else (D-443):
 //! `op::validate_new` and `front::review_resolution` ask [`parse_item`].
 
-use crate::map::Set as BTreeSet;
+use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::lineage::{self, Lineage, Reading, Remap};
 use crate::front::SubjectType;
+use crate::front_history::{Action, Change, Event, Mask};
+use crate::hlc::Hlc;
+use crate::op::Op;
 
 /// Every held item id starts with this (§8.1).
 pub const ITEM_PREFIX: &str = "held:";
@@ -148,4 +155,759 @@ pub fn replaces_problem(replaces: &serde_json::Value) -> Option<String> {
         }
     }
     None
+}
+
+// ─── the ledger ──────────────────────────────────────────────────────────────
+
+/// Why an item is held (§8.1). Step 2 produces `late` (late and concurrent remaps) and `lineage`;
+/// `locked` and `unsettled` come with I6 and I5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    Late,
+    Locked,
+    Unsettled,
+    Lineage,
+}
+
+/// One item's winning resolution (§8.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolution {
+    Apply,
+    Discard,
+    Hold,
+    Replaced,
+    Erase,
+}
+
+impl Resolution {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "apply" => Self::Apply,
+            "discard" => Self::Discard,
+            "hold" => Self::Hold,
+            "replaced" => Self::Replaced,
+            "erase" => Self::Erase,
+            _ => return None,
+        })
+    }
+}
+
+/// What an op's items combine to (§8.1's precedence).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Outcome {
+    /// An accepted `erase` (D-262): the op is purged.
+    Erased,
+    /// Some item discarded: out of every fold, in Trash.
+    Trash,
+    /// Some item waits or is on hold (or a lineage item was "applied", which it cannot be): out,
+    /// in "Waiting for you".
+    Waiting,
+    /// The replacements in `by` fold in the op's place (the winning `replaced` item's list).
+    Replaced { by: Vec<String> },
+    /// Every item applied: the op folds as itself.
+    Applied,
+}
+
+/// One held item (§8.1), as the server keeps it in `front_held`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldItem {
+    pub item_id: String,
+    pub op_id: String,
+    /// The held op's kind (`remap.create`, `front.change`, `front.switch`, …).
+    pub kind: String,
+    /// The front a held front op is on (Body for legacy ops); none for a remap.
+    pub front_id: Option<String>,
+    pub reason: Reason,
+    /// `late`: the ops it clashed with (sorted ids). `lineage`: the member ids it names that have
+    /// no single heir at its time (sorted).
+    pub detail: Vec<String>,
+    /// The op whose judgment decided this item: the held op itself (at its ingest), or the
+    /// resolution that applied a held remap (a `lineage` item found then, §4.10).
+    pub decided_by: String,
+    /// Decided at the op's own ingest (D-262's condition 1, §8.7).
+    pub at_ingest: bool,
+    /// The winning resolution, if any (LWW by canonical (HLC, id) per item).
+    pub resolution: Option<Resolution>,
+    /// The op that wrote the winning resolution.
+    pub resolution_op: Option<String>,
+    /// The winning resolution's `by` (with `replaced`).
+    pub by: Vec<String>,
+}
+
+/// What a rebuild must be handed back so that no verdict depends on `seq` values a restore
+/// reassigns (SYNC §7.3; Astra's r3 carry-over to I2a2a). Every verdict is keyed by op ids, not seqs:
+///
+/// - `t_held_op`, `t_held`: the op whose `identity.holds_on = true` set `T_held` (§8.2), and the
+///   seq it had. A rebuild takes `T_held` from that op, never "the first such pref" again.
+/// - `judged`: every acked op the ledger considered (each front presence op and remap, before or
+///   after `T_held`, and each resolution that applied a held remap), with the `seq` it had then.
+///   [`fold`] never judges one of these again: its items are exactly the pinned `items` it decided
+///   (none for an op at or before `T_held`, whatever seq a restore gives it now), and whether it is
+///   before the turn-on is read from its original seq.
+/// - `items`: every item, with its reason, detail and `decided_by` (one of `judged`).
+/// - `applied`: every held op whose §8.1 combination ever folded it or something in its place
+///   (D-262's condition 2, §8.7): once applied, always applied, whatever order a rebuild sees.
+///
+/// I2a2a persists exactly this outside the disposable projection (`front_held` rows are `items`;
+/// the preserved original seq per op is `judged`; `identity_ledger_checkpoint` holds `t_held_op`,
+/// `t_held` and `applied`), and keeps an op a restore brought back without evidence (absent from
+/// `judged`, so judged afresh as a new arrival) out of D-262 erase and publication until reconciled.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    #[serde(default)]
+    pub t_held_op: Option<String>,
+    #[serde(default)]
+    pub t_held: Option<i64>,
+    #[serde(default)]
+    pub judged: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub items: BTreeMap<String, Pinned>,
+    #[serde(default)]
+    pub applied: BTreeSet<String>,
+}
+
+/// One item as [`Evidence`] pins it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pinned {
+    pub op_id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub front_id: Option<String>,
+    pub reason: Reason,
+    #[serde(default)]
+    pub detail: Vec<String>,
+    pub decided_by: String,
+}
+
+/// The ledger's answer for one account.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ledger {
+    /// `T_held` (§8.2): the seq of the account's first accepted account-scoped
+    /// `identity.holds_on = true`. Nothing at or before it is ever held.
+    pub t_held: Option<i64>,
+    /// Every item, sorted by item id.
+    pub items: Vec<HeldItem>,
+    /// Each held op's combination.
+    pub outcomes: BTreeMap<String, Outcome>,
+    /// What the front fold leaves out and takes in ([`crate::front_history::fold_masked`]).
+    pub mask: Mask,
+    /// Held ops proven never applied (D-262, §8.7): the only ops `erase` may purge.
+    pub never_applied: BTreeSet<String>,
+    /// The highest acked seq this ledger judged (the append guard's ledger watermark).
+    pub through: Option<i64>,
+    pub evidence: Evidence,
+    /// The remap entities this ledger keeps out of every lineage (held, discarded or erased).
+    #[serde(default)]
+    pub remap_out: BTreeSet<String>,
+}
+
+impl Ledger {
+    /// [`Lineage`] with every remap this ledger keeps out (held, discarded, erased) removed: the
+    /// remaps the account's readers may apply.
+    pub fn filter_lineage(&self, mut l: Lineage) -> Lineage {
+        l.remaps.retain(|r| !self.remap_out.contains(&r.id));
+        l
+    }
+}
+
+/// A front presence write the ledger knows (§8.2's M, §4.10's old-id op).
+struct Front {
+    id: String,
+    kind: String,
+    seq: Option<i64>,
+    device: String,
+    front: String,
+    /// The member ids it names (entries, entry, or the subject of remove/update).
+    members: Vec<String>,
+    at: i64,
+    /// A replacement's `replaces` (§8.5); empty for every ordinary op.
+    replaces: Vec<String>,
+}
+
+struct RemapOp {
+    op_id: String,
+    seq: Option<i64>,
+    seen: i64,
+    device: String,
+    remap: Remap,
+    companions: bool,
+}
+
+/// An LWW register by canonical (HLC, id): the greater HLC wins, the smaller id an equal clock
+/// (as `front::review_resolutions`).
+fn wins(new: (Hlc, &str), old: Option<(Hlc, &str)>) -> bool {
+    old.is_none_or(|(h, id)| new.0 > h || (new.0 == h && new.1 < id))
+}
+
+struct Reg {
+    hlc: Hlc,
+    op_id: String,
+    resolution: Resolution,
+    by: Vec<String>,
+}
+
+#[derive(Default)]
+struct State<'a> {
+    account: String,
+    fronts: Vec<Front>,
+    remaps: Vec<RemapOp>,
+    remap_at: BTreeMap<String, usize>,
+    reversed: BTreeMap<String, (Hlc, String, bool)>,
+    retracted: BTreeMap<String, (Hlc, String, bool)>,
+    amended: BTreeMap<String, (Hlc, String, Option<i64>)>,
+    regs: BTreeMap<String, Reg>,
+    items: BTreeMap<String, HeldItem>,
+    by_op: BTreeMap<String, Vec<String>>,
+    /// Remaps that participated in the lineage after their last judgment (for §4.10's
+    /// "when a held remap is applied").
+    participating: BTreeSet<String>,
+    applied: BTreeSet<String>,
+    ever_won: BTreeSet<String>,
+    t_held: Option<i64>,
+    judged: BTreeMap<String, i64>,
+    evidence: Option<&'a Evidence>,
+}
+
+impl State<'_> {
+    fn outcome(&self, op: &str) -> Outcome {
+        let Some(ids) = self.by_op.get(op) else { return Outcome::Applied };
+        let regs: Vec<(&String, Option<&Reg>)> = ids.iter().map(|i| (i, self.regs.get(i))).collect();
+        let has = |r: Resolution| regs.iter().any(|(_, g)| g.is_some_and(|g| g.resolution == r));
+        if has(Resolution::Erase) {
+            return Outcome::Erased;
+        }
+        if has(Resolution::Discard) {
+            return Outcome::Trash;
+        }
+        // a lineage item offers no apply (§8.1): it waits until placed
+        let waits = regs.iter().any(|(id, g)| match g {
+            None => true,
+            Some(g) => {
+                g.resolution == Resolution::Hold
+                    || (g.resolution == Resolution::Apply && self.items[*id].reason == Reason::Lineage)
+            }
+        });
+        if waits {
+            return Outcome::Waiting;
+        }
+        let replaced = regs
+            .iter()
+            .filter_map(|(id, g)| g.filter(|g| g.resolution == Resolution::Replaced).map(|g| (g.hlc, *id, g)))
+            .max_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        match replaced {
+            Some((_, _, g)) => Outcome::Replaced { by: g.by.clone() },
+            None => Outcome::Applied,
+        }
+    }
+
+    fn front_participates(&self, f: &Front) -> bool {
+        if self.retracted.get(&f.id).is_some_and(|r| r.2) {
+            return false;
+        }
+        if !f.replaces.is_empty() {
+            return self.selected(f);
+        }
+        self.outcome(&f.id) == Outcome::Applied
+    }
+
+    /// Whether a winning `replaced` resolution of an item this replacement names lists it.
+    fn selected(&self, f: &Front) -> bool {
+        f.replaces
+            .iter()
+            .filter_map(|i| parse_item(i))
+            .any(|item| matches!(self.outcome(item.op_id), Outcome::Replaced { by } if by.contains(&f.id)))
+    }
+
+    fn remap_participates(&self, r: &RemapOp) -> bool {
+        !self.reversed.get(&r.remap.id).is_some_and(|v| v.2) && self.outcome(&r.op_id) == Outcome::Applied
+    }
+
+    fn lineage(&self, without: Option<&str>) -> Lineage {
+        Lineage {
+            remaps: self
+                .remaps
+                .iter()
+                .filter(|r| Some(r.op_id.as_str()) != without && self.remap_participates(r))
+                .map(|r| r.remap.clone())
+                .collect(),
+        }
+    }
+
+    fn at(&self, f: &Front) -> i64 {
+        self.amended.get(&f.id).and_then(|a| a.2).unwrap_or(f.at)
+    }
+
+    /// Before the turn-on, or at or before `T_held`, nothing is judged (§8.2, §4.11).
+    fn judges(&self, seq: Option<i64>) -> bool {
+        matches!((seq, self.t_held), (Some(s), Some(t)) if s > t)
+    }
+
+    /// Whether an op is at or before the turn-on (§8.2), read from its original seq when the
+    /// evidence pins it (a restore may have given it a later one).
+    fn before_turn_on(&self, op: &str, seq: Option<i64>) -> bool {
+        if let Some(ev) = self.evidence
+            && let Some(&original) = ev.judged.get(op)
+        {
+            return ev.t_held.is_none_or(|t| original <= t);
+        }
+        !self.judges(seq)
+    }
+
+    /// The ledger considered `op`: what a rebuild is handed back. A pinned op keeps its original seq.
+    fn consider(&mut self, op: &str, seq: Option<i64>) {
+        let original = self.evidence.and_then(|e| e.judged.get(op).copied());
+        if let Some(s) = original.or(seq) {
+            self.judged.insert(op.into(), s);
+        }
+    }
+
+    fn add_item(&mut self, op_id: &str, kind: &str, front: Option<String>, part: Part, detail: Vec<String>, by: &str) {
+        let reason = match part {
+            Part::Whole => Reason::Late,
+            Part::Lineage => Reason::Lineage,
+            Part::Unsettled => Reason::Unsettled,
+            Part::Locked { .. } => Reason::Locked,
+        };
+        let item_id = item_id(op_id, &part);
+        if self.items.contains_key(&item_id) {
+            return;
+        }
+        self.items.insert(
+            item_id.clone(),
+            HeldItem {
+                item_id: item_id.clone(),
+                op_id: op_id.into(),
+                kind: kind.into(),
+                front_id: front,
+                reason,
+                detail,
+                decided_by: by.into(),
+                at_ingest: op_id == by,
+                resolution: None,
+                resolution_op: None,
+                by: Vec::new(),
+            },
+        );
+        self.by_op.entry(op_id.into()).or_default().push(item_id);
+    }
+
+    /// The items a pinned decider made, restored instead of judged again.
+    fn restore(&mut self, decider: &str) {
+        let Some(ev) = self.evidence else { return };
+        for (item_id, p) in &ev.items {
+            if p.decided_by != decider {
+                continue;
+            }
+            let Some(item) = parse_item(item_id) else { continue };
+            self.add_item(&p.op_id, &p.kind, p.front_id.clone(), item.part, p.detail.clone(), decider);
+        }
+        if let Some(&original) = ev.judged.get(decider) {
+            self.judged.insert(decider.into(), original);
+        }
+    }
+
+    fn pinned(&self, op: &str) -> bool {
+        self.evidence.is_some_and(|e| e.judged.contains_key(op))
+    }
+
+    /// After `op`'s items or registers changed: §8.7's "ever applied", and §4.10's lineage holds
+    /// when a held remap starts to apply.
+    fn settle(&mut self, op: &str, decider: &str, seq: Option<i64>) {
+        match self.outcome(op) {
+            Outcome::Applied => {
+                self.applied.insert(op.into());
+            }
+            Outcome::Replaced { by } if !by.is_empty() => {
+                self.applied.insert(op.into());
+            }
+            _ => {}
+        }
+        let Some(&i) = self.remap_at.get(op) else { return };
+        let now = self.remap_participates(&self.remaps[i]);
+        let was = self.participating.contains(op);
+        if now && !was {
+            self.participating.insert(op.into());
+            if self.by_op.contains_key(op) {
+                self.reconcile(i, decider, seq);
+            }
+        } else if !now && was {
+            self.participating.remove(op);
+        }
+    }
+
+    /// §4.10 "apply": a held remap now applies, so every front op after `T_held` and before this
+    /// point whose reading it changes, and which then has no single heir, is held `lineage`. An op at
+    /// or before `T_held` keeps its recorded reading (§8.2: never retroactively held).
+    fn reconcile(&mut self, remap: usize, decider: &str, seq: Option<i64>) {
+        if self.pinned(decider) {
+            self.restore(decider);
+            return;
+        }
+        let Some(seq) = seq else { return };
+        if !self.judges(Some(seq)) {
+            return;
+        }
+        let op_id = self.remaps[remap].op_id.clone();
+        let with = self.lineage(None);
+        let without = self.lineage(Some(&op_id));
+        let mut found = Vec::new();
+        for f in &self.fronts {
+            let Some(s) = f.seq else { continue };
+            if s >= seq || self.before_turn_on(&f.id, f.seq) || !f.replaces.is_empty() || !self.front_participates(f) {
+                continue;
+            }
+            let at = self.at(f);
+            let detail: Vec<String> = sorted_unique(f.members.iter().filter(|x| {
+                let now = lineage::resolve(&with, x, at, at, Reading::Current).ids;
+                now.len() != 1 && now != lineage::resolve(&without, x, at, at, Reading::Current).ids
+            }));
+            if !detail.is_empty() {
+                found.push((f.id.clone(), f.kind.clone(), f.front.clone(), detail));
+            }
+        }
+        self.judged.insert(decider.into(), seq);
+        for (id, kind, front, detail) in found {
+            self.add_item(&id, &kind, Some(front), Part::Lineage, detail, decider);
+        }
+    }
+}
+
+fn sorted_unique<'a>(ids: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    ids.into_iter().cloned().collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+/// The member ids a presence change names.
+fn members(change: &Change) -> Vec<String> {
+    let member = |t: &SubjectType, id: &str| (*t == SubjectType::Member).then(|| id.to_string());
+    match change {
+        Change::Switch { entries, .. } => {
+            entries.iter().filter_map(|e| member(&e.subject_type, &e.subject_id)).collect()
+        }
+        Change::Add { entry, .. } => member(&entry.subject_type, &entry.subject_id).into_iter().collect(),
+        Change::Remove { subject_type, subject_id, .. } | Change::Update { subject_type, subject_id, .. } => {
+            member(subject_type, subject_id).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn touches(a: &Remap, b: &Remap) -> bool {
+    let from = |r: &Remap| r.entries.iter().flat_map(|e| e.from.iter()).cloned().collect::<BTreeSet<_>>();
+    let all =
+        |r: &Remap| r.entries.iter().flat_map(|e| e.from.iter().chain(e.to.iter())).cloned().collect::<BTreeSet<_>>();
+    !from(a).is_disjoint(&all(b)) || !from(b).is_disjoint(&all(a))
+}
+
+/// §8.1–§8.7 over one account's ops: judge every acked op after `T_held` once, in `seq` order,
+/// against its frozen prefix, fold every item's resolutions, and combine them. `evidence` is what an
+/// earlier fold pinned ([`Ledger::evidence`]); pass `Evidence::default()` for a first fold. Ops
+/// without a `seq` are never judged (they show provisionally where they were written); their
+/// resolutions count after every acked op, as the writing device sees them.
+pub fn fold<'a>(account: &str, ops: impl IntoIterator<Item = &'a Op>, evidence: &Evidence) -> Ledger {
+    fold_ops(account, ops.into_iter().collect(), evidence)
+}
+
+// not generic, so the web core carries one copy (NOTES.md, R25)
+fn fold_ops(account: &str, ops: Vec<&Op>, evidence: &Evidence) -> Ledger {
+    let scope = format!("account:{account}");
+    let mut ops: Vec<&Op> = crate::model::dedupe(ops.into_iter().filter(|o| o.scope == scope));
+    crate::sort::by(&mut ops, |a, b| {
+        (a.seq.is_none(), a.seq, a.hlc, &a.id).cmp(&(b.seq.is_none(), b.seq, b.hlc, &b.id))
+    });
+    let pinned = !evidence.judged.is_empty() || evidence.t_held_op.is_some();
+    let mut st = State { account: account.into(), evidence: pinned.then_some(evidence), ..State::default() };
+    st.applied = evidence.applied.clone();
+    let mut t_held_op = None;
+    if let Some(op) = &evidence.t_held_op {
+        st.t_held = ops.iter().find(|o| &o.id == op).and_then(|o| o.seq);
+        t_held_op = st.t_held.map(|_| op.clone());
+    }
+    let mut through = None;
+    for o in &ops {
+        if o.seq.is_some() {
+            through = o.seq;
+        }
+        step(&mut st, o, &mut t_held_op);
+    }
+    finish(st, &ops, t_held_op, through)
+}
+
+fn step(st: &mut State, o: &Op, t_held_op: &mut Option<String>) {
+    if crate::op::is_purged(&o.payload) {
+        return;
+    }
+    match o.kind.as_str() {
+        "pref.set" => {
+            let p = &o.payload;
+            if st.t_held.is_none()
+                && o.seq.is_some()
+                && p["key"] == HOLDS_ON
+                && p["value"] == Value::Bool(true)
+                && p["device"] == ""
+            {
+                st.t_held = o.seq;
+                *t_held_op = Some(o.id.clone());
+            }
+        }
+        "remap.create" => remap_create(st, o),
+        "remap.reverse" => {
+            let Some(entity) = o.entity() else { return };
+            if lineage::reverse_problem(&o.payload).is_some() {
+                return;
+            }
+            let value = o.payload["reversed"] == Value::Bool(true);
+            if wins((o.hlc, &o.id), st.reversed.get(entity).map(|r| (r.0, r.1.as_str()))) {
+                st.reversed.insert(entity.into(), (o.hlc, o.id.clone(), value));
+            }
+            if let Some(i) = st.remaps.iter().position(|r| r.remap.id == entity) {
+                let op = st.remaps[i].op_id.clone();
+                st.settle(&op, &o.id, o.seq);
+            }
+        }
+        "front.review_resolve" if o.v == 2 => resolve(st, o),
+        k if k.starts_with("front.") => front_op(st, o),
+        _ => {}
+    }
+}
+
+fn remap_create(st: &mut State, o: &Op) {
+    let Some(entity) = o.entity() else { return };
+    if lineage::create_problem(&o.payload).is_some() || st.remaps.iter().any(|r| r.remap.id == entity) {
+        return;
+    }
+    let Ok(mut remap) = serde_json::from_value::<Remap>(o.payload.clone()) else { return };
+    remap.id = entity.into();
+    remap.hlc = o.hlc;
+    remap.reversed = false;
+    let r = RemapOp {
+        op_id: o.id.clone(),
+        seq: o.seq,
+        seen: o.seen_seq,
+        device: device(o),
+        companions: !remap.companion_ids.is_empty(),
+        remap,
+    };
+    // §4.3 and §4.10: the later of two concurrent remaps whose members touch, and a remap that
+    // arrives after other devices' switches recorded meanwhile name its members, are held `late`
+    if st.pinned(&o.id) {
+        st.restore(&o.id);
+    } else if st.judges(o.seq) {
+        let s = o.seq.unwrap_or_default();
+        let unseen = |seq: Option<i64>, dev: &str| seq.is_some_and(|m| r.seen < m && m < s) && dev != r.device;
+        let mut clash: Vec<String> = st
+            .remaps
+            .iter()
+            .filter(|q| unseen(q.seq, &q.device) && st.remap_participates(q) && touches(&r.remap, &q.remap))
+            .map(|q| q.op_id.clone())
+            .collect();
+        let from: BTreeSet<&String> = r.remap.entries.iter().flat_map(|e| e.from.iter()).collect();
+        let prefix = st.lineage(None);
+        for f in &st.fronts {
+            if !unseen(f.seq, &f.device) || !st.front_participates(f) {
+                continue;
+            }
+            let at = st.at(f);
+            if at < r.remap.effective_at || r.remap.until_at.is_some_and(|u| at >= u) {
+                continue;
+            }
+            let named = f.members.iter().any(|x| {
+                from.contains(x)
+                    || lineage::resolve(&prefix, x, at, at, Reading::Current).ids.iter().any(|h| from.contains(h))
+            });
+            if named {
+                clash.push(f.id.clone());
+            }
+        }
+        if !clash.is_empty() {
+            let detail = sorted_unique(clash.iter());
+            st.add_item(&o.id, &o.kind, None, Part::Whole, detail, &o.id);
+        }
+    }
+    st.consider(&o.id, o.seq);
+    st.remap_at.insert(o.id.clone(), st.remaps.len());
+    st.remaps.push(r);
+    let id = o.id.clone();
+    st.settle(&id, &id, o.seq);
+}
+
+fn device(o: &Op) -> String {
+    o.device_id.clone().unwrap_or_else(|| format!("{:08x}", o.hlc.node))
+}
+
+fn front_op(st: &mut State, o: &Op) {
+    let Ok(Some(e)) = Event::from_op(&st.account, o) else { return };
+    let Action::Change(change) = &e.action else { return };
+    match change {
+        Change::Retract { target_op_id } | Change::Unretract { target_op_id } => {
+            let value = matches!(change, Change::Retract { .. });
+            if wins((e.hlc, &e.id), st.retracted.get(target_op_id).map(|r| (r.0, r.1.as_str()))) {
+                st.retracted.insert(target_op_id.clone(), (e.hlc, e.id.clone(), value));
+            }
+        }
+        Change::Amend { target_op_id, occurred_at, .. } => {
+            if wins((e.hlc, &e.id), st.amended.get(target_op_id).map(|r| (r.0, r.1.as_str()))) {
+                st.amended.insert(target_op_id.clone(), (e.hlc, e.id.clone(), *occurred_at));
+            }
+        }
+        c if c.is_presence() => presence(st, o, &e, c),
+        _ => {}
+    }
+}
+
+fn presence(st: &mut State, o: &Op, e: &Event, change: &Change) {
+    let f = Front {
+        id: e.id.clone(),
+        kind: o.kind.clone(),
+        seq: o.seq,
+        device: e.device_id.clone(),
+        front: e.front_id.clone(),
+        members: members(change),
+        at: e.occurred_at,
+        replaces: e.replaces.clone(),
+    };
+    // §4.10: a front op naming a member with no single heir at its time is held `lineage`.
+    // A replacement has no item of its own (§8.7): it is placed by its resolution.
+    if f.replaces.is_empty() {
+        if st.pinned(&f.id) {
+            st.restore(&f.id);
+        } else if st.judges(f.seq) {
+            let prefix = st.lineage(None);
+            let at = st.at(&f);
+            let detail = if prefix.remaps.is_empty() {
+                Vec::new()
+            } else {
+                sorted_unique(
+                    f.members.iter().filter(|x| lineage::resolve(&prefix, x, at, at, Reading::Current).ids.len() != 1),
+                )
+            };
+            if !detail.is_empty() {
+                st.add_item(&f.id, &f.kind, Some(f.front.clone()), Part::Lineage, detail, &f.id);
+            }
+        }
+        st.consider(&f.id, f.seq);
+    }
+    let id = f.id.clone();
+    st.fronts.push(f);
+    st.settle(&id, &id, o.seq);
+}
+
+fn resolve(st: &mut State, o: &Op) {
+    if resolution_problem(&o.payload).is_some() {
+        return;
+    }
+    let Some(item) = o.payload["review_id"].as_str() else { return };
+    let Some(target) = parse_item(item).map(|i| i.op_id.to_string()) else { return };
+    let Some(resolution) = o.payload["resolution"].as_str().and_then(Resolution::parse) else { return };
+    if !wins((o.hlc, &o.id), st.regs.get(item).map(|r| (r.hlc, r.op_id.as_str()))) {
+        return;
+    }
+    let by = o.payload["by"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+    st.regs.insert(item.into(), Reg { hlc: o.hlc, op_id: o.id.clone(), resolution, by });
+    st.ever_won.insert(o.id.clone());
+    if st.items.contains_key(item) {
+        st.settle(&target, &o.id, o.seq);
+    }
+}
+
+fn names(v: &Value, op: &str, item: &str) -> bool {
+    match v {
+        Value::String(s) => s == op || s.starts_with(item),
+        Value::Array(a) => a.iter().any(|x| names(x, op, item)),
+        Value::Object(m) => m.values().any(|x| names(x, op, item)),
+        _ => false,
+    }
+}
+
+fn finish(mut st: State, ops: &[&Op], t_held_op: Option<String>, through: Option<i64>) -> Ledger {
+    let mut outcomes = BTreeMap::new();
+    let mut mask = Mask::default();
+    let ops_with_items: Vec<String> = st.by_op.keys().cloned().collect();
+    for op in &ops_with_items {
+        let outcome = st.outcome(op);
+        if outcome != Outcome::Applied {
+            mask.out.insert(op.clone());
+        }
+        outcomes.insert(op.clone(), outcome);
+    }
+    for f in &st.fronts {
+        if !f.replaces.is_empty() && st.selected(f) {
+            mask.selected.insert(f.id.clone());
+        }
+    }
+    // §8.7 D-262: held at its own ingest, never applied, not a remap with companions, and named by
+    // nothing but its own items' resolutions and `by` lists of resolutions that never won
+    let mut never_applied = BTreeSet::new();
+    for op in &ops_with_items {
+        let held_at_ingest = st.by_op[op].iter().any(|i| {
+            st.items[i].at_ingest && matches!(st.items[i].reason, Reason::Late | Reason::Unsettled | Reason::Lineage)
+        });
+        let companions = st.remap_at.get(op).is_some_and(|&i| st.remaps[i].companions);
+        if !held_at_ingest || companions || st.applied.contains(op) {
+            continue;
+        }
+        let item_prefix = format!("{ITEM_PREFIX}{op}");
+        let entity = st.remap_at.get(op).map(|&i| st.remaps[i].remap.id.clone());
+        let named = ops.iter().any(|p| {
+            if p.id == *op {
+                return false;
+            }
+            if p.kind == "front.review_resolve" && p.v == 2 {
+                let own = p.payload["review_id"].as_str().is_some_and(|r| r.starts_with(&item_prefix));
+                let in_by = names(&p.payload["by"], op, &item_prefix);
+                return !own && (!in_by || st.ever_won.contains(&p.id));
+            }
+            (entity.is_some() && p.entity() == entity.as_deref()) || names(&p.payload, op, &item_prefix)
+        });
+        if !named {
+            never_applied.insert(op.clone());
+        }
+    }
+    let remap_out: BTreeSet<String> =
+        st.remaps.iter().filter(|r| mask.out.contains(&r.op_id)).map(|r| r.remap.id.clone()).collect();
+    // the registers onto their items
+    for (id, item) in st.items.iter_mut() {
+        if let Some(g) = st.regs.get(id) {
+            item.resolution = Some(g.resolution);
+            item.resolution_op = Some(g.op_id.clone());
+            item.by = g.by.clone();
+        }
+    }
+    // the turn-on's original seq stays what the first fold saw
+    let original_t_held = st.evidence.and_then(|e| e.t_held_op.as_ref().and(e.t_held));
+    let evidence = Evidence {
+        t_held: if t_held_op.is_some() { original_t_held.or(st.t_held) } else { None },
+        t_held_op,
+        judged: st.judged.clone(),
+        items: st
+            .items
+            .values()
+            .map(|i| {
+                (
+                    i.item_id.clone(),
+                    Pinned {
+                        op_id: i.op_id.clone(),
+                        kind: i.kind.clone(),
+                        front_id: i.front_id.clone(),
+                        reason: i.reason,
+                        detail: i.detail.clone(),
+                        decided_by: i.decided_by.clone(),
+                    },
+                )
+            })
+            .collect(),
+        applied: st.applied.iter().filter(|o| st.by_op.contains_key(*o)).cloned().collect(),
+    };
+    Ledger {
+        t_held: st.t_held,
+        items: st.items.into_values().collect(),
+        outcomes,
+        mask,
+        never_applied,
+        through,
+        evidence,
+        remap_out,
+    }
 }
