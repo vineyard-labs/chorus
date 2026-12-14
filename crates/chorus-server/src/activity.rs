@@ -206,10 +206,17 @@ impl chorus_core::mentions::Directory for Directory<'_> {
         let subgroups = list("SELECT id FROM member_group WHERE effective_parent_id = ?1 AND deleted_at IS NULL");
         Some((account, members, subgroups))
     }
-    /// D-085: a configured account's `@front` is the `mentions` pool of the channel's front. The
+    /// D-085: `@front` is the `mentions` pool of the channel's front. On the legacy fast path the
     /// ids are as recorded, like every other mention target: each caller reads them through
-    /// lineage once (I3f r2, Astra 3; resolving here too mapped a swap back).
+    /// lineage once (I3f r2, Astra 3; resolving here too mapped a swap back). Off it they are stage
+    /// 3's current pool ([`crate::access::identity::present_pool`], R2a2), which [`mention_heirs`]
+    /// takes as is.
     fn fronting_at(&self, account: &str, t: i64) -> Vec<String> {
+        if let Ok(crate::access::identity::PurposePool::Current(pool)) =
+            crate::access::identity::present_pool(self.conn, account, self.channel, "mentions", t)
+        {
+            return pool.into_iter().map(|e| e.member).collect();
+        }
         if let Ok(Some(members)) = crate::fronts::purpose_members(self.conn, account, self.channel, "mentions", t) {
             return members;
         }
@@ -241,6 +248,12 @@ fn mentioned(
 /// compatibility note keeps the unconfigured fallback on the open rows), read through lineage
 /// (`Current` at `at`, IDENTITY §4.4).
 fn fronting(conn: &Connection, account: &str, channel: &str, at: i64) -> anyhow::Result<Vec<String>> {
+    // off the legacy fast path: stage 3's `chat_alerts` pool, already current (R2a2)
+    if let crate::access::identity::PurposePool::Current(pool) =
+        crate::access::identity::present_pool(conn, account, channel, "chat_alerts", at)?
+    {
+        return Ok(pool.into_iter().map(|e| e.member).collect());
+    }
     let raw = if let Some(members) = crate::fronts::purpose_members(conn, account, channel, "chat_alerts", at)? {
         members
     } else {
@@ -251,6 +264,21 @@ fn fronting(conn: &Connection, account: &str, channel: &str, at: i64) -> anyhow:
         st.query_map([account], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?
     };
     crate::access::identity::resolve_current(conn, account, &raw, at)
+}
+
+/// The members a mention of `member` reaches in its account (`m.account`): a recorded id read through
+/// lineage once; an `@front` member off the legacy fast path is already current
+/// ([`Directory::fronting_at`]) and is taken as is, so a swap is not mapped back (I3f r2, R2a2).
+fn mention_heirs(
+    conn: &Connection,
+    m: &chorus_core::mentions::Mentioned,
+    member: &String,
+    at: i64,
+) -> anyhow::Result<Vec<String>> {
+    if m.via == "front" && !crate::access::identity::uses_legacy_fast_path(conn, &m.account, at)? {
+        return Ok(vec![member.clone()]);
+    }
+    crate::access::identity::resolve_current(conn, &m.account, std::slice::from_ref(member), at)
 }
 
 /// Why the author's own account should hear about a message in its internal space, if at all.
@@ -293,7 +321,7 @@ fn own_kind(
         if m.account == account
             && let Some(member) = &m.member
         {
-            for heir in crate::access::identity::resolve_current(conn, account, std::slice::from_ref(member), at)? {
+            for heir in mention_heirs(conn, &m, member, at)? {
                 if wants(&heir, "mentions")? {
                     kind = Some("mention");
                     break 'mentions;
@@ -398,8 +426,7 @@ fn on_op_scoped(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
     for m in mentioned(conn, p, author, o.time(), channel_id) {
         if others.contains(&m.account) {
             if let Some(member) = &m.member
-                && crate::access::identity::resolve_current(conn, &m.account, std::slice::from_ref(member), o.time())?
-                    .is_empty()
+                && mention_heirs(conn, &m, member, o.time())?.is_empty()
             {
                 continue;
             }

@@ -36,7 +36,8 @@ const CLOSED: access::ChatPolicy =
 
 fn session(account: &str) -> ingest::Session {
     ingest::Session {
-        caps: Vec::new(),
+        // a current device: this release's caps (R2a2's relation writes set `ident4`)
+        caps: chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.iter().map(|c| c.to_string()).collect(),
         account_id: account.into(),
         device_id: "phone".into(),
         sample: ClockSample { server_time: common::identity::NOW, mono: None, boot_id: None, offset_ms: 0 },
@@ -176,6 +177,7 @@ fn rollback_then_retry(w: &mut World, who: &str, y: Op, x: Op, b: Op, accounts: 
 #[test]
 fn identity_cache_equals_cold_resolve_after_every_op() {
     let mut w = World::new();
+    w.enable_release_caps();
     let alice = w.account("system", "alice");
     let bob = w.account("person", "bob");
     let carol = w.account("person", "carol");
@@ -272,6 +274,30 @@ fn identity_cache_equals_cold_resolve_after_every_op() {
     compare(&w, &accounts, "identity.fronting_layers");
     w.pref(&alice, "identity.limit", json!(4));
     compare(&w, &accounts, "identity.limit");
+    // R2a2: relation types and rows are `Config` (the loader reads them), each write a revision
+    let (dual, [v1, v2]) = chorus_core::identity::template_patches(&alice, "dual").unwrap();
+    w.push(&alice, "reltype.set", &acct, &dual, v1).unwrap();
+    w.push(&alice, "reltype.set", &acct, &dual, v2).unwrap();
+    compare(&w, &accounts, "reltype.set (Dual)");
+    let row = w.id();
+    let peer = |m: &str| json!({"role": "peer", "kind": "member", "id": m});
+    w.push(
+        &alice,
+        "relationship.set",
+        &acct,
+        &row,
+        json!({"form": "v2", "type_id": dual, "ends": [peer(&am), peer(&am2)]}),
+    )
+    .unwrap();
+    compare(&w, &accounts, "relationship.set (a Dual row)");
+    w.push(&alice, "relationship.set", &acct, &row, json!({"see": "off"})).unwrap();
+    compare(&w, &accounts, "relationship.set (an override)");
+    w.push(&alice, "relationship.set", &acct, &row, json!({"see": "inherit"})).unwrap();
+    compare(&w, &accounts, "relationship.set v3 (inherit)");
+    w.push(&alice, "reltype.set", &acct, &dual, json!({"see": "off"})).unwrap();
+    compare(&w, &accounts, "reltype.set (the type's effect)");
+    w.push(&alice, "relationship.delete", &acct, &row, json!({})).unwrap();
+    compare(&w, &accounts, "relationship.delete");
     // prefs that are not `Config` inputs touch nothing; the answers must still agree
     w.pref(&alice, &format!("chat_hidden:{root}"), json!(1));
     compare(&w, &accounts, "chat_hidden: (not a Config input)");

@@ -438,11 +438,11 @@ pub const CAP_IDENT5: &str = "ident5";
 /// Multi-layer `front.change` v3, `front.lock`, `front.define` v2, `identity.hold_late`, `state` ends (I6).
 pub const CAP_IDENT6: &str = "ident6";
 
-/// Capabilities activated for this release (D-536, IDENTITY_STEP2 §3): R2a1 ships the single
-/// `needs_for` choke point without activating `ident4` yet; R2a2 adds `CAP_IDENT4` atomically
-/// with its server loader and backfill, S1a adds `CAP_IDENT1`, I2a2c adds `CAP_IDENT3`, I3m adds
-/// `CAP_IDENT4M`.
-pub const ENABLED_CAPS_FOR_RELEASE: &[&str] = &[CAP_SEAL1, CAP_IDENT2];
+/// Capabilities activated for this release (D-536, IDENTITY_STEP2 §3): R2a1 shipped the single
+/// `needs_for` choke point without activating `ident4`; R2a2 adds `CAP_IDENT4` atomically with its
+/// server loader and the startup backfill (`accounts::ensure_release_needs`); S1a adds
+/// `CAP_IDENT1`, I2a2c adds `CAP_IDENT3`, I3m adds `CAP_IDENT4M`.
+pub const ENABLED_CAPS_FOR_RELEASE: &[&str] = &[CAP_SEAL1, CAP_IDENT2, CAP_IDENT4];
 
 /// Every defined capability name (used by `Subject::owner` in the access reference).
 pub const ALL_CAPS: &[&str] =
@@ -7345,10 +7345,15 @@ mod tests {
         assert_eq!(needs_for([&state_end], ALL_CAPS), Vec::<String>::new());
         assert_eq!(needs_for([&purged], ALL_CAPS), Vec::<String>::new(), "purged ops set no capability");
 
-        // enabled_caps filter: under ENABLED_CAPS_FOR_RELEASE (R2a1), only seal1 + ident2 activate.
+        // enabled_caps filter: under R2a1's release only seal1 + ident2 activated; R2a2 adds ident4
+        // (the Dual template), and ident1 (`identity.limit`) and ident4m (a maintainer) stay off.
+        assert_eq!(
+            needs_for([&dual_op1, &dual_op2, &remap_maint, &root, &lim], &[CAP_SEAL1, CAP_IDENT2]),
+            vec![CAP_IDENT2, CAP_SEAL1]
+        );
         assert_eq!(
             needs_for([&dual_op1, &dual_op2, &remap_maint, &root, &lim], ENABLED_CAPS_FOR_RELEASE),
-            vec![CAP_IDENT2, CAP_SEAL1]
+            vec![CAP_IDENT2, CAP_IDENT4, CAP_SEAL1]
         );
     }
 

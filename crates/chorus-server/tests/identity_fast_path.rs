@@ -1,0 +1,270 @@
+//! The positive legacy fast path (IDENTITY_STEP2 §3 and §4, R2a2): `access::identity::
+//! uses_legacy_fast_path` holds ONLY for an account with no active remap, the shipped Contains
+//! template, no non-Contains acting row, no timed, extra or overridden Contains row, the default
+//! fronting layers and access pool, and no `chat_exclude:` pref. Each world below breaks exactly
+//! one of those; on every world search's SQL guard (before its `LIMIT`) and the Rust view agree,
+//! and the reader's shortcut never shows a chat the full stage 4 hides.
+
+mod common;
+
+use chorus_core::identity;
+use chorus_server::access::read::{CurrentView, find_message_sql};
+use chorus_server::api_data::Principal;
+use common::identity::{World, dm};
+use rusqlite::params;
+use serde_json::{Value, json};
+
+struct Base {
+    w: World,
+    a: String,
+    scope: String,
+    kai: String,
+    june: String,
+    garden: String,
+    garden_group: String,
+    general: String,
+    messages: Vec<String>,
+}
+
+fn end(role: &str, kind: &str, id: &str) -> Value {
+    json!({"role": role, "kind": kind, "id": id})
+}
+
+/// A system account `a` in a DM with `b`: members Kai and June, the subsystem Garden (the
+/// `member_subsystem:` pref) holding June, a private chat kept to Kai, messages under every
+/// audience, and Kai fronting.
+fn base() -> Base {
+    let mut w = World::new();
+    w.enable_release_caps();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let scope = format!("account:{a}");
+    let (space, general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let (garden, garden_group) = w.subsystem_named(&a, "Garden");
+    w.group_member(&a, &garden_group, &june);
+    let robin = w.member(&b, "Robin");
+    let chat = w.private_channel(&a, &space, "Kai", &[&kai]);
+    let june_chat = w.private_channel(&a, &space, "Garden", &[&garden]);
+    let mut messages = vec![w.say(&a, &space, &general, &[&kai], "violet public")];
+    let at = w.at();
+    messages.push(w.say_at(
+        &a,
+        &space,
+        &general,
+        &[&kai],
+        "violet chosen",
+        at,
+        json!({"visibility": {"mode": "members", "member_ids": [june]}}),
+    ));
+    let at = w.at();
+    messages.push(w.say_at(
+        &a,
+        &space,
+        &general,
+        &[&kai],
+        "violet aside",
+        at,
+        json!({"visibility": {"mode": "system_only"}}),
+    ));
+    messages.push(w.say(&b, &space, &chat, &[&robin], "violet kept"));
+    messages.push(w.say(&b, &space, &june_chat, &[&robin], "violet garden"));
+    w.legacy_switch(&a, json!([{"subject_type": "member", "subject_id": kai, "level": "front"}]));
+    Base { w, a, scope, kai, june, garden, garden_group, general, messages }
+}
+
+fn contains_type(b: &mut Base) -> String {
+    let (ty, [v1, v2]) = identity::template_patches(&b.a, "contains").unwrap();
+    b.w.push(&b.a, "reltype.set", &b.scope, &ty, v1).unwrap();
+    b.w.push(&b.a, "reltype.set", &b.scope, &ty, v2).unwrap();
+    ty
+}
+
+/// Garden's stable bridge row, with `extra` merged into its payload.
+fn bridge(b: &mut Base, extra: Value) {
+    let ty = contains_type(b);
+    let id = identity::legacy_contains_id(&b.a, &b.garden);
+    let mut payload = json!({"form": "v2", "type_id": ty,
+                             "ends": [end("from", "member", &b.garden), end("to", "group", &b.garden_group)]});
+    for (k, v) in extra.as_object().unwrap() {
+        payload[k] = v.clone();
+    }
+    b.w.push(&b.a, "relationship.set", &b.scope, &id, payload).unwrap();
+}
+
+/// Every world: (name, whether the fast path holds, how it differs from the base).
+#[allow(clippy::type_complexity)]
+fn worlds() -> Vec<(&'static str, bool, Box<dyn Fn(&mut Base)>)> {
+    vec![
+        ("the base (the pref alone)", true, Box::new(|_| {})),
+        ("the Contains template written unchanged", true, Box::new(|b| drop(contains_type(b)))),
+        ("a plain stable bridge", true, Box::new(|b| bridge(b, json!({})))),
+        (
+            "a reversed remap",
+            true,
+            Box::new(|b| {
+                let (rid, t) = (b.w.id(), b.w.at());
+                let (kai, june, a, scope) = (b.kai.clone(), b.june.clone(), b.a.clone(), b.scope.clone());
+                b.w.op(
+                    &a,
+                    "remap.create",
+                    &scope,
+                    &rid,
+                    json!({"effective_at": t, "scope": "partial",
+                    "entries": [{"id": "e1", "from": [kai], "to": [june], "mode": "replaced", "past": "keep"}]}),
+                );
+                b.w.op(&a, "remap.reverse", &scope, &rid, json!({"reversed": true}));
+            }),
+        ),
+        (
+            "an active remap",
+            false,
+            Box::new(|b| {
+                let (rid, t) = (b.w.id(), b.w.at());
+                let (kai, june, a, scope) = (b.kai.clone(), b.june.clone(), b.a.clone(), b.scope.clone());
+                b.w.op(
+                    &a,
+                    "remap.create",
+                    &scope,
+                    &rid,
+                    json!({"effective_at": t, "scope": "partial",
+                    "entries": [{"id": "e1", "from": [kai], "to": [june], "mode": "replaced", "past": "keep"}]}),
+                );
+            }),
+        ),
+        (
+            "an edited Contains template",
+            false,
+            Box::new(|b| {
+                let ty = contains_type(b);
+                b.w.push(&b.a, "reltype.set", &b.scope, &ty, json!({"priority": 5})).unwrap();
+            }),
+        ),
+        (
+            "a non-Contains acting row (Dual)",
+            false,
+            Box::new(|b| {
+                let (ty, [v1, v2]) = identity::template_patches(&b.a, "dual").unwrap();
+                b.w.push(&b.a, "reltype.set", &b.scope, &ty, v1).unwrap();
+                b.w.push(&b.a, "reltype.set", &b.scope, &ty, v2).unwrap();
+                let row = b.w.id();
+                let ends = json!([end("peer", "member", &b.kai), end("peer", "member", &b.june)]);
+                b.w.push(&b.a, "relationship.set", &b.scope, &row, json!({"form": "v2", "type_id": ty, "ends": ends}))
+                    .unwrap();
+            }),
+        ),
+        ("a timed bridge", false, Box::new(|b| bridge(b, json!({"until_at": common::identity::NOW * 2})))),
+        ("an overridden bridge", false, Box::new(|b| bridge(b, json!({"see": "off"})))),
+        ("a bridge with its own priority", false, Box::new(|b| bridge(b, json!({"priority": 4})))),
+        (
+            "an extra Contains row",
+            false,
+            Box::new(|b| {
+                let ty = contains_type(b);
+                let row = b.w.id();
+                let ends = json!([end("from", "member", &b.kai), end("to", "group", &b.garden_group)]);
+                b.w.push(&b.a, "relationship.set", &b.scope, &row, json!({"form": "v2", "type_id": ty, "ends": ends}))
+                    .unwrap();
+            }),
+        ),
+        (
+            "fronting layers",
+            false,
+            Box::new(|b| {
+                let a = b.a.clone();
+                b.w.pref(&a, "identity.fronting_layers", json!(["front", "cocon", "present"]))
+            }),
+        ),
+        (
+            "a changed access pool",
+            false,
+            Box::new(|b| {
+                let a = b.a.clone();
+                let (kai, june) = (b.kai.clone(), b.june.clone());
+                b.w.layer(&a, "quiet", "Quiet", 2);
+                b.w.define(&a, &a, json!({"name": "Body", "purpose_layers": {"access": ["quiet"]}}));
+                b.w.named_switch(
+                    &a,
+                    &a,
+                    json!([
+                        common::identity::World::named_entry("front", &kai),
+                        common::identity::World::named_entry("quiet", &june)
+                    ]),
+                );
+            }),
+        ),
+        (
+            "a chat exclusion",
+            false,
+            Box::new(|b| {
+                let (a, general, june) = (b.a.clone(), b.general.clone(), b.june.clone());
+                b.w.pref(&a, &format!("chat_exclude:{general}"), json!([june]))
+            }),
+        ),
+        (
+            "a cleared chat exclusion",
+            false,
+            Box::new(|b| {
+                let (a, general, june) = (b.a.clone(), b.general.clone(), b.june.clone());
+                b.w.pref(&a, &format!("chat_exclude:{general}"), json!([june]));
+                b.w.pref(&a, &format!("chat_exclude:{general}"), json!(null));
+            }),
+        ),
+    ]
+}
+
+/// The full stage 4 for `channel`: the account's chats and resolution at `at`, no shortcut.
+fn stage4_visible(w: &World, account: &str, channel: &str, at: i64) -> bool {
+    let loaded = chorus_server::access::identity::load(&w.c, account, at).unwrap();
+    let moment = identity::Moment { at, presence: &loaded.presence, reader: None };
+    let resolution = identity::resolve(&loaded.config, &moment);
+    identity::access::chat(&loaded.config, resolution.counted.value(), &loaded.chats, channel, None).visible
+}
+
+#[test]
+fn legacy_fast_path_matches_rust_before_limit_on_counterexamples() {
+    for (name, fast, change) in worlds() {
+        let mut b = base();
+        change(&mut b);
+        let at = b.w.at();
+        let (w, a) = (&b.w, b.a.as_str());
+        assert_eq!(
+            chorus_server::access::identity::uses_legacy_fast_path(&w.c, a, at).unwrap(),
+            fast,
+            "{name}: uses_legacy_fast_path"
+        );
+        // search's SQL guard, before its LIMIT, and the Rust view agree on every message
+        let p = Principal::owner(a);
+        let mut v = CurrentView::new_at(&w.c, &p, at).unwrap();
+        let (channels, front, cutoffs) = v.selection().unwrap();
+        let sql = format!(
+            "SELECT m.id, CASE WHEN {} THEN 1 ELSE 0 END FROM message m ORDER BY m.id",
+            find_message_sql("?1", "?2", "?3", "?4", "?5")
+        );
+        let rows: Vec<(String, bool)> =
+            w.c.prepare(&sql)
+                .unwrap()
+                .query_map(params![a, channels, front, cutoffs, 0i64], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+        assert!(rows.len() >= b.messages.len(), "{name}: every message is judged");
+        for (id, sql_ok) in rows {
+            assert_eq!(sql_ok, v.message(&id).unwrap(), "{name}: SQL and Rust on {id}");
+        }
+        // the reader's shortcut never shows a chat the full stage 4 hides
+        let channel_ids: Vec<String> =
+            w.c.prepare("SELECT DISTINCT channel_id FROM message")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+        for channel in channel_ids {
+            if v.channel_visible(&channel).unwrap() {
+                assert!(stage4_visible(w, a, &channel, at), "{name}: {channel} is shown, but stage 4 hides it");
+            }
+        }
+    }
+}

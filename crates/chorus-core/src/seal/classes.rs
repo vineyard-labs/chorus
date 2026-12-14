@@ -904,13 +904,24 @@ pub const SEALED_AHEAD: &[(&str, &str, KeyRule)] = &[("card.set", "card", KeyRul
 /// The preference keys the server itself reads (ENCRYPTION §2.2): a notification, ceiling or
 /// sharing rule, or the profile's `members.view`, that the server must enforce. Their value stays
 /// plain; every other key's value is content and is sealed (Private).
-pub const SERVER_READ_PREF_KEYS: &[&str] =
-    &["notify_chat", "share_typing", "share_reads", "follow_ceiling", "members.view", crate::identity::held::HOLDS_ON];
+/// R2a2 adds the identity loader's own keys (IDENTITY §3.2's table): `identity.limit` and
+/// `identity.fronting_layers`, which stages 2 and 3 read on the server as on devices.
+pub const SERVER_READ_PREF_KEYS: &[&str] = &[
+    "notify_chat",
+    "share_typing",
+    "share_reads",
+    "follow_ceiling",
+    "members.view",
+    crate::identity::held::HOLDS_ON,
+    "identity.limit",
+    "identity.fronting_layers",
+];
 
 /// The prefixed preference keys the server reads (§2.2): `notify_channel:<id>`,
-/// `notify_member:<id>`, `member_subsystem:<id>`, `authorship_front:<id>`.
+/// `notify_member:<id>`, `member_subsystem:<id>`, `authorship_front:<id>`, and `chat_exclude:<id>`
+/// (IDENTITY §5.7, which the server enforces once `ident4` is on, R2a2).
 pub const SERVER_READ_PREF_PREFIXES: &[&str] =
-    &["notify_channel:", "notify_member:", "member_subsystem:", "authorship_front:"];
+    &["notify_channel:", "notify_member:", "member_subsystem:", "authorship_front:", "chat_exclude:"];
 
 /// Whether the server reads this preference's value (and so it must stay plain). An exact match,
 /// not a prefix one: `notify_chat_extra` is an ordinary private preference.

@@ -798,17 +798,23 @@ pub(crate) fn foreign_reference(
                                 },
                             )
                             .optional()?;
+                        // core's one shape rule, which the resolver also asks of every live row, so a
+                        // row admitted before its type still gives nothing the type refuses (R2a2)
                         if let Some((directional, symmetric, arity, kinds)) = shape {
-                            let allowed = kinds.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-                            let incompatible = ends.iter().any(|e| {
-                                let role = e["role"].as_str().unwrap_or_default();
-                                (symmetric && role != "peer")
-                                    || (directional == Some(true) && role == "peer")
-                                    || allowed
-                                        .as_ref()
-                                        .is_some_and(|a| !a[role].as_array().is_some_and(|k| k.contains(&e["kind"])))
-                            });
-                            if (arity.as_deref() == Some("pair") && ends.len() != 2) || incompatible {
+                            let ty = chorus_core::identity::RelType {
+                                arity,
+                                ends: kinds
+                                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                                    .unwrap_or_default(),
+                                is_symmetric: symmetric,
+                                directional: chorus_core::identity::directional_or_default(directional, symmetric),
+                                ..Default::default()
+                            };
+                            let fits = serde_json::from_value::<Vec<chorus_core::identity::End>>(
+                                serde_json::Value::Array(ends.clone()),
+                            )
+                            .is_ok_and(|ends| chorus_core::identity::ends_fit_type(&ty, &ends));
+                            if !fits {
                                 return Ok(Some("relation ends disagree with type".into()));
                             }
                         }
@@ -1180,9 +1186,11 @@ mod relation_tests {
             assert!(check(json!({"until_at":9}), false).is_none());
             assert!(check(json!({"ends":ends(2)}), false).is_some());
             assert!(check(json!({"ends":ends(2)}), true).is_none());
+            // a row of a custom type acts once the release enables ident4 (R2a2): devices below it
+            // may no longer write here
             assert_eq!(
                 c.query_row("SELECT needs FROM account WHERE id=?1", [&acct], |r| r.get::<_, String>(0)).unwrap(),
-                "[]"
+                "[\"ident4\"]"
             );
         }
     }

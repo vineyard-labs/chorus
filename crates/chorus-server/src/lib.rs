@@ -168,6 +168,8 @@ fn open_and_migrate(
         purge::finish_if_pending(cfg, c);
         fronts::backfill(c)?;
         digests::ensure_rule_version(c)?;
+        // D-536: a release that enables a capability backfills `account.needs` once, atomically
+        accounts::ensure_release_needs(c)?;
         if db::meta(c, "instance_id")?.is_none() {
             let id = chorus_core::id::new_id(now_ms() as u64, rand::random());
             db::set_meta(c, "instance_id", &id)?;

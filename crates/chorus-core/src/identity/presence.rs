@@ -77,6 +77,16 @@ pub fn resolve(
     Settle::settled(Fronts { fronts, access, fronting_layers: fronting, authorship_layers_unset })
 }
 
+/// Whether every front's `access` pool is what the legacy readers hard-code: its effective
+/// Fronting and Co-conscious entries (§0.14), so no front's `purpose_layers.access` changes who it
+/// lets in. Half of the legacy fast path (`identity::legacy_fast_path`, R2a2).
+pub fn access_pool_is_legacy(fronts: &Fronts) -> bool {
+    let legacy = ["front".to_string(), "cocon".to_string()];
+    fronts.fronts.iter().all(|(id, resolved)| {
+        fronts.access.get(id).map(Vec::as_slice).unwrap_or(&[]) == selected_entries(resolved, &legacy).as_slice()
+    })
+}
+
 /// An unavailable or deleted front supplies no candidates, as it supplies none today; otherwise the
 /// effective entries in `layers`, in the front's own order.
 fn selected_entries(resolved: &ResolvedFront, layers: &[String]) -> Vec<Presence> {

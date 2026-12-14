@@ -428,6 +428,28 @@ pub fn backfill_needs(conn: &Connection, enabled_caps: &[&str]) -> anyhow::Resul
     Ok(())
 }
 
+/// The `server_meta` key naming the release capability set [`ensure_release_needs`] last backfilled.
+pub const RELEASE_CAPS_KEY: &str = "release_caps";
+
+/// D-536's atomic per-release activation, run once at startup (R2a2 turns `ident4` on): when the
+/// capability set this release enables (`ENABLED_CAPS_FOR_RELEASE`) differs from the one recorded
+/// under [`RELEASE_CAPS_KEY`], backfill every account's `needs` under it ([`backfill_needs`],
+/// keeping every capability already recorded) and record the set, in one transaction, so a
+/// crash leaves either neither or both. True when it backfilled.
+pub fn ensure_release_needs(conn: &Connection) -> anyhow::Result<bool> {
+    let release = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.join(",");
+    if crate::db::meta(conn, RELEASE_CAPS_KEY)?.as_deref() == Some(release.as_str()) {
+        return Ok(false);
+    }
+    let tx = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
+    backfill_needs(conn, chorus_core::sync::ENABLED_CAPS_FOR_RELEASE)?;
+    crate::db::set_meta(conn, RELEASE_CAPS_KEY, &release)?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
+    Ok(true)
+}
+
 /// Before a rebuild replays the log (`project::rebuild_on`, which a rebuild, a purge's rebuild and a
 /// `rebuild_swap`'s fresh file all run): clears `sealed_at` and strips only the capabilities in
 /// `ENABLED_CAPS_FOR_RELEASE` from `account.needs` so replay re-derives them while preserving any
@@ -460,25 +482,50 @@ mod tests {
     }
 
     /// R2a1 r2 (Fox M2): a rollback to this build, or a newer database restored into it, keeps an
-    /// `account.needs` that names a capability this release does not enable yet (R2a2's `ident4`
-    /// backfill). The account's devices state it, and the server keeps it from their hello, so they
-    /// still meet the gate: no "Update Chorus" lock that nothing would clear. Names no core defines
-    /// are still let go, and each name is kept once.
+    /// `account.needs` that names a capability this release does not enable yet. R2a2 enables
+    /// `ident4`, so the capability outside the release is now `ident5` (I5's blends). The account's
+    /// devices state it, and the server keeps it from their hello, so they still meet the gate: no
+    /// "Update Chorus" lock that nothing would clear. Names no core defines are still let go, and
+    /// each name is kept once.
     #[test]
     fn a_rollback_keeps_devices_meeting_needs_outside_the_release() {
-        use chorus_core::sync::{CAP_IDENT2, CAP_IDENT4, CAP_SEAL1, ENABLED_CAPS_FOR_RELEASE};
-        assert!(!ENABLED_CAPS_FOR_RELEASE.contains(&CAP_IDENT4), "this build is the one rolled back to");
+        use chorus_core::sync::{CAP_IDENT2, CAP_IDENT4, CAP_IDENT5, CAP_SEAL1, ENABLED_CAPS_FOR_RELEASE};
+        assert!(ENABLED_CAPS_FOR_RELEASE.contains(&CAP_IDENT4), "R2a2 enables ident4");
+        assert!(!ENABLED_CAPS_FOR_RELEASE.contains(&CAP_IDENT5), "this build is the one rolled back to");
         let conn = db();
         conn.execute("INSERT INTO account(id, kind, handle, created_at) VALUES ('a', 'system', 'a', 0)", []).unwrap();
-        conn.execute("UPDATE account SET needs = '[\"ident2\",\"ident4\"]' WHERE id = 'a'", []).unwrap();
-        let stated: Vec<String> =
-            [CAP_SEAL1, CAP_IDENT2, CAP_IDENT4, "ident9", CAP_IDENT4].iter().map(|c| c.to_string()).collect();
+        conn.execute("UPDATE account SET needs = '[\"ident2\",\"ident4\",\"ident5\"]' WHERE id = 'a'", []).unwrap();
+        let stated: Vec<String> = [CAP_SEAL1, CAP_IDENT2, CAP_IDENT4, CAP_IDENT5, "ident9", CAP_IDENT5]
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
         let caps = known_caps(&stated);
-        assert_eq!(caps, vec![CAP_SEAL1, CAP_IDENT2, CAP_IDENT4], "every defined name, once; ident9 let go");
+        assert_eq!(
+            caps,
+            vec![CAP_SEAL1, CAP_IDENT2, CAP_IDENT4, CAP_IDENT5],
+            "every defined name, once; ident9 let go"
+        );
         assert_eq!(gate_of(&conn, "a", &caps).unwrap(), Gate::Met);
         // A device that really is older stays below the gate.
-        let older = known_caps(&[CAP_SEAL1.to_string(), CAP_IDENT2.to_string()]);
+        let older = known_caps(&[CAP_SEAL1.to_string(), CAP_IDENT2.to_string(), CAP_IDENT4.to_string()]);
         assert_eq!(gate_of(&conn, "a", &older).unwrap(), Gate::Level);
+    }
+
+    /// R2a2 (D-536): the startup backfill derives `ident4` under this release once, keeps every
+    /// capability already recorded, records the release, and is not run again for the same release.
+    #[test]
+    fn the_release_backfill_runs_once_and_keeps_prior_needs() {
+        let conn = db();
+        conn.execute("INSERT INTO account(id, kind, handle, created_at) VALUES ('a', 'system', 'a', 0)", []).unwrap();
+        conn.execute("UPDATE account SET needs = '[\"ident5\"]' WHERE id = 'a'", []).unwrap();
+        conn.execute("DELETE FROM server_meta WHERE key = ?1", [RELEASE_CAPS_KEY]).unwrap();
+        assert!(ensure_release_needs(&conn).unwrap(), "a database from before this release is backfilled");
+        assert_eq!(needs(&conn, "a").unwrap(), vec!["ident5"], "nothing derived, nothing lost");
+        assert_eq!(
+            crate::db::meta(&conn, RELEASE_CAPS_KEY).unwrap().as_deref(),
+            Some(chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.join(",").as_str())
+        );
+        assert!(!ensure_release_needs(&conn).unwrap(), "once per release");
     }
 
     /// Review finding 5: the state change and its log line are one write. A log that cannot be

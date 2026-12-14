@@ -26,7 +26,8 @@ pub struct World {
     pub c: Connection,
     /// Scratch ids a test creates once and looks up again (a space, a channel).
     pub memo: std::collections::HashMap<String, String>,
-    /// Session capabilities stated on pushes (`CAP_IDENT2` when a test writes after a remap).
+    /// Session capabilities stated on pushes: a current device's, every capability of this release
+    /// (`sync::ENABLED_CAPS_FOR_RELEASE`). A test of an older device clears or narrows them.
     pub caps: Vec<String>,
     n: u32,
 }
@@ -35,7 +36,8 @@ impl World {
     pub fn new() -> World {
         let mut c = db::open_memory().unwrap();
         db::migrate(&mut c).unwrap();
-        World { c, memo: std::collections::HashMap::new(), caps: Vec::new(), n: 0 }
+        let caps = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.iter().map(|c| c.to_string()).collect();
+        World { c, memo: std::collections::HashMap::new(), caps, n: 0 }
     }
 
     /// State `ident2` on this world's pushes (for tests that keep writing after a remap).
@@ -177,6 +179,53 @@ impl World {
         assert!(new.is_none(), "{kind} was accepted");
         let e = r.error.expect("refused");
         (e.code, e.message)
+    }
+
+    /// Push `kind` as `who` at the version a device stamps on it (`op::patch_version`: v2 for a v2
+    /// relation patch, v3 with an `"inherit"` reset): the accepted op, or the refusal's text.
+    pub fn push(&mut self, who: &str, kind: &str, scope: &str, entity: &str, payload: Value) -> Result<Op, String> {
+        let at = self.at();
+        let o = Op {
+            id: new_id(at as u64, [self.n as u8; 10]),
+            kind: kind.into(),
+            v: chorus_core::op::patch_version(kind, &payload),
+            scope: scope.into(),
+            entity_id: Some(entity.into()),
+            hlc: Hlc::new(at as u64, 0, self.n),
+            device_at: at,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload,
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+        };
+        let s = ingest::Session {
+            caps: self.caps.clone(),
+            account_id: who.into(),
+            device_id: "phone".into(),
+            sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
+        };
+        match ingest::accept(&self.c, &s, o, at, false).unwrap() {
+            (_, Some(new)) => Ok(new.op),
+            (r, None) => Err(r.error.map(|e| e.message).unwrap_or_default()),
+        }
+    }
+
+    /// State every capability of this release (`sync::ENABLED_CAPS_FOR_RELEASE`) on this world's
+    /// pushes, as a current device does.
+    pub fn enable_release_caps(&mut self) {
+        for cap in chorus_core::sync::ENABLED_CAPS_FOR_RELEASE {
+            if !self.caps.iter().any(|c| c == cap) {
+                self.caps.push(cap.to_string());
+            }
+        }
     }
 
     /// An op the server writes on the account's behalf (`follow.request`, special channels).

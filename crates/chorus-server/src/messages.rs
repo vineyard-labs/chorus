@@ -295,11 +295,38 @@ fn member_id(conn: &Connection, account: &str, who: &str) -> Result<String, Data
 /// of the legacy Body tables. An unconfigured account nobody fronts for, with one live member,
 /// speaks as that member.
 fn default_authors(conn: &Connection, account: &str, channel: &str, now: i64) -> Result<Vec<String>, DataError> {
+    use crate::access::identity::PurposePool;
     use chorus_core::speaker::{Fronter, SpeakerContext};
     let current = crate::fronts::current(conn, account)?;
     let configured = current.is_some();
     let mut c = SpeakerContext::default();
-    if let Some(current) = current {
+    let mut pool_kind = chorus_core::speaker::FrontPool::Recorded;
+    if let PurposePool::Current(pool) =
+        crate::access::identity::present_pool(conn, account, channel, "authorship", now)?
+    {
+        // off the legacy fast path: stage 3's authorship pool, current ids (R2a2); a configured
+        // front orders by its own pool, an unconfigured account speaks from its `front` level
+        // only, as its legacy table read does
+        let fronters: Vec<Fronter> = pool
+            .iter()
+            .filter(|e| configured || e.layers.iter().any(|l| l == "front"))
+            .map(|e| Fronter {
+                member_id: e.member.clone(),
+                is_primary: e.primary,
+                level: if e.layers.iter().any(|l| l == "front") {
+                    "front".into()
+                } else {
+                    e.layers.first().cloned().unwrap_or_default()
+                },
+            })
+            .collect();
+        if configured {
+            c.eligible_fronting = Some(fronters);
+        } else {
+            c.fronting = fronters;
+        }
+        pool_kind = chorus_core::speaker::FrontPool::Current;
+    } else if let Some(current) = current {
         let front = crate::fronts::channel_front(conn, account, channel)?;
         let pool = match current.resolved.get(&front).filter(|f| !f.deleted) {
             Some(f) => crate::fronts::owned_presence(conn, account, &f.authorship)?,
@@ -346,7 +373,7 @@ fn default_authors(conn: &Connection, account: &str, channel: &str, now: i64) ->
         )?
         .query_map(params![channel, account], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    let fallback = match crate::access::identity::default_speaker(conn, account, channel, c, now)? {
+    let fallback = match crate::access::identity::default_speaker(conn, account, channel, c, pool_kind, now)? {
         Some(chosen) if !chosen.is_empty() => return Ok(chosen),
         Some(_) => !configured,
         // `off` names nobody (D-074)

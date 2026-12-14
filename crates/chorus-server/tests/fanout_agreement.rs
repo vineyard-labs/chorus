@@ -488,7 +488,9 @@ fn on_op_resolves_at_most_once_per_recipient() {
     let kept = w.private_channel(&others[1], &dm, "kept", &[&members[2]]);
     w.pref(&others[1], &format!("notify_member:{}", members[2]), json!({"dms": "always"}));
     let (o, loads, consulted) = say(&mut w, &alice, &dm, &kept, &members[0], json!({})).unwrap();
-    assert_eq!((loads, consulted), (1, 0), "a kept chat's recipient resolves once");
+    // the recipient's purpose pool then asks the legacy fast path of the same warm identity
+    // (R2a2): one cache hit, no second resolve
+    assert_eq!((loads, consulted), (1, 1), "a kept chat's recipient resolves once");
     assert_eq!(fanout_cost(&w, &o), (0, 1), "and the cache answers the next judgement");
 }
 

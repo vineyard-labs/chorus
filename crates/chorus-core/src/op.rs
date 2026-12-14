@@ -1794,7 +1794,9 @@ mod tests {
         add(
             "reltype.set",
             tid.clone(),
-            json!({"arity":"group","ends":{"peer":["member"]},"one_shown":{"scopes":["lists"]}}),
+            // a peer-ended type says it is not directional: an unset value reads as `!is_symmetric`
+            // (§3.5), and the one shape rule then gives a peer row of it nothing (R2a2)
+            json!({"arity":"group","directional":false,"ends":{"peer":["member"]},"one_shown":{"scopes":["lists"]}}),
         );
         let ends =
             |ids: &[u8]| ids.iter().map(|&n| json!({"kind":"member","role":"peer","id":id(n)})).collect::<Vec<_>>();

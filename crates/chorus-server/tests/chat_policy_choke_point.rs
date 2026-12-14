@@ -648,7 +648,8 @@ fn one_exclusion_answer_serves_the_fanout_and_search() {
     // off-chain control: an exclusion on another channel changes neither answer
     w.pref(&a, &format!("chat_exclude:{off_chain}"), json!([kai.clone()]));
     assert_eq!(policy_kept(&w, &t2), Kept::Open, "an off-chain exclusion leaves the thread open");
-    assert_eq!(visible(&w, &t2), None, "and search still asks nothing");
+    // any `chat_exclude:` ends the legacy fast path (R2a2): stage 4 answers, and keeps it shown
+    assert_eq!(visible(&w, &t2), Some(true), "and search still shows it");
 
     // the same nested thread, now with an exclusion on its root: both callers see it
     w.pref(&a, &format!("chat_exclude:{root}"), json!([kai]));
