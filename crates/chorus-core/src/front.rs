@@ -695,7 +695,9 @@ pub fn review_resolution(op: &Op) -> Option<(&str, &str)> {
     {
         return None;
     }
-    let id = op.payload["review_id"].as_str().filter(|id| !id.trim().is_empty())?;
+    // a held item is I2's (`front.review_resolve` v2, D-536), never a D-037 card
+    let id =
+        op.payload["review_id"].as_str().filter(|id| !id.trim().is_empty() && !crate::identity::held::is_item(id))?;
     let resolution = op.payload["resolution"].as_str().filter(|r| REVIEW_RESOLUTIONS.contains(r))?;
     Some((id, resolution))
 }

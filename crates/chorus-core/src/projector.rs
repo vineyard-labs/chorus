@@ -45,7 +45,10 @@ use crate::sync::Digest;
 /// since replaced under the same stamps (a purge, a canonical record): no v9 snapshot is trusted.
 /// v11: `remap`, `remap_entry` and `remap_member` rows (IDENTITY §3.3, I3a).
 /// v12: relation v2 fields and Dual groups (D-523).
-pub const PROJECTION_VERSION: u32 = 12;
+/// v13: explicit event versions (D-536): `front.change` v2 replacements are recognized (and stay out
+/// of every fold until selected), mislabelled events are opaque, and a `held:` review id never
+/// closes a D-037 card (I2a1, IDENTITY §3.1, §8).
+pub const PROJECTION_VERSION: u32 = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -257,6 +257,29 @@ pub struct Event {
     pub action: Action,
     /// Retain legacy normalization and position rules for old clients' Body operations.
     pub legacy: Option<FrontAction>,
+    /// I2's replacement (`front.change` v2, IDENTITY §8.5): the held items it stands in for. Empty
+    /// for every other event. A replacement is out of every fold unless a [`Mask`] selects it.
+    pub replaces: Vec<String>,
+}
+
+/// I2 (IDENTITY §8.3): which ops the front fold leaves out and which replacements it takes in, as
+/// `identity::held::fold` decided them (`Ledger::mask`). The default leaves nothing out and selects
+/// no replacement, so a fold without a ledger is today's fold with every replacement out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mask {
+    /// Held ops whose §8.1 combination keeps them out (waiting, discarded, replaced or erased).
+    #[serde(default)]
+    pub out: BTreeSet<String>,
+    /// Replacements a winning `replaced` resolution selected.
+    #[serde(default)]
+    pub selected: BTreeSet<String>,
+}
+
+impl Mask {
+    /// Whether the fold takes this event.
+    pub fn keeps(&self, e: &Event) -> bool {
+        !self.out.contains(&e.id) && (e.replaces.is_empty() || self.selected.contains(&e.id))
+    }
 }
 
 pub fn is_named_kind(kind: &str) -> bool {
@@ -330,19 +353,29 @@ impl Event {
     /// Parse only this account's supported front operations. Unknown versions and purged payloads
     /// remain opaque. This parser is not an authorization check and never reads another scope.
     pub fn from_op(account: &str, o: &Op) -> Result<Option<Self>, String> {
-        if o.scope != format!("account:{account}") || o.v > op::CURRENT_V || op::is_purged(&o.payload) {
+        // D-536: `front.change` v2 (I2's replacement) is this core's; v3 (I6) and every newer
+        // version of the other kinds stay opaque
+        let newest = if o.kind == "front.change" { 2 } else { op::CURRENT_V };
+        if o.scope != format!("account:{account}") || o.v > newest || op::is_purged(&o.payload) {
             return Ok(None);
         }
         let mut legacy = None;
         let mut effective_at = None;
         let mut history_only = false;
+        let mut replaces = Vec::new();
         let action = match o.kind.as_str() {
             "front.define" => Action::Define(serde_json::from_value(o.payload.clone()).map_err(|e| e.to_string())?),
             "front.layer" => Action::Layer(serde_json::from_value(o.payload.clone()).map_err(|e| e.to_string())?),
             "front.change" => {
-                let (change, at, history) = change_payload(&o.payload)?;
+                // the version is what the payload is (D-536): a v1 op carrying `replaces`, or a v2
+                // one without it, is never folded
+                if op::event_version(&o.kind, &o.payload) != Some(o.v) {
+                    return Err(format!("this front.change is not version {}", o.v));
+                }
+                let (change, at, history, replaced) = change_payload(&o.payload)?;
                 effective_at = at;
                 history_only = history;
+                replaces = replaced;
                 Action::Change(change)
             }
             _ => match FrontOp::from_op(o) {
@@ -381,6 +414,7 @@ impl Event {
             seen_seq: o.seen_seq,
             action,
             legacy,
+            replaces,
         }))
     }
 }
@@ -389,7 +423,9 @@ impl Event {
 /// the envelope in auto time so the server corrects record time, and use effective_at for an
 /// explicitly chosen presence time. History editors can insert a missed entry without a live
 /// override. Amend/undo/redo always follow D-083 and cannot opt into live override controls.
-fn change_payload(value: &serde_json::Value) -> Result<(Change, Option<i64>, bool), String> {
+/// `front.change` v2 (IDENTITY §3.2, frozen at step 2) is exactly a v1 single-layer presence action
+/// with `history_only: true` and a `replaces` list of held item ids; a v1 one has no `replaces`.
+fn change_payload(value: &serde_json::Value) -> Result<(Change, Option<i64>, bool, Vec<String>), String> {
     let mut payload = value.clone();
     let fields = payload.as_object_mut().ok_or("front.change payload must be an object")?;
     let effective_at = fields
@@ -399,11 +435,23 @@ fn change_payload(value: &serde_json::Value) -> Result<(Change, Option<i64>, boo
     let history = fields.remove("history_only");
     let history_only =
         history.as_ref().map(|v| v.as_bool().ok_or("history_only must be a boolean")).transpose()?.unwrap_or(false);
+    let replaces = match fields.remove("replaces") {
+        None => Vec::new(),
+        Some(list) => {
+            if let Some(why) = crate::identity::held::replaces_problem(&list) {
+                return Err(why);
+            }
+            if !history_only {
+                return Err("a replacement is history_only".into());
+            }
+            serde_json::from_value(list).map_err(|e| e.to_string())?
+        }
+    };
     let change = parse_change(std::mem::take(fields))?;
     if !change.is_presence() && (effective_at.is_some() || history.is_some()) {
         return Err("effective_at and history_only apply only to switch/add/remove/update".into());
     }
-    Ok((change, effective_at, history_only))
+    Ok((change, effective_at, history_only, replaces))
 }
 
 fn validate_action(action: &Action) -> Result<(), String> {
@@ -575,6 +623,13 @@ pub fn fold<'a>(account: &str, ops: impl IntoIterator<Item = &'a Op>) -> FoldRes
     fold_events(account, &parse_events(account, ops), true)
 }
 
+/// [`fold`] under a held ledger's mask (IDENTITY §8.3): held ops whose combination keeps them out
+/// are skipped, and only the replacements a `replaced` resolution selected are taken in, each at
+/// its own (original) time.
+pub fn fold_masked<'a>(account: &str, ops: impl IntoIterator<Item = &'a Op>, mask: &Mask) -> FoldResult {
+    fold_events(account, &parse_events_masked(account, ops, mask), true)
+}
+
 pub(crate) fn current_from_events(account: &str, events: &[Event]) -> crate::front_projection::Current {
     let f = fold_events(account, events, false);
     crate::front_projection::Current { system: f.system, resolved: f.resolved }
@@ -650,15 +705,25 @@ pub(crate) fn apply_layer(system: &mut System, clocks: &mut Clocks, p: &LayerPat
     }
 }
 
+/// The account's foldable events with no ledger: every replacement stays out ([`Mask::default`]).
 pub(crate) fn parse_events<'a>(account: &str, ops: impl IntoIterator<Item = &'a Op>) -> Vec<Event> {
-    parse_own(account, ops.into_iter().collect())
+    parse_own(account, ops.into_iter().collect(), &Mask::default())
+}
+
+/// The account's foldable events under a held ledger's mask (IDENTITY §8.3).
+pub(crate) fn parse_events_masked<'a>(account: &str, ops: impl IntoIterator<Item = &'a Op>, mask: &Mask) -> Vec<Event> {
+    parse_own(account, ops.into_iter().collect(), mask)
 }
 
 // not generic, so the web core carries one copy (NOTES.md, R25)
-fn parse_own(account: &str, mut ops: Vec<&Op>) -> Vec<Event> {
+fn parse_own(account: &str, mut ops: Vec<&Op>, mask: &Mask) -> Vec<Event> {
     // a device's log is mostly messages: leave them out before sorting, not after
     ops.retain(|o| o.kind.starts_with("front.") && o.scope.strip_prefix("account:") == Some(account));
-    crate::model::dedupe(ops).into_iter().filter_map(|o| Event::from_op(account, o).ok().flatten()).collect()
+    crate::model::dedupe(ops)
+        .into_iter()
+        .filter_map(|o| Event::from_op(account, o).ok().flatten())
+        .filter(|e| mask.keeps(e))
+        .collect()
 }
 
 /// Apply one event's configuration/control effect in canonical HLC/id order. Presence is folded

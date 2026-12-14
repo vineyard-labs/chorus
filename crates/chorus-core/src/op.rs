@@ -510,10 +510,14 @@ pub static CATALOGUE: &[KindSpec] = &[
     k!("front.retract", "switch", Account, Front),
     k!("front.unretract", "switch", Account, Front),
     k!("front.amend", "switch", Account, Front),
-    k!("front.review_resolve", "front_review", Account, Special),
+    // IDENTITY §3.1 (D-536): event versions are dispatched from the payload ([`event_version`]).
+    // v2 = I2's held resolutions (`held:` review ids); v1 stays D-037's review cards.
+    KindSpec { v: 2, ..k!("front.review_resolve", "front_review", Account, Special) },
     k!("front.define", "named_front", Account, NamedFront),
     k!("front.layer", "front_layer", Account, NamedFront),
-    k!("front.change", "named_front", Account, NamedFront),
+    // v2 = I2's `history_only` replacement carrying `replaces`, frozen at step 2; I6 takes v3, which
+    // this core stores opaque (D-536, IDENTITY §3.1).
+    KindSpec { v: 2, ..k!("front.change", "named_front", Account, NamedFront) },
     k!("space.create", "space", Space, Create, SPACE_FIELDS, &["kind"]),
     k!("space.set", "space", Space, Set, SPACE_FIELDS, &["kind"]),
     k!("space.delete", "space", Space, Delete),
@@ -627,8 +631,49 @@ impl KindSpec {
     }
 }
 
-/// A local sparse patch uses v2 only when it carries a field v1 cannot express.
+/// I6's `front.change` fields (IDENTITY §3.2 `front.change` v3): any of them, at the top level or
+/// on an entry, makes the change v3.
+const FRONT_V3_FIELDS: &[&str] = &["layer_ids", "blend_id", "annotation", "break_locks", "break_stuck"];
+
+/// The payload version of an **event** op (D-536, IDENTITY §3.1), dispatched explicitly from what
+/// the payload is, never from a field diff: `front.change` is v3 with any I6 field, v2 when it
+/// carries `replaces` (I2's replacement), else v1; `front.review_resolve` is v2 for a `held:` review
+/// id, else v1 (a D-037 card). `None` for every other kind. Validation then refuses an op whose `v`
+/// disagrees (`validate_new`), and the front fold never folds one ([`crate::front_history`]), so
+/// a v1 op cannot smuggle v2 content past an old core and an ordinary switch is never stamped v2.
+pub fn event_version(kind: &str, payload: &Value) -> Option<u32> {
+    match kind {
+        "front.change" => {
+            let v3 = |o: &Value| o.as_object().is_some_and(|m| FRONT_V3_FIELDS.iter().any(|k| m.contains_key(*k)));
+            let resume_layer = payload["action"] == "resume" && payload.get("layer_id").is_some();
+            let entries = payload.get("entries").and_then(Value::as_array).into_iter().flatten();
+            if v3(payload) || resume_layer || payload.get("entry").is_some_and(v3) || entries.into_iter().any(v3) {
+                Some(3)
+            } else if payload.get("replaces").is_some() {
+                Some(2)
+            } else {
+                Some(1)
+            }
+        }
+        "front.review_resolve" => {
+            Some(if payload["review_id"].as_str().is_some_and(crate::identity::held::is_item) { 2 } else { 1 })
+        }
+        _ => None,
+    }
+}
+
+/// The version an event op should carry, when its `v` (one this core knows) says otherwise.
+fn mislabelled(op: &Op) -> Option<u32> {
+    let known = spec(&op.kind).is_some_and(|s| op.v <= s.v);
+    event_version(&op.kind, &op.payload).filter(|v| known && *v != op.v)
+}
+
+/// The `v` a device stamps on a new op. Events take [`event_version`]; a local sparse patch uses
+/// v2 only when it carries a field v1 cannot express.
 pub fn patch_version(kind: &str, payload: &Value) -> u32 {
+    if let Some(v) = event_version(kind, payload) {
+        return v;
+    }
     if let Some(s) = spec(kind)
         && s.v == 2
         && payload.as_object().is_some_and(|p| p.keys().any(|k| !s.fields.contains(&k.as_str())))
@@ -801,7 +846,9 @@ fn validate_inner(op: &Op) -> Result<Known, OpError> {
         return Ok(Known::Opaque);
     }
     let Some(spec) = spec(&op.kind) else { return Ok(Known::Opaque) };
-    if op.v > spec.v {
+    // D-536: an event whose `v` is not what its payload is (a v1 op smuggling v2 content, a v2 label
+    // on a D-037 card) is never projected; a new write of one is refused by `validate_new`
+    if op.v > spec.v || mislabelled(op).is_some() {
         return Ok(Known::Opaque);
     }
     let scope_ok = matches!(
@@ -856,6 +903,9 @@ pub fn validate_new(op: &Op) -> Result<Known, OpError> {
         return Err(OpError::BadPayload("a purge tombstone is written by the server, not sent by a device".into()));
     }
     let known = validate_inner(op)?;
+    if let Some(v) = mislabelled(op) {
+        return Err(OpError::BadPayload(format!("this {} is version {v}, not {}", op.kind, op.v)));
+    }
     if op.kind == "reltype.delete"
         && let Some(account) = op.scope.strip_prefix("account:")
         && op.entity().is_some_and(|id| crate::identity::template(account, id).is_some())
@@ -916,6 +966,11 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
         return bad(why);
     }
     match op.kind.as_str() {
+        "front.review_resolve" if op.v == 2 => {
+            if let Some(why) = crate::identity::held::resolution_problem(p) {
+                return bad(&why);
+            }
+        }
         "front.review_resolve" => {
             nonempty("review_id")?;
             if p["review_id"].as_str().is_some_and(|id| id.trim().is_empty()) {
