@@ -5,6 +5,25 @@ area; add new findings to the right section (one or two lines, date + agent if u
 conclusion here and the investigation in the commit. The pre-2026-11-05 notes, with the full
 perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 
+## Identity conditions (R2b, 2026-12-15)
+
+- `identity::condition` owns the grammar, recorded-presence predicates, integer UTC/offset time
+  conversion, condition expiry window, condition id extraction and schedule renewal merge. A
+  presence switch can change eligibility without changing config: `GraphCache` compares the
+  condition truth vector as well as the config revision, release caps and `timed_bounds` window.
+- Schedule renewals keep offsets before their cutover; a timezone change without a replacement
+  schedule ends future coverage until a matching-zone renewal arrives. The optional `tz_clock`
+  also refuses a renewal from an older winning timezone write, even if the zone name matches.
+  Projection uses canonical HLC/op-id order on devices, the server and rebuilds.
+- Time ranges are half-open, with equal endpoints covering the whole local day. An overnight
+  range belongs to its starting weekday. Core checks zone identifier syntax and explicit integer
+  transitions; selecting an actual IANA zone, initial history + 365-day coverage and the <90-day
+  renewal policy belong to the device schedule writers (R2d1/R2e1), never an OS lookup in core.
+- `system.time_rules` is a derived column: the existing `system` entry in `project::DERIVED`
+  registers it with purge, backup, restore and export. Core projection version 15 and server
+  projection version 4 rebuild previously opaque v2 schedules/conditions; config version 3
+  refuses old cached resolver inputs. No release capability is enabled by this slice.
+
 ## Disks (owner's PC)
 
 - **C: is always nearly full** (~26 MB free on 2026-11-05). Build on F:: `CARGO_TARGET_DIR=F:\DunBuild\chorus-target`,

@@ -4,9 +4,8 @@
 //! containment only: stage 1 is the identity (no remaps), stage 2 is today's front system plus the
 //! D-085 `access` pool, stage 3 applies containment (`Contains` rows, or the `member_subsystem:`
 //! pref while a link has not been migrated) and stage 4 answers chats, speakers, side and profile
-//! posts. Remaps, general conditions, exclusions, blends, several layers per member, locks, layer
-//! following and views are later slices; their inputs exist here, are always empty, and are
-//! documented where the resolver ignores them.
+//! posts. Remaps and general relationship conditions share this resolver; exclusions, blends,
+//! several layers per member, locks, layer following and views are later slices.
 //!
 //! Pure as the rest of core: no IO, no clock, no randomness. Every time is a parameter, every id
 //! comes from the inputs, and every collection is a `BTreeMap`/`BTreeSet` or sorted through
@@ -21,6 +20,7 @@ use crate::hlc::Hlc;
 use crate::notify;
 
 pub mod access;
+pub mod condition;
 pub mod expand;
 pub mod held;
 mod relations;
@@ -44,7 +44,8 @@ pub const CONTAINS_RELTYPE: &str = "contains";
 /// that shape changes.
 /// - 1: D-521's three-valued `RelType.exclusive` (it was a bool).
 /// - 2: D-537's four-state `EffectOverrides` on `Relation.effects`.
-pub const CONFIG_VERSION: i64 = 2;
+/// - 3: D-200's timezone-bound explicit offset schedules and row conditions (R2b).
+pub const CONFIG_VERSION: i64 = 3;
 
 // ─── §1.2 inputs ─────────────────────────────────────────────────────────────
 
@@ -242,12 +243,16 @@ pub enum CompositionAlerts {
 }
 
 /// §1.2's account offset schedule: plain, versioned, explicit coverage. Core converts UTC with
-/// these integers and never with an OS time-zone database. I1 has no timed row, so nothing in this
-/// slice converts a time with it; I4's `time` conditions and I7's view tests do.
+/// these integers and never with an OS time-zone database. Relationship conditions use the
+/// persisted schedule; device view conditions arrive in I7.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeRules {
     #[serde(default)]
     pub version: u64,
+    #[serde(default)]
+    pub tz: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz_clock: Option<Hlc>,
     /// `[utc_ms, offset_min]`, sorted and unique.
     #[serde(default)]
     pub transitions: Vec<(i64, i32)>,
@@ -1218,8 +1223,7 @@ pub struct Relation {
     /// Effect overrides, kept independently by LWW-F (§3.2, D-537). The per-subsystem switches are these.
     #[serde(default)]
     pub effects: EffectOverrides,
-    /// §9.2's condition. I1 has no grammar to evaluate one, and an unevaluated condition is not
-    /// true (§5.3 step 1): a row that carries one is inactive until I4 (§9.4).
+    /// §9.2's relationship subset, interpreted only by [`condition`].
     #[serde(default)]
     pub condition: Option<Value>,
     /// The first accepted creation seq (exclusivity visit order, §5.3 step 2); null while pending.
@@ -1429,8 +1433,7 @@ pub fn resolve_reusing(cfg: &Config, m: &Moment<'_>, revision: &str, cache: &mut
 /// `TimeRules`' coverage only bounds when the account actually has time rules: the default
 /// `covered_until == 0` would otherwise clamp every interval to `[0, …)` for no reason.
 pub fn timed_bounds(config: &Config, at: i64) -> (i64, i64) {
-    let mut le = i64::MIN;
-    let mut gt = i64::MAX;
+    let (mut le, mut gt) = condition::next_time_bounds(config, at);
     let mut consider = |b: i64| {
         if b <= at {
             le = le.max(b);
@@ -1438,12 +1441,6 @@ pub fn timed_bounds(config: &Config, at: i64) -> (i64, i64) {
             gt = gt.min(b);
         }
     };
-    for (t, _) in &config.time_rules.transitions {
-        consider(*t);
-    }
-    if config.time_rules.version != 0 || !config.time_rules.transitions.is_empty() {
-        consider(config.time_rules.covered_until);
-    }
     for rule in &config.relations {
         if let Some(since) = rule.since_at {
             consider(since);

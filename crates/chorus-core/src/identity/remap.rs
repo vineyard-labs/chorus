@@ -501,8 +501,9 @@ pub fn preview(cfg: &Config, m: &Moment<'_>, chats: &Chats, inputs: &Inputs, rem
     let moment = Moment { at, presence: m.presence, reader: None };
     let resolved_before = super::resolve(cfg, &moment);
     let resolved = super::resolve(&after, &moment);
-    let (rows_before, _) = expand::row_views(cfg, at);
-    let (rows_after, aside_after) = expand::row_views(&after, at);
+    let recorded = super::condition::recorded(&resolved_before.presence.value().fronts);
+    let (rows_before, _) = expand::row_views_with_presence(cfg, at, &recorded);
+    let (rows_after, aside_after) = expand::row_views_with_presence(&after, at, &recorded);
     let members_of = |cfg: &Config, r: &RowView| row_members(cfg, r, &remap.id, at);
     let was = Side {
         cfg,

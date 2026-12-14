@@ -1,0 +1,7661 @@
+{
+  "description": "R2b relationship conditions: shared resolver/access caller matrix, D-200 and D-261.",
+  "cases": [
+    {
+      "name": "true keeps uncertain effects",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": true
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "edges": {
+            "act": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ],
+            "see": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a",
+                "b"
+              ],
+              "speakers": [
+                "a",
+                "b"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                },
+                {
+                  "edge": {
+                    "relation": "r1",
+                    "reltype": "duality",
+                    "effect": "see",
+                    "from": "b",
+                    "to": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "false disables the row",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": false
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "nested boolean expression",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "all": [
+                true,
+                {
+                  "any": [
+                    false,
+                    {
+                      "not": false
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "edges": {
+            "act": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ],
+            "see": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a",
+                "b"
+              ],
+              "speakers": [
+                "a",
+                "b"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                },
+                {
+                  "edge": {
+                    "relation": "r1",
+                    "reltype": "duality",
+                    "effect": "see",
+                    "from": "b",
+                    "to": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "explicit member in recorded layer",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "present": {
+                "who": {
+                  "member": "a"
+                },
+                "layers": [
+                  "front"
+                ]
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "edges": {
+            "act": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ],
+            "see": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a",
+                "b"
+              ],
+              "speakers": [
+                "a",
+                "b"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                },
+                {
+                  "edge": {
+                    "relation": "r1",
+                    "reltype": "duality",
+                    "effect": "see",
+                    "from": "b",
+                    "to": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "inferred members do not satisfy presence",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "present": {
+                "who": {
+                  "member": "b"
+                }
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "group recorded presence",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "present": {
+                "who": {
+                  "group": "g"
+                }
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "edges": {
+            "act": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ],
+            "see": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a",
+                "b"
+              ],
+              "speakers": [
+                "a",
+                "b"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                },
+                {
+                  "edge": {
+                    "relation": "r1",
+                    "reltype": "duality",
+                    "effect": "see",
+                    "from": "b",
+                    "to": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "anyone in Body",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "present": {
+                "who": "anyone"
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "edges": {
+            "act": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ],
+            "see": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a",
+                "b"
+              ],
+              "speakers": [
+                "a",
+                "b"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                },
+                {
+                  "edge": {
+                    "relation": "r1",
+                    "reltype": "duality",
+                    "effect": "see",
+                    "from": "b",
+                    "to": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "wrong layer",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "present": {
+                "who": "anyone",
+                "layers": [
+                  "present"
+                ]
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "empty layer selection",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "present": {
+                "who": "anyone",
+                "layers": []
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "another front",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "present": {
+                "who": "anyone",
+                "front": "absent"
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown member absent",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "present": {
+                "who": {
+                  "member": "unknown"
+                }
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "state conditions wait for I6",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "present": {
+                "who": {
+                  "state": "state"
+                }
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "time starts inclusively",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "time": {
+                "from": "00:01",
+                "to": "00:02",
+                "zone": "system"
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 60000,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "edges": {
+            "act": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ],
+            "see": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a",
+                "b"
+              ],
+              "speakers": [
+                "a",
+                "b"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                },
+                {
+                  "edge": {
+                    "relation": "r1",
+                    "reltype": "duality",
+                    "effect": "see",
+                    "from": "b",
+                    "to": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "time ends exclusively",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "time": {
+                "from": "00:01",
+                "to": "00:02",
+                "zone": "system"
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 120000,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "before local-time start",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "time": {
+                "from": "00:01",
+                "to": "00:02",
+                "zone": "system"
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 59999,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "weekday Monday",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "time": {
+                "from": "00:00",
+                "to": "01:00",
+                "zone": "system",
+                "days": [
+                  1
+                ]
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 345600000,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "edges": {
+            "act": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ],
+            "see": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a",
+                "b"
+              ],
+              "speakers": [
+                "a",
+                "b"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                },
+                {
+                  "edge": {
+                    "relation": "r1",
+                    "reltype": "duality",
+                    "effect": "see",
+                    "from": "b",
+                    "to": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "wrong weekday",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "time": {
+                "from": "00:00",
+                "to": "01:00",
+                "zone": "system",
+                "days": [
+                  2
+                ]
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 345600000,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "overnight tail belongs to start weekday",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "time": {
+                "from": "23:00",
+                "to": "01:00",
+                "zone": "system",
+                "days": [
+                  1
+                ]
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 433800000,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "edges": {
+            "act": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ],
+            "see": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a",
+                "b"
+              ],
+              "speakers": [
+                "a",
+                "b"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                },
+                {
+                  "edge": {
+                    "relation": "r1",
+                    "reltype": "duality",
+                    "effect": "see",
+                    "from": "b",
+                    "to": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "overnight tail excludes other start weekday",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "time": {
+                "from": "23:00",
+                "to": "01:00",
+                "zone": "system",
+                "days": [
+                  2
+                ]
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 433800000,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "equal endpoints cover a whole day",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "time": {
+                "from": "00:00",
+                "to": "00:00",
+                "zone": "system"
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 864000000
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "edges": {
+            "act": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ],
+            "see": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a",
+                "b"
+              ],
+              "speakers": [
+                "a",
+                "b"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                },
+                {
+                  "edge": {
+                    "relation": "r1",
+                    "reltype": "duality",
+                    "effect": "see",
+                    "from": "b",
+                    "to": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "offset transition moves local time",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "time": {
+                "from": "02:00",
+                "to": "03:00",
+                "zone": "system"
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Europe/London",
+          "transitions": [
+            [
+              0,
+              0
+            ],
+            [
+              3600000,
+              60
+            ]
+          ],
+          "covered_until": 86400000
+        }
+      },
+      "at": 3600000,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "edges": {
+            "act": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ],
+            "see": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a",
+                "b"
+              ],
+              "speakers": [
+                "a",
+                "b"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                },
+                {
+                  "edge": {
+                    "relation": "r1",
+                    "reltype": "duality",
+                    "effect": "see",
+                    "from": "b",
+                    "to": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "before offset transition",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "time": {
+                "from": "02:00",
+                "to": "03:00",
+                "zone": "system"
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Europe/London",
+          "transitions": [
+            [
+              0,
+              0
+            ],
+            [
+              3600000,
+              60
+            ]
+          ],
+          "covered_until": 86400000
+        }
+      },
+      "at": 3599999,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "coverage end is exclusive",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "time": {
+                "from": "00:00",
+                "to": "00:00",
+                "zone": "system"
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Europe/London",
+          "transitions": [
+            [
+              0,
+              0
+            ],
+            [
+              3600000,
+              60
+            ]
+          ],
+          "covered_until": 86400000
+        }
+      },
+      "at": 86400000,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "before coverage is false",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "time": {
+                "from": "00:00",
+                "to": "00:00",
+                "zone": "system"
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 1,
+          "tz": "Europe/London",
+          "transitions": [
+            [
+              0,
+              0
+            ],
+            [
+              3600000,
+              60
+            ]
+          ],
+          "covered_until": 86400000
+        }
+      },
+      "at": -1,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "missing schedule is false",
+      "why": "D-200 / D-261: recorded presence and explicit system offsets decide row eligibility identically on every caller.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both",
+              "act": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "certain": false,
+            "created_seq": 1,
+            "condition": {
+              "time": {
+                "from": "00:00",
+                "to": "00:00",
+                "zone": "system"
+              }
+            }
+          }
+        ],
+        "groups": {
+          "g": {
+            "id": "g",
+            "members": [
+              "a"
+            ]
+          }
+        },
+        "time_rules": {
+          "version": 0,
+          "transitions": [],
+          "covered_until": 0
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "c": {
+          "id": "c",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "a",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": true,
+              "kept": [
+                "a"
+              ],
+              "speakers": [
+                "a"
+              ],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "listed": {
+                    "chat": "c",
+                    "member": "a"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "c",
+            "member": "b",
+            "expect": false
+          }
+        ]
+      }
+    }
+  ]
+}

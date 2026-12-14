@@ -482,7 +482,7 @@ macro_rules! k {
 
 pub static CATALOGUE: &[KindSpec] = &[
     k!("account.set", "account", Account, Set, ACCOUNT_FIELDS),
-    k!("system.set", "system", Account, Set, SYSTEM_FIELDS),
+    KindSpec { v: 2, ..k!("system.set", "system", Account, Set, SYSTEM_FIELDS) },
     k!("member.create", "member", Account, Create, MEMBER_FIELDS, &["is_self"]),
     k!("member.set", "member", Account, Set, MEMBER_FIELDS, &["is_self"]),
     k!("member.archive", "member", Account, Archive),
@@ -624,6 +624,7 @@ pub fn set_upserts(table: &str) -> bool {
 impl KindSpec {
     pub fn fields_at(&self, version: u32) -> &'static [&'static str] {
         match (self.kind, version) {
+            ("system.set", 2) => &["time_rules"],
             ("reltype.set", 2) => V2_RELTYPE_FIELDS,
             ("relationship.set", 2 | 3) => V2_REL_FIELDS,
             _ => self.fields,
@@ -810,7 +811,9 @@ pub fn validate(op: &Op) -> Result<Known, OpError> {
     // preserved patch, or fail the entire restore when the log contains one.
     match validate_inner(op) {
         Err(OpError::BadPayload(_) | OpError::FieldNotAllowed(_, _) | OpError::PayloadNotObject)
-            if (op.kind == "reltype.set" && op.v == 2) || (op.kind == "relationship.set" && matches!(op.v, 2 | 3)) =>
+            if (op.kind == "reltype.set" && op.v == 2)
+                || (op.kind == "relationship.set" && matches!(op.v, 2 | 3))
+                || (op.kind == "system.set" && op.v == 2) =>
         {
             Ok(Known::Opaque)
         }
@@ -887,6 +890,12 @@ fn validate_inner(op: &Op) -> Result<Known, OpError> {
     }
     if (op.kind == "reltype.set" && op.v == 2) || (op.kind == "relationship.set" && matches!(op.v, 2 | 3)) {
         crate::identity::validate_patch(op)?;
+    }
+    if op.kind == "system.set"
+        && op.v == 2
+        && !op.payload.get("time_rules").is_some_and(crate::identity::condition::valid_time_rules)
+    {
+        return Err(OpError::BadPayload("invalid time_rules schedule".into()));
     }
     Ok(Known::Yes(spec))
 }

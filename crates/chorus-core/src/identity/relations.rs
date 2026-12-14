@@ -453,7 +453,7 @@ pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
     let bad = || OpError::BadPayload("invalid v2 relation patch".into());
     let is_type = op.kind == "reltype.set";
     let has = |k: &str| p.get(k).is_some();
-    if has("condition")
+    if !condition::valid_patch(op)
         || ["directional", "reciprocal", "transitive", "certain"].iter().any(|k| has(k) && !p[k].is_boolean())
         || (has("priority")
             && (is_type || !p["priority"].is_null())
@@ -566,6 +566,9 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
         })
     };
     cfg.lineage = lineage::from_device(projection, account);
+    if let Some((_, fields)) = rows("system").find(|(id, _)| id.as_str() == account) {
+        cfg.time_rules = condition::from_fields(fields);
+    }
     for (id, f) in rows("member") {
         cfg.members.insert(
             id.clone(),
@@ -696,7 +699,7 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
     cfg
 }
 
-/// Own display at `at` (milliseconds). Pass only rows for member, member_group,
+/// Own display at `at` (milliseconds). Pass rows for system (time_rules), member, member_group,
 /// relationship_type, relationship, pref, remap, remap_entry and remap_member,
 /// sets.group_membership, and front_systems[account].resolved (or legacy
 /// fronts[account].current). No messages. Returns groups in priority order
@@ -706,11 +709,17 @@ pub fn identity_shown(projection: &Value, account: &str, at: i64) -> expand::Hid
     let cfg = device_config(projection, account);
     let resolved = &projection["front_systems"][account]["resolved"];
     let mut fronts = Vec::new();
+    // Fronts whose recorded presence may satisfy a row condition: an unavailable follow keeps
+    // its own entries only for recovery display (D-181), as `condition::recorded` says.
+    let mut unavailable = Vec::new();
     if let Some(named) = resolved.as_object() {
         for (id, front) in named {
             if front["deleted"] != true {
                 let entries: Vec<crate::front_system::Presence> =
                     serde_json::from_value(front["effective"].clone()).unwrap_or_default();
+                if front["state"] == "unavailable" {
+                    unavailable.push(id.as_str());
+                }
                 fronts.push((id.as_str(), entries));
             }
         }
@@ -720,5 +729,7 @@ pub fn identity_shown(projection: &Value, account: &str, at: i64) -> expand::Hid
         fronts.push((account, entries.iter().map(crate::front_history::presence).collect()));
     }
     let active: Vec<_> = fronts.iter().map(|(id, e)| (*id, e.as_slice())).collect();
-    expand::shown(&cfg, &active, at)
+    let recorded: Vec<_> = active.iter().copied().filter(|(id, _)| !unavailable.contains(id)).collect();
+    let conditions = condition::eligibility(&cfg, &recorded, at);
+    expand::shown(&cfg, &active, at, &conditions)
 }

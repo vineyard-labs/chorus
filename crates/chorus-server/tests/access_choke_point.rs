@@ -929,6 +929,10 @@ const RULES: &[Rule] = &[
         ],
         allow: &[
             AllowEntry {
+                file: "crates/chorus-core/src/identity/condition.rs",
+                reason: "core row conditions (R2b, IDENTITY §9.3): explicit and recorded member ids read through lineage now",
+            },
+            AllowEntry {
                 file: "crates/chorus-server/src/access/identity.rs",
                 reason: "the server's one identity/lineage choke point (I3f)",
             },

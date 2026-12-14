@@ -433,6 +433,7 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("account.set", "settings"),
     ("system.set", "color"),
     ("system.set", "timezone"),
+    ("system.set", "time_rules"),
     // §2.2, §2.3: handles are claims the server owns; the profile's audiences are plain
     ("member.create", "color"),
     ("member.create", "avatar_blob"),
@@ -2011,6 +2012,12 @@ mod tests {
                 json!({"name":"The Lanterns","tag":"TL","description":"A body of three.",
                 "description_entities":[{"type":"bold","offset":0,"length":3}],"color":"#7A5C3E",
                 "timezone":"Europe/London","terminology":{"fronting":"Fronting"}}),
+            ),
+            // v2: the structural offset schedule bound to that zone (D-200, R2b)
+            (
+                "system.set",
+                json!({"time_rules":{"version":1,"tz":"Europe/London","tz_clock":"000000000001-0000-00000001",
+                "transitions":[[0,0],[1711846800000_i64,60]],"covered_until":1743296400000_i64}}),
             ),
             (
                 "member.create",

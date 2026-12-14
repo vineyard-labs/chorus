@@ -247,17 +247,24 @@ already refolds presence as it stood then, and the same refold feeds `Moment.pre
 `since_at`/`until_at` (relations, compositions, remaps) are filtered by `at` inside the resolver.
 Lineage also takes `written_at`, the record's own time (§4.2).
 
-**Time rules.** Callers supply `TimeRules { version, transitions: [(utc_ms, offset_min)],
+**Time rules.** Callers supply `TimeRules { version, tz, tz_clock?, transitions: [(utc_ms, offset_min)],
 covered_until: i64 }`, an account-scoped, plain, versioned schedule. It covers
 `[transitions[0].utc_ms, covered_until)`; each offset holds from its boundary to the next one or
 to `covered_until`. Devices write the
-schedule with `system.set` alongside `timezone`; equal ops select the same schedule by LWW-F.
+schedule with `system.set` v2 alongside the v1 `timezone` patch. Core's
+`identity::condition::merge_time_rules` binds a renewal to the winning timezone (`tz_clock`, when
+present, must also match its field clock), ignores stale-zone renewals and keeps historical
+transitions before the renewed coverage. Equal clocks select the same schedule by the ordinary
+canonical op-id order.
 Core converts UTC with these integers, never with an OS time-zone database. An instant outside
 the covered interval is missing coverage, which
 makes a relationship's time test false (unknown for a device view); no local-zone fallback.
 `zone: device` is allowed only in stage 5, whose caller supplies its own schedule in `view::Ctx`.
 Changing the account schedule invalidates timed results; transition boundaries are explicit
-cache expiry inputs. This adds a structural field to track E's field table (§14).
+cache expiry inputs. `condition::next_time_bounds` also bounds each row's local-time starts, ends
+and weekday boundaries; `identity::timed_bounds` includes that window. Graph reuse compares the
+row-condition truth vector too, so recorded-presence changes never keep an ineligible graph.
+This adds a structural field to track E's field table (§14).
 
 ### 1.3 The five stages
 

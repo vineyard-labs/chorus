@@ -357,7 +357,16 @@ fn bench_general_rows(cfg: &mut Config) {
         ..Default::default()
     };
     let mut push = |id: String, type_id: &str, ends: Vec<End>| {
-        cfg.relations.push(Relation { id, type_id: type_id.into(), ends, ..Default::default() });
+        // R2b: exercise time, member/group presence and boolean conditions on the
+        // same 300-row graph. These remain true across the benchmark's switch,
+        // so the warm measurement still measures graph reuse, not a cold rebuild.
+        let condition = match cfg.relations.len() % 4 {
+            0 => Some(serde_json::json!({"time":{"from":"00:00","to":"01:00","zone":"system"}})),
+            1 => Some(serde_json::json!({"not":{"present":{"who":{"member":"m499"},"layers":["front","cocon"]}}})),
+            2 => Some(serde_json::json!({"all":[true,{"not":false}]})),
+            _ => None,
+        };
+        cfg.relations.push(Relation { id, type_id: type_id.into(), ends, condition, ..Default::default() });
     };
     for k in 0..60 {
         // Equivalent: chains of three (k even links a-b, k odd links b-c).
@@ -410,6 +419,10 @@ fn bench_general_rows(cfg: &mut Config) {
             vec![end(EndRole::From, EndKind::Member, m(180 + u)), end(EndRole::To, EndKind::Member, m(190 + u))],
         );
     }
+    cfg.time_rules = serde_json::from_value(
+        serde_json::json!({"version":1,"tz":"Etc/UTC","transitions":[[0,0]],"covered_until":86400000}),
+    )
+    .unwrap();
     for ty in [equivalent, overseer, exclusive, reciprocal, present] {
         cfg.types.insert(ty.id.clone(), ty);
     }

@@ -171,6 +171,20 @@ fn run(case: &Case) -> Result<(), String> {
         }
     }
     let counted = resolution.counted.value();
+    // R2b caller matrix: the public cold and warm resolvers must use the same
+    // condition decision as stage 3, including pre-release full-engine fixtures.
+    let mut cfg = case.config.clone();
+    cfg.release_caps = Some(&[crate::sync::CAP_IDENT4]);
+    let mut cache = identity::GraphCache::default();
+    let cold = identity::resolve(&cfg, &moment);
+    for result in [
+        identity::resolve_reusing(&cfg, &moment, "fixture", &mut cache),
+        identity::resolve_reusing(&cfg, &moment, "fixture", &mut cache),
+    ] {
+        if result.counted != cold.counted || result.counted != resolution.counted {
+            return Err("cold, warm and conformance resolver condition decisions disagree".into());
+        }
+    }
     let got = serde_json::to_value(counted).map_err(|e| e.to_string())?;
     if got != case.expect.counted {
         return Err(format!("counted: expected\n{}\n got\n{}", pretty(&case.expect.counted), pretty(&got)));

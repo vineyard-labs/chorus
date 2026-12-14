@@ -1,0 +1,318 @@
+//! R2b: conditions must agree on the cold path, the warm path and replay.
+use chorus_core::{front_projection::Current, front_system::System, hlc::Hlc, identity::*, model, op};
+use serde_json::{Value, json};
+
+fn patch(n: u64, payload: Value) -> op::Op {
+    let account = stable_id("r2b", "account");
+    op::Op {
+        id: stable_id("r2b", &format!("op{n}")),
+        scope: format!("account:{account}"),
+        entity_id: Some(account),
+        hlc: Hlc::new(n, 0, 1),
+        kind: "system.set".into(),
+        v: 2,
+        payload,
+        device_at: n as i64,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: Default::default(),
+        seen_seq: 0,
+        member_id: None,
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+    }
+}
+
+#[test]
+fn time_rules_stale_zone_renewal_rejected_preserves_history() {
+    let rules = |tz, offset| json!({"version":1,"tz":tz,"transitions":[[0,offset]],"covered_until":40_000_000_000_i64});
+    let mut london = patch(9, json!({"timezone":"Europe/London"}));
+    london.v = 1;
+    let initial = patch(10, json!({"time_rules":rules("Europe/London",0)}));
+    assert!(matches!(op::validate(&initial), Ok(op::Known::Yes(_))), "system.set v2 is recognized");
+    let mut manila = patch(19, json!({"timezone":"Asia/Manila"}));
+    manila.v = 1;
+    let change = patch(20, json!({"time_rules":rules("Asia/Manila",480)}));
+    let stale = patch(30, json!({"time_rules":rules("Europe/London",60)}));
+    let renewal = patch(40, json!({"time_rules":rules("Asia/Manila",500)}));
+    let ops = [london, initial, manila, change, stale, renewal];
+    let expected = json!([[0, 0], [19, 480], [40, 500]]);
+    for ordered in [ops.iter().collect::<Vec<_>>(), ops.iter().rev().collect()] {
+        let p = model::project(ordered);
+        let r = p.row("system", ops[0].entity().unwrap()).unwrap();
+        assert_eq!(r.fields["time_rules"]["tz"], "Asia/Manila");
+        assert_eq!(r.fields["time_rules"]["transitions"], expected);
+    }
+}
+
+fn config(condition: Value) -> Config {
+    let mut cfg = Config { account_id: "acct".into(), release_caps: Some(&["ident4"]), ..Config::default() };
+    for id in ["a", "b"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Member::default() });
+    }
+    cfg.types.insert(
+        "t".into(),
+        RelType {
+            id: "t".into(),
+            effects: Effects { see: Some(Directed::BOTH), ..Effects::default() },
+            ..RelType::default()
+        },
+    );
+    cfg.relations.push(Relation {
+        id: "r".into(),
+        type_id: "t".into(),
+        condition: Some(condition),
+        ends: vec![
+            End { role: EndRole::Peer, kind: EndKind::Member, id: "a".into() },
+            End { role: EndRole::Peer, kind: EndKind::Member, id: "b".into() },
+        ],
+        ..Relation::default()
+    });
+    cfg.time_rules =
+        serde_json::from_value(json!({"version":1,"tz":"Etc/UTC","transitions":[[0,0]],"covered_until":86400000}))
+            .unwrap();
+    cfg
+}
+
+#[test]
+fn warm_condition_boundary_rebuilds_and_matches_cold() {
+    let cfg = config(json!({"time":{"from":"00:01","to":"00:02","zone":"system"}}));
+    assert_eq!(
+        timed_bounds(&cfg, 59_999),
+        (0, 60_000),
+        "the server's outer resolution cache also expires at the condition boundary"
+    );
+    assert_eq!(timed_bounds(&cfg, 60_000), (60_000, 120_000));
+    let system = System::legacy("acct", vec![]);
+    let presence = Current { resolved: system.resolve(), system };
+    let mut cache = GraphCache::default();
+    for (at, active, reused) in [
+        (59_999, false, false),
+        (60_000, true, false),
+        (60_001, true, true),
+        (120_000, false, false),
+        (59_999, false, false),
+    ] {
+        let m = Moment { at, presence: &presence, reader: None };
+        let result = resolve_reusing(&cfg, &m, "unchanged", &mut cache);
+        assert_eq!(!result.counted.value().edges.is_empty(), active, "at {at}");
+        assert_eq!(cache.reused(), reused, "at {at}");
+        assert_eq!(result.counted, resolve(&cfg, &m).counted);
+    }
+}
+
+#[test]
+fn warm_presence_condition_rebuilds_when_its_truth_changes() {
+    use chorus_core::{front::SubjectType, front_system::Presence};
+    let cfg = config(json!({"present":{"who":{"member":"a"},"layers":["front"]}}));
+    let mut cache = GraphCache::default();
+    for active in [false, true, false] {
+        let entries = if active {
+            vec![Presence {
+                subject_type: SubjectType::Member,
+                subject_id: "a".into(),
+                layer_id: "front".into(),
+                is_primary: false,
+            }]
+        } else {
+            vec![]
+        };
+        let system = System::legacy("acct", entries);
+        let presence = Current { resolved: system.resolve(), system };
+        let m = Moment { at: 1, presence: &presence, reader: None };
+        let r = resolve_reusing(&cfg, &m, "same", &mut cache);
+        assert_eq!(!r.counted.value().edges.is_empty(), active);
+        assert_eq!(r.counted, resolve(&cfg, &m).counted);
+    }
+}
+
+#[test]
+fn time_rules_equal_clocks_keep_the_canonical_lww_winner() {
+    let mut zone = patch(1, json!({"timezone":"Etc/UTC"}));
+    zone.v = 1;
+    let mut x =
+        patch(2, json!({"time_rules":{"version":1,"tz":"Etc/UTC","transitions":[[0,10]],"covered_until":1000}}));
+    let mut y =
+        patch(3, json!({"time_rules":{"version":1,"tz":"Etc/UTC","transitions":[[0,20]],"covered_until":1000}}));
+    x.hlc = Hlc::new(2, 0, 1);
+    y.hlc = x.hlc;
+    let expected = if x.id < y.id { 10 } else { 20 };
+    let p = model::project([&zone, &x, &y]);
+    let r = p.row("system", zone.entity().unwrap()).unwrap();
+    assert_eq!(r.fields["time_rules"]["transitions"], json!([[0, expected]]));
+}
+
+#[test]
+fn condition_reads_recorded_members_through_current_lineage() {
+    use chorus_core::{front::SubjectType, front_system::Presence};
+    // (condition names, recorded subject): both read as the heir `b` after `a` is replaced by it,
+    // so either side alone needs lineage (an old id in the condition, or an old recorded id).
+    for (named, recorded) in [("a", "b"), ("b", "a"), ("a", "a")] {
+        let mut cfg = config(json!({"present":{"who":{"member":named}}}));
+        cfg.members.insert("c".into(), Member { id: "c".into(), ..Member::default() });
+        cfg.relations[0].ends[0].id = "c".into();
+        cfg.lineage.remaps.push(lineage::Remap {
+            id: "remap".into(),
+            effective_at: 50,
+            entries: vec![lineage::RemapEntry {
+                id: "entry".into(),
+                from: vec!["a".into()],
+                to: vec!["b".into()],
+                mode: lineage::RemapMode::Replaced,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let system = System::legacy(
+            "acct",
+            vec![Presence {
+                subject_type: SubjectType::Member,
+                subject_id: recorded.into(),
+                layer_id: "front".into(),
+                is_primary: false,
+            }],
+        );
+        let presence = Current { resolved: system.resolve(), system };
+        let r = resolve(&cfg, &Moment { at: 100, presence: &presence, reader: None });
+        assert!(!r.counted.value().edges.is_empty(), "condition {named}, recorded {recorded}: both read as b");
+    }
+}
+
+/// IDENTITY §3.2's server checks: a device writing a malformed schedule or condition now is refused
+/// (`validate_new`, ingest), while a log that already holds one replays it as opaque (`validate`,
+/// projection and restore), as every older core treated an unknown v2 (R2b takeover).
+#[test]
+fn malformed_schedules_and_conditions_are_refused_live_and_opaque_on_replay() {
+    let unsorted =
+        patch(7, json!({"time_rules":{"version":1,"tz":"Etc/UTC","transitions":[[5,0],[0,0]],"covered_until":1000}}));
+    let mut condition = patch(8, json!({"condition":{"time":{"from":"09:00","to":"17:00","zone":"device"}}}));
+    condition.kind = "relationship.set".into();
+    condition.entity_id = Some(stable_id("r2b", "row"));
+    for bad in [&unsorted, &condition] {
+        assert!(op::validate_new(bad).is_err(), "{} is refused at ingest", bad.kind);
+        assert_eq!(op::validate(bad), Ok(op::Known::Opaque), "{} replays as opaque", bad.kind);
+    }
+    let good =
+        patch(9, json!({"time_rules":{"version":1,"tz":"Etc/UTC","transitions":[[0,0],[5,0]],"covered_until":1000}}));
+    assert!(matches!(op::validate_new(&good), Ok(op::Known::Yes(_))));
+}
+
+#[test]
+fn time_rule_capability_ignores_opaque_schedules_and_waits_for_release() {
+    let valid = patch(5, json!({"time_rules":{"version":1,"tz":"Etc/UTC","transitions":[[0,0]],"covered_until":1000}}));
+    assert_eq!(chorus_core::sync::needs_for([&valid], &["ident4"]), vec!["ident4"]);
+    assert!(chorus_core::sync::needs_for([&valid], &[]).is_empty());
+    for (version, rules) in [
+        (3, valid.payload["time_rules"].clone()),
+        (2, json!({"version":2,"tz":"Etc/UTC","transitions":[[0,0]],"covered_until":1000})),
+    ] {
+        let mut op = patch(6, json!({"time_rules":rules}));
+        op.v = version;
+        assert!(chorus_core::sync::needs_for([&op], &["ident4"]).is_empty(), "opaque system schedule does not act");
+    }
+}
+
+#[test]
+fn condition_grammar_and_time_rule_shape_are_bounded() {
+    for expression in [
+        json!({}),
+        json!({"not":true,"all":[]}),
+        json!({"present":{"who":{"state":"s"}}}),
+        json!({"present":{"who":"reader"}}),
+        json!({"time":{"from":"24:00","to":"01:00","zone":"system"}}),
+        json!({"time":{"from":"00:00","to":"01:00","zone":"device"}}),
+        json!({"time":{"from":"00:00","to":"01:00","zone":"system","days":[8]}}),
+    ] {
+        assert!(!condition::valid(&expression), "{expression}");
+    }
+    assert!(condition::valid(&json!({"all":vec![true;63]})));
+    assert!(!condition::valid(&json!({"all":vec![true;64]})));
+    let mut nested = json!(true);
+    for _ in 0..7 {
+        nested = json!({"not":nested});
+    }
+    assert!(condition::valid(&nested));
+    assert!(!condition::valid(&json!({"not":nested})));
+    let rules = json!({"version":1,"tz":"Etc/UTC","transitions":[[0,0],[100,60]],"covered_until":1000});
+    assert!(condition::valid_time_rules(&rules));
+    for (key, value) in [
+        ("version", json!(2)),
+        ("tz", json!("../UTC")),
+        ("tz_clock", json!("bad-clock")),
+        ("transitions", json!([[100, 0], [0, 0]])),
+        ("transitions", json!([[0, 0], [0, 60]])),
+        ("transitions", json!([[0, 1441]])),
+        ("covered_until", json!(100)),
+        ("future_field", json!(true)),
+    ] {
+        let mut invalid = rules.clone();
+        invalid[key] = value;
+        assert!(!condition::valid_time_rules(&invalid), "{invalid}");
+    }
+}
+
+#[test]
+fn same_zone_renewal_with_stale_timezone_clock_is_ignored() {
+    let mut zone = patch(1, json!({"timezone":"Etc/UTC"}));
+    zone.v = 1;
+    let initial =
+        patch(2, json!({"time_rules":{"version":1,"tz":"Etc/UTC","transitions":[[0,0]],"covered_until":1000}}));
+    let mut new_clock = patch(3, json!({"timezone":"Etc/UTC"}));
+    new_clock.v = 1;
+    let stale = patch(
+        4,
+        json!({"time_rules":{"version":1,"tz":"Etc/UTC","tz_clock":zone.hlc,"transitions":[[0,60]],"covered_until":2000}}),
+    );
+    let p = model::project([&stale, &zone, &new_clock, &initial]);
+    let row = p.row("system", zone.entity().unwrap()).unwrap();
+    assert_eq!(row.fields["time_rules"]["transitions"], json!([[0, 0]]));
+    assert_eq!(row.fields["time_rules"]["covered_until"], 1000);
+    assert_eq!(row.clocks.get("time_rules"), Some(initial.hlc));
+}
+
+#[test]
+fn unavailable_follow_recovery_does_not_satisfy_a_condition() {
+    use chorus_core::{front::SubjectType, front_system::Presence};
+    let cfg = config(json!({"present":{"who":{"member":"a"}}}));
+    let mut system = System::legacy(
+        "acct",
+        vec![Presence {
+            subject_type: SubjectType::Member,
+            subject_id: "a".into(),
+            layer_id: "front".into(),
+            is_primary: false,
+        }],
+    );
+    system.fronts.get_mut("acct").unwrap().set_follow(Some("missing".into()), Hlc::new(1, 0, 1));
+    let presence = Current { resolved: system.resolve(), system };
+    assert_eq!(presence.resolved["acct"].state, chorus_core::front_system::FollowState::Unavailable);
+    assert!(!presence.resolved["acct"].effective.is_empty(), "own entries are retained for recovery display");
+    let r = resolve(&cfg, &Moment { at: 100, presence: &presence, reader: None });
+    assert!(r.counted.value().edges.is_empty(), "display-only fallback cannot activate functional relations");
+}
+
+/// `identity_shown` (the web and Android Dual display bridge) reads a condition from the same
+/// recorded fronts it displays: one partial front object must not turn every condition false,
+/// and an unavailable follow's recovery entries still never satisfy one (R2b takeover).
+#[test]
+fn identity_shown_conditions_read_the_displayed_recorded_fronts() {
+    let data: Value =
+        serde_json::from_str(include_str!("../../../fixtures/identity/relations/dual_groups.json")).unwrap();
+    let case = data["cases"].as_array().unwrap().iter().find(|c| c["name"] == "ab primary").unwrap();
+    let mut p = case["projection"].clone();
+    p["rows"]["relationship"]["r"]["fields"]["condition"] = json!({"present":{"who":{"member":"a"}}});
+    let entry = |id: &str| json!({"subject_type":"member","subject_id":id,"layer_id":"front","is_primary":id == "b"});
+    let effective = json!([entry("a"), entry("b")]);
+    p.as_object_mut().unwrap().remove("fronts");
+    for (state, grouped) in [("independent", true), ("unavailable", false)] {
+        // Only the keys the display bridge reads: no `own`, `name` or purpose pools.
+        p["front_systems"] =
+            json!({"acct":{"resolved":{"acct":{"deleted":false,"state":state,"effective":effective}}}});
+        let got = identity_shown(&p, "acct", 10);
+        assert_eq!(!got.groups.is_empty(), grouped, "{state}: {got:?}");
+    }
+}
