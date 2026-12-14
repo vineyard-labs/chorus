@@ -281,11 +281,8 @@ class Chorus private constructor(private val ctx: Context) {
             check(_status.value != Status.StorageError) { "The local replica could not be saved." }
             val r = replica ?: error("not set up")
             val account = device?.accountId.orEmpty()
-            val latest = if (!rebuildPending.get()) _model.value else {
-                val p = projectionCache ?: JSONObject(r.projection())
-                Model.parse(p, account, now = System.currentTimeMillis(), lineage = _model.value.lineage)
-            }
-            latest to account
+            readForSend(signedOut, rebuildPending.get(), _model.value, projectionCache, { r.projection() }, account,
+                System.currentTimeMillis()) to account
         },
         validateAndBuild = validateAndBuild,
         commit = { ops ->
@@ -1166,6 +1163,21 @@ class Chorus private constructor(private val ctx: Context) {
 
         fun get(ctx: Context): Chorus =
             instance ?: synchronized(this) { instance ?: Chorus(ctx.applicationContext).also { instance = it } }
+
+        /**
+         * The model a send is checked against (store thread): never older than the replica. A signed-out
+         * phone refuses before reading anything (D-153). While a rebuild is queued, [cache] still lacks the
+         * delta that queued it, so the replica's own projection is read, as [saveDual] does. A remap or dual
+         * that started or ended since the model was read is read again now, even before its wake job runs.
+         */
+        internal fun readForSend(signedOut: Boolean, pending: Boolean, current: Model, cache: JSONObject?,
+            projection: () -> String, account: String, now: Long): Model {
+            check(!signedOut) { SIGNED_OUT_MESSAGE }
+            val expired = minOf(current.lineage?.until ?: Long.MAX_VALUE, current.duals?.until ?: Long.MAX_VALUE) <= now
+            if (!pending && !expired) return current
+            val p = cache.takeUnless { pending } ?: JSONObject(projection())
+            return Model.parse(p, account, now = now, lineage = current.lineage, duals = current.duals)
+        }
 
         internal suspend fun awaitWakeUntil(
             at: Long,
