@@ -822,6 +822,33 @@ pub(crate) fn foreign_reference(
             }
             named.extend(p("from_member_id").map(|m| ("member", m)));
             named.extend(p("type_id").map(|t| ("relationship_type", t)));
+            for (table, id) in chorus_core::identity::condition::references(o) {
+                if table == "named_front" || table == "front_layer" {
+                    // Front/layer ids are account-scoped; Body's id is its account.
+                    if table == "named_front" && id == author {
+                        continue;
+                    }
+                    if table == "named_front"
+                        && conn.query_row("SELECT EXISTS(SELECT 1 FROM account WHERE id=?1)", [id], |r| {
+                            r.get::<_, bool>(0)
+                        })?
+                    {
+                        return Ok(Some("that named_front belongs to another account".into()));
+                    }
+                    let owner: Option<String> = conn
+                        .query_row(
+                            &format!("SELECT account_id FROM {table} WHERE id=?1 ORDER BY account_id=?2 DESC LIMIT 1"),
+                            params![id, author],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if owner.is_some_and(|a| a != author) {
+                        return Ok(Some(format!("that {table} belongs to another account")));
+                    }
+                } else {
+                    named.push((table, id));
+                }
+            }
         }
         // IDENTITY §3.2 (I3a): own members and companions, a full scope naming every live member,
         // one create per id (`remap::refusal`)

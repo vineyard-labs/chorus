@@ -4488,6 +4488,8 @@ fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
         }
         // arrays last: a catalogue field of the same name would otherwise overwrite them with a bare id
         payload["ends"] = json!([{"id":det_id(250,6),"kind":"member"}]);
+        // a relationship condition names its ids inside the expression (R2b, `condition.ids[]`)
+        payload["condition"] = json!({"present": {"who": {"member": det_id(250, 9)}}});
         payload["member_ids"] = json!([det_id(250, 3)]);
         payload["authors"] = json!([det_id(250, 4)]);
         payload["attachments"] = json!([{"blob": det_id(250, 5)}]);
@@ -5770,4 +5772,97 @@ fn access_differential_with_remaps_matches_reference() {
     if let Err(e) = runner.run(&remap_spec, |spec| run_case(&spec, &case_num, &steps)) {
         panic!("access_differential_with_remaps failed: {e}");
     }
+}
+
+/// R2b: every explicit condition-id kind follows the same ownership rule on
+/// server ingest and the independent access evaluator, including under `not`.
+#[test]
+fn access_differential_condition_ids_and_time_rules() {
+    let init = InitConfig {
+        seed: 0x0012_b200,
+        d_is_admin: false,
+        has_guest_c: true,
+        follow_b_to_a: false,
+        open_restore_early: false,
+        build_deep_thread: false,
+        identity_level: false,
+    };
+    let mut h = WorldHarness::new(&init);
+    let a = h.accounts[0].id.clone();
+    let c = h.accounts[2].id.clone();
+    let member = h.accounts[0].members[0].clone();
+    let other = h.accounts[2].members[0].clone();
+    let group = h.accounts[0].sub_group.clone().unwrap();
+    let layer = h.next_id(89);
+    h.apply_seed_op(
+        2,
+        "front.layer",
+        &format!("account:{c}"),
+        Some(&c),
+        json!({"layer_id":layer,"name":"Quiet","level":4}),
+    );
+    let cases = [
+        (0, json!({"present":{"who":{"member":other}}}), false),
+        (2, json!({"not":{"present":{"who":{"group":group}}}}), false),
+        (0, json!({"present":{"who":"anyone","front":c}}), false),
+        (0, json!({"present":{"who":"anyone","layers":[layer]}}), false),
+        (0, json!({"present":{"who":{"member":member}}}), true),
+        (0, json!({"present":{"who":"anyone","front":a,"layers":["front"]}}), true),
+        (0, json!({"present":{"who":{"member":det_id(89,9999)}}}), true),
+    ];
+    for (i, (actor, condition, expected)) in cases.into_iter().enumerate() {
+        let account = h.accounts[actor].id.clone();
+        let row = h.next_id(89);
+        let mut op = h.next_op(
+            actor,
+            0,
+            "relationship.set",
+            &format!("account:{account}"),
+            Some(&row),
+            json!({"condition":condition}),
+        );
+        op.v = 2;
+        let world = h.world_snapshot();
+        let mut subject = h.device_subject(actor, 0);
+        if let Principal::Device { caps, .. } = &mut subject.principal {
+            caps.push("ident4".into());
+        }
+        let reference = judge_write(&world, &subject, &op, Mode::Live, h.now);
+        let mut session = h.session(&account, &h.accounts[actor].devices[0].0, h.now);
+        session.caps.push("ident4".into());
+        let (ack, accepted) = db_op(&h.env, |conn| ingest::accept(conn, &session, op, h.now, false).unwrap());
+        assert_eq!(reference.is_allowed(), expected, "reference case {i}: {reference:?}");
+        assert_eq!(ack.error.is_none(), expected, "server case {i}: {ack:?}");
+        if let Some(accepted) = accepted {
+            h.record_accepted(&accepted);
+        }
+    }
+    let scope = format!("account:{a}");
+    // A separate v1 timezone patch and v2 structural schedule follow the frozen
+    // payload catalogue; persisted clocks and offsets must match the reference.
+    for (v, payload) in [
+        (1, json!({"timezone":"Etc/UTC"})),
+        (
+            2,
+            json!({"time_rules":{"version":1,"tz":"Etc/UTC","transitions":[[0,0]],"covered_until":h.now+40_000_000_000_i64}}),
+        ),
+    ] {
+        let mut op = h.next_op(0, 0, "system.set", &scope, Some(&a), payload);
+        op.v = v;
+        let world = h.world_snapshot();
+        let reference = judge_write(&world, &h.owner_subject(0), &op, Mode::Live, h.now);
+        let mut session = h.session(&a, &h.accounts[0].devices[0].0, h.now);
+        session.caps.push("ident4".into());
+        let (ack, accepted) = db_op(&h.env, |conn| ingest::accept(conn, &session, op, h.now, false).unwrap());
+        assert!(reference.is_allowed(), "{reference:?}");
+        assert!(ack.error.is_none(), "{ack:?}");
+        h.record_accepted(&accepted.unwrap());
+    }
+    let world = h.world_snapshot();
+    let expected = &world.identity_configs[&a].time_rules;
+    db_op(&h.env, |conn| {
+        let loaded = chorus_server::access::identity::load(conn, &a, h.now).unwrap();
+        assert_eq!(&loaded.config.time_rules, expected);
+        assert_eq!(expected.tz, "Etc/UTC");
+    });
 }

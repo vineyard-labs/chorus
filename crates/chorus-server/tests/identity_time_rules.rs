@@ -48,6 +48,33 @@ fn time_rules_projection_and_device_loader_agree_after_rebuild() {
 }
 
 #[test]
+fn conditions_reject_foreign_member_group_and_front_ids() {
+    let mut w = World::new();
+    let a = w.account("system", "r2ba");
+    let b = w.account("system", "r2bb");
+    let member = w.member(&b, "Other");
+    let group = w.group(&b, "Other group", "group");
+    let layer = w.id();
+    w.op(&b, "front.layer", &format!("account:{b}"), &b, json!({"layer_id":layer,"name":"Quiet","level":4}));
+    let front = w.id();
+    w.define(&b, &front, json!({"name":"Quiet front"}));
+    for (i, condition) in [
+        json!({"present":{"who":{"member":member}}}),
+        json!({"not":{"present":{"who":{"group":group}}}}),
+        json!({"present":{"who":"anyone","front":b}}),
+        json!({"present":{"who":"anyone","front":front}}),
+        json!({"present":{"who":"anyone","layers":[layer]}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let o = candidate(&mut w, &a, 200_000 + i as u64, "relationship.set", json!({"condition":condition}));
+        let ack = submit(&w, &a, o);
+        assert!(ack.error.is_some(), "foreign condition id is refused, including under not");
+    }
+}
+
+#[test]
 fn time_rules_migration_replays_on_a_rewound_schema() {
     let mut c = chorus_server::db::open_memory().unwrap();
     let migrations = chorus_server::db::MIGRATIONS;

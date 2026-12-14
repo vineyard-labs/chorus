@@ -1439,6 +1439,10 @@ impl World {
             self.identity_configs.insert(
                 acct.clone(),
                 Config {
+                    time_rules: proj
+                        .row("system", &acct)
+                        .map(|r| identity::condition::from_fields(&Value::Object(r.fields.clone())))
+                        .unwrap_or_default(),
                     account_id: acct,
                     limit,
                     members,
