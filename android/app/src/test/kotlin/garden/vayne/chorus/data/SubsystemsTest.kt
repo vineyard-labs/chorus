@@ -156,4 +156,23 @@ class SubsystemsTest {
         assertEquals("s", Subsystems.groupPayload(m, m.member("fox")!!).getString("parent_id"))
         assertFalse(Subsystems.groupPayload(m, m.member("kai")!!).has("parent_id"))
     }
+
+    @Test fun includingResolvesCurrentLineageForContainersAndParts() {
+        val base = LineageFixture.model(LineageFixture.Remap(
+            LineageFixture.Change(listOf(LineageFixture.wren), listOf(LineageFixture.ember), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.moss), listOf(LineageFixture.kai), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.ash), emptyList(), "ended"),
+        ))
+        val m = Model(
+            base.members,
+            listOf(Group("g", "Wren", "subsystem", null, null, null, null), Group("g2", "Ash", "subsystem", null, null, null, null)),
+            mapOf("g" to setOf(LineageFixture.moss), "g2" to setOf(LineageFixture.moss)),
+            base.current, base.since, base.switches,
+            accountPrefs = AccountPrefs(memberSubsystems = mapOf(LineageFixture.wren to "g", LineageFixture.ash to "g2")),
+            lineage = base.lineage,
+        )
+        assertEquals(listOf(LineageFixture.ember, LineageFixture.kai), Subsystems.including(m, listOf(LineageFixture.wren)))
+        assertEquals(listOf(LineageFixture.kai), Subsystems.including(m, listOf(LineageFixture.moss)))
+        assertEquals(emptyList<String>(), Subsystems.including(m, listOf(LineageFixture.ash)))
+    }
 }

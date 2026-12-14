@@ -58,10 +58,10 @@ import garden.vayne.chorus.designsystem.R
 internal fun SendAsSheet(model: Model, channelId: String, members: List<Member>, current: String?,
     onChoose: (String) -> Unit, onDismiss: () -> Unit) {
     val p = LocalChorusPalette.current
-    val presence = ChatPresentation.presence(model, channelId).filter { it.subjectType == "member" }
+    val presence = Lineage.resolveEntries(model.lineage, ChatPresentation.presence(model, channelId)).filter { it.subjectType == "member" }
     val frontId = ChatSpeaker.frontOf(model, channelId)
     val presentIds = if (model.namedFronts == null) presence.filter { it.level == "front" || it.level == "cocon" }.map { it.subjectId }.toSet()
-        else model.namedFronts.resolved[frontId]?.authorship.orEmpty().map { it.displayEntry() }
+        else Lineage.resolveEntries(model.lineage, model.namedFronts.resolved[frontId]?.authorship.orEmpty().map { it.displayEntry() })
             .filter { it.subjectType == "member" }.map { it.subjectId }.toSet()
     val frontName = model.namedFronts?.fronts?.get(frontId)?.name ?: "Body"
     val present = presence.filter { it.subjectId in presentIds }.mapNotNull { entry -> members.find { it.id == entry.subjectId } }

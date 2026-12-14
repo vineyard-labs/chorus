@@ -10,6 +10,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import garden.vayne.chorus.data.Lineage
 import garden.vayne.chorus.data.Status
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.MaterialTheme
@@ -359,10 +360,15 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         onShareConsumed()
     }
     LaunchedEffect(chorus.device?.accountId) { pendingPrivateReply = null; carriedReply = null }
-    val here = model.current.filter { it.subjectType == "member" }.map { it.subjectId }
-    val keptTo = remember(model.members, channel, space) { channel?.let { ChatManage.inheritedSides(it, model, model.members.mapTo(HashSet()) { m -> m.id }) }?.mine }
-    val defaultAuthorId = remember(model, channel?.id) { channel?.id?.let { ChatSpeaker.pick(model, it) } }.let { ChatManage.keptSpeaker(keptTo, it, here) }
-    val replySpeakerId = ChatManage.keptSpeaker(keptTo, selectedAuthor.takeIf { id -> model.active.any { it.id == id } } ?: defaultAuthorId, here)
+    val here = Lineage.resolveEntries(model.lineage, model.current).filter { it.subjectType == "member" }.map { it.subjectId }
+    val keptRaw = remember(model, channel, space) { channel?.let { ChatManage.keptMembers(it, model, model.knownMemberIds) }.orEmpty() }
+    val replyClosed = remember(model.lineage, keptRaw) { Lineage.closedFor(model.lineage, keptRaw) != null }
+    val keptTo = remember(model.members, model.lineage, channel, space) { channel?.let { ChatManage.inheritedSides(it, model, model.knownMemberIds) }?.mine }
+    val defaultAuthorId = remember(model, channel?.id) { channel?.id?.let { ChatSpeaker.pick(model, it) } }
+        .let { ChatManage.keptSpeaker(keptTo, it, here, closedForUs = replyClosed) }
+    val replySpeakerId = ChatManage.keptSpeaker(keptTo,
+        selectedAuthor.takeIf { id -> model.active.any { it.id == id && (model.lineage == null || id in model.lineage.current(id)) } } ?: defaultAuthorId,
+        here, closedForUs = replyClosed)
     fun replyPrivately(message: ChatMessage) {
         val source = space ?: return
         val dev = chorus.device ?: return
@@ -939,9 +945,12 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val attachments = paneComposer.files
     // a private chat in a DM (D-098): whose it is on each side; someone else's, not here now, is locked
     val paneSides = channel?.let { ChatManage.inheritedSides(it, model, ownIds) }
+    val closedForUs = channel?.let { Lineage.closedFor(model.lineage, ChatManage.keptMembers(it, model, ownIds)) }
     val paneLocked = channel != null && !shownNow(channel.id)
-    val defaultAuthorId = ChatManage.keptSpeaker(paneSides?.mine, channel?.id?.let { ChatSpeaker.pick(model, it) }, here)
-    val replySpeakerId = ChatManage.keptSpeaker(paneSides?.mine, selectedAuthor.takeIf { id -> model.active.any { it.id == id } } ?: defaultAuthorId, here)
+    val defaultAuthorId = ChatManage.keptSpeaker(paneSides?.mine, channel?.id?.let { ChatSpeaker.pick(model, it) }, here, closedForUs = closedForUs != null)
+    val pickedAuthor = selectedAuthor.takeIf { id -> id.isNotEmpty() && (model.lineage == null || id in model.lineage.current(id)) }
+        ?: selectedAuthor.takeIf { it.isNotEmpty() }?.let { id -> model.lineage?.current(id)?.firstOrNull { h -> model.active.any { it.id == h } } }
+    val replySpeakerId = ChatManage.keptSpeaker(paneSides?.mine, pickedAuthor?.takeIf { id -> model.active.any { it.id == id } } ?: defaultAuthorId, here, closedForUs = closedForUs != null)
     // Handover (D-132, F5.15): its composer chips, checklist draft and what core says of delivery and acks
     val handoverMode = channel?.special == Special.HANDOVER
     var handoverNext by rememberSaveable(channel?.id) { mutableStateOf(false) }
@@ -1349,11 +1358,13 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         // Composer: one line (who's speaking, the text, options, send); options open above it
         Column(Modifier.fillMaxWidth().background(p.surface).padding(horizontal = 12.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            val author = model.active.find { it.id == selectedAuthor && (paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine) }
-                ?: defaultAuthorId?.let(model::member)
             val senderAccount = chorus.device?.accountId.orEmpty()
-            val ownSenders = remember(model, senderAccount, paneSides) {
-                ChatCompose.members(model, senderAccount).filter { paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine } }
+            val ownSenders = remember(model, senderAccount, paneSides, closedForUs) {
+                if (closedForUs != null) emptyList()
+                else ChatCompose.members(model, senderAccount).filter { paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine }
+            }
+            val author = if (closedForUs != null) null
+                else ownSenders.find { it.id == pickedAuthor } ?: defaultAuthorId?.let(model::member)
             // The last preview stays up while the next one is parsed, so the "As …" line and the send
             // button don't blink on every keystroke; sending parses the draft again itself.
             val authorPreview by produceState<ChatCompose.Preview?>(null, draft, author?.id, model, senderAccount) {

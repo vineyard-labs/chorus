@@ -46,4 +46,26 @@ class RoomSpeakersTest {
         assertFalse(ChatPresentation.own(message("me", "june"), "me", aligned))
         assertFalse(ChatPresentation.own(message("them", "kai"), "me", aligned))
     }
+
+    @Test fun speakersResolveCurrentLineageAcrossModes() {
+        val base = LineageFixture.model(LineageFixture.Remap(
+            LineageFixture.Change(listOf(LineageFixture.wren), listOf(LineageFixture.ember), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.moss), listOf(LineageFixture.kai, LineageFixture.kit), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.ash), emptyList(), "ended"),
+        ))
+        fun withPref(setting: SpeakerDefault) = Model(
+            base.members, base.groups, base.membership,
+            listOf(Entry("member", LineageFixture.wren, "front", true)),
+            base.since, base.switches,
+            speakerDefaults = mapOf("c" to setting),
+            lastAuthorsByChannel = mapOf("c" to listOf(LineageFixture.wren, LineageFixture.ash)),
+            lineage = base.lineage,
+        )
+        val writable = setOf(LineageFixture.ember, LineageFixture.kai, LineageFixture.kit)
+        assertEquals(listOf(LineageFixture.ember), ChatSpeaker.speakers(withPref(SpeakerDefault("front")), "c", writable))
+        assertEquals(listOf(LineageFixture.kai, LineageFixture.kit, LineageFixture.ember),
+            ChatSpeaker.speakers(withPref(SpeakerDefault("members", members = listOf(LineageFixture.moss, LineageFixture.ash, LineageFixture.wren))), "c", writable))
+        assertEquals(listOf(LineageFixture.ember), ChatSpeaker.speakers(withPref(SpeakerDefault("member", memberId = LineageFixture.wren)), "c", writable))
+        assertEquals(listOf(LineageFixture.ember), ChatSpeaker.speakers(withPref(SpeakerDefault("latch")), "c", writable))
+    }
 }

@@ -113,4 +113,31 @@ class ChatOrganizeTest {
         assertEquals(listOf("general", "club", "x"), pinned.map { (it as? ChatOrganize.SpaceEntry<*>)?.spaceId ?: (it as R).id })
         assertTrue((pinned[1] as ChatOrganize.SpaceEntry<*>).pinned)
     }
+
+    @Test fun shownResolvesCurrentLineageForKeptDmsEndedChatsAndSwaps() {
+        val m = LineageFixture.model(LineageFixture.Remap(
+            LineageFixture.Change(listOf(LineageFixture.wren), listOf(LineageFixture.ember), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.ash), emptyList(), "ended"),
+            LineageFixture.Change(listOf(LineageFixture.kit), listOf(LineageFixture.moss), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.moss), listOf(LineageFixture.kit), "replaced"),
+        ))
+        val dmSpace = ChatSpace("dm", "dm", "Robin")
+        val keptWren = channel("keptWren", "member_dm", listOf(LineageFixture.wren), "dm")
+        val keptAsh = channel("keptAsh", "member_dm", listOf(LineageFixture.ash), "dm")
+        val internalAsh = channel("intAsh", "member_dm", listOf(LineageFixture.ash), "home")
+        val swapKit = channel("swapKit", "member_dm", listOf(LineageFixture.kit), "dm")
+        fun modelWith(frontId: String, hidePrivate: Boolean = true) = Model(
+            m.members, m.groups, m.membership, front(frontId), m.since, m.switches,
+            spaces = listOf(home, dmSpace),
+            channels = listOf(keptWren, keptAsh, internalAsh, swapKit),
+            accountPrefs = AccountPrefs(hidePrivate = hidePrivate),
+            lineage = m.lineage,
+        )
+        assertTrue(ChatOrganize.shown(modelWith(LineageFixture.ember))(keptWren.id))
+        assertTrue(ChatOrganize.shown(modelWith(LineageFixture.wren))(keptWren.id))
+        assertFalse(ChatOrganize.shown(modelWith(LineageFixture.ember, hidePrivate = false), viewingAs = LineageFixture.ash)(keptAsh.id))
+        assertFalse(ChatOrganize.shown(modelWith(LineageFixture.ember, hidePrivate = false), viewingAs = LineageFixture.ash)(internalAsh.id))
+        assertTrue(ChatOrganize.shown(modelWith(LineageFixture.kit))(swapKit.id))
+        assertFalse(ChatOrganize.shown(modelWith(LineageFixture.moss))(swapKit.id))
+    }
 }

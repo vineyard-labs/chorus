@@ -75,7 +75,7 @@ internal data class RemapDraft(
 
     fun name(model: Model, id: String) = newNames[id] ?: model.member(id)?.shownName ?: "Someone"
     fun names(model: Model, ids: List<String>) = namesOf(ids.map { name(model, it) })
-    fun inside(model: Model) = Subsystems.including(model, listOfNotNull(root).filter { it in model.ownMemberIds }, model.ownMemberIds).drop(1)
+    fun inside(model: Model) = Subsystems.including(model, listOfNotNull(root).filter { it in model.ownMemberIds }, model.ownMemberIds, lineage = null).drop(1)
     fun missing(model: Model) = if (scope != "full") emptyList() else
         model.ownActive.map { it.id } - changes.flatMap { it.from + it.to }.toSet()
 

@@ -19,8 +19,20 @@ object ChatManage {
         return Sides(mine, theirs)
     }
 
+    /** Raw kept member ids for [channel] (resolving thread ancestry), used to detect `closed_for_us`. */
+    fun keptMembers(channel: ChatChannel, model: Model, own: Set<String>): List<String> {
+        var current = channel
+        val seen = HashSet<String>()
+        while (current.kind == "thread" && seen.add(current.id)) {
+            val parent = model.searchMessages.firstOrNull { it.id == current.parentMessageId } ?: return emptyList()
+            current = model.channels.firstOrNull { it.id == parent.channelId } ?: return emptyList()
+        }
+        val space = model.spaces.firstOrNull { it.id == current.spaceId }
+        return if (space?.kind == "internal") current.memberIds else sides(current, space, own)?.mine.orEmpty()
+    }
+
     /** Threads inherit the parent channel's speaker restriction as well as visibility. Our side
-     * includes everyone inside a listed subsystem, as the server does. */
+     * includes everyone inside a listed subsystem, resolved through lineage, as the server does. */
     fun inheritedSides(channel: ChatChannel, model: Model, own: Set<String>): Sides? {
         var current = channel
         val seen = HashSet<String>()
@@ -66,8 +78,8 @@ object ChatManage {
      * choice or default when it is one of them, else one of them who is [here], else the first.
      * Outside a private chat, [preferred] as it is.
      */
-    fun keptSpeaker(mine: List<String>?, preferred: String?, here: List<String>): String? =
-        if (mine.isNullOrEmpty()) preferred else preferred?.takeIf { it in mine } ?: mine.firstOrNull { it in here } ?: mine.first()
+    fun keptSpeaker(mine: List<String>?, preferred: String?, here: List<String>, closedForUs: Boolean = false): String? =
+        if (closedForUs) null else if (mine.isNullOrEmpty()) preferred else preferred?.takeIf { it in mine } ?: mine.firstOrNull { it in here } ?: mine.first()
 
     val ROLES = listOf("member" to "Member", "read_only" to "Read-only", "admin" to "Admin")
     fun roleLabel(role: String) = if (role == "owner") "Owner" else ROLES.firstOrNull { it.first == role }?.second ?: role

@@ -73,4 +73,51 @@ class ChatSpeakerTest {
         assertEquals("authorship_front:c", payload.getString("key"))
         assertEquals("head", payload.getString("value"))
     }
+
+    @Test fun pickResolvesCurrentLineageForLegacyAndConfiguredFrontsSplitsSwapsAndEndings() {
+        val system = JSONObject().put("id", LineageFixture.ME)
+            .put("layers", JSONArray().put(JSONObject().put("id", "front").put("name", "Front").put("level", 0).put("deleted", false)))
+            .put("fronts", JSONObject().put(LineageFixture.ME, JSONObject().put("name", "Body").put("own", JSONArray())))
+        val named = NamedFronts(
+            system.toString(),
+            listOf(FrontLayer("front", "Front", 0, false)),
+            mapOf(LineageFixture.ME to NamedFront(LineageFixture.ME, "Body", emptyList(), null, false, false, null, null, emptyMap())),
+            mapOf(LineageFixture.ME to ResolvedFront(LineageFixture.ME, "Body", emptyList(), emptyList(), null, "ok", null, false,
+                listOf(FrontPresence("member", LineageFixture.wren, "front", true)), emptyList(), emptyMap())),
+            LineageFixture.ME,
+        )
+        val base = LineageFixture.model(LineageFixture.Remap(
+            LineageFixture.Change(listOf(LineageFixture.wren), listOf(LineageFixture.ember), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.moss), listOf(LineageFixture.kai, LineageFixture.kit), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.ash), emptyList(), "ended"),
+        ))
+        fun withPref(setting: SpeakerDefault) = Model(
+            base.members, base.groups, base.membership, base.current, base.since, base.switches,
+            speakerDefaults = mapOf("c" to setting),
+            namedFronts = named,
+            lineage = base.lineage,
+        )
+
+        // Configured front's authorship pool has pre-remap wren -> must resolve to ember
+        assertEquals(LineageFixture.ember, ChatSpeaker.pick(withPref(SpeakerDefault("front")), "c"))
+        // Split sticky / members picks ONLY the first heir (`kai`), never `[kai, kit]`
+        assertEquals(LineageFixture.kai, ChatSpeaker.pick(withPref(SpeakerDefault("member", memberId = LineageFixture.moss)), "c"))
+        assertEquals(LineageFixture.kai, ChatSpeaker.pick(withPref(SpeakerDefault("members", members = listOf(LineageFixture.ash, LineageFixture.moss))), "c"))
+        // Ended sticky member falls back to front (`ember`)
+        assertEquals(LineageFixture.ember, ChatSpeaker.pick(withPref(SpeakerDefault("member", memberId = LineageFixture.ash)), "c"))
+
+        // Legacy swap resolves once
+        val swapBase = LineageFixture.model(LineageFixture.Remap(
+            LineageFixture.Change(listOf(LineageFixture.kit), listOf(LineageFixture.moss), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.moss), listOf(LineageFixture.kit), "replaced"),
+        ))
+        val swapModel = Model(
+            swapBase.members, swapBase.groups, swapBase.membership,
+            listOf(Entry("member", LineageFixture.kit, "front", true)),
+            swapBase.since, swapBase.switches,
+            speakerDefaults = mapOf("c" to SpeakerDefault("front")),
+            lineage = swapBase.lineage,
+        )
+        assertEquals(LineageFixture.moss, ChatSpeaker.pick(swapModel, "c"))
+    }
 }

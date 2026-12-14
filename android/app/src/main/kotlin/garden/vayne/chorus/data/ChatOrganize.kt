@@ -32,14 +32,19 @@ object ChatOrganize {
      * with a subsystem is everyone inside's too ([inside], [Subsystems.including]).
      */
     fun privateVisible(channel: ChatChannel, space: ChatSpace, front: List<Entry>, viewingAs: String?, hidePrivate: Boolean,
-        own: Set<String>? = null, inside: (List<String>) -> List<String> = { it }): Boolean {
+        own: Set<String>? = null, inside: (List<String>) -> List<String> = { it }, lineage: Lineage? = null): Boolean {
         if (channel.invalidMembership) return false
         val mine = own?.let { ChatManage.sides(channel, space, it)?.mine }
-        if (!mine.isNullOrEmpty()) return here(front, inside(mine))
+        if (!mine.isNullOrEmpty()) {
+            val live = inside(mine)
+            return live.isNotEmpty() && here(front, live, lineage)
+        }
+        if (isPrivate(channel, space) && channel.memberIds.isNotEmpty() && inside(channel.memberIds).isEmpty()) return false
         if (!hidePrivate || !isPrivate(channel, space)) return true
         val members = inside(channel.memberIds)
-        if (viewingAs != null && viewingAs in members) return true
-        return here(front, members)
+        val viewers = viewingAs?.let { lineage?.current(it) ?: listOf(it) }.orEmpty()
+        if (viewers.any { it in members }) return true
+        return here(front, members, lineage)
     }
 
     /**
@@ -61,7 +66,7 @@ object ChatOrganize {
             if (c.kind == "thread") return false
             val space = spaces[c.spaceId] ?: return false
             return privateVisible(c, space, model.current, viewingAs, model.accountPrefs.hidePrivate, own,
-                inside = { Subsystems.including(model, it) })
+                inside = { Subsystems.including(model, it) }, lineage = model.lineage)
         }
         return { ok(it, 0) }
     }
@@ -108,8 +113,9 @@ object ChatOrganize {
         return channel.kind == "thread" || channel.memberIds.isNotEmpty()
     }
 
-    private fun here(front: List<Entry>, members: List<String>) =
-        front.any { it.subjectType == "member" && (it.level == "front" || it.level == "cocon") && it.subjectId in members }
+    private fun here(front: List<Entry>, members: List<String>, lineage: Lineage? = null) =
+        front.any { it.subjectType == "member" && (it.level == "front" || it.level == "cocon") &&
+            (lineage?.current(it.subjectId) ?: listOf(it.subjectId)).any { id -> id in members } }
 
     /** Still archived: nothing newer than when it was archived (a new message brings it back). */
     fun archived(archivedAt: Long?, latestAt: Long?): Boolean = archivedAt != null && (latestAt ?: 0L) <= archivedAt

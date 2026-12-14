@@ -52,4 +52,23 @@ class ChatManageTest {
         assertEquals(setOf("name"), ChatManage.spaceChanges(group, "Book club", "Books").keys().asSequence().toSet())
         assertTrue(ChatManage.spaceChanges(group, "Club", " ").isNull("description"))
     }
+
+    @Test fun inheritedSidesAndKeptSpeakerResolveCurrentLineageAndEnding() {
+        val m = LineageFixture.model(LineageFixture.Remap(
+            LineageFixture.Change(listOf(LineageFixture.wren), listOf(LineageFixture.ember), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.ash), emptyList(), "ended"),
+        ))
+        val dm = ChatSpace("dm", "dm", "Robin")
+        val kept = ChatChannel("ch1", "dm", "member_dm", "Private", null, listOf(LineageFixture.wren))
+        val ended = ChatChannel("ch2", "dm", "member_dm", "Gone", null, listOf(LineageFixture.ash))
+        val model = Model(m.members, m.groups, m.membership, m.current, m.since, m.switches,
+            spaces = listOf(dm), channels = listOf(kept, ended), lineage = m.lineage)
+        val own = model.knownMemberIds
+
+        val sides = ChatManage.inheritedSides(kept, model, own)!!
+        assertEquals(listOf(LineageFixture.ember), sides.mine)
+        assertEquals(listOf(LineageFixture.ash), ChatManage.keptMembers(ended, model, own))
+        assertEquals(emptyList<String>(), ChatManage.inheritedSides(ended, model, own)?.mine)
+        assertEquals(null, ChatManage.keptSpeaker(emptyList(), LineageFixture.ember, listOf(LineageFixture.ember), closedForUs = true))
+    }
 }
