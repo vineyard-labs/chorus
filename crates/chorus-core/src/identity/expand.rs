@@ -62,14 +62,82 @@ pub enum EdgeKind {
     Transitive,
 }
 
+/// An id in an [`Edge`]: one shared allocation per member, row or type per resolve, cloned by
+/// count instead of copied, because a 500-member account's stage 3 holds thousands of edges
+/// (IDENTITY_STEP2 §3 performance gates, R2a1 r2). It reads, compares, orders and serializes
+/// exactly like the string it holds.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EdgeId(std::sync::Arc<str>);
+
+impl EdgeId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for EdgeId {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for EdgeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl std::fmt::Display for EdgeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for EdgeId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl From<&str> for EdgeId {
+    fn from(s: &str) -> Self {
+        EdgeId(s.into())
+    }
+}
+
+impl From<String> for EdgeId {
+    fn from(s: String) -> Self {
+        EdgeId(s.into())
+    }
+}
+
+impl PartialEq<str> for EdgeId {
+    fn eq(&self, other: &str) -> bool {
+        *self.0 == *other
+    }
+}
+
+impl PartialEq<&str> for EdgeId {
+    fn eq(&self, other: &&str) -> bool {
+        *self.0 == **other
+    }
+}
+
+impl PartialEq<String> for EdgeId {
+    fn eq(&self, other: &String) -> bool {
+        *self.0 == **other
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Edge {
-    pub from: String,
-    pub to: String,
-    pub relation: String,
+    pub from: EdgeId,
+    pub to: EdgeId,
+    pub relation: EdgeId,
     /// The type id of the row that decided this pair, for [`Reason::Edge`] (§1.5). Stage 4 sees
     /// only `Counted`, so the type travels with the edge.
-    pub reltype: String,
+    pub reltype: EdgeId,
     pub kind: EdgeKind,
     /// The deciding type's `transitive` flag (§5.1): §5.3 step 5 lets a path use at most one edge
     /// whose flag is false.
@@ -135,11 +203,98 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
 // The pre-D-521 conformance suite exercises the full graph engine, including
 // effects that are dormant in step 1. Only its unit-test runner instantiates true.
 pub(super) fn counted_for<const FULL_GRAPH: bool>(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
+    counted_from(cfg, fronts, at, derive::<FULL_GRAPH>(cfg, at))
+}
+
+/// Stage 3 reusing `cache`'s config-derived half when it is still good for `cfg` at `at`
+/// ([`GraphCache`]); the answer is the one [`counted`] gives.
+pub fn counted_reusing(
+    cfg: &Config,
+    fronts: &Fronts,
+    at: i64,
+    revision: &str,
+    cache: &mut GraphCache,
+) -> Settle<Counted> {
+    counted_from(cfg, fronts, at, cache.derived(cfg, at, revision))
+}
+
+/// The part of stage 3 that reads only `Config`, the release and the time (never presence): the
+/// eligible rows' `one_shown` rules, the resolved edge graphs and their closed cycles.
+#[derive(Clone)]
+struct Derived {
+    exclusive_set_aside: Vec<String>,
+    rules: Vec<DisplayRule>,
+    graph: Graph,
+}
+
+fn derive<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> Derived {
     let (rows, exclusive_set_aside) = eligible::<FULL_GRAPH>(cfg, at);
+    let rules = display_rules(cfg, at, &rows);
+    let graph = edges(cfg, at, &rows);
+    Derived { exclusive_set_aside, rules, graph }
+}
+
+/// Stage 3's config-derived half (the eligible rows' display rules, the edge graphs and their
+/// closed cycles), kept by the caller between resolves of one account so a presence-only resolve
+/// does not rebuild it (R2a1 r3, IDENTITY_STEP2 §3 performance gates).
+///
+/// It is reused only while everything it was built from is unchanged: the caller's config
+/// `revision` (which must change whenever any `Config` field does, as `identity_cache`'s
+/// `config_seq`/`config_op_id` do on the server), the release's enabled capabilities
+/// ([`Config::enabled_caps`]: `acting()` reads them), and the time window [`super::timed_bounds`]
+/// gives (no timed row, remap or composition starts or ends inside it). A value the caller owns:
+/// no global state, so `chorus-core` stays pure.
+#[derive(Clone, Default)]
+pub struct GraphCache {
+    entry: Option<std::sync::Arc<GraphEntry>>,
+    reused: bool,
+}
+
+struct GraphEntry {
+    revision: String,
+    caps: Vec<&'static str>,
+    valid_from: i64,
+    valid_until: i64,
+    derived: Derived,
+}
+
+impl GraphCache {
+    /// Whether the last resolve through this cache reused its graph.
+    pub fn reused(&self) -> bool {
+        self.reused
+    }
+
+    fn derived(&mut self, cfg: &Config, at: i64, revision: &str) -> Derived {
+        let caps = cfg.enabled_caps();
+        if let Some(e) = &self.entry
+            && e.revision == revision
+            && e.caps == caps
+            && e.valid_from <= at
+            && at < e.valid_until
+        {
+            self.reused = true;
+            return e.derived.clone();
+        }
+        let derived = derive::<false>(cfg, at);
+        let (valid_from, valid_until) = super::timed_bounds(cfg, at);
+        self.entry = Some(std::sync::Arc::new(GraphEntry {
+            revision: revision.to_string(),
+            caps: caps.to_vec(),
+            valid_from,
+            valid_until,
+            derived: derived.clone(),
+        }));
+        self.reused = false;
+        derived
+    }
+}
+
+fn counted_from(cfg: &Config, fronts: &Fronts, at: i64, derived: Derived) -> Settle<Counted> {
+    let Derived { exclusive_set_aside, rules, graph } = derived;
     let active: Vec<_> =
         fronts.fronts.iter().filter(|(_, f)| !f.deleted).map(|(id, f)| (id.as_str(), f.effective.as_slice())).collect();
-    let hidden = display(cfg, &active, at, &rows);
-    let Graph { effects: edges, present: present_edges, inseparable } = edges(cfg, at, &rows);
+    let hidden = display_apply(cfg, &active, at, &rules);
+    let Graph { effects: edges, present: present_edges, inseparable, closed } = graph;
     let body = cfg.account_id.as_str();
     let front = fronts.fronts.get(body).filter(|f| !f.deleted);
     let _ = front;
@@ -168,19 +323,24 @@ pub(super) fn counted_for<const FULL_GRAPH: bool>(cfg: &Config, fronts: &Fronts,
                 "authorship" => resolved.authorship.as_slice(),
                 other => resolved.purpose_candidates.get(other).map(Vec::as_slice).unwrap_or(&[]),
             };
-            let expansion = present_edges.get(purpose).map(Vec::as_slice).unwrap_or(&[]);
-            pools.insert(
-                purpose.to_string(),
-                reach(&seeds(cfg, at, entries, front_id), Effect::Present, expansion, Walk::Against),
-            );
+            let seeded = seeds(cfg, at, entries, front_id);
+            let pool = match present_edges.get(purpose).map(Vec::as_slice) {
+                Some(list) if !list.is_empty() && !seeded.is_empty() => {
+                    reach_against_sorted(&seeded, Effect::Present, list)
+                }
+                _ => seeded,
+            };
+            pools.insert(purpose.to_string(), pool);
         }
         present.insert(front_id.clone(), pools);
     }
     // Body is the account's own front: a caller reading its pools always finds the five, even on
     // an account whose front system has no Body entry at all.
     present.entry(body.to_string()).or_insert_with(|| sort::map(PURPOSES.iter().map(|p| (p.to_string(), Vec::new()))));
-    let shown = reach(&here, Effect::Shown, edges.get(&Effect::Shown).map(Vec::as_slice).unwrap_or(&[]), Walk::Against);
-    let closed = closed_cycles(&edges, &present_edges);
+    let shown = match edges.get(&Effect::Shown).map(Vec::as_slice) {
+        Some(list) if !list.is_empty() && !here.is_empty() => reach_against_sorted(&here, Effect::Shown, list),
+        _ => here.clone(),
+    };
     Settle::Settled {
         value: Counted {
             at,
@@ -208,80 +368,130 @@ pub(super) fn counted_for<const FULL_GRAPH: bool>(cfg: &Config, fronts: &Fronts,
 /// through more than one relation ([`has_cycle_through_two_relations`]); components are sorted, and
 /// reported in a stable order.
 pub fn closed_cycles(edges: &BTreeMap<Effect, Vec<Edge>>, present: &BTreeMap<String, Vec<Edge>>) -> Vec<Vec<String>> {
-    let mut cycles: BTreeSet<Vec<String>> = BTreeSet::new();
-    for list in edges.values().chain(present.values()) {
-        for component in strongly_connected(list) {
-            cycles.insert(component);
+    let all = || edges.values().chain(present.values()).flat_map(|l| l.iter());
+    // Intern member and relation ids once in sorted `Vec`s.
+    let mut names: Vec<&str> = all().flat_map(|e| [e.from.as_str(), e.to.as_str()]).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut relations: Vec<&str> = all().map(|e| e.relation.as_str()).collect();
+    relations.sort_unstable();
+    relations.dedup();
+    let at = |list: &[&str], id: &str| list.binary_search(&id).unwrap() as u32;
+    let lists: Vec<Vec<(u32, u32, u32)>> = edges
+        .values()
+        .chain(present.values())
+        .map(|l| l.iter().map(|e| (at(&names, &e.from), at(&names, &e.to), at(&relations, &e.relation))).collect())
+        .collect();
+    cycles_of(names.len(), &lists, |i| names[i].to_string())
+}
+
+/// Tarjan over each graph of `(from, to, relation)` indices below `n`; each strongly connected
+/// component with a cycle through two relations, as its sorted ids, once, in a stable order.
+///
+/// Only graphs with at least two distinct relations can hold one (a single-relation graph cannot
+/// have a cycle through two relations), and each topology runs once, so effects that share one
+/// edge set (e.g. Dual's 7 direct + 5 present effects) run Tarjan once.
+fn cycles_of(n: usize, lists: &[Vec<(u32, u32, u32)>], name: impl Fn(usize) -> String) -> Vec<Vec<String>> {
+    let mut graphs: Vec<&[(u32, u32, u32)]> = Vec::new();
+    for list in lists.iter().map(Vec::as_slice) {
+        if list.len() < 2 || list.iter().all(|e| e.2 == list[0].2) || graphs.contains(&list) {
+            continue;
         }
+        graphs.push(list);
+    }
+    if graphs.is_empty() {
+        return Vec::new();
+    }
+    let mut adjacency: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n];
+    let mut touched: Vec<usize> = Vec::new();
+    let mut index: Vec<usize> = vec![usize::MAX; n];
+    let mut low: Vec<usize> = vec![0; n];
+    let mut on_stack: Vec<bool> = vec![false; n];
+    let mut in_comp: Vec<u32> = vec![0; n];
+    let mut seen: Vec<u32> = vec![0; n];
+    let mut comp_gen: u32 = 0;
+    let mut seen_gen: u32 = 0;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut work: Vec<(usize, usize)> = Vec::new();
+    let mut component: Vec<usize> = Vec::new();
+    let mut todo: Vec<usize> = Vec::new();
+    let mut cycles: BTreeSet<Vec<String>> = BTreeSet::new();
+
+    for list in graphs {
+        touched.clear();
+        for &(u, v, rel) in list {
+            let (u, v) = (u as usize, v as usize);
+            if adjacency[u].is_empty() {
+                touched.push(u);
+            }
+            adjacency[u].push((v, rel));
+        }
+        let mut counter = 0usize;
+        for &start in &touched {
+            if index[start] != usize::MAX {
+                continue;
+            }
+            work.push((start, 0));
+            while let Some((node, child)) = work.pop() {
+                if child == 0 {
+                    index[node] = counter;
+                    low[node] = counter;
+                    counter += 1;
+                    stack.push(node);
+                    on_stack[node] = true;
+                }
+                if let Some(&(next, _)) = adjacency[node].get(child) {
+                    work.push((node, child + 1));
+                    if index[next] == usize::MAX {
+                        work.push((next, 0));
+                    } else if on_stack[next] {
+                        low[node] = low[node].min(index[next]);
+                    }
+                } else {
+                    if low[node] == index[node] {
+                        component.clear();
+                        while let Some(top) = stack.pop() {
+                            on_stack[top] = false;
+                            component.push(top);
+                            if top == node {
+                                break;
+                            }
+                        }
+                        if component.len() > 1 {
+                            comp_gen = comp_gen.wrapping_add(1);
+                            if has_cycle_through_two_relations(
+                                &adjacency,
+                                &component,
+                                &mut in_comp,
+                                comp_gen,
+                                &mut seen,
+                                &mut seen_gen,
+                                &mut todo,
+                            ) {
+                                let mut owned: Vec<String> = component.iter().map(|&i| name(i)).collect();
+                                sort::ord(&mut owned);
+                                cycles.insert(owned);
+                            }
+                        }
+                    }
+                    if let Some(&(parent, _)) = work.last() {
+                        low[parent] = low[parent].min(low[node]);
+                    }
+                }
+            }
+        }
+        for &u in &touched {
+            adjacency[u].clear();
+        }
+        index.fill(usize::MAX);
     }
     cycles.into_iter().collect()
 }
 
-/// The strongly connected components of `edges` with more than one member, each sorted. One
-/// iterative Tarjan pass per graph: the closures run on send and switch paths (SPEC §9), so the
-/// walk must not be quadratic in the account's size.
+/// The strongly connected components of `edges` with more than one member, each sorted.
+#[cfg(test)]
 fn strongly_connected(edges: &[Edge]) -> Vec<Vec<String>> {
-    let mut adjacency: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut nodes: BTreeSet<&str> = BTreeSet::new();
-    for e in edges {
-        adjacency.entry(e.from.as_str()).or_default().push(e.to.as_str());
-        nodes.insert(e.from.as_str());
-        nodes.insert(e.to.as_str());
-    }
-    let mut index: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut low: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut on_stack: BTreeSet<&str> = BTreeSet::new();
-    let mut stack: Vec<&str> = Vec::new();
-    let mut counter = 0usize;
-    let mut out: Vec<Vec<String>> = Vec::new();
-    for start in nodes {
-        if index.contains_key(start) {
-            continue;
-        }
-        let mut work: Vec<(&str, usize)> = vec![(start, 0)];
-        while let Some((node, child)) = work.pop() {
-            if child == 0 {
-                index.insert(node, counter);
-                low.insert(node, counter);
-                counter += 1;
-                stack.push(node);
-                on_stack.insert(node);
-            }
-            let children = adjacency.get(node).map(Vec::as_slice).unwrap_or(&[]);
-            if let Some(next) = children.get(child) {
-                work.push((node, child + 1));
-                if !index.contains_key(next) {
-                    work.push((next, 0));
-                } else if on_stack.contains(next) {
-                    let low_node = low[node].min(index[next]);
-                    low.insert(node, low_node);
-                }
-            } else {
-                if low[node] == index[node] {
-                    let mut component = Vec::new();
-                    while let Some(top) = stack.pop() {
-                        on_stack.remove(top);
-                        component.push(top.to_string());
-                        if top == node {
-                            break;
-                        }
-                    }
-                    if component.len() > 1 {
-                        let set: BTreeSet<String> = sort::set(component.iter().cloned());
-                        if has_cycle_through_two_relations(edges, &set) {
-                            sort::ord(&mut component);
-                            out.push(component);
-                        }
-                    }
-                }
-                if let Some((parent, _)) = work.last() {
-                    let low_parent = low[parent].min(low[node]);
-                    low.insert(parent, low_parent);
-                }
-            }
-        }
-    }
-    out
+    closed_cycles(&BTreeMap::from([(Effect::See, edges.to_vec())]), &BTreeMap::new())
 }
 
 /// §1.6's closed cycle: a directed cycle inside the component that does not go out and back along
@@ -295,33 +505,58 @@ fn strongly_connected(edges: &[Edge]) -> Vec<Vec<String>> {
 /// (one relation, many edges) from starving a real cycle elsewhere in the same component, and the
 /// answer is narrower than "any simple cycle": a cycle that alternates R, R', R, R' around four or
 /// more nodes is missed, which only under-reports the Advanced note and never changes an answer.
-fn has_cycle_through_two_relations(edges: &[Edge], component: &BTreeSet<String>) -> bool {
-    let inside: Vec<&Edge> =
-        edges.iter().filter(|e| component.contains(&e.from) && component.contains(&e.to)).collect();
-    if inside.len() < 2 {
+fn has_cycle_through_two_relations(
+    adjacency: &[Vec<(usize, u32)>],
+    component: &[usize],
+    in_comp: &mut [u32],
+    stamp: u32,
+    seen: &mut [u32],
+    seen_stamp: &mut u32,
+    todo: &mut Vec<usize>,
+) -> bool {
+    for &u in component {
+        in_comp[u] = stamp;
+    }
+    let mut first_rel: Option<u32> = None;
+    let mut multi_rel = false;
+    let mut inside_count = 0usize;
+    for &u in component {
+        for &(v, rel) in &adjacency[u] {
+            if in_comp[v] == stamp {
+                inside_count += 1;
+                match first_rel {
+                    None => first_rel = Some(rel),
+                    Some(r) if r != rel => multi_rel = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !multi_rel || inside_count < 2 {
         return false;
     }
-    let mut out: BTreeMap<&str, Vec<&Edge>> = BTreeMap::new();
-    for e in &inside {
-        out.entry(e.from.as_str()).or_default().push(e);
-    }
-    for start in &inside {
-        if start.from == start.to {
-            continue;
-        }
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        seen.insert(start.to.as_str());
-        let mut todo: Vec<&str> = vec![start.to.as_str()];
-        while let Some(node) = todo.pop() {
-            if node == start.from.as_str() {
-                return true;
+    for &u in component {
+        for &(v, start_rel) in &adjacency[u] {
+            if in_comp[v] != stamp || u == v {
+                continue;
             }
-            for e in out.get(node).map(Vec::as_slice).unwrap_or(&[]) {
-                if e.relation == start.relation {
-                    continue; // the cycle must turn through another relation
+            *seen_stamp = seen_stamp.wrapping_add(1);
+            let s = *seen_stamp;
+            seen[v] = s;
+            todo.clear();
+            todo.push(v);
+            while let Some(node) = todo.pop() {
+                if node == u {
+                    return true;
                 }
-                if seen.insert(e.to.as_str()) {
-                    todo.push(e.to.as_str());
+                for &(next, rel) in &adjacency[node] {
+                    if in_comp[next] != stamp || rel == start_rel {
+                        continue; // the cycle must turn through another relation
+                    }
+                    if seen[next] != s {
+                        seen[next] = s;
+                        todo.push(next);
+                    }
                 }
             }
         }
@@ -381,13 +616,8 @@ pub enum Walk {
 /// type is not transitive. Reasons carry the shortest chain, read from the member to the seed
 /// (`Against`) or from the seed to the member (`With`). Step 4 leaves one edge per (effect, from,
 /// to), so ties break by member id, the order edges are stored in.
-pub fn reach(seeds: &Pool, effect: Effect, edges: &[Edge], walk: Walk) -> Pool {
-    let mut out: Pool = seeds.to_vec();
-    if out.is_empty() || edges.is_empty() {
-        return out;
-    }
-    // The member we arrive from → the edges that reach it, in discovery order.
-    let mut next: BTreeMap<&str, Vec<&Edge>> = BTreeMap::new();
+fn index_edges<'a>(edges: &'a [Edge], walk: Walk) -> BTreeMap<&'a str, Vec<&'a Edge>> {
+    let mut next: BTreeMap<&'a str, Vec<&'a Edge>> = BTreeMap::new();
     for e in edges {
         let key = match walk {
             Walk::Against => e.to.as_str(),
@@ -395,31 +625,90 @@ pub fn reach(seeds: &Pool, effect: Effect, edges: &[Edge], walk: Walk) -> Pool {
         };
         next.entry(key).or_default().push(e);
     }
-    let mut in_pool: BTreeSet<String> = sort::set(out.iter().map(|e| e.member.clone()));
+    next
+}
+
+/// Zero-allocation slice lookup on `edges` sorted by `to` (`Counted.edges` / `present_edges`).
+fn edges_to<'a>(edges: &'a [Edge], node: &str) -> &'a [Edge] {
+    let start = edges.partition_point(|e| e.to.as_str() < node);
+    let rest = &edges[start..];
+    let len = rest.partition_point(|e| e.to.as_str() == node);
+    &rest[..len]
+}
+
+fn reach_against_sorted(seeds: &Pool, effect: Effect, edges: &[Edge]) -> Pool {
+    let mut out: Pool = seeds.to_vec();
+    let mut in_pool: BTreeSet<&str> = seeds.iter().map(|e| e.member.as_str()).collect();
+    let mut seen: BTreeSet<(&str, bool)> = seeds.iter().map(|e| (e.member.as_str(), false)).collect();
+    let mut queue: std::collections::VecDeque<(&str, bool, Vec<Reason>)> =
+        seeds.iter().map(|e| (e.member.as_str(), false, e.why.clone())).collect();
+    while let Some((node, used, why)) = queue.pop_front() {
+        for e in edges_to(edges, node) {
+            if used && !e.transitive {
+                continue;
+            }
+            let reached = used || !e.transitive;
+            let member = e.from.as_str();
+            if !seen.insert((member, reached)) {
+                continue;
+            }
+            let reason = Reason::Edge {
+                relation: e.relation.to_string(),
+                reltype: e.reltype.to_string(),
+                effect,
+                from: e.from.to_string(),
+                to: e.to.to_string(),
+            };
+            let mut chain = Vec::with_capacity(why.len() + 1);
+            chain.push(reason);
+            chain.extend(why.iter().cloned());
+            if in_pool.insert(member) {
+                out.push(Entry { member: member.to_string(), layers: Vec::new(), primary: false, why: chain.clone() });
+            }
+            queue.push_back((member, reached, chain));
+        }
+    }
+    out
+}
+
+pub fn reach(seeds: &Pool, effect: Effect, edges: &[Edge], walk: Walk) -> Pool {
+    if seeds.is_empty() || edges.is_empty() {
+        return seeds.to_vec();
+    }
+    if matches!(walk, Walk::Against) && edges.windows(2).all(|w| w[0].to <= w[1].to) {
+        return reach_against_sorted(seeds, effect, edges);
+    }
+    let next = index_edges(edges, walk);
+    reach_indexed(seeds, effect, &next, walk)
+}
+
+fn reach_indexed(seeds: &Pool, effect: Effect, next: &BTreeMap<&str, Vec<&Edge>>, walk: Walk) -> Pool {
+    let mut out: Pool = seeds.to_vec();
+    let mut in_pool: BTreeSet<&str> = seeds.iter().map(|e| e.member.as_str()).collect();
     // A member can be reached without and with its one non-transitive edge; both states must be
     // walked, because only the second can go no further.
-    let mut seen: BTreeSet<(String, bool)> = sort::set(seeds.iter().map(|e| (e.member.clone(), false)));
-    let mut queue: std::collections::VecDeque<(String, bool, Vec<Reason>)> =
-        seeds.iter().map(|e| (e.member.clone(), false, e.why.clone())).collect();
+    let mut seen: BTreeSet<(&str, bool)> = seeds.iter().map(|e| (e.member.as_str(), false)).collect();
+    let mut queue: std::collections::VecDeque<(&str, bool, Vec<Reason>)> =
+        seeds.iter().map(|e| (e.member.as_str(), false, e.why.clone())).collect();
     while let Some((node, used, why)) = queue.pop_front() {
-        for e in next.get(node.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
+        for e in next.get(node).map(Vec::as_slice).unwrap_or(&[]) {
             if used && !e.transitive {
                 continue; // the one non-transitive edge is spent
             }
             let reached = used || !e.transitive;
             let member = match walk {
-                Walk::Against => &e.from,
-                Walk::With => &e.to,
+                Walk::Against => e.from.as_str(),
+                Walk::With => e.to.as_str(),
             };
-            if !seen.insert((member.clone(), reached)) {
+            if !seen.insert((member, reached)) {
                 continue;
             }
             let reason = Reason::Edge {
-                relation: e.relation.clone(),
-                reltype: e.reltype.clone(),
+                relation: e.relation.to_string(),
+                reltype: e.reltype.to_string(),
                 effect,
-                from: e.from.clone(),
-                to: e.to.clone(),
+                from: e.from.to_string(),
+                to: e.to.to_string(),
             };
             let mut chain = Vec::with_capacity(why.len() + 1);
             match walk {
@@ -432,11 +721,11 @@ pub fn reach(seeds: &Pool, effect: Effect, edges: &[Edge], walk: Walk) -> Pool {
                     chain.push(reason);
                 }
             }
-            if in_pool.insert(member.clone()) {
+            if in_pool.insert(member) {
                 // §1.4: an inferred entry is never primary and has no layer of its own.
-                out.push(Entry { member: member.clone(), layers: Vec::new(), primary: false, why: chain.clone() });
+                out.push(Entry { member: member.to_string(), layers: Vec::new(), primary: false, why: chain.clone() });
             }
-            queue.push_back((member.clone(), reached, chain));
+            queue.push_back((member, reached, chain));
         }
     }
     out
@@ -445,24 +734,28 @@ pub fn reach(seeds: &Pool, effect: Effect, edges: &[Edge], walk: Walk) -> Pool {
 // ─── §5.3 steps 1–4: rows to edges ───────────────────────────────────────────
 
 /// One row, after the containment bridge, in the shape steps 2–4 need.
-struct Row {
-    id: String,
-    type_id: String,
-    ends: Vec<End>,
-    effects: Effects,
+struct Row<'a> {
+    id: std::borrow::Cow<'a, str>,
+    type_id: std::borrow::Cow<'a, str>,
+    ends: std::borrow::Cow<'a, [End]>,
+    effects: std::borrow::Cow<'a, Effects>,
     priority: i32,
     exclusive: Exclusive,
     symmetric: bool,
     directional: bool,
     transitive: bool,
-    /// Exclusivity visit order (§5.3 step 2): (pending, seq, creation clock, row id).
-    order: (bool, u64, Hlc, String),
+    /// Exclusivity visit order prefix (§5.3 step 2): (pending, seq, creation clock); ties by `id`.
+    order: (bool, u64, Hlc),
 }
 
 /// §5.3 step 2's visit order: accepted rows by (first accepted creation seq, row id), pending rows
 /// last by (creation HLC, row id). An accepted row's clock does not take part, and a pending one
 /// has no seq.
-impl Row {
+impl Row<'_> {
+    fn cmp_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.order.cmp(&other.order).then_with(|| self.id.as_ref().cmp(other.id.as_ref()))
+    }
+
     /// The unexpanded endpoint keys this row claims and is tested on (§5.3 step 2): the ends of
     /// the roles its type's `exclusive` names (every end for `true`, one role's for `"from"` or
     /// `"to"`, D-521), member ends read through lineage.
@@ -480,14 +773,15 @@ impl Row {
     }
 }
 
-fn row_order(r: &Relation) -> (bool, u64, Hlc, String) {
+fn row_order(r: &Relation) -> (bool, u64, Hlc) {
     match r.created_seq {
-        Some(seq) => (false, seq, Hlc::default(), r.id.clone()),
-        None => (true, 0, r.created_hlc.unwrap_or_default(), r.id.clone()),
+        Some(seq) => (false, seq, Hlc::default()),
+        None => (true, 0, r.created_hlc.unwrap_or_default()),
     }
 }
 
 /// The resolved edge graphs of one account at one time.
+#[derive(Clone)]
 struct Graph {
     /// One edge per (effect, from, to) after priority (§5.3 step 4).
     effects: BTreeMap<Effect, Vec<Edge>>,
@@ -496,9 +790,11 @@ struct Graph {
 
     /// Member → its `inseparable` class (§5.3 step 5).
     inseparable: BTreeMap<String, BTreeSet<String>>,
+    /// [`closed_cycles`] of `effects` and `present`.
+    closed: Vec<Vec<String>>,
 }
 
-#[derive(Default, serde::Serialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, serde::Serialize, Debug, PartialEq, Eq)]
 pub struct DualGroup {
     pub rows: Vec<String>,
     pub members: Vec<String>,
@@ -513,7 +809,10 @@ pub struct Hidden {
 
 type Resolved<'a> = [(&'a str, &'a [Presence])];
 pub(super) fn shown(cfg: &Config, fronts: &Resolved, at: i64) -> Hidden {
-    display(cfg, fronts, at, &eligible::<false>(cfg, at).0)
+    let rules = display_rules(cfg, at, &eligible::<false>(cfg, at).0);
+    let mut hidden = display_apply(cfg, fronts, at, &rules);
+    hidden.groups = rules.into_iter().filter(|r| r.dual).map(|r| r.group).collect();
+    hidden
 }
 
 /// One effective entry, retaining the id the front card actually displays.
@@ -528,52 +827,73 @@ fn present<'a>(cfg: &Config, entries: &'a [Presence], at: i64) -> Vec<Present<'a
         .iter()
         .filter(|e| e.subject_type == SubjectType::Member)
         .map(|e| {
-            let mut current = lineage::resolve(&cfg.lineage, &e.subject_id, 0, at, Reading::Current).ids;
+            let mut current = if cfg.lineage.remaps.is_empty() {
+                vec![e.subject_id.clone()]
+            } else {
+                lineage::resolve(&cfg.lineage, &e.subject_id, 0, at, Reading::Current).ids
+            };
             current.retain(|id| cfg.members.get(id).is_some_and(|m| m.active()));
             Present { stored: &e.subject_id, primary: e.is_primary, current }
         })
         .collect()
 }
 
-struct DisplayRule<'a> {
-    row: &'a Row,
+/// One `one_shown` row's (or merged Dual component's) rule: config-derived, so [`GraphCache`]
+/// keeps it, and applied to the fronts by [`display_apply`].
+#[derive(Clone)]
+struct DisplayRule {
     dual: bool,
-    effect: &'a super::OneShown,
+    effect: super::OneShown,
     group: DualGroup,
     siblings: Vec<Vec<String>>,
 }
 
-/// Φ₃. Fold each connected Dual component once. A second walk in priority
+/// Φ₃'s rules. Fold each connected Dual component once. A second walk in priority
 /// order keeps end order stable even when the connecting row comes last.
-fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row]) -> Hidden {
-    use super::{OneShown, ShowScope};
+fn display_rules(cfg: &Config, at: i64, rows: &[Row<'_>]) -> Vec<DisplayRule> {
     let dual = super::stable_id(&cfg.account_id, "reltype:dual");
+    let no_remaps = cfg.lineage.remaps.is_empty();
     let mut rules = Vec::new();
     for row in rows {
         let Some(effect) = &row.effects.one_shown else { continue };
-        let is_dual = row.type_id.as_str() == dual;
-        let mut group = DualGroup { rows: vec![row.id.clone()], members: Vec::new() };
+        let is_dual = row.type_id.as_ref() == dual;
+        let mut group = DualGroup { rows: vec![row.id.to_string()], members: Vec::new() };
         let mut siblings = Vec::new();
-        for (_, mut end) in expand_ends(cfg, row, at) {
-            end.retain(|id| cfg.members.get(id).is_some_and(|m| m.active()));
-            for id in &end {
-                if !group.members.contains(id) {
-                    group.members.push(id.clone())
+        if no_remaps && row.ends.iter().all(|e| e.kind == EndKind::Member) {
+            for raw_end in row.ends.iter() {
+                if cfg.members.get(&raw_end.id).is_some_and(|m| m.active()) && !group.members.contains(&raw_end.id) {
+                    group.members.push(raw_end.id.clone());
                 }
             }
-            if is_dual && end.len() > 1 {
-                siblings.push(end)
+        } else {
+            let expanded = expand_ends(cfg, row, at);
+            // The same §5.3 rule as `edges`: the row is inactive for display too, so it hides,
+            // groups and vetoes nothing; its exclusivity claims stay (R2a1 r2, Astra M1).
+            if inactive_after_expansion(&expanded) {
+                continue;
+            }
+            for (raw_end, (_, mut end)) in row.ends.iter().zip(expanded) {
+                end.retain(|id| cfg.members.get(id).is_some_and(|m| m.active()));
+                for id in &end {
+                    if !group.members.contains(id) {
+                        group.members.push(id.clone())
+                    }
+                }
+                // D-532 / D-538: co-heirs from one expanded member end never suppress each other,
+                // for every one_shown type; distinct members from a group end still compete normally.
+                if raw_end.kind == EndKind::Member && end.len() > 1 {
+                    siblings.push(end)
+                }
             }
         }
         if group.members.len() > 1 {
-            rules.push(DisplayRule { row, dual: is_dual, effect, group, siblings })
+            rules.push((row, DisplayRule { dual: is_dual, effect: effect.clone(), group, siblings }))
         }
     }
-    sort::by(&mut rules, |a, b| {
-        let a = a.row;
-        let b = b.row;
+    sort::by(&mut rules, |(a, _), (b, _)| {
         b.priority.cmp(&a.priority).then_with(|| a.type_id.cmp(&b.type_id)).then_with(|| a.id.cmp(&b.id))
     });
+    let mut rules: Vec<DisplayRule> = rules.into_iter().map(|(_, rule)| rule).collect();
     // Union by the first (highest-priority) row, with path compression.
     // A late bridge joins both earlier groups without scanning every row pair.
     fn root(parents: &mut [usize], mut index: usize) -> usize {
@@ -611,22 +931,50 @@ fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row]) -> Hidden {
         }
     }
     rules.retain(|r| !r.group.members.is_empty());
+    rules
+}
+
+/// Φ₃ over the fronts: what `rules` hide in each front and in Body's lists. `groups` is left
+/// empty ([`shown`] fills it from the rules).
+fn display_apply(cfg: &Config, fronts: &Resolved, at: i64, rules: &[DisplayRule]) -> Hidden {
+    use super::{OneShown, ShowScope};
     let suppress = |scope: ShowScope, entries: &[Present]| {
+        if scope == ShowScope::Fronts && entries.len() < 2 {
+            return BTreeSet::new();
+        }
         let mut hidden = BTreeSet::new();
         let mut claimed = BTreeSet::new();
-        let rank = |id: &String| {
-            entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.current.contains(id))
-                .map(|(i, e)| (!e.primary, i))
-                .min()
-                .unwrap_or((true, usize::MAX))
-        };
-        for r in &rules {
-            let on = matches!(r.effect,OneShown::In(scopes) if scopes.contains(&scope));
-            let mut candidates: Vec<_> =
-                r.group.members.iter().filter(|id| scope == ShowScope::Lists || rank(id).1 != usize::MAX).collect();
+        let mut ranks: BTreeMap<&str, (bool, usize)> = BTreeMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            let r = (!e.primary, i);
+            for id in &e.current {
+                ranks.entry(id.as_str()).and_modify(|cur| *cur = (*cur).min(r)).or_insert(r);
+            }
+        }
+        if scope == ShowScope::Fronts && ranks.len() < 2 {
+            return BTreeSet::new();
+        }
+        let rank = |id: &String| ranks.get(id.as_str()).copied().unwrap_or((true, usize::MAX));
+        let mut candidates: Vec<&String> = Vec::new();
+        for r in rules {
+            let on = matches!(&r.effect, OneShown::In(scopes) if scopes.contains(&scope));
+            if scope == ShowScope::Lists && r.group.members.len() == 2 && r.siblings.is_empty() {
+                let (m0, m1) = (&r.group.members[0], &r.group.members[1]);
+                let (a, b) = if rank(m0) <= rank(m1) { (m0, m1) } else { (m1, m0) };
+                if claimed.insert((a.min(b), a.max(b))) && on && !hidden.contains(a) {
+                    hidden.insert(b.clone());
+                }
+                continue;
+            }
+            candidates.clear();
+            for id in &r.group.members {
+                if scope == ShowScope::Lists || rank(id).1 != usize::MAX {
+                    candidates.push(id);
+                }
+            }
+            if candidates.len() < 2 {
+                continue;
+            }
             sort::by_key(&mut candidates, |id| rank(id));
             for (i, &a) in candidates.iter().enumerate() {
                 for &b in &candidates[i + 1..] {
@@ -660,70 +1008,167 @@ fn display(cfg: &Config, fronts: &Resolved, at: i64, rows: &[Row]) -> Hidden {
         }
     }
     out.hidden_lists = suppress(ShowScope::Lists, &body);
-    out.groups = rules.into_iter().filter(|r| r.dual).map(|r| r.group).collect();
     out
 }
 
-/// §5.3 steps 1–4 for every live row at `at`.
-fn eligible<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> (Vec<Row>, Vec<String>) {
+/// §5.3 steps 1–2 for every live row at `at`: reciprocal units on unexpanded keys are formed
+/// and validated before greedy exclusivity runs.
+fn eligible<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64) -> (Vec<Row<'a>>, Vec<String>) {
     let rows = live_rows::<FULL_GRAPH>(cfg, at);
-    let (rows, aside) = exclusivity(cfg, at, rows);
-    let reciprocal = reciprocal_kept(cfg, at, &rows);
-    (
-        rows.into_iter()
-            .filter(|row| !cfg.types.get(&row.type_id).is_some_and(|t| t.reciprocal) || reciprocal.contains(&row.id))
-            .collect(),
-        aside,
-    )
+    exclusivity(cfg, at, rows)
 }
-fn edges(cfg: &Config, at: i64, rows: &[Row]) -> Graph {
-    let mut claims: Vec<Claim> = Vec::new();
-    let mut present_claims: BTreeMap<String, Vec<Claim>> = BTreeMap::new();
-    let mut inseparable_pairs: Vec<(String, String)> = Vec::new();
-    // §5.3 step 2/3: a `reciprocal` type keeps a pair only when a row gives it both ways. No I1
-    // template is reciprocal, but a row can be written for one, and a one-way row must grant
-    // nothing (it used to grant its forward effects, which widened an audience with `see_messages`).
+struct ExpandedRow {
+    froms: Vec<String>,
+    tos: Vec<String>,
+    peers: Vec<String>,
+}
+
+fn edges(cfg: &Config, at: i64, rows: &[Row<'_>]) -> Graph {
+    // A `false`/`off` claim can only cancel a lower-priority `true` claim for the same effect.
+    // Pre-scanning which effects have at least one `true` row lets us skip dead `false` claims
+    // (such as templates' explicit `"off"` defaults) with zero semantic change.
+    let mut has_true_inseparable = false;
+    let mut has_true_direct = [false; 7];
+    let mut has_true_present = [false; 5];
+    let dir_any_true = |d: &Directed| d.forward == Some(true) || d.back == Some(true);
     for row in rows {
-        // Avoid expanding a display-only row again for a graph it cannot affect.
-        if row.effects.inseparable != Some(true)
-            && row.effects.present.is_none()
-            && DIRECT_EFFECTS.iter().all(|e| row.effects.of(*e).is_none())
-        {
-            continue;
+        if row.effects.inseparable == Some(true) {
+            has_true_inseparable = true;
         }
-        let expanded = expand_ends(cfg, row, at);
-        // §5.3: "Empty expanded ends make the row inactive but do not restart exclusivity
-        // selection." The row grants nothing — no direct effect, no `present` — while the claim it
-        // already made in `exclusivity` above stands, so its endpoints are not handed to the next
-        // row.
-        if expanded.iter().any(|(_, ids)| ids.is_empty()) {
-            continue;
+        for (i, &effect) in DIRECT_EFFECTS.iter().enumerate() {
+            if !has_true_direct[i] && row.effects.of(effect).is_some_and(dir_any_true) {
+                has_true_direct[i] = true;
+            }
         }
-        let (froms, tos, peers) = roles(row, &expanded);
-        // (x, y, direction) where Some(true) reads `forward`, Some(false) `back`, None a peer end.
-        let mut pairs: Vec<(String, String, Option<bool>)> = Vec::new();
-        if row.directional && !row.symmetric {
-            for x in &froms {
-                for y in &tos {
-                    if x != y {
-                        pairs.push((x.clone(), y.clone(), Some(true)));
-                        pairs.push((y.clone(), x.clone(), Some(false)));
+        if let Some(PresentValue::ByPurpose(by_purpose)) = &row.effects.present {
+            for (i, &purpose) in PURPOSES.iter().enumerate() {
+                if !has_true_present[i] && by_purpose.get(purpose).is_some_and(dir_any_true) {
+                    has_true_present[i] = true;
+                }
+            }
+        }
+    }
+
+    let no_remaps = cfg.lineage.remaps.is_empty();
+    // Expand rows that need group/lineage expansion once so all pairs and claims borrow `&str`.
+    let expanded_rows: Vec<Option<ExpandedRow>> = rows
+        .iter()
+        .map(|row| {
+            if (row.effects.inseparable.is_none() || !has_true_inseparable)
+                && row.effects.present.is_none()
+                && DIRECT_EFFECTS.iter().enumerate().all(|(i, &e)| !has_true_direct[i] || row.effects.of(e).is_none())
+            {
+                return None;
+            }
+            if no_remaps && row.ends.iter().all(|e| e.kind == EndKind::Member) {
+                return None; // Handled directly from `row.ends` with zero allocations.
+            }
+            let expanded = expand_ends(cfg, row, at);
+            if inactive_after_expansion(&expanded) {
+                return None;
+            }
+            let (froms, tos, peers) = roles(row, &expanded);
+            Some(ExpandedRow { froms, tos, peers })
+        })
+        .collect();
+
+    // Members by index in string order, so claims sort on integers (R2a1 r2 perf).
+    let names = Names::of(cfg);
+    let rank = winner_rank(rows);
+    let mut direct_claims: [Vec<Claim>; 7] = Default::default();
+    let mut present_claims: [Vec<Claim>; 5] = Default::default();
+    let mut inseparable_claims: Vec<Claim> = Vec::new();
+    // Every pair every row gives, in one arena that claims point into.
+    let mut pairs: Vec<Pair<'_>> = Vec::new();
+    let mut direct_froms: Vec<&str> = Vec::new();
+    let mut direct_tos: Vec<&str> = Vec::new();
+    let mut direct_peers: Vec<&str> = Vec::new();
+    let mut ix: Vec<u32> = Vec::new();
+    let mut iy: Vec<u32> = Vec::new();
+
+    for (ri, (row, expanded)) in rows.iter().zip(&expanded_rows).enumerate() {
+        let ri = ri as u32;
+        let first = pairs.len();
+        if let Some(ExpandedRow { froms, tos, peers }) = expanded {
+            if row.directional && !row.symmetric {
+                names.indices(froms.iter().map(String::as_str), &mut ix);
+                names.indices(tos.iter().map(String::as_str), &mut iy);
+                for (x, &xi) in froms.iter().zip(&ix) {
+                    for (y, &yi) in tos.iter().zip(&iy) {
+                        if x != y {
+                            pairs.push(Pair { x, y, xi, yi, forward: Some(true) });
+                            pairs.push(Pair { x: y, y: x, xi: yi, yi: xi, forward: Some(false) });
+                        }
+                    }
+                }
+            } else {
+                names.indices(peers.iter().map(String::as_str), &mut ix);
+                for (x, &xi) in peers.iter().zip(&ix) {
+                    for (y, &yi) in peers.iter().zip(&ix) {
+                        if x != y {
+                            pairs.push(Pair { x, y, xi, yi, forward: None });
+                        }
+                    }
+                }
+            }
+        } else if no_remaps && row.ends.iter().all(|e| e.kind == EndKind::Member) {
+            if (row.effects.inseparable.is_none() || !has_true_inseparable)
+                && row.effects.present.is_none()
+                && DIRECT_EFFECTS.iter().enumerate().all(|(i, &e)| !has_true_direct[i] || row.effects.of(e).is_none())
+            {
+                continue;
+            }
+            let all_peers = row.symmetric || !row.directional;
+            direct_froms.clear();
+            direct_tos.clear();
+            direct_peers.clear();
+            for end in row.ends.iter() {
+                let bucket = if all_peers {
+                    &mut direct_peers
+                } else {
+                    match end.role {
+                        EndRole::From => &mut direct_froms,
+                        EndRole::To => &mut direct_tos,
+                        EndRole::Peer => &mut direct_peers,
+                    }
+                };
+                if !bucket.contains(&end.id.as_str()) {
+                    bucket.push(end.id.as_str());
+                }
+            }
+            if row.directional && !row.symmetric {
+                names.indices(direct_froms.iter().copied(), &mut ix);
+                names.indices(direct_tos.iter().copied(), &mut iy);
+                for (&x, &xi) in direct_froms.iter().zip(&ix) {
+                    for (&y, &yi) in direct_tos.iter().zip(&iy) {
+                        if x != y {
+                            pairs.push(Pair { x, y, xi, yi, forward: Some(true) });
+                            pairs.push(Pair { x: y, y: x, xi: yi, yi: xi, forward: Some(false) });
+                        }
+                    }
+                }
+            } else {
+                names.indices(direct_peers.iter().copied(), &mut ix);
+                for (&x, &xi) in direct_peers.iter().zip(&ix) {
+                    for (&y, &yi) in direct_peers.iter().zip(&ix) {
+                        if x != y {
+                            pairs.push(Pair { x, y, xi, yi, forward: None });
+                        }
                     }
                 }
             }
         } else {
-            // §5.1: every effect applies both ways for a symmetric or non-directional type.
-            for x in &peers {
-                for y in &peers {
-                    if x != y {
-                        pairs.push((x.clone(), y.clone(), None));
-                    }
-                }
-            }
+            continue;
         }
-        if row.effects.inseparable == Some(true) {
-            for (x, y, _) in &pairs {
-                inseparable_pairs.push((x.clone(), y.clone()));
+        // §5.3 step 5: `inseparable` resolves unordered pairs by step 4's priority before taking
+        // connected components, so higher-priority `false` overrides lower-priority `true`.
+        let (mine, rr) = (first..pairs.len(), rank[ri as usize]);
+        let at = |pi: usize| (pi as u32, &pairs[pi]);
+        if has_true_inseparable && let Some(val) = row.effects.inseparable {
+            for (pi, p) in mine.clone().map(at) {
+                if p.x < p.y {
+                    claim(&mut inseparable_claims, ri, rr, pi, p, Some(val));
+                }
             }
         }
         let read = |value: &Directed, forward: Option<bool>| match forward {
@@ -731,112 +1176,230 @@ fn edges(cfg: &Config, at: i64, rows: &[Row]) -> Graph {
             Some(false) => value.back,
             None => value.forward.or(value.back),
         };
-        for effect in DIRECT_EFFECTS {
+        for (i, &effect) in DIRECT_EFFECTS.iter().enumerate() {
+            if !has_true_direct[i] {
+                continue;
+            }
             let Some(value) = row.effects.of(effect) else { continue };
-            for (x, y, forward) in &pairs {
-                let value = read(value, *forward);
-                claim(&mut claims, row, effect, x, y, value);
+            let list = &mut direct_claims[i];
+            for (pi, p) in mine.clone().map(at) {
+                claim(list, ri, rr, pi, p, read(value, p.forward));
             }
         }
         match &row.effects.present {
             None => {}
             Some(PresentValue::Off) => {
                 // `off` sets every purpose off, not only the ones named.
-                for purpose in PURPOSES {
-                    let list = present_claims.entry(purpose.to_string()).or_default();
-                    for (x, y, _) in &pairs {
-                        claim(list, row, Effect::Present, x, y, Some(false));
+                for (i, _) in PURPOSES.iter().enumerate() {
+                    if !has_true_present[i] {
+                        continue;
+                    }
+                    let list = &mut present_claims[i];
+                    for (pi, p) in mine.clone().map(at) {
+                        claim(list, ri, rr, pi, p, Some(false));
                     }
                 }
             }
             Some(PresentValue::ByPurpose(by_purpose)) => {
-                for (purpose, value) in by_purpose {
-                    let list = present_claims.entry(purpose.clone()).or_default();
-                    for (x, y, forward) in &pairs {
-                        let value = read(value, *forward);
-                        claim(list, row, Effect::Present, x, y, value);
+                for (i, &purpose) in PURPOSES.iter().enumerate() {
+                    if !has_true_present[i] {
+                        continue;
+                    }
+                    let Some(value) = by_purpose.get(purpose) else { continue };
+                    let list = &mut present_claims[i];
+                    for (pi, p) in mine.clone().map(at) {
+                        claim(list, ri, rr, pi, p, read(value, p.forward));
                     }
                 }
             }
         }
     }
-    let effects = resolve_claims(&claims);
-    let mut present = BTreeMap::new();
-    for (purpose, claims) in present_claims {
-        let resolved = resolve_claims(&claims);
-        if let Some(list) = resolved.get(&Effect::Present).filter(|list| !list.is_empty()) {
-            present.insert(purpose, list.clone());
+    let by_index = !names.missed.get();
+    let mut ids = EdgeIds::new(names.sorted.len(), rows.len());
+    // With every endpoint a member, each resolved graph is also kept as `(from, to, relation)`
+    // indices for the closed-cycle check, a relation as the first row with its id.
+    let relation = same_id_rows(rows);
+    let mut triples: Vec<Vec<(u32, u32, u32)>> = Vec::new();
+    let mut resolve = |claims: Vec<Claim>| {
+        let list = resolve_effect_claims(claims, &pairs, rows, by_index, &mut ids);
+        if by_index && !list.is_empty() {
+            triples.push(list.iter().map(|&(xi, yi, ri, _)| (xi, yi, relation[ri as usize])).collect());
+        }
+        list.into_iter().map(|(_, _, _, edge)| edge).collect::<Vec<Edge>>()
+    };
+    let mut effects = BTreeMap::new();
+    for (i, claims) in direct_claims.into_iter().enumerate() {
+        let list = resolve(claims);
+        if !list.is_empty() {
+            effects.insert(DIRECT_EFFECTS[i], list);
         }
     }
-    Graph { effects, present, inseparable: inseparable_classes(&inseparable_pairs) }
+    let mut present = BTreeMap::new();
+    for (i, claims) in present_claims.into_iter().enumerate() {
+        let list = resolve(claims);
+        if !list.is_empty() {
+            present.insert(PURPOSES[i].to_string(), list);
+        }
+    }
+    let closed = if by_index {
+        cycles_of(names.sorted.len(), &triples, |i| names.sorted[i].to_string())
+    } else {
+        closed_cycles(&effects, &present)
+    };
+    let inseparable = resolve_inseparable_classes(inseparable_claims, &pairs);
+    Graph { effects, present, inseparable, closed }
 }
 
-/// §5.3 step 2/3's reciprocity: the ids of the reciprocal rows that are part of a complete unit.
-/// Rows are grouped by their type and unexpanded endpoint keys; a directional row is kept only when
-/// every ordered pair it gives is given reversed by another row of the same unit. A symmetric
-/// (`peer`) row contains both directions itself and is always kept. A one-way row claims nothing.
-fn reciprocal_kept(cfg: &Config, at: i64, rows: &[Row]) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    // Keep the two sides of each row sorted. Testing the reverse direction
-    // needs two lookups, without materializing every pair of a large group.
-    let mut units = Vec::new();
-    for row in rows.iter().filter(|r| cfg.types.get(&r.type_id).is_some_and(|t| t.reciprocal)) {
-        let mut keys = end_keys(cfg, &row.ends, at);
-        sort::ord(&mut keys);
-        let (mut from, mut to, mut peers) = roles(row, &expand_ends(cfg, row, at));
-        sort::ord(&mut from);
-        sort::ord(&mut to);
-        sort::ord(&mut peers);
-        units.push(((&row.type_id, keys), row, from, to, peers));
-    }
-    sort::by(&mut units, |a, b| a.0.cmp(&b.0));
-    for unit in units.chunk_by(|a, b| a.0 == b.0) {
-        for (_, row, from, to, peers) in unit {
-            let (xs, ys) = if row.directional && !row.symmetric { (from, to) } else { (peers, peers) };
-            if row.symmetric
-                || xs.iter().all(|x| {
-                    ys.iter().all(|y| {
-                        x == y
-                            || unit.iter().any(|(_, other, from, to, peers)| {
-                                let (a, b) =
-                                    if other.directional && !other.symmetric { (from, to) } else { (peers, peers) };
-                                other.id != row.id && a.binary_search(y).is_ok() && b.binary_search(x).is_ok()
-                            })
-                    })
-                })
-            {
-                out.insert(row.id.clone());
-            }
-        }
-    }
+type UnexpandedKey = (EndKind, String);
+
+/// Sorted, deduplicated unexpanded endpoint key set for a row (§5.3 step 2): groups rows naming
+/// the same endpoint set into one reciprocal unit without expanding group/state contents.
+fn unexpanded_unit_key(cfg: &Config, row: &Row<'_>, at: i64) -> Vec<UnexpandedKey> {
+    let mut out: Vec<UnexpandedKey> =
+        end_keys(cfg, &row.ends, at).into_iter().flat_map(|(k, ids)| ids.into_iter().map(move |id| (k, id))).collect();
+    sort::ord(&mut out);
+    out.dedup();
     out
 }
 
-/// §5.3 step 5: `inseparable` is the undirected closure of the rows that set it, per connected
-/// component. Each member maps to its whole class, itself included.
-fn inseparable_classes(pairs: &[(String, String)]) -> BTreeMap<String, BTreeSet<String>> {
-    let mut parent: BTreeMap<String, String> = BTreeMap::new();
-    fn find(parent: &mut BTreeMap<String, String>, x: &str) -> String {
-        let p = parent.get(x).cloned().unwrap_or_else(|| x.to_string());
-        if p == x {
-            return p;
+/// Unexpanded `(from, to, peers)` key buckets for reciprocity testing on unexpanded keys.
+fn unexpanded_role_keys(
+    cfg: &Config,
+    row: &Row<'_>,
+    at: i64,
+) -> (Vec<UnexpandedKey>, Vec<UnexpandedKey>, Vec<UnexpandedKey>) {
+    let mut froms = Vec::new();
+    let mut tos = Vec::new();
+    let mut peers = Vec::new();
+    let all_peers = row.symmetric || !row.directional;
+    for (end, (kind, ids)) in row.ends.iter().zip(end_keys(cfg, &row.ends, at)) {
+        let bucket = if all_peers {
+            &mut peers
+        } else {
+            match end.role {
+                EndRole::From => &mut froms,
+                EndRole::To => &mut tos,
+                EndRole::Peer => &mut peers,
+            }
+        };
+        for id in ids {
+            bucket.push((kind, id));
         }
-        let root = find(parent, &p);
-        parent.insert(x.to_string(), root.clone());
-        root
     }
-    for (x, y) in pairs {
-        parent.entry(x.clone()).or_insert_with(|| x.clone());
-        parent.entry(y.clone()).or_insert_with(|| y.clone());
-        let (rx, ry) = (find(&mut parent, x), find(&mut parent, y));
+    for bucket in [&mut froms, &mut tos, &mut peers] {
+        sort::ord(bucket);
+        bucket.dedup();
+    }
+    (froms, tos, peers)
+}
+
+struct UnitRow<'a> {
+    row: &'a Row<'a>,
+    from: Vec<UnexpandedKey>,
+    to: Vec<UnexpandedKey>,
+    peers: Vec<UnexpandedKey>,
+}
+
+/// §5.3 step 2: a reciprocal unit has a row in each direction iff every unexpanded pair any row
+/// in the unit gives is given reversed by another row of the same unit (symmetric/peer rows give
+/// both directions themselves). Tested on unexpanded keys before group expansion so group
+/// contents never alter exclusivity claims.
+fn unit_is_reciprocal(cfg: &Config, at: i64, unit: &[Row<'_>]) -> bool {
+    let keyed: Vec<UnitRow<'_>> = unit
+        .iter()
+        .map(|row| {
+            let (from, to, peers) = unexpanded_role_keys(cfg, row, at);
+            UnitRow { row, from, to, peers }
+        })
+        .collect();
+    for item in &keyed {
+        if item.row.symmetric || !item.row.directional {
+            continue;
+        }
+        let mut gave_pair = false;
+        for x in &item.from {
+            for y in &item.to {
+                if x == y {
+                    continue;
+                }
+                gave_pair = true;
+                let reversed = keyed.iter().any(|other| {
+                    if other.row.id == item.row.id {
+                        return false;
+                    }
+                    if other.row.directional && !other.row.symmetric {
+                        other.from.binary_search(y).is_ok() && other.to.binary_search(x).is_ok()
+                    } else {
+                        other.peers.binary_search(y).is_ok() && other.peers.binary_search(x).is_ok()
+                    }
+                });
+                if !reversed {
+                    return false;
+                }
+            }
+        }
+        if !gave_pair {
+            return false;
+        }
+    }
+    !unit.is_empty()
+}
+
+/// §5.3 step 5: resolve `inseparable` unordered pairs by step 4's priority, then compute
+/// undirected connected components via dense integer union-find. Each member maps to its whole
+/// class, itself included.
+fn resolve_inseparable_classes<'a>(mut claims: Vec<Claim>, arena: &[Pair<'a>]) -> BTreeMap<String, BTreeSet<String>> {
+    if claims.is_empty() {
+        return BTreeMap::new();
+    }
+    let xy = |c: &Claim| (arena[c.pi as usize].x, arena[c.pi as usize].y);
+    claims.sort_unstable_by(|a, b| {
+        let ((ax, ay), (bx, by)) = (xy(a), xy(b));
+        (ay, ax).cmp(&(by, bx)).then_with(|| a.rank.cmp(&b.rank))
+    });
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    let mut prev_key: Option<(&str, &str)> = None;
+    for c in &claims {
+        let (x, y) = xy(c);
+        let key = (y, x);
+        if prev_key == Some(key) {
+            continue;
+        }
+        prev_key = Some(key);
+        if c.value {
+            pairs.push((x, y));
+        }
+    }
+    if pairs.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut names: Vec<&str> = Vec::with_capacity(pairs.len() * 2);
+    for &(x, y) in &pairs {
+        names.push(x);
+        names.push(y);
+    }
+    names.sort_unstable();
+    names.dedup();
+    let mut parent: Vec<usize> = (0..names.len()).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for &(x, y) in &pairs {
+        let ix = names.binary_search(&x).unwrap();
+        let iy = names.binary_search(&y).unwrap();
+        let (rx, ry) = (find(&mut parent, ix), find(&mut parent, iy));
         if rx != ry {
-            parent.insert(ry, rx);
+            parent[ry] = rx;
         }
     }
-    let mut classes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for x in parent.keys().cloned().collect::<Vec<_>>() {
-        let root = find(&mut parent, &x);
-        classes.entry(root).or_default().insert(x);
+    let mut classes: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for (i, &name) in names.iter().enumerate() {
+        let root = find(&mut parent, i);
+        classes.entry(root).or_default().insert(name.to_string());
     }
     let mut out = BTreeMap::new();
     for class in classes.into_values() {
@@ -847,83 +1410,183 @@ fn inseparable_classes(pairs: &[(String, String)]) -> BTreeMap<String, BTreeSet<
     out
 }
 
-/// Step 4: for each ordered pair and effect the highest priority whose value is not null
+/// Step 4: for each ordered pair of one effect the highest priority whose value is not null
 /// decides; ties by (type id, row id) ascending. A winning `false` removes what a lower row would
 /// give, and leaves no edge.
-fn resolve_claims(claims: &[Claim]) -> BTreeMap<Effect, Vec<Edge>> {
-    let mut best: BTreeMap<(&str, &str, Effect), &Claim> = BTreeMap::new();
-    for c in claims {
-        let key = (c.x.as_str(), c.y.as_str(), c.effect);
-        match best.get(&key) {
-            Some(old) if !outranks(c, old) => {}
-            _ => {
-                best.insert(key, c);
-            }
-        }
+///
+/// Claims sort by `(to, from)`, then winner first ([`winner_rank`]), which is directly the final
+/// edge order. `by_index`: every endpoint is a member of `Config`, so its [`Names`] index orders
+/// exactly as its id does and the sort runs on integers; otherwise it compares the ids.
+fn resolve_effect_claims<'a>(
+    mut claims: Vec<Claim>,
+    arena: &[Pair<'a>],
+    rows: &'a [Row<'a>],
+    by_index: bool,
+    ids: &mut EdgeIds<'a>,
+) -> Vec<(u32, u32, u32, Edge)> {
+    if claims.is_empty() {
+        return Vec::new();
     }
-    let mut edges: BTreeMap<Effect, Vec<Edge>> = BTreeMap::new();
-    for ((from, to, effect), c) in best {
-        if !c.value {
-            continue;
-        }
-        edges.entry(effect).or_default().push(Edge {
-            from: from.to_string(),
-            to: to.to_string(),
-            relation: c.relation.clone(),
-            reltype: c.type_id.clone(),
-            kind: EdgeKind::Direct,
-            transitive: c.transitive,
+    if by_index {
+        claims.sort_unstable_by_key(|c| (c.key, c.rank));
+    } else {
+        claims.sort_unstable_by(|a, b| {
+            let (pa, pb) = (&arena[a.pi as usize], &arena[b.pi as usize]);
+            (pa.y, pa.x).cmp(&(pb.y, pb.x)).then_with(|| a.rank.cmp(&b.rank))
         });
     }
-    for list in edges.values_mut() {
-        sort::by(list, |a, b| (&a.to, &a.from, &a.relation).cmp(&(&b.to, &b.from, &b.relation)));
+    let mut edges = Vec::with_capacity(claims.len());
+    let mut prev: Option<&Pair<'a>> = None;
+    for c in &claims {
+        let p = &arena[c.pi as usize];
+        let same = prev.is_some_and(|q| if by_index { (q.yi, q.xi) == (p.yi, p.xi) } else { (q.y, q.x) == (p.y, p.x) });
+        prev = Some(p);
+        if same || !c.value {
+            continue;
+        }
+        let row = &rows[c.ri as usize];
+        let (relation, reltype) = ids.row(c.ri, row);
+        let edge = Edge {
+            from: ids.member(p.xi, p.x),
+            to: ids.member(p.yi, p.y),
+            relation,
+            reltype,
+            kind: EdgeKind::Direct,
+            transitive: row.transitive,
+        };
+        edges.push((p.xi, p.yi, c.ri, edge));
     }
     edges
-}
-
-/// §5.3 step 4's tie-break: priority descending, then (type id, row id) ascending.
-fn outranks(a: &Claim, b: &Claim) -> bool {
-    if a.priority != b.priority {
-        return a.priority > b.priority;
-    }
-    if a.type_id != b.type_id {
-        return a.type_id < b.type_id;
-    }
-    a.relation < b.relation
 }
 
 const DIRECT_EFFECTS: [Effect; 7] =
     [Effect::See, Effect::SeeMessages, Effect::Act, Effect::Side, Effect::Shown, Effect::Listed, Effect::Posts];
 
-struct Claim {
-    x: String,
-    y: String,
-    effect: Effect,
-    value: bool,
-    relation: String,
-    type_id: String,
-    priority: i32,
-    transitive: bool,
+/// One ordered pair a row gives, with both members' [`Names`] indices.
+struct Pair<'a> {
+    x: &'a str,
+    y: &'a str,
+    xi: u32,
+    yi: u32,
+    forward: Option<bool>,
 }
 
-fn claim(out: &mut Vec<Claim>, row: &Row, effect: Effect, x: &str, y: &str, value: Option<bool>) {
+/// One row's value for one pair of one effect: `key` orders by `(to, from)` index, `rank` is the
+/// row's [`winner_rank`], `pi` the pair in the arena, `ri` the row's index in `rows`.
+struct Claim {
+    key: u64,
+    rank: u32,
+    pi: u32,
+    ri: u32,
+    value: bool,
+}
+
+fn claim(out: &mut Vec<Claim>, ri: u32, rank: u32, pi: u32, p: &Pair<'_>, value: Option<bool>) {
     if let Some(value) = value {
-        out.push(Claim {
-            x: x.to_string(),
-            y: y.to_string(),
-            effect,
-            value,
-            relation: row.id.clone(),
-            type_id: row.type_id.clone(),
-            priority: row.priority,
-            transitive: row.transitive,
-        });
+        out.push(Claim { key: u64::from(p.yi) << 32 | u64::from(p.xi), rank, pi, ri, value });
+    }
+}
+
+/// For each row, the first row with the same id: the closed-cycle check's relation.
+fn same_id_rows(rows: &[Row<'_>]) -> Vec<u32> {
+    let mut order: Vec<u32> = (0..rows.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| rows[a as usize].id.cmp(&rows[b as usize].id).then(a.cmp(&b)));
+    let mut out = vec![0; rows.len()];
+    let mut first = 0;
+    for (k, &ri) in order.iter().enumerate() {
+        if k == 0 || rows[ri as usize].id != rows[order[k - 1] as usize].id {
+            first = ri;
+        }
+        out[ri as usize] = first;
+    }
+    out
+}
+
+/// Each row's place in step 4's winner order: priority descending, then type id, then row id.
+fn winner_rank(rows: &[Row<'_>]) -> Vec<u32> {
+    let mut order: Vec<u32> = (0..rows.len() as u32).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let (a, b) = (&rows[a as usize], &rows[b as usize]);
+        b.priority.cmp(&a.priority).then_with(|| a.type_id.cmp(&b.type_id)).then_with(|| a.id.cmp(&b.id))
+    });
+    let mut rank = vec![0; rows.len()];
+    for (place, &ri) in order.iter().enumerate() {
+        rank[ri as usize] = place as u32;
+    }
+    rank
+}
+
+/// The account's member ids in string order (`Config.members` is ordered): an endpoint's index
+/// orders exactly as its id. An endpoint that is no member gets [`Names::MISS`] and sets `missed`,
+/// and its claims then sort by id.
+struct Names<'a> {
+    sorted: Vec<&'a str>,
+    missed: std::cell::Cell<bool>,
+}
+
+impl<'a> Names<'a> {
+    const MISS: u32 = u32::MAX;
+
+    fn of(cfg: &'a Config) -> Self {
+        Names { sorted: cfg.members.keys().map(String::as_str).collect(), missed: std::cell::Cell::new(false) }
+    }
+
+    fn indices<'s>(&self, ids: impl Iterator<Item = &'s str>, out: &mut Vec<u32>) {
+        out.clear();
+        for id in ids {
+            out.push(match self.sorted.binary_search(&id) {
+                Ok(i) => i as u32,
+                Err(_) => {
+                    self.missed.set(true);
+                    Self::MISS
+                }
+            });
+        }
+    }
+}
+
+/// One shared [`EdgeId`] per member, row and type of one `edges` call, so equal ids are one
+/// allocation.
+struct EdgeIds<'a> {
+    members: Vec<Option<EdgeId>>,
+    others: BTreeMap<&'a str, EdgeId>,
+    rows: Vec<Option<(EdgeId, EdgeId)>>,
+    row_ids: BTreeMap<&'a str, EdgeId>,
+    types: BTreeMap<&'a str, EdgeId>,
+}
+
+impl<'a> EdgeIds<'a> {
+    fn new(members: usize, rows: usize) -> Self {
+        EdgeIds {
+            members: vec![None; members],
+            others: BTreeMap::new(),
+            rows: vec![None; rows],
+            row_ids: BTreeMap::new(),
+            types: BTreeMap::new(),
+        }
+    }
+
+    fn member(&mut self, index: u32, id: &'a str) -> EdgeId {
+        if index == Names::MISS {
+            return self.others.entry(id).or_insert_with(|| EdgeId::from(id)).clone();
+        }
+        self.members[index as usize].get_or_insert_with(|| EdgeId::from(id)).clone()
+    }
+
+    fn row(&mut self, ri: u32, row: &'a Row<'a>) -> (EdgeId, EdgeId) {
+        if let Some(ids) = &self.rows[ri as usize] {
+            return ids.clone();
+        }
+        let id = self.row_ids.entry(&row.id).or_insert_with(|| EdgeId::from(&*row.id)).clone();
+        let ty = self.types.entry(&row.type_id).or_insert_with(|| EdgeId::from(&*row.type_id)).clone();
+        self.rows[ri as usize] = Some((id.clone(), ty.clone()));
+        (id, ty)
     }
 }
 
 /// §5.3 step 1: live rows, with the `member_subsystem:` pref folded in as the fallback of the
 /// stable legacy link (§5.6, §3.6). Rows of unknown or deleted types are inactive.
-fn live_rows<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> Vec<Row> {
+fn live_rows<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64) -> Vec<Row<'a>> {
     let links = containment_links(cfg);
     let by_member: BTreeMap<&str, &Link> = sort::map(links.iter().map(|l| (l.member.as_str(), l)));
     let mut out: Vec<Row> = Vec::new();
@@ -957,38 +1620,62 @@ fn live_rows<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> Vec<Row> {
         if r.condition.is_some() {
             continue;
         }
-        // §5.3 step 1: a row whose ends, after lineage, name fewer than two distinct keys is
-        // degenerate — inactive, and it claims nothing in step 2.
-        // Without remaps the stored keys are already current. Otherwise
-        // two distinct keys suffice, including when one end has two heirs.
+        // §5.3 step 1: a member end reading as nobody makes the row inactive, and a row whose
+        // ends, after lineage, name fewer than two distinct keys is degenerate — inactive, and
+        // it claims nothing in step 2.
         let distinct = if cfg.lineage.remaps.is_empty() {
             r.ends.first().is_some_and(|a| r.ends[1..].iter().any(|b| a.kind != b.kind || a.id != b.id))
         } else {
-            let mut keys = end_keys(cfg, &r.ends, at)
-                .into_iter()
-                .flat_map(|(kind, ids)| ids.into_iter().map(move |id| (kind, id)));
-            keys.next().is_some_and(|first| keys.any(|key| key != first))
+            let end_key_list = end_keys(cfg, &r.ends, at);
+            if end_key_list.iter().any(|(kind, ids)| *kind == EndKind::Member && ids.is_empty()) {
+                false
+            } else {
+                let mut keys =
+                    end_key_list.iter().flat_map(|(kind, ids)| ids.iter().map(move |id| (*kind, id.as_str())));
+                keys.next().is_some_and(|first| keys.any(|key| key != first))
+            }
         };
         if !distinct {
             continue;
         }
-        let acting = *acting_by_type.entry(ty.id.as_str()).or_insert_with(|| super::acting(ty, &cfg.account_id));
+        let acting = *acting_by_type
+            .entry(ty.id.as_str())
+            .or_insert_with(|| super::acting(ty, &cfg.account_id, cfg.enabled_caps()));
         let effects = if !(cfg!(test) && FULL_GRAPH) && acting == super::Acting::Display {
-            Effects { one_shown: r.effects.merged_one_shown(&ty.effects), ..Effects::default() }
+            std::borrow::Cow::Owned(Effects {
+                one_shown: r.effects.one_shown.clone().merge_over(ty.effects.one_shown.clone()),
+                ..Effects::default()
+            })
+        } else if r.effects.is_all_inherit() {
+            std::borrow::Cow::Borrowed(&ty.effects)
         } else {
-            r.effects.merged_over(&ty.effects)
+            std::borrow::Cow::Owned(r.effects.merged_over(&ty.effects))
+        };
+        let priority_val = r.priority.unwrap_or(ty.priority);
+        let order = row_order(&r);
+        let (id, type_id, ends) = match r {
+            std::borrow::Cow::Borrowed(rel) => (
+                std::borrow::Cow::Borrowed(rel.id.as_str()),
+                std::borrow::Cow::Borrowed(rel.type_id.as_str()),
+                std::borrow::Cow::Borrowed(rel.ends.as_slice()),
+            ),
+            std::borrow::Cow::Owned(rel) => (
+                std::borrow::Cow::Owned(rel.id),
+                std::borrow::Cow::Owned(rel.type_id),
+                std::borrow::Cow::Owned(rel.ends),
+            ),
         };
         out.push(Row {
-            id: r.id.clone(),
-            type_id: r.type_id.clone(),
-            ends: r.ends.clone(),
+            id,
+            type_id,
+            ends,
             effects,
-            priority: r.priority.unwrap_or(ty.priority),
+            priority: priority_val,
             exclusive: ty.exclusive,
             symmetric: ty.is_symmetric,
             directional: ty.directional,
             transitive: ty.transitive,
-            order: row_order(&r),
+            order,
         });
     }
     // A pref with no row of its own is the legacy link of the shipped Contains type: its id is the
@@ -996,31 +1683,38 @@ fn live_rows<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> Vec<Row> {
     // one (a template is an ordinary editable type, §5.1). §3.6 writes that type only "if absent",
     // so a type row the account deleted is not replaced: deleting the Contains type takes
     // containment away from its rows and its pref alike, which is the narrow answer.
-    let contains_type = super::contains_type_id(&cfg.account_id);
-    let contains = match cfg.types.get(&contains_type) {
-        Some(ty) if ty.deleted => None,
-        Some(ty) => Some(ty.clone()),
-        None => Some(RelType::contains()),
-    };
-    if let Some(mut contains) = contains {
-        contains.id = contains_type;
-        for link in links.iter().filter(|l| l.from_pref_only) {
-            let Some(group) = &link.group else { continue };
-            out.push(Row {
-                id: link.relation.clone(),
-                type_id: contains.id.clone(),
-                ends: vec![
-                    End { role: EndRole::From, kind: EndKind::Member, id: link.member.clone() },
-                    End { role: EndRole::To, kind: EndKind::Group, id: group.clone() },
-                ],
-                effects: contains.effects.clone(),
-                priority: contains.priority,
-                exclusive: contains.exclusive,
-                symmetric: contains.is_symmetric,
-                directional: contains.directional,
-                transitive: contains.transitive,
-                order: (true, 0, link.clock, link.relation.clone()),
-            });
+    if links.iter().any(|l| l.from_pref_only) {
+        let contains_type = super::contains_type_id(&cfg.account_id);
+        let contains = match cfg.types.get(&contains_type) {
+            Some(ty) if ty.deleted => None,
+            Some(ty) => Some(ty.clone()),
+            None => Some(RelType::contains()),
+        };
+        if let Some(mut contains) = contains {
+            contains.id = contains_type;
+            for link in links.iter().filter(|l| l.from_pref_only) {
+                let Some(group) = &link.group else { continue };
+                if !cfg.lineage.remaps.is_empty()
+                    && lineage::resolve(&cfg.lineage, &link.member, 0, at, Reading::Current).ids.is_empty()
+                {
+                    continue;
+                }
+                out.push(Row {
+                    id: std::borrow::Cow::Owned(link.relation.clone()),
+                    type_id: std::borrow::Cow::Owned(contains.id.clone()),
+                    ends: std::borrow::Cow::Owned(vec![
+                        End { role: EndRole::From, kind: EndKind::Member, id: link.member.clone() },
+                        End { role: EndRole::To, kind: EndKind::Group, id: group.clone() },
+                    ]),
+                    effects: std::borrow::Cow::Owned(contains.effects.clone()),
+                    priority: contains.priority,
+                    exclusive: contains.exclusive,
+                    symmetric: contains.is_symmetric,
+                    directional: contains.directional,
+                    transitive: contains.transitive,
+                    order: (true, 0, link.clock),
+                });
+            }
         }
     }
     out
@@ -1039,13 +1733,13 @@ pub struct RowView {
 
 /// §5.3 steps 1–3 as rows: the rows kept, sorted by id, and the ids exclusivity set aside.
 pub fn row_views(cfg: &Config, at: i64) -> (Vec<RowView>, Vec<String>) {
-    let (rows, aside) = exclusivity(cfg, at, live_rows::<false>(cfg, at));
+    let (rows, aside) = eligible::<false>(cfg, at);
     let views = rows
         .iter()
         .map(|row| RowView {
-            id: row.id.clone(),
-            type_id: row.type_id.clone(),
-            ends: row.ends.clone(),
+            id: row.id.to_string(),
+            type_id: row.type_id.to_string(),
+            ends: row.ends.to_vec(),
             expanded: expand_ends(cfg, row, at),
         })
         .collect();
@@ -1103,9 +1797,12 @@ struct Link {
 /// greatest clock wins; a pref-sourced row carries no link clock of its own, so the pref decides
 /// it. An equal clock is decided by the smaller op id ([`link_after`]).
 ///
-/// The row at the stable legacy id competes with the pref **whatever its ends are**: a row that lost
-/// its `to` group (or its ends entirely) is still the account's link control, so a winning row
-/// without a usable group end means no link, and the older pref does not come back.
+/// Only the bridge competes with the pref ([`super::is_stable_bridge`]: the Contains type with
+/// exactly the `from` member → `to` group pair at the stable id). Any other row at that id (another
+/// type, an extra end, a `to` that is no group) is an ordinary row: the pref never consumes it,
+/// retargets it or restores it, and the pref adds its own Contains link beside it, under the same
+/// §3.6 id, as though no row were there (R2a1 r5, Astra High). A winning bridge whose group is no
+/// usable subsystem means no link, and the older pref does not come back.
 ///
 /// Today's `with_parts` only expands a group whose kind is `subsystem` and that is not deleted, so
 /// a pref naming any other group is no link at all; an explicit row expands whatever live group
@@ -1118,8 +1815,10 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
     // Only the stable legacy link competes with the pref (§3.6): an additional row of any type is
     // an ordinary row, even a member to group row of the Contains type at another id.
     let by_id: BTreeMap<&str, &Relation> = sort::map(cfg.relations.iter().map(|r| (r.id.as_str(), r)));
-    let legacy = |member: &str| -> Option<&Relation> {
-        by_id.get(super::legacy_contains_id(&cfg.account_id, member).as_str()).copied()
+    let bridge = |relation: &str| -> Option<&Relation> {
+        by_id.get(relation).copied().filter(|r| {
+            super::is_stable_bridge(&cfg.account_id, &r.id, Some(&r.type_id), super::RowEnds::Decoded(&r.ends))
+        })
     };
     let pref_group = |value: &Option<String>| -> Option<String> {
         value
@@ -1127,21 +1826,9 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
             .filter(|g| cfg.groups.get(*g).is_some_and(|group| group.kind == GroupKind::Subsystem && !group.deleted))
             .cloned()
     };
-    // Every member the bridge could speak for: those with a pref write, and those whose stable
-    // legacy row exists (even one whose ends no longer name it — it is inactive as a row, but it is
-    // still the later link control).
-    let mut members: BTreeSet<String> = sort::set(cfg.prefs.member_subsystem.keys().cloned());
-    for r in &cfg.relations {
-        if let Some(m) = member_of(r)
-            && r.id == super::legacy_contains_id(&cfg.account_id, m)
-        {
-            members.insert(m.to_string());
-        }
-    }
-    for member in &members {
-        let row = legacy(member);
+    for (member, (value, clock, op)) in &cfg.prefs.member_subsystem {
         let relation = super::legacy_contains_id(&cfg.account_id, member);
-        let Some((value, clock, op)) = cfg.prefs.member_subsystem.get(member) else { continue };
+        let row = bridge(&relation);
         let wins = match row {
             Some(row) => {
                 link_after((*clock, Some(op.as_str())), (row.link_clock.unwrap_or_default(), row.link_op.as_deref()))
@@ -1168,35 +1855,92 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
     out
 }
 
-/// §5.3 step 2: an exclusive type's unexpanded endpoints in a claimed role are claimed by at most
-/// one live row. Contains claims its `from` only (D-521): one group per subsystem member, while
-/// any number of members may contain one group. Groups claim their own keys, never their parts, so adding or removing a group member never
-/// changes which row holds an endpoint. Member ends are read through lineage (stage 1), so a remap
-/// that makes two rows collide is decided here and needs no change in I3.
-fn exclusivity(cfg: &Config, at: i64, rows: Vec<Row>) -> (Vec<Row>, Vec<String>) {
-    // Claims expire at the type boundary. Sort once by type and visit order.
-    let mut ordered = rows;
-    sort::by(&mut ordered, |a, b| (&a.type_id, &a.order).cmp(&(&b.type_id, &b.order)));
+/// §5.3 step 2: reciprocal units (on unexpanded keys) are formed and validated before greedy
+/// exclusivity claims endpoints. An exclusive type's unexpanded endpoints in a claimed role are
+/// claimed by at most one live row (or one complete reciprocal unit, visited at its first row's
+/// position). Contains claims its `from` only (D-521): one group per subsystem member, while any
+/// number of members may contain one group. Groups claim their own keys, never their parts, so
+/// adding or removing a group member never changes which row holds an endpoint.
+fn exclusivity<'a>(cfg: &'a Config, at: i64, rows: Vec<Row<'a>>) -> (Vec<Row<'a>>, Vec<String>) {
+    let mut by_type: BTreeMap<String, Vec<Row<'a>>> = BTreeMap::new();
+    for row in rows {
+        by_type.entry(row.type_id.to_string()).or_default().push(row);
+    }
     let mut keep = Vec::new();
     let mut aside = Vec::new();
-    let mut claimed = BTreeSet::new();
-    let mut current = None;
-    for row in ordered {
-        if row.exclusive.is_on() {
-            if current.as_ref() != Some(&row.type_id) {
-                claimed.clear();
-                current = Some(row.type_id.clone());
+    for (type_id, mut type_rows) in by_type {
+        let is_reciprocal = cfg.types.get(&type_id).is_some_and(|t| t.reciprocal);
+        let is_exclusive = type_rows.first().is_some_and(|r| r.exclusive.is_on());
+        if is_reciprocal {
+            // Group into units sharing the same unexpanded endpoint key set.
+            let mut grouped: BTreeMap<Vec<UnexpandedKey>, Vec<Row<'a>>> = BTreeMap::new();
+            for row in type_rows {
+                grouped.entry(unexpanded_unit_key(cfg, &row, at)).or_default().push(row);
             }
-            let keys = row.keys(cfg, at);
-            if keys.iter().any(|k| claimed.contains(k)) {
-                aside.push(row.id);
-                continue;
+            let mut complete: Vec<Vec<Row<'a>>> = Vec::new();
+            for (_, mut unit) in grouped {
+                if !unit_is_reciprocal(cfg, at, &unit) {
+                    // Incomplete unit claims nothing and is not carried to step 3 (§5.3 step 2).
+                    continue;
+                }
+                sort::by(&mut unit, |a, b| a.cmp_order(b));
+                complete.push(unit);
             }
-            claimed.extend(keys);
+            if is_exclusive {
+                // Visit each complete reciprocal unit at its first row's position.
+                sort::by(&mut complete, |a, b| a[0].cmp_order(&b[0]));
+                let mut claimed: BTreeSet<UnexpandedKey> = BTreeSet::new();
+                for unit in complete {
+                    let keys: Vec<UnexpandedKey> = unit.iter().flat_map(|r| r.keys(cfg, at)).collect();
+                    if keys.iter().any(|k| claimed.contains(k)) {
+                        aside.extend(unit.into_iter().map(|r| r.id.into_owned()));
+                        continue;
+                    }
+                    claimed.extend(keys);
+                    keep.extend(unit);
+                }
+            } else {
+                for unit in complete {
+                    keep.extend(unit);
+                }
+            }
+        } else if is_exclusive {
+            sort::by(&mut type_rows, |a, b| a.cmp_order(b));
+            if cfg.lineage.remaps.is_empty() {
+                let mut claimed: BTreeSet<(EndKind, String)> = BTreeSet::new();
+                for row in type_rows {
+                    let conflict = row
+                        .ends
+                        .iter()
+                        .any(|e| row.exclusive.claims(e.role) && claimed.contains(&(e.kind, e.id.clone())));
+                    if conflict {
+                        aside.push(row.id.into_owned());
+                        continue;
+                    }
+                    for e in row.ends.iter() {
+                        if row.exclusive.claims(e.role) {
+                            claimed.insert((e.kind, e.id.clone()));
+                        }
+                    }
+                    keep.push(row);
+                }
+            } else {
+                let mut claimed: BTreeSet<UnexpandedKey> = BTreeSet::new();
+                for row in type_rows {
+                    let keys = row.keys(cfg, at);
+                    if keys.iter().any(|k| claimed.contains(k)) {
+                        aside.push(row.id.into_owned());
+                        continue;
+                    }
+                    claimed.extend(keys);
+                    keep.push(row);
+                }
+            }
+        } else {
+            keep.extend(type_rows);
         }
-        keep.push(row);
     }
-    sort::by(&mut keep, |a, b| a.id.cmp(&b.id));
+    sort::by(&mut keep, |a, b| a.id.as_ref().cmp(b.id.as_ref()));
     (keep, aside)
 }
 
@@ -1208,18 +1952,37 @@ fn exclusivity(cfg: &Config, at: i64, rows: Vec<Row>) -> (Vec<Row>, Vec<String>)
 /// today's `with_parts`. The stored membership is not changed: adding an heir to the group is a
 /// real op the remap sheet offers, for display and handle paths. A `state` end never expands,
 /// because blend-state presence is I6, so a row that only has one is inactive.
-fn expand_ends(cfg: &Config, row: &Row, at: i64) -> Vec<(EndRole, Vec<String>)> {
-    let mut out: Vec<(EndRole, Vec<String>)> = Vec::new();
-    for end in &row.ends {
+/// §5.3: "Empty expanded ends make the row inactive but do not restart exclusivity selection."
+/// The one answer, after exclusivity, for both the effect graph (`edges`) and display (`display`).
+fn inactive_after_expansion(expanded: &[(EndRole, Vec<String>)]) -> bool {
+    expanded.iter().any(|(_, ids)| ids.is_empty())
+}
+
+fn expand_ends(cfg: &Config, row: &Row<'_>, at: i64) -> Vec<(EndRole, Vec<String>)> {
+    let no_remaps = cfg.lineage.remaps.is_empty();
+    let mut out: Vec<(EndRole, Vec<String>)> = Vec::with_capacity(row.ends.len());
+    for end in row.ends.iter() {
         let mut ids: Vec<String> = Vec::new();
         match end.kind {
-            EndKind::Member => ids.extend(lineage::resolve(&cfg.lineage, &end.id, 0, at, Reading::Current).ids),
+            EndKind::Member => {
+                if no_remaps {
+                    ids.push(end.id.clone());
+                } else {
+                    ids.extend(lineage::resolve(&cfg.lineage, &end.id, 0, at, Reading::Current).ids);
+                }
+            }
             EndKind::Group => {
                 if let Some(group) = cfg.groups.get(&end.id).filter(|g| !g.deleted) {
-                    for m in &group.members {
-                        ids.extend(lineage::resolve(&cfg.lineage, m, 0, at, Reading::Current).ids);
+                    if no_remaps {
+                        ids.extend(
+                            group.members.iter().filter(|m| cfg.members.get(*m).is_some_and(|mb| mb.active())).cloned(),
+                        );
+                    } else {
+                        for m in &group.members {
+                            ids.extend(lineage::resolve(&cfg.lineage, m, 0, at, Reading::Current).ids);
+                        }
+                        ids.retain(|m| cfg.members.get(m).is_some_and(|mb| mb.active()));
                     }
-                    ids.retain(|m| cfg.members.get(m).is_some_and(|mb| mb.active()));
                     sort::ord(&mut ids);
                 }
             }
@@ -1238,16 +2001,19 @@ fn expand_ends(cfg: &Config, row: &Row, at: i64) -> Vec<(EndRole, Vec<String>)> 
 
 /// A row's ends as (kind, ids after lineage): the keys §5.3 steps 1–2 claim and compare.
 fn end_keys(cfg: &Config, ends: &[End], at: i64) -> Vec<(EndKind, Vec<String>)> {
+    let no_remaps = cfg.lineage.remaps.is_empty();
     ends.iter()
         .map(|e| match e.kind {
-            EndKind::Member => (e.kind, lineage::resolve(&cfg.lineage, &e.id, 0, at, Reading::Current).ids),
+            EndKind::Member if !no_remaps => {
+                (e.kind, lineage::resolve(&cfg.lineage, &e.id, 0, at, Reading::Current).ids)
+            }
             _ => (e.kind, vec![e.id.clone()]),
         })
         .collect()
 }
 
 /// The role groups step 3's pairs come from, in stored order without repeats.
-fn roles(row: &Row, expanded: &[(EndRole, Vec<String>)]) -> (Vec<String>, Vec<String>, Vec<String>) {
+fn roles(row: &Row<'_>, expanded: &[(EndRole, Vec<String>)]) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut froms = Vec::new();
     let mut tos = Vec::new();
     let mut peers = Vec::new();

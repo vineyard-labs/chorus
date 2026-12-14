@@ -242,7 +242,8 @@ proptest! {
                 ("access".to_string(), Directed::BACK),
             ]))),
             ..Default::default()
-        };
+        }
+        .into();
         cfg.relations.push(row);
 
         let now = current(system.clone());
@@ -350,7 +351,8 @@ fn an_inferred_present_entry_is_never_primary_identity_1_4() {
             Directed::BACK,
         )]))),
         ..Default::default()
-    };
+    }
+    .into();
     cfg.relations.push(row);
     let now = current(legacy_body(vec![entry("garden", "front", true)]));
     let moment = Moment { at: 1, presence: &now, reader: None };
@@ -648,7 +650,7 @@ fn the_act_switch_separates_speaking_from_seeing_identity_5_6() {
         Group { id: "g".into(), kind: GroupKind::Subsystem, members: vec!["moss".into()], ..Default::default() },
     );
     let mut row = contains_row("r", "garden", "g", 1);
-    row.effects = Effects { act: Some(Directed::OFF), ..Default::default() };
+    row.effects = Effects { act: Some(Directed::OFF), ..Default::default() }.into();
     cfg.relations.push(row);
     let now = current(legacy_body(Vec::new()));
     let moment = Moment { at: 1, presence: &now, reader: None };

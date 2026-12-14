@@ -98,8 +98,8 @@
         "account_id": "acct",
         "members": { "a": { "id": "a" }, "b": { "id": "b" }, "c": { "id": "c" } },
         "types": {
-          "chain": { "id": "chain", "directional": true, "transitive": true, "effects": { "posts": "forward" } },
-          "once": { "id": "once", "directional": true, "transitive": false, "effects": { "posts": "forward" } }
+          "chain": { "id": "chain", "directional": true, "transitive": true, "effects": { "side": "back" } },
+          "once": { "id": "once", "directional": true, "transitive": false, "effects": { "side": "back" } }
         },
         "relations": [
           {
@@ -131,15 +131,15 @@
         "counted": {
           "here": [],
           "edges": {
-            "posts": [
-              { "from": "a", "to": "b", "relation": "r-ab", "reltype": "chain", "kind": "direct", "transitive": true },
-              { "from": "b", "to": "c", "relation": "r-bc", "reltype": "once", "kind": "direct", "transitive": false }
+            "side": [
+              { "from": "b", "to": "a", "relation": "r-ab", "reltype": "chain", "kind": "direct", "transitive": true },
+              { "from": "c", "to": "b", "relation": "r-bc", "reltype": "once", "kind": "direct", "transitive": false }
             ]
           },
           "shown": [],
           "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
         },
-        "queries": [{ "call": "profile_posts", "member": "a", "expect": ["a", "b", "c"] }]
+        "queries": [{ "call": "side", "speakers": ["a"], "expect": ["a", "b", "c"] }]
       }
     },
     {
@@ -149,7 +149,7 @@
         "account_id": "acct",
         "members": { "a": { "id": "a" }, "b": { "id": "b" }, "c": { "id": "c" } },
         "types": {
-          "once": { "id": "once", "directional": true, "transitive": false, "effects": { "posts": "forward" } }
+          "once": { "id": "once", "directional": true, "transitive": false, "effects": { "side": "back" } }
         },
         "relations": [
           {
@@ -181,15 +181,15 @@
         "counted": {
           "here": [],
           "edges": {
-            "posts": [
-              { "from": "a", "to": "b", "relation": "r-ab", "reltype": "once", "kind": "direct", "transitive": false },
-              { "from": "b", "to": "c", "relation": "r-bc", "reltype": "once", "kind": "direct", "transitive": false }
+            "side": [
+              { "from": "b", "to": "a", "relation": "r-ab", "reltype": "once", "kind": "direct", "transitive": false },
+              { "from": "c", "to": "b", "relation": "r-bc", "reltype": "once", "kind": "direct", "transitive": false }
             ]
           },
           "shown": [],
           "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
         },
-        "queries": [{ "call": "profile_posts", "member": "a", "expect": ["a", "b"] }]
+        "queries": [{ "call": "side", "speakers": ["a"], "expect": ["a", "b"] }]
       }
     },
     {
@@ -199,8 +199,8 @@
         "account_id": "acct",
         "members": { "a": { "id": "a" }, "b": { "id": "b" }, "c": { "id": "c" } },
         "types": {
-          "chain": { "id": "chain", "directional": true, "transitive": true, "effects": { "posts": "forward" } },
-          "once": { "id": "once", "directional": true, "transitive": false, "effects": { "posts": "forward" } }
+          "chain": { "id": "chain", "directional": true, "transitive": true, "effects": { "side": "back" } },
+          "once": { "id": "once", "directional": true, "transitive": false, "effects": { "side": "back" } }
         },
         "relations": [
           {
@@ -232,15 +232,15 @@
         "counted": {
           "here": [],
           "edges": {
-            "posts": [
-              { "from": "a", "to": "b", "relation": "r-ab", "reltype": "once", "kind": "direct", "transitive": false },
-              { "from": "b", "to": "c", "relation": "r-bc", "reltype": "chain", "kind": "direct", "transitive": true }
+            "side": [
+              { "from": "b", "to": "a", "relation": "r-ab", "reltype": "once", "kind": "direct", "transitive": false },
+              { "from": "c", "to": "b", "relation": "r-bc", "reltype": "chain", "kind": "direct", "transitive": true }
             ]
           },
           "shown": [],
           "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
         },
-        "queries": [{ "call": "profile_posts", "member": "a", "expect": ["a", "b", "c"] }]
+        "queries": [{ "call": "side", "speakers": ["a"], "expect": ["a", "b", "c"] }]
       }
     }
   ]

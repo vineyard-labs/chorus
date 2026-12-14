@@ -272,6 +272,13 @@ const MANAGED_FIELDS: &[&str] = &[
     "created_by_account_id",
     "deleted_by_account_id",
     "deleted_by_member_id",
+    "created_seq",
+    "created_hlc",
+    "link_hlc",
+    "link_op_id",
+    "explicit_ends",
+    "explicit_deleted",
+    "op_id",
 ];
 
 /// Structural fields set when a message or post is created and never altered by an edit. `authors`
@@ -342,6 +349,11 @@ pub(crate) fn apply_op<'a>(
             if op::set_upserts(spec.table) {
                 row.exists = true;
             }
+            if spec.table == "relationship" {
+                let mut prov = crate::identity::RelationshipProvenance::from_fields(&row.fields);
+                prov.observe(o);
+                prov.write_to_fields(&mut row.fields);
+            }
         }
         Action::Revise => {
             let mut fields = payload.clone();
@@ -359,7 +371,12 @@ pub(crate) fn apply_op<'a>(
                 // the acting member, for Trash's "Deleted by" (F9.5); null when none was named
                 fields.insert("deleted_by_member_id".into(), json!(o.member_id));
             }
-            set_fields(p, spec.table, entity, o.hlc, &fields);
+            let row = set_fields(p, spec.table, entity, o.hlc, &fields);
+            if spec.table == "relationship" {
+                let mut prov = crate::identity::RelationshipProvenance::from_fields(&row.fields);
+                prov.observe(o);
+                prov.write_to_fields(&mut row.fields);
+            }
         }
         Action::Restore => {
             let mut fields = one("deleted_at", Value::Null);
@@ -367,7 +384,12 @@ pub(crate) fn apply_op<'a>(
                 fields.insert("deleted_by_account_id".into(), Value::Null);
                 fields.insert("deleted_by_member_id".into(), Value::Null);
             }
-            set_fields(p, spec.table, entity, o.hlc, &fields);
+            let row = set_fields(p, spec.table, entity, o.hlc, &fields);
+            if spec.table == "relationship" {
+                let mut prov = crate::identity::RelationshipProvenance::from_fields(&row.fields);
+                prov.observe(o);
+                prov.write_to_fields(&mut row.fields);
+            }
         }
         Action::Archive => {
             set_fields(p, spec.table, entity, o.hlc, &one("archived_at", json!(o.time())));
@@ -598,7 +620,10 @@ fn special(p: &mut Projection, o: &Op, payload: &Map<String, Value>, reads: &mut
         "pref.set" => {
             let id = format!("{acct}|{}|{}", str_field(o, "device"), str_field(o, "key"));
             let v = payload.get("value").cloned().unwrap_or(Value::Null);
-            set_fields(p, "pref", &id, o.hlc, &one("value", v)).exists = true;
+            let mut f = one("value", v);
+            f.insert("hlc".into(), json!(o.hlc.to_string()));
+            f.insert("op_id".into(), json!(o.id));
+            set_fields(p, "pref", &id, o.hlc, &f).exists = true;
         }
         _ => p.opaque += 1,
     }

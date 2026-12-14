@@ -59,8 +59,7 @@ impl Subject {
             account: account.into(),
             principal: Principal::Device {
                 device_id: "device".into(),
-                ident_level: u8::MAX,
-                caps: vec![crate::sync::CAP_SEAL1.to_string()],
+                caps: crate::sync::ALL_CAPS.iter().map(|c| (*c).to_string()).collect(),
             },
             is_admin,
         }
@@ -71,11 +70,10 @@ impl Subject {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Principal {
-    /// `caps`: what the device's core states in `hello.caps` (ENCRYPTION §9.1), compared with what
-    /// its sealed account needs by the `seal1` gate.
+    /// `caps`: exact capability names the device's core states in `hello.caps` (ENCRYPTION §9.1,
+    /// IDENTITY §11.1, D-536), compared with what its account needs via `sync::gates_met`.
     Device {
         device_id: String,
-        ident_level: u8,
         #[serde(default)]
         caps: Vec<String>,
     },

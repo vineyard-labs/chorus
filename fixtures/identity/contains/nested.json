@@ -165,8 +165,8 @@
               ]
             }
           },
-          { "call": "profile_posts", "member": "garden", "expect": ["garden", "wren", "pip", "deep"] },
-          { "call": "profile_posts", "member": "wren", "expect": ["wren", "pip", "deep"] },
+          { "call": "profile_posts", "member": "garden", "expect": ["garden", "wren"] },
+          { "call": "profile_posts", "member": "wren", "expect": ["wren", "pip"] },
           { "call": "side", "speakers": ["garden"], "expect": ["deep", "garden", "pip", "wren"] }
         ]
       }

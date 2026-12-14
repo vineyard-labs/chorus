@@ -92,10 +92,14 @@ fn an_empty_account_resolves_to_empty_pools() {
     assert!(counted.exclusive_set_aside.is_empty());
 }
 
+/// The release R2a2 ships: with `ident4`, every relation type acts (IDENTITY_STEP2 §3).
+const IDENT4_RELEASE: &[&str] = &[crate::sync::CAP_SEAL1, crate::sync::CAP_IDENT2, crate::sync::CAP_IDENT4];
+
 // ─── the I1 release bench (§13) ──────────────────────────────────────────────
 
 /// §13: 500 members, 140 Dual rows, 60 Contains rows nested six deep, three named fronts with eight configured
-/// layers, 400 chats. Measure 400 channel queries after a switch, not 400 account resolves.
+/// layers, 400 chats; plus IDENTITY_STEP2 §3's 300 general relation rows (`bench_general_rows`), measured
+/// under the ident4 release. Measure 400 channel queries after a switch, not 400 account resolves.
 ///
 /// Run it alone, in release, like the front benches:
 /// `cargo test --release -p chorus-core identity::tests::resolve_500_members -- --ignored --nocapture`
@@ -105,23 +109,27 @@ fn resolve_500_members() {
     use std::time::{Duration, Instant};
 
     let cfg = bench_config();
-    assert_eq!(cfg.relations.len(), 200);
+    assert_eq!(cfg.relations.len(), 500, "200 Dual and Contains rows plus 300 general rows");
     let moments = bench_presence();
     let moment = Moment { at: 1_000, presence: &moments, reader: None };
 
+    // Cold fills the caller's graph cache, as the server's identity entry does (R2a1 r3).
+    let mut cache = GraphCache::default();
     let started = Instant::now();
-    let resolved = resolve(&cfg, &moment);
+    let resolved = resolve_reusing(&cfg, &moment, "bench", &mut cache);
     let cold = started.elapsed();
     assert!(resolved.counted.is_settled());
     let counted = resolved.counted.value();
 
-    // A presence change: the same account, one switch later.
+    // A presence change: the same account and config revision, one switch later.
     let switched = bench_presence_after_switch();
     let moment = Moment { at: 1_001, presence: &switched, reader: None };
     let started = Instant::now();
-    let warm = resolve(&cfg, &moment);
+    let warm = resolve_reusing(&cfg, &moment, "bench", &mut cache);
     let presence_only = started.elapsed();
+    assert!(cache.reused(), "a presence-only resolve reuses the config graph");
     assert!(warm.counted.is_settled());
+    assert_eq!(warm.counted, resolve(&cfg, &moment).counted, "and answers what a fresh resolve does");
 
     let chats = bench_chats(&cfg);
     let started = Instant::now();
@@ -248,7 +256,13 @@ fn bench_members() -> BTreeMap<String, Member> {
 
 /// 140 Dual rows plus 60 Contains rows: ten chains of six levels, each subsystem holding the next part.
 fn bench_config() -> Config {
-    let mut cfg = Config { account_id: "acct".into(), members: bench_members(), ..Default::default() };
+    // Measured as R2a2 ships it: with ident4, every type acts (IDENTITY_STEP2 §3 performance gates).
+    let mut cfg = Config {
+        account_id: "acct".into(),
+        members: bench_members(),
+        release_caps: Some(IDENT4_RELEASE),
+        ..Default::default()
+    };
     cfg.types.insert("contains".into(), RelType::contains());
     let dual = RelType::dual("acct");
     for n in 0..140 {
@@ -290,7 +304,115 @@ fn bench_config() -> Config {
             });
         }
     }
+    bench_general_rows(&mut cfg);
     cfg
+}
+
+/// IDENTITY_STEP2 §3 performance gates: 300 general relation rows on top of the I1 bench, of types
+/// that mix transitive, exclusive, reciprocal and `present`, with member and group ends, crossing
+/// the Dual and Contains rows. 60 of each: Equivalent (transitive, inseparable, every purpose),
+/// Overseer (member → member or group), an exclusive type whose last ten rows contest a claimed
+/// `from`, a reciprocal type (28 complete units and four lone rows), and a symmetric `present`
+/// type with a group end on every third row.
+fn bench_general_rows(cfg: &mut Config) {
+    use super::{End, EndKind, EndRole, Relation};
+    let m = |i: usize| format!("m{:03}", i % 500);
+    let end = |role: EndRole, kind: EndKind, id: String| End { role, kind, id };
+    let equivalent = RelType::equivalent("acct");
+    let overseer = RelType::overseer("acct");
+    let exclusive = RelType {
+        id: "bench_exclusive".into(),
+        ends: serde_json::json!({"from": ["member"], "to": ["member"]}),
+        directional: true,
+        exclusive: Exclusive::Role(EndRole::From),
+        priority: 20,
+        effects: Effects {
+            see: Some(Directed::FORWARD),
+            present: Some(PresentValue::ByPurpose(crate::sort::map([("mentions".to_string(), Directed::FORWARD)]))),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let reciprocal = RelType {
+        id: "bench_reciprocal".into(),
+        ends: serde_json::json!({"from": ["member"], "to": ["member"]}),
+        directional: true,
+        reciprocal: true,
+        priority: 15,
+        effects: Effects { act: Some(Directed::FORWARD), side: Some(Directed::FORWARD), ..Default::default() },
+        ..Default::default()
+    };
+    let present = RelType {
+        id: "bench_present".into(),
+        ends: serde_json::json!({"peer": ["member", "group"]}),
+        is_symmetric: true,
+        priority: 5,
+        effects: Effects {
+            see: Some(Directed::BOTH),
+            present: Some(PresentValue::ByPurpose(crate::sort::map(
+                ["access", "reading", "chat_alerts"].map(|p| (p.to_string(), Directed::BOTH)),
+            ))),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut push = |id: String, type_id: &str, ends: Vec<End>| {
+        cfg.relations.push(Relation { id, type_id: type_id.into(), ends, ..Default::default() });
+    };
+    for k in 0..60 {
+        // Equivalent: chains of three (k even links a-b, k odd links b-c).
+        let (a, b) = if k % 2 == 0 { (5 * k + 1, 5 * k + 3) } else { (5 * (k - 1) + 3, 5 * k + 1) };
+        push(
+            format!("eq{k}"),
+            &equivalent.id,
+            vec![end(EndRole::Peer, EndKind::Member, m(a)), end(EndRole::Peer, EndKind::Member, m(b))],
+        );
+        // Overseer: every other row oversees one of the Contains groups.
+        let to = if k % 2 == 0 {
+            end(EndRole::To, EndKind::Group, format!("g{}-{}", k % 10, k % 6))
+        } else {
+            end(EndRole::To, EndKind::Member, m(k * 7 + 2))
+        };
+        push(format!("ov{k}"), &overseer.id, vec![end(EndRole::From, EndKind::Member, m(300 + k)), to]);
+        // Exclusive on `from`: rows 50..60 contest a `from` that rows 0..10 already hold.
+        let from = if k < 50 { 200 + k } else { 200 + k - 50 };
+        push(
+            format!("ex{k:02}"),
+            &exclusive.id,
+            vec![end(EndRole::From, EndKind::Member, m(from)), end(EndRole::To, EndKind::Member, m(400 + k))],
+        );
+        // Present: member-member, or member-group on every third row.
+        let other = if k % 3 == 0 {
+            end(EndRole::Peer, EndKind::Group, format!("g{}-{}", (k + 3) % 10, k % 6))
+        } else {
+            end(EndRole::Peer, EndKind::Member, m(k * 11 + 250))
+        };
+        push(format!("pr{k}"), &present.id, vec![end(EndRole::Peer, EndKind::Member, m(k * 11)), other]);
+    }
+    // Reciprocal: 28 complete units (both directions) and four lone rows.
+    for u in 0..28 {
+        let (x, y) = (m(120 + 2 * u), m(121 + 2 * u));
+        push(
+            format!("rc{u}a"),
+            &reciprocal.id,
+            vec![end(EndRole::From, EndKind::Member, x.clone()), end(EndRole::To, EndKind::Member, y.clone())],
+        );
+        push(
+            format!("rc{u}b"),
+            &reciprocal.id,
+            vec![end(EndRole::From, EndKind::Member, y), end(EndRole::To, EndKind::Member, x)],
+        );
+    }
+    for u in 0..4 {
+        push(
+            format!("rc_lone{u}"),
+            &reciprocal.id,
+            vec![end(EndRole::From, EndKind::Member, m(180 + u)), end(EndRole::To, EndKind::Member, m(190 + u))],
+        );
+    }
+    for ty in [equivalent, overseer, exclusive, reciprocal, present] {
+        cfg.types.insert(ty.id.clone(), ty);
+    }
 }
 
 /// Eight configured layers and three named fronts, plus Body.
@@ -540,4 +662,645 @@ fn remap_preview_swap_does_not_swap_back() {
     let diff = preview(&cfg, &moment, &chats, &Inputs::default(), &swap);
     assert_eq!(diff.gains.iter().map(|m| m.heir.as_str()).collect::<Vec<_>>(), vec!["b"]);
     assert_eq!(diff.losses.iter().map(|m| m.member.as_str()).collect::<Vec<_>>(), vec!["a"]);
+}
+
+#[test]
+fn reciprocal_units_resolve_before_greedy_exclusivity() {
+    let mut cfg = Config { account_id: "acct".into(), release_caps: Some(IDENT4_RELEASE), ..Default::default() };
+    for id in ["a", "b", "c", "d", "x"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    cfg.groups.insert("g_empty".into(), Group { id: "g_empty".into(), kind: GroupKind::Group, ..Default::default() });
+    cfg.types.insert(
+        "bond".into(),
+        RelType {
+            id: "bond".into(),
+            directional: true,
+            reciprocal: true,
+            exclusive: Exclusive::All,
+            priority: 10,
+            effects: Effects { see: Some(Directed::FORWARD), ..Default::default() },
+            ..Default::default()
+        },
+    );
+    let pair = |id: &str, from: &str, to: &str, to_kind: EndKind, seq: u64| Relation {
+        id: id.into(),
+        type_id: "bond".into(),
+        ends: vec![
+            End { role: EndRole::From, kind: EndKind::Member, id: from.into() },
+            End { role: EndRole::To, kind: to_kind, id: to.into() },
+        ],
+        created_seq: Some(seq),
+        ..Default::default()
+    };
+    cfg.relations = vec![
+        // Unreciprocated a -> b arrives first (seq 1): must claim nothing.
+        pair("r1_unrecip", "a", "b", EndKind::Member, 1),
+        // Complete unit b <-> c (seq 2, 3): must be kept whole without colliding with itself or r1.
+        pair("r2_bc", "b", "c", EndKind::Member, 2),
+        pair("r3_cb", "c", "b", EndKind::Member, 3),
+        // Complete unit c <-> d (seq 4, 5): collides with kept b <-> c on c, set aside whole.
+        pair("r4_cd", "c", "d", EndKind::Member, 4),
+        pair("r5_dc", "d", "c", EndKind::Member, 5),
+        // Unreciprocated x -> empty group: must not vacuously pass reciprocity.
+        pair("r6_empty", "x", "g_empty", EndKind::Group, 6),
+    ];
+    let presence = quiet_body(vec![]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let counted = resolve(&cfg, &moment).counted;
+    let c = counted.value();
+    let see: Vec<(&str, &str)> =
+        c.edges.get(&Effect::See).into_iter().flatten().map(|e| (e.from.as_str(), e.to.as_str())).collect();
+    assert_eq!(see, vec![("c", "b"), ("b", "c")], "only the kept reciprocal unit b<->c produces edges");
+    assert_eq!(c.exclusive_set_aside, vec!["r4_cd", "r5_dc"], "only the losing complete unit is set aside");
+}
+
+#[test]
+fn ended_member_end_discards_row_at_eligibility() {
+    use super::lineage::{Lineage, Remap, RemapEntry, RemapMode, RemapScope};
+
+    let mut cfg = Config { account_id: "acct".into(), release_caps: Some(IDENT4_RELEASE), ..Default::default() };
+    for id in ["a", "a1", "a2", "b", "c", "gone"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    cfg.groups.insert(
+        "g_sub".into(),
+        Group { id: "g_sub".into(), kind: GroupKind::Subsystem, members: vec!["b".into()], ..Default::default() },
+    );
+    cfg.prefs.member_subsystem.insert("gone".into(), (Some("g_sub".into()), Hlc::new(1, 0, 1), "op1".into()));
+    cfg.lineage = Lineage {
+        remaps: vec![Remap {
+            id: "rm1".into(),
+            effective_at: 50,
+            scope: RemapScope::Partial,
+            entries: vec![
+                RemapEntry {
+                    id: "e1".into(),
+                    from: vec!["a".into()],
+                    to: vec!["a1".into(), "a2".into()],
+                    mode: RemapMode::Replaced,
+                    ..Default::default()
+                },
+                RemapEntry {
+                    id: "e2".into(),
+                    from: vec!["gone".into()],
+                    to: vec![],
+                    mode: RemapMode::Ended,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+    };
+    cfg.types.insert(
+        "t_excl".into(),
+        RelType {
+            id: "t_excl".into(),
+            is_symmetric: true,
+            exclusive: Exclusive::All,
+            priority: 10,
+            effects: Effects { see: Some(Directed::BOTH), ..Default::default() },
+            ..Default::default()
+        },
+    );
+    cfg.relations = vec![
+        // 3-end row where one end (`gone`) ended: must be inactive and claim nothing!
+        Relation {
+            id: "r1_three_with_ended".into(),
+            type_id: "t_excl".into(),
+            ends: vec![
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "b".into() },
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "c".into() },
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "gone".into() },
+            ],
+            created_seq: Some(1),
+            ..Default::default()
+        },
+        // 2-end row where `a` splits into [a1, a2] and `gone` ended: must be inactive and claim nothing!
+        Relation {
+            id: "r2_split_with_ended".into(),
+            type_id: "t_excl".into(),
+            ends: vec![
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "a".into() },
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "gone".into() },
+            ],
+            created_seq: Some(2),
+            ..Default::default()
+        },
+        // Live row on b and a1: must NOT be blocked by r1 or r2!
+        Relation {
+            id: "r3_live".into(),
+            type_id: "t_excl".into(),
+            ends: vec![
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "b".into() },
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "a1".into() },
+            ],
+            created_seq: Some(3),
+            ..Default::default()
+        },
+    ];
+    let presence = quiet_body(vec![]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let c = resolve(&cfg, &moment).counted;
+    let c = c.value();
+    assert!(c.exclusive_set_aside.is_empty(), "inactive rows with ended ends must claim nothing");
+    let see: Vec<(&str, &str)> =
+        c.edges.get(&Effect::See).into_iter().flatten().map(|e| (e.from.as_str(), e.to.as_str())).collect();
+    assert_eq!(see, vec![("b", "a1"), ("a1", "b")], "only r3_live acts; pref-only Contains for ended member dropped");
+}
+
+#[test]
+fn inseparable_false_overrides_lower_priority_before_closure() {
+    let mut cfg = Config { account_id: "acct".into(), release_caps: Some(IDENT4_RELEASE), ..Default::default() };
+    for id in ["a", "b", "c"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    cfg.types.insert(
+        "low_insep".into(),
+        RelType {
+            id: "low_insep".into(),
+            is_symmetric: true,
+            priority: 5,
+            effects: Effects { inseparable: Some(true), ..Default::default() },
+            ..Default::default()
+        },
+    );
+    cfg.types.insert(
+        "high_sep".into(),
+        RelType {
+            id: "high_sep".into(),
+            is_symmetric: true,
+            priority: 20,
+            effects: Effects { inseparable: Some(false), ..Default::default() },
+            ..Default::default()
+        },
+    );
+    let peer = |id: &str, ty: &str, x: &str, y: &str| Relation {
+        id: id.into(),
+        type_id: ty.into(),
+        ends: vec![
+            End { role: EndRole::Peer, kind: EndKind::Member, id: x.into() },
+            End { role: EndRole::Peer, kind: EndKind::Member, id: y.into() },
+        ],
+        ..Default::default()
+    };
+    cfg.relations =
+        vec![peer("r1", "low_insep", "a", "b"), peer("r2", "low_insep", "b", "c"), peer("r3", "high_sep", "a", "b")];
+    let presence = quiet_body(vec![]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let c = resolve(&cfg, &moment).counted;
+    let c = c.value();
+    assert!(!c.inseparable.contains_key("a"), "higher-priority inseparable:false must remove (a,b) before closure");
+    assert_eq!(
+        c.inseparable.get("b"),
+        Some(&crate::sort::set(["b".to_string(), "c".to_string()])),
+        "(b,c) remains inseparable"
+    );
+}
+
+#[test]
+fn profile_posts_is_one_level_direct_active_only_d441() {
+    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    for id in ["garden", "moss", "wren", "pip"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    cfg.members.insert("old".into(), Member { id: "old".into(), archived: true, ..Default::default() });
+    cfg.groups.insert(
+        "g_garden".into(),
+        Group {
+            id: "g_garden".into(),
+            kind: GroupKind::Subsystem,
+            members: vec!["moss".into(), "wren".into()],
+            ..Default::default()
+        },
+    );
+    cfg.groups.insert(
+        "g_wren".into(),
+        Group { id: "g_wren".into(), kind: GroupKind::Subsystem, members: vec!["pip".into()], ..Default::default() },
+    );
+    cfg.types.insert("contains".into(), RelType::contains());
+    cfg.types.insert(
+        "post_link".into(),
+        RelType {
+            id: "post_link".into(),
+            directional: true,
+            transitive: true,
+            effects: Effects { posts: Some(Directed::FORWARD), ..Default::default() },
+            ..Default::default()
+        },
+    );
+    cfg.relations = vec![
+        Relation {
+            id: "r1".into(),
+            type_id: "contains".into(),
+            ends: vec![
+                End { role: EndRole::From, kind: EndKind::Member, id: "garden".into() },
+                End { role: EndRole::To, kind: EndKind::Group, id: "g_garden".into() },
+            ],
+            ..Default::default()
+        },
+        Relation {
+            id: "r2".into(),
+            type_id: "contains".into(),
+            ends: vec![
+                End { role: EndRole::From, kind: EndKind::Member, id: "wren".into() },
+                End { role: EndRole::To, kind: EndKind::Group, id: "g_wren".into() },
+            ],
+            ..Default::default()
+        },
+        Relation {
+            id: "r3".into(),
+            type_id: "post_link".into(),
+            ends: vec![
+                End { role: EndRole::From, kind: EndKind::Member, id: "garden".into() },
+                End { role: EndRole::To, kind: EndKind::Member, id: "old".into() },
+            ],
+            ..Default::default()
+        },
+    ];
+    let presence = quiet_body(vec![]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let c = resolve(&cfg, &moment).counted;
+    assert_eq!(access::profile_posts(&cfg, c.value(), "garden"), vec!["garden", "moss", "wren"]);
+    assert_eq!(access::profile_posts(&cfg, c.value(), "wren"), vec!["wren", "pip"]);
+}
+
+#[test]
+fn one_shown_co_heir_exclusion_applies_to_all_types_not_group_ends_d538() {
+    use super::lineage::{Lineage, Remap, RemapEntry, RemapMode, RemapScope};
+
+    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    for id in ["a", "a1", "a2", "b", "m1", "m2"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    cfg.groups.insert(
+        "g_pair".into(),
+        Group {
+            id: "g_pair".into(),
+            kind: GroupKind::Group,
+            members: vec!["m1".into(), "m2".into()],
+            ..Default::default()
+        },
+    );
+    cfg.lineage = Lineage {
+        remaps: vec![Remap {
+            id: "rm1".into(),
+            effective_at: 50,
+            scope: RemapScope::Partial,
+            entries: vec![RemapEntry {
+                id: "e1".into(),
+                from: vec!["a".into()],
+                to: vec!["a1".into(), "a2".into()],
+                mode: RemapMode::Replaced,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    // Custom (non-Dual!) one_shown type
+    cfg.types.insert(
+        "custom_alt".into(),
+        RelType {
+            id: "custom_alt".into(),
+            is_symmetric: true,
+            priority: 15,
+            effects: Effects {
+                one_shown: Some(OneShown::In(vec![ShowScope::Fronts, ShowScope::Lists])),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    cfg.relations = vec![
+        Relation {
+            id: "r_member_split".into(),
+            type_id: "custom_alt".into(),
+            ends: vec![
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "a".into() },
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "b".into() },
+            ],
+            ..Default::default()
+        },
+        Relation {
+            id: "r_group_end".into(),
+            type_id: "custom_alt".into(),
+            ends: vec![
+                End { role: EndRole::Peer, kind: EndKind::Group, id: "g_pair".into() },
+                End { role: EndRole::Peer, kind: EndKind::Member, id: "m1".into() },
+            ],
+            ..Default::default()
+        },
+    ];
+    let presence = quiet_body(vec![entry("a1", "front"), entry("a2", "front"), entry("b", "front")]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let c = resolve(&cfg, &moment).counted;
+    let c = c.value();
+    // D-538: a1 and a2 came from one member end -> neither hides the other; b IS hidden.
+    assert!(
+        !c.hidden_lists.contains("a1") && !c.hidden_lists.contains("a2"),
+        "co-heirs both show: {:?}",
+        c.hidden_lists
+    );
+    assert!(c.hidden_lists.contains("b"), "other end b is hidden");
+    assert_eq!(c.hidden_fronts.get("acct"), Some(&crate::sort::set(["b".to_string()])));
+    // Distinct members expanded from a group end (m1, m2) still compete normally: m2 is hidden.
+    assert!(c.hidden_lists.contains("m2") && !c.hidden_lists.contains("m1"), "group end members still compete");
+}
+
+/// R2a1 r2 (Astra M1, IDENTITY §5.3): a `one_shown` row whose group end expands to nobody is
+/// inactive, for display too: it hides no one, groups no one and vetoes nothing, while its
+/// exclusivity claims stay. Once the group has a member, the row acts.
+#[test]
+fn empty_group_end_makes_a_one_shown_row_inactive_for_display() {
+    let peer = |kind: EndKind, id: &str| End { role: EndRole::Peer, kind, id: id.into() };
+    let ty = |id: &str, priority: i32, one_shown: OneShown, exclusive: Exclusive| RelType {
+        id: id.into(),
+        is_symmetric: true,
+        priority,
+        exclusive,
+        effects: Effects { one_shown: Some(one_shown), ..Default::default() },
+        ..Default::default()
+    };
+    let on = || OneShown::In(vec![ShowScope::Fronts, ShowScope::Lists]);
+    let config = |group: &[&str], types: Vec<RelType>, relations: Vec<Relation>| {
+        let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+        for id in ["a", "b", "c"] {
+            cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+        }
+        cfg.groups.insert(
+            "g".into(),
+            Group {
+                id: "g".into(),
+                kind: GroupKind::Group,
+                members: group.iter().map(|m| m.to_string()).collect(),
+                ..Default::default()
+            },
+        );
+        cfg.types = types.into_iter().map(|t| (t.id.clone(), t)).collect();
+        cfg.relations = relations;
+        cfg
+    };
+    let row = |id: &str, type_id: &str, ends: Vec<End>| Relation {
+        id: id.into(),
+        type_id: type_id.into(),
+        ends,
+        ..Default::default()
+    };
+    let presence = quiet_body(vec![entry("a", "front"), entry("b", "front")]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let hidden = |cfg: &Config| {
+        let c = resolve(cfg, &moment).counted;
+        (c.value().hidden_lists.clone(), c.value().hidden_fronts.clone())
+    };
+    let abg = || vec![peer(EndKind::Member, "a"), peer(EndKind::Member, "b"), peer(EndKind::Group, "g")];
+
+    // One row: a, b and an empty group. Nobody is hidden until the group has a member.
+    let types = vec![ty("t", 10, on(), Exclusive::Off)];
+    let (lists, fronts) = hidden(&config(&[], types.clone(), vec![row("r", "t", abg())]));
+    assert!(lists.is_empty() && fronts.is_empty(), "empty group end: no suppression ({lists:?}, {fronts:?})");
+    let (lists, _) = hidden(&config(&["c"], types, vec![row("r", "t", abg())]));
+    assert!(lists.contains("b") && !lists.contains("a"), "the group filled: the row acts ({lists:?})");
+
+    // No veto: a higher-priority `one_shown: off` row with an empty group end does not stop a
+    // lower-priority row from hiding b.
+    let types = vec![ty("veto", 50, OneShown::Off, Exclusive::Off), ty("t", 10, on(), Exclusive::Off)];
+    let rows = vec![
+        row("r_veto", "veto", abg()),
+        row("r_on", "t", vec![peer(EndKind::Member, "a"), peer(EndKind::Member, "b")]),
+    ];
+    let (lists, _) = hidden(&config(&[], types.clone(), rows.clone()));
+    assert!(lists.contains("b"), "an inactive row vetoes nothing ({lists:?})");
+    let (lists, _) = hidden(&config(&["c"], types, rows));
+    assert!(lists.is_empty(), "the group filled: the veto acts ({lists:?})");
+
+    // Claims stay: an exclusive type's inactive row still holds a and b, so a later row of that
+    // type is set aside and hides no one (§5.3: empty ends do not restart exclusivity).
+    let types = vec![ty("x", 10, on(), Exclusive::All)];
+    let rows =
+        vec![row("r1", "x", abg()), row("r2", "x", vec![peer(EndKind::Member, "a"), peer(EndKind::Member, "b")])];
+    let (lists, fronts) = hidden(&config(&[], types, rows));
+    assert!(lists.is_empty() && fronts.is_empty(), "claims retained: r2 stays aside ({lists:?})");
+}
+
+#[test]
+fn acting_widens_to_all_types_only_with_ident4() {
+    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    for id in ["sol", "luna"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    let dual = RelType::dual("acct");
+    let dual_id = dual.id.clone();
+    cfg.types.insert(dual_id.clone(), dual);
+    cfg.relations.push(Relation {
+        id: "r_dual".into(),
+        type_id: dual_id,
+        ends: vec![
+            End { role: EndRole::Peer, kind: EndKind::Member, id: "sol".into() },
+            End { role: EndRole::Peer, kind: EndKind::Member, id: "luna".into() },
+        ],
+        ..Default::default()
+    });
+    let presence = quiet_body(vec![entry("sol", "front")]);
+    let moment = Moment { at: 100, presence: &presence, reader: None };
+    let c = resolve(&cfg, &moment).counted;
+    let chats: access::Chats = crate::sort::map([(
+        "d1".to_string(),
+        access::Chat {
+            id: "d1".into(),
+            kind: access::ChannelKind::MemberDm,
+            space: access::SpaceKind::Dm,
+            listed: Ok(vec!["luna".into()]),
+            ..Default::default()
+        },
+    )]);
+    // The deploy-5 release: a Dual acts on display only (R2a1 r2, Astra H1, Fox H1).
+    assert!(!access::chat(&cfg, c.value(), &chats, "d1", None).visible, "no ident4: Dual see does not act");
+    assert!(!access::may_speak(&cfg, c.value(), &chats, "d1", "sol"), "no ident4: Dual act does not act");
+    // R2a2's release: every type acts.
+    let cfg = Config { release_caps: Some(IDENT4_RELEASE), ..cfg };
+    let c = resolve(&cfg, &moment).counted;
+    assert!(access::chat(&cfg, c.value(), &chats, "d1", None).visible, "ident4: Dual see acts");
+    assert!(access::may_speak(&cfg, c.value(), &chats, "d1", "sol"), "ident4: Dual act acts");
+}
+
+// ─── the config-derived graph, reused across presence-only resolves (R2a1 r3) ─────────────
+
+/// Six members: a Dual (sol, luna), an Overseer row in force on `[200, 500)`, a custom `watch`
+/// type that acts only under ident4, and `extra` more custom rows (a config edit adds one).
+fn reuse_config(extra: usize, caps: Option<&'static [&'static str]>) -> Config {
+    let mut cfg = Config { account_id: "acct".into(), release_caps: caps, ..Default::default() };
+    for id in ["sol", "luna", "ash", "bea", "cy", "dee"] {
+        cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
+    }
+    let member = |role: EndRole, id: &str| End { role, kind: EndKind::Member, id: id.into() };
+    let dual = RelType::dual("acct");
+    let overseer = RelType::overseer("acct");
+    let watch = RelType {
+        id: "watch".into(),
+        ends: serde_json::json!({"from": ["member"], "to": ["member"]}),
+        directional: true,
+        effects: Effects { see: Some(Directed::FORWARD), act: Some(Directed::FORWARD), ..Default::default() },
+        ..Default::default()
+    };
+    cfg.relations.push(Relation {
+        id: "r_dual".into(),
+        type_id: dual.id.clone(),
+        ends: vec![member(EndRole::Peer, "sol"), member(EndRole::Peer, "luna")],
+        ..Default::default()
+    });
+    cfg.relations.push(Relation {
+        id: "r_over".into(),
+        type_id: overseer.id.clone(),
+        ends: vec![member(EndRole::From, "ash"), member(EndRole::To, "bea")],
+        since_at: Some(200),
+        until_at: Some(500),
+        ..Default::default()
+    });
+    let names = ["sol", "luna", "ash", "bea", "cy", "dee"];
+    for i in 0..=extra {
+        cfg.relations.push(Relation {
+            id: format!("r_watch{i}"),
+            type_id: "watch".into(),
+            ends: vec![member(EndRole::From, names[(i + 4) % 6]), member(EndRole::To, names[i % 6])],
+            ..Default::default()
+        });
+    }
+    for ty in [dual, overseer, watch] {
+        cfg.types.insert(ty.id.clone(), ty);
+    }
+    cfg
+}
+
+fn reuse_presence(front: &str) -> crate::front_projection::Current {
+    quiet_body(vec![entry(front, "front")])
+}
+
+/// Resolves with `cache` and checks the answer equals a fresh resolve; whether the graph was reused.
+fn reused_equals_fresh(cfg: &Config, revision: &str, at: i64, front: &str, cache: &mut GraphCache) -> bool {
+    let presence = reuse_presence(front);
+    let moment = Moment { at, presence: &presence, reader: None };
+    let fresh = resolve(cfg, &moment);
+    let reused = resolve_reusing(cfg, &moment, revision, cache);
+    assert_eq!(reused.counted, fresh.counted, "rev {revision} at {at} fronting {front}");
+    assert_eq!(reused.presence, fresh.presence);
+    cache.reused()
+}
+
+#[test]
+fn a_presence_only_resolve_reuses_the_config_graph() {
+    let cfg = reuse_config(1, Some(IDENT4_RELEASE));
+    let mut cache = GraphCache::default();
+    assert!(!reused_equals_fresh(&cfg, "c1", 300, "sol", &mut cache), "the first resolve fills");
+    assert!(reused_equals_fresh(&cfg, "c1", 301, "ash", &mut cache), "a switch inside the window reuses");
+    assert!(reused_equals_fresh(&cfg, "c1", 499, "bea", &mut cache), "up to the window's last instant");
+}
+
+#[test]
+fn a_config_change_rebuilds_the_graph() {
+    let mut cache = GraphCache::default();
+    assert!(!reused_equals_fresh(&reuse_config(1, Some(IDENT4_RELEASE)), "c1", 300, "sol", &mut cache));
+    // One more relation row is a new config revision: the graph is rebuilt, not reused.
+    let edited = reuse_config(2, Some(IDENT4_RELEASE));
+    assert!(!reused_equals_fresh(&edited, "c2", 300, "sol", &mut cache), "a new revision rebuilds");
+    assert!(reused_equals_fresh(&edited, "c2", 300, "cy", &mut cache));
+}
+
+#[test]
+fn a_release_caps_change_rebuilds_the_graph() {
+    let mut cache = GraphCache::default();
+    // The same config revision under two releases: acting() reads the release (Astra H1).
+    assert!(!reused_equals_fresh(&reuse_config(1, None), "c1", 300, "sol", &mut cache));
+    assert!(
+        !reused_equals_fresh(&reuse_config(1, Some(IDENT4_RELEASE)), "c1", 300, "sol", &mut cache),
+        "ident4 rebuilds"
+    );
+    assert!(!reused_equals_fresh(&reuse_config(1, None), "c1", 300, "sol", &mut cache), "and so does a rollback");
+}
+
+#[test]
+fn crossing_a_timed_row_boundary_rebuilds_the_graph() {
+    let cfg = reuse_config(1, Some(IDENT4_RELEASE));
+    let mut cache = GraphCache::default();
+    assert!(!reused_equals_fresh(&cfg, "c1", 100, "ash", &mut cache), "before the Overseer row");
+    assert!(reused_equals_fresh(&cfg, "c1", 199, "ash", &mut cache));
+    assert!(!reused_equals_fresh(&cfg, "c1", 200, "ash", &mut cache), "its since_at");
+    assert!(!reused_equals_fresh(&cfg, "c1", 500, "ash", &mut cache), "its until_at");
+    assert!(!reused_equals_fresh(&cfg, "c1", 499, "ash", &mut cache), "and back before it");
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+    /// Reused and fresh resolves agree over any sequence of switches, config edits, release
+    /// changes and clock moves (the moves cross the Overseer row's window both ways).
+    #[test]
+    fn reused_resolves_equal_fresh_ones(steps in proptest::collection::vec((0u8..4, 0u8..6), 1..40)) {
+        let names = ["sol", "luna", "ash", "bea", "cy", "dee"];
+        let (mut extra, mut ident4, mut at, mut front, mut revision) = (0usize, true, 300i64, "sol", 0u32);
+        let mut cache = GraphCache::default();
+        for (kind, value) in steps {
+            match kind {
+                0 => front = names[value as usize],
+                1 => {
+                    extra = value as usize;
+                    revision += 1;
+                }
+                2 => ident4 = value % 2 == 0,
+                _ => at = [100, 199, 200, 350, 499, 500][value as usize],
+            }
+            let cfg = reuse_config(extra, if ident4 { Some(IDENT4_RELEASE) } else { None });
+            reused_equals_fresh(&cfg, &format!("c{revision}"), at, front, &mut cache);
+        }
+    }
+}
+
+#[test]
+fn starter_templates_match_d540_and_omit_duality() {
+    let acct = "a1";
+    // Four D-540 templates exist; Duality is dropped.
+    for name in ["contains", "dual", "equivalent", "overseer"] {
+        let id = stable_id(acct, &format!("reltype:{name}"));
+        assert_eq!(template(acct, &id), Some(name));
+        let (tid, patches) = template_patches(acct, name).expect("template patches exist");
+        assert_eq!(tid, id);
+        assert!(patches[0]["name"].is_string(), "{name} v1 patch has name");
+        assert_eq!(patches[1]["template"], name, "{name} v2 patch carries template");
+    }
+    assert_eq!(template(acct, &stable_id(acct, "reltype:duality")), None);
+    assert!(template_patches(acct, "duality").is_none());
+
+    // Permanent templates: only contains and dual.
+    assert!(is_permanent_template(acct, &stable_id(acct, "reltype:contains")));
+    assert!(is_permanent_template(acct, &stable_id(acct, "reltype:dual")));
+    assert!(!is_permanent_template(acct, &stable_id(acct, "reltype:equivalent")));
+    assert!(!is_permanent_template(acct, &stable_id(acct, "reltype:overseer")));
+
+    // Exact §5.4 / D-540 defaults (D-265: see_messages never on in any template):
+    let eq = RelType::equivalent(acct);
+    assert!(eq.is_symmetric && !eq.directional && eq.transitive);
+    assert_eq!(eq.priority, 30);
+    assert_eq!(eq.effects.see, Some(Directed::BOTH));
+    assert_eq!(eq.effects.act, Some(Directed::BOTH));
+    assert_eq!(eq.effects.side, Some(Directed::BOTH));
+    assert_eq!(eq.effects.inseparable, Some(true));
+    assert_eq!(eq.effects.one_shown, Some(OneShown::Off));
+    assert_eq!(eq.effects.see_messages, Some(Directed::OFF));
+    assert!(matches!(eq.effects.present, Some(PresentValue::ByPurpose(ref m)) if m.len() == 5));
+
+    let ov = RelType::overseer(acct);
+    assert!(!ov.is_symmetric && ov.directional && !ov.transitive);
+    assert_eq!(ov.priority, 10);
+    assert_eq!(ov.effects.see, Some(Directed::FORWARD));
+    assert_eq!(ov.effects.listed, Some(Directed::FORWARD));
+    assert_eq!(ov.effects.act, Some(Directed::OFF));
+    assert_eq!(ov.effects.inseparable, Some(false));
+    assert_eq!(ov.effects.present, Some(PresentValue::Off));
+    assert_eq!(ov.effects.see_messages, Some(Directed::OFF));
+
+    let dual = RelType::dual(acct);
+    assert_eq!(dual.priority, 25);
+    assert_eq!(dual.effects.see, Some(Directed::BOTH));
+    assert_eq!(dual.effects.act, Some(Directed::BOTH));
+    assert_eq!(dual.effects.inseparable, Some(false));
+    assert_eq!(dual.effects.see_messages, Some(Directed::OFF));
+    assert!(matches!(dual.effects.one_shown, Some(OneShown::In(ref s)) if s.len() == 3));
 }

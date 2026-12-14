@@ -278,7 +278,7 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | `post.edit` / `post.delete` / `post.set_visibility` | | APP / LWW-F |
 | `draft.set` / `draft.delete` | composer drafts (per channel or post), synced | LWW-F |
 | `highlight.add` / `highlight.remove` / `highlight.reorder` | `{profile_member_id, post_id, sort_key}` | SET + LWW-F |
-| `relationship.set` | `{form, type_id, note, to_label, visibility, since_at, until_at, certain, condition, supersedes, migration_source, priority, ends, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present}` (v2 sparse, IDENTITY §3.2, v1 unchanged) | LWW-F |
+| `relationship.set` | `{form, type_id, note, to_label, visibility, since_at, until_at, certain, condition, supersedes, migration_source, priority, ends, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present}` (v2–v3 sparse, IDENTITY §3.2, D-537: v3 adds `"inherit"` override reset; v1 unchanged) | LWW-F |
 | `relationship.delete` | | LWW-F |
 | `reltype.set` | `{arity, directional, reciprocal, transitive, exclusive, template, priority, ends, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present}` (v2 sparse, IDENTITY §3.2, v1 unchanged) | LWW-F |
 | `reltype.delete` | | LWW-F |
@@ -1050,6 +1050,20 @@ server's `remap::load` and a device's `lineage::from_projection` hand it the row
 The first applied `remap.create` or `remap.reverse` adds `ident2` to `account.needs` (IDENTITY §11.1,
 `accounts::add_need`); a rebuild derives it again. A device that does not state `ident2` is then
 read-only for the account, so the remap screens (I3b, I3c) ship in one deploy with the hosts stating it.
+
+### 4.1d Relation provenance and explicit legacy Contains targets (migration 0044, IDENTITY §3.6, §5.3 step 2, slice R2a1)
+
+Migration `0044_rel_prov` adds replay-derived columns to `relationship` and `pref` (both in
+`project::DERIVED`, rebuilt from the log):
+
+- `relationship`: `created_seq` (minimum accepted `seq` across valid `relationship.set` ops),
+  `created_hlc` (minimum `hlc`), `link_hlc` and `link_op_id` (winning explicit non-migration link
+  control by greatest HLC, smallest op id), `explicit_ends` (winning explicit `ends` JSON array,
+  persisted separately from `migration_source` writes so a delayed stale migration can never
+  overwrite an explicit target), and `explicit_deleted` (whether the winning explicit control was
+  `relationship.delete`). `relation_end` indexes `explicit_ends` when present.
+- `pref`: `op_id` beside `hlc`, projected with canonical `(hlc, op_id)` LWW so equal-HLC ties
+  against `relationship.link_op_id` agree across live ingest, rebuilds, and core projections.
 
 ### 4.2 Front entry JSON
 

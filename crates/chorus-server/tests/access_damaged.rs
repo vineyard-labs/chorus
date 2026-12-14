@@ -106,7 +106,7 @@ impl FixtureWorld {
                     kind: (*kind).into(),
                     is_admin,
                     suspended: false,
-                    needs_ident_level: 0,
+                    needs: Vec::new(),
                     avatar_blob: None,
                     display_name: None,
                     handle: None,
@@ -1981,10 +1981,11 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     db_op(&w.env, |conn| {
         conn.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'system', 0)", [&echo]).unwrap();
         chorus_server::access::scope::grant(conn, &echo, &sc_e).unwrap();
-        chorus_server::accounts::add_need(conn, &echo, chorus_core::sync::CAP_IDENT2).unwrap();
+        conn.execute("UPDATE account SET needs = '[\"ident2\"]' WHERE id = ?1", [&echo]).unwrap();
     });
     let mut echo_facts = w.reflog.accounts[&a].clone();
-    (echo_facts.id, echo_facts.is_admin, echo_facts.needs_ident_level) = (echo.clone(), false, 2);
+    (echo_facts.id, echo_facts.is_admin, echo_facts.needs) =
+        (echo.clone(), false, vec![chorus_core::sync::CAP_IDENT2.into()]);
     w.reflog.accounts.insert(echo.clone(), echo_facts);
     let shape_text = chorus_core::keys::records::shape("key.wrap", &c, &bad_wrap).unwrap_err().message;
     let replay_ids: Vec<String> = (0..40).map(|_| w.next_id(950)).collect();

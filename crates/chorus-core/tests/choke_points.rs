@@ -340,3 +340,111 @@ fn the_held_grammar_scan_catches_each_way_the_rule_is_broken() {
     }
     assert!(held_grammar(HELD, "pub const ITEM_PREFIX: &str = \"held:\";").is_empty());
 }
+
+// ---- which row is §3.6's bridge, and which write is a pref copy --------------------------------
+//
+// IDENTITY §3.6: the `member_subsystem:` pref competes only with the stable bridge, the Contains row
+// with exactly the `from` member → `to` group pair at `legacy_contains_id(m)`, and only a sourced
+// write that is the whole bridge is a pref copy. `identity::is_stable_bridge` and
+// `identity::is_pref_copy` answer that for projection, the gate and the resolver (R2a1 r5, Astra
+// High). A second site that finds the stable id, or reads `migration_source`, is re-deriving the
+// answer. Every crate's `src` is scanned, up to its `#[cfg(test)] mod`: a `#[cfg(test)]` on one
+// item mid-file does not end the scan.
+
+/// (file under `crates/`, function) that may ask the question. The id's own definition, the
+/// predicate, the resolver's pref competition (which asks the predicate for the row at that id),
+/// and the client export writers use to name the row they write.
+const BRIDGE_SITES: &[(&str, &str)] = &[
+    ("chorus-core/src/identity/mod.rs", "legacy_contains_id"),
+    ("chorus-core/src/identity/relations.rs", "is_stable_bridge"),
+    ("chorus-core/src/identity/relations.rs", "is_sourced"),
+    ("chorus-core/src/identity/expand.rs", "containment_links"),
+    ("chorus-core/src/api.rs", "contains_row_id"),
+];
+
+/// Every line of `source` outside [`BRIDGE_SITES`] that finds the stable id or reads a write's
+/// `migration_source`, as `line: text`.
+fn bridge_answers(file: &str, source: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut function = String::new();
+    let mut after_cfg_test = false;
+    for (number, line) in source.lines().enumerate() {
+        if after_cfg_test && line.trim_start().starts_with("mod ") {
+            break;
+        }
+        after_cfg_test = line.trim_start().starts_with("#[cfg(test)]");
+        let code = line.split("//").next().unwrap_or_default();
+        if let Some(name) = fn_name(code) {
+            function = name;
+        }
+        let asks = code.contains("legacy_contains_id(") || code.contains("get(\"migration_source\")");
+        if asks && !BRIDGE_SITES.iter().any(|(f, name)| *f == file && *name == function) {
+            found.push(format!("{}: {}", number + 1, line.trim()));
+        }
+    }
+    found
+}
+
+#[test]
+fn only_the_bridge_predicate_finds_the_stable_contains_row() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    for krate in ["chorus-core", "chorus-server", "chorus-wasm", "chorus-ffi"] {
+        sources(&crates.join(krate).join("src"), &mut files);
+    }
+    files.sort();
+    let mut offenders = Vec::new();
+    let mut seen = Vec::new();
+    for path in &files {
+        let rel = path.strip_prefix(&crates).expect("under crates").to_string_lossy().replace('\\', "/");
+        // a module's test file is test code, like a `#[cfg(test)] mod`
+        if rel.ends_with("/tests.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).expect("read");
+        for (file, name) in BRIDGE_SITES {
+            if *file == rel && text.contains(&format!("fn {name}(")) {
+                seen.push(*name);
+            }
+        }
+        offenders.extend(bridge_answers(&rel, &text).into_iter().map(|site| format!("crates/{rel}:{site}")));
+    }
+    for (_, name) in BRIDGE_SITES {
+        assert!(seen.contains(name), "the scan did not find fn {name}: update BRIDGE_SITES");
+    }
+    assert!(
+        offenders.is_empty(),
+        "these decide which row is §3.6's bridge, or which write is a pref copy, outside \
+         identity::is_stable_bridge / is_pref_copy; ask those instead (D-443):\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn the_bridge_scan_catches_each_way_the_rule_is_broken() {
+    for (file, source) in [
+        // the resolver's r4 lookup: any row at the stable id
+        ("chorus-core/src/identity/expand.rs", "fn live_rows() {\n    by_id.get(legacy_contains_id(a, m).as_str())\n}"),
+        ("chorus-core/src/sync.rs", "fn needs_for() {\n    if p.get(\"migration_source\").is_some() {}\n}"),
+        ("chorus-server/src/project.rs", "fn apply() {\n    let id = identity::legacy_contains_id(a, m);\n}"),
+        // an allowed name in another file
+        ("chorus-core/src/sync.rs", "fn is_stable_bridge() {\n    legacy_contains_id(a, m)\n}"),
+        // a test attribute on one item does not end the scan
+        ("chorus-core/src/sync.rs", "#[cfg(test)]\nfn helper() {}\nfn f() {\n    legacy_contains_id(a, m)\n}"),
+    ] {
+        assert!(!bridge_answers(file, source).is_empty(), "{source} was not caught");
+    }
+    for (file, source) in [
+        ("chorus-core/src/identity/relations.rs", "fn is_stable_bridge() {\n    row_id == legacy_contains_id(a, m)\n}"),
+        ("chorus-core/src/identity/expand.rs", "fn containment_links() {\n    let r = legacy_contains_id(a, m);\n}"),
+        ("chorus-core/src/sync.rs", "fn needs_for() {\n    if identity::is_sourced_link_control(o) {}\n}"),
+        ("chorus-core/src/sync.rs", "/// at `legacy_contains_id(m)`\nfn f() {}"),
+        ("chorus-core/src/op.rs", "const KEYS: &[&str] = &[\"migration_source\"];"),
+        (
+            "chorus-server/src/project.rs",
+            "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { legacy_contains_id(a, m); }\n}",
+        ),
+    ] {
+        assert!(bridge_answers(file, source).is_empty(), "{source} was caught");
+    }
+}

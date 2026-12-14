@@ -2333,7 +2333,17 @@ fn g1_seal_gate(w: &World, s: &Subject, trace: &mut Vec<TraceStep>) -> Result<()
     if w.accounts.get(&s.account).is_some_and(|a| a.suspended) {
         return Ok(());
     }
-    let needs: Vec<&str> = if w.keys.sealed(&s.account) { vec![crate::sync::CAP_SEAL1] } else { Vec::new() };
+    let mut needs: Vec<&str> = Vec::new();
+    if w.keys.sealed(&s.account) {
+        needs.push(crate::sync::CAP_SEAL1);
+    }
+    if let Some(a) = w.accounts.get(&s.account) {
+        for n in &a.needs {
+            if !n.starts_with("ident") && !needs.contains(&n.as_str()) {
+                needs.push(n.as_str());
+            }
+        }
+    }
     if !crate::sync::gates_met(caps, &needs) {
         return record_write_fail(
             trace,
@@ -2346,14 +2356,20 @@ fn g1_seal_gate(w: &World, s: &Subject, trace: &mut Vec<TraceStep>) -> Result<()
     Ok(())
 }
 
-/// **G1, the identity level gate** (IDENTITY §11.2, D-185): whether the device is below its account's
-/// identity level. Asked right after the seal gate, which wins, and before any shape or pending file:
-/// the first thing such a device is told is to update, and the op is judged by the other rules when it
-/// is sent again. Live only: a restore replay puts back what was accepted once. A suspended account's
-/// push is held before it.
+/// **G1, the identity capability gate** (IDENTITY §11.2, D-185, D-536): whether the device lacks
+/// any exact identity capability its account needs (`sync::gates_met`). Asked right after the seal
+/// gate, which wins, and before any shape or pending file: the first thing such a device is told
+/// is to update, and the op is judged by the other rules when it is sent again. Live only: a
+/// restore replay puts back what was accepted once. A suspended account's push is held before it.
 fn below_level(w: &World, s: &Subject) -> bool {
-    let Principal::Device { ident_level, .. } = &s.principal else { return false };
-    w.accounts.get(&s.account).is_some_and(|a| !a.suspended && *ident_level < a.needs_ident_level)
+    let Principal::Device { caps, .. } = &s.principal else { return false };
+    w.accounts.get(&s.account).is_some_and(|a| {
+        if a.suspended {
+            return false;
+        }
+        let ident_needs: Vec<&str> = a.needs.iter().filter(|n| n.starts_with("ident")).map(String::as_str).collect();
+        !crate::sync::gates_met(caps, &ident_needs)
+    })
 }
 
 /// What a device [`below_level`] still writes: its read marks, and the prefs of its own device.

@@ -779,8 +779,8 @@ their columns (or `HANDLED` entries: `ends` → `relation_end`, `entries` → `r
 
 ### 3.4 `PROJECTION_VERSION` and caches
 
-`projector::PROJECTION_VERSION` (now 13; 10 is D-488 phase 2C's whole-copy snapshot digest, see SYNC
-§7.3; 11 is I3a remaps; 12 is D1a relations v2 and Dual groups; 13 is I2a1's explicit event versions) goes up once in each slice that changes what core
+`projector::PROJECTION_VERSION` (now 14; 10 is D-488 phase 2C's whole-copy snapshot digest, see SYNC
+§7.3; 11 is I3a remaps; 12 is D1a relations v2 and Dual groups; 13 is I2a1's explicit event versions; 14 is R2a1's v3 `"inherit"` overrides and relation provenance) goes up once in each slice that changes what core
 recognizes: I1 (relationship and type v2), I2 (the held set inside `front_systems`, review v2), I3
 (remaps), I4 (general effects and time_rules), I5 (compositions), I6 (v3 front changes, locks, layer following), I7 (view rules). Saved
 web projections then rebuild from their retained ops (FRONTS "Saved web UI projections"); nothing
@@ -812,6 +812,11 @@ with **no new link clock**: its effective link value/clock is the current winnin
 own creation HLC. An old device may still edit while the account needs no identity level (§11.1);
 a later-arriving old pref edit therefore still wins. Do not manufacture a
 user edit to repair a stale migration; the projected row follows the pref while it is fallback.
+The materialization is the whole row: a `migration_source` write that does not itself name the
+Contains type and the exact pair at the stable id (a sparse edit, or a row of another type there)
+is an ordinary link control with its own clock, so the answer never depends on arrival order
+(R2a1 r4). Because such a write can point the row away from the pref that an old device reads, it
+sets `ident1` (§11.1), so projection, the resolver and the gate read it alike (R2a1 r5).
 
 New clients **write both** on an explicit link/unlink: an ordinary (non-migration) ends edit or
 tombstone/restore and the matching pref value in one batch. Projection persists the winning
@@ -825,7 +830,13 @@ overrides independently by LWW-F; an old pref edit does not erase them. Concurre
 reference the same stable row; their source ids are provenance only. From the same ops these
 candidates and their total order are identical; arrival order and the migrating device's clock
 cannot replace a newer user intent. Additional Contains rows are ordinary rows; this bridge applies
-only to the stable legacy link.
+only to the stable legacy link: a row of the Contains type at that id whose ends are exactly the
+`from` member and one `to` group, in either order (R2a1 r4). Core answers that in one predicate,
+`identity::is_stable_bridge`, which projection, the gate and the resolver all ask (D-443). Any other
+row at that id (another type, an extra end) is an ordinary row in all three: the pref never
+competes with it, so it never takes the pref's group, an unlink never hides it and a newer pref
+never restores it once deleted. The pref then acts as though no row were there and adds its own
+Contains link under the same id beside that row (R2a1 r5).
 
 **Several members, one group (D-521).** Prefs are keyed by member, so two members may name the same
 group G (the halves of a dual sharing their subsystem, §5.4.1). Each migrates to its own stable row
@@ -2667,12 +2678,15 @@ In step 1 a Dual type or row sets no level, nor does a second member's pref nami
 contained group (D-521): only `one_shown` display acts, which an old device simply does not do
 (§5.4.1); step 2's server derives `ident4` via `sync::needs_for` over all applied ops (and
 backfills `account.needs` on deploy, covering live/deleted Duals, custom functional v2 patches and
-changed Contains templates, so step 2's web and Android builds state `ident4` in the same deploy,
+changed Contains templates, judged per accepted patch so an edit later reverted still counts, so step 2's web and Android builds state `ident4` in the same deploy,
 §13.2). A Basic name-only custom relationship type (v1 `reltype.set` with every effect off, D-534)
 sets **no** capability. The migration of §3.6 sets no capability (old devices keep reading the pref), nor does the shipped
-Contains template written unchanged, nor the stable legacy link row (`contains:<m>`) written with
+Contains template written unchanged, nor the stable legacy link row (`contains:<m>`, with exactly the
+`from` member `m` → `to` group pair, in either order) written with
 only `form`, `type_id`, `ends`, `note`, `to_label`, `visibility` or `migration_source` beside its
-pref (§3.6's dual write). `view.rule` sets none (it is soft and device-only; an old device ignores
+pref (§3.6's dual write). A `migration_source` write that is not itself the whole row (no Contains
+`type_id` or not the exact pair in its own payload) is a link control, not a pref copy, and sets
+`ident1` (R2a1 r5). `view.rule` sets none (it is soft and device-only; an old device ignores
 it harmlessly). `identity.fronting_layers` (D-260) sets a level only when it is narrower than the
 default: then it narrows the `access` pool, so members' private chats hide on our updated
 devices and in the server's search and pings, while an old device keeps its hard-coded
@@ -2985,7 +2999,11 @@ with eight configured layers, and 400 chats. No general relation or per-layer-fo
 needed. I4 adds 300 general relation rows; I5 adds nested compositions; I6 adds v2 multilayer
 presence, locks, mixed following and batch-clash cases to that same bench. Measure 400 channel
 queries after a switch, not 400 account resolves. Full cold resolve ≤ 10 ms, warm presence-only
-resolve ≤ 2 ms, warm may_speak ≤ 0.2 ms, wasm ≤ 3× native. These targets do not replace SPEC §9:
+resolve ≤ 2 ms, warm may_speak ≤ 0.2 ms, wasm ≤ 3× native. A warm presence-only resolve
+reuses stage 3's config-derived half (eligible rows, `one_shown` rules, edge graphs, closed
+cycles) through `identity::resolve_reusing` and a caller-held `expand::GraphCache`. The cache is
+keyed on the caller's config revision, the release's enabled capabilities and
+`identity::timed_bounds`'s window, and has no global state (R2a1 r3). These targets do not replace SPEC §9:
 server ingestion ≥ 2000 ops/s, local send ≤ 50 ms, cross-device switch ≤ 1 s p95, widget ≤ 150 ms,
 member search ≤ 16 ms, opening script ≤ 300 KB gz and async wasm ≤ 560 KB gz (D-524). Include ledger and
 release-journal updates in the end-to-end measurements. Prefix replay uses checkpoints indexed

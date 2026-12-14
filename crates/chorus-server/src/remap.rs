@@ -2,7 +2,7 @@
 //!
 //! Three things, each the one place it happens:
 //! - [`project`]: `remap.create` and `remap.reverse` into `remap`, `remap_entry` and `remap_member`
-//!   (migration 0042), and the account's needs gain `ident2` (§11.1, through `accounts::add_need`);
+//!   (migration 0042), and the account's needs grow through `accounts::sync_needs` (§11.1, D-536);
 //! - [`load`]: those rows for one account, handed to `chorus_core::identity::lineage::from_rows`, the
 //!   one reader of the remap tables on devices and here (D-443; `tests/access_choke_point.rs` guards
 //!   it). `access::identity` fills `Config.lineage` from it (I3f);
@@ -37,7 +37,7 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
                OR (excluded.reversed_hlc = remap.reversed_hlc AND excluded.reversed_op < remap.reversed_op)",
         )?
         .execute(params![id, account, reversed.then(|| o.time()), o.hlc.to_string(), o.id])?;
-        return crate::accounts::add_need(conn, account, chorus_core::sync::CAP_IDENT2);
+        return crate::accounts::sync_needs(conn, account, std::iter::once(o));
     }
     // `validate_new` checked the payload at ingest; a stored op that does not parse projects nothing
     let Ok(r) = serde_json::from_value::<Remap>(o.payload.clone()) else { return Ok(()) };
@@ -93,7 +93,7 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             }
         }
     }
-    crate::accounts::add_need(conn, account, chorus_core::sync::CAP_IDENT2)
+    crate::accounts::sync_needs(conn, account, std::iter::once(o))
 }
 
 const REMAPS: &str = "SELECT id, effective_at, until_at, scope, root_id, maintainer_id, visibility, companion_ids,

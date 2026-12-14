@@ -750,14 +750,14 @@ pub(crate) fn foreign_reference(
                 if (marked || o.v == 1)
                     && conn.query_row(
                         "SELECT EXISTS(SELECT 1 FROM op WHERE kind='relationship.set' AND entity_id=?1 AND scope=?2 AND
- ((?3 AND v=1) OR (NOT ?3 AND v=2 AND json_extract(payload,'$.form')='v2')))",
+ ((?3 AND v=1) OR (NOT ?3 AND v>=2 AND json_extract(payload,'$.form')='v2')))",
                         params![id, o.scope, marked],
                         |r| r.get::<_, bool>(0),
                     )?
                 {
                     return Ok(Some("relationship form conflict".into()));
                 }
-                if o.v == 2 {
+                if o.v >= 2 {
                     let stored = conn
                         .query_row(
                             "SELECT type_id,ends,since_at,until_at FROM relationship WHERE id=?1 AND account_id=?2",

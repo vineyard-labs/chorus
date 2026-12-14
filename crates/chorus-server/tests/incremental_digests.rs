@@ -1240,7 +1240,28 @@ fn gated_and_capable_devices_of_one_account_interleave_with_appends() {
     let mut conn = db::open_memory().unwrap();
     db::migrate(&mut conn).unwrap();
     setup(&conn);
-    chorus_server::accounts::mark_sealed(&conn, &id(2), 1).unwrap();
+    let key_root = Op {
+        id: new_id(1, [200; 10]),
+        kind: "key.root".into(),
+        v: 1,
+        scope: format!("account:{}", id(2)),
+        entity_id: None,
+        hlc: Hlc::new(1, 0, 1),
+        device_at: 1,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"epoch": 1}),
+        seq: None,
+        account_id: Some(id(2)),
+        device_id: Some("d1".into()),
+        occurred_at: Some(1),
+        received_at: Some(1),
+    };
+    chorus_server::accounts::mark_sealed(&conn, &id(2), &key_root).unwrap();
     let envelope = || json!({"$s": 1, "k": "AAAAAAAAAAAAAAAAAAAAAA", "n": "AAAAAAAAAAAAAAAA", "c": "AAAA"});
     let account = format!("account:{}", id(2));
     let two = id(2);

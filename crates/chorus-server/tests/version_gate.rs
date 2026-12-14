@@ -1091,3 +1091,203 @@ async fn what_an_outdated_device_wrote_lands_once_after_it_updates() {
     assert!((occurred_at - device_at).abs() < 5_000, "the switch keeps its own time: {occurred_at} for {device_at}");
     assert_eq!(at(&m1).0, written);
 }
+
+/// D-536 (R2a1): atomic per-release capability activation and backfill preserve prior `account.needs`.
+/// Under R2a1's `ENABLED_CAPS_FOR_RELEASE` (`[seal1, ident2]`), writing Dual does not activate
+/// `ident4`; enabling `ident4` and running `accounts::backfill_needs` adds `ident4` atomically
+/// while preserving prior needs (including capabilities outside `enabled_caps`); and `reset_sealed`
+/// with `project::rebuild` preserves capabilities outside `ENABLED_CAPS_FOR_RELEASE` while
+/// re-deriving those inside it.
+#[test]
+fn needs_for_release_activation_and_backfill_preserves_prior_needs() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    let acct = new_id(1_790_000_000_000, [42; 10]);
+    let scope = format!("account:{acct}");
+    conn.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'cap', 0)", [&acct]).unwrap();
+    chorus_server::access::scope::grant(&conn, &acct, &scope).unwrap();
+
+    let now = 1_790_000_100_000i64;
+    let m1 = new_id(now as u64, [1; 10]);
+    let m2 = new_id(now as u64, [2; 10]);
+    chorus_server::ingest::server_op(&conn, &acct, "member.create", &scope, Some(&m1), json!({"name": "A"}), now)
+        .unwrap();
+    chorus_server::ingest::server_op(&conn, &acct, "member.create", &scope, Some(&m2), json!({"name": "B"}), now + 1)
+        .unwrap();
+
+    // Write a Dual template and row under R2a1's ENABLED_CAPS_FOR_RELEASE ([seal1, ident2]).
+    let (dual_ty, [v1, v2]) = chorus_core::identity::template_patches(&acct, "dual").unwrap();
+    chorus_server::ingest::server_op(&conn, &acct, "reltype.set", &scope, Some(&dual_ty), v1, now + 2).unwrap();
+    chorus_server::ingest::server_op(&conn, &acct, "reltype.set", &scope, Some(&dual_ty), v2, now + 3).unwrap();
+    let dual_row = new_id(now as u64 + 4, [3; 10]);
+    chorus_server::ingest::server_op(
+        &conn,
+        &acct,
+        "relationship.set",
+        &scope,
+        Some(&dual_row),
+        json!({
+            "form": "v2",
+            "type_id": dual_ty,
+            "ends": [
+                {"role": "peer", "kind": "member", "id": m1},
+                {"role": "peer", "kind": "member", "id": m2}
+            ]
+        }),
+        now + 4,
+    )
+    .unwrap();
+    // R2a1 activates nothing new by itself.
+    assert_eq!(accounts::needs(&conn, &acct).unwrap(), Vec::<String>::new());
+
+    // Record a pre-existing capability outside the release set (e.g., from a parallel deploy) plus
+    // a remap (ident2).
+    conn.execute("UPDATE account SET needs = '[\"ident5\"]' WHERE id = ?1", [&acct]).unwrap();
+    let remap_id = new_id(now as u64 + 5, [4; 10]);
+    chorus_server::ingest::server_op(
+        &conn,
+        &acct,
+        "remap.create",
+        &scope,
+        Some(&remap_id),
+        json!({
+            "effective_at": now + 5,
+            "scope": "partial",
+            "entries": [{
+                "id": "e1",
+                "from": [m1],
+                "to": [m2],
+                "mode": "replaced",
+                "past": "heirs",
+                "counts": "merged",
+                "handles": "keep"
+            }]
+        }),
+        now + 5,
+    )
+    .unwrap();
+    assert_eq!(accounts::needs(&conn, &acct).unwrap(), vec!["ident2", "ident5"]);
+
+    // Atomic deploy backfill activating CAP_IDENT4 adds ident4 while preserving ident2 and ident5.
+    accounts::backfill_needs(
+        &conn,
+        &[chorus_core::sync::CAP_SEAL1, chorus_core::sync::CAP_IDENT2, chorus_core::sync::CAP_IDENT4],
+    )
+    .unwrap();
+    assert_eq!(accounts::needs(&conn, &acct).unwrap(), vec!["ident2", "ident4", "ident5"]);
+
+    // Rebuild (reset_sealed + replay) strips only ENABLED_CAPS_FOR_RELEASE and re-derives them,
+    // preserving capabilities outside ENABLED_CAPS_FOR_RELEASE (ident4, ident5).
+    chorus_server::project::rebuild(&mut conn).unwrap();
+    assert_eq!(accounts::needs(&conn, &acct).unwrap(), vec!["ident2", "ident4", "ident5"]);
+}
+
+/// D-443 / IDENTITY_STEP2 §4 caller matrix: projection, rebuild, backfill, warnings (`needs_for`
+/// preview with prefix context), and the access reference evaluator all agree via the single
+/// `chorus_core::sync::needs_for` choke point.
+#[test]
+fn needs_for_caller_matrix() {
+    use chorus_core::access::reference::{AccountRecord, Facts, Mode, Principal, Subject, World, judge_write};
+
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    let acct = new_id(1_790_000_000_000, [51; 10]);
+    let scope = format!("account:{acct}");
+    conn.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'mat', 0)", [&acct]).unwrap();
+    chorus_server::access::scope::grant(&conn, &acct, &scope).unwrap();
+
+    let now = 1_790_000_200_000i64;
+    let m1 = new_id(now as u64, [11; 10]);
+    let m2 = new_id(now as u64, [12; 10]);
+    chorus_server::ingest::server_op(&conn, &acct, "member.create", &scope, Some(&m1), json!({"name": "A"}), now)
+        .unwrap();
+    chorus_server::ingest::server_op(&conn, &acct, "member.create", &scope, Some(&m2), json!({"name": "B"}), now + 1)
+        .unwrap();
+    let remap_id = new_id(now as u64 + 2, [13; 10]);
+    chorus_server::ingest::server_op(
+        &conn,
+        &acct,
+        "remap.create",
+        &scope,
+        Some(&remap_id),
+        json!({
+            "effective_at": now + 2,
+            "scope": "partial",
+            "entries": [{
+                "id": "e1",
+                "from": [m1],
+                "to": [m2],
+                "mode": "replaced",
+                "past": "heirs",
+                "counts": "merged",
+                "handles": "keep"
+            }]
+        }),
+        now + 2,
+    )
+    .unwrap();
+
+    let all_ops = oplog::for_scope_kinds(&conn, &scope, "").unwrap();
+    let expected = vec![chorus_core::sync::CAP_IDENT2.to_string()];
+
+    // 1. Live projection (`remap::project` -> `accounts::sync_needs`).
+    assert_eq!(accounts::needs(&conn, &acct).unwrap(), expected, "caller 1: live projection");
+
+    // 2. Rebuild (`reset_sealed` + replay -> `accounts::sync_needs`).
+    chorus_server::project::rebuild(&mut conn).unwrap();
+    assert_eq!(accounts::needs(&conn, &acct).unwrap(), expected, "caller 2: rebuild");
+
+    // 3. Backfill (`accounts::backfill_needs`).
+    conn.execute("UPDATE account SET needs = '[]' WHERE id = ?1", [&acct]).unwrap();
+    accounts::backfill_needs(&conn, chorus_core::sync::ENABLED_CAPS_FOR_RELEASE).unwrap();
+    assert_eq!(accounts::needs(&conn, &acct).unwrap(), expected, "caller 3: backfill");
+
+    // 4. Device upgrade warning preview (`chorus_core::sync::needs_for` with prefix).
+    assert_eq!(
+        chorus_core::sync::needs_for(all_ops.iter(), chorus_core::sync::ENABLED_CAPS_FOR_RELEASE),
+        expected,
+        "caller 4: warnings preview"
+    );
+
+    // 5. Access reference evaluator (`World::from_log` + `judge_write` via `sync::gates_met`).
+    let mut facts = Facts::default();
+    facts.accounts.insert(
+        acct.clone(),
+        AccountRecord { id: acct.clone(), kind: "system".into(), exists: true, ..AccountRecord::default() },
+    );
+    let w = World::from_log(&all_ops, &facts);
+    assert_eq!(w.accounts[&acct].needs, expected, "caller 5: reference world needs");
+    let candidate = Op {
+        id: new_id(now as u64 + 10, [19; 10]),
+        kind: "member.set".into(),
+        v: 1,
+        scope: scope.clone(),
+        entity_id: Some(m1.clone()),
+        hlc: Hlc::new((now + 10) as u64, 0, 1),
+        device_at: now + 10,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"name": "A2"}),
+        seq: None,
+        account_id: Some(acct.clone()),
+        device_id: Some("d1".into()),
+        occurred_at: None,
+        received_at: None,
+    };
+    let old_dev = Subject {
+        account: acct.clone(),
+        principal: Principal::Device { device_id: "d1".into(), caps: Vec::new() },
+        is_admin: false,
+    };
+    let new_dev = Subject {
+        account: acct.clone(),
+        principal: Principal::Device { device_id: "d1".into(), caps: vec![chorus_core::sync::CAP_IDENT2.into()] },
+        is_admin: false,
+    };
+    assert_eq!(judge_write(&w, &old_dev, &candidate, Mode::Live, now + 10).code(), Some("upgrade_required"));
+    assert!(judge_write(&w, &new_dev, &candidate, Mode::Live, now + 10).is_allowed());
+}

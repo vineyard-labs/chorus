@@ -36,7 +36,10 @@ use crate::oplog;
 /// - `0` (absent in `server_meta`): projections built before `projection_version` existed (e.g.
 ///   rows missing `clocks.created_by_account_id`, or older `front_daily` / `message.poll` / FTS).
 /// - `1`: current `project.rs` projection rules.
-pub const PROJECTION_VERSION: u32 = 2;
+/// - `2`: replays previously opaque relation v2 patches and indexes their ordered ends (0043).
+/// - `3`: D-537 four-state sparse overrides + v3 `"inherit"`, replay-derived relation provenance
+///   and separate explicit legacy Contains targets, and `pref.op_id` tie-breaking (0044, R2a1).
+pub const PROJECTION_VERSION: u32 = 3;
 pub const PROJECTION_VERSION_KEY: &str = "projection_version";
 pub const NEEDS_REBUILD_MESSAGE: &str =
     "this database needs a one-time rebuild: start the server once, or stop it and run `chorus-server rebuild`";
@@ -66,8 +69,11 @@ pub const NEEDS_REBUILD_MESSAGE: &str =
 /// ACCESS-1b pin (`6cda22f7`) exactly.
 /// Without relation_end the combined fixture yields the 0042 pin (725eb9c1) exactly.
 /// Version 2 replays previously opaque relation v2 patches and indexes their ordered ends (0043).
+/// Version 3 preserves four-state relationship overrides + v3 `"inherit"` (D-537), records
+/// replay-derived relation provenance and explicit legacy Contains targets, and stores `pref.op_id`
+/// for canonical `(HLC, op_id)` tie-breaking (0044, R2a1).
 #[cfg(test)]
-const PROJECTION_GOLDEN_PIN: (u32, &str) = (2, "e1ef3ae4c63b87e222f0d31634893911bf9b12be3eaaf2d1d0977213c9ba772e");
+const PROJECTION_GOLDEN_PIN: (u32, &str) = (3, "0827c975d90f0a325c50162acc4642fa2485ae7558fbad906e08aeacdeea7a83");
 
 /// Read the stored projection-rules version from `server_meta` (`0` when absent).
 pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -274,10 +280,16 @@ pub fn entity(conn: &Connection, table: &str, id: &str) -> anyhow::Result<()> {
 
 /// [`entity`] over a given set of the entity's ops (all of them).
 fn entity_from(conn: &Connection, table: &str, id: &str, ops: Vec<Op>) -> anyhow::Result<()> {
-    match prepare(&writable(conn, table)?, table, id, ops)? {
-        Some(p) => write(conn, &p),
-        None => Ok(()),
+    let sync_account = matches!(table, "relationship" | "relationship_type")
+        .then(|| ops.iter().find_map(|o| account_of(&o.scope).map(str::to_string)))
+        .flatten();
+    if let Some(p) = prepare(&writable(conn, table)?, table, id, ops.clone())? {
+        write(conn, &p)?;
+        if let Some(account) = sync_account {
+            crate::accounts::sync_needs(conn, &account, ops.iter())?;
+        }
     }
+    Ok(())
 }
 
 /// An entity row computed from its ops, ready to write. Computing it doesn't touch the
@@ -360,6 +372,13 @@ fn message_rows(f: &serde_json::Map<String, Value>) -> anyhow::Result<MessageRow
         }
     }
     Ok(out)
+}
+
+/// Replay-derived creation and explicit-link provenance for one `relationship` row (IDENTITY §3.6,
+/// §5.3 step 2). Delegates to `chorus_core::identity::fold_legacy_contains_link` so server SQLite
+/// projections and device projections agree verbatim.
+pub fn project_relationship_link(ops: &[Op]) -> chorus_core::identity::RelationshipProvenance {
+    chorus_core::identity::fold_legacy_contains_link(ops.iter())
 }
 
 /// The row `ops` project to; `None` if the entity isn't created yet (fields wait in the log
@@ -447,6 +466,30 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
             vals.insert("exclusive".into(), if *all { Value::from("all") } else { Value::Null });
         }
     }
+    if table == "relationship" {
+        let prov = project_relationship_link(&ops);
+        vals.insert("created_seq".into(), prov.created_seq.map(Value::from).unwrap_or(Value::Null));
+        vals.insert(
+            "created_hlc".into(),
+            prov.created_hlc.map(|h| Value::String(h.to_string())).unwrap_or(Value::Null),
+        );
+        vals.insert("link_hlc".into(), prov.link_hlc.map(|h| Value::String(h.to_string())).unwrap_or(Value::Null));
+        vals.insert("link_op_id".into(), prov.link_op_id.map(Value::String).unwrap_or(Value::Null));
+        vals.insert("explicit_ends".into(), prov.explicit_ends.unwrap_or(Value::Null));
+        vals.insert("explicit_deleted".into(), Value::Bool(prov.explicit_deleted));
+        // D-537: preserve the four-state distinction across SQLite storage and rebuilds.
+        // Absent or `"inherit"` stores SQL NULL (`clocks` retains the winning HLC);
+        // explicit JSON `null` (defer) stores TEXT `"null"` so it never collapses to inherit.
+        for key in chorus_core::identity::EFFECT_KEYS {
+            if let Some(v) = vals.get_mut(key) {
+                match v {
+                    Value::Null => *v = Value::String("null".into()),
+                    Value::String(s) if s == "inherit" => *v = Value::Null,
+                    _ => {}
+                }
+            }
+        }
+    }
     if table == "custom_emoji" {
         vals.insert("created_by".into(), Value::from(first.and_then(|f| f.account_id.clone())));
     }
@@ -510,7 +553,12 @@ fn write(conn: &Connection, p: &Prepared) -> anyhow::Result<()> {
     match table {
         "relationship" => {
             exec(conn, "DELETE FROM relation_end WHERE relationship_id=?1", [id])?;
-            for (idx, end) in fields.get("ends").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            // IDENTITY §3.6: when explicit link controls exist, index `explicit_ends` so a delayed
+            // higher-HLC migration_source write cannot overwrite the explicit target in relation_end.
+            // A winning v1 control names its ends in its own fields, not in an older `ends` (Fox L1).
+            let prov = chorus_core::identity::RelationshipProvenance::from_fields(fields);
+            let ends_val = prov.link_ends(fields.get("ends").filter(|v| v.is_array()));
+            for (idx, end) in ends_val.and_then(Value::as_array).into_iter().flatten().enumerate() {
                 exec(
                     conn,
                     "INSERT INTO relation_end(relationship_id,idx,role,kind,end_id) VALUES (?1,?2,?3,?4,?5)",
@@ -1588,13 +1636,7 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        "pref.set" => lww_keyed(
-            conn,
-            o,
-            "pref",
-            &[("account_id", o.account_id.clone().unwrap_or_default()), ("device_id", p("device")), ("key", p("key"))],
-            "value",
-        ),
+        "pref.set" => project_pref(conn, o),
         "channel.set_permission" => {
             let key = [
                 ("channel_id", o.entity().unwrap_or("").to_string()),
@@ -1772,6 +1814,33 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+fn project_pref(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    let account = o.account_id.clone().unwrap_or_default();
+    let device = o.payload.get("device").and_then(Value::as_str).unwrap_or("").to_string();
+    let key = o.payload.get("key").and_then(Value::as_str).unwrap_or("").to_string();
+    if !lww_beats(
+        conn,
+        "SELECT hlc, op_id FROM pref WHERE account_id = ?1 AND device_id = ?2 AND key = ?3",
+        params![account, device, key],
+        o,
+    )? {
+        return Ok(());
+    }
+    let val = o.payload.get("value").cloned().unwrap_or(Value::Null).to_string();
+    exec(
+        conn,
+        "INSERT INTO pref (account_id, device_id, key, value, hlc, op_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(account_id, device_id, key) DO UPDATE SET
+           value = excluded.value, hlc = excluded.hlc, op_id = excluded.op_id",
+        params![account, device, key, val, o.hlc.to_string(), o.id],
+    )?;
+    if let Some(acct) = account_of(&o.scope) {
+        crate::accounts::sync_needs(conn, acct, std::iter::once(o))?;
+    }
+    Ok(())
 }
 
 fn newer_than_stored(conn: &Connection, table: &str, key: &[(&str, String)], o: &Op) -> anyhow::Result<bool> {
@@ -3275,5 +3344,694 @@ mod tests {
         recover_set_aside(&db_path).unwrap();
         assert!(!aside.exists(), "aside was archived");
         assert_eq!(archived_set_aside_copies(&db_path).len(), 1);
+    }
+
+    #[test]
+    fn sparse_override_roundtrip_override_inherit_type_edit_after_rebuild() {
+        use chorus_core::hlc::Hlc;
+        use chorus_core::identity::{
+            self, Directed, DirectedOverride, EffectOverrides, Effects, Moment, OneShown, Override, PresentOverride,
+            PresentValue, ShowScope,
+        };
+        use chorus_core::op::Op;
+        use chorus_core::time::TimeSource;
+        use serde_json::json;
+
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let id = |n: u8| chorus_core::id::new_id(1_790_000_000_000, [n; 10]);
+        let acct = id(1);
+        let scope = format!("account:{acct}");
+        conn.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'sparse', 0)", [&acct])
+            .unwrap();
+        crate::access::scope::grant(&conn, &acct, &scope).unwrap();
+
+        let mut seq = 1i64;
+        let mut ops: Vec<Op> = Vec::new();
+        let mut push = |c: &Connection, kind: &str, v: u32, entity: &str, payload: Value| {
+            let ms = 1_790_000_000_000 + seq * 1000;
+            let op = Op {
+                id: chorus_core::id::new_id(ms as u64, [seq as u8; 10]),
+                seq: Some(seq),
+                hlc: Hlc::new(ms as u64, 0, 1),
+                device_at: ms,
+                tz_offset_min: 0,
+                mono: None,
+                boot_id: None,
+                time_source: TimeSource::Auto,
+                seen_seq: 0,
+                device_id: Some("dev1".into()),
+                account_id: Some(acct.clone()),
+                member_id: None,
+                scope: scope.clone(),
+                kind: kind.into(),
+                v,
+                entity_id: Some(entity.into()),
+                payload,
+                occurred_at: Some(ms),
+                received_at: Some(ms),
+            };
+            assert!(
+                matches!(chorus_core::op::validate_new(&op), Ok(chorus_core::op::Known::Yes(_))),
+                "op must validate_new cleanly: {op:?} -> {:?}",
+                chorus_core::op::validate_new(&op)
+            );
+            seq += 1;
+            crate::oplog::insert(c, &op, false, false).unwrap();
+            after_insert(c, &op).unwrap();
+            ops.push(op);
+        };
+
+        let m: Vec<String> = (10..18).map(id).collect();
+        for (i, mid) in m.iter().enumerate() {
+            push(&conn, "member.create", 1, mid, json!({"name": format!("m{}", i + 1)}));
+        }
+
+        // High-priority type T (priority 20) and low-priority type T_low (priority 10).
+        let ty_hi = id(20);
+        let ty_lo = id(21);
+        push(&conn, "reltype.set", 1, &ty_hi, json!({"name": "High", "is_symmetric": false}));
+        push(
+            &conn,
+            "reltype.set",
+            2,
+            &ty_hi,
+            json!({
+                "directional": true,
+                "priority": 20,
+                "see": "back",
+                "act": "both",
+                "inseparable": true,
+                "one_shown": {"scopes": ["lists"]},
+                "present": {"mentions": "both", "reading": "both"}
+            }),
+        );
+        push(&conn, "reltype.set", 1, &ty_lo, json!({"name": "Low", "is_symmetric": false}));
+        push(
+            &conn,
+            "reltype.set",
+            2,
+            &ty_lo,
+            json!({
+                "directional": true,
+                "priority": 10,
+                "see": "forward",
+                "inseparable": true
+            }),
+        );
+
+        let ends_pair = |a: &str, b: &str| {
+            json!([
+                {"role": "from", "kind": "member", "id": a},
+                {"role": "to", "kind": "member", "id": b}
+            ])
+        };
+
+        let r_untouched = id(30);
+        let r_defer = id(31);
+        let r_defer_lo = id(32);
+        let r_veto = id(33);
+        let r_veto_lo = id(34);
+        let r_reset = id(35);
+
+        // 1. Untouched row: inherits everything from ty_hi.
+        push(
+            &conn,
+            "relationship.set",
+            2,
+            &r_untouched,
+            json!({"form": "v2", "type_id": ty_hi, "ends": ends_pair(&m[0], &m[1])}),
+        );
+        // 2. Defer row: explicit JSON null defers to lower-priority ty_lo.
+        push(
+            &conn,
+            "relationship.set",
+            2,
+            &r_defer,
+            json!({
+                "form": "v2",
+                "type_id": ty_hi,
+                "ends": ends_pair(&m[2], &m[3]),
+                "see": null,
+                "inseparable": null,
+                "one_shown": null,
+                "present": {"mentions": null}
+            }),
+        );
+        push(
+            &conn,
+            "relationship.set",
+            2,
+            &r_defer_lo,
+            json!({"form": "v2", "type_id": ty_lo, "ends": ends_pair(&m[2], &m[3])}),
+        );
+        // 3. Veto row: explicit "off" / false vetoes ty_lo.
+        push(
+            &conn,
+            "relationship.set",
+            2,
+            &r_veto,
+            json!({
+                "form": "v2",
+                "type_id": ty_hi,
+                "ends": ends_pair(&m[4], &m[5]),
+                "see": "off",
+                "inseparable": false,
+                "one_shown": "off",
+                "present": "off"
+            }),
+        );
+        push(
+            &conn,
+            "relationship.set",
+            2,
+            &r_veto_lo,
+            json!({"form": "v2", "type_id": ty_lo, "ends": ends_pair(&m[4], &m[5])}),
+        );
+        // 4. Reset row: override with v2/v3, then reset back to "inherit" via v3.
+        push(
+            &conn,
+            "relationship.set",
+            3,
+            &r_reset,
+            json!({
+                "form": "v2",
+                "type_id": ty_hi,
+                "ends": ends_pair(&m[6], &m[7]),
+                "see": "off",
+                "act": {"forward": false, "back": "inherit"},
+                "inseparable": false,
+                "present": {"mentions": "off"}
+            }),
+        );
+        push(
+            &conn,
+            "relationship.set",
+            3,
+            &r_reset,
+            json!({
+                "form": "v2",
+                "see": "inherit",
+                "act": {"forward": "inherit", "back": "inherit"},
+                "inseparable": "inherit",
+                "present": {"mentions": "inherit"}
+            }),
+        );
+
+        // Edit the type AFTER the rows were written and reset.
+        push(
+            &conn,
+            "reltype.set",
+            2,
+            &ty_hi,
+            json!({
+                "see": "both",
+                "see_messages": "both",
+                "inseparable": true,
+                "one_shown": {"scopes": ["lists", "fronts"]},
+                "present": {"mentions": "both", "reading": "forward"}
+            }),
+        );
+
+        // Rebuild SQLite projections from the op log.
+        rebuild(&mut conn).unwrap();
+
+        let read_raw = |row_id: &str| -> (Vec<(String, Option<String>)>, String) {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present, clocks \
+                     FROM relationship WHERE id = ?1",
+                )
+                .unwrap();
+            stmt.query_row([row_id], |r| {
+                let mut cols = Vec::new();
+                for (idx, k) in identity::EFFECT_KEYS.iter().enumerate() {
+                    let val = match r.get_ref(idx)? {
+                        rusqlite::types::ValueRef::Null => None,
+                        rusqlite::types::ValueRef::Integer(n) => Some(n.to_string()),
+                        rusqlite::types::ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+                        other => panic!("unexpected sql type {other:?}"),
+                    };
+                    cols.push(((*k).to_string(), val));
+                }
+                let clocks: String = r.get(10)?;
+                Ok((cols, clocks))
+            })
+            .unwrap()
+        };
+
+        let col = |cols: &[(String, Option<String>)], k: &str| cols.iter().find(|(n, _)| n == k).unwrap().1.clone();
+
+        // Verify SQLite preserves the four-state distinction verbatim after rebuild.
+        let (untouched_cols, _) = read_raw(&r_untouched);
+        assert_eq!(col(&untouched_cols, "see"), None);
+        assert_eq!(col(&untouched_cols, "inseparable"), None);
+
+        let (reset_cols, reset_clocks) = read_raw(&r_reset);
+        assert_eq!(col(&reset_cols, "see"), None, "reset to inherit stores SQL NULL");
+        assert_eq!(col(&reset_cols, "inseparable"), None, "reset to inherit stores SQL NULL");
+        assert!(reset_clocks.contains("\"see\""), "clocks retains winning inherit HLC: {reset_clocks}");
+        assert!(reset_clocks.contains("\"inseparable\""), "clocks retains winning inherit HLC: {reset_clocks}");
+
+        let (defer_cols, _) = read_raw(&r_defer);
+        assert_eq!(col(&defer_cols, "see").as_deref(), Some("null"), "explicit null stored as TEXT 'null'");
+        assert_eq!(col(&defer_cols, "inseparable").as_deref(), Some("null"));
+        assert_eq!(col(&defer_cols, "one_shown").as_deref(), Some("null"));
+
+        let (veto_cols, _) = read_raw(&r_veto);
+        assert_eq!(col(&veto_cols, "see").as_deref(), Some("off"));
+        assert_eq!(col(&veto_cols, "inseparable").as_deref(), Some("0"));
+        assert_eq!(col(&veto_cols, "one_shown").as_deref(), Some("off"));
+        assert_eq!(col(&veto_cols, "present").as_deref(), Some("off"));
+
+        // Decode from SQLite via shared core helper and compare against merged edited type.
+        let edited_ty = Effects {
+            see: Some(Directed::BOTH),
+            act: Some(Directed::BOTH),
+            see_messages: Some(Directed::BOTH),
+            inseparable: Some(true),
+            one_shown: Some(OneShown::In(vec![ShowScope::Lists, ShowScope::Fronts])),
+            present: Some(PresentValue::ByPurpose(chorus_core::sort::map([
+                ("mentions".into(), Directed::BOTH),
+                ("reading".into(), Directed::FORWARD),
+            ]))),
+            ..Default::default()
+        };
+
+        let decode = |cols: &[(String, Option<String>)]| -> EffectOverrides {
+            let pairs: Vec<(&str, Option<&str>)> = cols.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
+            identity::decode_sql_effects(&pairs).unwrap()
+        };
+
+        let ov_untouched = decode(&untouched_cols);
+        let ov_reset = decode(&reset_cols);
+        let ov_defer = decode(&defer_cols);
+        let ov_veto = decode(&veto_cols);
+
+        assert_eq!(ov_untouched.merged_over(&edited_ty), edited_ty);
+        assert_eq!(ov_reset.merged_over(&edited_ty), edited_ty, "reset row follows edited type");
+        assert_eq!(ov_defer.see, Override::Defer);
+        assert_eq!(ov_defer.inseparable, Override::Defer);
+        assert_eq!(ov_defer.one_shown, Override::Defer);
+        let defer_merged = ov_defer.merged_over(&edited_ty);
+        assert_eq!(defer_merged.see, None, "defer drops type's see");
+        assert_eq!(defer_merged.inseparable, None, "defer drops type's inseparable");
+        assert_eq!(defer_merged.one_shown, None, "defer drops type's one_shown");
+        assert_eq!(
+            defer_merged.present,
+            Some(PresentValue::ByPurpose(chorus_core::sort::map([("reading".into(), Directed::FORWARD)]))),
+            "defer drops only mentions, keeps reading from type"
+        );
+        assert_eq!(ov_veto.see, Override::Set(DirectedOverride::OFF));
+        assert_eq!(ov_veto.inseparable, Override::Set(false));
+        assert_eq!(ov_veto.present, Override::Set(PresentOverride::Off));
+        let veto_merged = ov_veto.merged_over(&edited_ty);
+        assert_eq!(veto_merged.see, Some(Directed::OFF));
+        assert_eq!(veto_merged.inseparable, Some(false));
+        assert_eq!(veto_merged.present, Some(PresentValue::Off));
+
+        // Also verify full core model::project -> device_config -> resolve matches, under the
+        // release that lets custom types act (ident4, R2a2; R2a1 r2 H1 gates acting on it).
+        let proj = chorus_core::model::project(ops.iter());
+        let cfg = identity::Config {
+            release_caps: Some(&[
+                chorus_core::sync::CAP_SEAL1,
+                chorus_core::sync::CAP_IDENT2,
+                chorus_core::sync::CAP_IDENT4,
+            ]),
+            ..identity::device_config(&proj.canonical(), &acct)
+        };
+        let mut body = chorus_core::front_system::Front::new(acct.clone(), "Body".into());
+        body.authorship_layers = None;
+        body.notification_layers = None;
+        body.set_presence(
+            [&m[0], &m[2], &m[4], &m[6]]
+                .into_iter()
+                .map(|mid| chorus_core::front_system::Presence {
+                    subject_type: chorus_core::front::SubjectType::Member,
+                    subject_id: mid.clone(),
+                    layer_id: "front".into(),
+                    is_primary: false,
+                })
+                .collect(),
+        );
+        let system = chorus_core::front_system::System {
+            layers: chorus_core::map::Map::new(),
+            fronts: chorus_core::sort::map([(acct.clone(), body)]),
+        };
+        let resolved = system.resolve();
+        let presence = chorus_core::front_projection::Current { system, resolved };
+        let out = identity::resolve(&cfg, &Moment { at: 100, presence: &presence, reader: None });
+        let counted = out.counted.value();
+        // m0->m1 (untouched) and m6->m7 (reset): edited ty_hi has inseparable=true -> in same inseparable class!
+        assert!(counted.inseparable.get(&m[0]).is_some_and(|s| s.contains(&m[1])), "untouched inherits edited ty_hi");
+        assert!(counted.inseparable.get(&m[6]).is_some_and(|s| s.contains(&m[7])), "reset row inherits edited ty_hi");
+        // m2->m3 (defer): defers to ty_lo which has inseparable=true -> in same inseparable class!
+        assert!(counted.inseparable.get(&m[2]).is_some_and(|s| s.contains(&m[3])), "defer falls through to ty_lo");
+        // m4->m5 (veto): explicit inseparable=false vetoes ty_lo -> NOT in inseparable class!
+        assert!(!counted.inseparable.contains_key(&m[4]), "veto blocks lower-priority ty_lo");
+        // Also verify `see` edges: m2->m3 deferred to ty_lo (`see: forward`), m4->m5 vetoed (`see: off`).
+        let see_edges = counted.edges.get(&identity::Effect::See).map(Vec::as_slice).unwrap_or(&[]);
+        assert!(see_edges.iter().any(|e| e.from == m[2] && e.to == m[3]), "defer gets ty_lo see: forward");
+        assert!(!see_edges.iter().any(|e| e.from == m[3] && e.to == m[2]), "defer ignored ty_hi see: both");
+        assert!(!see_edges.iter().any(|e| e.from == m[4] || e.to == m[4]), "veto blocks ty_lo see");
+    }
+
+    #[test]
+    fn delayed_migration_cannot_overwrite_explicit_contains_target() {
+        use chorus_core::hlc::Hlc;
+        use chorus_core::identity::{self, Moment};
+        use chorus_core::op::Op;
+        use chorus_core::time::TimeSource;
+        use serde_json::json;
+
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let id = |n: u8| chorus_core::id::new_id(1_790_000_000_000, [n; 10]);
+        let acct = id(1);
+        let scope = format!("account:{acct}");
+        conn.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'prov', 0)", [&acct])
+            .unwrap();
+        crate::access::scope::grant(&conn, &acct, &scope).unwrap();
+
+        let m_sub = id(10);
+        let m_del = id(11);
+        let m_mig_only = id(12);
+        let m_tie = id(13);
+        let p_in_g1 = id(14);
+        let p_in_g2 = id(15);
+        let g1 = id(20);
+        let g2 = id(21);
+        let contains_ty = identity::contains_type_id(&acct);
+        let legacy_sub = identity::legacy_contains_id(&acct, &m_sub);
+        let legacy_del = identity::legacy_contains_id(&acct, &m_del);
+        let legacy_mig_only = identity::legacy_contains_id(&acct, &m_mig_only);
+        let legacy_tie = identity::legacy_contains_id(&acct, &m_tie);
+
+        let mut seq = 1i64;
+        let mut ops: Vec<Op> = Vec::new();
+        let mut push_at = |c: &Connection,
+                           op_id: String,
+                           ms: i64,
+                           node: u32,
+                           kind: &str,
+                           v: u32,
+                           entity: Option<&str>,
+                           payload: Value|
+         -> Op {
+            let op = Op {
+                id: op_id,
+                seq: Some(seq),
+                hlc: Hlc::new(ms as u64, 0, node),
+                device_at: ms,
+                tz_offset_min: 0,
+                mono: None,
+                boot_id: None,
+                time_source: TimeSource::Auto,
+                seen_seq: 0,
+                device_id: Some(format!("dev{node}")),
+                account_id: Some(acct.clone()),
+                member_id: None,
+                scope: scope.clone(),
+                kind: kind.into(),
+                v,
+                entity_id: entity.map(str::to_string),
+                payload,
+                occurred_at: Some(ms),
+                received_at: Some(ms),
+            };
+            assert!(
+                matches!(chorus_core::op::validate_new(&op), Ok(chorus_core::op::Known::Yes(_))),
+                "invalid op: {op:?} -> {:?}",
+                chorus_core::op::validate_new(&op)
+            );
+            seq += 1;
+            crate::oplog::insert(c, &op, false, false).unwrap();
+            after_insert(c, &op).unwrap();
+            ops.push(op.clone());
+            op
+        };
+
+        let base = 1_790_000_100_000i64;
+        for (i, mid) in [&m_sub, &m_del, &m_mig_only, &m_tie, &p_in_g1, &p_in_g2].into_iter().enumerate() {
+            push_at(
+                &conn,
+                id(40 + i as u8),
+                base + i as i64,
+                1,
+                "member.create",
+                1,
+                Some(mid),
+                json!({"name": format!("m{i}")}),
+            );
+        }
+        push_at(&conn, id(50), base + 10, 1, "group.create", 1, Some(&g1), json!({"name": "G1", "kind": "subsystem"}));
+        push_at(&conn, id(51), base + 11, 1, "group.create", 1, Some(&g2), json!({"name": "G2", "kind": "subsystem"}));
+        push_at(&conn, id(52), base + 12, 1, "group.add_member", 1, Some(&g1), json!({"member_id": p_in_g1}));
+        push_at(&conn, id(53), base + 13, 1, "group.add_member", 1, Some(&g2), json!({"member_id": p_in_g2}));
+        let (cty_id, [v1, v2]) = identity::template_patches(&acct, "contains").unwrap();
+        assert_eq!(cty_id, contains_ty);
+        push_at(&conn, id(54), base + 14, 1, "reltype.set", 1, Some(&contains_ty), v1);
+        push_at(&conn, id(55), base + 15, 1, "reltype.set", 2, Some(&contains_ty), v2);
+
+        let contains_ends = |m: &str, g: &str| {
+            json!([
+                {"role": "from", "kind": "member", "id": m},
+                {"role": "to", "kind": "group", "id": g}
+            ])
+        };
+
+        // Case 1: pref G1 at h1, explicit edit G2 at h2, delayed stale migration G1 at h3 > h2.
+        let p1 = push_at(
+            &conn,
+            id(60),
+            base + 1000,
+            1,
+            "pref.set",
+            1,
+            None,
+            json!({"device": "", "key": format!("member_subsystem:{m_sub}"), "value": g1}),
+        );
+        let e1 = push_at(
+            &conn,
+            id(61),
+            base + 2000,
+            2,
+            "relationship.set",
+            2,
+            Some(&legacy_sub),
+            json!({"form": "v2", "type_id": contains_ty, "ends": contains_ends(&m_sub, &g2)}),
+        );
+        push_at(
+            &conn,
+            id(62),
+            base + 2000,
+            2,
+            "pref.set",
+            1,
+            None,
+            json!({"device": "", "key": format!("member_subsystem:{m_sub}"), "value": g2}),
+        );
+        // Stale offline migration at h3 > h2 carrying migration_source = p1.id.
+        push_at(
+            &conn,
+            id(63),
+            base + 5000,
+            1,
+            "relationship.set",
+            2,
+            Some(&legacy_sub),
+            json!({"form": "v2", "type_id": contains_ty, "ends": contains_ends(&m_sub, &g1), "migration_source": p1.id}),
+        );
+
+        // Case 2: explicit relationship.delete at h2 survives delayed migration at h3 > h2.
+        let p_del = push_at(
+            &conn,
+            id(70),
+            base + 1000,
+            1,
+            "pref.set",
+            1,
+            None,
+            json!({"device": "", "key": format!("member_subsystem:{m_del}"), "value": g1}),
+        );
+        let e_del_create = push_at(
+            &conn,
+            id(71),
+            base + 1500,
+            2,
+            "relationship.set",
+            2,
+            Some(&legacy_del),
+            json!({"form": "v2", "type_id": contains_ty, "ends": contains_ends(&m_del, &g1)}),
+        );
+        let e_del = push_at(&conn, id(72), base + 2000, 2, "relationship.delete", 1, Some(&legacy_del), json!({}));
+        push_at(
+            &conn,
+            id(73),
+            base + 5000,
+            1,
+            "relationship.set",
+            2,
+            Some(&legacy_del),
+            json!({"form": "v2", "type_id": contains_ty, "ends": contains_ends(&m_del, &g1), "migration_source": p_del.id}),
+        );
+
+        // Case 3: migration-only row at h5 has link_hlc = NULL so older device's pref at h2 wins.
+        let p_mig = push_at(
+            &conn,
+            id(80),
+            base + 2000,
+            1,
+            "pref.set",
+            1,
+            None,
+            json!({"device": "", "key": format!("member_subsystem:{m_mig_only}"), "value": g2}),
+        );
+        push_at(
+            &conn,
+            id(81),
+            base + 6000,
+            2,
+            "relationship.set",
+            2,
+            Some(&legacy_mig_only),
+            json!({"form": "v2", "type_id": contains_ty, "ends": contains_ends(&m_mig_only, &g1), "migration_source": p_mig.id}),
+        );
+
+        // Case 4: equal-HLC tie between pref.op_id and link_op_id (smaller op id wins).
+        // Give pref the smaller op id so pref (G1) beats explicit row (G2) at identical HLC!
+        let tie_ms = base + 3000;
+        let id_smaller = chorus_core::id::new_id(tie_ms as u64, [1; 10]);
+        let id_larger = chorus_core::id::new_id(tie_ms as u64, [9; 10]);
+        assert!(id_smaller < id_larger);
+        push_at(
+            &conn,
+            id_larger.clone(),
+            tie_ms,
+            1,
+            "relationship.set",
+            2,
+            Some(&legacy_tie),
+            json!({"form": "v2", "type_id": contains_ty, "ends": contains_ends(&m_tie, &g2)}),
+        );
+        push_at(
+            &conn,
+            id_smaller.clone(),
+            tie_ms,
+            1,
+            "pref.set",
+            1,
+            None,
+            json!({"device": "", "key": format!("member_subsystem:{m_tie}"), "value": g1}),
+        );
+
+        struct ProvRow {
+            cseq: Option<i64>,
+            chlc: Option<String>,
+            lhlc: Option<String>,
+            lop: Option<String>,
+            exp_ends: Option<String>,
+            exp_del: Option<i64>,
+        }
+        let verify_sql = |c: &Connection| {
+            // Case 1: explicit target G2 preserved in explicit_ends, link_hlc, link_op_id, relation_end.
+            let ProvRow { cseq, chlc, lhlc, lop, exp_ends, exp_del } = c
+                .query_row(
+                    "SELECT created_seq, created_hlc, link_hlc, link_op_id, explicit_ends, explicit_deleted \
+                     FROM relationship WHERE id = ?1",
+                    [&legacy_sub],
+                    |r| {
+                        Ok(ProvRow {
+                            cseq: r.get(0)?,
+                            chlc: r.get(1)?,
+                            lhlc: r.get(2)?,
+                            lop: r.get(3)?,
+                            exp_ends: r.get(4)?,
+                            exp_del: r.get(5)?,
+                        })
+                    },
+                )
+                .unwrap();
+            assert_eq!(cseq, e1.seq);
+            assert_eq!(chlc.as_deref(), Some(e1.hlc.to_string().as_str()));
+            assert_eq!(lhlc.as_deref(), Some(e1.hlc.to_string().as_str()));
+            assert_eq!(lop.as_deref(), Some(e1.id.as_str()));
+            assert_eq!(exp_del, Some(0));
+            let parsed_ends: Value = serde_json::from_str(&exp_ends.unwrap()).unwrap();
+            assert_eq!(parsed_ends, contains_ends(&m_sub, &g2));
+            let to_end: String = c
+                .query_row(
+                    "SELECT end_id FROM relation_end WHERE relationship_id = ?1 AND role = 'to'",
+                    [&legacy_sub],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(to_end, g2, "relation_end keeps explicit target G2, not delayed migration G1");
+
+            // Case 2: explicit delete survives delayed migration.
+            let (lhlc, lop, exp_del, cseq): (Option<String>, Option<String>, Option<i64>, Option<i64>) = c
+                .query_row(
+                    "SELECT link_hlc, link_op_id, explicit_deleted, created_seq FROM relationship WHERE id = ?1",
+                    [&legacy_del],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(cseq, e_del_create.seq);
+            assert_eq!(lhlc.as_deref(), Some(e_del.hlc.to_string().as_str()));
+            assert_eq!(lop.as_deref(), Some(e_del.id.as_str()));
+            assert_eq!(exp_del, Some(1));
+
+            // Case 3: migration-only row has NULL link_hlc / link_op_id / explicit_ends.
+            let (lhlc, lop, exp_ends): (Option<String>, Option<String>, Option<String>) = c
+                .query_row(
+                    "SELECT link_hlc, link_op_id, explicit_ends FROM relationship WHERE id = ?1",
+                    [&legacy_mig_only],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(lhlc, None);
+            assert_eq!(lop, None);
+            assert_eq!(exp_ends, None);
+
+            // Case 4: pref.op_id persisted for equal-HLC tie-break.
+            let pref_op: Option<String> = c
+                .query_row(
+                    "SELECT op_id FROM pref WHERE account_id = ?1 AND device_id = '' AND key = ?2",
+                    params![acct, format!("member_subsystem:{m_tie}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pref_op.as_deref(), Some(id_smaller.as_str()));
+        };
+
+        // Check both live projection and after full rebuild!
+        verify_sql(&conn);
+        rebuild(&mut conn).unwrap();
+        verify_sql(&conn);
+
+        // Verify core model::project -> device_config -> resolve agrees on all 4 cases!
+        let proj = chorus_core::model::project(ops.iter());
+        let cfg = identity::device_config(&proj.canonical(), &acct);
+        let body = chorus_core::front_system::Front::new(acct.clone(), "Body".into());
+        let system = chorus_core::front_system::System {
+            layers: chorus_core::map::Map::new(),
+            fronts: chorus_core::sort::map([(acct.clone(), body)]),
+        };
+        let resolved = system.resolve();
+        let presence = chorus_core::front_projection::Current { system, resolved };
+        let out = identity::resolve(&cfg, &Moment { at: base + 10_000, presence: &presence, reader: None });
+        let see_edges = out.counted.value().edges.get(&identity::Effect::See).map(Vec::as_slice).unwrap_or(&[]);
+        // Case 1: m_sub contains G2 (p_in_g2 reaches m_sub via see:back), NOT G1.
+        assert!(see_edges.iter().any(|e| e.from == p_in_g2 && e.to == m_sub), "explicit G2 survives delayed migration");
+        assert!(!see_edges.iter().any(|e| e.from == p_in_g1 && e.to == m_sub), "stale G1 migration must not win");
+        // Case 2: m_del was explicitly deleted -> no edge.
+        assert!(!see_edges.iter().any(|e| e.to == m_del), "explicit delete survives delayed migration");
+        // Case 3: m_mig_only follows pref G2 despite migration-only row at higher HLC carrying G1.
+        assert!(see_edges.iter().any(|e| e.from == p_in_g2 && e.to == m_mig_only), "pref beats migration-only row");
+        assert!(!see_edges.iter().any(|e| e.from == p_in_g1 && e.to == m_mig_only));
+        // Case 4: equal-HLC tie: smaller op_id (pref G1) beats larger op_id (explicit row G2).
+        assert!(see_edges.iter().any(|e| e.from == p_in_g1 && e.to == m_tie), "smaller op_id wins equal-HLC tie");
+        assert!(!see_edges.iter().any(|e| e.from == p_in_g2 && e.to == m_tie));
     }
 }

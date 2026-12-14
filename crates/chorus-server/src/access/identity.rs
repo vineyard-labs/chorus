@@ -583,6 +583,9 @@ struct IdentityEntry {
     valid_until: i64,
     config: Rc<Config>,
     resolution: Rc<chorus_core::identity::Resolution>,
+    /// Stage 3's config-derived graph at this config revision: a presence-only re-resolve reuses
+    /// it while the release and the timed window hold (R2a1 r3).
+    graph: chorus_core::identity::GraphCache,
 }
 
 impl IdentityEntry {
@@ -693,6 +696,7 @@ thread_local! {
     static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static WARM_FRONT_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GRAPH_REUSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static BYPASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -706,6 +710,9 @@ pub struct CacheStats {
     pub misses: u64,
     /// A front change answered by re-resolving the cached `Config` with fresh presence only.
     pub warm_front_hits: u64,
+    /// Of those, the ones that also reused stage 3's config-derived graph (R2a1 r3): every one,
+    /// unless the release or a timed boundary changed since the config was cached.
+    pub graph_reuses: u64,
     /// A question answered cold without reading or filling the LRU: a historical one (a front op
     /// after `at`), or any question on a database with no generation token.
     pub bypasses: u64,
@@ -718,6 +725,7 @@ pub fn cache_stats() -> CacheStats {
         hits: HITS.with(std::cell::Cell::get),
         misses: MISSES.with(std::cell::Cell::get),
         warm_front_hits: WARM_FRONT_HITS.with(std::cell::Cell::get),
+        graph_reuses: GRAPH_REUSES.with(std::cell::Cell::get),
         bypasses: BYPASSES.with(std::cell::Cell::get),
     }
 }
@@ -727,6 +735,7 @@ pub fn reset_cache_stats() {
     HITS.with(|c| c.set(0));
     MISSES.with(|c| c.set(0));
     WARM_FRONT_HITS.with(|c| c.set(0));
+    GRAPH_REUSES.with(|c| c.set(0));
     BYPASSES.with(|c| c.set(0));
 }
 
@@ -948,33 +957,36 @@ fn warm(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Option<Warm
     // stage 2's input once: the warm arm re-resolves from the cached config with it, the cold arm
     // loads the config and reuses the same presence (Neon, ACCESS-0 r2 finding 8)
     let presence = presence_at(conn, account, at, current, front_gt)?;
-    // a front change keeps `Config` and the edges: reuse a cached config of this exact revision
+    // a front change keeps `Config` and the edges: reuse a cached config of this exact revision,
+    // and its stage-3 graph (`resolve_reusing` checks the release and the timed window itself)
     let warm = CACHES.with(|c| {
         c.borrow()
             .identity
             .iter()
             .find(|e| e.same_config(&generation, account, config_seq, &config_op_id))
-            .map(|e| e.config.clone())
+            .map(|e| (e.config.clone(), e.graph.clone()))
     });
-    let (config, resolution) = match warm {
-        Some(config) => {
+    // the config revision the graph is keyed on: every part of `same_config`'s key
+    let revision = format!("{generation}\u{0}{account}\u{0}{config_seq}\u{0}{config_op_id}");
+    let (config, mut graph) = match warm {
+        Some(warm) => {
             WARM_FRONT_HITS.with(|c| c.set(c.get() + 1));
-            let moment = chorus_core::identity::Moment { at, presence: &presence, reader: None };
-            let resolution = chorus_core::identity::resolve(&config, &moment);
-            (config, Rc::new(resolution))
+            warm
         }
         None => {
             MISSES.with(|c| c.set(c.get() + 1));
             // only `Config` is needed here: stage 4 loads the answered chain's own space's chats, so
             // the whole-world chat read `load` would do is skipped (Neon, ACCESS-0 r2 finding 8)
-            let config = Rc::new(load_config(conn, account)?);
-            let moment = chorus_core::identity::Moment { at, presence: &presence, reader: None };
-            let resolution = chorus_core::identity::resolve(&config, &moment);
-            (config, Rc::new(resolution))
+            (Rc::new(load_config(conn, account)?), chorus_core::identity::GraphCache::default())
         }
     };
+    let moment = chorus_core::identity::Moment { at, presence: &presence, reader: None };
+    let resolution = Rc::new(chorus_core::identity::resolve_reusing(&config, &moment, &revision, &mut graph));
+    if graph.reused() {
+        GRAPH_REUSES.with(|c| c.set(c.get() + 1));
+    }
     // IDENTITY §1.7: the presence fold and the timed rows bound how long this answer holds
-    let (timed_le, timed_gt) = timed_bounds(&config, at);
+    let (timed_le, timed_gt) = chorus_core::identity::timed_bounds(&config, at);
     let (valid_from, valid_until) = (front_le.max(timed_le), front_gt.min(timed_gt));
     let entry = IdentityEntry {
         generation: generation.clone(),
@@ -987,6 +999,7 @@ fn warm(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Option<Warm
         valid_until,
         config: config.clone(),
         resolution: resolution.clone(),
+        graph,
     };
     if filling() {
         put_identity(entry);
@@ -1257,57 +1270,6 @@ fn legacy_front_bounds(conn: &Connection, account: &str, at: i64) -> anyhow::Res
     let le = [start_le, end_le].into_iter().flatten().max().unwrap_or(i64::MIN);
     let gt = [start_gt, end_gt].into_iter().flatten().min().unwrap_or(i64::MAX);
     Ok((le, gt))
-}
-
-/// `(latest timed boundary <= at, earliest timed boundary > at)` over the timed rows stages 1–3
-/// read (IDENTITY §1.7): the time-rule transitions and their coverage, lineage remaps' windows,
-/// relations' `since_at`/`until_at` (`expand` enforces those), and blend compositions' `since_at`.
-/// `TimeRules`' coverage only bounds when the account actually has time rules: the default
-/// `covered_until == 0` would otherwise clamp every interval to `[0, …)` for no reason.
-fn timed_bounds(config: &Config, at: i64) -> (i64, i64) {
-    let mut le = i64::MIN;
-    let mut gt = i64::MAX;
-    let mut consider = |b: i64| {
-        if b <= at {
-            le = le.max(b);
-        } else {
-            gt = gt.min(b);
-        }
-    };
-    for (t, _) in &config.time_rules.transitions {
-        consider(*t);
-    }
-    if config.time_rules.version != 0 || !config.time_rules.transitions.is_empty() {
-        consider(config.time_rules.covered_until);
-    }
-    for rule in &config.relations {
-        if let Some(since) = rule.since_at {
-            consider(since);
-        }
-        if let Some(until) = rule.until_at {
-            consider(until);
-        }
-    }
-    for remap in &config.lineage.remaps {
-        if remap.reversed {
-            continue;
-        }
-        consider(remap.effective_at);
-        if let Some(until) = remap.until_at {
-            consider(until);
-        }
-    }
-    for part in config.members.values().flat_map(|m| m.composition.iter()) {
-        if let Some(since) = part.since_at {
-            consider(since);
-        }
-    }
-    for part in config.states.values().flat_map(|s| s.composition.iter()) {
-        if let Some(since) = part.since_at {
-            consider(since);
-        }
-    }
-    (le, gt)
 }
 
 // ─── invalidation: what an accepted op changes (ACCESS-0, D-448) ─────────────────────────────
@@ -2412,8 +2374,12 @@ mod tests {
             }],
             ..Config::default()
         };
-        assert_eq!(timed_bounds(&config, 100), (i64::MIN, 200), "before the relation: only its start bounds");
-        assert_eq!(timed_bounds(&config, 300), (200, 400), "inside it: both edges bound");
+        assert_eq!(
+            chorus_core::identity::timed_bounds(&config, 100),
+            (i64::MIN, 200),
+            "before the relation: only its start bounds"
+        );
+        assert_eq!(chorus_core::identity::timed_bounds(&config, 300), (200, 400), "inside it: both edges bound");
 
         // stage 4: an answer memoized for [100, 200) must not answer at 250, even though no op moved
         // a counter — the re-resolved [200, MAX) interval changes the policy (Closed -> Open)
@@ -2505,6 +2471,7 @@ mod tests {
             valid_until: i64::MAX,
             resolution: Rc::new(chorus_core::identity::resolve(&config, &moment)),
             config,
+            graph: Default::default(),
         }
     }
 

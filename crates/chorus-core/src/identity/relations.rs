@@ -8,36 +8,263 @@ pub enum Acting {
     Display,
 }
 
-/// Account-owned template ids are permanent, including before a type row exists.
+/// The ten effect field keys on `reltype.set` / `relationship.set` (IDENTITY §3.2, D-537).
+pub const EFFECT_KEYS: [&str; 10] =
+    ["see", "act", "side", "shown", "listed", "posts", "see_messages", "inseparable", "one_shown", "present"];
+
+/// Account-owned D-540 starter template ids: Dual, Equivalent, Overseer, Contains (no Duality).
 pub fn template(account: &str, id: &str) -> Option<&'static str> {
     if id == contains_type_id(account) {
         Some("contains")
     } else if id == stable_id(account, "reltype:dual") {
         Some("dual")
+    } else if id == stable_id(account, "reltype:equivalent") {
+        Some("equivalent")
+    } else if id == stable_id(account, "reltype:overseer") {
+        Some("overseer")
     } else {
         None
     }
 }
 
-/// What a device writes the first time it records a dual (§5.4.1): the template's stable id and its
-/// `reltype.set` payloads, each field in the version that knows it. One builder, so web and Android
-/// can't write two different templates.
-pub fn dual_patches(account: &str) -> (String, [Value; 2]) {
-    let ty = RelType::dual(account);
+/// Permanent built-in template ids that live `reltype.delete` cannot delete (§5.4.1, IDENTITY_STEP2 §6.1).
+pub fn is_permanent_template(account: &str, id: &str) -> bool {
+    matches!(template(account, id), Some("contains" | "dual"))
+}
+
+/// Build the `(stable_id, [v1_patch, v2_patch])` pair for one of the four D-540 starter templates
+/// (`"dual"`, `"equivalent"`, `"overseer"`, `"contains"`). One builder so web and Android write
+/// identical templates.
+pub fn template_patches(account: &str, name: &str) -> Option<(String, [Value; 2])> {
+    let (ty, display_name) = match name {
+        "dual" => (RelType::dual(account), "Dual"),
+        "equivalent" => (RelType::equivalent(account), "Equivalent"),
+        "overseer" => (RelType::overseer(account), "Overseer"),
+        "contains" => (RelType::contains_for(account), "Contains"),
+        _ => return None,
+    };
     let mut v2 = serde_json::to_value(&ty).unwrap_or_default();
     if let Some(fields) = v2.as_object_mut() {
         for key in ["id", "deleted", "is_symmetric"] {
             fields.remove(key);
         }
         if let Some(Value::Object(effects)) = fields.remove("effects") {
-            fields.extend(effects);
+            for (k, v) in effects {
+                if !v.is_null() {
+                    fields.insert(k, v);
+                }
+            }
         }
     }
-    (ty.id, [serde_json::json!({"name": "Dual", "is_symmetric": true}), v2])
+    let v1 = serde_json::json!({"name": display_name, "is_symmetric": ty.is_symmetric});
+    Some((ty.id, [v1, v2]))
+}
+
+/// What a device writes the first time it records a dual (§5.4.1): the template's stable id and its
+/// `reltype.set` payloads, each field in the version that knows it. One builder, so web and Android
+/// can't write two different templates.
+pub fn dual_patches(account: &str) -> (String, [Value; 2]) {
+    template_patches(account, "dual").expect("dual is a built-in template")
+}
+
+/// Whether a `relationship.set` payload carries any D-537 `"inherit"` override-reset token
+/// (top-level effect key, directed `{forward, back}`, or `present` purpose / direction).
+pub fn payload_has_inherit(payload: &Value) -> bool {
+    let Some(obj) = payload.as_object() else { return false };
+    let is_inherit = |v: &Value| v.as_str() == Some("inherit");
+    let dir_has_inherit = |v: &Value| {
+        is_inherit(v)
+            || v.as_object()
+                .is_some_and(|m| m.get("forward").is_some_and(is_inherit) || m.get("back").is_some_and(is_inherit))
+    };
+    for key in EFFECT_KEYS {
+        let Some(val) = obj.get(key) else { continue };
+        if is_inherit(val) {
+            return true;
+        }
+        if key == "present" {
+            if val.as_object().is_some_and(|m| m.values().any(dir_has_inherit)) {
+                return true;
+            }
+        } else if key != "inseparable" && key != "one_shown" && dir_has_inherit(val) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Decode one SQLite relationship effect column value back into the JSON wire form that
+/// [`EffectOverrides`] deserializes (D-537): SQL `NULL` / `"inherit"` → `None` (absent = Inherit),
+/// `"null"` → `Some(Value::Null)` (Defer), `"0"`/`"1"` for `inseparable` → `Bool`, JSON object/text
+/// otherwise. Shared by server loaders and rebuild tests.
+pub fn decode_sql_effect_override(key: &str, raw: Option<&str>) -> Option<Value> {
+    let text = raw?;
+    if text == "inherit" {
+        return None;
+    }
+    if text == "null" {
+        return Some(Value::Null);
+    }
+    if key == "inseparable" {
+        return match text {
+            "0" | "false" => Some(Value::Bool(false)),
+            "1" | "true" => Some(Value::Bool(true)),
+            _ => serde_json::from_str(text).ok(),
+        };
+    }
+    if text.starts_with('{') { serde_json::from_str(text).ok() } else { Some(Value::String(text.to_string())) }
+}
+
+/// Decode all ten SQLite relationship effect columns into [`EffectOverrides`] (D-537).
+pub fn decode_sql_effects(columns: &[(&str, Option<&str>)]) -> Result<EffectOverrides, serde_json::Error> {
+    let mut map = serde_json::Map::new();
+    for &(key, raw) in columns {
+        if let Some(val) = decode_sql_effect_override(key, raw) {
+            map.insert(key.to_string(), val);
+        }
+    }
+    serde_json::from_value(Value::Object(map))
 }
 
 pub(super) fn is_contains(id: &str, account: &str) -> bool {
     id == CONTAINS_RELTYPE || id == contains_type_id(account)
+}
+
+/// Whether `type_id` is `account`'s Contains type (stable id or legacy `"contains"`).
+pub fn is_contains_type(account: &str, type_id: &str) -> bool {
+    is_contains(type_id, account)
+}
+
+/// Whether `type_id` is one of the non-Contains D-540 starter templates (`dual`, `equivalent`,
+/// `overseer`), all of which are functional types (§5.4, §11.1).
+pub fn is_functional_template(account: &str, type_id: &str) -> bool {
+    matches!(template(account, type_id), Some("dual" | "equivalent" | "overseer"))
+}
+
+/// A row's ends as a caller holds them: the raw `ends` JSON of an op or projected row, or the
+/// decoded ends of a resolver row.
+#[derive(Clone, Copy, Debug)]
+pub enum RowEnds<'a> {
+    Raw(Option<&'a Value>),
+    Decoded(&'a [End]),
+}
+
+/// IDENTITY §3.6, the one definition of the bridge (D-443): whether row `row_id` of type `type_id`
+/// with `ends` is `account`'s stable legacy Contains link, the one row the `member_subsystem:` pref
+/// competes with. It is the Contains type, with exactly two ends, in either order, a `from` member
+/// `m` and a `to` group, at `legacy_contains_id(m)`. Any other row at that id (another type, an
+/// extra end, a `to` that is no group) is an ordinary row, which the pref cannot express: the pref
+/// never consumes it, retargets it or restores it (R2a1 r4 and r5, Astra High). Projection
+/// (`row_deleted`, `observe` through [`is_pref_copy`]), the gate (`needs_for`) and the resolver
+/// (`containment_links`) all ask this.
+pub fn is_stable_bridge(account: &str, row_id: &str, type_id: Option<&str>, ends: RowEnds) -> bool {
+    if !type_id.is_some_and(|t| is_contains(t, account)) {
+        return false;
+    }
+    // The raw adapter: an end that does not decode is no member or group end.
+    let decoded: Vec<End>;
+    let ends: &[End] = match ends {
+        RowEnds::Decoded(ends) => ends,
+        RowEnds::Raw(raw) => {
+            let Some(arr) = raw.and_then(Value::as_array) else { return false };
+            let Ok(ends) = arr.iter().map(End::deserialize).collect::<Result<Vec<End>, _>>() else {
+                return false;
+            };
+            decoded = ends;
+            &decoded
+        }
+    };
+    let [a, b] = ends else { return false };
+    let from_member =
+        |e: &End| e.role == EndRole::From && e.kind == EndKind::Member && row_id == legacy_contains_id(account, &e.id);
+    let to_group = |e: &End| e.role == EndRole::To && e.kind == EndKind::Group;
+    (from_member(a) && to_group(b)) || (from_member(b) && to_group(a))
+}
+
+/// IDENTITY §3.6: whether `op` is a materialized copy of the `member_subsystem:` pref, which
+/// carries no link clock of its own. That is a `relationship.set` with a non-null
+/// `migration_source` that is, by its own payload, the whole bridge row ([`is_stable_bridge`]: the
+/// Contains type and the exact pair). The write alone decides, so the answer never depends on
+/// which of the row's ops arrived first; any other sourced write (sparse, another type, another
+/// shape or id) is an ordinary link control, and the gate counts it as one (R2a1 r5).
+pub fn is_pref_copy(op: &Op) -> bool {
+    is_sourced(op)
+        && op.scope.strip_prefix("account:").zip(op.entity()).is_some_and(|(account, row)| {
+            let type_id = op.payload.get("type_id").and_then(Value::as_str);
+            is_stable_bridge(account, row, type_id, RowEnds::Raw(op.payload.get("ends")))
+        })
+}
+
+/// IDENTITY §3.6: a `relationship.set` that names a `migration_source` but is no pref copy
+/// ([`is_pref_copy`]). Projection and the resolver read it as a link control with its own clock,
+/// which can point the bridge away from the pref an old device reads, so the gate counts it
+/// (R2a1 r5, Astra).
+pub fn is_sourced_link_control(op: &Op) -> bool {
+    is_sourced(op) && !is_pref_copy(op)
+}
+
+fn is_sourced(op: &Op) -> bool {
+    op.kind == "relationship.set" && op.payload.get("migration_source").is_some_and(|v| !v.is_null())
+}
+
+/// Whether a folded `reltype.set` field map for `Contains` matches §5.4's shipped template
+/// (ignoring v1 cosmetic fields like `name`/`color`/`icon` and absent v2 fields in partial writes).
+pub fn contains_type_matches_template(fields: &serde_json::Map<String, Value>) -> bool {
+    let directed_eq = |v: &Value, expected: Directed| {
+        serde_json::from_value::<Directed>(v.clone()).ok().is_some_and(|d| d == expected)
+    };
+    let is_off_directed = |v: &Value| {
+        v.is_null()
+            || serde_json::from_value::<Directed>(v.clone())
+                .ok()
+                .is_some_and(|d| d == Directed::OFF || d == Directed::default())
+    };
+    for (k, v) in fields {
+        let ok = match k.as_str() {
+            "name" | "inverse_name" | "color" | "icon" | "deleted_at" | "created_at" | "account_id" | "clocks" => true,
+            "is_symmetric" => v == false || v.as_i64() == Some(0),
+            "arity" => v == "pair",
+            "directional" => v == true,
+            "reciprocal" => v == false,
+            "transitive" => v == true,
+            "exclusive" => v == "from",
+            "template" => v == "contains",
+            "priority" => v.as_i64() == Some(0),
+            "ends" => *v == serde_json::json!({"from": ["member"], "to": ["group"]}),
+            "see" | "act" | "side" => directed_eq(v, Directed::BACK),
+            "posts" => directed_eq(v, Directed::FORWARD),
+            "inseparable" => v.is_null() || v == false,
+            "one_shown" => v.is_null() || v == "off",
+            "shown" | "listed" | "see_messages" => is_off_directed(v),
+            "present" => v.is_null() || v == "off",
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a `reltype.set` field map carries any non-null effect (active effect or explicit veto).
+/// A Basic name-only custom type (v1 fields only, or v2 with absent/null effects) returns `false`.
+pub fn reltype_fields_are_functional(fields: &serde_json::Map<String, Value>) -> bool {
+    EFFECT_KEYS.iter().any(|k| fields.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+/// Whether `see_messages` is enabled or explicitly overridden on a payload (`reltype.set` or
+/// `relationship.set`, D-265 / §11.1).
+pub fn payload_enables_see_messages(payload: &serde_json::Map<String, Value>, is_type: bool) -> bool {
+    let Some(v) = payload.get("see_messages") else { return false };
+    if !is_type {
+        // Any explicit override on a row (including null defer, "off" veto, or direction) counts.
+        return v.as_str() != Some("inherit");
+    }
+    if v.is_null() {
+        return false;
+    }
+    // On a type, any non-off `see_messages` value enables it (templates write `"off"`).
+    serde_json::from_value::<Directed>(v.clone()).ok().is_none_or(|d| d != Directed::OFF && d != Directed::default())
 }
 
 /// Whether `relations` hold a row other than Contains (I3f r2 merge, Fox clash 2). A reader that
@@ -48,8 +275,177 @@ pub fn beyond_containment(relations: &[Relation], account: &str) -> bool {
     relations.iter().any(|r| !is_contains(&r.type_id, account))
 }
 
-pub fn acting(ty: &RelType, account: &str) -> Acting {
-    if is_contains(&ty.id, account) { Acting::All } else { Acting::Display }
+/// Which effects of a type act (IDENTITY_STEP2 §3, D-536). Every type acts only once the release
+/// enables `ident4`, because R2a2 flips that capability together with the server's loader of
+/// non-Contains rows and the backfill. Until then the step-1 set holds exactly as on deploy 5:
+/// Contains acts, every other type is display only, so the web remap preview and `identityShown`
+/// cannot claim access the server does not enforce (R2a1 r2, Astra H1, Fox H1).
+pub fn acting(ty: &RelType, account: &str, enabled_caps: &[&str]) -> Acting {
+    if is_contains(&ty.id, account) || enabled_caps.contains(&crate::sync::CAP_IDENT4) {
+        Acting::All
+    } else {
+        Acting::Display
+    }
+}
+
+/// Replay-derived creation and explicit-link provenance for one `relationship` row
+/// (IDENTITY §3.6, §5.3 step 2). Shared by core `model` projection and server `project.rs`
+/// (`project_relationship_link`) so live ingest, rebuilds, and device projections agree verbatim.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelationshipProvenance {
+    /// Minimum accepted `seq` among valid `relationship.set` ops (None if all are pending).
+    pub created_seq: Option<u64>,
+    /// Minimum `hlc` among valid `relationship.set` ops.
+    pub created_hlc: Option<Hlc>,
+    /// Winning explicit (non-migration) link control's clock: greatest HLC, smallest op id.
+    pub link_hlc: Option<Hlc>,
+    /// Winning explicit (non-migration) link control's op id.
+    pub link_op_id: Option<String>,
+    /// Explicit `ends` JSON array from the winning explicit `relationship.set` that carried
+    /// `ends`, persisted separately from `migration_source` writes so a delayed higher-HLC
+    /// migration materialization can never overwrite an explicit user target (§3.6).
+    pub explicit_ends: Option<Value>,
+    /// Whether the winning explicit link control was a tombstone (`relationship.delete`).
+    pub explicit_deleted: bool,
+}
+
+fn link_control_beats(hlc: Hlc, id: &str, cur_hlc: Option<Hlc>, cur_id: Option<&str>) -> bool {
+    let Some(cur_hlc) = cur_hlc else { return true };
+    match hlc.cmp(&cur_hlc) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match cur_id.filter(|s| !s.is_empty()) {
+            Some(prev) => id < prev,
+            None => !id.is_empty(),
+        },
+    }
+}
+
+impl RelationshipProvenance {
+    /// Read stored provenance fields back from a projected `model::Row.fields` map.
+    pub fn from_fields(fields: &serde_json::Map<String, Value>) -> Self {
+        Self {
+            created_seq: fields.get("created_seq").and_then(Value::as_u64),
+            created_hlc: fields.get("created_hlc").and_then(Value::as_str).and_then(|s| s.parse().ok()),
+            link_hlc: fields.get("link_hlc").and_then(Value::as_str).and_then(|s| s.parse().ok()),
+            link_op_id: fields.get("link_op_id").and_then(Value::as_str).map(str::to_string),
+            explicit_ends: fields.get("explicit_ends").filter(|v| v.is_array()).cloned(),
+            explicit_deleted: fields.get("explicit_deleted").is_some_and(|v| v == true || v.as_i64() == Some(1)),
+        }
+    }
+
+    /// Write provenance fields onto a projected `model::Row.fields` map.
+    pub fn write_to_fields(&self, fields: &mut serde_json::Map<String, Value>) {
+        if let Some(seq) = self.created_seq {
+            fields.insert("created_seq".into(), Value::from(seq));
+        }
+        if let Some(hlc) = self.created_hlc {
+            fields.insert("created_hlc".into(), Value::String(hlc.to_string()));
+        }
+        if let Some(hlc) = self.link_hlc {
+            fields.insert("link_hlc".into(), Value::String(hlc.to_string()));
+        }
+        if let Some(id) = &self.link_op_id {
+            fields.insert("link_op_id".into(), Value::String(id.clone()));
+        }
+        if let Some(ends) = &self.explicit_ends {
+            fields.insert("explicit_ends".into(), ends.clone());
+        } else {
+            fields.remove("explicit_ends");
+        }
+        if self.explicit_deleted {
+            fields.insert("explicit_deleted".into(), Value::Bool(true));
+        } else {
+            fields.remove("explicit_deleted");
+        }
+    }
+
+    /// The ends a projected row reads, given its LWW `ends` field (IDENTITY §3.6, R2a1 r2 Fox L1):
+    /// the winning explicit control's ends; none when that control is a v1 write, whose ends are
+    /// its own `from_member_id` / `to_id` fields (an older v2 `ends` it outranks no longer speaks
+    /// for the row); the LWW field while no explicit control has won. One answer for
+    /// `device_config` and the server's `relation_end` index.
+    pub fn link_ends<'a>(&'a self, lww: Option<&'a Value>) -> Option<&'a Value> {
+        match &self.explicit_ends {
+            Some(ends) => Some(ends),
+            None if self.link_hlc.is_some() && !self.explicit_deleted => None,
+            None => lww,
+        }
+    }
+
+    /// Whether projected row `row_id` of type `type_id` is deleted (IDENTITY §3.6, R2a1 r2 Astra
+    /// H2). `tombstoned` is the row's LWW `deleted_at`, which only a delete ever sets. The stable
+    /// legacy Contains row with a link clock follows its winning explicit link control both ways,
+    /// before the pref competes with it: an explicit write newer than an unlink relinks it. Every
+    /// other row keeps its tombstone, a row of another type at that id among them (R2a1 r4, Astra
+    /// Medium), and an explicit delete always deletes.
+    pub fn row_deleted(
+        &self,
+        account: &str,
+        row_id: &str,
+        type_id: Option<&str>,
+        ends: Option<&Value>,
+        tombstoned: bool,
+    ) -> bool {
+        if self.link_hlc.is_some() && is_stable_bridge(account, row_id, type_id, RowEnds::Raw(ends)) {
+            self.explicit_deleted
+        } else {
+            tombstoned || self.explicit_deleted
+        }
+    }
+
+    /// Fold one already-validated `relationship.*` op into provenance (order-independent).
+    pub fn observe(&mut self, op: &Op) {
+        match op.kind.as_str() {
+            "relationship.set" => {
+                if let Some(seq) = op.seq.and_then(|s| u64::try_from(s).ok()) {
+                    self.created_seq = Some(self.created_seq.map_or(seq, |cur| cur.min(seq)));
+                }
+                self.created_hlc = Some(self.created_hlc.map_or(op.hlc, |cur| cur.min(op.hlc)));
+                // IDENTITY §3.6: a write carrying a non-null `migration_source` on the stable legacy
+                // row is a materialized fallback of the `member_subsystem:` pref and carries no
+                // link clock of its own. Only that row is a pref copy: on any other row the same
+                // write is an ordinary link control (R2a1 r2, Astra H3). §3.6's materialization is
+                // the whole row, so the write itself must name the Contains type and the exact
+                // pair: a sparse sourced edit, or one of another type, keeps its link clock, and
+                // the answer never depends on which of the row's ops arrived first (R2a1 r4).
+                if is_pref_copy(op) {
+                    return;
+                }
+                let explicit_ends = op.payload.get("ends").filter(|v| v.is_array());
+                let v1_ends =
+                    op.v == 1 && (op.payload.get("from_member_id").is_some() || op.payload.get("to_id").is_some());
+                if (explicit_ends.is_some() || v1_ends)
+                    && link_control_beats(op.hlc, &op.id, self.link_hlc, self.link_op_id.as_deref())
+                {
+                    self.link_hlc = Some(op.hlc);
+                    self.link_op_id = Some(op.id.clone());
+                    self.explicit_ends = explicit_ends.cloned();
+                    self.explicit_deleted = false;
+                }
+            }
+            "relationship.delete" if link_control_beats(op.hlc, &op.id, self.link_hlc, self.link_op_id.as_deref()) => {
+                self.link_hlc = Some(op.hlc);
+                self.link_op_id = Some(op.id.clone());
+                self.explicit_ends = None;
+                self.explicit_deleted = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Fold replay-derived creation and explicit-link provenance over all ops of one `relationship`
+/// entity (IDENTITY §3.6, §5.3 step 2). Order-independent; ignores invalid, opaque, or purged ops.
+pub fn fold_legacy_contains_link<'a>(ops: impl IntoIterator<Item = &'a Op>) -> RelationshipProvenance {
+    let mut prov = RelationshipProvenance::default();
+    for op in ops {
+        if !matches!(crate::op::validate(op), Ok(crate::op::Known::Yes(_))) {
+            continue;
+        }
+        prov.observe(op);
+    }
+    prov
 }
 
 pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
@@ -58,7 +454,6 @@ pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
     let is_type = op.kind == "reltype.set";
     let has = |k: &str| p.get(k).is_some();
     if has("condition")
-        || (!p["see_messages"].is_null() && p["see_messages"] != "off")
         || ["directional", "reciprocal", "transitive", "certain"].iter().any(|k| has(k) && !p[k].is_boolean())
         || (has("priority")
             && (is_type || !p["priority"].is_null())
@@ -71,11 +466,25 @@ pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
     {
         return Err(bad());
     }
-    let effects: Effects = serde_json::from_value(p.clone()).map_err(|_| bad())?;
-    if let Some(PresentValue::ByPurpose(map)) = &effects.present
-        && map.keys().any(|k| !matches!(k.as_str(), "authorship" | "mentions" | "reading" | "chat_alerts" | "access"))
-    {
-        return Err(bad());
+    if is_type {
+        // D-537: "inherit" is refused on reltype.set; Effects parser rejects it and any unknown keys.
+        let effects: Effects = serde_json::from_value(p.clone()).map_err(|_| bad())?;
+        if let Some(PresentValue::ByPurpose(map)) = &effects.present
+            && map.keys().any(|k| !expand::PURPOSES.contains(&k.as_str()))
+        {
+            return Err(bad());
+        }
+    } else {
+        // D-537: "inherit" requires relationship.set v3; refused on v2.
+        if op.v < 3 && payload_has_inherit(p) {
+            return Err(bad());
+        }
+        let overrides: EffectOverrides = serde_json::from_value(p.clone()).map_err(|_| bad())?;
+        if let Override::Set(PresentOverride::ByPurpose(map)) = &overrides.present
+            && map.keys().any(|k| !expand::PURPOSES.contains(&k.as_str()))
+        {
+            return Err(bad());
+        }
     }
     if p["one_shown"].is_object() && !p["one_shown"]["scopes"].is_array() {
         return Err(bad());
@@ -208,9 +617,9 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
                 "chat.hide_private" => cfg.prefs.hide_private = v != false,
                 _ => {
                     if let Some(m) = key.strip_prefix("member_subsystem:") {
-                        cfg.prefs
-                            .member_subsystem
-                            .insert(m.into(), (v.as_str().map(str::to_owned), Hlc::default(), String::new()));
+                        let clock = f["hlc"].as_str().and_then(|s| s.parse().ok()).unwrap_or_default();
+                        let op_id = f["op_id"].as_str().unwrap_or_default().to_string();
+                        cfg.prefs.member_subsystem.insert(m.into(), (v.as_str().map(str::to_owned), clock, op_id));
                     } else if let Some(c) = key.strip_prefix("chat_exclude:") {
                         cfg.prefs.chat_exclude.insert(c.into(), serde_json::from_value(v.clone()).unwrap_or_default());
                     }
@@ -233,22 +642,54 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
                 if let Ok(ty) = serde_json::from_value(data) {
                     cfg.types.insert(id.clone(), ty);
                 }
-            } else if let Ok(mut row) = serde_json::from_value::<Relation>(data) {
-                if row.ends.is_empty() {
-                    let (Some(from), Some(to)) = (f["from_member_id"].as_str(), f["to_id"].as_str()) else { continue };
-                    if f["to_kind"] != "member" || !cfg.members.contains_key(from) || !cfg.members.contains_key(to) {
-                        continue;
-                    }
-                    let same = cfg.types.get(&row.type_id).is_some_and(|t| t.is_symmetric);
-                    for (id, role) in [(from, EndRole::From), (to, EndRole::To)] {
-                        row.ends.push(End {
-                            id: id.into(),
-                            kind: EndKind::Member,
-                            role: if same { EndRole::Peer } else { role },
-                        });
-                    }
+            } else {
+                if !f["created_seq"].is_null() {
+                    data["created_seq"] = f["created_seq"].clone();
                 }
-                cfg.relations.push(row);
+                if !f["created_hlc"].is_null() {
+                    data["created_hlc"] = f["created_hlc"].clone();
+                }
+                if !f["link_hlc"].is_null() {
+                    data["link_clock"] = f["link_hlc"].clone();
+                }
+                if !f["link_op_id"].is_null() {
+                    data["link_op"] = f["link_op_id"].clone();
+                }
+                let prov = f.as_object().map(RelationshipProvenance::from_fields).unwrap_or_default();
+                let ends = prov.link_ends(f.get("ends").filter(|v| v.is_array())).cloned();
+                if let Some(fields) = data.as_object_mut() {
+                    match ends {
+                        Some(ends) => fields.insert("ends".into(), ends),
+                        None => fields.remove("ends"),
+                    };
+                }
+                data["deleted"] = Value::Bool(prov.row_deleted(
+                    account,
+                    id,
+                    f["type_id"].as_str(),
+                    data.get("ends"),
+                    !f["deleted_at"].is_null(),
+                ));
+                if let Ok(mut row) = serde_json::from_value::<Relation>(data) {
+                    if row.ends.is_empty() {
+                        let (Some(from), Some(to)) = (f["from_member_id"].as_str(), f["to_id"].as_str()) else {
+                            continue;
+                        };
+                        if f["to_kind"] != "member" || !cfg.members.contains_key(from) || !cfg.members.contains_key(to)
+                        {
+                            continue;
+                        }
+                        let same = cfg.types.get(&row.type_id).is_some_and(|t| t.is_symmetric);
+                        for (id, role) in [(from, EndRole::From), (to, EndRole::To)] {
+                            row.ends.push(End {
+                                id: id.into(),
+                                kind: EndKind::Member,
+                                role: if same { EndRole::Peer } else { role },
+                            });
+                        }
+                    }
+                    cfg.relations.push(row);
+                }
             }
         }
     }

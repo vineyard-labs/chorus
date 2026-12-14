@@ -413,10 +413,287 @@ fn pending_page(
 /// account's devices must state in `hello.caps` to write, and to be sent ops holding envelopes.
 pub const CAP_SEAL1: &str = "seal1";
 
+/// Per-subsystem switches, extra Contains rows, `identity.limit`, narrower `identity.fronting_layers`
+/// (IDENTITY §11.1, S1a).
+pub const CAP_IDENT1: &str = "ident1";
+
 /// The identity level of a core that reads remaps and their selectors (IDENTITY §11.1, D-520: I3
 /// ships before I2, so remaps are level 2). An account needs it from its first applied remap; hosts
 /// state it with the remap screens (I3b, I3c, one deploy), never before.
 pub const CAP_IDENT2: &str = "ident2";
+
+/// Held changes: `front.review_resolve` v2, `identity.holds_on = true`, `front.change` v2 (I2).
+pub const CAP_IDENT3: &str = "ident3";
+
+/// Acting custom relations & templates, `see_messages`, v3 `"inherit"`, Contains edits/timing/
+/// conditions/priority, `chat_exclude:*`, `time_rules` (IDENTITY §11.1, D-536, R2).
+pub const CAP_IDENT4: &str = "ident4";
+
+/// Maintainer for ended remaps: `remap.create` with non-null `maintainer` (IDENTITY §4.5, D-536, I3m).
+pub const CAP_IDENT4M: &str = "ident4m";
+
+/// Blends: `composition` on `member.set` / `state.set` (IDENTITY §11.1, I5).
+pub const CAP_IDENT5: &str = "ident5";
+
+/// Multi-layer `front.change` v3, `front.lock`, `front.define` v2, `identity.hold_late`, `state` ends (I6).
+pub const CAP_IDENT6: &str = "ident6";
+
+/// Capabilities activated for this release (D-536, IDENTITY_STEP2 §3): R2a1 ships the single
+/// `needs_for` choke point without activating `ident4` yet; R2a2 adds `CAP_IDENT4` atomically
+/// with its server loader and backfill, S1a adds `CAP_IDENT1`, I2a2c adds `CAP_IDENT3`, I3m adds
+/// `CAP_IDENT4M`.
+pub const ENABLED_CAPS_FOR_RELEASE: &[&str] = &[CAP_SEAL1, CAP_IDENT2];
+
+/// Every defined capability name (used by `Subject::owner` in the access reference).
+pub const ALL_CAPS: &[&str] =
+    &[CAP_SEAL1, CAP_IDENT1, CAP_IDENT2, CAP_IDENT3, CAP_IDENT4, CAP_IDENT4M, CAP_IDENT5, CAP_IDENT6];
+
+/// Single choke point deriving the sorted capability set an account needs from `ops_with_prefix`,
+/// filtered to `enabled_caps` (IDENTITY §11.1, D-536, D-443).
+///
+/// Callers pass the candidate/applied ops together with any relevant prefix ops for the same
+/// entities (so sparse `relationship.set` overrides without `type_id` or split `reltype.set`
+/// Contains patches evaluate identically across live projection, rebuilds, backfills, the access
+/// reference evaluator, and device upgrade warnings). Purged ops are ignored.
+pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_caps: &[&str]) -> Vec<String> {
+    if enabled_caps.is_empty() {
+        return Vec::new();
+    }
+    // A relation patch this core does not recognise projects nothing (`model::apply_op` asks
+    // `op::validate` the same), so it neither derives a capability nor lends prefix context: a
+    // retained malformed v2 patch, an unknown version (R2a1 r2, Astra M3).
+    let recognised = |o: &Op| {
+        !matches!(o.kind.as_str(), "relationship.set" | "reltype.set")
+            || matches!(op::validate(o), Ok(op::Known::Yes(_)))
+    };
+    let ops: Vec<&Op> = ops_with_prefix.into_iter().filter(|o| !op::is_purged(&o.payload) && recognised(o)).collect();
+    if ops.is_empty() {
+        return Vec::new();
+    }
+
+    // Pass 1: fold entity prefix context in canonical `(hlc, id)` order (order-independent).
+    let mut sorted = ops.clone();
+    crate::sort::by(&mut sorted, |a, b| (a.hlc, &a.id).cmp(&(b.hlc, &b.id)));
+
+    // (scope, entity_id) -> folded fields via strict-`>` LWW (smallest id wins equal HLC).
+    type RowKey<'b> = (&'b str, &'b str);
+    let mut rel_clocks: BTreeMap<RowKey<'_>, crate::lww::Clocks> = BTreeMap::new();
+    let mut rel_type_ids: BTreeMap<RowKey<'_>, String> = BTreeMap::new();
+    let mut rel_ends: BTreeMap<RowKey<'_>, serde_json::Value> = BTreeMap::new();
+
+    let mut type_ever_functional: BTreeSet<RowKey<'_>> = BTreeSet::new();
+
+    for &o in &sorted {
+        let Some(entity) = o.entity() else { continue };
+        let Some(payload) = o.payload_obj() else { continue };
+        let key = (o.scope.as_str(), entity);
+        match o.kind.as_str() {
+            "relationship.set" => {
+                let clocks = rel_clocks.entry(key).or_default();
+                let mut subset = serde_json::Map::new();
+                if let Some(t) = payload.get("type_id").filter(|v| v.is_string()) {
+                    subset.insert("type_id".into(), t.clone());
+                }
+                if let Some(e) = payload.get("ends").filter(|v| v.is_array()) {
+                    subset.insert("ends".into(), e.clone());
+                }
+                for (k, v) in crate::lww::apply_fields(clocks, o.hlc, &subset) {
+                    if k == "type_id"
+                        && let Some(s) = v.as_str()
+                    {
+                        rel_type_ids.insert(key, s.to_string());
+                    } else if k == "ends" {
+                        rel_ends.insert(key, v);
+                    }
+                }
+            }
+            "reltype.set" if crate::identity::reltype_fields_are_functional(payload) => {
+                type_ever_functional.insert(key);
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 2: derive capabilities per IDENTITY §11.1.
+    let mut needed: BTreeSet<&'static str> = BTreeSet::new();
+    let mut add = |cap: &'static str| {
+        if enabled_caps.contains(&cap) {
+            needed.insert(cap);
+        }
+    };
+
+    for &o in &sorted {
+        let acct = o.scope.strip_prefix("account:");
+        let payload = o.payload_obj();
+        match o.kind.as_str() {
+            "key.root" => add(CAP_SEAL1),
+            "remap.create" => {
+                add(CAP_IDENT2);
+                if payload.and_then(|p| p.get("maintainer")).is_some_and(|v| !v.is_null()) {
+                    add(CAP_IDENT4M);
+                }
+            }
+            "remap.reverse" => add(CAP_IDENT2),
+            "card.set" => {
+                if payload.and_then(|p| p.get("selector")).is_some_and(|v| !v.is_null()) {
+                    add(CAP_IDENT2);
+                }
+            }
+            "front.review_resolve" => {
+                if o.v >= 2 {
+                    add(CAP_IDENT3);
+                }
+            }
+            "front.change" => {
+                if o.v >= 3 {
+                    add(CAP_IDENT6);
+                } else if o.v == 2 || payload.and_then(|p| p.get("replaces")).is_some_and(|v| !v.is_null()) {
+                    add(CAP_IDENT3);
+                }
+            }
+            "front.lock" => add(CAP_IDENT6),
+            "front.define" => {
+                if o.v >= 2 {
+                    add(CAP_IDENT6);
+                }
+            }
+            "system.set" => {
+                if payload.and_then(|p| p.get("time_rules")).is_some_and(|v| !v.is_null()) {
+                    add(CAP_IDENT4);
+                }
+            }
+            "member.set" | "member.create" | "state.set" | "state.create" => {
+                if payload.and_then(|p| p.get("composition")).is_some_and(|v| !v.is_null()) {
+                    add(CAP_IDENT5);
+                }
+            }
+            "pref.set" => {
+                let Some(p) = payload else { continue };
+                let key = p.get("key").and_then(serde_json::Value::as_str).unwrap_or("");
+                let device = p.get("device").and_then(serde_json::Value::as_str).unwrap_or("");
+                let val = p.get("value");
+                if key == "identity.limit" && val.is_some_and(|v| !v.is_null()) {
+                    add(CAP_IDENT1);
+                } else if key == "identity.fronting_layers" {
+                    // D-260: narrower than default (omits "front" or "cocon") sets ident1;
+                    // wider or null sets no capability.
+                    if let Some(arr) = val.and_then(serde_json::Value::as_array) {
+                        let has_front = arr.iter().any(|x| x.as_str() == Some("front"));
+                        let has_cocon = arr.iter().any(|x| x.as_str() == Some("cocon"));
+                        if !has_front || !has_cocon {
+                            add(CAP_IDENT1);
+                        }
+                    }
+                } else if key == "identity.holds_on" && device.is_empty() && val.is_some_and(|v| *v == true) {
+                    add(CAP_IDENT3);
+                } else if key == "identity.hold_late" && val.is_some_and(|v| *v == true) {
+                    add(CAP_IDENT6);
+                } else if key.starts_with("chat_exclude:")
+                    && val.is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+                {
+                    add(CAP_IDENT4);
+                }
+            }
+            "reltype.set" => {
+                let (Some(acct), Some(entity), Some(p)) = (acct, o.entity(), payload) else { continue };
+                // I6: a `state` end on reltype.set sets ident6.
+                if let Some(ends_obj) = p.get("ends").and_then(serde_json::Value::as_object)
+                    && ends_obj.values().any(|kinds| {
+                        kinds.as_array().is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("state")))
+                    })
+                {
+                    add(CAP_IDENT6);
+                }
+                if crate::identity::payload_enables_see_messages(p, true) {
+                    add(CAP_IDENT4);
+                }
+                if crate::identity::is_contains_type(acct, entity) {
+                    // Every accepted patch, not the final fold: a change to the Contains template
+                    // needs ident4 even once it is reverted, so live prefixes, backfill and replay
+                    // all agree (R2a1 r2, Astra M2). Split patches of the template itself match.
+                    if !crate::identity::contains_type_matches_template(p) {
+                        add(CAP_IDENT4);
+                    }
+                } else if crate::identity::reltype_fields_are_functional(p) {
+                    add(CAP_IDENT4);
+                }
+            }
+            "relationship.set" => {
+                let (Some(acct), Some(entity), Some(p)) = (acct, o.entity(), payload) else { continue };
+                let row_key = (o.scope.as_str(), entity);
+                // I6: a `state` end on relationship.set sets ident6.
+                if p.get("ends")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|e| e.get("kind").and_then(|v| v.as_str()) == Some("state")))
+                {
+                    add(CAP_IDENT6);
+                }
+                // D-536: relationship.set v3 (`"inherit"`) sets ident4.
+                if o.v >= 3 || crate::identity::payload_has_inherit(&o.payload) {
+                    add(CAP_IDENT4);
+                }
+                if crate::identity::payload_enables_see_messages(p, false) {
+                    add(CAP_IDENT4);
+                }
+                let type_id = p
+                    .get("type_id")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| rel_type_ids.get(&row_key).map(String::as_str));
+                let has_effect_key = crate::identity::EFFECT_KEYS.iter().any(|k| p.contains_key(*k));
+                let has_non_see_msg_effect =
+                    crate::identity::EFFECT_KEYS.iter().filter(|k| **k != "see_messages").any(|k| p.contains_key(*k));
+                let has_ident4_row_field = ["since_at", "until_at", "condition", "priority", "supersedes"]
+                    .iter()
+                    .any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+
+                if let Some(tid) = type_id {
+                    if crate::identity::is_contains_type(acct, tid) {
+                        if has_non_see_msg_effect {
+                            add(CAP_IDENT1);
+                        }
+                        if has_ident4_row_field {
+                            add(CAP_IDENT4);
+                        }
+                        // Only the stable bridge is what a pref-only reader sees: any other Contains
+                        // row, at any id or of any other shape, needs ident1 (R2a1 r2, Astra H3;
+                        // r4, Astra High).
+                        let ends = p.get("ends").or_else(|| rel_ends.get(&row_key));
+                        if ends.is_some()
+                            && !crate::identity::is_stable_bridge(
+                                acct,
+                                entity,
+                                Some(tid),
+                                crate::identity::RowEnds::Raw(ends),
+                            )
+                        {
+                            add(CAP_IDENT1);
+                        }
+                        // A sourced write that is no pref copy is a link control in projection
+                        // and the resolver: it can point the bridge away from the pref, which a
+                        // pref-only reader would still follow (R2a1 r5, Astra).
+                        if crate::identity::is_sourced_link_control(o) {
+                            add(CAP_IDENT1);
+                        }
+                    } else {
+                        let ty_functional = crate::identity::is_functional_template(acct, tid)
+                            || type_ever_functional.contains(&(o.scope.as_str(), tid));
+                        if has_effect_key || has_ident4_row_field || ty_functional {
+                            add(CAP_IDENT4);
+                        }
+                    }
+                } else {
+                    // Sparse patch whose prefix lacked `type_id`: fail safe on ident4 fields/effects.
+                    if has_effect_key || has_ident4_row_field {
+                        add(CAP_IDENT4);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    needed.into_iter().map(str::to_string).collect()
+}
 
 /// The code of a refusal, and the `welcome.read_only` value, of a device below what its account
 /// needs (ENCRYPTION §9.1, IDENTITY §11.2).
@@ -6822,5 +7099,477 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn needs_for_out_of_order_patches_with_prefix() {
+        let acct = crate::id::new_id(900, [1; 10]);
+        let scope = format!("account:{acct}");
+        let contains_ty = crate::identity::contains_type_id(&acct);
+        let dual_ty = crate::identity::stable_id(&acct, "reltype:dual");
+        let custom_basic_ty = crate::id::new_id(901, [2; 10]);
+        let custom_func_ty = crate::id::new_id(902, [3; 10]);
+        let m1 = crate::id::new_id(903, [4; 10]);
+        let m2 = crate::id::new_id(904, [5; 10]);
+        let g1 = crate::id::new_id(905, [6; 10]);
+        let legacy_row = crate::identity::legacy_contains_id(&acct, &m1);
+        let extra_contains_row = crate::id::new_id(906, [7; 10]);
+        let custom_row = crate::id::new_id(907, [8; 10]);
+        let basic_row = crate::id::new_id(908, [9; 10]);
+
+        let mk = |t: u64, kind: &str, v: u32, entity: Option<&str>, payload: serde_json::Value| -> Op {
+            let mut o = local_op(t, kind, &scope, entity, payload);
+            o.v = v;
+            o
+        };
+
+        // 1. Out-of-order sparse override on Contains row (override appears BEFORE create with type_id).
+        let contains_create = mk(
+            1000,
+            "relationship.set",
+            2,
+            Some(&legacy_row),
+            serde_json::json!({
+                "form": "v2",
+                "type_id": contains_ty,
+                "ends": [
+                    {"role": "from", "kind": "member", "id": m1},
+                    {"role": "to", "kind": "group", "id": g1}
+                ]
+            }),
+        );
+        let contains_override =
+            mk(1010, "relationship.set", 2, Some(&legacy_row), serde_json::json!({"form": "v2", "see": "forward"}));
+        // Unmodified legacy Contains row + certain=false alone sets NO capability.
+        let contains_certain_only =
+            mk(1005, "relationship.set", 2, Some(&legacy_row), serde_json::json!({"form": "v2", "certain": false}));
+        assert_eq!(needs_for([&contains_create, &contains_certain_only], ALL_CAPS), Vec::<String>::new());
+        // With sparse override BEFORE create in slice: derives ident1 (NOT ident4!).
+        assert_eq!(needs_for([&contains_override, &contains_create], ALL_CAPS), vec![CAP_IDENT1]);
+        assert_eq!(needs_for([&contains_create, &contains_override], ALL_CAPS), vec![CAP_IDENT1]);
+        // Extra non-legacy Contains row sets ident1.
+        let extra_row_op = mk(
+            1012,
+            "relationship.set",
+            2,
+            Some(&extra_contains_row),
+            serde_json::json!({
+                "form": "v2",
+                "type_id": contains_ty,
+                "ends": [
+                    {"role": "from", "kind": "member", "id": m1},
+                    {"role": "to", "kind": "group", "id": g1}
+                ]
+            }),
+        );
+        assert_eq!(needs_for([&extra_row_op], ALL_CAPS), vec![CAP_IDENT1]);
+
+        // 2. Out-of-order sparse override on custom/non-Contains row -> ident4 (NOT ident1).
+        let custom_create = mk(
+            1020,
+            "relationship.set",
+            2,
+            Some(&custom_row),
+            serde_json::json!({
+                "form": "v2",
+                "type_id": custom_basic_ty,
+                "ends": [
+                    {"role": "peer", "kind": "member", "id": m1},
+                    {"role": "peer", "kind": "member", "id": m2}
+                ]
+            }),
+        );
+        let custom_override =
+            mk(1030, "relationship.set", 2, Some(&custom_row), serde_json::json!({"form": "v2", "see": "both"}));
+        assert_eq!(needs_for([&custom_override, &custom_create], ALL_CAPS), vec![CAP_IDENT4]);
+
+        // 3. Basic name-only custom type + pair row sets NO capability.
+        let basic_ty_op = mk(
+            1040,
+            "reltype.set",
+            1,
+            Some(&custom_basic_ty),
+            serde_json::json!({"name": "Friend", "is_symmetric": true}),
+        );
+        let basic_row_op = mk(
+            1041,
+            "relationship.set",
+            1,
+            Some(&basic_row),
+            serde_json::json!({"type_id": custom_basic_ty, "from_member_id": m1, "to_kind": "member", "to_id": m2}),
+        );
+        assert_eq!(needs_for([&basic_ty_op, &basic_row_op], ALL_CAPS), Vec::<String>::new());
+
+        // 4. Split Contains template patches matching §5.4 set NO cap; modifying Contains sets ident4.
+        let contains_v1 = mk(
+            1050,
+            "reltype.set",
+            1,
+            Some(&contains_ty),
+            serde_json::json!({"name": "Contains", "is_symmetric": false}),
+        );
+        let contains_v2a = mk(
+            1051,
+            "reltype.set",
+            2,
+            Some(&contains_ty),
+            serde_json::json!({
+                "arity": "pair",
+                "directional": true,
+                "reciprocal": false,
+                "transitive": true,
+                "exclusive": "from",
+                "template": "contains",
+                "priority": 0,
+                "ends": {"from": ["member"], "to": ["group"]}
+            }),
+        );
+        let contains_v2b = mk(
+            1052,
+            "reltype.set",
+            2,
+            Some(&contains_ty),
+            serde_json::json!({"see": "back", "act": "back", "side": "back", "posts": "forward"}),
+        );
+        assert_eq!(needs_for([&contains_v2b, &contains_v1, &contains_v2a], ALL_CAPS), Vec::<String>::new());
+        let contains_edited = mk(1053, "reltype.set", 2, Some(&contains_ty), serde_json::json!({"see": "both"}));
+        assert_eq!(
+            needs_for([&contains_v1, &contains_v2a, &contains_v2b, &contains_edited], ALL_CAPS),
+            vec![CAP_IDENT4]
+        );
+
+        // 5. Functional types (Dual, custom), see_messages on Contains, relationship.set v3 inherit,
+        //    Contains timing/priority, chat_exclude, time_rules -> ident4.
+        let (_, [dual_v1, dual_v2]) = crate::identity::template_patches(&acct, "dual").unwrap();
+        let dual_op1 = mk(1060, "reltype.set", 1, Some(&dual_ty), dual_v1);
+        let dual_op2 = mk(1061, "reltype.set", 2, Some(&dual_ty), dual_v2);
+        assert_eq!(needs_for([&dual_op1, &dual_op2], ALL_CAPS), vec![CAP_IDENT4]);
+        let func_ty = mk(1062, "reltype.set", 2, Some(&custom_func_ty), serde_json::json!({"see": "off"}));
+        assert_eq!(needs_for([&func_ty], ALL_CAPS), vec![CAP_IDENT4]);
+        let see_msg_contains = mk(
+            1063,
+            "relationship.set",
+            2,
+            Some(&legacy_row),
+            serde_json::json!({"form": "v2", "see_messages": "back"}),
+        );
+        assert_eq!(needs_for([&contains_create, &see_msg_contains], ALL_CAPS), vec![CAP_IDENT4]);
+        let v3_inherit =
+            mk(1064, "relationship.set", 3, Some(&legacy_row), serde_json::json!({"form": "v2", "see": "inherit"}));
+        assert_eq!(needs_for([&contains_create, &v3_inherit], ALL_CAPS), vec![CAP_IDENT1, CAP_IDENT4]);
+        let timed_contains =
+            mk(1065, "relationship.set", 2, Some(&legacy_row), serde_json::json!({"form": "v2", "since_at": 100}));
+        assert_eq!(needs_for([&contains_create, &timed_contains], ALL_CAPS), vec![CAP_IDENT4]);
+        let chat_excl =
+            mk(1066, "pref.set", 1, None, serde_json::json!({"device": "", "key": "chat_exclude:c1", "value": [m1]}));
+        assert_eq!(needs_for([&chat_excl], ALL_CAPS), vec![CAP_IDENT4]);
+        let time_rules = mk(
+            1067,
+            "system.set",
+            2,
+            Some(&acct),
+            serde_json::json!({"time_rules": {"version": 1, "transitions": [[0, 0]], "covered_until": 100}}),
+        );
+        assert_eq!(needs_for([&time_rules], ALL_CAPS), vec![CAP_IDENT4]);
+
+        // 6. Prefs (identity.limit, fronting_layers narrower vs wider/null), remaps (+ maintainer),
+        //    seal1, ident3, ident5, ident6, purged ops, and enabled_caps filtering.
+        let lim = mk(1070, "pref.set", 1, None, serde_json::json!({"device": "", "key": "identity.limit", "value": 4}));
+        assert_eq!(needs_for([&lim], ALL_CAPS), vec![CAP_IDENT1]);
+        let fl_narrow = mk(
+            1071,
+            "pref.set",
+            1,
+            None,
+            serde_json::json!({"device": "", "key": "identity.fronting_layers", "value": ["front"]}),
+        );
+        let fl_wide = mk(
+            1072,
+            "pref.set",
+            1,
+            None,
+            serde_json::json!({"device": "", "key": "identity.fronting_layers", "value": ["front", "cocon", "present"]}),
+        );
+        let fl_null = mk(
+            1073,
+            "pref.set",
+            1,
+            None,
+            serde_json::json!({"device": "", "key": "identity.fronting_layers", "value": null}),
+        );
+        assert_eq!(needs_for([&fl_narrow], ALL_CAPS), vec![CAP_IDENT1]);
+        assert_eq!(needs_for([&fl_wide, &fl_null], ALL_CAPS), Vec::<String>::new());
+
+        let remap_plain = mk(1080, "remap.create", 1, Some(&m1), serde_json::json!({"scope": "partial"}));
+        let remap_maint =
+            mk(1081, "remap.create", 1, Some(&m2), serde_json::json!({"scope": "partial", "maintainer": m1}));
+        assert_eq!(needs_for([&remap_plain], ALL_CAPS), vec![CAP_IDENT2]);
+        assert_eq!(needs_for([&remap_maint], ALL_CAPS), vec![CAP_IDENT2, CAP_IDENT4M]);
+
+        let root = mk(1090, "key.root", 1, None, serde_json::json!({"epoch": 1}));
+        let holds_on =
+            mk(1091, "pref.set", 1, None, serde_json::json!({"device": "", "key": "identity.holds_on", "value": true}));
+        let rev_v2 = mk(1092, "front.review_resolve", 2, None, serde_json::json!({"resolution": "discard"}));
+        let fc_v2 = mk(1093, "front.change", 2, Some(&acct), serde_json::json!({"replaces": "x"}));
+        let comp = mk(1094, "member.set", 2, Some(&m1), serde_json::json!({"composition": {"form": "member"}}));
+        let fc_v3 = mk(1095, "front.change", 3, Some(&acct), serde_json::json!({}));
+        let flock = mk(1096, "front.lock", 1, Some(&acct), serde_json::json!({}));
+        let fdef_v2 = mk(1097, "front.define", 2, Some(&acct), serde_json::json!({}));
+        let hold_late = mk(
+            1098,
+            "pref.set",
+            1,
+            None,
+            serde_json::json!({"device": "", "key": "identity.hold_late", "value": true}),
+        );
+        let state_end = mk(
+            1099,
+            "relationship.set",
+            2,
+            Some(&custom_row),
+            serde_json::json!({"form": "v2", "ends": [{"role": "from", "kind": "state", "id": "s1"}]}),
+        );
+        let purged = mk(1100, "remap.create", 1, Some(&m1), serde_json::json!({"purged": true}));
+
+        assert_eq!(needs_for([&root], ALL_CAPS), vec![CAP_SEAL1]);
+        assert_eq!(needs_for([&holds_on], ALL_CAPS), vec![CAP_IDENT3]);
+        assert_eq!(needs_for([&rev_v2], ALL_CAPS), vec![CAP_IDENT3]);
+        assert_eq!(needs_for([&fc_v2], ALL_CAPS), vec![CAP_IDENT3]);
+        assert_eq!(needs_for([&comp], ALL_CAPS), vec![CAP_IDENT5]);
+        for op6 in [&fc_v3, &flock, &fdef_v2, &hold_late] {
+            assert!(needs_for([op6], ALL_CAPS).contains(&CAP_IDENT6.to_string()), "expected ident6 for {op6:?}");
+        }
+        // A `state` end is refused by this core's relation validation until I6, so such a patch is
+        // opaque here: it projects nothing and derives nothing (R2a1 r2, Astra M3).
+        assert!(!matches!(crate::op::validate(&state_end), Ok(crate::op::Known::Yes(_))));
+        assert_eq!(needs_for([&state_end], ALL_CAPS), Vec::<String>::new());
+        assert_eq!(needs_for([&purged], ALL_CAPS), Vec::<String>::new(), "purged ops set no capability");
+
+        // enabled_caps filter: under ENABLED_CAPS_FOR_RELEASE (R2a1), only seal1 + ident2 activate.
+        assert_eq!(
+            needs_for([&dual_op1, &dual_op2, &remap_maint, &root, &lim], ENABLED_CAPS_FOR_RELEASE),
+            vec![CAP_IDENT2, CAP_SEAL1]
+        );
+    }
+
+    /// R2a1 r2 (Astra H3, IDENTITY §3.6, §11.1): only the stable legacy Contains row is §3.6's
+    /// pref copy, so only it may carry `migration_source` without a capability. Any other Contains
+    /// row naming a member and a group is an additional row (ident1), whatever source it claims,
+    /// also through a later sparse patch; its `migration_source` write is an ordinary link control.
+    #[test]
+    fn migration_source_exempts_only_the_stable_contains_row() {
+        let acct = crate::id::new_id(900, [1; 10]);
+        let scope = format!("account:{acct}");
+        let contains_ty = crate::identity::contains_type_id(&acct);
+        let m1 = crate::id::new_id(903, [4; 10]);
+        let g1 = crate::id::new_id(905, [6; 10]);
+        let legacy_row = crate::identity::legacy_contains_id(&acct, &m1);
+        let other_row = crate::id::new_id(906, [7; 10]);
+        let pref_op = crate::id::new_id(907, [8; 10]);
+        let ends = serde_json::json!([
+            {"role": "from", "kind": "member", "id": m1},
+            {"role": "to", "kind": "group", "id": g1}
+        ]);
+        let mk = |t: u64, entity: &str, payload: serde_json::Value| -> Op {
+            let mut o = local_op(t, "relationship.set", &scope, Some(entity), payload);
+            o.v = 2;
+            assert!(matches!(crate::op::validate_new(&o), Ok(crate::op::Known::Yes(_))), "{o:?}");
+            o
+        };
+        let ident1_release: &[&str] = &[CAP_SEAL1, CAP_IDENT1, CAP_IDENT2];
+        let sourced = |entity: &str| {
+            mk(
+                1000,
+                entity,
+                serde_json::json!({"form": "v2", "type_id": contains_ty, "ends": ends, "migration_source": pref_op}),
+            )
+        };
+
+        // The stable row's pref copy sets nothing.
+        assert_eq!(needs_for([&sourced(&legacy_row)], ALL_CAPS), Vec::<String>::new());
+        assert_eq!(needs_for([&sourced(&legacy_row)], ident1_release), Vec::<String>::new());
+        // Another row with the same payload is an additional Contains row.
+        let other = sourced(&other_row);
+        assert_eq!(needs_for([&other], ALL_CAPS), vec![CAP_IDENT1]);
+        assert_eq!(needs_for([&other], ident1_release), vec![CAP_IDENT1]);
+        // Through a later sparse patch: the type in one write, the ends (and a source) in another.
+        let typed = mk(
+            1000,
+            &other_row,
+            serde_json::json!({"form": "v2", "type_id": contains_ty, "migration_source": pref_op}),
+        );
+        let sparse = mk(1010, &other_row, serde_json::json!({"form": "v2", "ends": ends, "migration_source": pref_op}));
+        for batch in [[&typed, &sparse], [&sparse, &typed]] {
+            assert_eq!(needs_for(batch, ident1_release), vec![CAP_IDENT1]);
+        }
+        assert_eq!(needs_for([&sparse], ident1_release), Vec::<String>::new(), "no type yet: no Contains row");
+
+        // Provenance: the pref copy on the stable row carries no link clock; on any other row the
+        // same write is an ordinary link control.
+        let stable = crate::identity::fold_legacy_contains_link([&sourced(&legacy_row)]);
+        assert_eq!((stable.link_hlc, stable.explicit_ends), (None, None));
+        let ordinary = crate::identity::fold_legacy_contains_link([&other]);
+        assert_eq!(ordinary.link_op_id.as_deref(), Some(other.id.as_str()));
+        assert_eq!(ordinary.explicit_ends, Some(ends.clone()));
+    }
+
+    /// R2a1 r4 (Astra High, IDENTITY §3.6): the stable row is §3.6's pref copy only with exactly
+    /// the member→group pair (in either order). Extra `from` or `to` ends, or a `to` end that is no
+    /// group, make it an ordinary Contains row: ident1, and its sourced write is a link control,
+    /// also when the row arrives before the Contains type does (a backfill over the whole log).
+    #[test]
+    fn the_stable_row_exemption_needs_exactly_the_member_to_group_pair() {
+        let acct = crate::id::new_id(900, [1; 10]);
+        let scope = format!("account:{acct}");
+        let contains_ty = crate::identity::contains_type_id(&acct);
+        let m1 = crate::id::new_id(903, [4; 10]);
+        let m2 = crate::id::new_id(904, [5; 10]);
+        let g1 = crate::id::new_id(905, [6; 10]);
+        let g2 = crate::id::new_id(908, [9; 10]);
+        let legacy_row = crate::identity::legacy_contains_id(&acct, &m1);
+        let pref_op = crate::id::new_id(907, [8; 10]);
+        let end = |role: &str, kind: &str, id: &str| serde_json::json!({"role": role, "kind": kind, "id": id});
+        let sourced = |ends: serde_json::Value| -> Op {
+            let payload =
+                serde_json::json!({"form": "v2", "type_id": contains_ty, "ends": ends, "migration_source": pref_op});
+            let mut o = local_op(1000, "relationship.set", &scope, Some(&legacy_row), payload);
+            o.v = 2;
+            assert!(matches!(crate::op::validate_new(&o), Ok(crate::op::Known::Yes(_))), "{o:?}");
+            o
+        };
+        // The Contains template, unchanged, arriving after the row.
+        let (_, [tv1, tv2]) = crate::identity::template_patches(&acct, "contains").unwrap();
+        let ty = |t: u64, v: u32, payload: serde_json::Value| -> Op {
+            let mut o = local_op(t, "reltype.set", &scope, Some(&contains_ty), payload);
+            o.v = v;
+            o
+        };
+        let (tv1, tv2) = (ty(1100, 1, tv1), ty(1101, 2, tv2));
+        let ident1_release: &[&str] = &[CAP_SEAL1, CAP_IDENT1, CAP_IDENT2];
+
+        // The exact pair, either order: the pref copy, no capability and no link clock.
+        for ends in [
+            serde_json::json!([end("from", "member", &m1), end("to", "group", &g1)]),
+            serde_json::json!([end("to", "group", &g1), end("from", "member", &m1)]),
+        ] {
+            let row = sourced(ends);
+            assert_eq!(needs_for([&row, &tv1, &tv2], ident1_release), Vec::<String>::new());
+            assert_eq!(crate::identity::fold_legacy_contains_link([&row]).link_hlc, None);
+        }
+        // Not the pair: an extra `to`, an extra `from`, a `to` that is a member.
+        for ends in [
+            serde_json::json!([end("from", "member", &m1), end("to", "group", &g1), end("to", "group", &g2)]),
+            serde_json::json!([end("from", "member", &m1), end("from", "member", &m2), end("to", "group", &g1)]),
+            serde_json::json!([end("from", "member", &m1), end("to", "member", &m2)]),
+        ] {
+            let row = sourced(ends.clone());
+            assert_eq!(needs_for([&row, &tv1, &tv2], ident1_release), vec![CAP_IDENT1], "{ends}");
+            assert_eq!(needs_for([&row, &tv1, &tv2], ALL_CAPS), vec![CAP_IDENT1], "{ends}");
+            let prov = crate::identity::fold_legacy_contains_link([&row]);
+            assert_eq!(prov.link_op_id.as_deref(), Some(row.id.as_str()), "a link control: {ends}");
+            assert_eq!(prov.explicit_ends, Some(ends));
+        }
+    }
+
+    /// R2a1 r2 (Astra M2, IDENTITY §11.1): an accepted change to the Contains template needs ident4
+    /// even once it is reverted. Every prefix the server ever derived from (live, one op at a time)
+    /// and the whole history (backfill, rebuild replay) agree, in every arrival order.
+    #[test]
+    fn reverted_contains_template_edits_keep_ident4_in_backfill() {
+        let acct = crate::id::new_id(900, [1; 10]);
+        let scope = format!("account:{acct}");
+        let contains_ty = crate::identity::contains_type_id(&acct);
+        let (_, [tv1, tv2]) = crate::identity::template_patches(&acct, "contains").unwrap();
+        let mk = |t: u64, v: u32, payload: serde_json::Value| -> Op {
+            let mut o = local_op(t, "reltype.set", &scope, Some(&contains_ty), payload);
+            o.v = v;
+            assert!(matches!(crate::op::validate_new(&o), Ok(crate::op::Known::Yes(_))), "{o:?}");
+            o
+        };
+        let v1 = mk(1000, 1, tv1);
+        let v2 = mk(1001, 2, tv2);
+        let edit = mk(1010, 2, serde_json::json!({"priority": 1}));
+        let restore = mk(1020, 2, serde_json::json!({"priority": 0}));
+        let ident4_release: &[&str] = &[CAP_SEAL1, CAP_IDENT2, CAP_IDENT4];
+        assert_eq!(needs_for([&v1, &v2], ident4_release), Vec::<String>::new(), "the template alone");
+
+        let ops = [&v1, &v2, &edit, &restore];
+        let orders: [[usize; 4]; 6] =
+            [[0, 1, 2, 3], [0, 1, 3, 2], [3, 2, 1, 0], [2, 0, 3, 1], [1, 3, 0, 2], [3, 0, 1, 2]];
+        for enabled in [ident4_release, ALL_CAPS] {
+            let whole = needs_for(ops, enabled);
+            assert_eq!(whole, vec![CAP_IDENT4], "whole history");
+            for order in orders {
+                let arrived: Vec<&Op> = order.iter().map(|&i| ops[i]).collect();
+                let mut live: BTreeSet<String> = BTreeSet::new();
+                for k in 1..=arrived.len() {
+                    live.extend(needs_for(arrived[..k].iter().copied(), enabled));
+                }
+                assert_eq!(live.into_iter().collect::<Vec<_>>(), whole, "live prefixes, order {order:?}");
+                assert_eq!(needs_for(arrived.iter().copied(), enabled), whole, "replay, order {order:?}");
+            }
+        }
+    }
+
+    /// R2a1 r2 (Astra M3): a relation patch this core does not recognise (a retained malformed v2
+    /// patch, an unknown version) projects nothing, so it derives nothing and lends no prefix
+    /// context: the same `op::validate` rule as projection. A formerly opaque v2 patch that this
+    /// core now supports (`see_messages`) counts.
+    #[test]
+    fn unrecognised_relation_patches_set_no_capability() {
+        let acct = crate::id::new_id(900, [1; 10]);
+        let scope = format!("account:{acct}");
+        let contains_ty = crate::identity::contains_type_id(&acct);
+        let m1 = crate::id::new_id(903, [4; 10]);
+        let g1 = crate::id::new_id(905, [6; 10]);
+        let legacy_row = crate::identity::legacy_contains_id(&acct, &m1);
+        let other_row = crate::id::new_id(906, [7; 10]);
+        let other_ty = crate::id::new_id(908, [9; 10]);
+        let ends = serde_json::json!([
+            {"role": "from", "kind": "member", "id": m1},
+            {"role": "to", "kind": "group", "id": g1}
+        ]);
+        let mk = |t: u64, kind: &str, v: u32, entity: &str, payload: serde_json::Value| -> Op {
+            let mut o = local_op(t, kind, &scope, Some(entity), payload);
+            o.v = v;
+            o
+        };
+        let known = |o: &Op| matches!(crate::op::validate(o), Ok(crate::op::Known::Yes(_)));
+        let create = mk(
+            1000,
+            "relationship.set",
+            2,
+            &legacy_row,
+            serde_json::json!({"form": "v2", "type_id": contains_ty, "ends": ends}),
+        );
+        assert!(known(&create));
+
+        // Retained v2 patches with "inherit" (v3 only), and an unknown version: opaque here.
+        let inherit_v2 =
+            mk(1010, "relationship.set", 2, &legacy_row, serde_json::json!({"form": "v2", "see": "inherit"}));
+        let future = mk(1011, "relationship.set", 4, &legacy_row, serde_json::json!({"form": "v2", "see": "both"}));
+        let type_inherit = mk(1012, "reltype.set", 2, &other_ty, serde_json::json!({"see": "inherit"}));
+        for o in [&inherit_v2, &future, &type_inherit] {
+            assert!(!known(o), "{o:?} is not recognised");
+            assert_eq!(needs_for([&create, o], ALL_CAPS), Vec::<String>::new(), "{o:?}");
+        }
+        // Nor do they lend prefix context: an opaque write of type and ends leaves a later sparse
+        // patch with no Contains row to judge.
+        let opaque_context = mk(
+            1020,
+            "relationship.set",
+            2,
+            &other_row,
+            serde_json::json!({"form": "v2", "type_id": contains_ty, "ends": ends, "see": "inherit"}),
+        );
+        let sparse = mk(1030, "relationship.set", 2, &other_row, serde_json::json!({"form": "v2", "note": "n"}));
+        assert!(!known(&opaque_context) && known(&sparse));
+        assert_eq!(needs_for([&opaque_context, &sparse], ALL_CAPS), Vec::<String>::new());
+
+        // A v2 see_messages patch, opaque to deploy 5's core and supported now, counts.
+        let see_messages =
+            mk(1040, "relationship.set", 2, &legacy_row, serde_json::json!({"form": "v2", "see_messages": "back"}));
+        assert!(known(&see_messages));
+        assert_eq!(needs_for([&create, &inherit_v2, &see_messages], ALL_CAPS), vec![CAP_IDENT4]);
     }
 }

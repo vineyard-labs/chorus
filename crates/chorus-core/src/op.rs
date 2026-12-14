@@ -576,7 +576,7 @@ pub static CATALOGUE: &[KindSpec] = &[
     k!("poll.nudge", "poll_nudge", Account, Special),
     KindSpec { v: 2, ..k!("reltype.set", "relationship_type", Account, Set, RELTYPE_FIELDS) },
     k!("reltype.delete", "relationship_type", Account, Delete),
-    KindSpec { v: 2, ..k!("relationship.set", "relationship", Account, Set, REL_FIELDS) },
+    KindSpec { v: 3, ..k!("relationship.set", "relationship", Account, Set, REL_FIELDS) },
     k!("relationship.delete", "relationship", Account, Delete),
     // IDENTITY §3.2 (I3a, D-520): a remap is made once, immutable like a message (a second create
     // for its id is refused at ingest); changing it is a reversal plus a new remap. The reversal is
@@ -625,7 +625,7 @@ impl KindSpec {
     pub fn fields_at(&self, version: u32) -> &'static [&'static str] {
         match (self.kind, version) {
             ("reltype.set", 2) => V2_RELTYPE_FIELDS,
-            ("relationship.set", 2) => V2_REL_FIELDS,
+            ("relationship.set", 2 | 3) => V2_REL_FIELDS,
             _ => self.fields,
         }
     }
@@ -669,16 +669,17 @@ fn mislabelled(op: &Op) -> Option<u32> {
 }
 
 /// The `v` a device stamps on a new op. Events take [`event_version`]; a local sparse patch uses
-/// v2 only when it carries a field v1 cannot express.
+/// v2 only when it carries a field v1 cannot express, and v3 for `relationship.set` carrying a
+/// D-537 `"inherit"` override-reset token.
 pub fn patch_version(kind: &str, payload: &Value) -> u32 {
     if let Some(v) = event_version(kind, payload) {
         return v;
     }
     if let Some(s) = spec(kind)
-        && s.v == 2
+        && s.v >= 2
         && payload.as_object().is_some_and(|p| p.keys().any(|k| !s.fields.contains(&k.as_str())))
     {
-        2
+        if kind == "relationship.set" && crate::identity::payload_has_inherit(payload) { 3 } else { 2 }
     } else {
         CURRENT_V
     }
@@ -809,7 +810,7 @@ pub fn validate(op: &Op) -> Result<Known, OpError> {
     // preserved patch, or fail the entire restore when the log contains one.
     match validate_inner(op) {
         Err(OpError::BadPayload(_) | OpError::FieldNotAllowed(_, _) | OpError::PayloadNotObject)
-            if op.v == 2 && matches!(op.kind.as_str(), "relationship.set" | "reltype.set") =>
+            if (op.kind == "reltype.set" && op.v == 2) || (op.kind == "relationship.set" && matches!(op.v, 2 | 3)) =>
         {
             Ok(Known::Opaque)
         }
@@ -884,7 +885,7 @@ fn validate_inner(op: &Op) -> Result<Known, OpError> {
             return Err(OpError::BadPayload("emoji name must be 2–32 lowercase letters, digits or underscores".into()));
         }
     }
-    if op.v == 2 && matches!(op.kind.as_str(), "relationship.set" | "reltype.set") {
+    if (op.kind == "reltype.set" && op.v == 2) || (op.kind == "relationship.set" && matches!(op.v, 2 | 3)) {
         crate::identity::validate_patch(op)?;
     }
     Ok(Known::Yes(spec))
@@ -908,7 +909,7 @@ pub fn validate_new(op: &Op) -> Result<Known, OpError> {
     }
     if op.kind == "reltype.delete"
         && let Some(account) = op.scope.strip_prefix("account:")
-        && op.entity().is_some_and(|id| crate::identity::template(account, id).is_some())
+        && op.entity().is_some_and(|id| crate::identity::is_permanent_template(account, id))
     {
         return Err(OpError::BadPayload("cannot delete a relationship template".into()));
     }
@@ -1878,18 +1879,21 @@ mod tests {
             json!({"since_at":1,"until_at":1}),
             json!({"since_at":2,"until_at":1}),
             json!({"condition":{}}),
-            json!({"see_messages":"both"}),
+            json!({"see":"inherit"}),
             json!({"present":{"unknown":"both"}}),
             json!({"priority":1001}),
         ] {
             o.payload = bad;
             assert!(validate_new(&o).is_err(), "{}", o.payload);
         }
-        o.payload = json!({"form":"v2","type_id":"t","ends":[a,b],"see_messages":"off","since_at":1,"until_at":2});
+        o.payload = json!({"form":"v2","type_id":"t","ends":[a,b],"see_messages":"both","since_at":1,"until_at":2});
         assert!(validate_new(&o).is_ok());
         o.v = 3;
+        assert!(matches!(validate_new(&o), Ok(Known::Yes(_))));
+        o.v = 4;
         assert!(matches!(validate_new(&o), Ok(Known::Opaque)));
         o.kind = "reltype.set".into();
+        o.v = 3;
         assert!(matches!(validate_new(&o), Ok(Known::Opaque)));
         o.v = 2;
         for bad in [
@@ -1901,13 +1905,110 @@ mod tests {
             json!({"ends":{"from":["member"]}}),
             json!({"directional":true,"ends":{"peer":["member"]}}),
             json!({"arity":"trio"}),
-            json!({"see_messages":"back"}),
+            json!({"see":"inherit"}),
         ] {
             o.payload = bad;
             assert!(validate_new(&o).is_err(), "{}", o.payload);
         }
-        o.payload = json!({"directional":true,"exclusive":"from","ends":{"from":["member"],"to":["group"]}});
+        o.payload = json!({"directional":true,"exclusive":"from","ends":{"from":["member"],"to":["group"]},"see_messages":"back"});
         assert!(validate_new(&o).is_ok());
+    }
+
+    #[test]
+    fn relations_v2_decode_and_previously_opaque_replay_plus_v3_inherit() {
+        use crate::{identity, model};
+        let scope = acct();
+        let account = scope.strip_prefix("account:").unwrap();
+        let id = |n: u8| new_id(1_790_000_000_000, [n; 10]);
+
+        // 1. Previously opaque v2 patches (see_messages and D-540 Equivalent/Overseer starter templates)
+        // now validate, decode and replay cleanly; Duality is NOT a built-in template (D-540).
+        let eq_id = identity::stable_id(account, "reltype:equivalent");
+        let ov_id = identity::stable_id(account, "reltype:overseer");
+        let duality_id = identity::stable_id(account, "reltype:duality");
+
+        let mut eq_v2 = op(
+            "reltype.set",
+            &scope,
+            json!({"arity":"group","directional":false,"transitive":true,"exclusive":false,"priority":30,
+                   "template":"equivalent","ends":{"peer":["member"]},"see":"both","act":"both","side":"both",
+                   "inseparable":true,"one_shown":"off","see_messages":"both"}),
+        );
+        eq_v2.entity_id = Some(eq_id.clone());
+        eq_v2.v = 2;
+        assert!(matches!(validate(&eq_v2), Ok(Known::Yes(_))), "v2 equivalent + see_messages replays");
+        assert!(matches!(validate_new(&eq_v2), Ok(Known::Yes(_))), "v2 equivalent + see_messages accepted");
+
+        let mut ov_v2 = op(
+            "reltype.set",
+            &scope,
+            json!({"arity":"group","directional":true,"transitive":false,"exclusive":false,"priority":10,
+                   "template":"overseer","ends":{"from":["member"],"to":["member","group"]},"see":"forward",
+                   "listed":"forward","see_messages":"forward"}),
+        );
+        ov_v2.entity_id = Some(ov_id.clone());
+        ov_v2.v = 2;
+        assert!(matches!(validate_new(&ov_v2), Ok(Known::Yes(_))), "v2 overseer template accepted");
+
+        let mut duality_v2 = op("reltype.set", &scope, json!({"template":"duality"}));
+        duality_v2.entity_id = Some(duality_id);
+        duality_v2.v = 2;
+        assert!(validate_new(&duality_v2).is_err(), "D-540: no built-in Duality template");
+
+        // 2. "inherit" is refused on reltype.set v2 and on relationship.set v2, and accepted on relationship.set v3.
+        for inherit_payload in [
+            json!({"see":"inherit"}),
+            json!({"see":{"forward":true,"back":"inherit"}}),
+            json!({"inseparable":"inherit"}),
+            json!({"one_shown":"inherit"}),
+            json!({"present":"inherit"}),
+            json!({"present":{"mentions":"inherit"}}),
+            json!({"present":{"mentions":{"forward":true,"back":"inherit"}}}),
+        ] {
+            let mut rt = op("reltype.set", &scope, inherit_payload.clone());
+            rt.v = 2;
+            assert!(validate_new(&rt).is_err(), "reltype.set v2 must refuse inherit: {inherit_payload}");
+
+            let mut rel_v2 = op("relationship.set", &scope, inherit_payload.clone());
+            rel_v2.v = 2;
+            assert!(validate_new(&rel_v2).is_err(), "relationship.set v2 must refuse inherit: {inherit_payload}");
+
+            assert_eq!(patch_version("relationship.set", &inherit_payload), 3, "patch_version selects v3 for inherit");
+            let mut rel_v3 = op("relationship.set", &scope, inherit_payload.clone());
+            rel_v3.v = 3;
+            assert!(
+                matches!(validate_new(&rel_v3), Ok(Known::Yes(_))),
+                "relationship.set v3 accepts {inherit_payload}"
+            );
+        }
+
+        // 3. Previously opaque v2 row with see_messages replays cleanly beside a v3 inherit reset.
+        let mut row_v2 = op(
+            "relationship.set",
+            &scope,
+            json!({"form":"v2","type_id":ov_id,"ends":[
+                {"role":"from","kind":"member","id":id(1)},
+                {"role":"to","kind":"member","id":id(2)}
+            ],"see_messages":"forward"}),
+        );
+        row_v2.entity_id = Some(id(10));
+        row_v2.id = id(11);
+        row_v2.hlc = Hlc::new(10, 0, 1);
+        row_v2.v = 2;
+        assert!(matches!(validate_new(&row_v2), Ok(Known::Yes(_))));
+
+        let mut row_v3 = op("relationship.set", &scope, json!({"see_messages":"inherit"}));
+        row_v3.entity_id = Some(id(10));
+        row_v3.id = id(12);
+        row_v3.hlc = Hlc::new(20, 0, 1);
+        row_v3.v = 3;
+        assert!(matches!(validate_new(&row_v3), Ok(Known::Yes(_))));
+
+        let proj = serde_json::to_value(model::project([&ov_v2, &row_v2, &row_v3])).unwrap();
+        let cfg = identity::device_config(&proj, account);
+        assert!(cfg.types.contains_key(&ov_id));
+        assert_eq!(cfg.relations.len(), 1);
+        assert_eq!(cfg.relations[0].effects.see_messages, identity::Override::Inherit);
     }
 
     #[test]

@@ -166,7 +166,7 @@
             }
           },
           { "call": "side", "speakers": ["garden"], "expect": ["garden", "moss", "pip", "wren"] },
-          { "call": "profile_posts", "member": "garden", "expect": ["garden", "moss", "wren", "pip"] },
+          { "call": "profile_posts", "member": "garden", "expect": ["garden", "moss", "wren"] },
           { "call": "may_speak", "channel": "dg", "member": "pip", "expect": true }
         ]
       }
@@ -340,7 +340,7 @@
             }
           },
           { "call": "side", "speakers": ["garden"], "expect": ["garden", "moss", "pip", "wren"] },
-          { "call": "profile_posts", "member": "garden", "expect": ["garden", "moss", "wren", "pip"] }
+          { "call": "profile_posts", "member": "garden", "expect": ["garden", "moss", "wren"] }
         ]
       }
     }

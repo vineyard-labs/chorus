@@ -225,7 +225,7 @@ fn account_rec(id: &str, kind: &str, handle: &str, is_admin: bool) -> AccountRec
         avatar_blob: None,
         is_admin,
         suspended: false,
-        needs_ident_level: 0,
+        needs: Vec::new(),
         exists: true,
     }
 }
@@ -518,7 +518,7 @@ fn build_g1_fixture() -> AccessFixture {
     let mut b = Builder::new();
     let alice = b.acct(1, 1, "system", "alice", false);
     let bob = b.acct(2, 2, "system", "bob", false);
-    b.facts.accounts.get_mut(&alice).unwrap().needs_ident_level = 4;
+    b.facts.accounts.get_mut(&alice).unwrap().needs = vec![chorus_core::sync::CAP_IDENT4.to_string()];
     let susp = b.acct(3, 3, "system", "susp", false);
     b.facts.accounts.get_mut(&susp).unwrap().suspended = true;
     let admin = b.acct(4, 4, "person", "admin", true);
@@ -591,7 +591,7 @@ fn build_g1_fixture() -> AccessFixture {
 
     let old_dev = Subject {
         account: alice.clone(),
-        principal: Principal::Device { device_id: "old".into(), ident_level: 2, caps: Vec::new() },
+        principal: Principal::Device { device_id: "old".into(), caps: vec![chorus_core::sync::CAP_IDENT2.into()] },
         is_admin: false,
     };
     let own_tok = Subject {

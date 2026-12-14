@@ -30,7 +30,7 @@ fn acct(id_byte: u8, kind: &str, is_admin: bool) -> (String, AccountRecord) {
             avatar_blob: None,
             is_admin,
             suspended: false,
-            needs_ident_level: 0,
+            needs: Vec::new(),
             exists: true,
         },
     )
@@ -154,7 +154,7 @@ fn gate_g1_standing_suspension_upgrade_and_token_own_only() {
     let mut b = WorldBuilder::new();
     let mut alice = b.add_account(1, "system", false);
     b.facts.accounts.get_mut(&alice).unwrap().suspended = true;
-    b.facts.accounts.get_mut(&alice).unwrap().needs_ident_level = 3;
+    b.facts.accounts.get_mut(&alice).unwrap().needs = vec![crate::sync::CAP_IDENT3.to_string()];
     let bob = b.add_account(2, "system", false);
     let sp = id(10, 10);
     let sc = format!("space:{sp}");
@@ -191,12 +191,12 @@ fn gate_g1_standing_suspension_upgrade_and_token_own_only() {
     let ans = judge_write(&w, &Subject::owner(&alice, false), &op, Mode::Live, 25);
     assert_eq!(ans.code(), Some("suspended"), "{ans}");
 
-    // Unsuspend, test upgrade_required on ident_level=2 vs exempt read.mark and device pref
+    // Unsuspend, test upgrade_required when missing ident3 vs exempt read.mark and device pref
     w.facts.accounts.get_mut(&alice).unwrap().suspended = false;
     w.accounts.get_mut(&alice).unwrap().suspended = false;
     let old_dev = Subject {
         account: alice.clone(),
-        principal: Principal::Device { device_id: "d_old".into(), ident_level: 2, caps: Vec::new() },
+        principal: Principal::Device { device_id: "d_old".into(), caps: vec![crate::sync::CAP_IDENT2.into()] },
         is_admin: false,
     };
     let ans = judge_write(&w, &old_dev, &op, Mode::Live, 25);

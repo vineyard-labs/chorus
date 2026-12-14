@@ -24,6 +24,7 @@ pub mod access;
 pub mod expand;
 pub mod held;
 mod relations;
+pub use expand::GraphCache;
 pub use relations::*;
 pub mod lineage;
 pub mod presence;
@@ -40,8 +41,10 @@ pub const DEFAULT_LIMIT: u8 = 8;
 pub const CONTAINS_RELTYPE: &str = "contains";
 
 /// `identity_cache.version` (§3.4): the shape of [`Config`] a cached copy follows, bumped whenever
-/// that shape changes. 1: D-521's three-valued `RelType.exclusive` (it was a bool).
-pub const CONFIG_VERSION: i64 = 1;
+/// that shape changes.
+/// - 1: D-521's three-valued `RelType.exclusive` (it was a bool).
+/// - 2: D-537's four-state `EffectOverrides` on `Relation.effects`.
+pub const CONFIG_VERSION: i64 = 2;
 
 // ─── §1.2 inputs ─────────────────────────────────────────────────────────────
 
@@ -83,6 +86,19 @@ pub struct Config {
     /// `op::is_purged` makes it opaque everywhere — the resolver never sees it.
     #[serde(default)]
     pub held: BTreeSet<String>,
+    /// The capability set [`acting`] reads; `None` (always, outside tests) is
+    /// [`crate::sync::ENABLED_CAPS_FOR_RELEASE`]. Tests set it to exercise a later release (with
+    /// `ident4`, every type acts) before that release ships. Never serialized, so no client or
+    /// cache can choose it.
+    #[serde(skip)]
+    pub release_caps: Option<&'static [&'static str]>,
+}
+
+impl Config {
+    /// The capabilities this resolution runs under (see [`Config::release_caps`]).
+    pub fn enabled_caps(&self) -> &'static [&'static str] {
+        self.release_caps.unwrap_or(crate::sync::ENABLED_CAPS_FOR_RELEASE)
+    }
 }
 
 fn default_limit() -> u8 {
@@ -105,6 +121,7 @@ impl Default for Config {
             locks: Locks::default(),
             prefs: Prefs::default(),
             held: BTreeSet::new(),
+            release_caps: None,
         }
     }
 }
@@ -441,6 +458,9 @@ impl<'de> Deserialize<'de> for Directed {
                 other => Err(serde::de::Error::custom(format!("unknown effect value {other:?}"))),
             },
             Value::Object(m) => {
+                if m.keys().any(|k| k != "forward" && k != "back") {
+                    return Err(serde::de::Error::custom("directed effect may only carry forward and back"));
+                }
                 let side = |k: &str| -> Result<Option<bool>, D::Error> {
                     match m.get(k) {
                         None | Some(Value::Null) => Ok(None),
@@ -482,7 +502,13 @@ impl<'de> Deserialize<'de> for OneShown {
         match &v {
             Value::String(s) if s == "off" => Ok(OneShown::Off),
             Value::Object(m) => {
-                let scopes = m.get("scopes").cloned().unwrap_or(Value::Array(Vec::new()));
+                if m.len() != 1 || !m.contains_key("scopes") {
+                    return Err(serde::de::Error::custom("one_shown object must carry only scopes"));
+                }
+                let scopes = m.get("scopes").cloned().unwrap_or(Value::Null);
+                if !scopes.is_array() {
+                    return Err(serde::de::Error::custom("one_shown.scopes must be an array"));
+                }
                 serde_json::from_value(scopes).map(OneShown::In).map_err(serde::de::Error::custom)
             }
             other => Err(serde::de::Error::custom(format!("one_shown must be \"off\" or {{scopes}}: {other}"))),
@@ -528,6 +554,347 @@ impl<'de> Deserialize<'de> for PresentValue {
     }
 }
 
+/// D-537: four-state sparse per-row effect override (`IDENTITY.md` §5.2).
+/// - `Inherit`: absent key or explicit v3 `"inherit"` — follow the row's type.
+/// - `Defer`: explicit `null` — ignore the type and defer to lower-priority relations.
+/// - `Set(T)`: explicit value (including `false`/`"off"` priority vetoes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Override<T> {
+    #[default]
+    Inherit,
+    Defer,
+    Set(T),
+}
+
+impl<T> Override<T> {
+    pub fn is_inherit(&self) -> bool {
+        matches!(self, Self::Inherit)
+    }
+
+    pub fn merge_over(self, ty: Option<T>) -> Option<T> {
+        match self {
+            Override::Inherit => ty,
+            Override::Defer => None,
+            Override::Set(v) => Some(v),
+        }
+    }
+}
+
+/// D-537: per-direction override on a relationship row (`forward` and `back` each independently
+/// `Inherit`, `Defer`, `Set(true)`, or `Set(false)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirectedOverride {
+    pub forward: Override<bool>,
+    pub back: Override<bool>,
+}
+
+impl DirectedOverride {
+    pub const FORWARD: Self = Self { forward: Override::Set(true), back: Override::Defer };
+    pub const BACK: Self = Self { forward: Override::Defer, back: Override::Set(true) };
+    pub const BOTH: Self = Self { forward: Override::Set(true), back: Override::Set(true) };
+    pub const OFF: Self = Self { forward: Override::Set(false), back: Override::Set(false) };
+
+    pub fn merge_over(self, ty: Option<Directed>) -> Option<Directed> {
+        let ty = ty.unwrap_or_default();
+        let d = Directed { forward: self.forward.merge_over(ty.forward), back: self.back.merge_over(ty.back) };
+        if d.forward.is_none() && d.back.is_none() { None } else { Some(d) }
+    }
+}
+
+impl From<Directed> for DirectedOverride {
+    fn from(d: Directed) -> Self {
+        Self {
+            forward: d.forward.map_or(Override::Defer, Override::Set),
+            back: d.back.map_or(Override::Defer, Override::Set),
+        }
+    }
+}
+
+/// D-537: per-purpose `present` override on a relationship row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresentOverride {
+    Off,
+    ByPurpose(BTreeMap<String, Override<DirectedOverride>>),
+}
+
+impl From<PresentValue> for PresentOverride {
+    fn from(p: PresentValue) -> Self {
+        match p {
+            PresentValue::Off => Self::Off,
+            PresentValue::ByPurpose(map) => {
+                Self::ByPurpose(map.into_iter().map(|(k, d)| (k, Override::Set(d.into()))).collect())
+            }
+        }
+    }
+}
+
+fn serialize_bool_override<S: Serializer>(v: &Override<bool>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Override::Inherit => s.serialize_str("inherit"),
+        Override::Defer => s.serialize_none(),
+        Override::Set(b) => s.serialize_bool(*b),
+    }
+}
+
+fn parse_bool_override(v: &Value) -> Result<Override<bool>, String> {
+    match v {
+        Value::Null => Ok(Override::Defer),
+        Value::Bool(b) => Ok(Override::Set(*b)),
+        Value::String(s) if s == "inherit" => Ok(Override::Inherit),
+        other => Err(format!("override must be bool, null or \"inherit\": {other}")),
+    }
+}
+
+fn serialize_directed_override_value<S: Serializer>(v: &Override<DirectedOverride>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Override::Inherit => s.serialize_str("inherit"),
+        Override::Defer => s.serialize_none(),
+        Override::Set(d) => match (d.forward, d.back) {
+            (Override::Inherit, Override::Inherit) => s.serialize_str("inherit"),
+            (Override::Defer, Override::Defer) => s.serialize_none(),
+            (Override::Set(true), Override::Defer) => s.serialize_str("forward"),
+            (Override::Defer, Override::Set(true)) => s.serialize_str("back"),
+            (Override::Set(true), Override::Set(true)) => s.serialize_str("both"),
+            (Override::Set(false), Override::Set(false)) => s.serialize_str("off"),
+            (forward, back) => {
+                use serde::ser::SerializeMap;
+                let mut m = s.serialize_map(Some(2))?;
+                let encode = |o: Override<bool>| match o {
+                    Override::Inherit => Value::String("inherit".into()),
+                    Override::Defer => Value::Null,
+                    Override::Set(b) => Value::Bool(b),
+                };
+                m.serialize_entry("forward", &encode(forward))?;
+                m.serialize_entry("back", &encode(back))?;
+                m.end()
+            }
+        },
+    }
+}
+
+fn parse_directed_override_value(v: &Value) -> Result<Override<DirectedOverride>, String> {
+    match v {
+        Value::Null => Ok(Override::Defer),
+        Value::String(s) => match s.as_str() {
+            "inherit" => Ok(Override::Inherit),
+            "forward" => Ok(Override::Set(DirectedOverride::FORWARD)),
+            "back" => Ok(Override::Set(DirectedOverride::BACK)),
+            "both" => Ok(Override::Set(DirectedOverride::BOTH)),
+            "off" => Ok(Override::Set(DirectedOverride::OFF)),
+            other => Err(format!("unknown effect override {other:?}")),
+        },
+        Value::Object(m) => {
+            if m.keys().any(|k| k != "forward" && k != "back") {
+                return Err("directed effect override may only carry forward and back".into());
+            }
+            let side = |k: &str| -> Result<Override<bool>, String> {
+                match m.get(k) {
+                    None => Ok(Override::Inherit),
+                    Some(v) => parse_bool_override(v),
+                }
+            };
+            let d = DirectedOverride { forward: side("forward")?, back: side("back")? };
+            if d.forward == Override::Inherit && d.back == Override::Inherit {
+                Ok(Override::Inherit)
+            } else {
+                Ok(Override::Set(d))
+            }
+        }
+        other => Err(format!("directed effect override must be string, object or null: {other}")),
+    }
+}
+
+mod override_bool {
+    use super::*;
+    pub fn serialize<S: Serializer>(v: &Override<bool>, s: S) -> Result<S::Ok, S::Error> {
+        serialize_bool_override(v, s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Override<bool>, D::Error> {
+        let v = Value::deserialize(d)?;
+        parse_bool_override(&v).map_err(serde::de::Error::custom)
+    }
+}
+
+mod override_directed {
+    use super::*;
+    pub fn serialize<S: Serializer>(v: &Override<DirectedOverride>, s: S) -> Result<S::Ok, S::Error> {
+        serialize_directed_override_value(v, s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Override<DirectedOverride>, D::Error> {
+        let v = Value::deserialize(d)?;
+        parse_directed_override_value(&v).map_err(serde::de::Error::custom)
+    }
+}
+
+mod override_one_shown {
+    use super::*;
+    pub fn serialize<S: Serializer>(v: &Override<OneShown>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Override::Inherit => s.serialize_str("inherit"),
+            Override::Defer => s.serialize_none(),
+            Override::Set(os) => os.serialize(s),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Override<OneShown>, D::Error> {
+        let v = Value::deserialize(d)?;
+        match &v {
+            Value::Null => Ok(Override::Defer),
+            Value::String(s) if s == "inherit" => Ok(Override::Inherit),
+            _ => serde_json::from_value(v).map(Override::Set).map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+mod override_present {
+    use super::*;
+    pub fn serialize<S: Serializer>(v: &Override<PresentOverride>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Override::Inherit => s.serialize_str("inherit"),
+            Override::Defer => s.serialize_none(),
+            Override::Set(PresentOverride::Off) => s.serialize_str("off"),
+            Override::Set(PresentOverride::ByPurpose(map)) => {
+                use serde::ser::SerializeMap;
+                let mut m = s.serialize_map(Some(map.len()))?;
+                for (k, val) in map {
+                    struct Wrap<'a>(&'a Override<DirectedOverride>);
+                    impl Serialize for Wrap<'_> {
+                        fn serialize<S2: Serializer>(&self, s2: S2) -> Result<S2::Ok, S2::Error> {
+                            serialize_directed_override_value(self.0, s2)
+                        }
+                    }
+                    m.serialize_entry(k, &Wrap(val))?;
+                }
+                m.end()
+            }
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Override<PresentOverride>, D::Error> {
+        let v = Value::deserialize(d)?;
+        match &v {
+            Value::Null => Ok(Override::Defer),
+            Value::String(s) if s == "inherit" => Ok(Override::Inherit),
+            Value::String(s) if s == "off" => Ok(Override::Set(PresentOverride::Off)),
+            Value::Object(map) => {
+                let mut out = BTreeMap::new();
+                for (k, val) in map {
+                    let parsed = parse_directed_override_value(val).map_err(serde::de::Error::custom)?;
+                    out.insert(k.clone(), parsed);
+                }
+                Ok(Override::Set(PresentOverride::ByPurpose(out)))
+            }
+            other => Err(serde::de::Error::custom(format!(
+                "present override must be \"inherit\", null, \"off\" or a purpose map: {other}"
+            ))),
+        }
+    }
+}
+
+/// D-537: a relationship row's four-state sparse effect overrides (`relationship.set` v2–v3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EffectOverrides {
+    #[serde(skip_serializing_if = "Override::is_inherit", with = "override_directed")]
+    pub see: Override<DirectedOverride>,
+    #[serde(skip_serializing_if = "Override::is_inherit", with = "override_directed")]
+    pub act: Override<DirectedOverride>,
+    #[serde(skip_serializing_if = "Override::is_inherit", with = "override_bool")]
+    pub inseparable: Override<bool>,
+    #[serde(skip_serializing_if = "Override::is_inherit", with = "override_one_shown")]
+    pub one_shown: Override<OneShown>,
+    #[serde(skip_serializing_if = "Override::is_inherit", with = "override_directed")]
+    pub side: Override<DirectedOverride>,
+    #[serde(skip_serializing_if = "Override::is_inherit", with = "override_directed")]
+    pub shown: Override<DirectedOverride>,
+    #[serde(skip_serializing_if = "Override::is_inherit", with = "override_present")]
+    pub present: Override<PresentOverride>,
+    #[serde(skip_serializing_if = "Override::is_inherit", with = "override_directed")]
+    pub listed: Override<DirectedOverride>,
+    #[serde(skip_serializing_if = "Override::is_inherit", with = "override_directed")]
+    pub posts: Override<DirectedOverride>,
+    #[serde(skip_serializing_if = "Override::is_inherit", with = "override_directed")]
+    pub see_messages: Override<DirectedOverride>,
+}
+
+impl From<Effects> for EffectOverrides {
+    fn from(e: Effects) -> Self {
+        let dir = |d: Option<Directed>| d.map_or(Override::Inherit, |v| Override::Set(v.into()));
+        Self {
+            see: dir(e.see),
+            act: dir(e.act),
+            inseparable: e.inseparable.map_or(Override::Inherit, Override::Set),
+            one_shown: e.one_shown.map_or(Override::Inherit, Override::Set),
+            side: dir(e.side),
+            shown: dir(e.shown),
+            present: e.present.map_or(Override::Inherit, |v| Override::Set(v.into())),
+            listed: dir(e.listed),
+            posts: dir(e.posts),
+            see_messages: dir(e.see_messages),
+        }
+    }
+}
+
+impl EffectOverrides {
+    pub fn is_all_inherit(&self) -> bool {
+        self.see.is_inherit()
+            && self.act.is_inherit()
+            && self.inseparable.is_inherit()
+            && self.one_shown.is_inherit()
+            && self.side.is_inherit()
+            && self.shown.is_inherit()
+            && self.present.is_inherit()
+            && self.listed.is_inherit()
+            && self.posts.is_inherit()
+            && self.see_messages.is_inherit()
+    }
+
+    fn merge_dir(ov: Override<DirectedOverride>, ty: Option<Directed>) -> Option<Directed> {
+        match ov {
+            Override::Inherit => ty,
+            Override::Defer => None,
+            Override::Set(d) => d.merge_over(ty),
+        }
+    }
+
+    fn merge_present(ov: &Override<PresentOverride>, ty: Option<&PresentValue>) -> Option<PresentValue> {
+        match ov {
+            Override::Inherit => ty.cloned(),
+            Override::Defer => None,
+            Override::Set(PresentOverride::Off) => Some(PresentValue::Off),
+            Override::Set(PresentOverride::ByPurpose(map)) => {
+                let mut out = BTreeMap::new();
+                for purpose in expand::PURPOSES {
+                    let ty_dir = match ty {
+                        None => None,
+                        Some(PresentValue::Off) => Some(Directed::OFF),
+                        Some(PresentValue::ByPurpose(m)) => m.get(purpose).copied(),
+                    };
+                    let row_ov = map.get(purpose).copied().unwrap_or(Override::Inherit);
+                    if let Some(d) = Self::merge_dir(row_ov, ty_dir) {
+                        out.insert(purpose.to_string(), d);
+                    }
+                }
+                if out.is_empty() { None } else { Some(PresentValue::ByPurpose(out)) }
+            }
+        }
+    }
+
+    /// D-537: resolve this row's four-state sparse overrides over its type's defaults.
+    pub fn merged_over(&self, ty: &Effects) -> Effects {
+        Effects {
+            see: Self::merge_dir(self.see, ty.see),
+            act: Self::merge_dir(self.act, ty.act),
+            inseparable: self.inseparable.merge_over(ty.inseparable),
+            one_shown: self.one_shown.clone().merge_over(ty.one_shown.clone()),
+            side: Self::merge_dir(self.side, ty.side),
+            shown: Self::merge_dir(self.shown, ty.shown),
+            present: Self::merge_present(&self.present, ty.present.as_ref()),
+            listed: Self::merge_dir(self.listed, ty.listed),
+            posts: Self::merge_dir(self.posts, ty.posts),
+            see_messages: Self::merge_dir(self.see_messages, ty.see_messages),
+        }
+    }
+}
+
 /// One relation type's effect fields (§3.2 `reltype.set`). A row overrides any of them for itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -559,27 +926,6 @@ impl Effects {
             Effect::Posts => self.posts.as_ref(),
             Effect::SeeMessages => self.see_messages.as_ref(),
             Effect::Inseparable | Effect::OneShown | Effect::Present => None,
-        }
-    }
-
-    fn merged_one_shown(&self, ty: &Effects) -> Option<OneShown> {
-        self.one_shown.clone().or_else(|| ty.one_shown.clone())
-    }
-
-    /// This set's value for `effect` with every absent field taken from the type's defaults.
-    pub fn merged_over(&self, ty: &Effects) -> Effects {
-        let one_shown = self.merged_one_shown(ty);
-        Effects {
-            see: self.see.or(ty.see),
-            act: self.act.or(ty.act),
-            inseparable: self.inseparable.or(ty.inseparable),
-            one_shown,
-            side: self.side.or(ty.side),
-            shown: self.shown.or(ty.shown),
-            present: self.present.clone().or_else(|| ty.present.clone()),
-            listed: self.listed.or(ty.listed),
-            posts: self.posts.or(ty.posts),
-            see_messages: self.see_messages.or(ty.see_messages),
         }
     }
 }
@@ -655,6 +1001,72 @@ impl RelType {
                 see_messages: Some(Directed::OFF),
             },
         }
+    }
+
+    /// D-540 starter template: Equivalent (§5.4, D-263).
+    pub fn equivalent(account: &str) -> Self {
+        let both = Some(Directed::BOTH);
+        Self {
+            id: stable_id(account, "reltype:equivalent"),
+            arity: Some("group".into()),
+            ends: serde_json::json!({"peer":["member"]}),
+            template: Some("equivalent".into()),
+            deleted: false,
+            is_symmetric: true,
+            directional: false,
+            reciprocal: false,
+            transitive: true,
+            exclusive: Exclusive::Off,
+            priority: 30,
+            effects: Effects {
+                see: both,
+                act: both,
+                side: both,
+                inseparable: Some(true),
+                one_shown: Some(OneShown::Off),
+                present: Some(PresentValue::ByPurpose(
+                    expand::PURPOSES.into_iter().map(|k| (k.to_string(), Directed::BOTH)).collect(),
+                )),
+                shown: Some(Directed::OFF),
+                listed: Some(Directed::OFF),
+                posts: Some(Directed::OFF),
+                see_messages: Some(Directed::OFF),
+            },
+        }
+    }
+
+    /// D-540 starter template: Overseer (§5.4).
+    pub fn overseer(account: &str) -> Self {
+        Self {
+            id: stable_id(account, "reltype:overseer"),
+            arity: Some("group".into()),
+            ends: serde_json::json!({"from":["member"],"to":["member","group"]}),
+            template: Some("overseer".into()),
+            deleted: false,
+            is_symmetric: false,
+            directional: true,
+            reciprocal: false,
+            transitive: false,
+            exclusive: Exclusive::Off,
+            priority: 10,
+            effects: Effects {
+                see: Some(Directed::FORWARD),
+                act: Some(Directed::OFF),
+                inseparable: Some(false),
+                one_shown: Some(OneShown::Off),
+                side: Some(Directed::OFF),
+                shown: Some(Directed::OFF),
+                present: Some(PresentValue::Off),
+                listed: Some(Directed::FORWARD),
+                posts: Some(Directed::OFF),
+                see_messages: Some(Directed::OFF),
+            },
+        }
+    }
+
+    /// The shipped `Contains` template with this account's stable id (§3.1, §5.4, D-540).
+    pub fn contains_for(account: &str) -> Self {
+        Self { id: contains_type_id(account), ..Self::contains() }
     }
 
     /// D-521: `exclusive` names a role only on a directional type, whose ends are `from`/`to`.
@@ -803,9 +1215,9 @@ pub struct Relation {
     /// The row's priority; null uses the type's.
     #[serde(default)]
     pub priority: Option<i32>,
-    /// Effect overrides, kept independently by LWW-F (§3.2). The per-subsystem switches are these.
+    /// Effect overrides, kept independently by LWW-F (§3.2, D-537). The per-subsystem switches are these.
     #[serde(default)]
-    pub effects: Effects,
+    pub effects: EffectOverrides,
     /// §9.2's condition. I1 has no grammar to evaluate one, and an unevaluated condition is not
     /// true (§5.3 step 1): a row that carries one is inactive until I4 (§9.4).
     #[serde(default)]
@@ -838,7 +1250,7 @@ impl Default for Relation {
             certain: true,
             deleted: false,
             priority: None,
-            effects: Effects::default(),
+            effects: EffectOverrides::default(),
             condition: None,
             created_seq: None,
             created_hlc: None,
@@ -997,6 +1409,69 @@ pub fn resolve(cfg: &Config, m: &Moment<'_>) -> Resolution {
     let presence = presence::resolve(&m.presence.system, &cfg.layer_follow, &cfg.locks, cfg.limit, &fronting);
     let counted = expand::counted(cfg, presence.value(), m.at);
     Resolution { presence, counted }
+}
+
+/// [`resolve`], reusing `cache`'s config-derived graph while `revision` (the caller's config
+/// revision), the release and [`timed_bounds`]'s window are unchanged ([`expand::GraphCache`]).
+/// The answer is exactly [`resolve`]'s.
+pub fn resolve_reusing(cfg: &Config, m: &Moment<'_>, revision: &str, cache: &mut GraphCache) -> Resolution {
+    let fronting = cfg.prefs.fronting_layers();
+    let presence = presence::resolve(&m.presence.system, &cfg.layer_follow, &cfg.locks, cfg.limit, &fronting);
+    let counted = expand::counted_reusing(cfg, presence.value(), m.at, revision, cache);
+    Resolution { presence, counted }
+}
+
+/// `(latest timed boundary <= at, earliest timed boundary > at)` over the timed rows stages 1–3
+/// read (IDENTITY §1.7): the time-rule transitions and their coverage, lineage remaps' windows,
+/// relations' `since_at`/`until_at` (`expand` enforces those), and blend compositions' `since_at`.
+/// The server's identity entries and [`expand::GraphCache`] both hold for this window (D-443:
+/// one answer to "until when does this resolve hold").
+/// `TimeRules`' coverage only bounds when the account actually has time rules: the default
+/// `covered_until == 0` would otherwise clamp every interval to `[0, …)` for no reason.
+pub fn timed_bounds(config: &Config, at: i64) -> (i64, i64) {
+    let mut le = i64::MIN;
+    let mut gt = i64::MAX;
+    let mut consider = |b: i64| {
+        if b <= at {
+            le = le.max(b);
+        } else {
+            gt = gt.min(b);
+        }
+    };
+    for (t, _) in &config.time_rules.transitions {
+        consider(*t);
+    }
+    if config.time_rules.version != 0 || !config.time_rules.transitions.is_empty() {
+        consider(config.time_rules.covered_until);
+    }
+    for rule in &config.relations {
+        if let Some(since) = rule.since_at {
+            consider(since);
+        }
+        if let Some(until) = rule.until_at {
+            consider(until);
+        }
+    }
+    for remap in &config.lineage.remaps {
+        if remap.reversed {
+            continue;
+        }
+        consider(remap.effective_at);
+        if let Some(until) = remap.until_at {
+            consider(until);
+        }
+    }
+    for part in config.members.values().flat_map(|m| m.composition.iter()) {
+        if let Some(since) = part.since_at {
+            consider(since);
+        }
+    }
+    for part in config.states.values().flat_map(|s| s.composition.iter()) {
+        if let Some(since) = part.since_at {
+            consider(since);
+        }
+    }
+    (le, gt)
 }
 
 #[cfg(test)]
