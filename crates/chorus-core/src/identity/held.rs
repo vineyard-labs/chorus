@@ -119,10 +119,15 @@ pub fn resolution_problem(payload: &serde_json::Value) -> Option<String> {
         return Some("a locked item's op was applied, so it cannot be erased".into());
     }
     match p.get("by") {
+        None if resolution == "replaced" => return Some("replaced names its replacements in by".into()),
         None => {}
         Some(_) if resolution != "replaced" => return Some("by goes only with replaced".into()),
         Some(by) => {
             let Some(ids) = by.as_array() else { return Some("by must be a list of op ids".into()) };
+            // §8.5: `by` "may be empty only for explicitly dropping an ended entry"
+            if ids.is_empty() && item.part != Part::Lineage {
+                return Some("an empty by only drops an ended lineage entry".into());
+            }
             if ids.len() > MAX_IDS {
                 return Some(format!("by names at most {MAX_IDS} ops"));
             }
@@ -409,14 +414,34 @@ impl State<'_> {
         if waits {
             return Outcome::Waiting;
         }
-        let replaced = regs
-            .iter()
-            .filter_map(|(id, g)| g.filter(|g| g.resolution == Resolution::Replaced).map(|g| (g.hlc, *id, g)))
-            .max_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-        match replaced {
-            Some((_, _, g)) => Outcome::Replaced { by: g.by.clone() },
+        match self.replacement(op) {
+            Some((_, g)) => Outcome::Replaced { by: g.by.clone() },
             None => Outcome::Applied,
         }
+    }
+
+    /// `op`'s winning `replaced` item and its register: the greatest (HLC, item id) (§8.1).
+    fn replacement(&self, op: &str) -> Option<(&str, &Reg)> {
+        self.by_op
+            .get(op)?
+            .iter()
+            .filter_map(|id| {
+                self.regs.get(id).filter(|g| g.resolution == Resolution::Replaced).map(|g| (id.as_str(), g))
+            })
+            .max_by(|a, b| (a.1.hlc, a.0).cmp(&(b.1.hlc, b.0)))
+    }
+
+    /// §8.5: the replacement set `by` of `item` is all here, each op a replacement naming `item`
+    /// (none enters the history before the last one arrives, Astra r2 M2).
+    fn complete(&self, item: &str, by: &[String]) -> bool {
+        by.iter().all(|b| self.fronts.iter().any(|g| g.id == *b && g.replaces.iter().any(|r| r == item)))
+    }
+
+    /// `op` is replaced and a non-empty, complete replacement set folds in its place (§8.7's
+    /// "anything in its place").
+    fn replaced_in_place(&self, op: &str) -> bool {
+        matches!(self.outcome(op), Outcome::Replaced { .. })
+            && self.replacement(op).is_some_and(|(item, g)| !g.by.is_empty() && self.complete(item, &g.by))
     }
 
     fn front_participates(&self, f: &Front) -> bool {
@@ -429,12 +454,15 @@ impl State<'_> {
         self.outcome(&f.id) == Outcome::Applied
     }
 
-    /// Whether a winning `replaced` resolution of an item this replacement names lists it.
+    /// Whether the winning `replaced` resolution of an item this replacement names lists it, and
+    /// its whole set is here.
     fn selected(&self, f: &Front) -> bool {
-        f.replaces
-            .iter()
-            .filter_map(|i| parse_item(i))
-            .any(|item| matches!(self.outcome(item.op_id), Outcome::Replaced { by } if by.contains(&f.id)))
+        f.replaces.iter().filter_map(|i| parse_item(i)).any(|item| {
+            matches!(self.outcome(item.op_id), Outcome::Replaced { .. })
+                && self.replacement(item.op_id).is_some_and(|(won, g)| {
+                    f.replaces.iter().any(|r| r == won) && g.by.contains(&f.id) && self.complete(won, &g.by)
+                })
+        })
     }
 
     fn remap_participates(&self, r: &RemapOp) -> bool {
@@ -545,7 +573,7 @@ impl State<'_> {
         if fresh {
             let folds = match self.outcome(op) {
                 Outcome::Applied => true,
-                Outcome::Replaced { by } => !by.is_empty(),
+                Outcome::Replaced { .. } => self.replaced_in_place(op),
                 _ => false,
             };
             if folds {
@@ -801,26 +829,29 @@ fn presence(st: &mut State, o: &Op, e: &Event, change: &Change) {
     };
     // §4.10: a front op naming a member with no single heir at its time is held `lineage`.
     // A replacement has no item of its own (§8.7): it is placed by its resolution.
-    if f.replaces.is_empty() {
-        if !st.pinned(&f.id) && st.judges(f.seq) {
-            let prefix = st.lineage(None);
-            let at = st.at(&f);
-            let detail = if prefix.remaps.is_empty() {
-                Vec::new()
-            } else {
-                sorted_unique(
-                    f.members.iter().filter(|x| lineage::resolve(&prefix, x, at, at, Reading::Current).ids.len() != 1),
-                )
-            };
-            if !detail.is_empty() {
-                st.add_item(&f.id, &f.kind, Some(f.front.clone()), Part::Lineage, detail, &f.id);
-            }
+    if f.replaces.is_empty() && !st.pinned(&f.id) && st.judges(f.seq) {
+        let prefix = st.lineage(None);
+        let at = st.at(&f);
+        let detail = if prefix.remaps.is_empty() {
+            Vec::new()
+        } else {
+            sorted_unique(
+                f.members.iter().filter(|x| lineage::resolve(&prefix, x, at, at, Reading::Current).ids.len() != 1),
+            )
+        };
+        if !detail.is_empty() {
+            st.add_item(&f.id, &f.kind, Some(f.front.clone()), Part::Lineage, detail, &f.id);
         }
-        st.consider(&f.id, f.seq);
     }
+    st.consider(&f.id, f.seq);
     let id = f.id.clone();
+    // a replacement may complete the set that folds in a held op's place (§8.5, §8.7)
+    let targets: Vec<String> = f.replaces.iter().filter_map(|i| parse_item(i)).map(|i| i.op_id.to_string()).collect();
     st.fronts.push(f);
     st.settle(&id, &id, o.seq);
+    for target in sorted_unique(targets.iter()) {
+        st.settle(&target, &id, o.seq);
+    }
 }
 
 fn resolve(st: &mut State, o: &Op) {

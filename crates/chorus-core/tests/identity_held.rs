@@ -442,3 +442,53 @@ fn a_provisional_resolution_never_enters_the_evidence() {
     assert_eq!(verdicts(&rebuilt), verdicts(&clean));
     assert_eq!(rebuilt.never_applied.iter().collect::<Vec<_>>(), [&late.id]);
 }
+
+/// Astra r2 M2 (§8.5): a winning `replaced` names its whole replacement set; none of it enters the
+/// history until every op in `by` is present and replaces that item, in whichever order they
+/// arrive. `replaced` always carries `by`; an empty one only drops an ended lineage entry.
+#[test]
+fn a_replacement_set_enters_history_only_complete() {
+    let x = switch_to(3, 3, "phone", &["kit"], 2000);
+    let lineage = format!("held:{}#lineage", x.id);
+    let replacement = |n, seq, member: &str| {
+        acked(
+            n,
+            seq,
+            "pc",
+            "front.change",
+            2,
+            Some(ACCT),
+            json!({"action": "switch", "history_only": true,
+            "effective_at": 2000, "entries": [entry(member)], "replaces": [lineage]}),
+        )
+    };
+    let (p, q) = (replacement(4, 4, "kb"), replacement(6, 6, "kc"));
+    let placed = acked(
+        5,
+        5,
+        "pc",
+        "front.review_resolve",
+        2,
+        None,
+        json!({"review_id": lineage, "resolution": "replaced", "by": [p.id, q.id]}),
+    );
+    let ops = vec![holds(1, 1), split_kit(2, 2, "pc", 1), x.clone(), p.clone(), placed, q.clone()];
+    let partial = held::fold(ACCT, &ops[..5], &held::Evidence::default());
+    assert!(partial.mask.selected.is_empty(), "q is missing, so p waits too");
+    assert!(partial.mask.out.contains(&x.id));
+    let whole = held::fold(ACCT, &ops, &held::Evidence::default());
+    assert_eq!(whole.mask.selected.iter().collect::<Vec<_>>(), [&p.id, &q.id]);
+    let reversed: Vec<Op> = ops.iter().rev().cloned().collect();
+    assert_eq!(held::fold(ACCT, &reversed, &held::Evidence::default()), whole);
+
+    let resolve = |item: &str, by: Option<Value>| {
+        let mut p = json!({"review_id": item, "resolution": "replaced"});
+        if let Some(by) = by {
+            p["by"] = by;
+        }
+        op::validate_new(&acked(9, 9, "pc", "front.review_resolve", 2, None, p))
+    };
+    assert!(resolve(&lineage, None).is_err(), "replaced without by");
+    assert!(resolve(&format!("held:{}", x.id), Some(json!([]))).is_err(), "an empty by on a whole op");
+    assert!(resolve(&lineage, Some(json!([]))).is_ok(), "an ended lineage entry dropped");
+}
