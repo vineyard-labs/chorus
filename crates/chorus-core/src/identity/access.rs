@@ -458,38 +458,18 @@ fn chat_at(
     let malformed = chat.listed.is_err();
     let indeterminate = malformed && !membership.ignores_malformed(chat.space);
     let listed: &[String] = chat.listed.as_ref().map(Vec::as_slice).unwrap_or(&[]);
-    // Only our own members can be listed on our side (today's `listed_in` joins `member`).
-    let own: Vec<&String> = listed.iter().filter(|id| cfg.members.contains_key(id.as_str())).collect();
-    let mut seeds: Pool = Vec::new();
-    let mut seen_seeds: BTreeSet<String> = BTreeSet::new();
-    let mut listed_why: Vec<Reason> = Vec::new();
-    for m in &own {
-        let listed_reason = Reason::Listed { chat: chat.id.clone(), member: (*m).clone() };
-        listed_why.push(listed_reason.clone());
-        let (paths, step_why) = lineage::paths_and_why(&cfg.lineage, m, 0, c.at, Reading::Current);
-        for reason in step_why {
-            if !listed_why.contains(&reason) {
-                listed_why.push(reason);
-            }
-        }
-        for (heir, steps) in paths {
-            if seen_seeds.insert(heir.clone()) {
-                let mut why = vec![listed_reason.clone()];
-                why.extend(steps);
-                seeds.push(Entry { member: heir, layers: Vec::new(), primary: false, why });
-            }
-        }
-    }
+    let own = own_listed(cfg, listed);
+    let (seeds, listed_why) = listed_seeds(cfg, c, &chat.id, &own);
     let limits = matches!(chat.space, SpaceKind::Internal | SpaceKind::Dm) && !malformed;
-    let see = c.edges.get(&Effect::See).map(Vec::as_slice).unwrap_or(&[]);
     let act = c.edges.get(&Effect::Act).map(Vec::as_slice).unwrap_or(&[]);
-    let kept_pool: Pool = if limits { reach(&seeds, Effect::See, see, Walk::Against) } else { Vec::new() };
+    let kept_pool: Pool = if limits { kept_pool(c, &seeds) } else { Vec::new() };
     let kept: Vec<String> = kept_pool.iter().map(|e| e.member.clone()).collect();
     // §4.5: all our listed members ended with no maintainer -> hidden and closed for us.
     let closed_for_us = limits && !own.is_empty() && kept.is_empty();
     // A D-098 limit comes from our listed members. Lineage ending or exclusions may empty the
     // resulting speaker set without making the chat open.
-    let speaker_limited = limits && chat.space == SpaceKind::Dm && !own.is_empty();
+    let speaker_limited =
+        limits && chat.space == SpaceKind::Dm && keeps(chat.space, chat.kind, listed, !own.is_empty());
     let mut speakers: Vec<String> = if speaker_limited {
         reach(&seeds, Effect::Act, act, Walk::Against).into_iter().map(|e| e.member).collect()
     } else {
@@ -545,8 +525,7 @@ fn chat_at(
     } else {
         match chat.space {
             SpaceKind::Internal => {
-                let private = chat.kind == ChannelKind::MemberDm || !listed.is_empty();
-                if !private {
+                if !keeps(chat.space, chat.kind, listed, !own.is_empty()) {
                     decision.push(Reason::Default { rule: "not_limited" });
                     true
                 } else if !cfg.prefs.hide_private {
@@ -669,21 +648,82 @@ pub fn side(cfg: &Config, c: &Counted, speakers: &[String]) -> BTreeSet<String> 
     out
 }
 
-/// §4.4/§5.7: the current kept set for a chat listing `listed` — own members read through lineage
-/// (`Current` at `c.at`), then everyone reaching them through `Effect::See`. Used by server REST
-/// readers that check kept-chat membership independently of archived status.
-pub fn kept_for(cfg: &Config, c: &Counted, listed: &[String]) -> Vec<String> {
-    let mut seen = BTreeSet::new();
+/// Our own members among a chat's `listed` ids (today's `listed_in` joins `member`): archived and
+/// deleted ones included, others' never.
+fn own_listed<'a>(cfg: &Config, listed: &'a [String]) -> Vec<&'a String> {
+    listed.iter().filter(|id| cfg.members.contains_key(id.as_str())).collect()
+}
+
+/// D-097/D-098: whether a chat's well-formed `listed` keeps it to some of our members. In our own
+/// space a member DM or any list does; in a DM space a list naming one of ours (`own`) does; in a
+/// shared space `member_ids` has no such effect (D-155). The one rule [`chat_at`] and
+/// [`kept_open`] both read.
+fn keeps(space: SpaceKind, kind: ChannelKind, listed: &[String], own: bool) -> bool {
+    match space {
+        SpaceKind::Internal => kind == ChannelKind::MemberDm || !listed.is_empty(),
+        SpaceKind::Dm => own,
+        SpaceKind::Shared | SpaceKind::Other => false,
+    }
+}
+
+/// Whether [`keeps`] could hold for some account: `false` means the chat is open to every reader
+/// whoever its listed members are, so a caller need not resolve anyone to answer [`kept_open`].
+pub fn may_keep(space: SpaceKind, kind: ChannelKind, listed: &[String]) -> bool {
+    keeps(space, kind, listed, !listed.is_empty())
+}
+
+/// The kept set's seeds: our listed members `own` read through lineage (`Current` at `c.at`,
+/// §4.4), each once, with the reasons (the listing, then the lineage steps).
+fn listed_seeds(cfg: &Config, c: &Counted, chat: &str, own: &[&String]) -> (Pool, Vec<Reason>) {
     let mut seeds: Pool = Vec::new();
-    for id in listed.iter().filter(|id| cfg.members.contains_key(id.as_str())) {
-        for heir in lineage::resolve(&cfg.lineage, id, 0, c.at, Reading::Current).ids {
-            if seen.insert(heir.clone()) {
-                seeds.push(Entry { member: heir, layers: Vec::new(), primary: false, why: Vec::new() });
+    let mut seen_seeds: BTreeSet<String> = BTreeSet::new();
+    let mut listed_why: Vec<Reason> = Vec::new();
+    for m in own {
+        let listed_reason = Reason::Listed { chat: chat.to_string(), member: (*m).clone() };
+        listed_why.push(listed_reason.clone());
+        let (paths, step_why) = lineage::paths_and_why(&cfg.lineage, m, 0, c.at, Reading::Current);
+        for reason in step_why {
+            if !listed_why.contains(&reason) {
+                listed_why.push(reason);
+            }
+        }
+        for (heir, steps) in paths {
+            if seen_seeds.insert(heir.clone()) {
+                let mut why = vec![listed_reason.clone()];
+                why.extend(steps);
+                seeds.push(Entry { member: heir, layers: Vec::new(), primary: false, why });
             }
         }
     }
+    (seeds, listed_why)
+}
+
+/// §4.4/§5.7: the kept set from its seeds, everyone reaching them through `Effect::See`.
+fn kept_pool(c: &Counted, seeds: &Pool) -> Pool {
     let see = c.edges.get(&Effect::See).map(Vec::as_slice).unwrap_or(&[]);
-    reach(&seeds, Effect::See, see, Walk::Against).into_iter().map(|e| e.member).collect()
+    reach(seeds, Effect::See, see, Walk::Against)
+}
+
+/// D-097/D-098, THE kept-chat predicate for a reader that brings its own front (D-443): open when
+/// the chat keeps nothing ([`keeps`]), otherwise while `front` holds one of its kept set, which is
+/// [`chat_at`]'s own (lineage, then `see`). Unlike [`chat`] it reads no `hide_private` and no "Read
+/// as": search and the REST readers always use the recorded current front. `listed` is one hop's
+/// well-formed `member_ids`; the caller handles a malformed list and the thread chain.
+pub fn kept_open(
+    cfg: &Config,
+    c: &Counted,
+    chat: &str,
+    space: SpaceKind,
+    kind: ChannelKind,
+    listed: &[String],
+    front: impl Fn(&str) -> bool,
+) -> bool {
+    let own = own_listed(cfg, listed);
+    if !keeps(space, kind, listed, !own.is_empty()) {
+        return true;
+    }
+    let (seeds, _) = listed_seeds(cfg, c, chat, &own);
+    kept_pool(c, &seeds).iter().any(|e| front(&e.member))
 }
 
 /// §1.3 stage 4 / D-265: who a message's `members` audience reaches. No `members` audience is

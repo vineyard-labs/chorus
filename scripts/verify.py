@@ -52,6 +52,7 @@ DOCS = {'AGENTS.md', 'CLAUDE.md', 'LICENSE', 'PRODUCT.md', 'PROGRESS.md', 'READM
 TIMING_TESTS = (
     # server: first-screen search, catch-up, settle, drain and blob-streaming budgets
     'sparse_current_view_50k_first_screen_stays_within_budget',
+    'sparse_current_view_50k_first_screen_with_remaps_stays_within_budget',
     'shared_space_catch_up_budget',
     'sync_budgets',
     'a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order',

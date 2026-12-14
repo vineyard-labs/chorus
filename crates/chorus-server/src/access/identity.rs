@@ -212,6 +212,10 @@ fn dm_lists_none_of_ours(
 /// reference's G7 asks for `find`; D-188 enforces it in current-front search), resolved at most
 /// once per reader and asked per chat. Search keeps its own D-098 rule and asks this on top, so it
 /// only ever narrows (1a review r3: search returned results stage 4 hides, a leak).
+///
+/// Its stages 1–3 come from the identity cache ([`identity`], ACCESS.md §4.3) and its chats from the
+/// same cache, one space at a time, so a request pays a few key reads once the thread is warm, not
+/// a cold load per `CurrentView` (I3f r2 finding 6).
 pub struct ChatReader {
     account: String,
     at: i64,
@@ -219,12 +223,21 @@ pub struct ChatReader {
     excluded: Option<std::collections::HashSet<String>>,
     /// Whether this account has any projected remap row (indexed EXISTS lookup, cached once).
     has_remaps: Option<bool>,
-    resolved: Option<(Loaded, chorus_core::identity::Resolution)>,
+    identity: Option<(Rc<Config>, Rc<chorus_core::identity::Resolution>)>,
+    /// Stage 4's chats per space (`None`: a space the loader would not load for this account).
+    chats: std::collections::HashMap<String, Option<Rc<access::Chats>>>,
 }
 
 impl ChatReader {
     pub fn new(account: &str, at: i64) -> Self {
-        Self { account: account.to_string(), at, excluded: None, has_remaps: None, resolved: None }
+        Self {
+            account: account.to_string(),
+            at,
+            excluded: None,
+            has_remaps: None,
+            identity: None,
+            chats: std::collections::HashMap::new(),
+        }
     }
 
     pub(crate) fn has_remaps(&mut self, conn: &Connection) -> anyhow::Result<bool> {
@@ -236,36 +249,39 @@ impl ChatReader {
         Ok(has)
     }
 
-    fn ensure_resolved(&mut self, conn: &Connection) -> anyhow::Result<&(Loaded, chorus_core::identity::Resolution)> {
-        if self.resolved.is_none() {
-            let loaded = load(conn, &self.account, self.at)?;
-            let moment = chorus_core::identity::Moment { at: self.at, presence: &loaded.presence, reader: None };
-            let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
-            self.resolved = Some((loaded, resolution));
+    fn identity(&mut self, conn: &Connection) -> anyhow::Result<(Rc<Config>, Rc<chorus_core::identity::Resolution>)> {
+        if self.identity.is_none() {
+            self.identity = Some(identity(conn, &self.account, self.at)?);
         }
-        Ok(self.resolved.as_ref().expect("resolved above"))
+        Ok(self.identity.clone().expect("resolved above"))
     }
 
-    /// Stage 4 for `channel`, whose `Root` walk the caller already has (`hops`). `None` when no
-    /// `chat_exclude:` row of the account lies on the chain and the account has no remaps: then
-    /// stage 4 reads nothing an exclusion or remap changes, and the caller's own rules (liveness,
-    /// and D-098's kept chats from the recorded front in `read::CurrentView`) stand. Otherwise
-    /// `Some(visible)`, after at most one load and resolve per reader (SPEC §9).
+    /// Stage 4 for `channel`, whose `Root` walk in `space_id` the caller already has (`hops`).
+    /// `None` when no `chat_exclude:` row of the account lies on the chain and the account has no
+    /// remaps: then stage 4 reads nothing an exclusion or remap changes, and the caller's own rules
+    /// (liveness, and D-098's kept chats in `read::CurrentView`) stand. Otherwise `Some(visible)`.
     pub fn visible(
         &mut self,
         conn: &Connection,
         channel: &str,
+        space_id: &str,
         hops: &[crate::access::chain::ChainStep],
     ) -> anyhow::Result<Option<bool>> {
         if !exclusion_on_chain(conn, &self.account, hops, &mut self.excluded)? && !self.has_remaps(conn)? {
             return Ok(None);
         }
-        self.resolved_visible(conn, channel).map(Some)
-    }
-
-    fn resolved_visible(&mut self, conn: &Connection, channel: &str) -> anyhow::Result<bool> {
-        let (loaded, resolution) = self.ensure_resolved(conn)?;
-        Ok(access::chat(&loaded.config, resolution.counted.value(), &loaded.chats, channel, None).visible)
+        let chats = match self.chats.get(space_id) {
+            Some(chats) => chats.clone(),
+            None => {
+                let chats = space_chats(conn, &self.account, space_id)?;
+                self.chats.insert(space_id.to_string(), chats.clone());
+                chats
+            }
+        };
+        // a space the loader would not load holds no chat stage 4 could show
+        let Some(chats) = chats else { return Ok(Some(false)) };
+        let (config, resolution) = self.identity(conn)?;
+        Ok(Some(access::chat(&config, resolution.counted.value(), &chats, channel, None).visible))
     }
 
     /// The reader's `(front, audience_front)` sets for `CurrentView`:
@@ -287,7 +303,7 @@ impl ChatReader {
             return Ok((f.clone(), f));
         }
         let account = self.account.clone();
-        let (loaded, resolution) = self.ensure_resolved(conn)?;
+        let (config, resolution) = self.identity(conn)?;
         let counted = resolution.counted.value();
         let here: std::collections::HashSet<String> = counted.here.iter().map(|e| e.member.clone()).collect();
         let front: std::collections::HashSet<String> = counted
@@ -297,8 +313,8 @@ impl ChatReader {
             .map(|pool| pool.iter().map(|e| e.member.clone()).collect())
             .unwrap_or_else(|| here.clone());
         let mut audience_front = std::collections::HashSet::new();
-        for id in loaded.config.members.keys() {
-            let ok = match access::audience(&loaded.config, counted, Some(std::slice::from_ref(id))) {
+        for id in config.members.keys() {
+            let ok = match access::audience(&config, counted, Some(std::slice::from_ref(id))) {
                 access::Readers::Any => true,
                 access::Readers::Only(readers) => readers.iter().any(|r| here.contains(r)),
             };
@@ -309,37 +325,74 @@ impl ChatReader {
         Ok((front, audience_front))
     }
 
-    /// D-097/D-098 kept-chat rule for `CurrentView` (including archived REST channels): fast SQL
-    /// when the account has no remaps, core `access::kept_for` (lineage + containment) when it does.
+    /// The D-097/D-098 kept-chat rule for `CurrentView` (archived REST channels included) on one
+    /// hop `channel` with its well-formed `listed`: core's one predicate, `access::kept_open`, with
+    /// the reader's `front`, whether or not the account has remaps (I3f r2 finding 7). A chat that
+    /// can keep nothing (`access::may_keep`) is answered without resolving anyone.
     pub(crate) fn kept_chat_rule(
         &mut self,
         conn: &Connection,
+        channel: &str,
         kind: &str,
         space_kind: &str,
         listed: &[String],
         front: &std::collections::HashSet<String>,
     ) -> anyhow::Result<bool> {
-        if !self.has_remaps(conn)? {
-            return Ok(kept_chat_rule(conn, &self.account, kind, space_kind, listed, front)?);
-        }
-        let (loaded, resolution) = self.ensure_resolved(conn)?;
-        let internal_private = space_kind == "internal" && (kind == "member_dm" || !listed.is_empty());
-        let has_own = listed.iter().any(|id| loaded.config.members.contains_key(id));
-        if !(internal_private || (space_kind == "dm" && has_own)) {
+        let (kind, space) = (channel_kind(Some(kind)), space_kind_of(Some(space_kind)));
+        if !access::may_keep(space, kind, listed) {
             return Ok(true);
         }
-        let kept = access::kept_for(&loaded.config, resolution.counted.value(), listed);
-        Ok(kept.iter().any(|m| front.contains(m)))
+        let (config, resolution) = self.identity(conn)?;
+        Ok(access::kept_open(&config, resolution.counted.value(), channel, space, kind, listed, |m| front.contains(m)))
     }
 }
 
 /// THE server answer to "what are this account's remaps" (IDENTITY §4.4, D-443): its `Lineage`,
-/// empty for an account with no remap row.
+/// empty for an account with no remap row (one indexed lookup). Otherwise from this thread's cache,
+/// keyed on the account's config revision, which every remap op bumps (`Touch::Config`): one load
+/// per revision per thread, never one per message or per recipient (I3f r2 finding 6).
 pub fn lineage(conn: &Connection, account: &str) -> anyhow::Result<Rc<chorus_core::identity::lineage::Lineage>> {
     if !crate::remap::has_any(conn, account)? {
         return Ok(Rc::new(chorus_core::identity::lineage::Lineage::default()));
     }
-    Ok(Rc::new(crate::remap::load(conn, account)?))
+    let (generation, config_seq, config_op_id, _, _) = identity_row(conn, account)?;
+    let load = || -> anyhow::Result<Rc<chorus_core::identity::lineage::Lineage>> {
+        LINEAGE_LOADS.with(|n| n.set(n.get() + 1));
+        Ok(Rc::new(crate::remap::load(conn, account)?))
+    };
+    // no generation token: no key an op could invalidate (as `answer`), so never cached
+    if generation.is_empty() {
+        return load();
+    }
+    let cached = CACHES.with(|c| {
+        let mut c = c.borrow_mut();
+        let i = c.lineages.iter().position(|e| e.same_config(&generation, account, config_seq, &config_op_id))?;
+        let lineage = c.lineages[i].lineage.clone();
+        promote(&mut c.lineages, i);
+        Some(lineage)
+    });
+    if let Some(lineage) = cached {
+        return Ok(lineage);
+    }
+    let lineage = load()?;
+    if filling() {
+        CACHES.with(|c| {
+            let mut c = c.borrow_mut();
+            c.lineages.insert(
+                0,
+                LineageEntry {
+                    generation,
+                    account: account.to_string(),
+                    config_seq,
+                    config_op_id,
+                    lineage: lineage.clone(),
+                },
+            );
+            cap_revisions(&mut c.lineages, IDENTITY_REVISIONS, |e| (&e.generation, &e.account));
+            c.lineages.truncate(IDENTITY_LRU);
+        });
+    }
+    Ok(lineage)
 }
 
 /// THE server choke point for resolving recorded member ids under `Reading::Current` at `at`
@@ -374,12 +427,9 @@ pub fn member_notify_rule(
     if let Some(rule) = read_rule(member)? {
         return Ok(rule);
     }
-    if crate::remap::has_any(conn, account)? {
-        let lineage = crate::remap::load(conn, account)?;
-        for anc in chorus_core::identity::lineage::ancestors(&lineage, member, at) {
-            if let Some(rule) = read_rule(&anc)? {
-                return Ok(rule);
-            }
+    for anc in chorus_core::identity::lineage::ancestors(lineage(conn, account)?.as_ref(), member, at) {
+        if let Some(rule) = read_rule(&anc)? {
+            return Ok(rule);
         }
     }
     Ok(if which == "dms" { "fronting".into() } else { "always".into() })
@@ -550,6 +600,25 @@ struct AnswerEntry {
     policy: access::ChatPolicy,
 }
 
+/// One account's `Lineage` at one config revision ([`lineage`]): remaps are config (`Touch::Config`),
+/// and `Lineage` is the same at every time (the time is an argument of every question asked of it).
+struct LineageEntry {
+    generation: String,
+    account: String,
+    config_seq: i64,
+    config_op_id: String,
+    lineage: Rc<chorus_core::identity::lineage::Lineage>,
+}
+
+impl LineageEntry {
+    fn same_config(&self, generation: &str, account: &str, config_seq: i64, config_op_id: &str) -> bool {
+        self.generation == generation
+            && self.account == account
+            && self.config_seq == config_seq
+            && self.config_op_id == config_op_id
+    }
+}
+
 #[derive(Default)]
 struct Caches {
     /// Most recently used first.
@@ -557,6 +626,7 @@ struct Caches {
     chats: Vec<ChatsEntry>,
     fronts: Vec<FrontEntry>,
     answers: Vec<AnswerEntry>,
+    lineages: Vec<LineageEntry>,
 }
 
 thread_local! {
@@ -729,6 +799,64 @@ fn answer(
     chats_op_id: &str,
     readable: ReadableSpace,
 ) -> anyhow::Result<access::ChatPolicy> {
+    let Some(w) = warm(conn, account, at)? else {
+        return resolve_policy(conn, account, at, channel);
+    };
+    let key = (w.config_seq, w.config_op_id.as_str(), w.presence_seq, w.presence_op_id.as_str());
+    answer_stage4(
+        conn,
+        &w.generation,
+        account,
+        key,
+        space_id,
+        chats_seq,
+        chats_op_id,
+        channel,
+        at,
+        w.valid_from,
+        w.valid_until,
+        &w.config,
+        &w.resolution,
+        readable,
+    )
+}
+
+/// One account's stages 1–3 at one time, from (or into) the identity LRU, with the key and the
+/// interval it holds for.
+struct Warm {
+    generation: String,
+    config_seq: i64,
+    config_op_id: String,
+    presence_seq: i64,
+    presence_op_id: String,
+    valid_from: i64,
+    valid_until: i64,
+    config: Rc<Config>,
+    resolution: Rc<chorus_core::identity::Resolution>,
+}
+
+/// THE server answer to "what are this account's stages 1–3 at `at`" (ACCESS.md §4.3, D-443): the
+/// identity cache's entry, or a cold load and resolve when the question bypasses it. Every reader
+/// of a `Config` or a `Resolution` outside a fan-out's [`policy`] asks this (`ChatReader`).
+pub(crate) fn identity(
+    conn: &Connection,
+    account: &str,
+    at: i64,
+) -> anyhow::Result<(Rc<Config>, Rc<chorus_core::identity::Resolution>)> {
+    if let Some(w) = warm(conn, account, at)? {
+        return Ok((w.config, w.resolution));
+    }
+    let config = load_config(conn, account)?;
+    let presence = presence(conn, account, at)?;
+    let moment = chorus_core::identity::Moment { at, presence: &presence, reader: None };
+    let resolution = chorus_core::identity::resolve(&config, &moment);
+    Ok((Rc::new(config), Rc::new(resolution)))
+}
+
+/// The cache path of [`identity`]: an exact hit, a warm presence-only re-resolve, or a cold load
+/// into the LRU. `None` when the question bypasses the LRU (counted as a bypass): no generation
+/// token, or a front boundary after `at` (a historical question); the caller answers it cold.
+fn warm(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Option<Warm>> {
     let (generation, config_seq, config_op_id, presence_seq, presence_op_id) = identity_row(conn, account)?;
     // A database without a generation token (migrated before D-448 wrote it in the migration's own
     // transaction, or with the write lost) has no usable cache key: `IDENTITY_ROW` returns no row and
@@ -736,33 +864,28 @@ fn answer(
     // Fail closed: bypass every LRU and answer from the cold resolve (Neon, ACCESS-0 r2 finding 5).
     if generation.is_empty() {
         BYPASSES.with(|c| c.set(c.get() + 1));
-        return resolve_policy(conn, account, at, channel);
+        return Ok(None);
     }
     let key = (config_seq, config_op_id.as_str(), presence_seq, presence_op_id.as_str());
     if let Some((valid_from, valid_until, config, resolution)) = cached_identity(&generation, account, key, at) {
         HITS.with(|c| c.set(c.get() + 1));
-        return answer_stage4(
-            conn,
-            &generation,
-            account,
-            key,
-            space_id,
-            chats_seq,
-            chats_op_id,
-            channel,
-            at,
+        return Ok(Some(Warm {
+            generation,
+            config_seq,
+            config_op_id,
+            presence_seq,
+            presence_op_id,
             valid_from,
             valid_until,
-            &config,
-            &resolution,
-            readable,
-        );
+            config,
+            resolution,
+        }));
     }
     let boundaries = front_boundaries(conn, &generation, account, presence_seq, &presence_op_id)?;
     let (front_le, front_gt) = bounds_in(&boundaries, at);
     if front_gt != i64::MAX {
         BYPASSES.with(|c| c.set(c.get() + 1));
-        return resolve_policy(conn, account, at, channel);
+        return Ok(None);
     }
     let current = crate::fronts::current_readonly(conn, account)?;
     // stage 2's input once: the warm arm re-resolves from the cached config with it, the cold arm
@@ -811,22 +934,38 @@ fn answer(
     if filling() {
         put_identity(entry);
     }
-    answer_stage4(
-        conn,
-        &generation,
-        account,
-        key,
-        space_id,
-        chats_seq,
-        chats_op_id,
-        channel,
-        at,
+    Ok(Some(Warm {
+        generation,
+        config_seq,
+        config_op_id,
+        presence_seq,
+        presence_op_id,
         valid_from,
         valid_until,
-        &config,
-        &resolution,
-        readable,
-    )
+        config,
+        resolution,
+    }))
+}
+
+/// Stage 4's chats of one space for `account` (a [`ChatReader`] asks per space it reads): `None`
+/// when the loader would not load them (the space gone, or not in the account's `scope_access`),
+/// else the space's `Chats` from the LRU at its revision, through the same readability gate as
+/// [`policy`].
+fn space_chats(conn: &Connection, account: &str, space_id: &str) -> anyhow::Result<Option<Rc<access::Chats>>> {
+    let space: Option<(Option<String>, bool, i64, String)> = conn
+        .prepare_cached(SPACE_FOR_POLICY)?
+        .query_row(params![account, space_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?;
+    let Some((_, readable, chats_seq, chats_op_id)) = space else { return Ok(None) };
+    if !readable {
+        return Ok(None);
+    }
+    let readable = ReadableSpace;
+    let (generation, ..) = identity_row(conn, account)?;
+    if generation.is_empty() {
+        return Ok(Some(Rc::new(read_chats(conn, CHATS_IN_SPACE.as_str(), params![account, space_id])?)));
+    }
+    Ok(Some(chats_for(conn, readable, &generation, account, space_id, chats_seq, &chats_op_id)?))
 }
 
 /// Stage 4 for one channel, from the answer memo when this exact `(identity entry, chats revision,
@@ -1449,6 +1588,15 @@ fn bump_chats(conn: &Connection, finder: &str, key: &str, seq: i64, o: &Op) -> a
 
 thread_local! {
     static LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LINEAGE_LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`lineage`] read an account's remap rows on this thread (a cache miss). The cost
+/// tests pin that a page or a fan-out reads them once per config revision, not per message or
+/// recipient (I3f r2 finding 6); nothing else reads it.
+#[doc(hidden)]
+pub fn lineage_loads_on_this_thread() -> u64 {
+    LINEAGE_LOADS.with(std::cell::Cell::get)
 }
 
 /// How many times a `Config` load ran on this thread ([`load`], or the cache's cold miss, which
@@ -1650,22 +1798,32 @@ fn chat(
 ) -> Chat {
     Chat {
         id,
-        kind: match kind.as_deref() {
-            Some("thread") => ChannelKind::Thread,
-            Some("member_dm") => ChannelKind::MemberDm,
-            Some("text") | None => ChannelKind::Text,
-            Some(_) => ChannelKind::Other,
-        },
-        space: match space.as_deref() {
-            Some("dm") => SpaceKind::Dm,
-            Some("shared") => SpaceKind::Shared,
-            Some("internal") | None => SpaceKind::Internal,
-            Some(_) => SpaceKind::Other,
-        },
+        kind: channel_kind(kind.as_deref()),
+        space: space_kind_of(space.as_deref()),
         listed,
         thread_parent_channel: parent,
         archived,
         deleted,
+    }
+}
+
+/// `channel.kind` as stage 4 reads it.
+fn channel_kind(kind: Option<&str>) -> ChannelKind {
+    match kind {
+        Some("thread") => ChannelKind::Thread,
+        Some("member_dm") => ChannelKind::MemberDm,
+        Some("text") | None => ChannelKind::Text,
+        Some(_) => ChannelKind::Other,
+    }
+}
+
+/// `space.kind` as stage 4 reads it: `NULL` is an internal space (D-097).
+fn space_kind_of(kind: Option<&str>) -> SpaceKind {
+    match kind {
+        Some("dm") => SpaceKind::Dm,
+        Some("shared") => SpaceKind::Shared,
+        Some("internal") | None => SpaceKind::Internal,
+        Some(_) => SpaceKind::Other,
     }
 }
 
@@ -1921,68 +2079,6 @@ pub fn statements() -> Vec<(&'static str, String)> {
 /// `perms::kept_answer`, which read the wall clock). Read-only.
 pub fn kept(conn: &Connection, account: &str, channel: &str, now: i64) -> anyhow::Result<access::Kept> {
     Ok(policy(conn, account, channel, now)?.kept)
-}
-
-/// A chat with a member who is a subsystem (D-092) includes everyone inside them, recursively
-/// (owner, 2026-11-02): the `member_subsystem:<id>` account pref names their subsystem group, and
-/// its present, active members are inside. One with someone inside never reaches the subsystem.
-pub(crate) fn with_parts(conn: &Connection, account: &str, mut ids: Vec<String>) -> rusqlite::Result<Vec<String>> {
-    if ids.is_empty() {
-        return Ok(ids);
-    }
-    let mut inside = conn.prepare_cached(
-        "SELECT gm.member_id FROM pref p
-         JOIN member_group g ON g.id = json_extract(p.value, '$') AND g.account_id = ?1
-              AND g.kind = 'subsystem' AND g.deleted_at IS NULL
-         JOIN group_membership gm ON gm.group_id = g.id AND gm.is_present
-         JOIN member m ON m.id = gm.member_id AND m.account_id = ?1 AND m.archived_at IS NULL AND m.deleted_at IS NULL
-         WHERE p.account_id = ?1 AND p.device_id = '' AND p.key = 'member_subsystem:' || ?2
-         ORDER BY gm.member_id",
-    )?;
-    let mut i = 0;
-    while i < ids.len() {
-        let found: Vec<String> =
-            inside.query_map(params![account, ids[i]], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        for id in found {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-        i += 1;
-    }
-    Ok(ids)
-}
-
-/// D-097/D-098: a channel whose `member_ids` name the reader's own members is a kept chat; only a
-/// reader whose current front includes one of them may see it — in the system's own space or a DM
-/// (in a shared space `member_ids` has no such effect, D-155). Search always uses the recorded
-/// current front, regardless of the chat-list toggle.
-pub(crate) fn kept_chat_rule(
-    conn: &Connection,
-    account: &str,
-    kind: &str,
-    space_kind: &str,
-    listed: &[String],
-    front: &std::collections::HashSet<String>,
-) -> rusqlite::Result<bool> {
-    let internal_private = space_kind == "internal" && (kind == "member_dm" || !listed.is_empty());
-    let own: Vec<String> = listed
-        .iter()
-        .filter(|id| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM member WHERE id=?1 AND account_id=?2)",
-                params![id, account],
-                |r| r.get::<_, bool>(0),
-            )
-            .unwrap_or(false)
-        })
-        .cloned()
-        .collect();
-    if !(internal_private || (space_kind == "dm" && !own.is_empty())) {
-        return Ok(true);
-    }
-    let included = with_parts(conn, account, own)?;
-    Ok(included.iter().any(|m| front.contains(m)))
 }
 
 fn member_account(conn: &Connection, member: &str) -> rusqlite::Result<Option<String>> {

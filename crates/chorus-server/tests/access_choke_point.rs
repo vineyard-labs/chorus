@@ -11,7 +11,10 @@ mod common;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use common::source_scan::{Lexed, block_end, collect_rs_files, is_ident, keyword_at, lex, skip_ws, test_module_ranges};
+use common::source_scan::{
+    Lexed, block_end, collect_rs_files, is_ident, keyword_at, lex, preceded_by_path, skip_ws, test_module_ranges,
+    use_items,
+};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -56,6 +59,12 @@ enum MatchKind {
     StringsNear { first: &'static [&'static str], second: &'static str, within: usize },
     /// A string literal testing `json_extract(…, '$.mode') IN (…)`: a list of message modes.
     ModeInList,
+    /// One of `names` from `module` (its trailing path segments, e.g. `lineage` or
+    /// `identity::access`) in non-test code, however it is reached: `…::module::name`, through a
+    /// local alias of the module (`use …::identity::access as id`, then `id::name`), or bare after
+    /// importing the name (`use …::module::{name as n}`, then `n(…)`), a glob import of the module
+    /// included (I3f r2 F7). The `use` items themselves are not hits; their uses are.
+    Imported { module: &'static str, names: &'static [&'static str] },
 }
 
 /// A hit allowed only inside one named function (or `const` item) of one file (review r3 medium 2):
@@ -840,16 +849,50 @@ const RULES: &[Rule] = &[
         allow: &[],
     },
     // IDENTITY §4.4 (I3f, D-443): no server consumer outside `access::identity` may load remaps or
-    // call core lineage resolution directly; every server consumer asks `access::identity`.
+    // call core lineage resolution directly; every server consumer asks `access::identity`. In core
+    // only the identity stages, the default speaker rule, the API bridge and the reference resolve
+    // (I3f r2 F7: an imported name called bare counts, and core is held to named functions).
     Rule {
-        name: "server lineage resolution / remap::load / remap::has_any: only `access::identity` (D-443)",
-        fn_allow: &[],
+        name: "lineage resolution / remap::load / remap::has_any: only `access::identity` and core's identity stages (D-443)",
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-core/src/speaker.rs",
+                func: "live_heirs",
+                reason: "core's default speaker: a sticky member's live heirs",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/speaker.rs",
+                func: "default_speaker_with_lineage",
+                reason: "core's default speaker: fronters read through lineage",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/api.rs",
+                func: "lineage_resolve",
+                reason: "wasm/UniFFI JSON API bridge",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/api.rs",
+                func: "lineage_resolve_many",
+                reason: "wasm/UniFFI JSON API bridge",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/access/reference/notify.rs",
+                func: "poll_nudge_payload",
+                reason: "reference evaluator: nudged members read through lineage",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/access/reference/notify.rs",
+                func: "mentioned_reply_as",
+                reason: "reference evaluator: inline reply speaker read through lineage",
+            },
+        ],
         patterns: &[
             MatchKind::CodePath("remap::load"),
             MatchKind::CodePath("remap::has_any"),
-            MatchKind::CodePath("lineage::resolve"),
-            MatchKind::CodePath("lineage::resolve_current"),
-            MatchKind::CodePath("lineage::ancestors"),
+            MatchKind::Imported {
+                module: "lineage",
+                names: &["resolve", "resolve_current", "ancestors", "paths_and_why"],
+            },
         ],
         allow: &[
             AllowEntry {
@@ -859,16 +902,42 @@ const RULES: &[Rule] = &[
             AllowEntry { file: "crates/chorus-core/src/identity/access.rs", reason: "core stage 4 lineage resolution" },
             AllowEntry { file: "crates/chorus-core/src/identity/expand.rs", reason: "core stage 3 lineage resolution" },
             AllowEntry { file: "crates/chorus-core/src/identity/remap.rs", reason: "core remap preview" },
-            AllowEntry {
-                file: "crates/chorus-core/src/speaker.rs",
-                reason: "core sticky/default speaker lineage resolution",
+        ],
+    },
+    // D-097/D-098, D-265, D-443 (I3f r2 F7): the kept set of a chat and the readers of a `members`
+    // audience have one answer each, core's stage 4 (`kept_open` shares `chat_at`'s kept set;
+    // `audience`). The server asks it only from `access::identity`; no second kept set (`with_parts`,
+    // `kept_for`) is defined anywhere, whether or not the account has remaps.
+    Rule {
+        name: "kept set / message audience: only core stage 4, asked by `access::identity` (D-443)",
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-server/src/access/identity.rs",
+                func: "kept_chat_rule",
+                reason: "`ChatReader`: the D-097/D-098 rule for `CurrentView`, from core's `kept_open`",
             },
-            AllowEntry { file: "crates/chorus-core/src/api.rs", reason: "wasm/UniFFI JSON API bridge" },
-            AllowEntry {
-                file: "crates/chorus-core/src/access/reference/notify.rs",
-                reason: "reference evaluator notification lineage resolution",
+            FnAllow {
+                file: "crates/chorus-server/src/access/identity.rs",
+                func: "front_and_audience_front",
+                reason: "`ChatReader`: which stored member audiences reach the front, from core's `audience`",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/access/reference/gates.rs",
+                func: "find_audience_ok",
+                reason: "reference evaluator: G7's `members` audience for `find`",
             },
         ],
+        patterns: &[
+            MatchKind::Imported {
+                module: "identity::access",
+                names: &["kept_open", "audience", "may_keep", "kept_for"],
+            },
+            MatchKind::FnDef("kept_for"),
+            MatchKind::FnDef("with_parts"),
+            MatchKind::StringSubstr("'member_subsystem:'"),
+        ],
+        // core's `identity::access` defines them and calls none by path, so it needs no entry
+        allow: &[],
     },
     // IDENTITY §4.4 (I3f, D-443): `notify_member:<id>` is read in one place (`member_notify_rule`)
     // so every caller inherits through `lineage::ancestors`.
@@ -1017,6 +1086,7 @@ fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
                 rest.get(..2).is_some_and(|w| w.eq_ignore_ascii_case("IN")) && rest[2..].trim_start().starts_with('(')
             })
         }),
+        MatchKind::Imported { module, names } => imported_hits(&src.prod_chars, module, names),
         MatchKind::CodeWord(w) => keyword_at(&src.prod_chars, w),
         MatchKind::CodePath(p) => path_positions(&src.lexed.code, &src.test_ranges, p),
         MatchKind::CodeLineBoth(a, b) => {
@@ -1043,6 +1113,62 @@ fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
             })
             .collect(),
     }
+}
+
+/// [`MatchKind::Imported`]'s hits in production code `code` (test modules already blanked).
+fn imported_hits(code: &[char], module: &str, wanted: &[&str]) -> Vec<usize> {
+    let last = module.rsplit("::").next().unwrap_or(module);
+    let join = |head: &str, rest: &str| if rest.is_empty() { head.to_string() } else { format!("{head}::{rest}") };
+    // `path` names `module::rest`: all of it or its trailing segments, or the module reached as a
+    // sibling (`super::access::rest`, `self::access::rest`), as core's own modules reach it
+    let names = |path: &str, rest: &str| -> bool {
+        let whole = join(module, rest);
+        let local = join(last, rest);
+        path == whole
+            || path.ends_with(&format!("::{whole}"))
+            || path == format!("super::{local}")
+            || path == format!("self::{local}")
+    };
+    let mut modules: BTreeSet<String> = BTreeSet::from([last.to_string()]);
+    let mut items: BTreeSet<String> = BTreeSet::new();
+    let mut uses: Vec<(usize, usize)> = Vec::new();
+    let mut out = Vec::new();
+    for (at, end, leaves) in use_items(code) {
+        uses.push((at, end));
+        for (path, alias) in leaves {
+            if names(&path, "") {
+                modules.insert(alias);
+            } else if names(&path, "*") {
+                out.push(at); // a glob import hides every use of the names
+            } else if wanted.iter().any(|n| names(&path, n)) {
+                items.insert(alias);
+            }
+        }
+    }
+    let in_use = |pos: usize| uses.iter().any(|&(s, e)| pos >= s && pos < e);
+    let ident_at = |k: usize| -> String { code[k..].iter().take_while(|c| is_ident(**c)).collect() };
+    for alias in &modules {
+        for at in keyword_at(code, alias) {
+            if in_use(at) {
+                continue;
+            }
+            let s = skip_ws(code, at + alias.chars().count());
+            if code.get(s) == Some(&':') && code.get(s + 1) == Some(&':') {
+                let name = ident_at(skip_ws(code, s + 2));
+                if wanted.contains(&name.as_str()) {
+                    out.push(at);
+                }
+            }
+        }
+    }
+    for alias in &items {
+        for at in keyword_at(code, alias) {
+            if !in_use(at) && !preceded_by_path(code, at) {
+                out.push(at);
+            }
+        }
+    }
+    out
 }
 
 /// Every `fn name … { … }` in `code` as (from the `fn` keyword, past its closing brace, name),
@@ -1309,6 +1435,41 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
             "pub fn load() {}
 fn shortcut() -> &'static str { \"SELECT mode FROM remap_entry\" }",
         ),
+        // I3f r2 F7: lineage resolution imported and called bare, grouped and renamed, in the
+        // server and in a core module outside the identity stages
+        (
+            "crates/chorus-server/src/api_rogue_bare_lineage.rs",
+            "use chorus_core::identity::lineage::{Lineage, resolve_current as heirs};
+             fn f(l: &Lineage) -> Vec<String> { heirs(l, &[], 0) }",
+        ),
+        (
+            "crates/chorus-core/src/front_rogue.rs",
+            "use crate::identity::lineage::*;
+             fn f(l: &Lineage) -> Vec<String> { Vec::new() }",
+        ),
+        (
+            "crates/chorus-core/src/speaker.rs",
+            "fn live_heirs() {}
+             fn rogue_heirs(l: &L) { let _ = crate::identity::lineage::ancestors(l, \"m\", 0); }",
+        ),
+        // I3f r2 F7: a second kept set, by SQL or by name, and stage 4 asked from outside
+        // `access::identity`, through an aliased module or a bare import
+        (
+            "crates/chorus-server/src/access/identity.rs",
+            "pub(crate) fn with_parts() {}
+             fn rogue_kept() -> &'static str { \"SELECT 1 FROM pref WHERE key = 'member_subsystem:' || ?2\" }",
+        ),
+        (
+            "crates/chorus-server/src/api_rogue_kept.rs",
+            "use chorus_core::identity::access as stage4;
+             fn f(c: &C, k: &K) -> bool { stage4::kept_open(c, k, \"\", S, K, &[], |_| true) }",
+        ),
+        (
+            "crates/chorus-server/src/api_rogue_audience.rs",
+            "use chorus_core::identity::access::{Readers, audience};
+             fn f(c: &C, k: &K) -> Readers { audience(c, k, None) }",
+        ),
+        ("crates/chorus-core/src/identity/expand.rs", "pub fn kept_for() -> Vec<String> { Vec::new() }"),
         // Non-access / comment / test module mentions must NEVER falsely fail
         (
             "crates/chorus-server/src/innocent_clean.rs",
@@ -1356,6 +1517,14 @@ fn shortcut() -> &'static str { \"SELECT mode FROM remap_entry\" }",
         "refusal ack on the write path: only `ingest::denial_ack`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_refusal.rs`",
         "api_rogue_remap.rs",
         "only `lineage::from_rows` reads them (D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/remap.rs` (fn `shortcut`)",
+        "core's identity stages (D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_bare_lineage.rs` (fn `f`)",
+        "core's identity stages (D-443)] pattern leaked outside allow-list in `crates/chorus-core/src/front_rogue.rs`",
+        "core's identity stages (D-443)] pattern leaked outside allow-list in `crates/chorus-core/src/speaker.rs` (fn `rogue_heirs`)",
+        "asked by `access::identity` (D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/access/identity.rs` (fn `with_parts`)",
+        "asked by `access::identity` (D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/access/identity.rs` (fn `rogue_kept`)",
+        "asked by `access::identity` (D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_kept.rs` (fn `f`)",
+        "asked by `access::identity` (D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_audience.rs` (fn `f`)",
+        "asked by `access::identity` (D-443)] pattern leaked outside allow-list in `crates/chorus-core/src/identity/expand.rs` (fn `kept_for`)",
     ] {
         assert!(
             violations.iter().any(|v| v.contains(expected_file)),

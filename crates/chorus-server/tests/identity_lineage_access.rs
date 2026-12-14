@@ -923,6 +923,57 @@ fn a_reply_target_is_judged_at_the_sends_now_not_the_wall_clock() {
     assert!(matches!(sent, Ok(Some(_))), "the reply is judged when it is sent: {sent:?}");
 }
 
+/// I3f r2 (F6): an account with remaps pays for them once per remap revision on a thread, not per
+/// message, per recipient or per request: a run of mentions fanned out reads the remap rows at most
+/// once, a new revision (a reversal) once more, and a second `CurrentView` loads no `Config`.
+#[test]
+fn remaps_are_read_once_per_revision_and_views_use_the_warm_identity() {
+    use chorus_server::access::identity::{lineage_loads_on_this_thread, loads_on_this_thread};
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let b_self = w.member(&b, "Bravo");
+    let wren = w.member(&a, "Wren");
+    let ember = w.member(&a, "Ember");
+    let shared = w.space(&a, "shared", "Club");
+    w.join(&a, &shared, &b);
+    let room = w.channel(&a, &shared, "text", "general", json!({}));
+    w.legacy_switch(&a, json!([World::entry("front", &ember)]));
+    let (space, _) = dm(&mut w, &a, &b);
+    let kept = w.private_channel(&a, &space, "WrenDM", &[&wren]);
+    let t = w.at();
+    let r1 = create_remap(&mut w, &a, t, None, json!([remap_entry("e1", &[&wren], &[&ember], "replaced")]));
+
+    let mention = |w: &mut World| {
+        let at = w.at();
+        w.say_at(&b, &shared, &room, &[&b_self], "hey", at, json!({"entities": [World::mention(&wren)]}));
+    };
+    mention(&mut w);
+    let before = lineage_loads_on_this_thread();
+    for _ in 0..5 {
+        mention(&mut w);
+    }
+    assert_eq!(lineage_loads_on_this_thread() - before, 0, "a warm revision is never read again");
+    reverse_remap(&mut w, &a, &r1, true);
+    let before = lineage_loads_on_this_thread();
+    for _ in 0..5 {
+        mention(&mut w);
+    }
+    assert!(lineage_loads_on_this_thread() - before <= 1, "a new revision is read once");
+
+    let t = w.at();
+    create_remap(&mut w, &a, t, None, json!([remap_entry("e2", &[&wren], &[&ember], "replaced")]));
+    let pa = Principal::owner(&a);
+    let now = w.at();
+    let mut first = CurrentView::new_at(&w.c, &pa, now).unwrap();
+    assert!(first.channel_visible(&kept).unwrap() && first.kept_chat_visible(&kept).unwrap(), "Ember holds it");
+    let loads = (loads_on_this_thread(), lineage_loads_on_this_thread());
+    let mut second = CurrentView::new_at(&w.c, &pa, now + 1).unwrap();
+    assert!(second.channel_visible(&kept).unwrap() && second.kept_chat_visible(&kept).unwrap());
+    assert_eq!((loads_on_this_thread(), lineage_loads_on_this_thread()), loads, "the second view loads nothing");
+}
+
 #[test]
 fn identity_cache_stays_equal_to_cold_resolve_across_remaps_and_bounds() {
     let mut w = World::new();

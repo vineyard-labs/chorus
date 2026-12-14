@@ -17,7 +17,9 @@ use chorus_server::access::{blob, export, notify, read, redact, scope};
 use chorus_server::api_data::Principal;
 use chorus_server::{activity, app, ingest, messages, notifier, oplog, receipts, search, spaces};
 use common::identity::{NOW, World};
-use common::source_scan::{block_end, collect_rs_files, is_ident, keyword_at, lex, starts_with_at, test_module_ranges};
+use common::source_scan::{
+    block_end, collect_rs_files, is_ident, keyword_at, lex, preceded_by_path, starts_with_at, test_module_ranges,
+};
 use serde_json::json;
 
 struct Fixture {
@@ -532,13 +534,8 @@ fn read_references(text: &str) -> BTreeSet<(String, String)> {
     // the `use` items: which local names mean `access::read` (the module) or one of its items
     let mut modules: BTreeSet<String> = BTreeSet::new();
     let mut items: BTreeMap<String, String> = BTreeMap::new();
-    for at in keyword_at(&code, "use") {
-        let end = (at..code.len()).find(|&k| code[k] == ';').unwrap_or(code.len());
-        let tree: String = code[at + 3..end].iter().collect();
-        let mut leaves = Vec::new();
-        expand_use(&tidy(&tree), "", &mut leaves);
+    for (at, end, leaves) in common::source_scan::use_items(&code) {
         for (path, alias) in leaves {
-            let path = path.trim_start_matches("::").to_owned();
             if path == "crate::access::read" {
                 modules.insert(alias);
             } else if let Some(name) = path.strip_prefix("crate::access::read::") {
@@ -596,63 +593,6 @@ fn skip_path_ws(code: &[char], mut i: usize) -> usize {
         i += 1;
     }
     i
-}
-
-/// Whether the token at `at` is a path segment, a field or a method (`x::name`, `x.name`), not a use
-/// of an imported name.
-fn preceded_by_path(code: &[char], at: usize) -> bool {
-    let mut k = at;
-    while k > 0 && code[k - 1].is_whitespace() {
-        k -= 1;
-    }
-    k > 0 && (code[k - 1] == '.' || (code[k - 1] == ':' && k > 1 && code[k - 2] == ':'))
-}
-
-/// A use tree with whitespace dropped except around `as`.
-fn tidy(tree: &str) -> String {
-    let words: Vec<&str> = tree.split_whitespace().collect();
-    let mut s = words.join(" ");
-    for p in ["::", "{", "}", ","] {
-        s = s.replace(&format!(" {p}"), p).replace(&format!("{p} "), p);
-    }
-    s
-}
-
-/// Every leaf of a use tree as `(full path, local name)`.
-fn expand_use(tree: &str, prefix: &str, out: &mut Vec<(String, String)>) {
-    let tree = tree.trim();
-    if tree.is_empty() {
-        return;
-    }
-    if let Some(open) = tree.find('{') {
-        let head = &tree[..open];
-        let inner = &tree[open + 1..tree.rfind('}').unwrap_or(tree.len())];
-        let mut depth = 0usize;
-        let mut from = 0;
-        for (k, c) in inner.char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                ',' if depth == 0 => {
-                    expand_use(&inner[from..k], &format!("{prefix}{head}"), out);
-                    from = k + 1;
-                }
-                _ => {}
-            }
-        }
-        expand_use(&inner[from..], &format!("{prefix}{head}"), out);
-        return;
-    }
-    let (path, alias) = match tree.split_once(" as ") {
-        Some((p, a)) => (p, Some(a.to_owned())),
-        None => (tree, None),
-    };
-    let mut full = format!("{prefix}{path}");
-    if let Some(stripped) = full.strip_suffix("::self") {
-        full = stripped.to_owned();
-    }
-    let alias = alias.unwrap_or_else(|| full.rsplit("::").next().unwrap_or_default().to_owned());
-    out.push((full, alias));
 }
 
 /// `(start, end, name)` of every `fn` item with a body: from the `fn` keyword (so its signature

@@ -1162,6 +1162,15 @@ judged again.
   id and on every heir, so excluding Wren also refuses an offline send recorded as Wren after
   Wren → Ember. Nothing is rewritten and no privilege is added: the account could write as the
   heir anyway.
+- **One kept set** (D-097, D-098, D-443): whether a reader's front holds a kept chat is core's
+  `kept_open`, which shares `chat_at`'s kept set (listed members read through lineage, then
+  `see`), for every account, with remaps or without; there is no second (SQL) copy. A chat that
+  can keep nothing (`may_keep`) is answered without resolving anyone.
+- **Cost** (SPEC §9, ACCESS §4.3): the server's readers take stages 1–3 from the identity cache
+  (`ChatReader` asks `access::identity::identity`, its chats one space at a time), and
+  `access::identity::lineage` keeps an account's `Lineage` per config revision (every remap op
+  bumps it), so a page, a fan-out or a delivery run reads the remap rows once per revision per
+  thread. An account without remaps pays one indexed lookup to learn that.
 - **The batch** (I3b; `fixtures/remap_batch/`, the words in `docs/REMAP_SHEET.md`): creates,
   archives, handle removals, handle additions, group additions, the `remap.create` naming them all
   in `companion_ids`, then the retractions of switches moved to Trash (not companions). The device

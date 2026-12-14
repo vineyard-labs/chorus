@@ -558,6 +558,72 @@ fn sparse_current_view_50k_first_screen_stays_within_budget() {
     }
 }
 
+/// I3f r2 (finding 6): the sparse first screen for an account with remaps, in a DM chat kept to a
+/// member who has since been replaced. The kept chat (core's `kept_open`), stage 4's `visible` and
+/// the `members` audiences all read through lineage, from the warm identity cache: SPEC §9's
+/// budget still holds, and a further page loads neither the account's `Config` nor its remaps.
+#[test]
+fn sparse_current_view_50k_first_screen_with_remaps_stays_within_budget() {
+    let _alone = TIMING.write().unwrap_or_else(|e| e.into_inner());
+    use chorus_server::access::identity::{lineage_loads_on_this_thread, loads_on_this_thread};
+    use chorus_server::search::{self, MessageQuery};
+    use common::identity::{World, dm};
+    use serde_json::json;
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let wren = w.member(&a, "Wren");
+    let ember = w.member(&a, "Ember");
+    let rose = w.member(&a, "Rose");
+    let (space, _) = dm(&mut w, &a, &b);
+    let chat = w.private_channel(&a, &space, "WrenDM", &[&wren]);
+    let t = w.at();
+    let remap = w.id();
+    w.op(
+        &a,
+        "remap.create",
+        &format!("account:{a}"),
+        &remap,
+        json!({"effective_at": t, "scope": "partial", "entries": [{
+            "id": "e1", "from": [&wren], "to": [&ember], "mode": "replaced",
+            "past": "keep", "counts": "split", "handles": "keep",
+        }]}),
+    );
+    w.legacy_switch(&a, json!([World::entry("front", &ember)]));
+    let device = "phone"; // the World's writing device
+    let to_wren = format!(r#"{{"mode":"members","member_ids":["{wren}"]}}"#);
+    let to_rose = format!(r#"{{"mode":"members","member_ids":["{rose}"]}}"#);
+    w.c.execute_batch("BEGIN").unwrap();
+    for i in 0..50_000 {
+        w.c.execute(
+            "INSERT INTO message(id,channel_id,account_id,device_id,occurred_at,text,visibility) VALUES (?1,?2,?3,?4,?5,'needle',?6)",
+            params![format!("m{i:08}"), chat, a, device, i, if i % 2000 == 0 { &to_wren } else { &to_rose }],
+        )
+        .unwrap();
+    }
+    w.c.execute_batch(
+        "INSERT INTO message_fts(rowid,text,cw) SELECT rowid,text,'' FROM message WHERE text = 'needle'; COMMIT;",
+    )
+    .unwrap();
+    let p = api_data::Principal::owner(&a);
+    let query = MessageQuery { q: "needle".into(), limit: Some(25), ..Default::default() };
+    let (page, elapsed) = fastest_of_three(|| search::messages(&w.c, &p, &query).unwrap());
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 25, "Wren's messages reach Ember, who fronts; Rose's reach nobody here");
+    for (i, item) in items.iter().enumerate() {
+        assert_eq!(item["id"], format!("m{:08}", 48_000 - i * 2000));
+    }
+    eprintln!("50k sparse search with remaps: {elapsed:?}");
+    if !cfg!(debug_assertions) {
+        assert!(elapsed < first_screen_budget(), "shared DB held for {elapsed:?} (budget {:?})", first_screen_budget());
+    }
+    let loads = (loads_on_this_thread(), lineage_loads_on_this_thread());
+    let next = search::messages(&w.c, &p, &MessageQuery { limit: Some(1), ..query }).unwrap();
+    assert_eq!(next["items"][0]["id"], "m00048000");
+    assert_eq!((loads_on_this_thread(), lineage_loads_on_this_thread()), loads, "a warm page loads nothing again");
+}
+
 #[test]
 fn sql_current_selection_agrees_with_guard_for_malformed_audiences_and_cutoffs() {
     let _shared = shared();

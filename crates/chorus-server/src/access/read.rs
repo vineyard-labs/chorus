@@ -777,7 +777,7 @@ impl<'a> CurrentView<'a> {
         // stage 4 (`identity::access::chat`) judges every chat a shortcut cannot answer, as the
         // reference's G7 does for `find` (D-188, D-264; 1a review r3); it only ever narrows what
         // the rules below allow
-        if self.chat_reader.visible(self.conn, id, &hops)? == Some(false) {
+        if self.chat_reader.visible(self.conn, id, &space_id, &hops)? == Some(false) {
             self.channels.insert(id.to_string(), false);
             return Ok(false);
         }
@@ -842,6 +842,7 @@ impl<'a> CurrentView<'a> {
                 // (the one kept-chat predicate, shared with `kept_chat_visible`).
                 hop_ok = self.chat_reader.kept_chat_rule(
                     self.conn,
+                    ch_id,
                     &step.channel.kind,
                     &space_kind,
                     &listed,
@@ -948,6 +949,7 @@ impl<'a> CurrentView<'a> {
                     Some(_) if step.channel.deleted => false,
                     Some(listed) if idx + 1 == hops.len() => self.chat_reader.kept_chat_rule(
                         self.conn,
+                        &step.channel.id,
                         &step.channel.kind,
                         &space_kind,
                         &listed,
