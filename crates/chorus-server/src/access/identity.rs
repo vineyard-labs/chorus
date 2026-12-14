@@ -452,23 +452,31 @@ pub fn default_speaker(
         conn.prepare_cached(PREF_VALUE)?.query_row(params![account, key], |r| r.get(0)).optional()?;
     let val = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
     let word = |k: &str| val.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-    (c.mode, c.member) = match val.get("mode").and_then(Value::as_str) {
-        Some("off") => (Autoproxy::Off, None),
-        Some("latch") => (Autoproxy::Latch, None),
-        Some("member") => (Autoproxy::Member, word("member").or_else(|| word("member_id"))),
+    let lineage = lineage(conn, account)?;
+    let chosen = match val.get("mode").and_then(Value::as_str) {
+        // core picks among the ordered choices, through lineage, before any fallback (D-103)
         Some("members") => {
-            let chosen = val.get("members").or_else(|| val.get("member_ids")).and_then(Value::as_array);
-            let first = chosen
+            let choices: Vec<String> = val
+                .get("members")
+                .or_else(|| val.get("member_ids"))
+                .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(Value::as_str)
-                .find(|id| c.members.iter().any(|m| m == id))
-                .map(str::to_string);
-            (Autoproxy::Member, first)
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            c.mode = Autoproxy::Member;
+            chorus_core::speaker::default_speaker_from_choices(&c, &choices, lineage.as_ref(), at)
         }
-        _ => (Autoproxy::Front, None),
+        mode => {
+            (c.mode, c.member) = match mode {
+                Some("off") => (Autoproxy::Off, None),
+                Some("latch") => (Autoproxy::Latch, None),
+                Some("member") => (Autoproxy::Member, word("member").or_else(|| word("member_id"))),
+                _ => (Autoproxy::Front, None),
+            };
+            chorus_core::speaker::default_speaker_with_lineage(&c, lineage.as_ref(), at)
+        }
     };
-    let chosen = chorus_core::speaker::default_speaker_with_lineage(&c, lineage(conn, account)?.as_ref(), at);
     Ok((c.mode != Autoproxy::Off || !chosen.is_empty()).then_some(chosen))
 }
 

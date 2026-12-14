@@ -605,6 +605,30 @@ fn sticky_speakers_inherit_through_lineage_in_messages_send() {
     w.say(&a, &home, &ch8, &[&wren], "before");
     w.pref(&a, &format!("autoproxy:{ch8}"), json!({"mode": "latch"}));
     assert_eq!(send_default(&mut w, &ch8), vec![ember], "latch through lineage");
+    // I3f r3 (Astra r2 2): an ended first choice (its member row still live) gives way to the next
+    // choice with a live heir; the front speaks only once every choice is exhausted (D-103)
+    let ch9 = w.channel(&a, &home, "text", "c9", json!({}));
+    w.pref(&a, &format!("autoproxy:{ch9}"), json!({"mode": "members", "members": [&gone, &kai]}));
+    assert_eq!(send_default(&mut w, &ch9), vec![kai.clone()], "members mode: the next choice, not the front");
+    let ch10 = w.channel(&a, &home, "text", "c10", json!({}));
+    w.pref(&a, &format!("autoproxy:{ch10}"), json!({"mode": "members", "members": [&gone]}));
+    assert_eq!(send_default(&mut w, &ch10), vec![other.clone()], "every choice exhausted: the front");
+    // a swapped choice is read through lineage once: SwapA's choice speaks as SwapB
+    let (swap_a, swap_b) = (w.member(&a, "SwapA"), w.member(&a, "SwapB"));
+    let t = w.at();
+    create_remap(
+        &mut w,
+        &a,
+        t,
+        None,
+        json!([
+            remap_entry("sa", &[&swap_a], &[&swap_b], "replaced"),
+            remap_entry("sb", &[&swap_b], &[&swap_a], "replaced"),
+        ]),
+    );
+    let ch11 = w.channel(&a, &home, "text", "c11", json!({}));
+    w.pref(&a, &format!("autoproxy:{ch11}"), json!({"mode": "members", "members": [&swap_a, &kai]}));
+    assert_eq!(send_default(&mut w, &ch11), vec![swap_b], "a swapped choice is mapped once");
 }
 
 /// I3f r2 (Fox H1, Astra 2): a recorded speaker is read through lineage (`Current` at the write's
