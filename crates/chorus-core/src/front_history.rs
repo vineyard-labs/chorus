@@ -5,6 +5,8 @@
 //! a manual override. This fold retains both orders and never mutates the source operations.
 //! Effective/inherited history is a separate projection; these intervals describe OWN presence.
 
+use std::borrow::Cow;
+
 use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -955,6 +957,42 @@ pub(crate) struct OwnStep<'a> {
     pub retracted: bool,
 }
 
+/// Of two corrections of one write on one front (amendments, or retract/unretract), whether `new`
+/// is the one that counts: the later in canonical (HLC, id) order, as [`own_steps`] reads them.
+/// Shared with the held ledger's reading of a switch (`identity::held`, Astra r2 H3).
+pub(crate) fn supersedes(new: (Hlc, &str), old: (Hlc, &str)) -> bool {
+    new > old
+}
+
+/// What an amendment makes of a presence write: the time it counts at, and for a switch its
+/// entries and note. The one rule, for this fold and the held ledger (`identity::held`).
+pub(crate) fn amended<'a>(change: &'a Change, occurred_at: i64, amend: Option<&Change>) -> (Cow<'a, Change>, i64) {
+    let Some(Change::Amend { occurred_at: at, entries, note, .. }) = amend else {
+        return (Cow::Borrowed(change), occurred_at);
+    };
+    let at = at.unwrap_or(occurred_at);
+    if !matches!(change, Change::Switch { .. }) {
+        return (Cow::Borrowed(change), at);
+    }
+    let mut next = change.clone();
+    if let Change::Switch { entries: es, note: n, .. } = &mut next {
+        if let Some(entries) = entries {
+            *es = entries.clone();
+        }
+        if let Some(note) = note {
+            *n = note.clone();
+        }
+    }
+    (Cow::Owned(next), at)
+}
+
+fn amend_of(amend: Option<&Action>) -> Option<&Change> {
+    match amend {
+        Some(Action::Change(c)) => Some(c),
+        _ => None,
+    }
+}
+
 /// Run one front's presence writes in human time, giving `visit` each one with the front's own
 /// entries after it; the answer is the entries after the last. The one place amendments,
 /// retractions and their order are applied.
@@ -981,32 +1019,14 @@ pub(crate) fn own_steps(events: &[&Event], visit: &mut dyn FnMut(&OwnStep, &[Pre
                 return None;
             }
             let amend = amendments.get(e.id.as_str()).map(|e| &e.action);
-            let at = match amend {
-                Some(Action::Change(Change::Amend { occurred_at: Some(at), .. })) => *at,
-                _ => e.occurred_at,
-            };
+            let (change, at) = amended(change, e.occurred_at, amend_of(amend));
             Some((*e, change, amend, at))
         })
         .collect();
     crate::sort::by(&mut items, |a, b| (a.3, a.0.hlc, &a.0.id).cmp(&(b.3, b.0.hlc, &b.0.id)));
     let mut current = Vec::new();
     for (event, change, amend, at) in items {
-        let mut amended_change = None;
-        if let Some(Action::Change(Change::Amend { entries, note, .. })) = amend
-            && matches!(change, Change::Switch { .. })
-        {
-            let mut next = change.clone();
-            if let Change::Switch { entries: es, note: n, .. } = &mut next {
-                if let Some(entries) = entries {
-                    *es = entries.clone();
-                }
-                if let Some(note) = note {
-                    *n = note.clone();
-                }
-            }
-            amended_change = Some(next);
-        }
-        let change = amended_change.as_ref().unwrap_or(change);
+        let change = &*change;
         let retracted = retracted.get(event.id.as_str()).copied().unwrap_or(false);
         if !retracted {
             apply_change(&mut current, event, change);

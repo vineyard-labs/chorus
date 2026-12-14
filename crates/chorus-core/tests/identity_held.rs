@@ -331,6 +331,10 @@ fn review(n: u64, seq: i64, item: &str, resolution: &str) -> Op {
     acked(n, seq, "pc", "front.review_resolve", 2, None, json!({"review_id": item, "resolution": resolution}))
 }
 
+fn front_control(n: u64, seq: i64, payload: Value) -> Op {
+    acked(n, seq, "pc", "front.change", 1, Some(ACCT), payload)
+}
+
 /// Astra r2 L7, Hydrogen r2 L4: an op at a version this core does not know stays opaque to the
 /// ledger, whatever its payload looks like.
 #[test]
@@ -491,4 +495,60 @@ fn a_replacement_set_enters_history_only_complete() {
     assert!(resolve(&lineage, None).is_err(), "replaced without by");
     assert!(resolve(&format!("held:{}", x.id), Some(json!([]))).is_err(), "an empty by on a whole op");
     assert!(resolve(&lineage, Some(json!([]))).is_ok(), "an ended lineage entry dropped");
+}
+
+/// Astra r2 H2 (§4.10, D-186): "apply up to the remap" retracts the later switches; restoring one
+/// (unretract) after the split applies re-judges it under the lineage it now reads through, so an
+/// ambiguous switch is held for placement, never silently restored under its old id. Both orders.
+#[test]
+fn an_unretracted_switch_is_rejudged_for_lineage() {
+    let x = switch_to(2, 2, "pc", &["kit"], 2000);
+    let late = split_kit(3, 3, "phone", 1);
+    let item = format!("held:{}", late.id);
+    let retract = |n, seq| front_control(n, seq, json!({"action": "retract", "target_op_id": x.id}));
+    let unretract = |n, seq| front_control(n, seq, json!({"action": "unretract", "target_op_id": x.id}));
+    let retract_first =
+        vec![holds(1, 1), x.clone(), late.clone(), retract(4, 4), review(5, 5, &item, "apply"), unretract(6, 6)];
+    let apply_first =
+        vec![holds(1, 1), x.clone(), late.clone(), review(4, 4, &item, "apply"), retract(5, 5), unretract(6, 6)];
+    for (name, ops) in [("retract, apply, unretract", retract_first), ("apply, retract, unretract", apply_first)] {
+        let ledger = held::fold(ACCT, &ops, &held::Evidence::default());
+        let lineage: Vec<&str> =
+            ledger.items.iter().filter(|i| i.reason == held::Reason::Lineage).map(|i| i.op_id.as_str()).collect();
+        assert_eq!(lineage, [x.id.as_str()], "{name}");
+        assert_eq!(ledger.outcomes[&x.id], held::Outcome::Waiting, "{name}");
+        assert!(ledger.mask.out.contains(&x.id), "{name}");
+        assert!(!ledger.never_applied.contains(&x.id), "{name}: it was applied history");
+    }
+}
+
+/// Astra r2 H3: the ledger reads a switch as the history fold does, amendments included. A PC switch
+/// amended from moss to kit names kit, so a phone's offline split of kit that had not seen it is
+/// late; amended from kit to moss it does not. An amendment after a split applies re-judges the
+/// switch's lineage.
+#[test]
+fn an_amended_switch_is_read_with_its_amendment() {
+    let amend = |n, seq, target: &str, member: &str| {
+        front_control(n, seq, json!({"action": "amend", "target_op_id": target, "entries": [entry(member)]}))
+    };
+    // moss → kit: the late split now clashes
+    let x = switch_to(2, 2, "pc", &["moss"], 2000);
+    let late = split_kit(4, 4, "phone", 1);
+    let ops = vec![holds(1, 1), x.clone(), amend(3, 3, &x.id, "kit"), late.clone()];
+    let ledger = held::fold(ACCT, &ops, &held::Evidence::default());
+    let items: Vec<(&str, held::Reason)> = ledger.items.iter().map(|i| (i.op_id.as_str(), i.reason)).collect();
+    assert_eq!(items, [(late.id.as_str(), held::Reason::Late)], "moss → kit");
+    // kit → moss: it no longer does
+    let x = switch_to(2, 2, "pc", &["kit"], 2000);
+    let ops = vec![holds(1, 1), x.clone(), amend(3, 3, &x.id, "moss"), split_kit(4, 4, "phone", 1)];
+    assert!(held::fold(ACCT, &ops, &held::Evidence::default()).items.is_empty(), "kit → moss");
+    // amended to kit after the split applies: held lineage, decided by the amendment
+    let x = switch_to(3, 3, "pc", &["moss"], 2000);
+    let fix = amend(4, 4, &x.id, "kit");
+    let ops = vec![holds(1, 1), split_kit(2, 2, "pc", 1), x.clone(), fix.clone()];
+    let ledger = held::fold(ACCT, &ops, &held::Evidence::default());
+    let items: Vec<(&str, held::Reason, &str)> =
+        ledger.items.iter().map(|i| (i.op_id.as_str(), i.reason, i.decided_by.as_str())).collect();
+    assert_eq!(items, [(x.id.as_str(), held::Reason::Lineage, fix.id.as_str())]);
+    assert!(ledger.mask.out.contains(&x.id));
 }

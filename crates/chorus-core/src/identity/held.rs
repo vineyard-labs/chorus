@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::lineage::{self, Lineage, Reading, Remap};
 use crate::front::SubjectType;
-use crate::front_history::{Action, Change, Event, Mask};
+use crate::front_history::{self, Action, Change, Event, Mask};
 use crate::hlc::Hlc;
 use crate::op::Op;
 
@@ -335,11 +335,20 @@ struct Front {
     seq: Option<i64>,
     device: String,
     front: String,
-    /// The member ids it names (entries, entry, or the subject of remove/update).
-    members: Vec<String>,
+    /// The write as recorded; [`State::read`] applies its winning amendment.
+    change: Change,
     at: i64,
     /// A replacement's `replaces` (§8.5); empty for every ordinary op.
     replaces: Vec<String>,
+}
+
+/// The correction of a write that counts (an amendment, or retract/unretract), on the write's own
+/// front, chosen as the history fold chooses it ([`front_history::supersedes`]).
+struct Correction<T> {
+    hlc: Hlc,
+    op_id: String,
+    front: String,
+    value: T,
 }
 
 struct RemapOp {
@@ -371,8 +380,8 @@ struct State<'a> {
     remaps: Vec<RemapOp>,
     remap_at: BTreeMap<String, usize>,
     reversed: BTreeMap<String, (Hlc, String, bool)>,
-    retracted: BTreeMap<String, (Hlc, String, bool)>,
-    amended: BTreeMap<String, (Hlc, String, Option<i64>)>,
+    retracted: BTreeMap<String, Correction<bool>>,
+    amended: BTreeMap<String, Correction<Change>>,
     regs: BTreeMap<String, Reg>,
     items: BTreeMap<String, HeldItem>,
     by_op: BTreeMap<String, Vec<String>>,
@@ -445,7 +454,7 @@ impl State<'_> {
     }
 
     fn front_participates(&self, f: &Front) -> bool {
-        if self.retracted.get(&f.id).is_some_and(|r| r.2) {
+        if self.retracted.get(&f.id).is_some_and(|r| r.front == f.front && r.value) {
             return false;
         }
         if !f.replaces.is_empty() {
@@ -480,8 +489,21 @@ impl State<'_> {
         }
     }
 
-    fn at(&self, f: &Front) -> i64 {
-        self.amended.get(&f.id).and_then(|a| a.2).unwrap_or(f.at)
+    /// A write as the history fold reads it: the member ids it names after its winning amendment
+    /// on its own front (Astra r2 H3), and the time it counts at.
+    fn read(&self, f: &Front) -> (Vec<String>, i64) {
+        let amend = self.amended.get(&f.id).filter(|a| a.front == f.front).map(|a| &a.value);
+        let (change, at) = front_history::amended(&f.change, f.at, amend);
+        (members(&change), at)
+    }
+
+    /// The members `f` names that have no single heir under `prefix` at its time (§4.10).
+    fn ambiguous(&self, f: &Front, prefix: &Lineage) -> Vec<String> {
+        if prefix.remaps.is_empty() {
+            return Vec::new();
+        }
+        let (members, at) = self.read(f);
+        sorted_unique(members.iter().filter(|x| lineage::resolve(prefix, x, at, at, Reading::Current).ids.len() != 1))
     }
 
     /// Before the turn-on, or at or before `T_held`, nothing is judged (§8.2, §4.11); an op without
@@ -611,8 +633,8 @@ impl State<'_> {
             if s >= seq || self.before_turn_on(&f.id, f.seq) || !f.replaces.is_empty() || !self.front_participates(f) {
                 continue;
             }
-            let at = self.at(f);
-            let detail: Vec<String> = sorted_unique(f.members.iter().filter(|x| {
+            let (members, at) = self.read(f);
+            let detail: Vec<String> = sorted_unique(members.iter().filter(|x| {
                 let now = lineage::resolve(&with, x, at, at, Reading::Current).ids;
                 now.len() != 1 && now != lineage::resolve(&without, x, at, at, Reading::Current).ids
             }));
@@ -624,6 +646,30 @@ impl State<'_> {
         for (id, kind, front, detail) in found {
             self.add_item(&id, &kind, Some(front), Part::Lineage, detail, decider);
         }
+    }
+
+    /// §4.10 on a correction (Astra r2 H2, H3): an unretract puts a switch back, an amendment
+    /// changes whom it names or when. Either re-judges it under the lineage it now reads through, so
+    /// an ambiguous switch is held for placement, never silently restored under its old id. A
+    /// switch at or before `T_held` keeps its recorded reading (§8.2); a pinned correction's items
+    /// are in the evidence.
+    fn recheck(&mut self, target: &str, front: &str, decider: &str, seq: Option<i64>) {
+        let fresh = !self.pinned(decider);
+        self.consider(decider, seq);
+        if !fresh || !self.judges(seq) {
+            return;
+        }
+        let Some(f) = self.fronts.iter().find(|f| f.id == target && f.front == front) else { return };
+        if !f.replaces.is_empty() || self.before_turn_on(&f.id, f.seq) || !self.front_participates(f) {
+            return;
+        }
+        let detail = self.ambiguous(f, &self.lineage(None));
+        if detail.is_empty() {
+            return;
+        }
+        let (id, kind, front) = (f.id.clone(), f.kind.clone(), f.front.clone());
+        self.add_item(&id, &kind, Some(front), Part::Lineage, detail, decider);
+        self.settle(&id, decider, seq);
     }
 }
 
@@ -768,11 +814,11 @@ fn remap_create(st: &mut State, o: &Op) {
             if !unseen(f.seq, &f.device) || !st.front_participates(f) {
                 continue;
             }
-            let at = st.at(f);
+            let (members, at) = st.read(f);
             if at < r.remap.effective_at || r.remap.until_at.is_some_and(|u| at >= u) {
                 continue;
             }
-            let named = f.members.iter().any(|x| {
+            let named = members.iter().any(|x| {
                 from.contains(x)
                     || lineage::resolve(&prefix, x, at, at, Reading::Current).ids.iter().any(|h| from.contains(h))
             });
@@ -802,14 +848,25 @@ fn front_op(st: &mut State, o: &Op) {
     match change {
         Change::Retract { target_op_id } | Change::Unretract { target_op_id } => {
             let value = matches!(change, Change::Retract { .. });
-            if wins((e.hlc, &e.id), st.retracted.get(target_op_id).map(|r| (r.0, r.1.as_str()))) {
-                st.retracted.insert(target_op_id.clone(), (e.hlc, e.id.clone(), value));
+            let old = st.retracted.get(target_op_id);
+            if old.is_none_or(|r| front_history::supersedes((e.hlc, &e.id), (r.hlc, &r.op_id))) {
+                let c = Correction { hlc: e.hlc, op_id: e.id.clone(), front: e.front_id.clone(), value };
+                st.retracted.insert(target_op_id.clone(), c);
+            }
+            if value {
+                st.consider(&e.id, o.seq);
+            } else {
+                st.recheck(target_op_id, &e.front_id, &e.id, o.seq);
             }
         }
-        Change::Amend { target_op_id, occurred_at, .. } => {
-            if wins((e.hlc, &e.id), st.amended.get(target_op_id).map(|r| (r.0, r.1.as_str()))) {
-                st.amended.insert(target_op_id.clone(), (e.hlc, e.id.clone(), *occurred_at));
+        Change::Amend { target_op_id, .. } => {
+            let old = st.amended.get(target_op_id);
+            if old.is_none_or(|r| front_history::supersedes((e.hlc, &e.id), (r.hlc, &r.op_id))) {
+                let c =
+                    Correction { hlc: e.hlc, op_id: e.id.clone(), front: e.front_id.clone(), value: change.clone() };
+                st.amended.insert(target_op_id.clone(), c);
             }
+            st.recheck(target_op_id, &e.front_id, &e.id, o.seq);
         }
         c if c.is_presence() => presence(st, o, &e, c),
         _ => {}
@@ -823,22 +880,14 @@ fn presence(st: &mut State, o: &Op, e: &Event, change: &Change) {
         seq: o.seq,
         device: e.device_id.clone(),
         front: e.front_id.clone(),
-        members: members(change),
+        change: change.clone(),
         at: e.occurred_at,
         replaces: e.replaces.clone(),
     };
     // §4.10: a front op naming a member with no single heir at its time is held `lineage`.
     // A replacement has no item of its own (§8.7): it is placed by its resolution.
     if f.replaces.is_empty() && !st.pinned(&f.id) && st.judges(f.seq) {
-        let prefix = st.lineage(None);
-        let at = st.at(&f);
-        let detail = if prefix.remaps.is_empty() {
-            Vec::new()
-        } else {
-            sorted_unique(
-                f.members.iter().filter(|x| lineage::resolve(&prefix, x, at, at, Reading::Current).ids.len() != 1),
-            )
-        };
+        let detail = st.ambiguous(&f, &st.lineage(None));
         if !detail.is_empty() {
             st.add_item(&f.id, &f.kind, Some(f.front.clone()), Part::Lineage, detail, &f.id);
         }
