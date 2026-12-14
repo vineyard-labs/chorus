@@ -174,5 +174,25 @@ class SubsystemsTest {
         assertEquals(listOf(LineageFixture.ember, LineageFixture.kai), Subsystems.including(m, listOf(LineageFixture.wren)))
         assertEquals(listOf(LineageFixture.kai), Subsystems.including(m, listOf(LineageFixture.moss)))
         assertEquals(emptyList<String>(), Subsystems.including(m, listOf(LineageFixture.ash)))
+
+        // Astra M2: archived ancestor inside subsystem keeps active heir; before effective / on reversal hides archived input
+        val archivedMembers = base.members.map { if (it.id == LineageFixture.moss) it.copy(archived = true) else it }
+        val archivedM = Model(
+            archivedMembers, m.groups, m.membership, m.current, m.since, m.switches,
+            accountPrefs = m.accountPrefs,
+            lineage = m.lineage,
+        )
+        assertEquals(listOf(LineageFixture.ember, LineageFixture.kai), Subsystems.including(archivedM, listOf(LineageFixture.wren)))
+        val beforeRemap = LineageFixture.model(LineageFixture.Remap(
+            LineageFixture.Change(listOf(LineageFixture.wren), listOf(LineageFixture.ember), "replaced"),
+            LineageFixture.Change(listOf(LineageFixture.moss), listOf(LineageFixture.kai), "replaced"),
+            at = 999L,
+        ), now = 100L)
+        val reversedArchived = Model(
+            archivedMembers, m.groups, m.membership, m.current, m.since, m.switches,
+            accountPrefs = m.accountPrefs,
+            lineage = beforeRemap.lineage,
+        )
+        assertEquals(listOf(LineageFixture.wren), Subsystems.including(reversedArchived, listOf(LineageFixture.wren)))
     }
 }

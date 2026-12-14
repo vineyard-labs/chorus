@@ -37,14 +37,18 @@ object ChatOrganize {
         val mine = own?.let { ChatManage.sides(channel, space, it)?.mine }
         if (!mine.isNullOrEmpty()) {
             val live = inside(mine)
-            return live.isNotEmpty() && here(front, live, lineage)
+            return live.isNotEmpty() && here(front, live.toSet(), lineage)
         }
-        if (isPrivate(channel, space) && channel.memberIds.isNotEmpty() && inside(channel.memberIds).isEmpty()) return false
-        if (!hidePrivate || !isPrivate(channel, space)) return true
+        val priv = isPrivate(channel, space)
+        if (!priv) return true
+        if (!hidePrivate) {
+            return lineage == null || channel.memberIds.isEmpty() || inside(channel.memberIds).isNotEmpty()
+        }
         val members = inside(channel.memberIds)
-        val viewers = viewingAs?.let { lineage?.current(it) ?: listOf(it) }.orEmpty()
-        if (viewers.any { it in members }) return true
-        return here(front, members, lineage)
+        if (channel.memberIds.isNotEmpty() && members.isEmpty()) return false
+        // Selected Read as identity is already a live member id (core identity/access.rs:563 compares directly).
+        if (viewingAs != null && viewingAs in members) return true
+        return here(front, members.toSet(), lineage)
     }
 
     /**
@@ -113,9 +117,17 @@ object ChatOrganize {
         return channel.kind == "thread" || channel.memberIds.isNotEmpty()
     }
 
-    private fun here(front: List<Entry>, members: List<String>, lineage: Lineage? = null) =
-        front.any { it.subjectType == "member" && (it.level == "front" || it.level == "cocon") &&
-            (lineage?.current(it.subjectId) ?: listOf(it.subjectId)).any { id -> id in members } }
+    private fun here(front: List<Entry>, target: Set<String>, lineage: Lineage? = null): Boolean {
+        for (e in front) {
+            if (e.subjectType != "member" || (e.level != "front" && e.level != "cocon")) continue
+            if (lineage == null) {
+                if (e.subjectId in target) return true
+            } else {
+                if (lineage.current(e.subjectId).any { it in target }) return true
+            }
+        }
+        return false
+    }
 
     /** Still archived: nothing newer than when it was archived (a new message brings it back). */
     fun archived(archivedAt: Long?, latestAt: Long?): Boolean = archivedAt != null && (latestAt ?: 0L) <= archivedAt

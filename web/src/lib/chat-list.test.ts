@@ -225,5 +225,27 @@ describe('spaces as one entry, like Telegram forums (owner, 2026-11-06)', () => 
     expect(privateVisible({ kind: 'member_dm', member_ids: ['swA'] }, dmSpace, f('swB'), null, true, own, f('swB'), inside, lineage)).toBe(false);
     expect(privateVisible({ kind: 'member_dm', member_ids: ['swB'] }, dmSpace, f('swB'), null, true, own, f('swB'), inside, lineage)).toBe(true);
     expect(privateVisible({ kind: 'member_dm', member_ids: ['swB'] }, dmSpace, f('swA'), null, true, own, f('swA'), inside, lineage)).toBe(false);
+
+    // Astra H1: Read as compares selected live ID directly without mapping twice on swapped internal chats
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['swA'] }, homeSpace, f('ember'), 'swB', true, own, f('ember'), inside, lineage)).toBe(true);
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['swA'] }, homeSpace, f('ember'), 'swA', true, own, f('ember'), inside, lineage)).toBe(false);
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['swB'] }, homeSpace, f('ember'), 'swA', true, own, f('ember'), inside, lineage)).toBe(true);
+    expect(privateVisible({ kind: 'member_dm', member_ids: ['swB'] }, homeSpace, f('ember'), 'swB', true, own, f('ember'), inside, lineage)).toBe(false);
+  });
+
+  it('skips subsystem expansion without remaps when hidePrivate is off and expands at most once per row otherwise', () => {
+    const home = { kind: 'internal' };
+    const ch = { kind: 'member_dm', member_ids: ['kai'] };
+    const front = [{ subject_type: 'member', subject_id: 'moss', level: 'front', is_primary: true }];
+    let calls = 0;
+    const counted = (ids: string[]) => { calls++; return ids; };
+    const rows = Array.from({ length: 100 }, () => ch);
+
+    for (const r of rows) privateVisible(r, home, front, null, false, undefined, front, counted, null);
+    expect(calls).toBe(0);
+
+    calls = 0;
+    for (const r of rows) privateVisible(r, home, front, null, true, undefined, front, counted, null);
+    expect(calls).toBe(100);
   });
 });

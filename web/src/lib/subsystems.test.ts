@@ -163,4 +163,18 @@ it('chatMembers resolves Current lineage through containers and subsystem parts'
   expect(inChat(['garden'])).toEqual(['grove', 'fern']);
   expect(inChat(['moss'])).toEqual(['fern']);
   expect(inChat(['gone'])).toEqual([]);
+
+  // Astra M2: archived ancestor inside a subsystem keeps its active heir (and reversal restores/hides archived)
+  const archivedProj = {
+    ...subProj,
+    rows: {
+      ...subProj.rows,
+      member: {
+        ...subProj.rows.member,
+        moss: row({ id: 'moss', account_id: 'acct', deleted_at: null, archived_at: 50 }),
+      },
+    },
+  } as unknown as Projection;
+  expect(chatMembers(archivedProj, 'acct', new Lineage(archivedProj, 'acct', 150))(['garden'])).toEqual(['grove', 'fern']);
+  expect(chatMembers(archivedProj, 'acct', new Lineage(archivedProj, 'acct', 50))(['garden'])).toEqual(['garden']);
 });

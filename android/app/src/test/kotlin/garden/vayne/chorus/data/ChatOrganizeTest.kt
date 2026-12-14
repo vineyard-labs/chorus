@@ -139,5 +139,34 @@ class ChatOrganizeTest {
         assertFalse(ChatOrganize.shown(modelWith(LineageFixture.ember, hidePrivate = false), viewingAs = LineageFixture.ash)(internalAsh.id))
         assertTrue(ChatOrganize.shown(modelWith(LineageFixture.kit))(swapKit.id))
         assertFalse(ChatOrganize.shown(modelWith(LineageFixture.moss))(swapKit.id))
+
+        // Astra H1: Read as compares selected live ID directly without mapping twice on swapped internal chats
+        val intKit = channel("intKit", "member_dm", listOf(LineageFixture.kit), "home")
+        val intMoss = channel("intMoss", "member_dm", listOf(LineageFixture.moss), "home")
+        val swapModel = Model(
+            m.members, m.groups, m.membership, front(LineageFixture.ember), m.since, m.switches,
+            spaces = listOf(home, dmSpace),
+            channels = listOf(intKit, intMoss),
+            accountPrefs = AccountPrefs(hidePrivate = true),
+            lineage = m.lineage,
+        )
+        assertTrue(ChatOrganize.shown(swapModel, viewingAs = LineageFixture.moss)(intKit.id))
+        assertFalse(ChatOrganize.shown(swapModel, viewingAs = LineageFixture.kit)(intKit.id))
+        assertTrue(ChatOrganize.shown(swapModel, viewingAs = LineageFixture.kit)(intMoss.id))
+        assertFalse(ChatOrganize.shown(swapModel, viewingAs = LineageFixture.moss)(intMoss.id))
+    }
+
+    @Test fun privateVisibleSkipsExpansionWhenHidePrivateOffWithoutLineageAndExpandsOncePerRowOtherwise() {
+        val ch = channel("c1", "member_dm", listOf("kai"), "home")
+        var calls = 0
+        val counted: (List<String>) -> List<String> = { ids -> calls++; ids }
+        val rows = List(100) { ch }
+
+        for (r in rows) ChatOrganize.privateVisible(r, home, front("moss"), null, false, inside = counted, lineage = null)
+        assertEquals(0, calls)
+
+        calls = 0
+        for (r in rows) ChatOrganize.privateVisible(r, home, front("moss"), null, true, inside = counted, lineage = null)
+        assertEquals(100, calls)
     }
 }

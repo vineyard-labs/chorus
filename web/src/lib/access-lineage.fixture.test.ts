@@ -2,7 +2,10 @@ import { readFileSync } from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { loadCore } from './core';
 import { privateVisible } from './chat-list';
-import { closedFor, Lineage } from './lineage';
+import { privateSides } from './chat-manage';
+import { members as liveMembers } from './data';
+import { closedFor, Lineage, resolveMemberPool } from './lineage';
+import { roomSpeakers } from './room-speakers';
 import { chatMembers } from './subsystems';
 import type { Projection } from './sync/client';
 
@@ -89,6 +92,19 @@ describe('identity/access/lineage.json conformance on web', () => {
       const own = new Set(Object.keys(c.config.members));
       const hidePrivate = c.config.prefs?.hide_private ?? true;
       const inside = chatMembers(p, accountId, lineage);
+      const liveTargets = new Set(lineage.currentIds(liveMembers(p).map((m) => m.id)));
+      const liveSenders = (ch: { id: string; kind: string; space_id: string; member_ids: string[] }) => {
+        const space = { id: ch.space_id, kind: ch.space_id, name: ch.space_id };
+        const sides = privateSides(ch as never, space as never, (id) => own.has(id));
+        const closedIds = sides?.mine.length ? sides.mine : space.kind === 'internal' && ch.member_ids.length ? ch.member_ids : [];
+        const closed = Boolean(closedFor(lineage, closedIds));
+        if (closed) return { closed, senders: [] as string[] };
+        const allowed = sides?.mine.length ? inside(sides.mine) : null;
+        const senders = liveMembers(p)
+          .filter((m) => !m.archived && !m.deleted && (allowed ? allowed.includes(m.id) : liveTargets.has(m.id)))
+          .map((m) => m.id);
+        return { closed, senders };
+      };
 
       for (const q of c.expect.queries) {
         if (q.call === 'chat') {
@@ -98,12 +114,30 @@ describe('identity/access/lineage.json conformance on web', () => {
           const visible = privateVisible(channel, space, front, q.reader ?? null, hidePrivate, (id) => own.has(id), front, inside, lineage);
           expect(visible, `${c.name} / ${q.channel} visible`).toBe(q.expect.visible);
           expect(new Set(inside(ch.listed)), `${c.name} / ${q.channel} kept`).toEqual(new Set(q.expect.kept));
-          expect(Boolean(closedFor(lineage, ch.listed)), `${c.name} / ${q.channel} closed_for_us`).toBe(q.expect.closed_for_us);
+          const { closed, senders } = liveSenders(channel);
+          expect(closed, `${c.name} / ${q.channel} closed_for_us`).toBe(q.expect.closed_for_us);
+          if (ch.space === 'dm' || closed) {
+            expect(new Set(senders), `${c.name} / ${q.channel} speakers`).toEqual(new Set(q.expect.speakers));
+          }
+          const resolvedFront = resolveMemberPool(lineage, front.map((e) => ({ member_id: e.subject_id, is_primary: e.is_primary, level: e.level })));
+          const chipIds = roomSpeakers({ mode: 'front', members: [] }, {
+            fronting: front.map((e) => ({ member_id: e.subject_id, is_primary: e.is_primary, level: e.level })),
+            lastAuthors: [],
+            writable: (id) => senders.includes(id),
+            resolve: (id) => lineage.current(id),
+          });
+          for (const id of chipIds) expect(senders).toContain(id);
+          if (closed) expect(chipIds).toEqual([]);
+          else if (ch.space === 'dm' && resolvedFront.some((f) => senders.includes(f.member_id))) {
+            expect(chipIds.length).toBeGreaterThan(0);
+          }
         } else if (q.call === 'may_speak') {
-          if (q.channel === 'shared_ex') continue; // chat_exclude stays server-side for step 1
+          // Deferred step 1 scope: chat_exclude (`shared_ex`) is server-side until I3g/step 2.
+          if (q.channel === 'shared_ex') continue;
           const ch = c.chats[q.channel];
-          const allowed = inside(ch.listed);
-          expect(allowed.includes(q.member), `${c.name} / ${q.channel} may_speak(${q.member})`).toBe(q.expect);
+          const channel = { id: ch.id, kind: ch.kind, space_id: ch.space, member_ids: ch.listed };
+          const { senders } = liveSenders(channel);
+          expect(senders.includes(q.member), `${c.name} / ${q.channel} may_speak(${q.member})`).toBe(q.expect);
         } else if (q.call === 'audience') {
           expect(lineage.currentIds(q.listed), `${c.name} / audience`).toEqual(q.expect.only);
         }

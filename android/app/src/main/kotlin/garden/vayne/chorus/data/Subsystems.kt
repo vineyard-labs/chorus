@@ -68,7 +68,8 @@ object Subsystems {
         val byContainer = HashMap<String, MutableList<String>>()
         for ((container, groupId) in model.accountPrefs.memberSubsystems) {
             if (groupId !in subsystems) continue
-            val liveParts = parts(model, container).map { it.id }.flatMap { lineage.current(it) }.filter { it in activeIds }
+            val rawParts = model.membership[groupId].orEmpty().filter { it != container }
+            val liveParts = lineage.currentIds(rawParts).filter { it in activeIds }
             for (c in lineage.current(container)) {
                 if (c !in activeIds) continue
                 val bag = byContainer.getOrPut(c) { ArrayList() }

@@ -41,7 +41,7 @@ export function subsystemParts(p: Projection, accountId: string, lineage: Lineag
   const byContainer = new Map<string, Set<string>>();
   for (const [container, g] of links) {
     if (!subsystems.has(g)) continue;
-    const rawParts = [...(inGroup.get(g) ?? [])].filter((id) => id !== container && active.has(id));
+    const rawParts = [...(inGroup.get(g) ?? [])].filter((id) => id !== container);
     const liveParts = lineage.currentIds(rawParts).filter((id) => active.has(id));
     for (const c of lineage.current(container)) {
       if (!active.has(c)) continue;

@@ -134,6 +134,17 @@ class AccessLineageFixtureTest {
             val model = Model.parse(buildProjection(c), acct, now = c.getLong("at"))
             val chats = c.getJSONObject("chats")
             val queries = c.getJSONObject("expect").getJSONArray("queries")
+            val byChannel = model.channels.associateBy { it.id }
+            fun writableSenders(cid: String): Pair<Boolean, Set<String>> {
+                val channel = byChannel.getValue(cid)
+                val closed = ChatManage.closedUi(channel, model, model.knownMemberIds) != null
+                if (closed) return true to emptySet()
+                val sides = ChatManage.inheritedSides(channel, model, model.knownMemberIds)
+                val writable = ChatCompose.members(model, acct)
+                    .filter { sides?.mine.isNullOrEmpty() || it.id in sides!!.mine }
+                    .mapTo(LinkedHashSet()) { it.id }
+                return false to writable
+            }
             for (qi in 0 until queries.length()) {
                 val q = queries.getJSONObject(qi)
                 when (q.getString("call")) {
@@ -146,14 +157,22 @@ class AccessLineageFixtureTest {
                         assertEquals("$name / $cid visible", exp.getBoolean("visible"), shown(cid))
                         assertEquals("$name / $cid kept", strings(exp.getJSONArray("kept")).toSet(),
                             Subsystems.including(model, strings(ch.getJSONArray("listed"))).toSet())
+                        val (closed, senders) = writableSenders(cid)
+                        assertEquals("$name / $cid closed_for_us", exp.getBoolean("closed_for_us"), closed)
+                        if (ch.getString("space") == "dm" || closed) {
+                            assertEquals("$name / $cid speakers", strings(exp.getJSONArray("speakers")).toSet(), senders)
+                        }
+                        val chipSpeakers = ChatSpeaker.speakers(model, cid, senders)
+                        for (s in chipSpeakers) assertEquals(true, s in senders)
+                        if (closed) assertEquals(emptyList<String>(), chipSpeakers)
                     }
                     "may_speak" -> {
                         val cid = q.getString("channel")
+                        // Deferred step 1 scope: chat_exclude (`shared_ex`) is server-side until I3g/step 2.
                         if (cid == "shared_ex") continue
-                        val listed = strings(chats.getJSONObject(cid).getJSONArray("listed"))
-                        val allowed = Subsystems.including(model, listed)
+                        val (_, senders) = writableSenders(cid)
                         assertEquals("$name / $cid may_speak(${q.getString("member")})",
-                            q.getBoolean("expect"), q.getString("member") in allowed)
+                            q.getBoolean("expect"), q.getString("member") in senders)
                     }
                     "audience" -> {
                         val got = strings(q.getJSONArray("listed")).flatMap { model.lineage!!.current(it) }.distinct()
