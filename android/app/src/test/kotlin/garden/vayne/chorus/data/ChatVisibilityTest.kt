@@ -59,4 +59,15 @@ class ChatVisibilityTest {
         assertNull(ChatOrganize.actionMessage(m, "m_end", LineageFixture.ash, LineageFixture.ME))
         assertNotNull(ChatOrganize.actionMessage(m, "m_wren", null, LineageFixture.ME))
     }
+
+    @Test fun memberVisibleFastPathWithoutLineageMatchesDirectMembershipAndLayers() {
+        val m = msg("m1", "members", setOf(LineageFixture.wren, "foreign"))
+        val own = setOf(LineageFixture.wren, LineageFixture.ember)
+        assertFalse(memberVisible(m, "internal", listOf(Entry("member", LineageFixture.wren, "present", false)), null, null, own))
+        assertTrue(memberVisible(m, "internal", listOf(Entry("member", LineageFixture.wren, "cocon", false)), null, null, own))
+        assertFalse(memberVisible(m, "internal", listOf(Entry("member", "foreign", "front", false)), null, null, own))
+        assertFalse(memberVisible(m, "internal", emptyList(), "foreign", null, own))
+        assertTrue(memberVisible(m, "internal", emptyList(), LineageFixture.wren, null, own))
+        assertFalse(memberVisible(msg("empty", "members", emptySet()), "internal", listOf(Entry("member", LineageFixture.wren, "front", false)), null, null, own))
+    }
 }

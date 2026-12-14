@@ -16,8 +16,15 @@ fun memberVisible(
     own: Set<String>? = null,
 ): Boolean {
     if (message.visibilityMode != "members" || spaceKind != "internal") return true
+    if (lineage == null) {
+        val raw = message.visibleMemberIds
+        if (raw.isEmpty() || (own != null && raw.none { it in own })) return false
+        fun permits(id: String) = id in raw && (own == null || id in own)
+        if (viewingAs != null && permits(viewingAs)) return true
+        return front.any { it.subjectType == "member" && (it.level == "front" || it.level == "cocon") && permits(it.subjectId) }
+    }
     val listed = if (own == null) message.visibleMemberIds.toList() else message.visibleMemberIds.filter { it in own }
-    val allowed = lineage?.currentIds(listed) ?: listed
+    val allowed = lineage.currentIds(listed)
     if (allowed.isEmpty()) return false
     if (viewingAs != null && viewingAs in allowed) return true
     return activeViewers(front, lineage).any { it in allowed }
