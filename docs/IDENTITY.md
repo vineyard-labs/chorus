@@ -812,6 +812,10 @@ with **no new link clock**: its effective link value/clock is the current winnin
 own creation HLC. An old device may still edit while the account needs no identity level (§11.1);
 a later-arriving old pref edit therefore still wins. Do not manufacture a
 user edit to repair a stale migration; the projected row follows the pref while it is fallback.
+The materialization is the whole row: a `migration_source` write that does not itself name the
+Contains type and the exact pair at the stable id (a sparse edit, or a row of another type there)
+is an ordinary link control with its own clock, so the answer never depends on arrival order
+(R2a1 r4).
 
 New clients **write both** on an explicit link/unlink: an ordinary (non-migration) ends edit or
 tombstone/restore and the matching pref value in one batch. Projection persists the winning

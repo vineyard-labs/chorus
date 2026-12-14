@@ -324,13 +324,24 @@ impl RelationshipProvenance {
         }
     }
 
-    /// Whether projected row `row_id` is deleted (IDENTITY §3.6, R2a1 r2 Astra H2). `tombstoned`
-    /// is the row's LWW `deleted_at`, which only a delete ever sets. The stable legacy Contains row
-    /// with a link clock follows its winning explicit link control both ways, before the pref
-    /// competes with it: an explicit write newer than an unlink relinks it. Every other row keeps
-    /// its tombstone, and an explicit delete always deletes.
-    pub fn row_deleted(&self, account: &str, row_id: &str, ends: Option<&Value>, tombstoned: bool) -> bool {
-        if self.link_hlc.is_some() && is_legacy_contains_row(account, row_id, ends) {
+    /// Whether projected row `row_id` of type `type_id` is deleted (IDENTITY §3.6, R2a1 r2 Astra
+    /// H2). `tombstoned` is the row's LWW `deleted_at`, which only a delete ever sets. The stable
+    /// legacy Contains row with a link clock follows its winning explicit link control both ways,
+    /// before the pref competes with it: an explicit write newer than an unlink relinks it. Every
+    /// other row keeps its tombstone, a row of another type at that id among them (R2a1 r4, Astra
+    /// Medium), and an explicit delete always deletes.
+    pub fn row_deleted(
+        &self,
+        account: &str,
+        row_id: &str,
+        type_id: Option<&str>,
+        ends: Option<&Value>,
+        tombstoned: bool,
+    ) -> bool {
+        if self.link_hlc.is_some()
+            && type_id.is_some_and(|t| is_contains(t, account))
+            && is_legacy_contains_row(account, row_id, ends)
+        {
             self.explicit_deleted
         } else {
             tombstoned || self.explicit_deleted
@@ -348,14 +359,18 @@ impl RelationshipProvenance {
                 // IDENTITY §3.6: a write carrying a non-null `migration_source` on the stable legacy
                 // row is a materialized fallback of the `member_subsystem:` pref and carries no
                 // link clock of its own. Only that row is a pref copy: on any other row the same
-                // write is an ordinary link control (R2a1 r2, Astra H3).
+                // write is an ordinary link control (R2a1 r2, Astra H3). §3.6's materialization is
+                // the whole row, so the write itself must name the Contains type and the exact
+                // pair: a sparse sourced edit, or one of another type, keeps its link clock, and
+                // the answer never depends on which of the row's ops arrived first (R2a1 r4).
                 let explicit_ends = op.payload.get("ends").filter(|v| v.is_array());
+                let contains_typed = |account: &str| {
+                    op.payload.get("type_id").and_then(Value::as_str).is_some_and(|t| is_contains(t, account))
+                };
                 let is_migration = op.payload.get("migration_source").is_some_and(|v| !v.is_null())
-                    && op
-                        .scope
-                        .strip_prefix("account:")
-                        .zip(op.entity())
-                        .is_some_and(|(account, row)| is_legacy_contains_row(account, row, explicit_ends));
+                    && op.scope.strip_prefix("account:").zip(op.entity()).is_some_and(|(account, row)| {
+                        contains_typed(account) && is_legacy_contains_row(account, row, explicit_ends)
+                    });
                 if is_migration {
                     return;
                 }
@@ -609,8 +624,13 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
                         None => fields.remove("ends"),
                     };
                 }
-                data["deleted"] =
-                    Value::Bool(prov.row_deleted(account, id, data.get("ends"), !f["deleted_at"].is_null()));
+                data["deleted"] = Value::Bool(prov.row_deleted(
+                    account,
+                    id,
+                    f["type_id"].as_str(),
+                    data.get("ends"),
+                    !f["deleted_at"].is_null(),
+                ));
                 if let Ok(mut row) = serde_json::from_value::<Relation>(data) {
                     if row.ends.is_empty() {
                         let (Some(from), Some(to)) = (f["from_member_id"].as_str(), f["to_id"].as_str()) else {

@@ -476,6 +476,104 @@ fn winning_explicit_relink_revives_the_stable_contains_row() {
     assert!(!contained_by(&refs, &m, &p2), "an ordinary row's tombstone stays");
 }
 
+/// R2a1 r4 (Astra Medium, IDENTITY §3.6): the bridge is the Contains type's row at the stable id
+/// with the exact pair. An Overseer row someone wrote at that id, from the member to a group, is an
+/// ordinary row: its tombstone stays through later ordinary edits (with or without a `type_id`),
+/// and a sourced write on it, full or sparse, is a link control that keeps its clock.
+#[test]
+fn a_non_contains_row_at_the_stable_id_is_no_bridge() {
+    let acct = bridge_acct();
+    let id = |n: u8| chorus_core::id::new_id(1_790_000_000_000, [n; 10]);
+    let (m, p2, g2, pref_op) = (id(10), id(12), id(21), id(13));
+    let overseer = identity::RelType::overseer(&acct).id;
+    let legacy = identity::legacy_contains_id(&acct, &m);
+    let ends = json!([{"role": "from", "kind": "member", "id": m}, {"role": "to", "kind": "group", "id": g2}]);
+    let base = 1_790_000_100_000u64;
+    let (tv1, tv2) = {
+        let (_, [v1, v2]) = identity::template_patches(&acct, "overseer").unwrap();
+        (v1, v2)
+    };
+    let setup = [
+        bridge_op(40, base, 1, "member.create", 1, Some(&m), json!({"name": "m"})),
+        bridge_op(42, base + 2, 1, "member.create", 1, Some(&p2), json!({"name": "p2"})),
+        bridge_op(44, base + 4, 1, "group.create", 1, Some(&g2), json!({"name": "G2", "kind": "subsystem"})),
+        bridge_op(46, base + 6, 1, "group.add_member", 1, Some(&g2), json!({"member_id": p2})),
+        bridge_op(47, base + 7, 1, "reltype.set", 1, Some(&overseer), tv1),
+        bridge_op(48, base + 8, 1, "reltype.set", 2, Some(&overseer), tv2),
+        bridge_op(
+            50,
+            base + 1000,
+            1,
+            "relationship.set",
+            2,
+            Some(&legacy),
+            json!({"form": "v2", "type_id": overseer, "ends": ends}),
+        ),
+    ];
+    // Under ident4 the Overseer row acts: m sees the group's members.
+    let sees = |ops: &[&chorus_core::op::Op]| {
+        let mut cfg = device_config(&chorus_core::model::project(ops.iter().copied()).canonical(), &acct);
+        cfg.release_caps = Some(IDENT4_RELEASE);
+        let body = chorus_core::front_system::Front::new(acct.clone(), "Body".into());
+        let system = chorus_core::front_system::System {
+            layers: chorus_core::map::Map::new(),
+            fronts: chorus_core::sort::map([(acct.clone(), body)]),
+        };
+        let presence = chorus_core::front_projection::Current { resolved: system.resolve(), system };
+        let out =
+            identity::resolve(&cfg, &identity::Moment { at: 1_790_000_200_000, presence: &presence, reader: None });
+        let see = out.counted.value().edges.get(&identity::Effect::See).cloned().unwrap_or_default();
+        see.iter().any(|e| e.from == m && e.to == p2)
+    };
+    let refs: Vec<&chorus_core::op::Op> = setup.iter().collect();
+    assert!(sees(&refs), "the Overseer row acts under ident4");
+
+    let delete = bridge_op(60, base + 2000, 1, "relationship.delete", 1, Some(&legacy), json!({}));
+    let typed_edit = bridge_op(
+        61,
+        base + 4000,
+        1,
+        "relationship.set",
+        2,
+        Some(&legacy),
+        json!({"form": "v2", "type_id": overseer, "ends": ends}),
+    );
+    let sparse_edit =
+        bridge_op(62, base + 4000, 1, "relationship.set", 2, Some(&legacy), json!({"form": "v2", "ends": ends}));
+    for edit in [&typed_edit, &sparse_edit] {
+        let mut ops = refs.clone();
+        ops.extend([&delete, edit]);
+        assert!(!sees(&ops), "an ordinary row's tombstone stays through a later edit");
+    }
+
+    // A sourced write on it is an ordinary link control, full or sparse.
+    let full = bridge_op(
+        63,
+        base + 5000,
+        2,
+        "relationship.set",
+        2,
+        Some(&legacy),
+        json!({"form": "v2", "type_id": overseer, "ends": ends, "migration_source": pref_op}),
+    );
+    let sparse = bridge_op(
+        64,
+        base + 5000,
+        2,
+        "relationship.set",
+        2,
+        Some(&legacy),
+        json!({"form": "v2", "ends": ends, "migration_source": pref_op}),
+    );
+    for sourced in [&full, &sparse] {
+        let prov = identity::fold_legacy_contains_link([&setup[6], sourced]);
+        assert_eq!(prov.link_op_id.as_deref(), Some(sourced.id.as_str()), "keeps its link clock");
+        let projected = chorus_core::model::project(refs.iter().copied().chain([sourced]));
+        let link = projected.row("relationship", &legacy).and_then(|r| r.fields.get("link_op_id")).cloned();
+        assert_eq!(link, Some(json!(sourced.id)), "and so does the projected row");
+    }
+}
+
 /// R2a1 r2 (Fox L1): a v1 `relationship.set` that wins link control states the row's ends in its
 /// own fields; the older v2 `ends` it outranks no longer speak for the row.
 #[test]
