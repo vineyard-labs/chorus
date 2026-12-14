@@ -581,6 +581,9 @@ struct IdentityEntry {
     valid_until: i64,
     config: Rc<Config>,
     resolution: Rc<chorus_core::identity::Resolution>,
+    /// Stage 3's config-derived graph at this config revision: a presence-only re-resolve reuses
+    /// it while the release and the timed window hold (R2a1 r3).
+    graph: chorus_core::identity::GraphCache,
 }
 
 impl IdentityEntry {
@@ -691,6 +694,7 @@ thread_local! {
     static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static WARM_FRONT_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GRAPH_REUSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static BYPASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -704,6 +708,9 @@ pub struct CacheStats {
     pub misses: u64,
     /// A front change answered by re-resolving the cached `Config` with fresh presence only.
     pub warm_front_hits: u64,
+    /// Of those, the ones that also reused stage 3's config-derived graph (R2a1 r3): every one,
+    /// unless the release or a timed boundary changed since the config was cached.
+    pub graph_reuses: u64,
     /// A question answered cold without reading or filling the LRU: a historical one (a front op
     /// after `at`), or any question on a database with no generation token.
     pub bypasses: u64,
@@ -716,6 +723,7 @@ pub fn cache_stats() -> CacheStats {
         hits: HITS.with(std::cell::Cell::get),
         misses: MISSES.with(std::cell::Cell::get),
         warm_front_hits: WARM_FRONT_HITS.with(std::cell::Cell::get),
+        graph_reuses: GRAPH_REUSES.with(std::cell::Cell::get),
         bypasses: BYPASSES.with(std::cell::Cell::get),
     }
 }
@@ -725,6 +733,7 @@ pub fn reset_cache_stats() {
     HITS.with(|c| c.set(0));
     MISSES.with(|c| c.set(0));
     WARM_FRONT_HITS.with(|c| c.set(0));
+    GRAPH_REUSES.with(|c| c.set(0));
     BYPASSES.with(|c| c.set(0));
 }
 
@@ -946,31 +955,34 @@ fn warm(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Option<Warm
     // stage 2's input once: the warm arm re-resolves from the cached config with it, the cold arm
     // loads the config and reuses the same presence (Neon, ACCESS-0 r2 finding 8)
     let presence = presence_at(conn, account, at, current, front_gt)?;
-    // a front change keeps `Config` and the edges: reuse a cached config of this exact revision
+    // a front change keeps `Config` and the edges: reuse a cached config of this exact revision,
+    // and its stage-3 graph (`resolve_reusing` checks the release and the timed window itself)
     let warm = CACHES.with(|c| {
         c.borrow()
             .identity
             .iter()
             .find(|e| e.same_config(&generation, account, config_seq, &config_op_id))
-            .map(|e| e.config.clone())
+            .map(|e| (e.config.clone(), e.graph.clone()))
     });
-    let (config, resolution) = match warm {
-        Some(config) => {
+    // the config revision the graph is keyed on: every part of `same_config`'s key
+    let revision = format!("{generation}\u{0}{account}\u{0}{config_seq}\u{0}{config_op_id}");
+    let (config, mut graph) = match warm {
+        Some(warm) => {
             WARM_FRONT_HITS.with(|c| c.set(c.get() + 1));
-            let moment = chorus_core::identity::Moment { at, presence: &presence, reader: None };
-            let resolution = chorus_core::identity::resolve(&config, &moment);
-            (config, Rc::new(resolution))
+            warm
         }
         None => {
             MISSES.with(|c| c.set(c.get() + 1));
             // only `Config` is needed here: stage 4 loads the answered chain's own space's chats, so
             // the whole-world chat read `load` would do is skipped (Neon, ACCESS-0 r2 finding 8)
-            let config = Rc::new(load_config(conn, account)?);
-            let moment = chorus_core::identity::Moment { at, presence: &presence, reader: None };
-            let resolution = chorus_core::identity::resolve(&config, &moment);
-            (config, Rc::new(resolution))
+            (Rc::new(load_config(conn, account)?), chorus_core::identity::GraphCache::default())
         }
     };
+    let moment = chorus_core::identity::Moment { at, presence: &presence, reader: None };
+    let resolution = Rc::new(chorus_core::identity::resolve_reusing(&config, &moment, &revision, &mut graph));
+    if graph.reused() {
+        GRAPH_REUSES.with(|c| c.set(c.get() + 1));
+    }
     // IDENTITY §1.7: the presence fold and the timed rows bound how long this answer holds
     let (timed_le, timed_gt) = chorus_core::identity::timed_bounds(&config, at);
     let (valid_from, valid_until) = (front_le.max(timed_le), front_gt.min(timed_gt));
@@ -985,6 +997,7 @@ fn warm(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Option<Warm
         valid_until,
         config: config.clone(),
         resolution: resolution.clone(),
+        graph,
     };
     if filling() {
         put_identity(entry);
@@ -2456,6 +2469,7 @@ mod tests {
             valid_until: i64::MAX,
             resolution: Rc::new(chorus_core::identity::resolve(&config, &moment)),
             config,
+            graph: Default::default(),
         }
     }
 

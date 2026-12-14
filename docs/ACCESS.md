@@ -878,8 +878,10 @@ G7 goes through one function, `identity::policy(conn, account, channel, now)` (s
      `rebuild` clears `DERIVED` (resetting `space.(chats_seq, chats_op_id)` to `(0, '')` where single-op
      fast paths skip `after_insert`) and rotates `generation`; `backup::verify_rebuild` (`backup.rs`, like
      `front_review` and `read_state`) compares `space`'s authoritative columns excluding `chats_seq, chats_op_id`.
-   - **Lazy invalidation.** Front ops bump `(presence_seq, presence_op_id)` only (warm re-resolve,
-     **estimated** ~1.6 ms; `process_due` re-judges in its writer tx, D-449). Config ops (`member.*`,
+   - **Lazy invalidation.** Front ops bump `(presence_seq, presence_op_id)` only (warm re-resolve
+     from the cached `Config` and the entry's stage-3 `GraphCache`, keyed on
+     `(generation, account, config_seq, config_op_id)`, the release and `identity::timed_bounds`
+     (R2a1 r3), **estimated** ~1.6 ms before the graph was reused; `process_due` re-judges in its writer tx, D-449). Config ops (`member.*`,
      `group.*`, **`state.*`**, `pref.set` of **`chat_exclude:*`**, **`chat.hide_private`**,
      **`identity.fronting_layers`**, **`identity.limit`**, **`member_subsystem:*`**, relations,
      compositions, remaps, `front.lock`, `system.set` time rules) bump `(config_seq, config_op_id)`
