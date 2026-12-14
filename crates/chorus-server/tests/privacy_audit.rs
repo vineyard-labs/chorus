@@ -46,12 +46,31 @@ impl World {
         self.push_in(who, &format!("account:{who}"), kind, entity, payload)
     }
     fn push_in(&self, who: &str, scope: &str, kind: &str, entity: &str, payload: Value) -> Option<String> {
+        self.push_as(who, scope, kind, entity, payload, 1, &[])
+    }
+    /// Push as a current device does: the op stamped with `op::patch_version` (v2 relation
+    /// patches, v3 `"inherit"`), from a session stating this release's capabilities.
+    fn push_v(&self, who: &str, scope: &str, kind: &str, entity: &str, payload: Value) -> Option<String> {
+        let v = chorus_core::op::patch_version(kind, &payload);
+        self.push_as(who, scope, kind, entity, payload, v, chorus_core::sync::ENABLED_CAPS_FOR_RELEASE)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn push_as(
+        &self,
+        who: &str,
+        scope: &str,
+        kind: &str,
+        entity: &str,
+        payload: Value,
+        v: u32,
+        caps: &[&str],
+    ) -> Option<String> {
         self.n.set(self.n.get() + 1);
         let at = NOW + self.n.get() as i64 * 1000;
         let o = Op {
             id: new_id(at as u64, [self.n.get().wrapping_add(90); 10]),
             kind: kind.into(),
-            v: 1,
+            v,
             scope: scope.into(),
             entity_id: Some(entity.into()),
             hlc: Hlc::new(at as u64, 0, 1),
@@ -70,7 +89,7 @@ impl World {
             received_at: None,
         };
         let s = ingest::Session {
-            caps: Vec::new(),
+            caps: caps.iter().map(|c| c.to_string()).collect(),
             account_id: who.into(),
             device_id: "dev".into(),
             sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
@@ -1316,4 +1335,64 @@ fn a37_a_device_without_seal1_receives_no_envelope_and_pushes_nothing() {
     assert!(refused.starts_with("upgrade_required"), "{refused}");
     // a plain account's device stating nothing is not gated
     assert_eq!(w.push(&w.bob.clone(), "member.create", &w.id(), json!({"name": "Bo"})), None);
+}
+
+/// IDENTITY §15 invariant 17 (a63, D-265, D-119; R2a2 turns `ident4` on): `see_messages` widens a
+/// `members` audience only inside the account. Another account cannot put our members on its
+/// rows, name our type, or write into our scope, and we cannot put its members on ours; our own
+/// `see_messages` row, which is accepted, reaches no other account: a members-only message in a
+/// space we share stays out of its view and its search.
+#[test]
+fn a63_cross_account_see_messages_denied() {
+    use chorus_server::access::read::CurrentView;
+    use chorus_server::api_data::Principal;
+    use chorus_server::search::{self, MessageQuery};
+    let w = World::new();
+    let (_space, scope, ch) = shared_with_mallory(&w);
+    let vis = json!({"mode": "server"});
+    let (kai, june) = (w.member(&w.alice, "Kai", vis.clone()), w.member(&w.alice, "June", vis.clone()));
+    let (rin, sol) = (w.member(&w.mallory, "Rin", vis.clone()), w.member(&w.mallory, "Sol", vis));
+    let own = |who: &str| format!("account:{who}");
+    // each account's own type that reads kept messages (D-265's switch, on the type)
+    let reads = |who: &str| -> String {
+        let (ty, [v1, v2]) = chorus_core::identity::template_patches(who, "overseer").unwrap();
+        for p in [v1, v2, json!({"see_messages": "both"})] {
+            assert_eq!(w.push_v(who, &own(who), "reltype.set", &ty, p), None, "setup: {who}'s type");
+        }
+        ty
+    };
+    let (alice_reads, mallory_reads) = (reads(&w.alice), reads(&w.mallory));
+    let end = |role: &str, id: &str| json!({"role": role, "kind": "member", "id": id});
+    let row = |ty: &str, from: &str, to: &str| json!({"form": "v2", "type_id": ty, "ends": [end("from", from), end("to", to)], "see_messages": "both"});
+    let refused = |who: &str, scope: &str, payload: Value, what: &str| {
+        let err = w.push_v(who, scope, "relationship.set", &w.id(), payload);
+        assert!(err.is_some(), "{what} was accepted");
+    };
+    refused(&w.mallory, &own(&w.mallory), row(&mallory_reads, &rin, &kai), "Mallory's row reaching Alice's Kai");
+    refused(&w.mallory, &own(&w.mallory), row(&alice_reads, &rin, &sol), "Mallory's row of Alice's type");
+    refused(&w.mallory, &own(&w.alice), row(&alice_reads, &june, &kai), "Mallory writing in Alice's scope");
+    refused(&w.alice, &own(&w.alice), row(&alice_reads, &kai, &rin), "Alice's row reaching Mallory's Rin");
+    // inside the account it is Alice's own business
+    assert_eq!(w.push_v(&w.alice, &own(&w.alice), "relationship.set", &w.id(), row(&alice_reads, &june, &kai)), None);
+
+    let kept = w.id();
+    // her account now needs ident4 (a row with effects): her device states this release
+    let sent = w.push_v(
+        &w.alice,
+        &scope,
+        "message.send",
+        &kept,
+        json!({"channel_id": ch, "authors": [kai], "text": "violet for kai", "entities": [],
+               "visibility": {"mode": "members", "member_ids": [kai]}}),
+    );
+    assert_eq!(sent, None, "setup: a members-only message");
+    let p = Principal::owner(&w.mallory);
+    let mut view = CurrentView::new(&w.c, &p).unwrap();
+    assert!(!view.message(&kept).unwrap(), "Mallory's view reads Alice's kept message");
+    let query = MessageQuery { q: "violet".into(), ..Default::default() };
+    let found = search::messages(&w.c, &p, &query).unwrap();
+    assert!(
+        !found["items"].as_array().unwrap().iter().any(|i| i["id"] == kept),
+        "Mallory's search finds Alice's kept message"
+    );
 }
