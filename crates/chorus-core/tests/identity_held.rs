@@ -327,6 +327,10 @@ fn split_kit(n: u64, seq: i64, device: &str, seen: i64) -> Op {
     o
 }
 
+fn review(n: u64, seq: i64, item: &str, resolution: &str) -> Op {
+    acked(n, seq, "pc", "front.review_resolve", 2, None, json!({"review_id": item, "resolution": resolution}))
+}
+
 /// Astra r2 L7, Hydrogen r2 L4: an op at a version this core does not know stays opaque to the
 /// ledger, whatever its payload looks like.
 #[test]
@@ -340,4 +344,82 @@ fn a_future_version_is_opaque_to_the_ledger() {
     let ledger = held::fold(ACCT, &ops, &held::Evidence::default());
     assert_eq!(ledger.t_held, Some(1));
     assert!(ledger.items.is_empty(), "a v2 remap.create is in no lineage");
+}
+
+/// Everything a ledger decides, without `through` (a restore's own seqs).
+fn verdicts(l: &held::Ledger) -> Value {
+    json!({
+        "t_held": l.t_held, "items": l.items, "outcomes": l.outcomes, "mask": l.mask,
+        "never_applied": l.never_applied, "remap_out": l.remap_out, "evidence": l.evidence,
+    })
+}
+
+/// SYNC §7.3 restores renumber every seq and may bring ops back in any order. Handed the evidence,
+/// the ledger decides exactly what it decided before, for every renumbering, and again on a second
+/// rebuild (Astra r2 H1: a pinned post-cutover lineage hold found when a held split was applied;
+/// Hydrogen r2 M: a losing lower-HLC apply restored before the higher-HLC discard that beat it).
+#[test]
+fn a_restore_that_renumbers_and_reorders_decides_the_same() {
+    // H1: pre, turn-on, post, a late split, apply: the post switch is held lineage by the apply
+    let pre = switch_to(1, 1, "pc", &["kit"], 1500);
+    let post = switch_to(3, 3, "pc", &["kit"], 2000);
+    let split = split_kit(4, 4, "phone", 0);
+    let apply = review(5, 5, &format!("held:{}", split.id), "apply");
+    let ops = vec![pre, holds(2, 2), post.clone(), split, apply];
+    let ledger = held::fold(ACCT, &ops, &held::Evidence::default());
+    assert!(ledger.mask.out.contains(&post.id));
+    let mut seqs: Vec<i64> = (101..=105).collect();
+    permutations(&mut seqs, 0, &mut |seqs| {
+        let mut restored = ops.clone();
+        for (o, s) in restored.iter_mut().zip(seqs) {
+            o.seq = Some(*s);
+        }
+        let rebuilt = held::fold(ACCT, &restored, &ledger.evidence);
+        assert_eq!(verdicts(&rebuilt), verdicts(&ledger), "restored as {seqs:?}");
+        let again = held::fold(ACCT, &restored, &rebuilt.evidence);
+        assert_eq!(verdicts(&again), verdicts(&ledger), "rebuilt twice as {seqs:?}");
+    });
+
+    // Hydrogen M: a late remap, a later switch naming its member, the higher-HLC discard acked
+    // first and a losing lower-HLC apply after it: never applied, nothing held lineage
+    let late = split_kit(3, 3, "phone", 1);
+    let item = format!("held:{}", late.id);
+    let ops = vec![
+        holds(1, 1),
+        switch_to(2, 2, "pc", &["kit"], 2000),
+        late.clone(),
+        switch_to(4, 4, "pc", &["kit"], 2500),
+        review(6, 5, &item, "discard"),
+        review(5, 6, &item, "apply"),
+    ];
+    let ledger = held::fold(ACCT, &ops, &held::Evidence::default());
+    assert_eq!(ledger.never_applied.iter().collect::<Vec<_>>(), [&late.id]);
+    assert_eq!(ledger.items.len(), 1, "only the late item");
+    // restored in reverse order, renumbered: the apply comes back first
+    let restored: Vec<Op> = ops
+        .iter()
+        .rev()
+        .zip(101..)
+        .map(|(o, s)| {
+            let mut o = o.clone();
+            o.seq = Some(s);
+            o
+        })
+        .collect();
+    let rebuilt = held::fold(ACCT, &restored, &ledger.evidence);
+    assert_eq!(rebuilt.items, ledger.items);
+    assert_eq!(rebuilt.never_applied, ledger.never_applied);
+    assert_eq!(rebuilt.mask, ledger.mask);
+    assert_eq!(verdicts(&rebuilt), verdicts(&ledger));
+}
+
+fn permutations(v: &mut Vec<i64>, k: usize, f: &mut dyn FnMut(&[i64])) {
+    if k == v.len() {
+        return f(v);
+    }
+    for i in k..v.len() {
+        v.swap(k, i);
+        permutations(v, k + 1, f);
+        v.swap(k, i);
+    }
 }

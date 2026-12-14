@@ -237,24 +237,29 @@ pub struct HeldItem {
     pub by: Vec<String>,
 }
 
-/// What a rebuild must be handed back so that no verdict depends on `seq` values a restore
-/// reassigns (SYNC §7.3; Astra's r3 carry-over to I2a2a). Every verdict is keyed by op ids, not seqs:
+/// What a rebuild must be handed back so that no verdict depends on the `seq` values or the arrival
+/// order a restore gives the log (SYNC §7.3 renumbers every seq; Astra's r3 carry-over to I2a2a).
+/// Every verdict is keyed by op ids, and a pinned op is never judged again:
 ///
 /// - `t_held_op`, `t_held`: the op whose `identity.holds_on = true` set `T_held` (§8.2), and the
-///   seq it had. A rebuild takes `T_held` from that op, never "the first such pref" again.
-/// - `judged`: every acked op the ledger considered (each front presence op and remap, before or
-///   after `T_held`, and each resolution that applied a held remap), with the `seq` it had then.
-///   [`fold`] never judges one of these again: its items are exactly the pinned `items` it decided
-///   (none for an op at or before `T_held`, whatever seq a restore gives it now), and whether it is
-///   before the turn-on is read from its original seq.
-/// - `items`: every item, with its reason, detail and `decided_by` (one of `judged`).
+///   seq it had then. That epoch stays: a rebuild never moves `T_held` to the op's new seq, and
+///   every acked op it does not find in `judged` arrived after the turn-on.
+/// - `judged`: every acked op the ledger read (front presence and control ops, remaps, reversals,
+///   resolutions), with the `seq` it had then. [`fold`] decides nothing about one of these again.
+/// - `before`: those of them at or before `T_held` (§8.2: never held, frozen evidence).
+/// - `items`: every item, with its reason, detail and `decided_by` (one of `judged`). A rebuild
+///   starts from all of them, before it reads any op, so no pinned item depends on which op a
+///   reordered restore happens to make the trigger.
 /// - `applied`: every held op whose §8.1 combination ever folded it or something in its place
 ///   (D-262's condition 2, §8.7): once applied, always applied, whatever order a rebuild sees.
+/// - `ever_won`: every acked resolution that ever won its item's register in `seq` order (D-262's
+///   condition 3); a rebuild's transient winners never count.
 ///
 /// I2a2a persists exactly this outside the disposable projection (`front_held` rows are `items`;
-/// the preserved original seq per op is `judged`; `identity_ledger_checkpoint` holds `t_held_op`,
-/// `t_held` and `applied`), and keeps an op a restore brought back without evidence (absent from
-/// `judged`, so judged afresh as a new arrival) out of D-262 erase and publication until reconciled.
+/// the preserved original seq per op is `judged`, with `before`; `identity_ledger_checkpoint` holds
+/// `t_held_op`, `t_held`, `applied` and `ever_won`), and keeps an op a restore brought back without
+/// evidence (absent from `judged`, so judged afresh as a new arrival after the turn-on) out of
+/// D-262 erase and publication until reconciled.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
     #[serde(default)]
@@ -264,9 +269,13 @@ pub struct Evidence {
     #[serde(default)]
     pub judged: BTreeMap<String, i64>,
     #[serde(default)]
+    pub before: BTreeSet<String>,
+    #[serde(default)]
     pub items: BTreeMap<String, Pinned>,
     #[serde(default)]
     pub applied: BTreeSet<String>,
+    #[serde(default)]
+    pub ever_won: BTreeSet<String>,
 }
 
 /// One item as [`Evidence`] pins it.
@@ -286,7 +295,8 @@ pub struct Pinned {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
     /// `T_held` (§8.2): the seq of the account's first accepted account-scoped
-    /// `identity.holds_on = true`. Nothing at or before it is ever held.
+    /// `identity.holds_on = true`, in the epoch it was first decided (a rebuild keeps the evidence's).
+    /// Nothing at or before it is ever held.
     pub t_held: Option<i64>,
     /// Every item, sorted by item id.
     pub items: Vec<HeldItem>,
@@ -367,7 +377,10 @@ struct State<'a> {
     applied: BTreeSet<String>,
     ever_won: BTreeSet<String>,
     t_held: Option<i64>,
+    /// The evidence pins the turn-on: every acked op this fold judges arrived after it.
+    epoch_on: bool,
     judged: BTreeMap<String, i64>,
+    before: BTreeSet<String>,
     evidence: Option<&'a Evidence>,
 }
 
@@ -440,27 +453,37 @@ impl State<'_> {
         self.amended.get(&f.id).and_then(|a| a.2).unwrap_or(f.at)
     }
 
-    /// Before the turn-on, or at or before `T_held`, nothing is judged (§8.2, §4.11).
+    /// Before the turn-on, or at or before `T_held`, nothing is judged (§8.2, §4.11); an op without
+    /// a `seq` never is. Under pinned evidence every acked op this fold judges is a new arrival.
     fn judges(&self, seq: Option<i64>) -> bool {
-        matches!((seq, self.t_held), (Some(s), Some(t)) if s > t)
+        seq.is_some_and(|s| self.epoch_on || self.t_held.is_some_and(|t| s > t))
     }
 
-    /// Whether an op is at or before the turn-on (§8.2), read from its original seq when the
-    /// evidence pins it (a restore may have given it a later one).
+    /// Whether an op is at or before the turn-on (§8.2): as the evidence pinned it, whatever seq a
+    /// restore gave it.
     fn before_turn_on(&self, op: &str, seq: Option<i64>) -> bool {
+        match self.evidence {
+            Some(ev) if ev.judged.contains_key(op) => ev.before.contains(op),
+            _ => !self.judges(seq),
+        }
+    }
+
+    /// The ledger read `op`: what a rebuild is handed back. A pinned op keeps what it had.
+    fn consider(&mut self, op: &str, seq: Option<i64>) {
         if let Some(ev) = self.evidence
             && let Some(&original) = ev.judged.get(op)
         {
-            return ev.t_held.is_none_or(|t| original <= t);
+            self.judged.insert(op.into(), original);
+            if ev.before.contains(op) {
+                self.before.insert(op.into());
+            }
+            return;
         }
-        !self.judges(seq)
-    }
-
-    /// The ledger considered `op`: what a rebuild is handed back. A pinned op keeps its original seq.
-    fn consider(&mut self, op: &str, seq: Option<i64>) {
-        let original = self.evidence.and_then(|e| e.judged.get(op).copied());
-        if let Some(s) = original.or(seq) {
+        if let Some(s) = seq {
             self.judged.insert(op.into(), s);
+            if !self.judges(seq) {
+                self.before.insert(op.into());
+            }
         }
     }
 
@@ -494,43 +517,45 @@ impl State<'_> {
         self.by_op.entry(op_id.into()).or_default().push(item_id);
     }
 
-    /// The items a pinned decider made, restored instead of judged again.
-    fn restore(&mut self, decider: &str) {
+    /// Every item the evidence pins for an op in this log, before any op is read (Astra r2 H1).
+    fn hydrate(&mut self, ops: &[&Op]) {
         let Some(ev) = self.evidence else { return };
+        let present: BTreeSet<&str> = ops.iter().map(|o| o.id.as_str()).collect();
         for (item_id, p) in &ev.items {
-            if p.decided_by != decider {
-                continue;
-            }
             let Some(item) = parse_item(item_id) else { continue };
-            self.add_item(&p.op_id, &p.kind, p.front_id.clone(), item.part, p.detail.clone(), decider);
-        }
-        if let Some(&original) = ev.judged.get(decider) {
-            self.judged.insert(decider.into(), original);
+            if present.contains(p.op_id.as_str()) {
+                self.add_item(&p.op_id, &p.kind, p.front_id.clone(), item.part, p.detail.clone(), &p.decided_by);
+            }
         }
     }
 
+    /// The evidence decided `op` already: nothing about it is judged again.
     fn pinned(&self, op: &str) -> bool {
         self.evidence.is_some_and(|e| e.judged.contains_key(op))
     }
 
     /// After `op`'s items or registers changed: §8.7's "ever applied", and §4.10's lineage holds
-    /// when a held remap starts to apply.
+    /// when a held remap starts to apply. A pinned `decider` changes neither: what it did is in the
+    /// evidence, and a reordered restore may show it a transient state it never saw.
     fn settle(&mut self, op: &str, decider: &str, seq: Option<i64>) {
-        match self.outcome(op) {
-            Outcome::Applied => {
-                self.applied.insert(op.into());
+        let fresh = !self.pinned(decider);
+        if fresh {
+            match self.outcome(op) {
+                Outcome::Applied => {
+                    self.applied.insert(op.into());
+                }
+                Outcome::Replaced { by } if !by.is_empty() => {
+                    self.applied.insert(op.into());
+                }
+                _ => {}
             }
-            Outcome::Replaced { by } if !by.is_empty() => {
-                self.applied.insert(op.into());
-            }
-            _ => {}
         }
         let Some(&i) = self.remap_at.get(op) else { return };
         let now = self.remap_participates(&self.remaps[i]);
         let was = self.participating.contains(op);
         if now && !was {
             self.participating.insert(op.into());
-            if self.by_op.contains_key(op) {
+            if fresh && self.by_op.contains_key(op) {
                 self.reconcile(i, decider, seq);
             }
         } else if !now && was {
@@ -542,10 +567,6 @@ impl State<'_> {
     /// point whose reading it changes, and which then has no single heir, is held `lineage`. An op at
     /// or before `T_held` keeps its recorded reading (§8.2: never retroactively held).
     fn reconcile(&mut self, remap: usize, decider: &str, seq: Option<i64>) {
-        if self.pinned(decider) {
-            self.restore(decider);
-            return;
-        }
         let Some(seq) = seq else { return };
         if !self.judges(Some(seq)) {
             return;
@@ -568,7 +589,7 @@ impl State<'_> {
                 found.push((f.id.clone(), f.kind.clone(), f.front.clone(), detail));
             }
         }
-        self.judged.insert(decider.into(), seq);
+        self.consider(decider, Some(seq));
         for (id, kind, front, detail) in found {
             self.add_item(&id, &kind, Some(front), Part::Lineage, detail, decider);
         }
@@ -620,11 +641,14 @@ fn fold_ops(account: &str, ops: Vec<&Op>, evidence: &Evidence) -> Ledger {
     let pinned = !evidence.judged.is_empty() || evidence.t_held_op.is_some();
     let mut st = State { account: account.into(), evidence: pinned.then_some(evidence), ..State::default() };
     st.applied = evidence.applied.clone();
-    let mut t_held_op = None;
-    if let Some(op) = &evidence.t_held_op {
-        st.t_held = ops.iter().find(|o| &o.id == op).and_then(|o| o.seq);
-        t_held_op = st.t_held.map(|_| op.clone());
+    st.ever_won = evidence.ever_won.clone();
+    // the turn-on keeps its epoch (§8.2): a restore's seqs never move it
+    let mut t_held_op = evidence.t_held_op.clone();
+    if t_held_op.is_some() {
+        st.t_held = evidence.t_held;
+        st.epoch_on = true;
     }
+    st.hydrate(&ops);
     let mut through = None;
     for o in &ops {
         if o.seq.is_some() {
@@ -647,6 +671,7 @@ fn step(st: &mut State, o: &Op, t_held_op: &mut Option<String>) {
         "pref.set" => {
             let p = &o.payload;
             if st.t_held.is_none()
+                && !st.epoch_on
                 && o.seq.is_some()
                 && p["key"] == HOLDS_ON
                 && p["value"] == Value::Bool(true)
@@ -662,6 +687,7 @@ fn step(st: &mut State, o: &Op, t_held_op: &mut Option<String>) {
             if lineage::reverse_problem(&o.payload).is_some() {
                 return;
             }
+            st.consider(&o.id, o.seq);
             let value = o.payload["reversed"] == Value::Bool(true);
             if wins((o.hlc, &o.id), st.reversed.get(entity).map(|r| (r.0, r.1.as_str()))) {
                 st.reversed.insert(entity.into(), (o.hlc, o.id.clone(), value));
@@ -696,9 +722,7 @@ fn remap_create(st: &mut State, o: &Op) {
     };
     // §4.3 and §4.10: the later of two concurrent remaps whose members touch, and a remap that
     // arrives after other devices' switches recorded meanwhile name its members, are held `late`
-    if st.pinned(&o.id) {
-        st.restore(&o.id);
-    } else if st.judges(o.seq) {
+    if !st.pinned(&o.id) && st.judges(o.seq) {
         let s = o.seq.unwrap_or_default();
         let unseen = |seq: Option<i64>, dev: &str| seq.is_some_and(|m| r.seen < m && m < s) && dev != r.device;
         let mut clash: Vec<String> = st
@@ -775,9 +799,7 @@ fn presence(st: &mut State, o: &Op, e: &Event, change: &Change) {
     // §4.10: a front op naming a member with no single heir at its time is held `lineage`.
     // A replacement has no item of its own (§8.7): it is placed by its resolution.
     if f.replaces.is_empty() {
-        if st.pinned(&f.id) {
-            st.restore(&f.id);
-        } else if st.judges(f.seq) {
+        if !st.pinned(&f.id) && st.judges(f.seq) {
             let prefix = st.lineage(None);
             let at = st.at(&f);
             let detail = if prefix.remaps.is_empty() {
@@ -805,12 +827,16 @@ fn resolve(st: &mut State, o: &Op) {
     let Some(item) = o.payload["review_id"].as_str() else { return };
     let Some(target) = parse_item(item).map(|i| i.op_id.to_string()) else { return };
     let Some(resolution) = o.payload["resolution"].as_str().and_then(Resolution::parse) else { return };
+    st.consider(&o.id, o.seq);
+    // the register is order-independent; "ever won" is a fact of the original seq order, pinned
     if !wins((o.hlc, &o.id), st.regs.get(item).map(|r| (r.hlc, r.op_id.as_str()))) {
         return;
     }
     let by = o.payload["by"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
     st.regs.insert(item.into(), Reg { hlc: o.hlc, op_id: o.id.clone(), resolution, by });
-    st.ever_won.insert(o.id.clone());
+    if !st.pinned(&o.id) {
+        st.ever_won.insert(o.id.clone());
+    }
     if st.items.contains_key(item) {
         st.settle(&target, &o.id, o.seq);
     }
@@ -880,12 +906,11 @@ fn finish(mut st: State, ops: &[&Op], t_held_op: Option<String>, through: Option
             item.by = g.by.clone();
         }
     }
-    // the turn-on's original seq stays what the first fold saw
-    let original_t_held = st.evidence.and_then(|e| e.t_held_op.as_ref().and(e.t_held));
     let evidence = Evidence {
-        t_held: if t_held_op.is_some() { original_t_held.or(st.t_held) } else { None },
+        t_held: t_held_op.as_ref().and(st.t_held),
         t_held_op,
         judged: st.judged.clone(),
+        before: st.before.clone(),
         items: st
             .items
             .values()
@@ -904,6 +929,7 @@ fn finish(mut st: State, ops: &[&Op], t_held_op: Option<String>, through: Option
             })
             .collect(),
         applied: st.applied.iter().filter(|o| st.by_op.contains_key(*o)).cloned().collect(),
+        ever_won: st.ever_won.clone(),
     };
     Ledger {
         t_held: st.t_held,
