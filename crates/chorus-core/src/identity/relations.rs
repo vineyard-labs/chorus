@@ -325,13 +325,20 @@ impl RelationshipProvenance {
                     self.created_seq = Some(self.created_seq.map_or(seq, |cur| cur.min(seq)));
                 }
                 self.created_hlc = Some(self.created_hlc.map_or(op.hlc, |cur| cur.min(op.hlc)));
-                // IDENTITY §3.6: a write carrying a non-null `migration_source` is a materialized
-                // fallback of the `member_subsystem:` pref and carries no link clock of its own.
-                let is_migration = op.payload.get("migration_source").is_some_and(|v| !v.is_null());
+                // IDENTITY §3.6: a write carrying a non-null `migration_source` on the stable legacy
+                // row is a materialized fallback of the `member_subsystem:` pref and carries no
+                // link clock of its own. Only that row is a pref copy: on any other row the same
+                // write is an ordinary link control (R2a1 r2, Astra H3).
+                let explicit_ends = op.payload.get("ends").filter(|v| v.is_array());
+                let is_migration = op.payload.get("migration_source").is_some_and(|v| !v.is_null())
+                    && op
+                        .scope
+                        .strip_prefix("account:")
+                        .zip(op.entity())
+                        .is_some_and(|(account, row)| is_legacy_contains_row(account, row, explicit_ends));
                 if is_migration {
                     return;
                 }
-                let explicit_ends = op.payload.get("ends").filter(|v| v.is_array());
                 let v1_ends =
                     op.v == 1 && (op.payload.get("from_member_id").is_some() || op.payload.get("to_id").is_some());
                 if (explicit_ends.is_some() || v1_ends)

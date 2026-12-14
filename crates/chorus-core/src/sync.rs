@@ -659,12 +659,10 @@ pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_
                         if has_ident4_row_field {
                             add(CAP_IDENT4);
                         }
+                        // Only the stable legacy row is §3.6's pref copy: `migration_source`
+                        // exempts no other row (R2a1 r2, Astra H3).
                         let ends = p.get("ends").or_else(|| rel_ends.get(&row_key));
-                        let is_migration = p.get("migration_source").is_some_and(|v| !v.is_null());
-                        if ends.is_some()
-                            && !is_migration
-                            && !crate::identity::is_legacy_contains_row(acct, entity, ends)
-                        {
+                        if ends.is_some() && !crate::identity::is_legacy_contains_row(acct, entity, ends) {
                             add(CAP_IDENT1);
                         }
                     } else {
@@ -7339,5 +7337,66 @@ mod tests {
             needs_for([&dual_op1, &dual_op2, &remap_maint, &root, &lim], ENABLED_CAPS_FOR_RELEASE),
             vec![CAP_IDENT2, CAP_SEAL1]
         );
+    }
+
+    /// R2a1 r2 (Astra H3, IDENTITY §3.6, §11.1): only the stable legacy Contains row is §3.6's
+    /// pref copy, so only it may carry `migration_source` without a capability. Any other Contains
+    /// row naming a member and a group is an additional row (ident1), whatever source it claims,
+    /// also through a later sparse patch; its `migration_source` write is an ordinary link control.
+    #[test]
+    fn migration_source_exempts_only_the_stable_contains_row() {
+        let acct = crate::id::new_id(900, [1; 10]);
+        let scope = format!("account:{acct}");
+        let contains_ty = crate::identity::contains_type_id(&acct);
+        let m1 = crate::id::new_id(903, [4; 10]);
+        let g1 = crate::id::new_id(905, [6; 10]);
+        let legacy_row = crate::identity::legacy_contains_id(&acct, &m1);
+        let other_row = crate::id::new_id(906, [7; 10]);
+        let pref_op = crate::id::new_id(907, [8; 10]);
+        let ends = serde_json::json!([
+            {"role": "from", "kind": "member", "id": m1},
+            {"role": "to", "kind": "group", "id": g1}
+        ]);
+        let mk = |t: u64, entity: &str, payload: serde_json::Value| -> Op {
+            let mut o = local_op(t, "relationship.set", &scope, Some(entity), payload);
+            o.v = 2;
+            assert!(matches!(crate::op::validate_new(&o), Ok(crate::op::Known::Yes(_))), "{o:?}");
+            o
+        };
+        let ident1_release: &[&str] = &[CAP_SEAL1, CAP_IDENT1, CAP_IDENT2];
+        let sourced = |entity: &str| {
+            mk(
+                1000,
+                entity,
+                serde_json::json!({"form": "v2", "type_id": contains_ty, "ends": ends, "migration_source": pref_op}),
+            )
+        };
+
+        // The stable row's pref copy sets nothing.
+        assert_eq!(needs_for([&sourced(&legacy_row)], ALL_CAPS), Vec::<String>::new());
+        assert_eq!(needs_for([&sourced(&legacy_row)], ident1_release), Vec::<String>::new());
+        // Another row with the same payload is an additional Contains row.
+        let other = sourced(&other_row);
+        assert_eq!(needs_for([&other], ALL_CAPS), vec![CAP_IDENT1]);
+        assert_eq!(needs_for([&other], ident1_release), vec![CAP_IDENT1]);
+        // Through a later sparse patch: the type in one write, the ends (and a source) in another.
+        let typed = mk(
+            1000,
+            &other_row,
+            serde_json::json!({"form": "v2", "type_id": contains_ty, "migration_source": pref_op}),
+        );
+        let sparse = mk(1010, &other_row, serde_json::json!({"form": "v2", "ends": ends, "migration_source": pref_op}));
+        for batch in [[&typed, &sparse], [&sparse, &typed]] {
+            assert_eq!(needs_for(batch, ident1_release), vec![CAP_IDENT1]);
+        }
+        assert_eq!(needs_for([&sparse], ident1_release), Vec::<String>::new(), "no type yet: no Contains row");
+
+        // Provenance: the pref copy on the stable row carries no link clock; on any other row the
+        // same write is an ordinary link control.
+        let stable = crate::identity::fold_legacy_contains_link([&sourced(&legacy_row)]);
+        assert_eq!((stable.link_hlc, stable.explicit_ends), (None, None));
+        let ordinary = crate::identity::fold_legacy_contains_link([&other]);
+        assert_eq!(ordinary.link_op_id.as_deref(), Some(other.id.as_str()));
+        assert_eq!(ordinary.explicit_ends, Some(ends.clone()));
     }
 }
