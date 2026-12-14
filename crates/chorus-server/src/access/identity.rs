@@ -21,7 +21,7 @@
 //! | `Config.groups[]` | `member_group`: `kind`, `effective_parent_id`, `deleted_at`, `visibility` |
 //! | `Config.groups[].members` | `group_membership` rows with `is_present`, by member id |
 //! | `Config.states[]` | `custom_state`: `id`, `deleted_at` (I1 never reads states) |
-//! | `Config.types`, `.relations` | none: today's relation rows are v1 with no effects, and no Contains row exists, so containment comes from the `member_subsystem:` pref alone (§3.6) |
+//! | `Config.types`, `.relations` | `relation_rows`: none until step 2 (§13.1): Dual display is device-only. Only the legacy `member_subsystem:` pref supplies containment (§3.6). `ChatReader`'s listing-only fast paths are gated on `beyond_listing` (remaps, or any non-Contains row from `relation_rows`), so step 2 fills one function and the gate follows |
 //! | `Config.prefs.member_subsystem` | `pref` keys `member_subsystem:<member>`, device `''`: the value and `pref.hlc` (the winning clock) |
 //! | `Config.prefs.hide_private` | `pref` key `chat.hide_private`: `false` turns it off, anything else leaves it on (§9.6) |
 //! | `Config.prefs.fronting_layers` | `pref` key `identity.fronting_layers`, device `''`: the layer ids (D-260); absent means Fronting and Co-conscious |
@@ -221,8 +221,8 @@ pub struct ChatReader {
     at: i64,
     /// The account's `chat_exclude:` channels, read once (one range read of `pref`).
     excluded: Option<std::collections::HashSet<String>>,
-    /// Whether this account has any projected remap row (indexed EXISTS lookup, cached once).
-    has_remaps: Option<bool>,
+    /// [`beyond_listing`] for this account (remaps or non-Contains relation rows), read once.
+    beyond_listing: Option<bool>,
     identity: Option<(Rc<Config>, Rc<chorus_core::identity::Resolution>)>,
     /// Stage 4's chats per space (`None`: a space the loader would not load for this account).
     chats: std::collections::HashMap<String, Option<Rc<access::Chats>>>,
@@ -234,19 +234,19 @@ impl ChatReader {
             account: account.to_string(),
             at,
             excluded: None,
-            has_remaps: None,
+            beyond_listing: None,
             identity: None,
             chats: std::collections::HashMap::new(),
         }
     }
 
-    pub(crate) fn has_remaps(&mut self, conn: &Connection) -> anyhow::Result<bool> {
-        if let Some(has) = self.has_remaps {
-            return Ok(has);
+    fn beyond_listing(&mut self, conn: &Connection) -> anyhow::Result<bool> {
+        if let Some(beyond) = self.beyond_listing {
+            return Ok(beyond);
         }
-        let has = crate::remap::has_any(conn, &self.account)?;
-        self.has_remaps = Some(has);
-        Ok(has)
+        let beyond = beyond_listing(conn, &self.account)?;
+        self.beyond_listing = Some(beyond);
+        Ok(beyond)
     }
 
     fn identity(&mut self, conn: &Connection) -> anyhow::Result<(Rc<Config>, Rc<chorus_core::identity::Resolution>)> {
@@ -257,9 +257,10 @@ impl ChatReader {
     }
 
     /// Stage 4 for `channel`, whose `Root` walk in `space_id` the caller already has (`hops`).
-    /// `None` when no `chat_exclude:` row of the account lies on the chain and the account has no
-    /// remaps: then stage 4 reads nothing an exclusion or remap changes, and the caller's own rules
-    /// (liveness, and D-098's kept chats in `read::CurrentView`) stand. Otherwise `Some(visible)`.
+    /// `None` when no `chat_exclude:` row of the account lies on the chain and nothing reaches past
+    /// the listing ([`beyond_listing`]: no remaps, no non-Contains relation rows): then stage 4 reads
+    /// nothing an exclusion, remap or relation changes, and the caller's own rules (liveness, and
+    /// D-098's kept chats in `read::CurrentView`) stand. Otherwise `Some(visible)`.
     pub fn visible(
         &mut self,
         conn: &Connection,
@@ -267,7 +268,7 @@ impl ChatReader {
         space_id: &str,
         hops: &[crate::access::chain::ChainStep],
     ) -> anyhow::Result<Option<bool>> {
-        if !exclusion_on_chain(conn, &self.account, hops, &mut self.excluded)? && !self.has_remaps(conn)? {
+        if !exclusion_on_chain(conn, &self.account, hops, &mut self.excluded)? && !self.beyond_listing(conn)? {
             return Ok(None);
         }
         let chats = match self.chats.get(space_id) {
@@ -285,8 +286,9 @@ impl ChatReader {
     }
 
     /// The reader's `(front, audience_front)` sets for `CurrentView`:
-    /// - Without remaps, calls `legacy_front` directly with zero resolver overhead.
-    /// - With remaps, resolves stages 1–3 at `self.at` so fronting members read through lineage
+    /// - With nothing beyond the listing ([`beyond_listing`]), calls `legacy_front` directly with
+    ///   zero resolver overhead.
+    /// - Otherwise resolves stages 1–3 at `self.at` so fronting members read through lineage
     ///   (`Current`) and `audience_front` holds every stored own member id whose `access::audience`
     ///   intersects `counted.here`, keeping Rust (`CurrentView::audience`) and SQL
     ///   (`find_message_sql`) 100% equivalent to the core reference evaluator.
@@ -298,7 +300,7 @@ impl ChatReader {
     where
         E: From<anyhow::Error>,
     {
-        if !self.has_remaps(conn)? {
+        if !self.beyond_listing(conn)? {
             let f = legacy_front()?;
             return Ok((f.clone(), f));
         }
@@ -1737,9 +1739,43 @@ fn load_config(conn: &Connection, account: &str) -> anyhow::Result<Config> {
     }
 
     let lineage = crate::remap::load(conn, account)?;
-    let config =
-        Config { account_id: account.to_string(), limit, members, groups, states, prefs, lineage, ..Config::default() };
+    let (types, relations) = relation_rows(conn, account)?;
+    let config = Config {
+        account_id: account.to_string(),
+        limit,
+        members,
+        groups,
+        states,
+        prefs,
+        lineage,
+        types,
+        relations,
+        ..Config::default()
+    };
     Ok(config)
+}
+
+/// The relation rows this loader hands stages 1–3 (`Config.types`, `.relations`): none until
+/// identity step 2 (§13.1; Dual display is device-only), so nothing is read. One function for the
+/// loader and [`beyond_listing`], so when step 2 fills it the fast paths turn off with it.
+fn relation_rows(
+    _conn: &Connection,
+    _account: &str,
+) -> anyhow::Result<(BTreeMap<String, chorus_core::identity::RelType>, Vec<chorus_core::identity::Relation>)> {
+    Ok(Default::default())
+}
+
+/// Whether stage 4 can answer anything for `account` beyond D-098's listing and `chat_exclude:`:
+/// it has remaps, or the loader hands stage 3 a relation row other than Contains
+/// (`identity::beyond_containment`). `ChatReader`'s fast paths hold only while this is false
+/// (I3f r2 merge, Fox clash 2: "no remaps and no acting non-Contains rows"; every non-Contains row
+/// counts, since core alone decides which of them act).
+fn beyond_listing(conn: &Connection, account: &str) -> anyhow::Result<bool> {
+    if crate::remap::has_any(conn, account)? {
+        return Ok(true);
+    }
+    let (_, relations) = relation_rows(conn, account)?;
+    Ok(chorus_core::identity::beyond_containment(&relations, account))
 }
 
 /// Build the resolver's inputs for `account` at `at` from today's tables. Read-only.

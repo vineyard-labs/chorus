@@ -91,7 +91,8 @@ export interface RelationshipTypeRow {
 export interface RelationshipRow {
   id: string;
   from_member_id: string;
-  to_kind: 'member' | 'account' | 'external';
+  // A v2 group counts as type usage without inventing a v1 profile link.
+  to_kind: 'member' | 'account' | 'external' | 'group';
   to_id?: string;
   to_label?: string;
   type_id: string;
@@ -150,13 +151,14 @@ export function relationships(p: Projection): RelationshipRow[] {
     .map(([id, row]): RelationshipRow => ({
       id,
       from_member_id: str(row.fields.from_member_id) ?? '',
-      to_kind: row.fields.to_kind === 'member' || row.fields.to_kind === 'account' ? row.fields.to_kind : 'external',
+      to_kind: row.fields.form === 'v2' || Array.isArray(row.fields.ends) ? 'group'
+        : row.fields.to_kind === 'member' || row.fields.to_kind === 'account' ? row.fields.to_kind : 'external',
       to_id: str(row.fields.to_id), to_label: str(row.fields.to_label),
       type_id: str(row.fields.type_id) ?? '', note: str(row.fields.note),
       visibility: row.fields.visibility && typeof row.fields.visibility === 'object' && !Array.isArray(row.fields.visibility)
         ? row.fields.visibility as { mode: string } : { mode: 'private' },
     }))
-    .filter((row) => row.from_member_id && row.type_id && (row.to_id || row.to_label));
+    .filter((row) => row.type_id && (row.to_kind === 'group' || (row.from_member_id && (row.to_id || row.to_label))));
 }
 
 export function buckets(p: Projection): BucketRow[] {

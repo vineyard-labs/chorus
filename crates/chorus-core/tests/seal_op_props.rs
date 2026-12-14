@@ -1792,6 +1792,10 @@ fn every_writer_success_opens_with_the_reader() {
         "quote":{"items":[{"message_id":"m1","authors":["mem1"],"occurred_at":1,"text":"a quote"}]}
     });
     retry_opens("message.send", &bound_lists, &mut seed, false, &mut report);
+    // The all-paths draw for preferences clears member_status. Other draws can
+    // all choose server-read keys, so always exercise an ordinary sealed value.
+    let theme = json!({"device": "", "key": "theme", "value": "dark"});
+    retry_opens("pref.set", &theme, &mut seed, false, &mut report);
     println!("kind: exercised / skipped");
     for (kind, (done, skipped)) in &report.kinds {
         println!("  {kind}: {done} / {skipped}");

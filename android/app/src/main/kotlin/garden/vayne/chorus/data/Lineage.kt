@@ -186,6 +186,13 @@ class Lineage private constructor(private val rows: String, val me: String, val 
     companion object {
         private val MOVED_ON = setOf("recreated", "replaced")
 
+        /** Puts the remap rows as they stand beside [into]'s, for a caller that hands them to core with
+         * others ([Duals]): no other file names them (access_choke_point.rs). */
+        internal fun remapRows(p: JSONObject, into: JSONObject): JSONObject = into.also {
+            for (t in listOf("remap", "remap_entry", "remap_member"))
+                it.getJSONObject("rows").put(t, p.optJSONObject("rows")?.optJSONObject(t) ?: JSONObject())
+        }
+
         /** The account's lineage over this projection, or null when no remap is in the way. [previous]
          * still stands while the rows are the same and no remap has started or ended since. */
         fun of(p: JSONObject, me: String, now: Long, previous: Lineage? = null,

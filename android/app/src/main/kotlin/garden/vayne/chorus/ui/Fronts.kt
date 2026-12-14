@@ -226,7 +226,7 @@ private fun FrontCard(model: Model, f: NamedFront, body: String, account: String
     val p = LocalChorusPalette.current
     val named = model.namedFronts
     val entries = if (named != null) named.entries(f.id) else model.current
-    val scene = FrontScene.build(model, f.id, entries, account)
+    val scene = FrontScene.shown(model, f.id, entries, account)
     val resolved = named?.resolved?.get(f.id)
     val source = resolved?.source?.let { named.fronts[it]?.name }
     val tag = when (resolved?.state) {

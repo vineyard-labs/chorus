@@ -28,8 +28,13 @@ object LocalRelationships {
     }.sortedWith(compareBy<RelationshipType> { it.name.lowercase() }.thenBy { it.id })
 
     fun links(p: JSONObject): List<MemberRelationship> = rows(p, "relationship").mapNotNull { (id, f) ->
-        val from = f.string("from_member_id") ?: return@mapNotNull null
         val type = f.string("type_id") ?: return@mapNotNull null
+        // Count the type without inventing an outgoing or incoming profile link.
+        if (f.string("form") == "v2" || f.optJSONArray("ends") != null) {
+            return@mapNotNull MemberRelationship(id, "", "group", null, null, type, f.string("note"),
+                f.optJSONObject("visibility")?.toString() ?: "{\"mode\":\"private\"}")
+        }
+        val from = f.string("from_member_id") ?: return@mapNotNull null
         val kind = f.string("to_kind") ?: return@mapNotNull null
         val toId = f.string("to_id")
         val toLabel = f.string("to_label")

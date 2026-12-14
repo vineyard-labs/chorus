@@ -635,7 +635,8 @@ pub fn may_speak(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, member
 
 /// §1.3 stage 4 / D-102, D-103: the members whose messages sit on our side when `speakers` speak.
 pub fn side(cfg: &Config, c: &Counted, speakers: &[String]) -> BTreeSet<String> {
-    let mut out: BTreeSet<String> = speakers.iter().filter(|m| cfg.members.contains_key(m.as_str())).cloned().collect();
+    let mut out: BTreeSet<String> =
+        crate::sort::set(speakers.iter().filter(|m| cfg.members.contains_key(m.as_str())).cloned());
     if out.is_empty() {
         return out;
     }

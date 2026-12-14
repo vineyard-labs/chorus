@@ -60,6 +60,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     // IDENTITY §3.3 step 1 (I3a, D-520): `remap`, `remap_entry`, `remap_member`. Reserved in
     // NUMBERS.md.
     ("0042_identity_remap", include_str!("../migrations/0042_identity_remap.sql")),
+    ("0043_identity_relations", include_str!("../migrations/0043_identity_relations.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.
@@ -70,6 +71,10 @@ const CHANNEL_ROOT: &str = "0041_channel_root";
 
 /// Run one migration's SQL and the steps it needs in Rust, in the caller's transaction.
 fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
+    // 0043 is atomic. A rewound snapshot may already have the entire migration.
+    if name == "0043_identity_relations" && tx.table_exists(None, "relation_end")? {
+        return Ok(());
+    }
     tx.execute_batch(sql).with_context(|| format!("migration {name}"))?;
     if name == "0013_front_review_resolution" {
         crate::project::repair_review_resolutions(tx)?;

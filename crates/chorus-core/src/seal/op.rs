@@ -4663,11 +4663,11 @@ mod open_tests {
                             true
                         }
                         ("crates/chorus-core/src/op.rs", "MAX_PAYLOAD_BYTES")
-                            if func == "validate" || trimmed.starts_with("pub const MAX_PAYLOAD_BYTES") =>
+                            if func == "validate_inner" || trimmed.starts_with("pub const MAX_PAYLOAD_BYTES") =>
                         {
                             true
                         }
-                        ("crates/chorus-core/src/op.rs", "serde_json::to_vec(") if func == "validate" => true,
+                        ("crates/chorus-core/src/op.rs", "serde_json::to_vec(") if func == "validate_inner" => true,
                         // D-488/D-489's restore-receipt codec (integration, met at the E1 merge): its
                         // strict reader and canonical writer bound a server-authored op's payload by
                         // the same constant `op::validate` does. Not a sealing limit.

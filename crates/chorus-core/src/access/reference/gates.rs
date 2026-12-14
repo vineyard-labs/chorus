@@ -1297,6 +1297,10 @@ pub fn named_targets(op: &Op) -> Vec<NamedTarget> {
         }
         "group.add_member" | "group.remove_member" => push("member_id", NamedObject::Member, get("member_id")),
         "relationship.set" => {
+            for end in p["ends"].as_array().into_iter().flatten() {
+                let kind = if end["kind"] == "group" { NamedObject::OwnRow } else { NamedObject::Member };
+                push("ends[].id", kind, end["id"].as_str().map(str::to_owned));
+            }
             push("from_member_id", NamedObject::Member, get("from_member_id"));
             push("to_id", NamedObject::Member, get("to_id"));
         }
@@ -1345,7 +1349,7 @@ pub fn reader_id_fields(kind: &str) -> &'static [&'static str] {
         "list.add" | "list.remove" => &["entity", "member_id"],
         "bucket.assign" | "bucket.unassign" => &["entity", "follower_account_id"],
         "group.add_member" | "group.remove_member" => &["entity", "member_id"],
-        "relationship.set" => &["entity", "from_member_id", "to_id", "type_id"],
+        "relationship.set" => &["entity", "from_member_id", "to_id", "type_id", "ends[].id"],
         "field.set_value" => &["member_id", "field_id"],
         // IDENTITY §3.2 (I3a): `ingest::foreign_reference` -> `remap::refusal`
         "remap.create" => &["entity", "root", "maintainer", "entries[].from[]", "entries[].to[]", "companion_ids[]"],
@@ -2630,6 +2634,16 @@ fn check_account_entity_refs(w: &World, author: &str, op: &Op) -> Option<String>
         // a relationship's type is one of the author's own (D-119; the server's
         // `ingest::foreign_reference`, review r9 medium 3)
         "relationship.set" => {
+            for end in op.payload["ends"].as_array().into_iter().flatten() {
+                let Some(id) = end["id"].as_str() else { continue };
+                if end["kind"] == "group" {
+                    if w.member_groups.get(id).is_some_and(|g| g.account_id != author) {
+                        return Some("that group belongs to another account".into());
+                    }
+                } else if w.members.get(id).is_some_and(|m| m.account_id != author) {
+                    return Some("that member belongs to another account".into());
+                }
+            }
             if let Some(t) = p("type_id")
                 && w.relationship_types.get(t).is_some_and(|owner| owner != author)
             {

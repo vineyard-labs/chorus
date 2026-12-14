@@ -6,9 +6,12 @@
   import { groupPath, groups } from '../data';
   import { actingOpts } from '../front-view';
   import { sync, type Projection } from '../sync/client';
-  import { groupLine, groupMembers } from '../member-directory';
+  import { groupLine, groupMembers, listed } from '../member-directory';
+  import { dualsOf } from '../duals';
+  import { whoKey, whoMap, type Who } from '../fronting-subjects';
   import { core } from '../core';
   import AvatarImage from './AvatarImage.svelte';
+  import DualSwap from './DualSwap.svelte';
   import GroupMembersSheet from './GroupMembersSheet.svelte';
   import GroupTile from './GroupTile.svelte';
   import Icon from './Icon.svelte';
@@ -20,6 +23,10 @@
 
   let { projection, dark, creating = $bindable(false) }: { projection: Projection; dark: boolean; creating?: boolean } = $props();
   const gs = $derived(groups(projection));
+  const duals = $derived(dualsOf(projection));
+  const who = $derived(duals ? whoMap(projection) : null);
+  const swaps = (id: string) => (duals?.swaps(id) ?? []).map((m) => who?.get(whoKey('member', m))).filter((w): w is Who => !!w);
+  const inGroup = (id: string) => listed(projection, sync.accountId, groupMembers(projection, id));
   let open = $state(new Set<string>());
   let adding = $state<string | null>(null);
   let editing = $state<string | null>(null);
@@ -44,7 +51,7 @@
 <div class="groups">
   {#if !gs.length}<EmptyState icon="users" label="No groups yet" />{/if}
   {#each gs as g (g.id)}
-    {@const inside = groupMembers(projection, g.id)}
+    {@const inside = inGroup(g.id)}
     <div class="card">
       <button class="head" aria-expanded={open.has(g.id)} onclick={() => toggle(g.id)}>
         <GroupTile group={g} />
@@ -59,6 +66,7 @@
               <span class="avatar" aria-hidden="true"><AvatarImage hash={m.avatar_blob} glyph={m.sigils[0] ?? m.name[0]} name={m.name} /></span>
               <span class="info"><strong>{m.display_name ?? m.name}</strong>{#if m.pronouns}<span class="sub">{m.pronouns}</span>{/if}</span>
             </a>
+            {#if duals}<DualSwap name={m.display_name ?? m.name} others={swaps(m.id)} {dark} />{/if}
             <button class="icon" aria-label="Take {m.display_name ?? m.name} out of {g.name}" onclick={() => sync.create('group.remove_member', sync.accountScope, g.id, { member_id: m.id })}><Icon name="close" size={18} /></button>
           </div>
         {/each}
@@ -75,7 +83,7 @@
 {#if creating}<NewGroupSheet {projection} onclose={() => (creating = false)} oncreated={(id) => { open = new Set([...open, id]); adding = id; }} />{/if}
 {#if adding}<GroupMembersSheet {projection} {dark} groupId={adding} onclose={() => (adding = null)} />{/if}
 {#if editGroup}
-  <Sheet title={editGroup.name} subtitle={groupLine(groupMembers(projection, editGroup.id).length, editGroup.visibility)} onclose={() => (editing = null)}>
+  <Sheet title={editGroup.name} subtitle={groupLine(inGroup(editGroup.id).length, editGroup.visibility)} onclose={() => (editing = null)}>
     <TextField bind:value={name} aria-label="Name" maxlength={60} />
     <Swatches value={color} onpick={(c) => (color = c)} />
     <button class="remove" onclick={() => (removing = true)}><Icon name="delete" size={20} />Remove {editGroup.name}</button>

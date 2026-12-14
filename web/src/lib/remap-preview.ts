@@ -11,7 +11,7 @@ export interface Words {
   list: (id: string) => string;
   group: (id: string) => string;
   /** A relationship: its type's name and the other end, as names. */
-  relation: (id: string) => { type: string; ends: string[] } | null;
+  relation: (id: string) => { type: string; ends: string[]; dual?: boolean } | null;
   /** Whose subsystem a `contains` row is. */
   holder: (id: string) => string | null;
   sticky: (key: string) => string;
@@ -172,7 +172,8 @@ export function rest(p: Preview, w: Words, passed: { handle: string; from: strin
     } else if (g.what === 'relation') {
       const r = w.relation(g.id);
       const other = r?.ends.filter((id) => id !== g.via).map(w.member) ?? [];
-      if (r) out.push(`${heir} has ${w.member(g.via)}'s relationship ${q(r.type)}${other.length ? ` with ${names(other)}` : ''}.`);
+      if (r?.dual) out.push(`${heir} becomes a dual of ${names(other)}${g.via === g.heir ? '' : `, through ${w.member(g.via)}`}.`);
+      else if (r) out.push(`${heir} has ${w.member(g.via)}'s relationship ${q(r.type)}${other.length ? ` with ${names(other)}` : ''}.`);
     } else if (g.what === 'list') out.push(`${heir} is in the list ${q(w.list(g.id))}.`);
     else if (g.what === 'group') out.push(`${heir} counts as in ${q(w.group(g.id))}.`);
     else if (g.what === 'sticky') out.push(`${heir} speaks by default in ${q(w.sticky(g.id))}.`);
@@ -186,14 +187,15 @@ export function rest(p: Preview, w: Words, passed: { handle: string; from: strin
     } else if (l.what === 'relation') {
       const r = w.relation(l.id);
       const other = r?.ends.filter((id) => id !== l.member).map(w.member) ?? [];
-      if (r) out.push(`${who} no longer has the relationship ${q(r.type)}${other.length ? ` with ${names(other)}` : ''}.`);
+      if (r?.dual) out.push(`${who} is no longer a dual of ${names(other)}.`);
+      else if (r) out.push(`${who} no longer has the relationship ${q(r.type)}${other.length ? ` with ${names(other)}` : ''}.`);
     } else if (l.what === 'list') out.push(`${who} leaves the list ${q(w.list(l.id))}.`);
     else if (l.what === 'group') out.push(`${who} no longer counts as in ${q(w.group(l.id))}.`);
     else if (l.what === 'sticky') out.push(`${who} no longer speaks by default in ${q(w.sticky(l.id))}.`);
   }
   const rests = (id: string, why: string) => {
     const r = w.relation(id);
-    out.push(r ? `The relationship ${q(r.type)} between ${names(r.ends.map(w.member))} rests: ${why}.` : `A subsystem link rests: ${why}.`);
+    out.push(r?.dual ? `The dual of ${names(r.ends.map(w.member))} rests: ${why}.` : r ? `The relationship ${q(r.type)} between ${names(r.ends.map(w.member))} rests: ${why}.` : `A subsystem link rests: ${why}.`);
   };
   for (const d of p.dangling) if (d.fate === 'inactive' && !isChat(d.what)) rests(d.id, 'one side has nobody left');
   for (const c of p.conflicts) {

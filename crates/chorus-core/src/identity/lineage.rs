@@ -547,10 +547,9 @@ pub struct MemberRow {
     pub position: i64,
 }
 
-/// One stored word as its enum, read as JSON text: the reader a `Remap` from JSON already uses, not
-/// a second one per enum (wasm size, NOTES).
+/// Read the stored enum with the same Value deserializer as the preview.
 fn word<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
-    serde_json::from_str(&Value::from(s).to_string()).ok()
+    serde_json::from_value(Value::from(s)).ok()
 }
 
 /// The account's [`Lineage`] from its projected remap rows: the one reader of `remap_entry` and
@@ -560,26 +559,26 @@ fn word<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
 /// `hlc`, `id`). A row a newer core wrote with a value this one does not know (a mode, a past) leaves
 /// its whole remap out rather than read part of it.
 pub fn from_rows(remaps: &[RemapRow], entries: &[EntryRow], members: &[MemberRow]) -> Lineage {
-    let mut by_remap: BTreeMap<&str, Vec<&EntryRow>> = BTreeMap::new();
-    for e in entries {
-        by_remap.entry(e.remap_id.as_str()).or_default().push(e);
+    // Index each input once in join order. Equal keys are contiguous, already
+    // in payload order, with no per-entry allocation or repeated sorting.
+    let mut by_remap: Vec<_> = entries.iter().collect();
+    sort::by(&mut by_remap, |a, b| (&a.remap_id, a.position, &a.entry_id).cmp(&(&b.remap_id, b.position, &b.entry_id)));
+    fn key(m: &MemberRow) -> (&str, &str, &str) {
+        (&m.remap_id, &m.entry_id, &m.side)
     }
-    let mut by_entry: BTreeMap<(&str, &str, &str), Vec<&MemberRow>> = BTreeMap::new();
-    for m in members {
-        by_entry.entry((m.remap_id.as_str(), m.entry_id.as_str(), m.side.as_str())).or_default().push(m);
-    }
+    let mut by_entry: Vec<_> = members.iter().collect();
+    sort::by(&mut by_entry, |a, b| (key(a), a.position, &a.member_id).cmp(&(key(b), b.position, &b.member_id)));
     let ids = |remap: &str, entry: &str, side: &str| -> Vec<String> {
-        let mut ms = by_entry.get(&(remap, entry, side)).cloned().unwrap_or_default();
-        sort::by(&mut ms, |a, b| a.position.cmp(&b.position).then_with(|| a.member_id.cmp(&b.member_id)));
-        ms.into_iter().map(|m| m.member_id.clone()).collect()
+        let target = (remap, entry, side);
+        let start = by_entry.partition_point(|m| key(m) < target);
+        by_entry[start..].iter().take_while(|m| key(m) == target).map(|m| m.member_id.clone()).collect()
     };
     let mut out = Vec::with_capacity(remaps.len());
     'remaps: for r in remaps {
         let Some(scope) = word::<RemapScope>(&r.scope) else { continue };
-        let mut es = by_remap.get(r.id.as_str()).cloned().unwrap_or_default();
-        sort::by(&mut es, |a, b| a.position.cmp(&b.position).then_with(|| a.entry_id.cmp(&b.entry_id)));
-        let mut built = Vec::with_capacity(es.len());
-        for e in es {
+        let start = by_remap.partition_point(|e| e.remap_id < r.id);
+        let mut built = Vec::new();
+        for e in by_remap[start..].iter().take_while(|e| e.remap_id == r.id) {
             let (Some(mode), Some(past), Some(counts), Some(handles)) =
                 (word(&e.mode), word(&e.past), word(&e.counts), word(&e.handles))
             else {
@@ -616,60 +615,110 @@ pub fn from_rows(remaps: &[RemapRow], entries: &[EntryRow], members: &[MemberRow
 /// [`from_rows`] over a device's projection (`model::project`, the incremental `Projector`): the
 /// account's remap rows whose create has arrived, as `model::remap_rows` wrote them.
 pub fn from_projection(p: &crate::model::Projection, account: &str) -> Lineage {
-    let table = |t: &str| p.rows.get(t).into_iter().flatten().filter(|(_, r)| r.exists);
-    let text = |f: &serde_json::Map<String, Value>, k: &str| f.get(k).and_then(Value::as_str).map(str::to_string);
-    let int = |f: &serde_json::Map<String, Value>, k: &str| f.get(k).and_then(Value::as_i64);
-    let remaps: Vec<RemapRow> = table("remap")
-        .filter(|(_, r)| r.fields.get("account_id").and_then(Value::as_str) == Some(account))
-        .map(|(id, r)| {
-            let f = &r.fields;
-            RemapRow {
-                id: id.clone(),
-                effective_at: int(f, "effective_at").unwrap_or_default(),
-                until_at: int(f, "until_at"),
-                scope: text(f, "scope").unwrap_or_default(),
-                root_id: text(f, "root_id"),
-                maintainer_id: text(f, "maintainer_id"),
-                visibility: f.get("visibility").cloned().filter(|v| !v.is_null()),
-                companion_ids: f
-                    .get("companion_ids")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                    .unwrap_or_default(),
-                reversed_at: int(f, "reversed_at"),
-                hlc: f.get("hlc").and_then(Value::as_str).and_then(|h| h.parse().ok()).unwrap_or_default(),
-            }
-        })
-        .collect();
-    let ours: BTreeSet<&str> = sort::set(remaps.iter().map(|r| r.id.as_str()));
-    let entries: Vec<EntryRow> = table("remap_entry")
-        .filter(|(_, r)| text(&r.fields, "remap_id").is_some_and(|id| ours.contains(id.as_str())))
-        .map(|(_, r)| {
-            let f = &r.fields;
-            EntryRow {
-                remap_id: text(f, "remap_id").unwrap_or_default(),
-                entry_id: text(f, "entry_id").unwrap_or_default(),
-                position: int(f, "position").unwrap_or_default(),
-                mode: text(f, "mode").unwrap_or_default(),
-                past: text(f, "past").unwrap_or_default(),
-                counts: text(f, "counts").unwrap_or_default(),
-                handles: text(f, "handles").unwrap_or_default(),
-            }
-        })
-        .collect();
-    let members: Vec<MemberRow> = table("remap_member")
-        .filter(|(_, r)| text(&r.fields, "remap_id").is_some_and(|id| ours.contains(id.as_str())))
-        .map(|(_, r)| {
-            let f = &r.fields;
-            MemberRow {
-                remap_id: text(f, "remap_id").unwrap_or_default(),
-                entry_id: text(f, "entry_id").unwrap_or_default(),
-                side: text(f, "side").unwrap_or_default(),
-                member_id: text(f, "member_id").unwrap_or_default(),
-                position: int(f, "position").unwrap_or_default(),
-            }
-        })
-        .collect();
+    projected(account, &|table| {
+        p.rows
+            .get(table)
+            .into_iter()
+            .flatten()
+            .filter(|(_, r)| r.exists)
+            .map(|(id, r)| (id.as_str(), &r.fields))
+            .collect()
+    })
+}
+
+/// Same tables as from_projection, over the JSON projection a device hands back.
+pub(super) fn from_device(p: &Value, account: &str) -> Lineage {
+    projected(account, &|table| {
+        p["rows"][table]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, r)| r["exists"] == true)
+            .filter_map(|(id, r)| Some((id.as_str(), r["fields"].as_object()?)))
+            .collect()
+    })
+}
+
+type Columns = serde_json::Map<String, Value>;
+type Fields<'a> = Vec<(&'a str, &'a Columns)>;
+
+// The projection and lineageResolve both supply JSON objects. Read just the
+// columns we need, borrowing the table instead of cloning whole rows (including
+// columns added by future versions). Missing required fields fail the read.
+fn text(f: &Columns, k: &str) -> Option<String> {
+    Some(f.get(k)?.as_str()?.to_owned())
+}
+fn optional<T: serde::de::DeserializeOwned>(f: &Columns, k: &str) -> Option<Option<T>> {
+    serde_json::from_value(f.get(k).cloned().unwrap_or_default()).ok()
+}
+fn header(id: &str, f: &Columns) -> Option<RemapRow> {
+    Some(RemapRow {
+        id: id.into(),
+        effective_at: f.get("effective_at")?.as_i64()?,
+        until_at: optional(f, "until_at")?,
+        scope: text(f, "scope")?,
+        root_id: optional(f, "root_id")?,
+        maintainer_id: optional(f, "maintainer_id")?,
+        visibility: f.get("visibility").filter(|v| !v.is_null()).cloned(),
+        companion_ids: serde_json::from_value(f.get("companion_ids")?.clone()).ok()?,
+        reversed_at: optional(f, "reversed_at")?,
+        hlc: serde_json::from_value(f.get("hlc")?.clone()).ok()?,
+    })
+}
+fn entry(f: &Columns) -> Option<EntryRow> {
+    Some(EntryRow {
+        remap_id: text(f, "remap_id")?,
+        entry_id: text(f, "entry_id")?,
+        position: f.get("position")?.as_i64()?,
+        mode: text(f, "mode")?,
+        past: text(f, "past")?,
+        counts: text(f, "counts")?,
+        handles: text(f, "handles")?,
+    })
+}
+fn member(f: &Columns) -> Option<MemberRow> {
+    Some(MemberRow {
+        remap_id: text(f, "remap_id")?,
+        entry_id: text(f, "entry_id")?,
+        side: text(f, "side")?,
+        member_id: text(f, "member_id")?,
+        position: f.get("position")?.as_i64()?,
+    })
+}
+
+/// All three tables are required at the API boundary, even when empty.
+pub(crate) fn from_json_rows(rows: &Value) -> Option<Lineage> {
+    let headers: Vec<_> =
+        rows["remaps"].as_array()?.iter().map(|v| header(v["id"].as_str()?, v.as_object()?)).collect::<Option<_>>()?;
+    let entries: Vec<_> = rows["entries"].as_array()?.iter().map(|v| entry(v.as_object()?)).collect::<Option<_>>()?;
+    let members: Vec<_> = rows["members"].as_array()?.iter().map(|v| member(v.as_object()?)).collect::<Option<_>>()?;
+    Some(from_rows(&headers, &entries, &members))
+}
+
+/// Reuse the exact row shapes of lineageResolve. Only headers need their key
+/// added. Child rows already contain every field including both ids.
+fn projected<'a>(account: &str, table: &dyn Fn(&str) -> Fields<'a>) -> Lineage {
+    let mut remaps = Vec::new();
+    for (id, fields) in table("remap") {
+        if fields.get("account_id").and_then(Value::as_str) != Some(account) {
+            continue;
+        }
+        if let Some(header) = header(id, fields) {
+            remaps.push(header);
+        }
+    }
+    if remaps.is_empty() {
+        return Lineage::default();
+    }
+    let ours = sort::set(remaps.iter().map(|r| r.id.as_str()));
+    let children = |name: &str| {
+        table(name)
+            .into_iter()
+            .filter(|(_, f)| f.get("remap_id").and_then(Value::as_str).is_some_and(|id| ours.contains(id)))
+            .map(|(_, f)| f)
+    };
+    let entries: Vec<_> = children("remap_entry").filter_map(entry).collect();
+    let members: Vec<_> = children("remap_member").filter_map(member).collect();
     from_rows(&remaps, &entries, &members)
 }
 
@@ -915,6 +964,7 @@ mod tests {
         assert_eq!(entries[&format!("{rm}|e1")].fields["position"], json!(1), "payload order is kept");
         assert_eq!(p.rows.get("remap_member").map(|m| m.len()), Some(5), "c, d; a; b, x");
         let l = from_projection(&p, &account());
+        assert_eq!(from_device(&json!(p), &account()), l, "device and stored projection agree");
         let mut want: Remap = serde_json::from_value(payload).expect("the payload is a Remap");
         want.id = rm.clone();
         want.hlc = create.hlc;
@@ -1003,6 +1053,10 @@ mod tests {
             member("elsewhere", "e1", "from", "q", 0),
         ];
         let l = from_rows(&remaps, &entries, &members);
+        let mut rows = json!({"remaps": remaps, "entries": entries, "members": members});
+        assert_eq!(from_json_rows(&rows).unwrap(), l);
+        rows["entries"][0]["position"] = Value::Null;
+        assert!(from_json_rows(&rows).is_none(), "a missing position must not silently reorder an entry");
         let order: Vec<&str> = l.remaps.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(order, ["c", "a", "b", "z"], "effective_at, then hlc, then id; the unknown mode is left out");
         let a = &l.remaps[1];

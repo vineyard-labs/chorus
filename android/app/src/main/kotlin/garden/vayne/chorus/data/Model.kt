@@ -215,6 +215,8 @@ class Model(
     val accountHandle: String? = null,
     /** Who our records read as after a remap (IDENTITY §4.2); null when no remap is in the way. */
     val lineage: Lineage? = null,
+    /** Who is an alternate of whom (IDENTITY §5.4.1); null when the account has no duals. */
+    val duals: Duals? = null,
     /** Our deleted members' names, for the lines a remap writes; empty when no remap is in the way. */
     val goneNames: Map<String, String> = emptyMap(),
     /** Deleted things this account may restore (F9.5, D-053), newest first. */
@@ -396,9 +398,9 @@ class Model(
             p.put("opaque", d.optInt("opaque"))
         }
 
-        /** [lineage]: the last model's, kept while its remaps stand. */
+        /** [lineage] and [duals]: the last model's, kept while the rows they read stand. */
         fun parse(p: JSONObject, accountId: String, typingNames: TypingNames = TypingNames(accountId), lineage: Lineage? = null,
-            now: Long = System.currentTimeMillis()): Model {
+            now: Long = System.currentTimeMillis(), duals: Duals? = null): Model {
             val members = rows(p, "member")
                 .filter { (_, f) -> !f.present("deleted_at") }
                 .map { (id, f) ->
@@ -586,7 +588,7 @@ class Model(
                 resolvedReviews = rows(p, "front_review").filter { it.second.present("resolution") }.mapTo(HashSet()) { it.first },
                 memberHandles = Handles.fromProjection(p, accountId),
                 accountHandle = rows(p, "account").firstOrNull { it.first == accountId }?.second?.str("handle"),
-                lineage = read, goneNames = if (read == null) emptyMap() else goneNames(p, accountId),
+                lineage = read, duals = Duals.of(p, accountId, now, read, duals), goneNames = if (read == null) emptyMap() else goneNames(p, accountId),
                 trash = Trash.items(p, accountId),
                 handoverMessages = messageRows.filter { (_, f) -> f.optJSONObject("handover") != null }
                     .map { (id, f) -> chatMessage(id, f, attachments, (messageTable?.optJSONObject(id)?.optInt("edits") ?: 0) > 0) }

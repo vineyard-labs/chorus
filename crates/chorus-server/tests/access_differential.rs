@@ -4471,10 +4471,11 @@ fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
             payload[key] = json!(det_id(250, 1));
         }
         payload["quote"] = json!({"post_id": det_id(250, 2)});
-        for field in spec.fields {
+        for field in (1..=spec.v).flat_map(|v| spec.fields_at(v)) {
             payload[field] = json!(det_id(251, 1));
         }
         // arrays last: a catalogue field of the same name would otherwise overwrite them with a bare id
+        payload["ends"] = json!([{"id":det_id(250,6),"kind":"member"}]);
         payload["member_ids"] = json!([det_id(250, 3)]);
         payload["authors"] = json!([det_id(250, 4)]);
         payload["attachments"] = json!([{"blob": det_id(250, 5)}]);
@@ -4493,8 +4494,9 @@ fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
         }
         // A create-only field cannot be a reference on the ops that may not set it (channel.set's
         // `parent_message_id`), so only the kinds that can set it are held to the field rule.
-        for field in
-            spec.fields.iter().filter(|f| (f.ends_with("_id") || f.ends_with("_ids")) && !spec.create_only.contains(f))
+        for field in (1..=spec.v)
+            .flat_map(|v| spec.fields_at(v))
+            .filter(|f| (f.ends_with("_id") || f.ends_with("_ids")) && !spec.create_only.contains(f))
         {
             let explained = NOT_NAMED_FIELDS.iter().any(|(k, f, _)| f == field && (*k == "*" || *k == spec.kind));
             if !named.iter().any(|t| t.field == *field) && !explained {

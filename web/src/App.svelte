@@ -50,6 +50,7 @@
   import Icon from './lib/ui/Icon.svelte';
   import AvatarImage from './lib/ui/AvatarImage.svelte';
   import { frontView } from './lib/front-view';
+  import { dualsOf } from './lib/duals';
   import { messageById } from './lib/data';
   import { parseLink } from './lib/share-links';
   import { apiFetch } from './lib/http';
@@ -160,7 +161,7 @@
   const accountName = $derived(String(system?.name ?? account?.display_name ?? (self ? self.display_name ?? self.name : 'Your system')));
   const bodyFront = $derived(frontView(projection, sync.accountId));
   const homeSimple = $derived(fdFront(displayPrefs(projection?.rows.pref, sync.accountId), frontingUi.front ?? sync.accountId).preset === 'simple');
-  const current = $derived(bodyFront.entries);
+  const current = $derived(dualsOf(projection)?.front(sync.accountId, bodyFront.entries) ?? bodyFront.entries); // one of each dual (IDENTITY §5.4.1)
   const subjects = $derived(new Map([
     ...members(projection ?? { rows: {}, sets: {}, fronts: {}, opaque: 0 }).map((m) => [m.id, { name: m.display_name ?? m.name, color: m.color, glyph: m.sigils[0] ?? m.name[0], blob: m.avatar_blob }] as const),
     ...groups(projection ?? { rows: {}, sets: {}, fronts: {}, opaque: 0 }).map((g) => [g.id, { name: g.name, color: g.color ?? '#42A397', glyph: g.name[0], blob: g.avatar_blob }] as const),

@@ -363,8 +363,12 @@ resource costs and versioned enrollment remain open.
   identity code's std sorts and `collect()`ed maps and sets onto `chorus_core::sort` (-5 KB): 557.3 KB.
   I3u's upgrade recovery added 0.4 KB: 557.7 KB, 2.3 KB left. The gate builds the wasm but not its bindings: run `scripts/build-web-core.ps1` first,
   or its web tests and bundle line are about the old core. D1a's device `Config` builder shares this code, but measure every addition. To see
-  what is large, build with `CARGO_PROFILE_WASM_STRIP=none` and sum the code section by function name.
-  Measure with
+  what is large, build with `CARGO_PROFILE_WASM_STRIP=none` and sum the code section by function name;
+  D1a on 365cc710 measured 568.7 KB gz before sharing the device loader and reading the
+  projected remap columns directly. Using sorted slices for the lineage join and reciprocal
+  units, and shared sorts for handles, acknowledgments and canonical keys brought the combined
+  build to 558.6 KB gz. Keep the JSON projection and the in-memory projection on the same
+  `lineage::projected` reader and the preview and `identityShown` on `device_config`. Measure with
   `cargo build -p chorus-wasm --target wasm32-unknown-unknown --profile wasm`, `wasm-bindgen`, then
   gzip -9 of `chorus_wasm_bg.wasm` (the gate's bundle line reads the same bytes after `npm run build`).
 - **Compact maps** (2026-12-12, for D-524's budget). In core write

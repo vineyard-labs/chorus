@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use super::access::{self, ChannelKind, Chat, Chats, SpaceKind};
 use super::expand::{self, Counted, RowView};
 use super::lineage::{self, Counts, Handles, Lineage, Past, Reading, Remap, RemapMode, RemapScope};
-use super::{CONTAINS_RELTYPE, Config, EndKind, EndRole, Member, Moment, Reason, Settle};
+use super::{Config, EndKind, EndRole, Member, Moment, Reason, Settle};
 use crate::front::SubjectType;
 use crate::sort;
 
@@ -276,7 +276,7 @@ fn beyond_us(m: &Member) -> bool {
 }
 
 fn is_contains(cfg: &Config, type_id: &str) -> bool {
-    type_id == CONTAINS_RELTYPE || type_id == super::contains_type_id(&cfg.account_id)
+    super::relations::is_contains(type_id, &cfg.account_id)
 }
 
 /// D-525: the `from` members that are also a `to` of the same remap (A → B with B → A), sorted.

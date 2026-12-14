@@ -3,6 +3,7 @@ import { core } from './core';
 import { chatShown } from './chat-visible';
 import { privateSides } from './chat-manage';
 import { channels, groups, memberLists, relationships, relationshipTypes, spaces, type MemberRow } from './data';
+import { dualsOf } from './duals';
 import { dateText } from './lineage';
 import { names } from './remap';
 import { ownMembers, type RecordedRemap } from './remap-input';
@@ -49,7 +50,8 @@ export function wordsFor(
   const listTitles = new Map(memberLists(p).map((l) => [l.id, l.name]));
   const groupNames = new Map(groups(p).map((g) => [g.id, g.name]));
   const types = new Map(relationshipTypes(p).map((t) => [t.id, t.name]));
-  const links = new Map(relationships(p).map((r) => [r.id, { type: types.get(r.type_id) ?? 'Relationship', ends: [r.from_member_id, r.to_id ?? ''] }]));
+  const links = new Map<string, NonNullable<ReturnType<Words['relation']>>>(relationships(p).filter((r) => r.to_kind !== 'group').map((r) => [r.id, { type: types.get(r.type_id) ?? 'Relationship', ends: [r.from_member_id, r.to_id ?? ''] }]));
+  for (const r of dualsOf(p, accountId)?.live.flatMap((d) => d.rows) ?? []) links.set(r.id, { type: 'Dual', ends: r.ends, dual: true });
   const rows = new Map([...named.keys()].map((m) => [core.containsRowId(accountId, m), m]));
   const times = new Map(remaps.map((r) => [r.id, { from: r.effective_at, until: r.until_at }]));
   const chat = (id: string): string => {

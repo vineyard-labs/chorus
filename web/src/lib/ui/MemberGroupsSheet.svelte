@@ -3,7 +3,7 @@
   import Button from './kit/Button.svelte';
   import { groupPath, groups, membership, type MemberRow } from '../data';
   import { sync, type Projection } from '../sync/client';
-  import { candidates, groupLine, groupMembers, membershipOp } from '../member-directory';
+  import { candidates, groupLine, groupMembers, listed, membershipOp } from '../member-directory';
   import GroupTile from './GroupTile.svelte';
   import Icon from './Icon.svelte';
   import NewGroupSheet from './NewGroupSheet.svelte';
@@ -25,7 +25,7 @@
         {@const c = candidates(projection, sync.accountId, g).find((x) => x.member.id === member.id)}
         <button class="pick" role="checkbox" aria-checked={inside} disabled={!c || c.loops} onclick={() => toggle(g.id, inside)}>
           <GroupTile group={g} size={36} />
-          <span class="text"><strong>{groupPath(g, gs)}</strong><span>{groupLine(groupMembers(projection, g.id).length, g.visibility)}</span></span>
+          <span class="text"><strong>{groupPath(g, gs)}</strong><span>{groupLine(listed(projection, sync.accountId, groupMembers(projection, g.id)).length, g.visibility)}</span></span>
           <span class="check" class:on={inside} aria-hidden="true">{#if inside}<Icon name="check" size={16} />{/if}</span>
         </button>
       {/each}

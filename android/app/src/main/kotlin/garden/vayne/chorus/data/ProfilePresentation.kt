@@ -70,7 +70,7 @@ object ProfilePresentation {
     fun counts(model: Model, memberId: String): Counts =
         Counts(profilePosts(model, memberId, replies = false).size,
             model.posts.count { memberId in it.authors && it.repostOf == null && it.kind == "entry" },
-            model.relationships.count { it.fromMemberId == memberId })
+            model.relationships.count { it.fromMemberId == memberId } + (model.duals?.of(memberId)?.size ?: 0))
 
     /** Author ids whose posts appear on [memberId]'s Posts and Replies tabs: [memberId] plus
      * active direct members when [memberId] is a subsystem (one level down only; D-092, D-441). */
