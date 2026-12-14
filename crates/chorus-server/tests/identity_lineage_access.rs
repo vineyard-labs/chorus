@@ -1377,3 +1377,53 @@ fn identity_cache_stays_equal_to_cold_resolve_across_remaps_and_bounds() {
     let p_unrev = check(&w, t1 + 10, "after un-reverse");
     assert!(p_unrev.speakers.allows(Some(&ember)) && !p_unrev.speakers.allows(Some(&wren)));
 }
+
+/// I3f r3 carry-over: when two merged ancestors carry conflicting `notify_member:` rules and the
+/// heir has none of its own, `member_notify_rule` picks the first applicable ancestor in core's
+/// `lineage::ancestors` order (from/entry order inside one remap, most-recent remap first across
+/// remaps); once the heir sets its own rule, the heir wins over every ancestor.
+#[test]
+fn competing_merged_ancestor_notify_rules_follow_core_order_until_heir_overrides() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let writer = w.member(&a, "Writer");
+    let anc_first = w.member(&a, "AncFirst");
+    let anc_second = w.member(&a, "AncSecond");
+    let heir = w.member(&a, "Heir");
+    let home = internal(&mut w, &a);
+    let room = w.channel(&a, &home, "text", "notes", json!({}));
+
+    w.legacy_switch(&a, json!([World::entry("front", &heir)]));
+    w.pref(&a, &format!("notify_member:{anc_first}"), json!({"mentions": "never"}));
+    w.pref(&a, &format!("notify_member:{anc_second}"), json!({"mentions": "always"}));
+
+    let t = w.at();
+    create_remap(&mut w, &a, t, None, json!([remap_entry("e1", &[&anc_first, &anc_second], &[&heir], "replaced")]));
+
+    let ping = |w: &mut World| -> i64 {
+        let at = w.at();
+        let m = w.say_at(&a, &home, &room, &[&writer], "@front", at, json!({"entities": [World::mention_front(None)]}));
+        w.count(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND json_extract(payload, '$.message_id') = ?2",
+            &[&a, &m],
+        )
+    };
+
+    let at = w.at();
+    assert_eq!(identity::member_notify_rule(&w.c, &a, &heir, "mentions", at).unwrap(), "never");
+    assert_eq!(ping(&mut w), 0, "first merged ancestor in core order (`never`) wins over second (`always`)");
+
+    // Reverse the conflicting values on the ancestors: now the first in core order is `always`.
+    w.pref(&a, &format!("notify_member:{anc_first}"), json!({"mentions": "always"}));
+    w.pref(&a, &format!("notify_member:{anc_second}"), json!({"mentions": "never"}));
+    let at = w.at();
+    assert_eq!(identity::member_notify_rule(&w.c, &a, &heir, "mentions", at).unwrap(), "always");
+    assert_eq!(ping(&mut w), 1, "first merged ancestor in core order (`always`) wins over second (`never`)");
+
+    // Once the heir sets its own rule, it overrides every merged ancestor.
+    w.pref(&a, &format!("notify_member:{heir}"), json!({"mentions": "never"}));
+    let at = w.at();
+    assert_eq!(identity::member_notify_rule(&w.c, &a, &heir, "mentions", at).unwrap(), "never");
+    assert_eq!(ping(&mut w), 0, "heir's own rule overrides competing merged ancestors");
+}

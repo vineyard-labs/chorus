@@ -482,13 +482,15 @@ pub fn member_notify_rule(
     Ok(if which == "dms" { "fronting".into() } else { "always".into() })
 }
 
-/// THE server answer to "who speaks here by default" (D-074, D-103, IDENTITY §4.4, D-443): the
-/// account's `autoproxy:<channel>` pref read into `c` (`mode`, and the sticky `member`), then core's
-/// one rule, [`chorus_core::speaker::default_speaker_with_lineage`], with the account's lineage at
-/// `at`. The caller fills the rest of `c` (who fronts, the latest authors here, who may speak).
-/// `members` mode reaches core as `member` with the first chosen speaker the account may still
-/// write as (D-103), so a REST send never writes every room speaker as a co-author. `None`: the
-/// room is set to `off`, nobody by default.
+/// THE server answer to "who speaks here by default" (D-074, D-103, IDENTITY §4.4, D-443): reads
+/// the account's `autoproxy:<channel>` pref (`mode` and sticky `member` or `members`), then asks
+/// core's choke point with the account's lineage at `at`. The caller fills the rest of `c` (who
+/// fronts, the latest authors here, who may speak). `members` mode calls
+/// [`chorus_core::speaker::default_speaker_from_choices`] so core picks the first chosen speaker the
+/// account may still write as through lineage before falling back (D-103), so a REST send never
+/// writes every room speaker as a co-author; every other mode calls
+/// [`chorus_core::speaker::default_speaker_with_lineage`]. `None`: the room is set to `off` with no
+/// chosen speakers, nobody by default.
 pub fn default_speaker(
     conn: &Connection,
     account: &str,
