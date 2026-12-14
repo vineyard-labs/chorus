@@ -396,8 +396,9 @@ never an erase, and a device evicting old data locally to save space deletes not
 - **Restore** from Android or web puts the item back exactly where it was (same id, same time,
   revisions intact). Only the account that deleted it (or authored it) can restore it.
 - Edit history is kept forever too.
-- The only way to truly erase something is the server admin CLI (`chorus-server purge`), with a
-  confirmation and a log entry. There is no purge in the apps.
+- The only way to truly erase applied history is the server admin CLI (`chorus-server purge`), with a
+  confirmation and a log entry. There is no purge of applied history in the apps (the sole narrow
+  in-app exception is D-262 for proven never-applied held changes, `IDENTITY.md` §8.7).
 
 ## 9. Performance budgets (requirements)
 

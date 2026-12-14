@@ -73,8 +73,8 @@ CREATE INDEX op_message_ref ON op(json_extract(payload, '$.message_id'))
 
 Rules:
 
-- Ops are never updated except `status`. Never deleted except by an explicit purge from the
-  server CLI only (`chorus-server purge`, `purge.rs`; logged to `data/purge.log`): it rewrites
+- Ops are never updated except `status`. Applied ops are never deleted except by an explicit purge
+  from the server CLI (`chorus-server purge`, `purge.rs`; logged to `data/purge.log`): it rewrites
   the payloads of purged ops to `{"purged":true}` plus the structural fields it must keep
   (`data_locations::TOMBSTONE_KEYS`: `channel_id`, `reply_to`, `visibility`, `thread_id`,
   `parent_message_id`, `space_id` - where the content was and who could see it, never text, names,
@@ -83,9 +83,18 @@ Rules:
   those ids. Filtered per-account digests can change when projections disappear; their cache is
   cleared with the purge. Core treats such an op as opaque (`op::is_purged`): stored, never projected, on the
   server and on every device that receives it, and a device may not send one (`op::validate_new`).
-  Apps cannot purge (D-053). Everything else that
-  can hold the target's content is declared in `data_locations.rs` (D-443, D-457) and erased in
-  the same transaction; the file is then rewritten so its free pages keep nothing.
+  Apps cannot purge applied history (D-053). The one narrow in-app exception is **D-262** (`IDENTITY.md`
+  §8.7), which covers **only** proven **never-applied** held ops: an indivisible `front.review_resolve`
+  v2 `erase` group triggers a scoped registry rule (`purge::erase_never_applied_held_op` /
+  `data_locations::PurgeTarget::NeverAppliedHeldOp`) that rewrites only the target op's payload to
+  `{"purged":true}` (keeping its id), clears only held-ledger/derived caches (`front_held`,
+  `identity_ledger_checkpoint`, `scope_digest`) and advances the tombstone watermark so replicas and
+  restores invalidate O together, and **never touches** follower history, space views, notifications,
+  or any applied state; it is refused for any op that was ever applied or replaced by a folded op.
+  Audit logging (`data/purge.log`), derived export artifact cleanup, and free-page scrubbing (`VACUUM`)
+  run in resumable D-462 after-commit work rather than inside the SQLite write transaction.
+  For CLI purges, everything else that can hold the target's content is declared in `data_locations.rs`
+  (D-443, D-457) and cleared transactionally, with free pages scrubbed afterward.
 - A new table, or a new text/blob column on a table that is not a projection, must be declared in
   `crates/chorus-server/src/data_locations.rs` (content, or plain with a reason, and its purge
   rule); `the_schema_holds_no_unregistered_user_content` fails until it is.
