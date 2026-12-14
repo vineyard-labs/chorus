@@ -106,7 +106,8 @@ import { closedFor, lineageOf } from '../lineage';
   const ours = $derived(new Set(members(projection).map((m) => m.id)));
   const own = (id: string) => ours.has(id);
   const lineage = $derived(lineageOf(projection, me));
-  const writers = $derived(members(projection).filter((m) => !m.deleted && !m.archived && canWriteAs(projection, m.id, me) && (!lineage || lineage.current(m.id).includes(m.id))));
+  const liveTargets = $derived(lineage ? new Set(lineage.currentIds(members(projection).map((m) => m.id))) : null);
+  const writers = $derived(members(projection).filter((m) => !m.deleted && !m.archived && canWriteAs(projection, m.id, me) && (!liveTargets || liveTargets.has(m.id))));
   const privates = $derived(space.kind === 'dm'
     ? channels(projection, space.id).filter((c) => !c.archived && c.kind === 'member_dm' && isShown(c))
     : []);

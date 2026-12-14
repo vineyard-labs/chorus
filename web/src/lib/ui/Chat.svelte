@@ -201,9 +201,10 @@
   }
   // the speaker chip before anyone picks: one rule in core (SPEC §5.2)
   // in a private chat only its members of ours speak (D-098; the server refuses anyone else)
+  const liveTargets = $derived(lineage ? new Set(lineage.currentIds(members(projection).map((m) => m.id))) : null);
   const ownSenders = $derived(closedForUs ? [] : members(projection).filter((m) =>
     canWriteAs(projection, m.id, sync.accountId) &&
-    (sides?.mine.length ? allowedMine.includes(m.id) : !lineage || lineage.current(m.id).includes(m.id))));
+    (sides?.mine.length ? allowedMine.includes(m.id) : !liveTargets || liveTargets.has(m.id))));
   const lastOwnAuthors = $derived(msgs.findLast((m) => m.account_id === sync.accountId && !m.deleted)?.authors ?? []);
   const liveFronting = $derived(resolveMemberPool(lineage, frontingMembers));
   // the room's speakers (D-103): the composer offers each with a tap; their messages sit on our side
