@@ -39,7 +39,7 @@ use crate::oplog;
 /// - `2`: replays previously opaque relation v2 patches and indexes their ordered ends (0043).
 /// - `3`: D-537 four-state sparse overrides + v3 `"inherit"`, replay-derived relation provenance
 ///   and separate explicit legacy Contains targets, and `pref.op_id` tie-breaking (0044, R2a1).
-pub const PROJECTION_VERSION: u32 = 3;
+pub const PROJECTION_VERSION: u32 = 4;
 pub const PROJECTION_VERSION_KEY: &str = "projection_version";
 pub const NEEDS_REBUILD_MESSAGE: &str =
     "this database needs a one-time rebuild: start the server once, or stop it and run `chorus-server rebuild`";
@@ -72,8 +72,9 @@ pub const NEEDS_REBUILD_MESSAGE: &str =
 /// Version 3 preserves four-state relationship overrides + v3 `"inherit"` (D-537), records
 /// replay-derived relation provenance and explicit legacy Contains targets, and stores `pref.op_id`
 /// for canonical `(HLC, op_id)` tie-breaking (0044, R2a1).
+/// Version 4 projects system.set v2 schedules and recognizes relationship conditions (R2b, 0045).
 #[cfg(test)]
-const PROJECTION_GOLDEN_PIN: (u32, &str) = (3, "0827c975d90f0a325c50162acc4642fa2485ae7558fbad906e08aeacdeea7a83");
+const PROJECTION_GOLDEN_PIN: (u32, &str) = (4, "15101e2a0d1b7321a72d94e2c3e4df9e22ec514de55c42f34ad9cfbf4fdb467e");
 
 /// Read the stored projection-rules version from `server_meta` (`0` when absent).
 pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -2952,7 +2953,8 @@ mod tests {
             let op = Op {
                 id: chorus_core::id::new_id(ts as u64, [step as u8; 10]),
                 kind: kind.into(),
-                v: chorus_core::op::CURRENT_V,
+                // `system.set` v2 is the structural `time_rules` patch (R2b); every other op is v1
+                v: if payload.get("time_rules").is_some() { 2 } else { chorus_core::op::CURRENT_V },
                 scope: scope.into(),
                 entity_id: id.map(str::to_string),
                 hlc: chorus_core::hlc::Hlc { pt: ts as u64, c: 0, node: 0 },
@@ -3112,8 +3114,19 @@ mod tests {
             serde_json::json!({"entries": [{"subject_type": "member", "subject_id": mem, "level": "front", "is_primary": true}]}),
         );
         add("pref.set", &acct_scope, None, serde_json::json!({"key": "theme", "value": "dark"}));
+        // R2b: the zone, then a schedule bound to it (D-200), so `system.time_rules` is pinned too
+        add("system.set", &acct_scope, Some(&acct), serde_json::json!({"timezone": "Asia/Manila"}));
+        add(
+            "system.set",
+            &acct_scope,
+            Some(&acct),
+            serde_json::json!({"time_rules": {"version": 1, "tz": "Asia/Manila", "transitions": [[0, 480]], "covered_until": 40_000_000_000_i64}}),
+        );
 
         rebuild(&mut c).unwrap();
+        let rules: Option<String> =
+            c.query_row("SELECT time_rules FROM system WHERE account_id = ?1", [&acct], |r| r.get(0)).unwrap();
+        assert!(rules.is_some_and(|r| r.contains("Asia/Manila")), "the v2 schedule projects (R2b)");
 
         // Assert every covered op kind produced projected rows so a silent no-op cannot hide in the digest.
         for table in [

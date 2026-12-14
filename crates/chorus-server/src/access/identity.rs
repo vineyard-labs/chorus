@@ -12,6 +12,7 @@
 //! | Input | Source |
 //! | --- | --- |
 //! | `Config.account_id` | the caller's account |
+//! | `Config.time_rules` | `system.time_rules`, decoded through `identity::condition::from_fields` (R2b) |
 //! | `Config.limit` | `pref` key `identity.limit`, device `''`; clamped 1..=32, else 8 |
 //! | `Config.members[].archived` / `.deleted` | `member.archived_at` / `member.deleted_at` (not null) |
 //! | `Config.members[].is_self` | `member.is_self` |
@@ -1771,8 +1772,16 @@ fn load_config(conn: &Connection, account: &str) -> anyhow::Result<Config> {
 
     let lineage = crate::remap::load(conn, account)?;
     let (types, relations) = relation_rows(conn, account)?;
+    let rules_json: Option<String> = conn
+        .query_row("SELECT time_rules FROM system WHERE account_id=?1", [account], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let time_rules = chorus_core::identity::condition::from_fields(
+        &serde_json::json!({"time_rules":rules_json.and_then(|s|serde_json::from_str::<serde_json::Value>(&s).ok())}),
+    );
     let config = Config {
         account_id: account.to_string(),
+        time_rules,
         limit,
         members,
         groups,

@@ -64,6 +64,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     // IDENTITY §3.6, §5.3 step 2 (R2a1): replay-derived relation provenance + explicit legacy
     // Contains link columns + canonical pref.op_id. Reserved in NUMBERS.md.
     ("0044_rel_prov", include_str!("../migrations/0044_rel_prov.sql")),
+    ("0045_time_rules", include_str!("../migrations/0045_time_rules.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.
@@ -74,6 +75,13 @@ const CHANNEL_ROOT: &str = "0041_channel_root";
 
 /// Run one migration's SQL and the steps it needs in Rust, in the caller's transaction.
 fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
+    if name == "0045_time_rules"
+        && tx.query_row("SELECT count(*) > 0 FROM pragma_table_info('system') WHERE name = 'time_rules'", [], |r| {
+            r.get::<_, bool>(0)
+        })?
+    {
+        return Ok(());
+    }
     // 0043 is atomic. A rewound snapshot may already have the entire migration.
     if name == "0043_identity_relations" && tx.table_exists(None, "relation_end")? {
         return Ok(());

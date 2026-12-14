@@ -229,6 +229,7 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | --- | --- | --- |
 | `account.set` | `{fields}` display_name, handle, avatar, settings; the server writes one `{handle}` at enrolment (and once for older accounts) so devices know it offline (D-126) | LWW-F |
 | `system.set` | `{fields}` name, tag, description, colour, terminology, timezone | LWW-F |
+| `system.set` | `{time_rules}` (v2: `{version, tz, tz_clock?, transitions, covered_until}`, D-200, migration 0045) | LWW-F schedule bound to winning timezone; `identity::condition::merge_time_rules` rejects stale-zone renewals and preserves historical offsets |
 | `member.create` | full initial fields | APP (then LWW-F) |
 | `member.set` | `{fields}` any subset of member columns; `handles` must be ≤5 distinct claims, each unique on the server, a deleted member's claims included (ingest acks `conflict`, D-126, D-146) | LWW-F |
 | `member.archive` / `member.unarchive` | `{}` | LWW-F on `archived_at` |

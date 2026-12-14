@@ -15,6 +15,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
 # fields projected some other way; say where, so a reader can check
 HANDLED = {
+    ('system', 'time_rules'): 'system.time_rules JSON via core identity::condition::merge_time_rules (0045_time_rules)',
     ('*', 'fields'): 'generic `.set` payload: its keys are the columns',
     ('message', 'authors'): 'message_author (+ segment authors)',
     ('message', 'segments'): 'message_segment / message_segment_author',
