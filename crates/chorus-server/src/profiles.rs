@@ -405,6 +405,51 @@ pub fn visible_card(conn: &Connection, viewer: &str, member: &str) -> anyhow::Re
     Ok(Some(card))
 }
 
+/// One live v1 relationship row as the profile card lists it: id, `to_kind`, `to_id`, `to_label`,
+/// note, audience, and its type's name.
+type ListedRelationship = (String, String, Option<String>, Option<String>, Option<String>, Value, Option<String>);
+
+/// The profile card's v1 relationship listing (`from_member_id` rows of a live type), isolated
+/// here until R2f2b moves the profile's relations onto the resolver's ends (IDENTITY_STEP2 row 3):
+/// a display listing, never an access answer (`access::identity` owns those, D-443).
+fn listed_relationships(conn: &Connection, owner: &str, member: &str) -> anyhow::Result<Vec<ListedRelationship>> {
+    let mut st = conn.prepare_cached("SELECT r.id,r.to_kind,r.to_id,r.to_label,r.note,r.visibility,t.name
+        FROM relationship r JOIN relationship_type t ON t.id=r.type_id AND t.account_id=r.account_id AND t.deleted_at IS NULL
+        WHERE r.account_id=?1 AND r.from_member_id=?2 AND r.deleted_at IS NULL ORDER BY t.name,r.id")?;
+    let rows = st
+        .query_map(params![owner, member], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                json_of(r.get(5)?),
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// The stored v1 target (`to_kind`, `to_id`) of `author`'s relationship row `id`, isolated with
+/// [`listed_relationships`] until R2f2b: what a sparse `relationship.set` keeps when it names no
+/// target of its own.
+fn stored_target(
+    conn: &Connection,
+    id: &str,
+    author: &str,
+) -> anyhow::Result<Option<(Option<String>, Option<String>)>> {
+    Ok(conn
+        .query_row(
+            "SELECT to_kind,to_id FROM relationship WHERE id=?1 AND account_id=?2",
+            params![id, author],
+            // a set without `to_kind` upserts the row with it empty
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?)
+}
+
 pub(crate) fn target_member(conn: &Connection, kind: &str, id: &str) -> anyhow::Result<Option<String>> {
     Ok(match kind {
         "member" => Some(id.into()),
@@ -424,22 +469,7 @@ pub(crate) fn target_member(conn: &Connection, kind: &str, id: &str) -> anyhow::
 /// and the target's current profile visibility must allow this reader, on every request.
 pub fn relationships(conn: &Connection, viewer: &str, owner: &str, member: &str) -> anyhow::Result<Value> {
     let v = Viewer::of(conn, viewer, owner)?;
-    let mut st = conn.prepare_cached("SELECT r.id,r.to_kind,r.to_id,r.to_label,r.note,r.visibility,t.name
-        FROM relationship r JOIN relationship_type t ON t.id=r.type_id AND t.account_id=r.account_id AND t.deleted_at IS NULL
-        WHERE r.account_id=?1 AND r.from_member_id=?2 AND r.deleted_at IS NULL ORDER BY t.name,r.id")?;
-    let rows = st
-        .query_map(params![owner, member], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                json_of(r.get(5)?),
-                r.get::<_, Option<String>>(6)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let rows = listed_relationships(conn, owner, member)?;
     let mut items = Vec::new();
     for (id, kind, to, label, note, audience, name) in rows {
         if !v.allows(&audience) {
@@ -642,14 +672,7 @@ pub fn relationship_write_allowed(conn: &Connection, author: &str, o: &chorus_co
     }
     // Audience-only edits and tombstones don't need a target that is still shared.
     let existing = match o.entity() {
-        Some(id) => conn
-            .query_row(
-                "SELECT to_kind,to_id FROM relationship WHERE id=?1 AND account_id=?2",
-                params![id, author],
-                // a set without `to_kind` upserts the row with it empty
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
-            )
-            .optional()?,
+        Some(id) => stored_target(conn, id, author)?,
         None => None,
     };
     let kind =
