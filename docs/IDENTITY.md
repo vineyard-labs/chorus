@@ -2667,7 +2667,7 @@ In step 1 a Dual type or row sets no level, nor does a second member's pref nami
 contained group (D-521): only `one_shown` display acts, which an old device simply does not do
 (§5.4.1); step 2's server derives `ident4` via `sync::needs_for` over all applied ops (and
 backfills `account.needs` on deploy, covering live/deleted Duals, custom functional v2 patches and
-changed Contains templates, so step 2's web and Android builds state `ident4` in the same deploy,
+changed Contains templates, judged per accepted patch so an edit later reverted still counts, so step 2's web and Android builds state `ident4` in the same deploy,
 §13.2). A Basic name-only custom relationship type (v1 `reltype.set` with every effect off, D-534)
 sets **no** capability. The migration of §3.6 sets no capability (old devices keep reading the pref), nor does the shipped
 Contains template written unchanged, nor the stable legacy link row (`contains:<m>`) written with

@@ -474,8 +474,6 @@ pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_
     let mut rel_type_ids: BTreeMap<RowKey<'_>, String> = BTreeMap::new();
     let mut rel_ends: BTreeMap<RowKey<'_>, serde_json::Value> = BTreeMap::new();
 
-    let mut type_clocks: BTreeMap<RowKey<'_>, crate::lww::Clocks> = BTreeMap::new();
-    let mut type_fields: BTreeMap<RowKey<'_>, serde_json::Map<String, serde_json::Value>> = BTreeMap::new();
     let mut type_ever_functional: BTreeSet<RowKey<'_>> = BTreeSet::new();
 
     for &o in &sorted {
@@ -503,12 +501,6 @@ pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_
                 }
             }
             "reltype.set" => {
-                let clocks = type_clocks.entry(key).or_default();
-                let won = crate::lww::apply_fields(clocks, o.hlc, payload);
-                let fields = type_fields.entry(key).or_default();
-                for (k, v) in won {
-                    fields.insert(k, v);
-                }
                 if crate::identity::reltype_fields_are_functional(payload) {
                     type_ever_functional.insert(key);
                 }
@@ -524,14 +516,6 @@ pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_
             needed.insert(cap);
         }
     };
-
-    // Check folded Contains types (split patches matching §5.4's template set no capability).
-    for ((scope, entity), fields) in &type_fields {
-        let Some(acct) = scope.strip_prefix("account:") else { continue };
-        if crate::identity::is_contains_type(acct, entity) && !crate::identity::contains_type_matches_template(fields) {
-            add(CAP_IDENT4);
-        }
-    }
 
     for &o in &sorted {
         let acct = o.scope.strip_prefix("account:");
@@ -618,8 +602,14 @@ pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_
                 if crate::identity::payload_enables_see_messages(p, true) {
                     add(CAP_IDENT4);
                 }
-                if !crate::identity::is_contains_type(acct, entity) && crate::identity::reltype_fields_are_functional(p)
-                {
+                if crate::identity::is_contains_type(acct, entity) {
+                    // Every accepted patch, not the final fold: a change to the Contains template
+                    // needs ident4 even once it is reverted, so live prefixes, backfill and replay
+                    // all agree (R2a1 r2, Astra M2). Split patches of the template itself match.
+                    if !crate::identity::contains_type_matches_template(p) {
+                        add(CAP_IDENT4);
+                    }
+                } else if crate::identity::reltype_fields_are_functional(p) {
                     add(CAP_IDENT4);
                 }
             }
@@ -7398,5 +7388,45 @@ mod tests {
         let ordinary = crate::identity::fold_legacy_contains_link([&other]);
         assert_eq!(ordinary.link_op_id.as_deref(), Some(other.id.as_str()));
         assert_eq!(ordinary.explicit_ends, Some(ends.clone()));
+    }
+
+    /// R2a1 r2 (Astra M2, IDENTITY §11.1): an accepted change to the Contains template needs ident4
+    /// even once it is reverted. Every prefix the server ever derived from (live, one op at a time)
+    /// and the whole history (backfill, rebuild replay) agree, in every arrival order.
+    #[test]
+    fn reverted_contains_template_edits_keep_ident4_in_backfill() {
+        let acct = crate::id::new_id(900, [1; 10]);
+        let scope = format!("account:{acct}");
+        let contains_ty = crate::identity::contains_type_id(&acct);
+        let (_, [tv1, tv2]) = crate::identity::template_patches(&acct, "contains").unwrap();
+        let mk = |t: u64, v: u32, payload: serde_json::Value| -> Op {
+            let mut o = local_op(t, "reltype.set", &scope, Some(&contains_ty), payload);
+            o.v = v;
+            assert!(matches!(crate::op::validate_new(&o), Ok(crate::op::Known::Yes(_))), "{o:?}");
+            o
+        };
+        let v1 = mk(1000, 1, tv1);
+        let v2 = mk(1001, 2, tv2);
+        let edit = mk(1010, 2, serde_json::json!({"priority": 1}));
+        let restore = mk(1020, 2, serde_json::json!({"priority": 0}));
+        let ident4_release: &[&str] = &[CAP_SEAL1, CAP_IDENT2, CAP_IDENT4];
+        assert_eq!(needs_for([&v1, &v2], ident4_release), Vec::<String>::new(), "the template alone");
+
+        let ops = [&v1, &v2, &edit, &restore];
+        let orders: [[usize; 4]; 6] =
+            [[0, 1, 2, 3], [0, 1, 3, 2], [3, 2, 1, 0], [2, 0, 3, 1], [1, 3, 0, 2], [3, 0, 1, 2]];
+        for enabled in [ident4_release, ALL_CAPS] {
+            let whole = needs_for(ops, enabled);
+            assert_eq!(whole, vec![CAP_IDENT4], "whole history");
+            for order in orders {
+                let arrived: Vec<&Op> = order.iter().map(|&i| ops[i]).collect();
+                let mut live: BTreeSet<String> = BTreeSet::new();
+                for k in 1..=arrived.len() {
+                    live.extend(needs_for(arrived[..k].iter().copied(), enabled));
+                }
+                assert_eq!(live.into_iter().collect::<Vec<_>>(), whole, "live prefixes, order {order:?}");
+                assert_eq!(needs_for(arrived.iter().copied(), enabled), whole, "replay, order {order:?}");
+            }
+        }
     }
 }
