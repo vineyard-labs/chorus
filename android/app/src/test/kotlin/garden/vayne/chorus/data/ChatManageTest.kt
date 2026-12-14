@@ -228,4 +228,86 @@ class ChatManageTest {
         val explicitBlank = ChatManage.precheckAuthors("", emptyList<String>(), LineageFixture.wren)
         assertTrue(ChatManage.canSendNow(model, "ch", LineageFixture.ME, explicitBlank).ok)
     }
+
+    private fun msg(id: String, channel: String, author: String = LineageFixture.wren) =
+        ChatMessage(id, channel, listOf(author), "hi", 10L, null, "all", emptySet(), LineageFixture.ME, null, emptyList())
+
+    /** A replica projection that knows where these messages were written. */
+    private fun projection(vararg rows: Pair<String, String>) = org.json.JSONObject().put("rows", org.json.JSONObject()
+        .put("message", org.json.JSONObject().apply {
+            for ((id, channel) in rows) put(id, org.json.JSONObject().put("exists", true)
+                .put("fields", org.json.JSONObject().put("channel_id", channel)))
+        }))
+
+    @Test fun switchingFromThreadAToThreadBWhoseParentIsUnknownRefusesTheSend() {
+        val m = LineageFixture.model()
+        val perms = ChannelPermissions.snapshot(org.json.JSONObject().put("rows", org.json.JSONObject()
+            .put("space", org.json.JSONObject().put("h", org.json.JSONObject().put("exists", true)
+                .put("fields", org.json.JSONObject().put("kind", "internal").put("owner_account_id", LineageFixture.ME))))))
+        val chA = ChatChannel("chA", "h", "text", "a", null)
+        val chB = ChatChannel("chB", "h", "text", "b", null)
+        val thA = ChatChannel("thA", "h", "thread", "A", "pmA")
+        val thB = ChatChannel("thB", "h", "thread", "B", "pmB")
+        // pmA is loaded; pmB is in no index (and, at first, in no replica row)
+        fun build(loadB: Boolean) = Model(m.members, m.groups, m.membership, emptyList(), m.since, m.switches,
+            spaces = listOf(ChatSpace("h", "internal", "Home")), channels = listOf(chA, chB, thA, thB),
+            chatMessages = mapOf("chA" to listOf(msg("pmA", "chA"))) + (if (loadB) mapOf("chB" to listOf(msg("pmB", "chB"))) else emptyMap()),
+            channelPermissionState = perms, lineage = m.lineage)
+        val model = build(loadB = false)
+        val me = LineageFixture.ME
+        val authors = listOf(LineageFixture.wren)
+
+        // the composer's read of thread A is not thread B's, so B has no parent and does not send
+        val readA = ChatThreads.ParentRead("thA", "pmA", chA, msg("pmA", "chA"))
+        assertEquals(readA, ChatThreads.parentFor(readA, thA))
+        assertNull(ChatThreads.parentFor(readA, thB))
+        val shownB = ChatThreads.parentFor(readA, thB)?.channel ?: ChatThreads.parentChannel(model, thB)
+        assertFalse(ChatManage.threadSendingReady(thB, shownB))
+
+        // inside the store turn: unknown ancestry refuses, whatever parent the composer still holds
+        val unknown = ChatManage.SendTurn(model) { projection() }
+        assertEquals("This thread is no longer available.", runCatching { unknown.liveThreadParent(thB, chA) }.exceptionOrNull()?.message)
+        assertEquals("This thread is no longer available.", runCatching { unknown.liveThreadParent(thB, null) }.exceptionOrNull()?.message)
+        // the replica knows pmB is in chB: A's parent is a mismatch, B's own is the answer
+        val known = ChatManage.SendTurn(model) { projection("pmB" to "chB") }
+        assertEquals("This thread is no longer available.", runCatching { known.liveThreadParent(thB, chA) }.exceptionOrNull()?.message)
+        assertEquals(chB, known.liveThreadParent(thB, chB))
+        assertNull("not a thread", known.liveThreadParent(chA, null))
+
+        // a same-space hint never wins over ancestry the indexes know
+        val loadedB = build(loadB = true)
+        assertTrue(ChatManage.canSendNow(loadedB, "thB", me, authors, parentChannelHint = chB).ok)
+        assertFalse(ChatManage.canSendNow(loadedB, "thB", me, authors, parentChannelHint = chA).ok)
+    }
+
+    @Test fun changingTheParentsKeptSpeakersDuringStagingIsHonoured() {
+        val m = LineageFixture.model()
+        val ash = LineageFixture.ash
+        val wren = LineageFixture.wren
+        val me = LineageFixture.ME
+        val perms = ChannelPermissions.snapshot(org.json.JSONObject().put("rows", org.json.JSONObject()
+            .put("space", org.json.JSONObject().put("dm", org.json.JSONObject().put("exists", true)
+                .put("fields", org.json.JSONObject().put("kind", "dm").put("owner_account_id", me))))))
+        // the composer read the parent while it was kept to Ash and Wren
+        val shown = ChatChannel("ch_parent", "dm", "member_dm", "Parent", null, listOf(ash, wren))
+        // while files staged, Ash was taken off it; Wren keeps it open
+        val live = shown.copy(memberIds = listOf(wren))
+        val th = ChatChannel("th", "dm", "thread", "Thread", "pm1")
+        val front = listOf(Entry("member", wren, "front", true), Entry("member", ash, "front", false))
+        fun model(loaded: Boolean) = Model(m.members, m.groups, m.membership, front, m.since, m.switches,
+            spaces = listOf(ChatSpace("dm", "dm", "Robin")), channels = listOf(live, th),
+            chatMessages = if (loaded) mapOf("ch_parent" to listOf(msg("pm1", "ch_parent"))) else emptyMap(),
+            channelPermissionState = perms, lineage = m.lineage)
+
+        for (loaded in listOf(true, false)) {
+            val latest = model(loaded)
+            // the old object's kept speakers do not stand in for the live parent's
+            assertFalse("loaded=$loaded", ChatManage.canSendNow(latest, "th", me, listOf(ash), parentChannelHint = shown).ok)
+            assertTrue("loaded=$loaded", ChatManage.canSendNow(latest, "th", me, listOf(wren), parentChannelHint = shown).ok)
+            // the store turn resolves the live parent, with today's kept speakers
+            val parent = ChatManage.SendTurn(latest) { projection("pm1" to "ch_parent") }.liveThreadParent(th, shown)
+            assertEquals(listOf(wren), parent?.memberIds)
+            assertFalse(ChatManage.canSendNow(latest, "th", me, listOf(ash), parentChannelHint = parent).ok)
+        }
+    }
 }

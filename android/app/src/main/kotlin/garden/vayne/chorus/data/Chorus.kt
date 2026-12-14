@@ -269,48 +269,54 @@ class Chorus private constructor(private val ctx: Context) {
 
     /**
      * Validate [validateAndBuild] against the live store-thread model and commit all produced ops in
-     * one synchronous store-dispatcher turn with no suspension gap in between.
+     * one synchronous store-dispatcher turn with no suspension gap in between. The turn
+     * ([ChatManage.SendTurn]) also answers a thread's live ancestry.
      */
     internal suspend fun <T> sendValidated(
         expectedEditorOwner: String? = null,
-        validateAndBuild: (Model, String) -> Pair<List<ChatManage.QueuedOp>, T>,
-    ): T = ChatManage.runValidatedSend(
-        dispatcher = dispatcher,
-        readLatest = {
-            check(expectedEditorOwner == null || editorOwner == expectedEditorOwner) { "The account changed. Reopen this draft in its account." }
-            check(_status.value != Status.StorageError) { "The local replica could not be saved." }
-            val r = replica ?: error("not set up")
-            val account = device?.accountId.orEmpty()
-            readForSend(signedOut, rebuildPending.get(), _model.value, projectionCache, { r.projection() }, account,
-                System.currentTimeMillis()) to account
-        },
-        validateAndBuild = validateAndBuild,
-        commit = { ops ->
-            val r = replica ?: error("not set up")
-            val now = deviceNow()
-            val frames = mutableListOf<JSONArray>()
-            for (spec in ops) {
-                val acting = Trash.actingMember(spec.kind, _model.value)
-                val n = JSONObject().put("kind", spec.kind).put("scope", spec.scope)
-                    .put("entity_id", spec.entityId ?: JSONObject.NULL)
-                    .put("payload", spec.payload).put("member_id", acting ?: JSONObject.NULL)
-                    .put("user_time", JSONObject.NULL)
-                val out = JSONObject(r.createRecords(n.toString(), now, bytes()))
-                frames += out.getJSONArray("frames")
-            }
-            try {
-                store.save(r.takeRecordChanges())
-            } catch (e: Exception) {
-                storageFailed(e)
-                throw e
-            }
-            rebuild()
-            refreshHeld(r)
-            for (f in frames) sendAll(f)
-            syncReady.value = false
-            SyncWork.enqueue(ctx)
-        },
-    )
+        validateAndBuild: ChatManage.SendTurn.(Model, String) -> Pair<List<ChatManage.QueuedOp>, T>,
+    ): T {
+        var turn: ChatManage.SendTurn? = null
+        return ChatManage.runValidatedSend(
+            dispatcher = dispatcher,
+            readLatest = {
+                check(expectedEditorOwner == null || editorOwner == expectedEditorOwner) { "The account changed. Reopen this draft in its account." }
+                check(_status.value != Status.StorageError) { "The local replica could not be saved." }
+                val r = replica ?: error("not set up")
+                val account = device?.accountId.orEmpty()
+                val read = readForSend(signedOut, rebuildPending.get(), _model.value, projectionCache, { r.projection() }, account,
+                    System.currentTimeMillis())
+                turn = read
+                read.sendModel to account
+            },
+            validateAndBuild = { latest, account -> checkNotNull(turn).validateAndBuild(latest, account) },
+            commit = { ops ->
+                val r = replica ?: error("not set up")
+                val now = deviceNow()
+                val frames = mutableListOf<JSONArray>()
+                for (spec in ops) {
+                    val acting = Trash.actingMember(spec.kind, _model.value)
+                    val n = JSONObject().put("kind", spec.kind).put("scope", spec.scope)
+                        .put("entity_id", spec.entityId ?: JSONObject.NULL)
+                        .put("payload", spec.payload).put("member_id", acting ?: JSONObject.NULL)
+                        .put("user_time", JSONObject.NULL)
+                    val out = JSONObject(r.createRecords(n.toString(), now, bytes()))
+                    frames += out.getJSONArray("frames")
+                }
+                try {
+                    store.save(r.takeRecordChanges())
+                } catch (e: Exception) {
+                    storageFailed(e)
+                    throw e
+                }
+                rebuild()
+                refreshHeld(r)
+                for (f in frames) sendAll(f)
+                syncReady.value = false
+                SyncWork.enqueue(ctx)
+            },
+        )
+    }
 
     internal suspend fun remapContext(includeHistory: Boolean = false) = withContext(dispatcher) {
         val account = checkNotNull(device).accountId
@@ -1171,12 +1177,12 @@ class Chorus private constructor(private val ctx: Context) {
          * that started or ended since the model was read is read again now, even before its wake job runs.
          */
         internal fun readForSend(signedOut: Boolean, pending: Boolean, current: Model, cache: JSONObject?,
-            projection: () -> String, account: String, now: Long): Model {
+            projection: () -> String, account: String, now: Long): ChatManage.SendTurn {
             check(!signedOut) { SIGNED_OUT_MESSAGE }
             val expired = minOf(current.lineage?.until ?: Long.MAX_VALUE, current.duals?.until ?: Long.MAX_VALUE) <= now
-            if (!pending && !expired) return current
+            if (!pending && !expired) return ChatManage.SendTurn(current) { cache ?: JSONObject(projection()) }
             val p = cache.takeUnless { pending } ?: JSONObject(projection())
-            return Model.parse(p, account, now = now, lineage = current.lineage, duals = current.duals)
+            return ChatManage.SendTurn(Model.parse(p, account, now = now, lineage = current.lineage, duals = current.duals)) { p }
         }
 
         internal suspend fun awaitWakeUntil(

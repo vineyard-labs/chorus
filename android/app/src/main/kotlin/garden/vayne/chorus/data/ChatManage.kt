@@ -17,6 +17,26 @@ object ChatManage {
     data class QueuedOp(val kind: String, val entityId: String?, val payload: JSONObject, val scope: String)
     data class ClosedAnnouncementState(val channelId: String? = null, val closedKey: String? = null)
 
+    /** What one send turn reads on the store thread: the latest model, and the projection it came from. */
+    class SendTurn(val sendModel: Model, projection: () -> JSONObject?) {
+        private val p by lazy(projection)
+
+        /**
+         * A thread's parent channel as the store has it this turn, from its indexes or else the replica's
+         * row for the parent message; null outside threads. Throws when the ancestry is unknown, or when
+         * the composer's [shown] parent is another channel (it was read for another thread, or moved).
+         */
+        fun liveThreadParent(channel: ChatChannel, shown: ChatChannel?): ChatChannel? {
+            if (channel.kind != "thread") return null
+            val live = ChatThreads.parentChannel(sendModel, channel)
+                ?: p?.let { ChatThreads.parentChannelFromProjection(it, sendModel, channel) }
+            check(live != null && (shown == null || shown.id == live.id)) { THREAD_GONE }
+            return live
+        }
+    }
+
+    const val THREAD_GONE = "This thread is no longer available."
+
     /** Run validation and op construction against the latest store-thread model atomically before committing [commit]. */
     suspend fun <T> runValidatedSend(
         dispatcher: CoroutineDispatcher,
@@ -62,14 +82,14 @@ object ChatManage {
         var current = channel
         val seen = HashSet<String>()
         while (current.kind == "thread" && seen.add(current.id)) {
-            if (current === channel && parentChannelHint != null && parentChannelHint.spaceId == current.spaceId) {
-                current = parentChannelHint
-                continue
-            }
-            val parentChannelId = parentHint?.takeIf { it.id == current.parentMessageId }?.channelId
+            val known = parentHint?.takeIf { it.id == current.parentMessageId }?.channelId
                 ?: model.searchMessages.firstOrNull { it.id == current.parentMessageId }?.channelId
                 ?: model.chatMessages.values.asSequence().flatten().firstOrNull { it.id == current.parentMessageId }?.channelId
-                ?: return null
+            // a hinted parent stands only where the indexes know none, and never against them; it is
+            // read again from the model, so its kept speakers are today's, not the hint's
+            val hinted = parentChannelHint?.takeIf { current === channel }?.id
+            if (known != null && hinted != null && known != hinted) return null
+            val parentChannelId = known ?: hinted ?: return null
             current = model.channels.firstOrNull { it.id == parentChannelId && it.spaceId == current.spaceId } ?: return null
         }
         return current
@@ -121,7 +141,7 @@ object ChatManage {
             ?: return SendCheck(false, "This chat is no longer available.")
         if (channel.invalidMembership) return SendCheck(false, "This chat is no longer available.")
         val root = parentChannel(channel, model, parentChannelHint = parentChannelHint)
-            ?: return SendCheck(false, if (channel.kind == "thread") "This thread is no longer available." else "This chat is no longer available.")
+            ?: return SendCheck(false, if (channel.kind == "thread") THREAD_GONE else "This chat is no longer available.")
         closedUi(channel, model, model.knownMemberIds, parentChannelHint = parentChannelHint)?.let { closed ->
             return SendCheck(false, closed.composerLine ?: COMPOSER_CLOSED)
         }

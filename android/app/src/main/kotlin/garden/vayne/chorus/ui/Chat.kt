@@ -332,14 +332,17 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val threads = remember(model) { ChatThreads.summaries(model) }
     val syncParentChannel = remember(model, channel?.id) { channel?.takeIf { it.kind == "thread" }?.let { ChatThreads.parentChannel(model, it) } }
     // the message a thread hangs from, and its channel, from replica metadata when indexes lack them
-    val threadInfo by produceState<Pair<ChatChannel?, ChatMessage?>>(syncParentChannel to null, model, channel?.id, syncParentChannel?.id, viewingAs) {
+    // keyed to the thread and its parent message: a read made for the thread open before is not this one's
+    val threadRead by produceState<ChatThreads.ParentRead?>(null, model, channel?.id, syncParentChannel?.id, viewingAs) {
         val thread = channel?.takeIf { it.kind == "thread" }
         val s = space
-        if (thread == null || s == null) { value = null to null; return@produceState }
-        value = chorus.threadParentInfo(thread, s.kind, model.current, viewingAs)
+        if (thread == null || s == null) { value = null; return@produceState }
+        val (home, parent) = chorus.threadParentInfo(thread, s.kind, model.current, viewingAs)
+        value = ChatThreads.ParentRead(thread.id, thread.parentMessageId, home, parent)
     }
-    val threadParentChannel = threadInfo.first ?: syncParentChannel
-    val threadParent = threadInfo.second
+    val threadInfo = ChatThreads.parentFor(threadRead, channel)
+    val threadParentChannel = threadInfo?.channel ?: syncParentChannel
+    val threadParent = threadInfo?.message
     BackHandler(active && conversationOpen && !infoOpen && channel?.kind == "thread" && threadParentChannel != null) {
         threadParentChannel?.let { selectedChannel = it.id }
     }
@@ -1560,8 +1563,10 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                                 ?: throw IllegalStateException("This chat is no longer available.")
                             val liveSpace = latest.spaces.find { it.id == liveTarget.spaceId }
                                 ?: throw IllegalStateException("This chat is no longer available.")
+                            // a thread's parent as the store has it now; refused when unknown or not the one the composer showed
+                            val liveParent = liveThreadParent(liveTarget, parentChannel)
                             val liveGates = SpacePerms.gates(SpacePerms.here(latest.channelPermissionState, latest.spaceRoles, liveSpace,
-                                directory[liveSpace.id], liveTarget, parentChannel, senderAcct))
+                                directory[liveSpace.id], liveTarget, liveParent, senderAcct))
                             val effectiveAudience = if (audienceSnapshot == "system_only" && !liveGates.aside) "all" else audienceSnapshot
                             val quoted = quotingSnapshot.filter { ChatOrganize.actionMessage(latest, it.id, viewingAs, senderAcct) == it }
                             check(quoted.size == quotingSnapshot.size) { "A quoted message is no longer available." }
@@ -1571,11 +1576,10 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                                 quote = quoted.takeIf { it.isNotEmpty() }?.let { q -> ChatForward.quote(q, ChatForward.sourceName(latest.channels.find { it.id == q.first().channelId }, liveSpace.id), quotePartSnapshot) })
                             val payloadAuthors = payload.getJSONArray("authors").let { a -> List(a.length()) { a.getString(it) } }
                             val sendCheck = ChatManage.canSendNow(latest, liveTarget.id, senderAcct, payloadAuthors,
-                                quotedIds = quoted.map { it.id }, viewingAs = viewingAs, parentChannelHint = parentChannel)
+                                quotedIds = quoted.map { it.id }, viewingAs = viewingAs, parentChannelHint = liveParent)
                             check(sendCheck.ok) { sendCheck.reason ?: "This chat is no longer available." }
-                            val alsoOp = if (sendAlso && parentChannel != null && parentMsg != null) {
-                                val liveParent = latest.channels.find { it.id == parentChannel.id }
-                                    ?: throw IllegalStateException("Parent chat is no longer available.")
+                            val alsoOp = if (sendAlso && liveParent != null && parentMsg != null) {
+                                check(parentMsg.id == liveTarget.parentMessageId) { ChatManage.THREAD_GONE }
                                 val p = ChatCompose.payload(latest, liveParent.id, speakerId, draftSnapshot, cwSnapshot,
                                     effectiveAudience, visibleToSnapshot, liveSpace.kind, replyTo = parentMsg.id, attachmentIds = attachmentIds, accountId = senderAcct)
                                 val alsoAuthors = p.getJSONArray("authors").let { a -> List(a.length()) { a.getString(it) } }

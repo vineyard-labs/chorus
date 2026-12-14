@@ -23,6 +23,13 @@ object ChatThreads {
         }
     }
 
+    /** A thread's parent channel and message as read from the replica for [threadId] hanging from [parentMessageId]. */
+    data class ParentRead(val threadId: String, val parentMessageId: String?, val channel: ChatChannel?, val message: ChatMessage?)
+
+    /** [read] while it is still about [thread]: a read for another thread (the one open before) is none. */
+    fun parentFor(read: ParentRead?, thread: ChatChannel?): ParentRead? =
+        read?.takeIf { thread != null && it.threadId == thread.id && it.parentMessageId == thread.parentMessageId }
+
     /** The channel the thread's parent message was written in. */
     fun parentChannel(model: Model, thread: ChatChannel): ChatChannel? {
         val parent = thread.parentMessageId ?: return null

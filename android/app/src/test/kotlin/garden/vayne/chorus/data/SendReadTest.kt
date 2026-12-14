@@ -59,7 +59,7 @@ class SendReadTest {
         assertTrue(check(current).ok)
         // a sync update ends Ash; its rebuild is queued behind this send, so only the replica has it
         val replica = projected(LineageFixture.Remap(LineageFixture.Change(listOf(ash), emptyList(), "ended"), at = NOW - 500))
-        val (committed, err) = send { Chorus.readForSend(false, true, current, cache, { replica.toString() }, ME, NOW) }
+        val (committed, err) = send { Chorus.readForSend(false, true, current, cache, { replica.toString() }, ME, NOW).sendModel }
         assertTrue("refused: $err", err is IllegalStateException)
         assertEquals(ChatManage.COMPOSER_CLOSED, err?.message)
         assertTrue("nothing written, so the draft stays", committed.isEmpty())
@@ -72,7 +72,7 @@ class SendReadTest {
         val current = Model.parse(p, ME, now = NOW)
         assertTrue(check(current).ok)
         // two hours later, with no rebuild since (the wake job has not run)
-        val (committed, err) = send { Chorus.readForSend(false, false, current, p, { p.toString() }, ME, NOW + 2 * HOUR) }
+        val (committed, err) = send { Chorus.readForSend(false, false, current, p, { p.toString() }, ME, NOW + 2 * HOUR).sendModel }
         assertTrue("refused: $err", err is IllegalStateException)
         assertTrue(committed.isEmpty())
     }
@@ -81,11 +81,11 @@ class SendReadTest {
         val p = projected()
         val current = Model.parse(p, ME, now = NOW)
         var read = false
-        val (committed, err) = send { Chorus.readForSend(true, true, current, p, { read = true; p.toString() }, ME, NOW) }
+        val (committed, err) = send { Chorus.readForSend(true, true, current, p, { read = true; p.toString() }, ME, NOW).sendModel }
         assertEquals(Chorus.SIGNED_OUT_MESSAGE, err?.message)
         assertFalse("the projection was not parsed", read)
         assertTrue(committed.isEmpty())
         // not pending either: the kept model is not handed out
-        assertEquals(Chorus.SIGNED_OUT_MESSAGE, send { Chorus.readForSend(true, false, current, p, { p.toString() }, ME, NOW) }.second?.message)
+        assertEquals(Chorus.SIGNED_OUT_MESSAGE, send { Chorus.readForSend(true, false, current, p, { p.toString() }, ME, NOW).sendModel }.second?.message)
     }
 }
