@@ -702,8 +702,8 @@ pub struct CurrentView<'a> {
     pub(in crate::access) p: &'a Principal,
     pub(in crate::access) chat_reader: crate::access::identity::ChatReader,
     pub(in crate::access) front: HashSet<String>,
-    /// Stored own member ids whose `access::audience` reaches the current front (equals `front`
-    /// when the account has no remaps; resolved through lineage otherwise so Rust and SQL agree).
+    /// Stored own member ids whose `access::audience` reaches the current front, from the warm
+    /// resolution (read through lineage, so Rust, SQL and the reference agree).
     pub(in crate::access) audience_front: HashSet<String>,
     pub(in crate::access) channels: HashMap<String, bool>,
     /// The D-098 verdict per channel, cached for this request (the front cannot change inside one).
@@ -721,16 +721,7 @@ impl<'a> CurrentView<'a> {
     }
     pub fn new_at(conn: &'a Connection, p: &'a Principal, at: i64) -> Result<Self, DataError> {
         let mut chat_reader = crate::access::identity::ChatReader::new(&p.account_id, at);
-        let (front, audience_front) = chat_reader.front_and_audience_front(conn, || -> Result<_, DataError> {
-            let front = crate::api_data::current_front(conn, &Principal::owner(&p.account_id))?;
-            Ok(front["front"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|e| e["subject_type"] == "member" && matches!(e["level"].as_str(), Some("front" | "cocon")))
-                .filter_map(|e| e["subject_id"].as_str().map(str::to_string))
-                .collect())
-        })?;
+        let (front, audience_front) = chat_reader.front_and_audience_front(conn)?;
         Ok(Self {
             conn,
             p,

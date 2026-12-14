@@ -392,6 +392,18 @@ fn sql_search_agrees_with_core() {
     assert!(found > asked / 4 && found < asked, "the queries should sometimes match: {found} of {asked}");
 }
 
+/// A front written straight into `front_interval` (no op) moves the account's presence revision as
+/// a projected `front.*` op does (`Touch::Presence`), so the identity cache, which `CurrentView`'s
+/// front now always comes from (I3f r3), sees it.
+fn front_written(conn: &Connection, account: &str) {
+    conn.execute(
+        "INSERT INTO identity_cache(account_id, presence_seq, presence_op_id) VALUES (?1, 1, lower(hex(randomblob(8))))
+            ON CONFLICT(account_id) DO UPDATE SET presence_seq = presence_seq + 1, presence_op_id = excluded.presence_op_id",
+        [account],
+    )
+    .unwrap();
+}
+
 #[test]
 fn current_search_filters_before_paging_and_context_and_rechecks_front_permissions() {
     let _shared = shared();
@@ -423,8 +435,10 @@ fn current_search_filters_before_paging_and_context_and_rechecks_front_permissio
     assert!(!serde_json::to_string(&second).unwrap().contains("members"));
     assert!(CurrentView::new(&conn, &alice).unwrap().card("members").unwrap().is_none());
     conn.execute("INSERT INTO front_interval(id,account_id,subject_type,subject_id,level,is_primary,position,start_at,start_switch_id,start_tz_offset_min) VALUES ('live',?1,'member','rose','front',1,0,0,'switch',0)",[ALICE]).unwrap();
+    front_written(&conn, ALICE);
     assert!(CurrentView::new(&conn, &alice).unwrap().card("members").unwrap().is_some());
     conn.execute("UPDATE front_interval SET end_at=100 WHERE id='live'", []).unwrap();
+    front_written(&conn, ALICE);
     assert!(CurrentView::new(&conn, &alice).unwrap().card("members").unwrap().is_none());
     conn.execute("INSERT INTO channel_permission(channel_id,target_type,target_id,allow,deny,hlc) VALUES (?1,'account',?2,'[]','[\"view\"]','1')",params![CHANNEL,BOB]).unwrap();
     let denied =
@@ -457,6 +471,7 @@ fn current_search_keeps_exact_chat_scope_and_private_thread_ancestry() {
     let thread = MessageQuery { channel_id: Some("thread".into()), ..q };
     assert_eq!(search::messages(&conn, &alice, &thread).unwrap()["items"], serde_json::json!([]));
     conn.execute("INSERT INTO front_interval(id,account_id,subject_type,subject_id,level,is_primary,position,start_at,start_switch_id,start_tz_offset_min) VALUES ('live',?1,'member','rose','cocon',0,0,0,'switch',0)",[ALICE]).unwrap();
+    front_written(&conn, ALICE);
     assert_eq!(search::messages(&conn, &alice, &thread).unwrap()["items"][0]["id"], "thread-msg");
     assert_eq!(
         search::messages(&conn, &alice, &MessageQuery { q: "violet in:garden".into(), ..thread }).unwrap()["items"],

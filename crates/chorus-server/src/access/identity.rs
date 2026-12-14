@@ -285,25 +285,20 @@ impl ChatReader {
         Ok(Some(access::chat(&config, resolution.counted.value(), &chats, channel, None).visible))
     }
 
-    /// The reader's `(front, audience_front)` sets for `CurrentView`:
-    /// - With nothing beyond the listing ([`beyond_listing`]), calls `legacy_front` directly with
-    ///   zero resolver overhead.
-    /// - Otherwise resolves stages 1–3 at `self.at` so fronting members read through lineage
-    ///   (`Current`) and `audience_front` holds every stored own member id whose `access::audience`
-    ///   intersects `counted.here`, keeping Rust (`CurrentView::audience`) and SQL
-    ///   (`find_message_sql`) 100% equivalent to the core reference evaluator.
-    pub(crate) fn front_and_audience_front<E>(
+    /// The reader's `(front, audience_front)` sets for `CurrentView`, always from the warm
+    /// resolution at `self.at` (stages 1–3, [`identity`]): `front` is the account's `access` pool
+    /// (fronting members read through lineage, `identity.fronting_layers` and the configured
+    /// `access` selection applied), and `audience_front` holds every stored own member id whose
+    /// `access::audience` intersects `counted.here`, keeping Rust (`CurrentView::audience`) and SQL
+    /// (`find_message_sql`) equal to the core reference evaluator.
+    ///
+    /// There is no listing-only shortcut here: the raw front + co-conscious rows are not the access
+    /// pool once the account selects other layers, so a shortcut made an unrelated remap (created,
+    /// then reversed) change what REST and search show (I3f r3, Astra r2 finding 1).
+    pub(crate) fn front_and_audience_front(
         &mut self,
         conn: &Connection,
-        legacy_front: impl FnOnce() -> Result<std::collections::HashSet<String>, E>,
-    ) -> Result<(std::collections::HashSet<String>, std::collections::HashSet<String>), E>
-    where
-        E: From<anyhow::Error>,
-    {
-        if !self.beyond_listing(conn)? {
-            let f = legacy_front()?;
-            return Ok((f.clone(), f));
-        }
+    ) -> anyhow::Result<(std::collections::HashSet<String>, std::collections::HashSet<String>)> {
         let account = self.account.clone();
         let (config, resolution) = self.identity(conn)?;
         let counted = resolution.counted.value();

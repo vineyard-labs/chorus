@@ -923,6 +923,60 @@ fn a_reply_target_is_judged_at_the_sends_now_not_the_wall_clock() {
     assert!(matches!(sent, Ok(Some(_))), "the reply is judged when it is sent: {sent:?}");
 }
 
+/// The access reference's `find` (D-445) over this database's log: the definition REST and search
+/// must agree with.
+fn reference_find(w: &World, account: &str, message: &str, now: i64) -> bool {
+    use chorus_core::access::reference as r;
+    let ops = chorus_server::oplog::applied_after(&w.c, 0, usize::MAX).unwrap();
+    let mut facts = r::Facts::default();
+    let mut st = w.c.prepare("SELECT id, kind FROM account").unwrap();
+    let rows = st.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).unwrap();
+    for (id, kind) in rows.map(Result::unwrap) {
+        facts.accounts.insert(id.clone(), r::AccountRecord { id, kind, exists: true, ..Default::default() });
+    }
+    let world = r::World::from_log(&ops, &facts);
+    r::can(&world, &r::Subject::owner(account, false), r::Action::Find, &r::Object::Message(message.into()), now)
+        .is_allowed()
+}
+
+/// I3f r3 (Astra r2 1): the front handed to the kept-chat predicate is the account's access pool on
+/// every path. With `identity.fronting_layers` = ["front"], a member who is only co-conscious keeps
+/// no chat open, whether or not the account has ever had a remap (an unrelated remap, created and
+/// reversed, used to switch REST and search between two fronts).
+#[test]
+fn the_kept_chat_front_is_the_access_pool_before_during_and_after_an_unrelated_remap() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let b_self = w.member(&b, "Bravo");
+    let wren = w.member(&a, "Wren");
+    let other = w.member(&a, "Other");
+    let (x1, x2) = (w.member(&a, "X1"), w.member(&a, "X2"));
+    w.pref(&a, "identity.fronting_layers", json!(["front"]));
+    w.legacy_switch(&a, json!([World::entry("front", &other), World::entry("cocon", &wren)]));
+    let (space, _) = dm(&mut w, &a, &b);
+    let ch = w.private_channel(&a, &space, "WrenDM", &[&wren]);
+    let msg = w.say(&b, &space, &ch, &[&b_self], "pool_parity_kw for wren");
+    let pa = Principal::owner(&a);
+    let answers = |w: &mut World| {
+        let now = w.at();
+        let mut view = CurrentView::new_at(&w.c, &pa, now).unwrap();
+        let rest = (view.kept_chat_visible(&ch).unwrap(), view.message(&msg).unwrap());
+        let found =
+            search::messages(&w.c, &pa, &MessageQuery { q: "pool_parity_kw".into(), ..Default::default() }).unwrap();
+        let search = !found["items"].as_array().unwrap().is_empty();
+        (rest, search, reference_find(w, &a, &msg, now))
+    };
+    let hidden = ((false, false), false, false);
+    assert_eq!(answers(&mut w), hidden, "before any remap");
+    let t = w.at();
+    let rid = create_remap(&mut w, &a, t, None, json!([remap_entry("u", &[&x1], &[&x2], "replaced")]));
+    assert_eq!(answers(&mut w), hidden, "during an unrelated remap");
+    reverse_remap(&mut w, &a, &rid, true);
+    assert_eq!(answers(&mut w), hidden, "after it is reversed");
+}
+
 /// I3f r2 (F9): kept-chat access through a merge (two members → one), a split beyond the sticky
 /// speaker (one → two: both heirs see and speak, either fronting opens it), and the reversal of an
 /// `ended` remap, which gives the closed chat back.
