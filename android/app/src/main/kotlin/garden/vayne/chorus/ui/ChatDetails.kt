@@ -104,9 +104,10 @@ internal fun ChatInfoPane(chorus: Chorus, channel: ChatChannel, space: ChatSpace
     foreign: Map<String, ForeignAuthor> = emptyMap(), speakerId: String? = null,
     onSpaceChanged: () -> Unit = {}, onOpenChannel: (String) -> Unit = {}, onLeft: () -> Unit = {},
     /** The chat's folders (D-113): saving them, and starting a new folder with this chat. */
-    onFolders: ((ChatFolders.Settings) -> Unit)? = null, onNewFolder: ((String) -> Unit)? = null) {
+    onFolders: ((ChatFolders.Settings) -> Unit)? = null, onNewFolder: ((String) -> Unit)? = null,
+    closedForUs: ChatManage.ClosedChatState? = null, lockedOut: Boolean = false) {
     val p = LocalChorusPalette.current
-    val presence = ChatPresentation.presence(model, channel.id)
+    val presence = Lineage.resolveEntries(model.lineage, ChatPresentation.presence(model, channel.id))
     // a members' chat, or a channel kept to some members, lists just them (D-097, D-099), with
     // everyone inside a subsystem among them
     val included = remember(model, channel.memberIds) { garden.vayne.chorus.data.Subsystems.including(model, channel.memberIds).toSet() }
@@ -151,41 +152,53 @@ internal fun ChatInfoPane(chorus: Chorus, channel: ChatChannel, space: ChatSpace
             else Text("Chat info", color = p.ink, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 12.dp))
             Spacer(Modifier.weight(1f))
             // Edit is the pencil in the bar (F5.26)
-            if (edit != null) ChatIconButton(R.drawable.ic_edit, "Edit", edit)
+            if (!lockedOut && edit != null) ChatIconButton(R.drawable.ic_edit, "Edit", edit)
         }
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             ChannelDisc(channel.copy(name = title), size = 72.dp)
             Text(title, color = p.ink, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 12.dp))
-            // Handover and Notes say what they are; a person's Notes has no space to name (D-093)
-            val kind = subtitle ?: if (channel.special != null) Special.subtitle(channel.special, model.isPerson)
-                else when { space.kind == "dm" || channel.isMemberDm -> "Direct"; space.kind == "internal" -> "Internal"
-                spaceChats.size <= 1 -> "Group"; else -> "Shared · ${space.name}" }
-            val count = when {
-                space.kind == "internal" && !model.isPerson -> "${members.size} ${if (members.size == 1) "member" else "members"}"
-                directory != null && space.kind != "internal" -> "${directory.accounts.size} ${if (directory.accounts.size == 1) "account" else "accounts"}"
-                else -> null
+            if (closedForUs != null) {
+                val openRemap = LocalOpenRemap.current
+                val mod = Modifier.padding(top = 4.dp).let { m ->
+                    val rid = closedForUs.remapId
+                    if (rid != null && openRemap != null) m.clickable { openRemap(rid) } else m
+                }
+                Text(closedForUs.text, color = if (closedForUs.remapId != null) p.accent else p.ink2, fontSize = 13.sp, modifier = mod)
+            } else {
+                // Handover and Notes say what they are; a person's Notes has no space to name (D-093)
+                val kind = subtitle ?: if (channel.special != null) Special.subtitle(channel.special, model.isPerson)
+                    else when { space.kind == "dm" || channel.isMemberDm -> "Direct"; space.kind == "internal" -> "Internal"
+                    spaceChats.size <= 1 -> "Group"; else -> "Shared · ${space.name}" }
+                val count = when {
+                    space.kind == "internal" && !model.isPerson -> "${members.size} ${if (members.size == 1) "member" else "members"}"
+                    directory != null && space.kind != "internal" -> "${directory.accounts.size} ${if (directory.accounts.size == 1) "account" else "accounts"}"
+                    else -> null
+                }
+                // who it stays with: "only The Lanterns" for our own chats
+                val only = model.systemName?.takeIf { it.isNotBlank() && space.kind == "internal" && !model.isPerson && channel.memberIds.isEmpty() && channel.special == null }?.let { "only $it" }
+                listOfNotNull(kind, count, only).joinToString(" · ").takeIf { it.isNotEmpty() }?.let {
+                    Text(it, color = p.ink3, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
+                }
             }
-            // who it stays with: "only The Lanterns" for our own chats
-            val only = model.systemName?.takeIf { it.isNotBlank() && space.kind == "internal" && !model.isPerson && channel.memberIds.isEmpty() && channel.special == null }?.let { "only $it" }
-            listOfNotNull(kind, count, only).joinToString(" · ").takeIf { it.isNotEmpty() }?.let {
-                Text(it, color = p.ink3, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
-            }
-            Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val tile = Modifier.weight(1f)
-                if (notifyLevel == "none") InfoAction(R.drawable.ic_bell, "Unmute", tile) { onNotify(model.accountPrefs.defaultNotify(space.kind, channel.special).takeIf { it != "none" } ?: "mentions") }
-                else InfoAction(R.drawable.ic_bell_off, "Mute", tile) { onNotify("none") }
-                InfoAction(R.drawable.ic_search, "Search", tile, onSearch)
-                InfoAction(R.drawable.ic_pin, "Pinned", tile) { pinsOpen = true }
-                if (onFolders != null) InfoAction(R.drawable.ic_folder, "Folder", tile) { foldersOpen = true }
-            }
-            channel.topic?.takeIf { it.isNotBlank() }?.let { topic ->
-                Column(Modifier.fillMaxWidth().padding(top = 16.dp)) {
-                    Text(topic, color = p.ink, fontSize = 15.sp)
-                    Text("Description", color = p.ink3, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
+            if (!lockedOut) {
+                Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val tile = Modifier.weight(1f)
+                    if (notifyLevel == "none") InfoAction(R.drawable.ic_bell, "Unmute", tile) { onNotify(model.accountPrefs.defaultNotify(space.kind, channel.special).takeIf { it != "none" } ?: "mentions") }
+                    else InfoAction(R.drawable.ic_bell_off, "Mute", tile) { onNotify("none") }
+                    InfoAction(R.drawable.ic_search, "Search", tile, onSearch)
+                    InfoAction(R.drawable.ic_pin, "Pinned", tile) { pinsOpen = true }
+                    if (onFolders != null) InfoAction(R.drawable.ic_folder, "Folder", tile) { foldersOpen = true }
+                }
+                channel.topic?.takeIf { it.isNotBlank() }?.let { topic ->
+                    Column(Modifier.fillMaxWidth().padding(top = 16.dp)) {
+                        Text(topic, color = p.ink, fontSize = 15.sp)
+                        Text("Description", color = p.ink3, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
+                    }
                 }
             }
         }
         }
+        if (!lockedOut) {
         stickyHeader(key = "tabs") {
             Column(Modifier.fillMaxWidth().background(p.surface)) {
                 InfoTabs(listOf("members" to "Members", "media" to "Media", "files" to "Files", "links" to "Links", "polls" to "Polls")
@@ -266,6 +279,7 @@ internal fun ChatInfoPane(chorus: Chorus, channel: ChatChannel, space: ChatSpace
                     if (advanced) ChatPermissions(chorus, model, channel, directory, connections)
                 }
             }
+        }
         }
         }
         }

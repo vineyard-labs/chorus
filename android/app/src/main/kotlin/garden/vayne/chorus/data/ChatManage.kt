@@ -10,6 +10,13 @@ import org.json.JSONObject
 object ChatManage {
     /** The sides of a private chat: our members it is kept to, and the other account's. */
     data class Sides(val mine: List<String>, val theirs: List<String>)
+    data class ClosedChatState(val text: String, val composerLine: String, val remapId: String?)
+
+    fun closedUi(channel: ChatChannel, model: Model, own: Set<String>): ClosedChatState? {
+        val closed = Lineage.closedFor(model.lineage, keptMembers(channel, model, own)) ?: return null
+        val text = Lineage.closedLine(closed.memberIds, model::memberName)
+        return ClosedChatState(text = text, composerLine = "Nobody can speak here — $text.", remapId = closed.remapId)
+    }
 
     /** A channel in a DM space whose `member_ids` name someone; null when it isn't one. D-098 is for
      * DMs only (D-155): a channel kept to some members in a shared space is an ordinary channel. */

@@ -945,7 +945,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val attachments = paneComposer.files
     // a private chat in a DM (D-098): whose it is on each side; someone else's, not here now, is locked
     val paneSides = channel?.let { ChatManage.inheritedSides(it, model, ownIds) }
-    val closedForUs = channel?.let { Lineage.closedFor(model.lineage, ChatManage.keptMembers(it, model, ownIds)) }
+    val closedForUs = channel?.let { ChatManage.closedUi(it, model, ownIds) }
     val paneLocked = channel != null && !shownNow(channel.id)
     val defaultAuthorId = ChatManage.keptSpeaker(paneSides?.mine, channel?.id?.let { ChatSpeaker.pick(model, it) }, here, closedForUs = closedForUs != null)
     val pickedAuthor = selectedAuthor.takeIf { id -> id.isNotEmpty() && (model.lineage == null || id in model.lineage.current(id)) }
@@ -986,6 +986,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         else -> c.name
     }
     fun infoSubtitle(c: garden.vayne.chorus.data.ChatChannel, s: ChatSpace): String? = when {
+        closedForUs != null -> closedForUs.text
         paneLocked -> "Opens while its member is here"
         paneSides != null -> if (paneSides.mine.isNotEmpty()) "Private · ${paneSides.mine.joinToString(" & ", transform = ::nameOf)}"
             else "Private chat · ${dmPartner?.shownName ?: "Direct message"}"
@@ -1040,14 +1041,15 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             onEditFolders = { foldersAt = it ?: "" }, onFolders = { saveFolders(it) }, opened = channel?.id, onSpaceAction = spaceRowsAction,
             onNewShared = { error = null; newChat = "shared" })
         if (expanded) VerticalDivider(Modifier.fillMaxHeight(), color = p.line)
-        if (pane == "info" && !expanded && channel != null && space != null && !paneLocked) {
+        if (pane == "info" && !expanded && channel != null && space != null && (!paneLocked || closedForUs != null)) {
             ChatInfoPane(chorus, channel, space, model, messages, library, directory[space.id], { infoOpen = false; searchHere = true },
                 { infoOpen = false }, model.accountPrefs.channelNotify(channel.id, space.kind, channel.special), ::setNotify,
                 onShowMessage = { infoOpen = false; jumpTo = it }, modifier = Modifier.weight(1f), title = infoTitle(channel, space),
                 subtitle = infoSubtitle(channel, space), connections = connections, foreign = shownAuthors + privateCards,
                 speakerId = replySpeakerId, onSpaceChanged = { refresh++ }, onOpenChannel = { id -> selectedChannel = id; infoOpen = false; conversationOpen = true },
                 onLeft = { selectedSpace = ""; selectedChannel = ""; infoOpen = false; conversationOpen = false; refresh++ },
-                onFolders = { saveFolders(it) }, onNewFolder = { infoOpen = false; conversationOpen = false; foldersAt = it })
+                onFolders = { saveFolders(it) }, onNewFolder = { infoOpen = false; conversationOpen = false; foldersAt = it },
+                closedForUs = closedForUs, lockedOut = paneLocked)
         } else if (expanded || pane == "conversation") Column(Modifier.weight(1f).fillMaxHeight()) {
         Row(Modifier.fillMaxWidth().background(p.surface), verticalAlignment = Alignment.CenterVertically) {
             val inThread = channel?.kind == "thread"
@@ -1063,11 +1065,12 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             else channel?.let { ChannelDisc(if (dmName != null) it.copy(name = dmName) else it,
                 member = threadParent?.let { model.authorIds(it).firstOrNull() }?.let(model::member).takeIf { inThread }, size = 36.dp) }
             // tapping the title opens the chat's info (F5.2)
-            Column(Modifier.weight(1f).then(if (channel != null && !expanded && !paneLocked) Modifier.clickable(onClickLabel = "Chat info") { infoOpen = true }
+            Column(Modifier.weight(1f).then(if (channel != null && !expanded && (!paneLocked || closedForUs != null)) Modifier.clickable(onClickLabel = "Chat info") { infoOpen = true }
                 else Modifier).padding(horizontal = 8.dp, vertical = 10.dp)) {
                 Text(if (inThread) "Thread" else dmName ?: channel?.let { c -> if (c.isMemberDm || space?.kind == "dm" || c.special != null) c.name else "# ${c.name}" } ?: "Chat", color = p.ink, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, lineHeight = 22.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(typingLabel ?: if (paneLocked) "Opens while its member is here"
+                Text(typingLabel ?: if (closedForUs != null) closedForUs.text
+                    else if (paneLocked) "Opens while its member is here"
                     else if (paneSides != null && !inThread) (if (paneSides.mine.isNotEmpty()) "Private · ${paneSides.mine.joinToString(" & ", transform = ::nameOf)}"
                         else "Private chat · ${dmPartner?.shownName ?: "Direct message"}")
                     else if (inThread && syncStatus == Status.Live) "in ${threadParentChannel?.name ?: "a channel"} · ${ChatThreads.repliesLabel(messages.size)}"
@@ -1125,6 +1128,21 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         else {
         if (channel == null) {
             Text("No channels in this space yet.", color = p.ink2, modifier = Modifier.padding(24.dp))
+        } else if (closedForUs != null) {
+            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.SpaceBetween) {
+                Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                    val openRemap = LocalOpenRemap.current
+                    val mod = Modifier.clip(RoundedCornerShape(999.dp)).background(p.surface2).let { m ->
+                        val rid = closedForUs.remapId
+                        if (rid != null && openRemap != null) m.clickable { openRemap(rid) } else m
+                    }.padding(horizontal = 14.dp, vertical = 6.dp)
+                    Text(closedForUs.text, color = if (closedForUs.remapId != null) p.accent else p.ink2,
+                        fontSize = 12.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, modifier = mod)
+                }
+                HorizontalDivider(color = p.line)
+                Text(closedForUs.composerLine, color = p.ink3, fontSize = 12.sp, textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().background(p.surface).padding(horizontal = 16.dp, vertical = 12.dp))
+            }
         } else if (paneLocked) {
             Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically)) {
@@ -1359,12 +1377,10 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         Column(Modifier.fillMaxWidth().background(p.surface).padding(horizontal = 12.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             val senderAccount = chorus.device?.accountId.orEmpty()
-            val ownSenders = remember(model, senderAccount, paneSides, closedForUs) {
-                if (closedForUs != null) emptyList()
-                else ChatCompose.members(model, senderAccount).filter { paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine }
+            val ownSenders = remember(model, senderAccount, paneSides) {
+                ChatCompose.members(model, senderAccount).filter { paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine }
             }
-            val author = if (closedForUs != null) null
-                else ownSenders.find { it.id == pickedAuthor } ?: defaultAuthorId?.let(model::member)
+            val author = ownSenders.find { it.id == pickedAuthor } ?: defaultAuthorId?.let(model::member)
             // The last preview stays up while the next one is parsed, so the "As …" line and the send
             // button don't blink on every keystroke; sending parses the draft again itself.
             val authorPreview by produceState<ChatCompose.Preview?>(null, draft, author?.id, model, senderAccount) {
@@ -1727,7 +1743,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         }
         }
     }
-        if (expanded && channel != null && space != null && !paneLocked) {
+        if (expanded && channel != null && space != null && (!paneLocked || closedForUs != null)) {
             VerticalDivider(Modifier.fillMaxHeight(), color = p.line)
             ChatInfoPane(chorus, channel, space, model, messages, library, directory[space.id], { searchHere = true },
                 notifyLevel = model.accountPrefs.channelNotify(channel.id, space.kind, channel.special), onNotify = ::setNotify,
@@ -1735,7 +1751,8 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 subtitle = infoSubtitle(channel, space), connections = connections, foreign = shownAuthors + privateCards,
                 speakerId = replySpeakerId, onSpaceChanged = { refresh++ }, onOpenChannel = { id -> selectedChannel = id },
                 onLeft = { selectedSpace = ""; selectedChannel = ""; refresh++ },
-                onFolders = { saveFolders(it) }, onNewFolder = { foldersAt = it })
+                onFolders = { saveFolders(it) }, onNewFolder = { foldersAt = it },
+                closedForUs = closedForUs, lockedOut = paneLocked)
         }
     }
     }
