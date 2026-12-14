@@ -229,17 +229,15 @@ pub fn suspended_count(conn: &Connection) -> anyhow::Result<i64> {
 
 // ─── the account's sealed state (ENCRYPTION §9.1, E2a) ───────────────────────
 
-/// What the server keeps of a hello's `caps`: the names enabled in this release
-/// (`chorus_core::sync::ENABLED_CAPS_FOR_RELEASE`), once each. A hello may be as long as a frame,
-/// and its caps stay with the device's row, its session and its socket; a name no account can need
-/// here decides nothing. A newer core's other names are let go, never refused, and it states them
-/// again to a newer server, which it reaches by a new hello.
+/// What the server keeps of a hello's `caps`: every name a core defines
+/// (`chorus_core::sync::ALL_CAPS`), once each. A hello may be as long as a frame, and its caps stay
+/// with the device's row, its session and its socket, so other names are let go, never refused; a
+/// newer core states them again to a newer server, which it reaches by a new hello. Defined names
+/// this release does not enable yet are kept: after a rollback, or a newer database restored into
+/// this build, `account.needs` may already name one, and a device stating it must still meet the
+/// gate (R2a1 r2, Fox M2).
 pub fn known_caps(stated: &[String]) -> Vec<String> {
-    chorus_core::sync::ENABLED_CAPS_FOR_RELEASE
-        .iter()
-        .filter(|c| stated.iter().any(|s| s == *c))
-        .map(|c| c.to_string())
-        .collect()
+    chorus_core::sync::ALL_CAPS.iter().filter(|c| stated.iter().any(|s| s == *c)).map(|c| c.to_string()).collect()
 }
 
 /// What a device of `account` must state in `hello.caps` to write and to be sent envelopes
@@ -459,6 +457,28 @@ mod tests {
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
         conn
+    }
+
+    /// R2a1 r2 (Fox M2): a rollback to this build, or a newer database restored into it, keeps an
+    /// `account.needs` that names a capability this release does not enable yet (R2a2's `ident4`
+    /// backfill). The account's devices state it, and the server keeps it from their hello, so they
+    /// still meet the gate: no "Update Chorus" lock that nothing would clear. Names no core defines
+    /// are still let go, and each name is kept once.
+    #[test]
+    fn a_rollback_keeps_devices_meeting_needs_outside_the_release() {
+        use chorus_core::sync::{CAP_IDENT2, CAP_IDENT4, CAP_SEAL1, ENABLED_CAPS_FOR_RELEASE};
+        assert!(!ENABLED_CAPS_FOR_RELEASE.contains(&CAP_IDENT4), "this build is the one rolled back to");
+        let conn = db();
+        conn.execute("INSERT INTO account(id, kind, handle, created_at) VALUES ('a', 'system', 'a', 0)", []).unwrap();
+        conn.execute("UPDATE account SET needs = '[\"ident2\",\"ident4\"]' WHERE id = 'a'", []).unwrap();
+        let stated: Vec<String> =
+            [CAP_SEAL1, CAP_IDENT2, CAP_IDENT4, "ident9", CAP_IDENT4].iter().map(|c| c.to_string()).collect();
+        let caps = known_caps(&stated);
+        assert_eq!(caps, vec![CAP_SEAL1, CAP_IDENT2, CAP_IDENT4], "every defined name, once; ident9 let go");
+        assert_eq!(gate_of(&conn, "a", &caps).unwrap(), Gate::Met);
+        // A device that really is older stays below the gate.
+        let older = known_caps(&[CAP_SEAL1.to_string(), CAP_IDENT2.to_string()]);
+        assert_eq!(gate_of(&conn, "a", &older).unwrap(), Gate::Level);
     }
 
     /// Review finding 5: the state change and its log line are one write. A log that cannot be
