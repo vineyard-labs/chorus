@@ -8,7 +8,7 @@
   import { channels, members, selfMember, type ChannelRow, type MemberRow, type SpaceRow } from '../data';
   import { canEditSpace, canInvite, existingPrivate, privateSides, roleIn } from '../chat-manage';
   import { canWriteAs } from '../posts';
-import { closedFor, lineageOf } from '../lineage';
+import { lineageOf } from '../lineage';
   import { accountName, addToSpace, connections, leaveSpace, spaceFronts, type SpaceAccount, type SpaceFrontEntry, type SpaceInfo } from '../spaces';
   import { canSetPermissions, canShare, permsFor } from '../space-perms';
   import { discGlyph, frontsByAccount, REFRESH_MS } from '../space-fronts';
@@ -173,12 +173,7 @@ import { closedFor, lineageOf } from '../lineage';
 {:else if space.kind === 'dm'}
   {#if sides?.mine.length}
     {@const liveMine = lineage ? lineage.currentIds(sides.mine) : sides.mine}
-    {@const closed = closedFor(lineage, sides.mine)}
-    {#if closed}
-      <p class="note"><Icon name="lock" size={16} /> Nobody can speak here anymore.</p>
-    {:else}
-      <p class="note"><Icon name="lock" size={16} /> Private to {liveMine.map(nameOf).join(' & ')}. It shows only while they're fronting or co-conscious, and only they write here. This is privacy within your system, not a lock: you all share this account.</p>
-    {/if}
+    <p class="note"><Icon name="lock" size={16} /> Private to {liveMine.map(nameOf).join(' & ')}. It shows only while they're fronting or co-conscious, and only they write here. This is privacy within your system, not a lock: you all share this account.</p>
   {:else if sides?.theirs.length}
     <p class="note"><Icon name="lock" size={16} /> A private chat with {sides.theirs.map(nameOf).join(' & ')}: the rest of their system doesn't see it.</p>
   {/if}

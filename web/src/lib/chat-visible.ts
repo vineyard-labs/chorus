@@ -7,7 +7,7 @@ import { canWriteAs } from './posts';
 import { chatPrefs, privateVisible } from './chat-list';
 import { privateSides } from './chat-manage';
 import { bodyPresence } from './front-view';
-import { closedFor, lineageOf } from './lineage';
+import { closedFor, lineageOf, type Lineage } from './lineage';
 import type { Projection } from './sync/client';
 
 /** Resolve thread privacy through every ancestor, refusing incomplete or cyclic ancestry. */
@@ -98,4 +98,23 @@ export function canSendNow(
     return { ok: false, reason: 'Choose who is speaking first.', authors: [] };
   }
   return { ok: true, authors: [...authors] };
+}
+
+/** Last message in the view whose authors' current membership can still speak now (used for ArrowUp edit). */
+export function latestEditableMessage<T extends { deleted?: boolean; account_id?: string; occurred_at: number; authors: string[] }>(
+  msgs: readonly T[],
+  accountId: string,
+  writableIds: ReadonlySet<string>,
+  lineage?: Lineage | null,
+): T | undefined {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m.deleted || m.account_id !== accountId || !m.authors.length) continue;
+    const ok = m.authors.every((id) => {
+      const cur = lineage ? lineage.current(id) : [id];
+      return cur.length > 0 && cur.every((h) => writableIds.has(h));
+    });
+    if (ok) return m;
+  }
+  return undefined;
 }

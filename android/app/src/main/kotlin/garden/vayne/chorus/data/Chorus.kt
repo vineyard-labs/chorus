@@ -601,9 +601,7 @@ class Chorus private constructor(private val ctx: Context) {
         lineageTimer?.cancel()
         val at = until(model).takeIf { it != Long.MAX_VALUE }
         lineageTimer = if (at == null) null else scope.launch {
-            // in short steps: a delay stands still while the phone sleeps
-            while (true) delay((at - System.currentTimeMillis()).takeIf { it > 0 }?.coerceAtMost(10 * 60_000L) ?: break)
-            rebuild()
+            awaitWakeUntil(at, onWake = { rebuild() })
         }
     }
 
@@ -1099,5 +1097,16 @@ class Chorus private constructor(private val ctx: Context) {
 
         fun get(ctx: Context): Chorus =
             instance ?: synchronized(this) { instance ?: Chorus(ctx.applicationContext).also { instance = it } }
+
+        internal suspend fun awaitWakeUntil(
+            at: Long,
+            nowMs: () -> Long = System::currentTimeMillis,
+            wait: suspend (Long) -> Unit = { delay(it) },
+            onWake: () -> Unit,
+        ) {
+            // in short steps: a delay stands still while the phone sleeps
+            while (true) wait((at - nowMs()).takeIf { it > 0 }?.coerceAtMost(10 * 60_000L) ?: break)
+            onWake()
+        }
     }
 }

@@ -10,20 +10,41 @@ import org.json.JSONObject
 object ChatManage {
     /** The sides of a private chat: our members it is kept to, and the other account's. */
     data class Sides(val mine: List<String>, val theirs: List<String>)
-    data class ClosedChatState(val text: String, val composerLine: String, val remapId: String?)
+    data class ClosedChatState(val text: String, val composerLine: String?, val remapId: String?, val isDm: Boolean)
     data class SendCheck(val ok: Boolean, val reason: String? = null, val authors: List<String> = emptyList())
+    data class ClosedAnnouncementState(val channelId: String? = null, val closedKey: String? = null)
 
-    fun closedUi(channel: ChatChannel, model: Model, own: Set<String>): ClosedChatState? {
-        val closed = Lineage.closedFor(model.lineage, keptMembers(channel, model, own)) ?: return null
-        val text = Lineage.closedLine(closed.memberIds, model::memberName)
-        return ClosedChatState(text = text, composerLine = "You can't write here any more.", remapId = closed.remapId)
+    const val COMPOSER_CLOSED = "You can't write here any more."
+
+    fun nextClosedAnnouncement(
+        prev: ClosedAnnouncementState,
+        channelId: String?,
+        closedKey: String?,
+        text: String,
+    ): Pair<ClosedAnnouncementState, String?> {
+        if (channelId != prev.channelId) return ClosedAnnouncementState(channelId, closedKey) to null
+        if (closedKey == null) return ClosedAnnouncementState(channelId, null) to null
+        if (closedKey != prev.closedKey) return ClosedAnnouncementState(channelId, closedKey) to text
+        return prev to null
     }
 
-    private fun parentChannel(channel: ChatChannel, model: Model): ChatChannel? {
+    fun closedUi(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null): ClosedChatState? {
+        val root = parentChannel(channel, model, parentHint) ?: return null
+        val space = model.spaces.firstOrNull { it.id == root.spaceId }
+        val dmSides = sides(root, space, own)
+        val kept = if (space?.kind == "internal") root.memberIds else dmSides?.mine.orEmpty()
+        val closed = Lineage.closedFor(model.lineage, kept) ?: return null
+        val isDm = dmSides?.mine?.isNotEmpty() == true
+        val text = Lineage.closedLine(closed.memberIds, model::memberName)
+        return ClosedChatState(text = text, composerLine = if (isDm) COMPOSER_CLOSED else null, remapId = closed.remapId, isDm = isDm)
+    }
+
+    private fun parentChannel(channel: ChatChannel, model: Model, parentHint: ChatMessage? = null): ChatChannel? {
         var current = channel
         val seen = HashSet<String>()
         while (current.kind == "thread" && seen.add(current.id)) {
-            val parentChannelId = model.searchMessages.firstOrNull { it.id == current.parentMessageId }?.channelId
+            val parentChannelId = parentHint?.takeIf { it.id == current.parentMessageId }?.channelId
+                ?: model.searchMessages.firstOrNull { it.id == current.parentMessageId }?.channelId
                 ?: model.chatMessages.values.asSequence().flatten().firstOrNull { it.id == current.parentMessageId }?.channelId
                 ?: return null
             current = model.channels.firstOrNull { it.id == parentChannelId } ?: return null
@@ -40,16 +61,16 @@ object ChatManage {
     }
 
     /** Raw kept member ids for [channel] (resolving thread ancestry), used to detect `closed_for_us`. */
-    fun keptMembers(channel: ChatChannel, model: Model, own: Set<String>): List<String> {
-        val root = parentChannel(channel, model) ?: return emptyList()
+    fun keptMembers(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null): List<String> {
+        val root = parentChannel(channel, model, parentHint) ?: return emptyList()
         val space = model.spaces.firstOrNull { it.id == root.spaceId }
         return if (space?.kind == "internal") root.memberIds else sides(root, space, own)?.mine.orEmpty()
     }
 
     /** Threads inherit the parent channel's speaker restriction as well as visibility. Our side
      * includes everyone inside a listed subsystem, resolved through lineage, as the server does. */
-    fun inheritedSides(channel: ChatChannel, model: Model, own: Set<String>): Sides? {
-        val root = parentChannel(channel, model) ?: return null
+    fun inheritedSides(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null): Sides? {
+        val root = parentChannel(channel, model, parentHint) ?: return null
         return sides(root, model.spaces.firstOrNull { it.id == root.spaceId }, own)
             ?.let { it.copy(mine = Subsystems.including(model, it.mine)) }
     }
@@ -75,7 +96,7 @@ object ChatManage {
             return SendCheck(false, "This thread is no longer available.")
         }
         closedUi(channel, model, model.knownMemberIds)?.let { closed ->
-            return SendCheck(false, closed.composerLine)
+            return SendCheck(false, closed.composerLine ?: COMPOSER_CLOSED)
         }
         val openable = ChatOrganize.openable(model, viewingAs, accountId)
         if (!openable(channelId)) {

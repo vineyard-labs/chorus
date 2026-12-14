@@ -102,6 +102,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -957,8 +958,16 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val pollOptions = paneComposer.options
     val attachments = paneComposer.files
     // a private chat in a DM (D-098): whose it is on each side; someone else's, not here now, is locked
-    val paneSides = channel?.let { ChatManage.inheritedSides(it, model, ownIds) }
-    val closedForUs = channel?.let { ChatManage.closedUi(it, model, ownIds) }
+    val paneSides = channel?.let { ChatManage.inheritedSides(it, model, ownIds, threadParent) }
+    val closedForUs = channel?.let { ChatManage.closedUi(it, model, ownIds, threadParent) }
+    val view = LocalView.current
+    val closedKey = closedForUs?.let { it.remapId ?: channel?.let { c -> ChatManage.keptMembers(c, model, ownIds, threadParent).joinToString(",") } }
+    var closedAnnouncement by remember { mutableStateOf(ChatManage.ClosedAnnouncementState()) }
+    LaunchedEffect(channel?.id, closedKey) {
+        val (nextState, announce) = ChatManage.nextClosedAnnouncement(closedAnnouncement, channel?.id, closedKey, closedForUs?.text.orEmpty())
+        closedAnnouncement = nextState
+        if (!announce.isNullOrEmpty()) view.announceForAccessibility(announce)
+    }
     val paneLocked = channel != null && !shownNow(channel.id)
     val senderAccount = chorus.device?.accountId.orEmpty()
     val ownSenders = remember(model, senderAccount, paneSides) {
@@ -1085,13 +1094,14 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 else Modifier).padding(horizontal = 8.dp, vertical = 10.dp)) {
                 Text(if (inThread) "Thread" else dmName ?: channel?.let { c -> if (c.isMemberDm || space?.kind == "dm" || c.special != null) c.name else "# ${c.name}" } ?: "Chat", color = p.ink, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, lineHeight = 22.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(typingLabel ?: if (closedForUs != null) closedForUs.text
+                val normalSubtitle = if (inThread && syncStatus == Status.Live) "in ${threadParentChannel?.name ?: "a channel"} · ${ChatThreads.repliesLabel(messages.size)}"
+                    else ChatPresentation.subtitle(syncStatus != Status.Live, readerName, unreadCount,
+                        partnerFront ?: specialLine ?: space?.let { spaceLabel(it, directory[it.id], chorus.device?.accountId.orEmpty()) }.orEmpty())
+                Text(typingLabel ?: if (closedForUs != null) (if (paneSides != null && !inThread) "Private chat · ${dmPartner?.shownName ?: "Direct message"}" else normalSubtitle)
                     else if (paneLocked) "Opens while its member is here"
                     else if (paneSides != null && !inThread) (if (paneSides.mine.isNotEmpty()) "Private · ${paneSides.mine.joinToString(" & ", transform = ::nameOf)}"
                         else "Private chat · ${dmPartner?.shownName ?: "Direct message"}")
-                    else if (inThread && syncStatus == Status.Live) "in ${threadParentChannel?.name ?: "a channel"} · ${ChatThreads.repliesLabel(messages.size)}"
-                    else ChatPresentation.subtitle(syncStatus != Status.Live, readerName, unreadCount,
-                    partnerFront ?: specialLine ?: space?.let { spaceLabel(it, directory[it.id], chorus.device?.accountId.orEmpty()) }.orEmpty()),
+                    else normalSubtitle,
                     color = if (typingLabel != null || syncStatus != Status.Live) p.accent else p.ink3, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 2)
             }
             ChatIconButton(R.drawable.ic_search, "Search this chat", { searchHere = true })
@@ -1144,19 +1154,19 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         else {
         if (channel == null) {
             Text("No channels in this space yet.", color = p.ink2, modifier = Modifier.padding(24.dp))
-        } else if (closedForUs != null) {
+        } else if (closedForUs != null && closedForUs.isDm) {
             Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.SpaceBetween) {
                 Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
                     val openRemap = LocalOpenRemap.current
                     val mod = Modifier.clip(RoundedCornerShape(999.dp)).background(p.surface2).let { m ->
                         val rid = closedForUs.remapId
-                        if (rid != null && openRemap != null) m.clickable { openRemap(rid) } else m
+                        if (rid != null && openRemap != null) m.clickable(role = Role.Button, onClickLabel = "Open remap") { openRemap(rid) } else m
                     }.padding(horizontal = 14.dp, vertical = 6.dp)
                     Text(closedForUs.text, color = if (closedForUs.remapId != null) p.accent else p.ink2,
                         fontSize = 12.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, modifier = mod)
                 }
                 HorizontalDivider(color = p.line)
-                Text(closedForUs.composerLine, color = p.ink3, fontSize = 12.sp, textAlign = TextAlign.Center,
+                Text(closedForUs.composerLine.orEmpty(), color = p.ink3, fontSize = 12.sp, textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth().background(p.surface).padding(horizontal = 16.dp, vertical = 12.dp))
             }
         } else if (paneLocked) {

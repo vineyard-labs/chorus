@@ -236,6 +236,31 @@ export class Lineage {
 export const closedLine = (memberIds: readonly string[], name: (id: string) => string): string =>
   `${andNames(memberIds.map(name))} ${memberIds.length === 1 ? 'is' : 'are'} no longer present`;
 
+export const COMPOSER_CLOSED = "You can't write here any more.";
+
+export interface ClosedAnnouncementState {
+  channelId?: string;
+  closedKey: string | null;
+}
+
+export function nextClosedAnnouncement(
+  prev: ClosedAnnouncementState,
+  channelId: string | undefined,
+  closedKey: string | null,
+  text: string,
+): { state: ClosedAnnouncementState; announce: string } {
+  if (channelId !== prev.channelId) {
+    return { state: { channelId, closedKey }, announce: '' };
+  }
+  if (!closedKey) {
+    return { state: { channelId, closedKey: null }, announce: '' };
+  }
+  if (closedKey !== prev.closedKey) {
+    return { state: { channelId, closedKey }, announce: text };
+  }
+  return { state: prev, announce: '' };
+}
+
 /** §4.5: when all of our kept members in a private chat ended with no live heirs, return them and
  * the ending remap id so Chat / Chat info can show `"<name> is no longer present"`. */
 export function closedFor(

@@ -50,8 +50,8 @@
   import { startFrom } from '../new-chat';
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
-  import { canSendNow, chatShown, privacyChannel } from '../chat-visible';
-  import { andNames, asRead, authorIds, authorText, closedFor, closedLine, lineageOf, privateWith, readMarks, resolveMemberPool, subjectLine } from '../lineage';
+  import { canSendNow, chatShown, latestEditableMessage, privacyChannel } from '../chat-visible';
+  import { andNames, asRead, authorIds, authorText, closedFor, closedLine, COMPOSER_CLOSED, lineageOf, nextClosedAnnouncement, privateWith, readMarks, resolveMemberPool, subjectLine, type ClosedAnnouncementState } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
   import { editDraft, inputDraft, markupDraft, parseComposer, updateDraft, mentionAt, mentionChoices, replaceSelection, unicodeEmoji, type MentionChoice, type ComposerDraft } from '../chat-composer';
   import { groups } from '../data';
@@ -140,6 +140,10 @@
   const sides = $derived(privacyRoot && space ? privateSides(privacyRoot, space, (id) => ownIds.has(id)) : null);
   const closedIds = $derived(sides?.mine.length ? sides.mine : privacyRoot && space?.kind === 'internal' && privacyRoot.member_ids?.length ? privacyRoot.member_ids : []);
   const closedForUs = $derived(closedFor(lineage, closedIds));
+  const isDmClosed = $derived(!!closedForUs && !!sides);
+  const closedKey = $derived(closedForUs && closedIds.length ? (closedForUs.remapId ?? closedForUs.memberIds.join(',')) : null);
+  let closedAnnouncementState: ClosedAnnouncementState = { closedKey: null };
+  let liveClosed = $state('');
   const allowedMine = $derived(sides?.mine.length ? chatMembers(projection, sync.accountId, lineage)(sides.mine) : []);
   // someone's private chat that isn't ours to look at now: its words stay out, and nothing is marked read
   const lockedOut = $derived(!!current && !shownNow(current));
@@ -801,7 +805,7 @@
       if (e.key === 'Escape') { e.preventDefault(); dismissedMention = `${draft}|${cursor}`; return; }
     }
     if (e.key === 'ArrowUp' && !draft && !editing && !replyTo && !quoting && !pending.length && !pollOn && !lockedOut) {
-      const latest = visibleMsgs.findLast((m) => !m.deleted && m.account_id === sync.accountId && (!sides?.mine.length || m.authors.every((id) => sides.mine.includes(id))));
+      const latest = latestEditableMessage(visibleMsgs, sync.accountId, new Set(ownSenders.map((m) => m.id)), lineage);
       if (latest) { e.preventDefault(); startEdit(latest); } return;
     }
     if (e.key === 'Escape' && (emojiPicker || completion.length)) { emojiPicker = false; e.preventDefault(); return; }
@@ -992,6 +996,13 @@
   // the conversation's face and words (Figma F5.21 header and info)
   const nameOf = (id: string) => { const m = people.get(id); return m?.display_name ?? m?.name ?? 'Someone'; };
   const closedText = $derived(closedForUs ? closedLine(closedForUs.memberIds, nameOf) : null);
+  $effect(() => {
+    const res = nextClosedAnnouncement(closedAnnouncementState, current?.id, closedKey, closedText ?? '');
+    const switchedChannel = res.state.channelId !== closedAnnouncementState.channelId;
+    closedAnnouncementState = res.state;
+    if (res.announce) liveClosed = res.announce;
+    else if (!closedKey || switchedChannel) liveClosed = '';
+  });
   const systemName = $derived(String(projection.rows.system?.[sync.accountId]?.fields.name ?? 'your system'));
   const roomTitle = $derived(lockedOut ? 'Private chat' : current?.kind === 'thread' ? 'Thread'
     : sides?.theirs.length ? sides.theirs.map(nameOf).join(' & ')
@@ -1002,9 +1013,12 @@
   // a channel is named with its # (Figma F5.16); a chat that carries a person's or a space's name is not
   const headTitle = $derived(!lockedOut && current && current.kind !== 'thread' && current.kind !== 'member_dm' && !current.special && roomTitle === current.name && space?.kind !== 'dm' ? `# ${roomTitle}` : roomTitle);
   const roomSubtitle = $derived.by(() => {
-    if (closedText) return closedText;
-    if (lockedOut) return 'Opens while its member is here';
     if (current?.kind === 'thread') return parentChannel ? `in #${parentChannel.name}` : '';
+    if (closedForUs) {
+      if (sides && space) return `Private chat · ${spaceTitle(space, directory.get(space.id), sync.accountId)}`;
+      return space?.kind === 'internal' && !homeHidden ? `Internal · only ${systemName}` : '';
+    }
+    if (lockedOut) return 'Opens while its member is here';
     if (current?.special) {
       const line = specialSubtitle(current.special, homeHidden);
       return current.special === 'handover' && line ? `${line} · ${roomMembers.length} members` : line ?? '';
@@ -1537,6 +1551,7 @@
         </details>
       {/if}
     </header>
+    <p class="sr-only" aria-live="polite">{liveClosed}</p>
     {#if searchHere && current}
       <div class="search-overlay">{#key current.id}<Search {projection} {dark} channelId={current.id} onclose={() => searchHere = false}
         onopen={(m) => { searchHere = false; void tick().then(() => showMessage(m)); }} />{/key}</div>
@@ -1610,9 +1625,9 @@
           {#if o.cw}<div class="hint">Content warning: {o.cw}</div>{:else}<p><RichText text={o.text} entities={o.entities} emoji={emojiById} /></p>{/if}
         </article>
       {/each}
-      {#if closedForUs && closedText}
+      {#if isDmClosed && closedForUs && closedText}
         <div class="service closure">
-          {#if closedForUs.remapId}<a href="#/members/remap/{closedForUs.remapId}">{closedText}</a>{:else}<span>{closedText}</span>{/if}
+          {#if closedForUs.remapId}<a href="#/members/remap/{encodeURIComponent(closedForUs.remapId)}">{closedText}</a>{:else}<span>{closedText}</span>{/if}
         </div>
       {:else if lockedOut}
         <div class="locked" role="status">
@@ -1690,7 +1705,7 @@
     {/if}
     {#if mentionedUnread.length && !lockedOut}<button class="jump-latest jump-mention" onclick={jumpMention} aria-label="{mentionedUnread.length} unread {mentionedUnread.length === 1 ? 'mention' : 'mentions'}{readerName ? ` for ${readerName}` : ''}">@ · {mentionedUnread.length}</button>{/if}
     {#if (!atLatest || returnTo) && !lockedOut}<button class="jump-latest" onclick={jumpLatest} aria-label={returnTo ? 'Back to where you jumped from' : `Jump to latest${pendingUnread ? `, ${pendingUnread} unread` : ''}`}>{returnTo ? '↓ Back' : `↓ Latest${pendingUnread ? ` · ${pendingUnread}` : ''}`}</button>{/if}
-    {#if notSent.length}
+    {#if !lockedOut && notSent.length}
       <ul class="not-sent" aria-label="Messages not sent">
         {#each notSent as issue (issue.id)}
           <li>
@@ -1713,7 +1728,7 @@
       </div>
     {/if}
 
-    {#if optionsOpen && !editing}
+    {#if !lockedOut && optionsOpen && !editing}
       <div class="msg-options" role="group" aria-label="Message options">
         <label>Content warning <input aria-label="Content warning" bind:value={cw} placeholder="Optional label" /></label>
         {#if gates.poll}
@@ -1748,7 +1763,7 @@
       </div>
     {/if}
 
-    {#if pending.length}
+    {#if !lockedOut && pending.length}
       <div class="pending-files" aria-label="Attachments ready to send">
         {#each pending as item, i (item.file.name + i)}
           <div class="pending-file">
@@ -1760,7 +1775,7 @@
         {/each}
       </div>
     {/if}
-    {#if uploadError}<p class="upload-error" role="alert">{uploadError}</p>{/if}
+    {#if !lockedOut && uploadError}<p class="upload-error" role="alert">{uploadError}</p>{/if}
     {#if !lockedOut && !editing && roomSpeakerIds.length > 1}
       <div class="speaker-chips" role="radiogroup" aria-label="Who is speaking">
         {#each roomSpeakerIds as id (id)}
@@ -1875,8 +1890,8 @@
       <button class="send" class:ready={editing ? true : canSend} onclick={() => void send()} aria-label={editing ? 'Save' : aside ? 'Send as aside' : 'Send'} title={editing ? 'Save' : aside ? 'Send as aside' : 'Send'}
         disabled={editing ? (editingParts ? !editingParts.some((part) => part.trim()) : !draft.trim()) : !canSend}><Icon name={editing ? 'read' : 'send'} size={20} /></button>
     </div>
-    {:else if closedForUs && closedText}
-      <p class="composer-closed">Nobody can speak here — {closedText}.</p>
+    {:else if isDmClosed}
+      <p class="composer-closed">{COMPOSER_CLOSED}</p>
     {/if}
     </div>
   </section>
@@ -1887,7 +1902,7 @@
         <span class="room-symbol" style={roomDisc.style}>{#if roomDisc.icon}<Icon name={roomDisc.icon} size={32} />{:else if roomDisc.member}<AvatarImage hash={roomDisc.member.avatar_blob} glyph={roomDisc.glyph} name={roomTitle} />{:else if roomDisc.blob}<AvatarImage hash={roomDisc.blob} glyph={roomDisc.glyph} name={roomTitle} />{:else}{roomDisc.glyph}{/if}</span>
         <h2>{roomTitle}</h2>
         {#if closedForUs && closedText}
-          <p class="info-kind info-closed">{#if closedForUs.remapId}<a href="#/members/remap/{closedForUs.remapId}">{closedText}</a>{:else}{closedText}{/if}</p>
+          <p class="info-kind info-closed">{#if closedForUs.remapId}<a href="#/members/remap/{encodeURIComponent(closedForUs.remapId)}">{closedText}</a>{:else}{closedText}{/if}</p>
         {:else if !homeHidden}<p class="info-kind">{space?.kind === 'internal' ? `Internal · only ${systemName}` : sides ? roomSubtitle : space?.kind === 'dm' ? 'Direct message'
           : spaceChannels.length > 1 ? `Shared · ${space?.name ?? 'space'}` : `Group · ${accountsLabel(directory.get(space?.id ?? '')?.accounts ?? []) || 'shared'}`}</p>{/if}
         {#if current?.topic && !lockedOut}<p class="info-topic">{current.topic}</p>{/if}
@@ -2273,6 +2288,8 @@
   .list { padding: var(--s-2) var(--s-4) var(--s-3); gap: 0; }
   /* a short chat sits at the bottom, by the composer, like any messenger */
   .list::before { content: ''; flex: 1 0 0; }
+  .list:has(> .service.closure)::before { flex: 0 0 0; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
   .service { display: flex; justify-content: center; margin: 10px 0 var(--s-1); }
   .service span, .service a { padding: 3px var(--s-3); border-radius: var(--r-full); background: color-mix(in srgb, var(--surface-2) 85%, transparent); color: var(--ink-2); font-size: var(--fs-xs); line-height: 17px; font-weight: 500; text-decoration: none; }
   .service.closure { margin: auto 0; }

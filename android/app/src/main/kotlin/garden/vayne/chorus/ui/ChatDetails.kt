@@ -22,6 +22,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -161,7 +162,7 @@ internal fun ChatInfoPane(chorus: Chorus, channel: ChatChannel, space: ChatSpace
                 val openRemap = LocalOpenRemap.current
                 val mod = Modifier.padding(top = 4.dp).let { m ->
                     val rid = closedForUs.remapId
-                    if (rid != null && openRemap != null) m.clickable { openRemap(rid) } else m
+                    if (rid != null && openRemap != null) m.clickable(role = Role.Button, onClickLabel = "Open remap") { openRemap(rid) } else m
                 }
                 Text(closedForUs.text, color = if (closedForUs.remapId != null) p.accent else p.ink2, fontSize = 13.sp, modifier = mod)
             } else {
