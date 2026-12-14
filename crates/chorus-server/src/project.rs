@@ -3648,9 +3648,17 @@ mod tests {
         assert_eq!(veto_merged.inseparable, Some(false));
         assert_eq!(veto_merged.present, Some(PresentValue::Off));
 
-        // Also verify full core model::project -> device_config -> resolve matches!
+        // Also verify full core model::project -> device_config -> resolve matches, under the
+        // release that lets custom types act (ident4, R2a2; R2a1 r2 H1 gates acting on it).
         let proj = chorus_core::model::project(ops.iter());
-        let cfg = identity::device_config(&proj.canonical(), &acct);
+        let cfg = identity::Config {
+            release_caps: Some(&[
+                chorus_core::sync::CAP_SEAL1,
+                chorus_core::sync::CAP_IDENT2,
+                chorus_core::sync::CAP_IDENT4,
+            ]),
+            ..identity::device_config(&proj.canonical(), &acct)
+        };
         let mut body = chorus_core::front_system::Front::new(acct.clone(), "Body".into());
         body.authorship_layers = None;
         body.notification_layers = None;
