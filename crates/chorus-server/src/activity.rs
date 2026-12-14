@@ -1345,28 +1345,22 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
                         payload_changed = true;
                     } else if matches!(kind.as_str(), "mention" | "dm" | "reply" | "message" | "member_dm") {
                         // who an inline reply speaks as is chosen again now, the way `queue` chose
-                        // it: from the mention, or else the queued speaker read through lineage, so
-                        // a remap made, ended or reversed since enqueue is honoured (I3f r2, Astra 5)
-                        let source = match source_op_id.as_deref() {
-                            Some(op_id) => crate::oplog::by_id(conn, op_id)?,
-                            None => None,
-                        };
+                        // it, so a remap made, ended or reversed since enqueue is honoured (I3f r2,
+                        // Astra 5). In an open chat only a mention suggests one: derived from the
+                        // original message while the pref is on, and nothing when it is off or the
+                        // message is gone. The queued id is never read through lineage again: it
+                        // is already an heir, and a swap would map it back (I3f r3, Astra r2 5).
                         let queued = p.get("reply_as").and_then(Value::as_str).map(str::to_string);
-                        let chosen = match &source {
-                            Some(op) if reply_as_mentioned_on(conn, &recipient)? => {
-                                reply_as_mentioned(conn, &recipient, &op.payload, &policy, now)?
-                            }
-                            _ => match &queued {
-                                Some(m) => crate::access::identity::resolve_current(
-                                    conn,
-                                    &recipient,
-                                    std::slice::from_ref(m),
-                                    now,
-                                )?
-                                .into_iter()
-                                .find(|h| policy.speakers.allows(Some(h))),
+                        let chosen = if reply_as_mentioned_on(conn, &recipient)? {
+                            match source_op_id.as_deref() {
+                                Some(op_id) => match crate::oplog::by_id(conn, op_id)? {
+                                    Some(op) => reply_as_mentioned(conn, &recipient, &op.payload, &policy, now)?,
+                                    None => None,
+                                },
                                 None => None,
-                            },
+                            }
+                        } else {
+                            None
                         };
                         if chosen != queued {
                             match &chosen {

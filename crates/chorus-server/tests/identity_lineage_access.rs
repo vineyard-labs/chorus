@@ -1004,6 +1004,64 @@ fn reply_as_needs_one_unique_eligible_heir_per_mention() {
     assert_eq!(reply_as(&mut w, &b, &[&b_self], &wren), Some(ember), "an archived heir is not eligible");
 }
 
+/// I3f r3 (Astra r2 5): at delivery the reply-as suggestion of an open chat is derived only from
+/// the original message while `reply_as_mentioned` is on, and cleared when it is turned off: the
+/// queued id is never resolved again (under a swap A ↔ B that would turn B back into A).
+#[test]
+fn reply_as_at_delivery_follows_the_pref_and_the_original_mention_only() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let b_self = w.member(&b, "Bravo");
+    let (swap_a, swap_b) = (w.member(&a, "SwapA"), w.member(&a, "SwapB"));
+    let other = w.member(&a, "Other");
+    let shared = w.space(&a, "shared", "Club");
+    w.join(&a, &shared, &b);
+    let ch = w.channel(&a, &shared, "text", "general", json!({}));
+    w.pref(&a, "notify_chat", json!({"reply_as_mentioned": true}));
+    w.legacy_switch(&a, json!([World::entry("front", &other)]));
+    let t = w.at();
+    create_remap(
+        &mut w,
+        &a,
+        t,
+        None,
+        json!([
+            remap_entry("sa", &[&swap_a], &[&swap_b], "replaced"),
+            remap_entry("sb", &[&swap_b], &[&swap_a], "replaced"),
+        ]),
+    );
+    let mention = |w: &mut World| -> String {
+        let at = w.at();
+        w.say_at(&b, &shared, &ch, &[&b_self], "hey", at, json!({ "entities": [World::mention(&swap_a)] }))
+    };
+    let reply_as = |w: &World, m: &str| -> Option<String> {
+        let raw: String = w
+            .c
+            .query_row(
+                "SELECT payload FROM notification WHERE recipient_account_id = ?1 AND json_extract(payload, '$.message_id') = ?2",
+                rusqlite::params![&a, m],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<Value>(&raw).unwrap()["reply_as"].as_str().map(str::to_string)
+    };
+    // on throughout: SwapA's mention reads as SwapB when queued and still at delivery
+    let m1 = mention(&mut w);
+    assert_eq!(reply_as(&w, &m1).as_deref(), Some(swap_b.as_str()), "SwapA's mention reads as SwapB");
+    let now = w.at();
+    activity::process_due(&w.c, now).unwrap();
+    assert_eq!(reply_as(&w, &m1).as_deref(), Some(swap_b.as_str()), "still SwapB at delivery, not mapped back");
+    // queued while on, turned off before delivery: no suggestion
+    let m2 = mention(&mut w);
+    assert_eq!(reply_as(&w, &m2).as_deref(), Some(swap_b.as_str()));
+    w.pref(&a, "notify_chat", json!({"reply_as_mentioned": false}));
+    let now = w.at();
+    activity::process_due(&w.c, now).unwrap();
+    assert_eq!(reply_as(&w, &m2), None, "turned off while queued: no suggestion");
+}
+
 /// I3f r2 (F8): a REST send decides everything at its own `now`, the reply target too. A chat kept
 /// to Wren while Wren → Ember applies (until a bound that is long past by the wall clock): Ember
 /// fronts, so at the send's `now` the chat and the message to reply to are there for us; by the
