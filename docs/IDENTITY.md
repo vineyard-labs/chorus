@@ -910,6 +910,11 @@ rewritten: every reference keeps the id it was written with and is read through 
 | Member states, profile parts, field values, `visibility`, `notify_policy` | no | — | the heir's own; `recreated` offers to copy audiences (ticked) and field values (unticked) |
 | Follows, buckets, channel and space permissions | no | — | account-level; a remap never changes another account's access |
 
+A `notify_member:` rule is the stored rule of the member it names; lineage only supplies a
+fallback for an heir that has none. So after a swap A ↔ B a mention of A pings B under B's own
+stored rule whenever B has one, not under A's; A's rule applies to B only while B has no rule
+of its own (I3f r2 finding 10 records this as the current behaviour, not a new decision).
+
 ### 4.5 The maintainer, dangling references, and "no longer present"
 
 A reference is **dangling** when its Current reading is nobody (an `ended` entry).
