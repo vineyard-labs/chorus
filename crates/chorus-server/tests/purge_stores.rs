@@ -675,15 +675,39 @@ fn backups_and_pre_migration_snapshots_carry_no_free_pages() {
     assert_eq!(db::schema_version(&old).unwrap(), len - 1, "it is the database from before the migration");
     // and it lacks whatever the last migration creates, read from the migration itself rather than
     // hard-coded (D1/D3 append migrations; round 2 nit)
-    let created = created_object(db::MIGRATIONS[len - 1].1);
-    let present: i64 =
-        old.query_row("SELECT count(*) FROM sqlite_master WHERE name = ?1", [&created], |r| r.get(0)).unwrap();
+    let sql = db::MIGRATIONS[len - 1].1;
+    let (created, present): (String, i64) = match created_object(sql) {
+        Some(name) => {
+            let n = old.query_row("SELECT count(*) FROM sqlite_master WHERE name = ?1", [&name], |r| r.get(0)).unwrap();
+            (name, n)
+        }
+        // a migration that only adds columns (0044): the older table lacks the first one
+        None => {
+            let (table, column) = added_column(sql);
+            let n = old
+                .query_row("SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2", [&table, &column], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            (format!("{table}.{column}"), n)
+        }
+    };
     assert_eq!(present, 0, "{created} comes from the last migration, so the older schema has none");
+}
+
+/// The table and column of the first `ALTER TABLE <t> ADD COLUMN <c>` in a migration's SQL.
+fn added_column(sql: &str) -> (String, String) {
+    let at = sql.find("ALTER TABLE").expect("the last migration creates or adds nothing the test can look for");
+    let mut words = sql[at + "ALTER TABLE".len()..].split_whitespace();
+    let table = words.next().unwrap_or("").to_string();
+    assert_eq!((words.next(), words.next()), (Some("ADD"), Some("COLUMN")), "only ADD COLUMN is understood");
+    let column = words.next().unwrap_or("").trim_end_matches(';').to_string();
+    (table, column)
 }
 
 /// The name of the first object a migration's SQL creates (`CREATE TABLE`/`INDEX`/`VIEW`, optional
 /// `IF NOT EXISTS`), so a test can prove an older database lacks it without hard-coding a name.
-fn created_object(sql: &str) -> String {
+fn created_object(sql: &str) -> Option<String> {
     for keyword in [
         "CREATE TABLE IF NOT EXISTS",
         "CREATE INDEX IF NOT EXISTS",
@@ -701,10 +725,10 @@ fn created_object(sql: &str) -> String {
                 .next()
                 .unwrap_or("")
                 .into();
-            return name.trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']').to_string();
+            return Some(name.trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']').to_string());
         }
     }
-    panic!("the last migration creates no object the test can look for");
+    None
 }
 
 // ─── finding 5: no reader serves purged text once purge has reported ─────────────────────────
