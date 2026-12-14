@@ -51,6 +51,7 @@
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
   import { canSendNow, chatShown, latestEditableMessage, privacyChannel } from '../chat-visible';
+  import { executeStagedSend, type SendSnapshot } from '../chat-send';
   import { andNames, asRead, authorIds, authorText, closedFor, closedLine, COMPOSER_CLOSED, lineageOf, nextClosedAnnouncement, privateWith, readMarks, resolveMemberPool, subjectLine, type ClosedAnnouncementState } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
   import { editDraft, inputDraft, markupDraft, parseComposer, updateDraft, mentionAt, mentionChoices, replaceSelection, unicodeEmoji, type MentionChoice, type ComposerDraft } from '../chat-composer';
@@ -484,8 +485,27 @@
     } catch (error) { emojiError = String(error); }
   }
   let activeChannelId: string | undefined;
+  let channelSwitchSeq = 0;
+  function composerSignature(): string {
+    return JSON.stringify([
+      current?.id ?? '',
+      draft,
+      cw,
+      visibilityMode,
+      visibleTo,
+      replyTo?.id ?? '',
+      quoting ? $state.snapshot(quoting) : null,
+      pending.map((p) => `${p.file.name}:${p.file.size}:${p.alt}:${p.spoiler}`),
+      pollOn,
+      pollOptions,
+      pollMultiple,
+      isHandover ? [hoNext, hoItems] : null,
+      editing?.id ?? '',
+    ]);
+  }
   $effect(() => {
     if (current?.id === activeChannelId) return;
+    channelSwitchSeq++;
     untrack(() => {
       saveDraft(activeChannelId, beforeEdit ?? draftProvenance);
       draftDoc = restoreDraft(current?.id);
@@ -729,72 +749,87 @@
       viewingAs, quoteSourceChannelId: quoteChan, replyChannelId: replyChan,
     });
     if (!initialCheck.ok) { uploadError = initialCheck.reason ?? ''; return; }
-    const staged: {
-      blob_hash: string; filename: string; mime: string; size: number;
-      thumb_blob_hash?: string; alt_text: string; is_spoiler: boolean;
-    }[] = [];
-    try {
-      for (const item of pending) {
-        const original = await stageBlob(item.file, item.file.type, sync.accountId);
-        const thumb = await imageThumbnail(item.file);
-        const thumbnail = thumb ? await stageBlob(thumb, thumb.type, sync.accountId) : null;
-        staged.push({
-          blob_hash: original.hash, filename: item.file.name, mime: original.mime, size: item.file.size,
-          ...(thumbnail ? { thumb_blob_hash: thumbnail.hash } : {}),
-          alt_text: item.alt, is_spoiler: item.spoiler,
-        });
-      }
-      uploadError = '';
-    } catch (error) {
-      uploadError = `Could not queue the attachment: ${String(error)}`;
-      return;
-    }
-    const latestCheck = canSendNow(projection, sync.accountId, targetChannel.id, authors, {
-      viewingAs, quoteSourceChannelId: quoteChan, replyChannelId: replyChan,
-    });
-    if (!latestCheck.ok) {
-      uploadError = latestCheck.reason ?? 'This chat is no longer available.';
-      return;
-    }
-    const attachmentIds: string[] = [];
-    for (const payload of staged) {
-      const id = sync.newId();
-      sync.create('attachment.create', targetScope, id, payload);
-      attachmentIds.push(id);
-    }
-    stopTyping();
-    sync.create('message.send', targetScope, sync.newId(), {
-      channel_id: targetChannel.id,
-      authors: latestCheck.authors,
+    const snap: SendSnapshot = {
+      channelId: targetChannel.id,
+      scope: targetScope,
+      switchSeq: channelSwitchSeq,
+      signature: composerSignature(),
+      authors,
       text: preview?.rich.text ?? '',
-      entities: preview?.rich.entities ?? [],
-      ...(preview && preview.segments.length > 1 ? { segments: preview.segments } : {}),
-      ...(attachmentIds.length ? { attachments: attachmentIds } : {}),
-      ...(replyTo ? { reply_to: replyTo.id } : {}),
-      ...(quoting ? { quote: quoteForTarget(quoting, quoteSourceSpaceId || targetSpace?.id || targetChannel.space_id, targetChannel.space_id) } : {}),
-      ...(cw.trim() ? { cw: cw.trim() } : {}),
-      ...(visibilityMode === 'members' ? { visibility: { mode: 'members', member_ids: visibleTo } } :
-        visibilityMode === 'system_only' && gates.aside ? { visibility: { mode: 'system_only' } } : {}),
-      ...(pollDraft.poll ? { poll: pollDraft.poll } : {}),
-      // every send from the Handover composer is a handover, so Home lists it
-      ...(isHandover ? { handover: sendDef(hoNext, hoItems) } : {}),
-      sent_offline: sync.status !== 'live',
-    });
-    draft = '';
-    cw = '';
-    pollOn = false;
-    pollOptions = ['', ''];
-    pollMultiple = false;
-    visibilityMode = afterSend(visibilityMode) as typeof visibilityMode;
-    visibleTo = [];
-    pending = [];
-    hoNext = hoEditor = false; hoItems = [];
+      entities: [...(preview?.rich.entities ?? [])],
+      segments: preview && preview.segments.length > 1 ? structuredClone($state.snapshot(preview.segments)) as unknown[] : undefined,
+      pending: pending.map((item) => ({ file: item.file, alt: item.alt, spoiler: item.spoiler })),
+      replyToId: replyTo?.id,
+      quote: quoting ? quoteForTarget(quoting, quoteSourceSpaceId || targetSpace?.id || targetChannel.space_id, targetChannel.space_id) : undefined,
+      cw: cw.trim() || undefined,
+      visibility: visibilityMode === 'members'
+        ? { mode: 'members', member_ids: [...visibleTo] }
+        : visibilityMode === 'system_only' && gates.aside
+          ? { mode: 'system_only' }
+          : undefined,
+      poll: pollDraft.poll,
+      handover: isHandover ? sendDef(hoNext, hoItems) : undefined,
+      sentOffline: sync.status !== 'live',
+    };
+    const viewingAsSnap = viewingAs;
+    let res;
+    try {
+      res = await executeStagedSend(snap, {
+        stagePending: async (items) => {
+          const out = [];
+          for (const item of items) {
+            const original = await stageBlob(item.file, item.file.type, sync.accountId);
+            const thumb = await imageThumbnail(item.file);
+            const thumbnail = thumb ? await stageBlob(thumb, thumb.type, sync.accountId) : null;
+            out.push({
+              blob_hash: original.hash, filename: item.file.name, mime: original.mime, size: item.file.size,
+              ...(thumbnail ? { thumb_blob_hash: thumbnail.hash } : {}),
+              alt_text: item.alt, is_spoiler: item.spoiler,
+            });
+          }
+          if (current?.id === snap.channelId && channelSwitchSeq === snap.switchSeq) uploadError = '';
+          return out;
+        },
+        isLiveValid: () => current?.id === snap.channelId && channelSwitchSeq === snap.switchSeq && composerSignature() === snap.signature,
+        checkNow: () => canSendNow(projection, sync.accountId, snap.channelId, snap.authors, {
+          viewingAs: viewingAsSnap, quoteSourceChannelId: quoteChan, replyChannelId: replyChan,
+        }),
+        createOp: (kind, opScope, id, payload) => { sync.create(kind, opScope, id, payload); },
+        newId: () => sync.newId(),
+        afterSend: stopTyping,
+        clearSnapDraft: (channelId) => {
+          saveDraft(channelId, { text: '', entities: [] });
+          if (current?.id !== channelId) return;
+          draft = '';
+          cw = '';
+          pollOn = false;
+          pollOptions = ['', ''];
+          pollMultiple = false;
+          visibilityMode = afterSend(visibilityMode) as typeof visibilityMode;
+          visibleTo = [];
+          pending = [];
+          hoNext = hoEditor = false; hoItems = [];
+          chosen = null;
+          replyTo = null;
+          quoting = null;
+          quoteSourceSpaceId = '';
+          quoteSensitive = false;
+        },
+      });
+    } catch (error) {
+      if (current?.id === snap.channelId && channelSwitchSeq === snap.switchSeq) {
+        uploadError = `Could not queue the attachment: ${String(error)}`;
+      }
+      return;
+    }
+    if (res.aborted) return;
+    if (!res.sent) {
+      if (current?.id === snap.channelId && channelSwitchSeq === snap.switchSeq) {
+        uploadError = res.reason ?? 'This chat is no longer available.';
+      }
+      return;
+    }
     if (sync.status === 'live') void flushUploads(sync.device);
-    chosen = null;
-    replyTo = null;
-    quoting = null;
-    quoteSourceSpaceId = '';
-    quoteSensitive = false;
   }
 
   function onkey(e: KeyboardEvent) {

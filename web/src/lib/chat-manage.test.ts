@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { loadCore } from './core';
 import { canEditSpace, canInvite, channelChanges, channelCreate, draftOf, draftProblem, existingMemberDm, existingPrivate, privateSides, roleIn } from './chat-manage';
 import { canSendNow } from './chat-visible';
+import { executeStagedSend, type SendSnapshot } from './chat-send';
 import type { ChannelRow } from './data';
 import type { Projection } from './sync/client';
 
@@ -101,5 +102,98 @@ describe('chat management', () => {
     expect(closed.ok).toBe(false);
     expect(closed.reason).toBe("You can't write here any more.");
     expect(canSendNow(proj({ ended: true }), 'acct', 'th1', ['wren'], { now: 200 }).ok).toBe(false);
+  });
+
+  it('aborts staged send when switching channels or changing composer revision while deferred upload is in flight', async () => {
+    const row = (fields: Record<string, unknown>) => ({ exists: true, fields, clocks: {} });
+    const projection: Projection = {
+      opaque: 1,
+      fronts: { acct: { current: [{ subject_type: 'member', subject_id: 'wren', level: 'front', is_primary: true }] } },
+      sets: { space_member: { 'sp1|{"account_id":"acct"}': true } },
+      rows: {
+        member: { wren: row({ id: 'wren', account_id: 'acct', name: 'Wren', deleted_at: null, archived_at: null }) },
+        space: { sp1: row({ id: 'sp1', kind: 'internal', name: 'Home' }) },
+        channel: {
+          chA: row({ id: 'chA', space_id: 'sp1', kind: 'text', name: 'a' }),
+          chB: row({ id: 'chB', space_id: 'sp1', kind: 'text', name: 'b' }),
+        },
+        message: {},
+      },
+    } as unknown as Projection;
+
+    let activeChannel = 'chA';
+    let switchSeq = 1;
+    const composerByChannel = new Map<string, { text: string; visibilityMode: 'all' | 'system_only' | 'members' }>([
+      ['chA', { text: 'photo caption in A', visibilityMode: 'all' }],
+      ['chB', { text: 'private draft in B', visibilityMode: 'members' }],
+    ]);
+    const liveSignature = () => `${activeChannel}|${composerByChannel.get(activeChannel)?.text ?? ''}`;
+
+    let releaseStage!: () => void;
+    const deferred = new Promise<void>((resolve) => { releaseStage = resolve; });
+    const emitted: { kind: string; scope: string; payload: Record<string, unknown> }[] = [];
+    const cleared: string[] = [];
+
+    const snap: SendSnapshot = {
+      channelId: 'chA',
+      scope: 'space:sp1',
+      switchSeq: 1,
+      signature: 'chA|photo caption in A',
+      authors: ['wren'],
+      text: 'photo caption in A',
+      entities: [],
+      pending: [{ file: new File(['abc'], 'a.png', { type: 'image/png' }), alt: 'alt A', spoiler: false }],
+      cw: '',
+      visibility: { mode: 'system_only' },
+    };
+
+    const run = executeStagedSend(snap, {
+      stagePending: async (items) => {
+        await deferred;
+        return items.map((item) => ({
+          blob_hash: 'h_a',
+          filename: item.file.name,
+          mime: item.file.type,
+          size: item.file.size,
+          alt_text: item.alt,
+          is_spoiler: item.spoiler,
+        }));
+      },
+      isLiveValid: () => activeChannel === snap.channelId && switchSeq === snap.switchSeq && liveSignature() === snap.signature,
+      checkNow: () => canSendNow(projection, 'acct', snap.channelId, snap.authors),
+      createOp: (kind, scope, _id, payload) => { emitted.push({ kind, scope, payload }); },
+      newId: (() => { let n = 0; return () => `id_${++n}`; })(),
+      clearSnapDraft: (channelId) => { cleared.push(channelId); composerByChannel.delete(channelId); },
+    });
+
+    activeChannel = 'chB';
+    switchSeq++;
+    releaseStage();
+    const resSwitched = await run;
+    expect(resSwitched.aborted).toBe(true);
+    expect(emitted).toEqual([]);
+    expect(cleared).toEqual([]);
+    expect(composerByChannel.get('chB')).toEqual({ text: 'private draft in B', visibilityMode: 'members' });
+    expect(composerByChannel.get('chA')).toEqual({ text: 'photo caption in A', visibilityMode: 'all' });
+
+    activeChannel = 'chA';
+    switchSeq++;
+    const snap2: SendSnapshot = { ...snap, switchSeq: 3 };
+    const okRes = await executeStagedSend(snap2, {
+      stagePending: async (items) => items.map((item) => ({
+        blob_hash: 'h_a', filename: item.file.name, mime: item.file.type, size: item.file.size, alt_text: item.alt, is_spoiler: item.spoiler,
+      })),
+      isLiveValid: () => activeChannel === snap2.channelId && switchSeq === snap2.switchSeq && liveSignature() === snap2.signature,
+      checkNow: () => canSendNow(projection, 'acct', snap2.channelId, snap2.authors),
+      createOp: (kind, scope, _id, payload) => { emitted.push({ kind, scope, payload }); },
+      newId: (() => { let n = 0; return () => `id2_${++n}`; })(),
+      clearSnapDraft: (channelId) => { cleared.push(channelId); composerByChannel.delete(channelId); },
+    });
+    expect(okRes.sent).toBe(true);
+    expect(emitted.map((e) => e.kind)).toEqual(['attachment.create', 'message.send']);
+    expect(emitted[1].payload.text).toBe('photo caption in A');
+    expect(emitted[1].payload.visibility).toEqual({ mode: 'system_only' });
+    expect(cleared).toEqual(['chA']);
+    expect(composerByChannel.get('chB')).toEqual({ text: 'private draft in B', visibilityMode: 'members' });
   });
 });
