@@ -188,12 +188,23 @@ pub fn is_stable_bridge(account: &str, row_id: &str, type_id: Option<&str>, ends
 /// which of the row's ops arrived first; any other sourced write (sparse, another type, another
 /// shape or id) is an ordinary link control, and the gate counts it as one (R2a1 r5).
 pub fn is_pref_copy(op: &Op) -> bool {
-    op.kind == "relationship.set"
-        && op.payload.get("migration_source").is_some_and(|v| !v.is_null())
+    is_sourced(op)
         && op.scope.strip_prefix("account:").zip(op.entity()).is_some_and(|(account, row)| {
             let type_id = op.payload.get("type_id").and_then(Value::as_str);
             is_stable_bridge(account, row, type_id, RowEnds::Raw(op.payload.get("ends")))
         })
+}
+
+/// IDENTITY §3.6: a `relationship.set` that names a `migration_source` but is no pref copy
+/// ([`is_pref_copy`]). Projection and the resolver read it as a link control with its own clock,
+/// which can point the bridge away from the pref an old device reads, so the gate counts it
+/// (R2a1 r5, Astra).
+pub fn is_sourced_link_control(op: &Op) -> bool {
+    is_sourced(op) && !is_pref_copy(op)
+}
+
+fn is_sourced(op: &Op) -> bool {
+    op.kind == "relationship.set" && op.payload.get("migration_source").is_some_and(|v| !v.is_null())
 }
 
 /// Whether a folded `reltype.set` field map for `Contains` matches §5.4's shipped template

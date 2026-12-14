@@ -671,8 +671,7 @@ pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_
                         // A sourced write that is no pref copy is a link control in projection
                         // and the resolver: it can point the bridge away from the pref, which a
                         // pref-only reader would still follow (R2a1 r5, Astra).
-                        if p.get("migration_source").is_some_and(|v| !v.is_null()) && !crate::identity::is_pref_copy(o)
-                        {
+                        if crate::identity::is_sourced_link_control(o) {
                             add(CAP_IDENT1);
                         }
                     } else {
