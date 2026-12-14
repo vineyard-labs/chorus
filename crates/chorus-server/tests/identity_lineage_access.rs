@@ -889,6 +889,40 @@ fn a_queued_inline_reply_speaker_is_chosen_again_at_delivery() {
     assert_eq!(reply_as(&w, &m3).as_deref(), Some(wren.as_str()), "a reversal gives the reply back");
 }
 
+/// I3f r2 (F8): a REST send decides everything at its own `now`, the reply target too. A chat kept
+/// to Wren while Wren → Ember applies (until a bound that is long past by the wall clock): Ember
+/// fronts, so at the send's `now` the chat and the message to reply to are there for us; by the
+/// wall clock the remap is over, Wren is back and not fronting, and the chat is not.
+#[test]
+fn a_reply_target_is_judged_at_the_sends_now_not_the_wall_clock() {
+    let mut w = World::new();
+    w.enable_ident2();
+    let a = w.account("system", "alpha");
+    let b = w.account("person", "bravo");
+    let b_self = w.member(&b, "Bravo");
+    let wren = w.member(&a, "Wren");
+    let ember = w.member(&a, "Ember");
+    w.legacy_switch(&a, json!([World::entry("front", &ember)]));
+    let (space, _general) = dm(&mut w, &a, &b);
+    let ch = w.private_channel(&a, &space, "WrenDM", &[&wren]);
+    let t = w.at();
+    create_remap(&mut w, &a, t, Some(t + 3_600_000), json!([remap_entry("e1", &[&wren], &[&ember], "replaced")]));
+    let target = w.say(&b, &space, &ch, &[&b_self], "for wren");
+    let now = w.at();
+
+    let pa = Principal::owner(&a);
+    assert!(CurrentView::new_at(&w.c, &pa, now).unwrap().kept_chat_visible(&ch).unwrap());
+    assert!(!CurrentView::new(&w.c, &pa).unwrap().kept_chat_visible(&ch).unwrap(), "over by the wall clock");
+    let input = messages::MessageIn {
+        text: "back to you".into(),
+        authors: Some(vec![ember.clone()]),
+        reply_to: Some(target.clone()),
+        ..Default::default()
+    };
+    let sent = messages::send(&w.c, &pa, &ch, &input, now);
+    assert!(matches!(sent, Ok(Some(_))), "the reply is judged when it is sent: {sent:?}");
+}
+
 #[test]
 fn identity_cache_stays_equal_to_cold_resolve_across_remaps_and_bounds() {
     let mut w = World::new();

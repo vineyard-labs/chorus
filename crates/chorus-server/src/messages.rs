@@ -404,7 +404,9 @@ pub fn send(
     // D-098: a chat kept to members none of whom front is not there for this reader. Saying why
     // (400, "kept to some of your members") would name it, and a send-as a listed member used to
     // write into it: both are a 404 with nothing written.
-    if !crate::access::read::CurrentView::new_at(conn, p, now)?.kept_chat_visible(channel)? {
+    // one view at the send's own `now` judges the chat and the message it replies to (I3f r2 F8)
+    let mut view = crate::access::read::CurrentView::new_at(conn, p, now)?;
+    if !view.kept_chat_visible(channel)? {
         return Ok(None);
     }
     let (text, entities) = match input.format.as_deref().unwrap_or("markup") {
@@ -431,7 +433,11 @@ pub fn send(
     };
     let mut payload = json!({"channel_id": channel, "authors": authors, "text": text, "entities": entities});
     if let Some(r) = &input.reply_to {
-        if one(conn, p, r)?.is_none() {
+        let seen = match one_in_view(conn, p, r)? {
+            Some(m) => view.kept_chat_visible(m["channel_id"].as_str().unwrap_or_default())?,
+            None => false,
+        };
+        if !seen {
             return Err(DataError::Bad("reply_to isn't a message you can see".into()));
         }
         payload["reply_to"] = json!(r);
