@@ -1321,7 +1321,9 @@ fn live_rows<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64) -> Vec<Row<'a
         if !distinct {
             continue;
         }
-        let acting = *acting_by_type.entry(ty.id.as_str()).or_insert_with(|| super::acting(ty, &cfg.account_id));
+        let acting = *acting_by_type
+            .entry(ty.id.as_str())
+            .or_insert_with(|| super::acting(ty, &cfg.account_id, cfg.enabled_caps()));
         let effects = if !(cfg!(test) && FULL_GRAPH) && acting == super::Acting::Display {
             std::borrow::Cow::Owned(Effects {
                 one_shown: r.effects.one_shown.clone().merge_over(ty.effects.one_shown.clone()),

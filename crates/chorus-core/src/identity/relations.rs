@@ -219,8 +219,17 @@ pub fn beyond_containment(relations: &[Relation], account: &str) -> bool {
     relations.iter().any(|r| !is_contains(&r.type_id, account))
 }
 
-pub fn acting(_ty: &RelType, _account: &str) -> Acting {
-    Acting::All
+/// Which effects of a type act (IDENTITY_STEP2 §3, D-536). Every type acts only once the release
+/// enables `ident4`, because R2a2 flips that capability together with the server's loader of
+/// non-Contains rows and the backfill. Until then the step-1 set holds exactly as on deploy 5:
+/// Contains acts, every other type is display only, so the web remap preview and `identityShown`
+/// cannot claim access the server does not enforce (R2a1 r2, Astra H1, Fox H1).
+pub fn acting(ty: &RelType, account: &str, enabled_caps: &[&str]) -> Acting {
+    if is_contains(&ty.id, account) || enabled_caps.contains(&crate::sync::CAP_IDENT4) {
+        Acting::All
+    } else {
+        Acting::Display
+    }
 }
 
 /// Replay-derived creation and explicit-link provenance for one `relationship` row

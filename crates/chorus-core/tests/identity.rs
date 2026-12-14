@@ -1,7 +1,12 @@
-//! Step 2 exercises the widened acting set (`Acting::All`) across every relation type. The full
-//! graph fixtures live in `identity::conformance`.
+//! The shipping release exercises the step-1 acting set (Contains acts, every other type is display
+//! only); a test release with `ident4` exercises `Acting::All` (IDENTITY_STEP2 §3). The full graph
+//! fixtures live in `identity::conformance`.
 use chorus_core::identity::{self, RelType, access, device_config};
 use serde_json::{Value, json};
+
+/// Release set with `ident4`: what R2a2 ships, when every type acts (IDENTITY_STEP2 §3).
+const IDENT4_RELEASE: &[&str] =
+    &[chorus_core::sync::CAP_SEAL1, chorus_core::sync::CAP_IDENT2, chorus_core::sync::CAP_IDENT4];
 
 #[test]
 fn dual_groups() {
@@ -41,15 +46,75 @@ fn dual_groups() {
             let count = r.counted.value();
             (access::chat(c, count, &chats, "room", Some("a")), access::may_speak(c, count, &chats, "room", "a"))
         };
-        let (with_dual, speak_dual) = answer(&cfg);
-        let (_, speak_plain) = answer(&plain);
+        // Deploy-5 release (no ident4): a Dual acts on display only, so access is exactly as if the
+        // row were absent, as on 0be5e579 (R2a1 r2, Astra H1, Fox H1).
+        assert_eq!(answer(&cfg), answer(&plain), "{}", case["name"]);
+        // With ident4 every type acts (R2a2).
+        let ident4 = |c: &identity::Config| identity::Config { release_caps: Some(IDENT4_RELEASE), ..c.clone() };
+        let (with_dual, speak_dual) = answer(&ident4(&cfg));
+        let (_, speak_plain) = answer(&ident4(&plain));
         if case["name"] == "ab primary" {
-            assert!(with_dual.kept.contains(&"a".to_string()), "step 2: Dual see acts for a");
-            assert!(speak_dual && !speak_plain, "step 2: Dual act lets a speak in b's DM");
+            assert!(with_dual.kept.contains(&"a".to_string()), "ident4: Dual see acts for a");
+            assert!(speak_dual && !speak_plain, "ident4: Dual act lets a speak in b's DM");
             saw_acting_dual = true;
         }
     }
     assert!(saw_acting_dual, "expected ab primary case to exercise Dual effects");
+}
+
+/// 0be5e579 (deploy 5 + I3f) on `web_remap_preview_over_a_dual_is_step_one_until_ident4`'s sheet.
+const STEP_ONE_PREVIEW: &str = concat!(
+    r#"{"settled":true,"rounds":[{"stage":2,"rounds":0,"settled":true,"closed":[]},{"stage":3,"rounds":0,"#,
+    r#""settled":true,"closed":[]}],"members":[{"entry":"e1","from":["b"],"to":["c"],"mode":"replaced","#,
+    r#""past":"heirs","past_default":"heirs","archive":[{"member":"b","ticked":true,"beyond_us":false}],"#,
+    r#""create":[]}],"swapped":[],"gains":[{"heir":"c","what":"relation","id":"r","via":"b"}],"#,
+    r#""losses":[{"member":"b","what":"relation","id":"r"}],"dangling":[],"converging":[{"heir":"c","#,
+    r#""from":["b","c"],"polls":0,"reactions":0,"counts":"merged"}],"handles":[],"conflicts":[],"#,
+    r#""bounded":null,"fronting":[],"past_switches":[],"export_first":true}"#
+);
+
+/// R2a1 r2 (Astra H1, Fox H1): the web remap sheet sends the device projection, with deploy 5's
+/// Dual rows and their full effects. Until the release enables ident4 the preview over an existing
+/// Dual says exactly what it said on 0be5e579, where a Dual acts on display only: nothing about who
+/// reads a chat through the Dual. With ident4, the Dual's `see` reaches the chat and the remap moves it.
+#[test]
+fn web_remap_preview_over_a_dual_is_step_one_until_ident4() {
+    let data: Value =
+        serde_json::from_str(include_str!("../../../fixtures/identity/relations/dual_groups.json")).unwrap();
+    let case = data["cases"].as_array().unwrap().iter().find(|c| c["name"] == "ab primary").unwrap();
+    let mut projection = case["projection"].clone();
+    projection["rows"]["member"]["c"] = json!({"exists": true, "fields": {}});
+    let mut without = projection.clone();
+    without["rows"]["relationship"] = json!({});
+    let chats = json!({"room": {"id": "room", "kind": "member_dm", "space": "internal", "listed": ["a"]}});
+    let remap = json!({"id": "rm", "effective_at": 20, "scope": "partial", "entries": [
+        {"id": "e1", "from": ["b"], "to": ["c"], "mode": "replaced", "past": "heirs", "counts": "merged", "handles": "keep"}
+    ]});
+    let preview = |projection: &Value| {
+        chorus_core::api::remap_preview(
+            &json!({"config": {"account_id": "acct"}, "projection": projection, "at": 20, "chats": chats, "remap": remap})
+                .to_string(),
+        )
+        .unwrap()
+    };
+    // The deploy-5 release: byte-identical to 0be5e579's answer for the same sheet (captured by
+    // running this test there). The Dual row's own end moves; no chat line comes through it.
+    assert_eq!(preview(&projection), STEP_ONE_PREVIEW);
+    assert!(!preview(&without).contains("\"room\""));
+
+    // ident4 (R2a2): the same Dual acts, so b's reach into a's chat moves to c.
+    let chats: access::Chats = serde_json::from_value(chats.clone()).unwrap();
+    let remap: identity::lineage::Remap = serde_json::from_value(remap.clone()).unwrap();
+    let system = chorus_core::front_system::System::default();
+    let presence = chorus_core::front_projection::Current { resolved: system.resolve(), system };
+    let moment = identity::Moment { at: 20, presence: &presence, reader: None };
+    let run = |p: &Value| {
+        let cfg = identity::Config { release_caps: Some(IDENT4_RELEASE), ..device_config(p, "acct") };
+        serde_json::to_string(&identity::remap::preview(&cfg, &moment, &chats, &Default::default(), &remap)).unwrap()
+    };
+    let acting = run(&projection);
+    assert_ne!(acting, run(&without), "ident4: the Dual changes the preview");
+    assert!(acting.contains("\"room\""), "ident4: the chat line is there: {acting}");
 }
 
 /// I3f r2 merge (Fox, clash 2): the server's no-remap fast paths read D-098's listing alone, so they

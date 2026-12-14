@@ -92,6 +92,9 @@ fn an_empty_account_resolves_to_empty_pools() {
     assert!(counted.exclusive_set_aside.is_empty());
 }
 
+/// The release R2a2 ships: with `ident4`, every relation type acts (IDENTITY_STEP2 §3).
+const IDENT4_RELEASE: &[&str] = &[crate::sync::CAP_SEAL1, crate::sync::CAP_IDENT2, crate::sync::CAP_IDENT4];
+
 // ─── the I1 release bench (§13) ──────────────────────────────────────────────
 
 /// §13: 500 members, 140 Dual rows, 60 Contains rows nested six deep, three named fronts with eight configured
@@ -248,7 +251,13 @@ fn bench_members() -> BTreeMap<String, Member> {
 
 /// 140 Dual rows plus 60 Contains rows: ten chains of six levels, each subsystem holding the next part.
 fn bench_config() -> Config {
-    let mut cfg = Config { account_id: "acct".into(), members: bench_members(), ..Default::default() };
+    // Measured as R2a2 ships it: with ident4, every type acts (IDENTITY_STEP2 §3 performance gates).
+    let mut cfg = Config {
+        account_id: "acct".into(),
+        members: bench_members(),
+        release_caps: Some(IDENT4_RELEASE),
+        ..Default::default()
+    };
     cfg.types.insert("contains".into(), RelType::contains());
     let dual = RelType::dual("acct");
     for n in 0..140 {
@@ -529,7 +538,7 @@ fn remap_preview_swap_does_not_swap_back() {
 
 #[test]
 fn reciprocal_units_resolve_before_greedy_exclusivity() {
-    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    let mut cfg = Config { account_id: "acct".into(), release_caps: Some(IDENT4_RELEASE), ..Default::default() };
     for id in ["a", "b", "c", "d", "x"] {
         cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
     }
@@ -582,7 +591,7 @@ fn reciprocal_units_resolve_before_greedy_exclusivity() {
 fn ended_member_end_discards_row_at_eligibility() {
     use super::lineage::{Lineage, Remap, RemapEntry, RemapMode, RemapScope};
 
-    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    let mut cfg = Config { account_id: "acct".into(), release_caps: Some(IDENT4_RELEASE), ..Default::default() };
     for id in ["a", "a1", "a2", "b", "c", "gone"] {
         cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
     }
@@ -674,7 +683,7 @@ fn ended_member_end_discards_row_at_eligibility() {
 
 #[test]
 fn inseparable_false_overrides_lower_priority_before_closure() {
-    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    let mut cfg = Config { account_id: "acct".into(), release_caps: Some(IDENT4_RELEASE), ..Default::default() };
     for id in ["a", "b", "c"] {
         cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
     }
@@ -871,7 +880,7 @@ fn one_shown_co_heir_exclusion_applies_to_all_types_not_group_ends_d538() {
 }
 
 #[test]
-fn acting_widens_to_all_types() {
+fn acting_widens_to_all_types_only_with_ident4() {
     let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
     for id in ["sol", "luna"] {
         cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
@@ -901,8 +910,14 @@ fn acting_widens_to_all_types() {
             ..Default::default()
         },
     )]);
-    assert!(access::chat(&cfg, c.value(), &chats, "d1", None).visible, "Dual see acts in step 2");
-    assert!(access::may_speak(&cfg, c.value(), &chats, "d1", "sol"), "Dual act acts in step 2");
+    // The deploy-5 release: a Dual acts on display only (R2a1 r2, Astra H1, Fox H1).
+    assert!(!access::chat(&cfg, c.value(), &chats, "d1", None).visible, "no ident4: Dual see does not act");
+    assert!(!access::may_speak(&cfg, c.value(), &chats, "d1", "sol"), "no ident4: Dual act does not act");
+    // R2a2's release: every type acts.
+    let cfg = Config { release_caps: Some(IDENT4_RELEASE), ..cfg };
+    let c = resolve(&cfg, &moment).counted;
+    assert!(access::chat(&cfg, c.value(), &chats, "d1", None).visible, "ident4: Dual see acts");
+    assert!(access::may_speak(&cfg, c.value(), &chats, "d1", "sol"), "ident4: Dual act acts");
 }
 
 #[test]

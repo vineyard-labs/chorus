@@ -84,6 +84,19 @@ pub struct Config {
     /// `op::is_purged` makes it opaque everywhere — the resolver never sees it.
     #[serde(default)]
     pub held: BTreeSet<String>,
+    /// The capability set [`acting`] reads; `None` (always, outside tests) is
+    /// [`crate::sync::ENABLED_CAPS_FOR_RELEASE`]. Tests set it to exercise a later release (with
+    /// `ident4`, every type acts) before that release ships. Never serialized, so no client or
+    /// cache can choose it.
+    #[serde(skip)]
+    pub release_caps: Option<&'static [&'static str]>,
+}
+
+impl Config {
+    /// The capabilities this resolution runs under (see [`Config::release_caps`]).
+    pub fn enabled_caps(&self) -> &'static [&'static str] {
+        self.release_caps.unwrap_or(crate::sync::ENABLED_CAPS_FOR_RELEASE)
+    }
 }
 
 fn default_limit() -> u8 {
@@ -106,6 +119,7 @@ impl Default for Config {
             locks: Locks::default(),
             prefs: Prefs::default(),
             held: BTreeSet::new(),
+            release_caps: None,
         }
     }
 }
