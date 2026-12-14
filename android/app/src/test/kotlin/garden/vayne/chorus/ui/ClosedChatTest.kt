@@ -6,6 +6,7 @@ import garden.vayne.chorus.data.ChatMessage
 import garden.vayne.chorus.data.ChatOrganize
 import garden.vayne.chorus.data.ChatSpace
 import garden.vayne.chorus.data.ChatSpeaker
+import garden.vayne.chorus.data.ChatThreads
 import garden.vayne.chorus.data.Chorus
 import garden.vayne.chorus.data.Entry
 import garden.vayne.chorus.data.LineageFixture
@@ -109,6 +110,19 @@ class ClosedChatTest {
             lineage = baseModel.lineage,
         )
         assertNull(ChatManage.closedUi(thread, model, model.knownMemberIds))
+        assertFalse(ChatManage.threadSendingReady(thread, null))
+        val replicaMeta = org.json.JSONObject().put("rows", org.json.JSONObject()
+            .put("message", org.json.JSONObject().put(parentMsg.id, org.json.JSONObject()
+                .put("exists", true)
+                .put("fields", org.json.JSONObject()
+                    .put("channel_id", parentCh.id)
+                    .put("deleted_at", 99L)))))
+        val resolvedParent = ChatThreads.parentChannelFromProjection(replicaMeta, model, thread)!!
+        assertEquals(parentCh.id, resolvedParent.id)
+        assertTrue(ChatManage.threadSendingReady(thread, resolvedParent))
+        val closedFromMeta = ChatManage.closedUi(thread, model, model.knownMemberIds, parentChannelHint = resolvedParent)!!
+        assertTrue(closedFromMeta.isDm)
+        assertEquals("Ash is no longer present", closedFromMeta.text)
         val closed = ChatManage.closedUi(thread, model, model.knownMemberIds, parentHint = parentMsg)!!
         assertTrue(closed.isDm)
         assertEquals("Ash is no longer present", closed.text)

@@ -44,8 +44,8 @@ object ChatManage {
         return prev to null
     }
 
-    fun closedUi(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null): ClosedChatState? {
-        val root = parentChannel(channel, model, parentHint) ?: return null
+    fun closedUi(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null, parentChannelHint: ChatChannel? = null): ClosedChatState? {
+        val root = parentChannel(channel, model, parentHint, parentChannelHint) ?: return null
         val space = model.spaces.firstOrNull { it.id == root.spaceId }
         val dmSides = sides(root, space, own)
         val kept = if (space?.kind == "internal") root.memberIds else dmSides?.mine.orEmpty()
@@ -55,15 +55,22 @@ object ChatManage {
         return ClosedChatState(text = text, composerLine = if (isDm) COMPOSER_CLOSED else null, remapId = closed.remapId, isDm = isDm)
     }
 
-    private fun parentChannel(channel: ChatChannel, model: Model, parentHint: ChatMessage? = null): ChatChannel? {
+    fun threadSendingReady(channel: ChatChannel, parentChannel: ChatChannel?): Boolean =
+        channel.kind != "thread" || parentChannel != null
+
+    private fun parentChannel(channel: ChatChannel, model: Model, parentHint: ChatMessage? = null, parentChannelHint: ChatChannel? = null): ChatChannel? {
         var current = channel
         val seen = HashSet<String>()
         while (current.kind == "thread" && seen.add(current.id)) {
+            if (current === channel && parentChannelHint != null && parentChannelHint.spaceId == current.spaceId) {
+                current = parentChannelHint
+                continue
+            }
             val parentChannelId = parentHint?.takeIf { it.id == current.parentMessageId }?.channelId
                 ?: model.searchMessages.firstOrNull { it.id == current.parentMessageId }?.channelId
                 ?: model.chatMessages.values.asSequence().flatten().firstOrNull { it.id == current.parentMessageId }?.channelId
                 ?: return null
-            current = model.channels.firstOrNull { it.id == parentChannelId } ?: return null
+            current = model.channels.firstOrNull { it.id == parentChannelId && it.spaceId == current.spaceId } ?: return null
         }
         return current
     }
@@ -77,16 +84,16 @@ object ChatManage {
     }
 
     /** Raw kept member ids for [channel] (resolving thread ancestry), used to detect `closed_for_us`. */
-    fun keptMembers(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null): List<String> {
-        val root = parentChannel(channel, model, parentHint) ?: return emptyList()
+    fun keptMembers(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null, parentChannelHint: ChatChannel? = null): List<String> {
+        val root = parentChannel(channel, model, parentHint, parentChannelHint) ?: return emptyList()
         val space = model.spaces.firstOrNull { it.id == root.spaceId }
         return if (space?.kind == "internal") root.memberIds else sides(root, space, own)?.mine.orEmpty()
     }
 
     /** Threads inherit the parent channel's speaker restriction as well as visibility. Our side
      * includes everyone inside a listed subsystem, resolved through lineage, as the server does. */
-    fun inheritedSides(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null): Sides? {
-        val root = parentChannel(channel, model, parentHint) ?: return null
+    fun inheritedSides(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null, parentChannelHint: ChatChannel? = null): Sides? {
+        val root = parentChannel(channel, model, parentHint, parentChannelHint) ?: return null
         return sides(root, model.spaces.firstOrNull { it.id == root.spaceId }, own)
             ?.let { it.copy(mine = Subsystems.including(model, it.mine)) }
     }
@@ -108,18 +115,19 @@ object ChatManage {
         quotedIds: List<String> = emptyList(),
         replyToChannelId: String? = null,
         viewingAs: String? = null,
+        parentChannelHint: ChatChannel? = null,
     ): SendCheck {
         val channel = model.channels.firstOrNull { it.id == channelId }
             ?: return SendCheck(false, "This chat is no longer available.")
         if (channel.invalidMembership) return SendCheck(false, "This chat is no longer available.")
-        if (channel.kind == "thread" && parentChannel(channel, model) == null) {
-            return SendCheck(false, "This thread is no longer available.")
-        }
-        closedUi(channel, model, model.knownMemberIds)?.let { closed ->
+        val root = parentChannel(channel, model, parentChannelHint = parentChannelHint)
+            ?: return SendCheck(false, if (channel.kind == "thread") "This thread is no longer available." else "This chat is no longer available.")
+        closedUi(channel, model, model.knownMemberIds, parentChannelHint = parentChannelHint)?.let { closed ->
             return SendCheck(false, closed.composerLine ?: COMPOSER_CLOSED)
         }
         val openable = ChatOrganize.openable(model, viewingAs, accountId)
-        if (!openable(channelId)) {
+        val openableTarget = if (channel.kind == "thread" && parentChannelHint != null) root.id else channelId
+        if (!openable(openableTarget)) {
             return SendCheck(false, "This chat is private.")
         }
         if (replyToChannelId != null && (!openable(replyToChannelId) ||
@@ -129,7 +137,7 @@ object ChatManage {
         if (quotedIds.any { ChatOrganize.actionMessage(model, it, viewingAs, accountId) == null }) {
             return SendCheck(false, "A quoted message is no longer available.")
         }
-        val sides = inheritedSides(channel, model, model.knownMemberIds)
+        val sides = inheritedSides(channel, model, model.knownMemberIds, parentChannelHint = parentChannelHint)
         val writable = ChatCompose.members(model, accountId)
             .filter { sides?.mine.isNullOrEmpty() || it.id in sides!!.mine }
             .mapTo(LinkedHashSet()) { it.id }

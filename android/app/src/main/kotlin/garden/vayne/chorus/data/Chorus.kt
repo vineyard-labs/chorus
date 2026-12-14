@@ -676,6 +676,27 @@ class Chorus private constructor(private val ctx: Context) {
         }
     }
 
+    /** Resolve a thread's parent channel and visible parent message from the replica projection. */
+    suspend fun threadParentInfo(thread: ChatChannel, spaceKind: String, front: List<Entry>,
+        viewingAs: String?): Pair<ChatChannel?, ChatMessage?> = withContext(dispatcher) {
+        val p = projectionCache ?: replica?.projection()?.let(::JSONObject)
+            ?: return@withContext null to null
+        val currentModel = _model.value
+        val home = ChatThreads.parentChannel(currentModel, thread)
+            ?: ChatThreads.parentChannelFromProjection(p, currentModel, thread)
+            ?: return@withContext null to null
+        val accountId = device?.accountId.orEmpty()
+        val parentMsg = currentModel.chatMessages[home.id].orEmpty().find {
+            it.id == thread.parentMessageId &&
+                memberVisible(it, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds) &&
+                accountVisible(it, spaceKind, accountId)
+        } ?: Model.channelWindow(p, home.id, 10_000) { message ->
+            memberVisible(message, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds) &&
+                accountVisible(message, spaceKind, accountId)
+        }.messages.find { it.id == thread.parentMessageId }
+        home to parentMsg
+    }
+
     /** Called on the store thread after each model rebuild (the widget refreshes itself here). */
     @Volatile var onModel: ((Model) -> Unit)? = null
 

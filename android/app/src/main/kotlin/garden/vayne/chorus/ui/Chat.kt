@@ -106,6 +106,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import garden.vayne.chorus.data.ChatChannel
 import garden.vayne.chorus.data.ChatMessage
 import garden.vayne.chorus.data.MessageRevision
 import garden.vayne.chorus.data.ChatSpeaker
@@ -329,19 +330,16 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         catch (_: Exception) { /* Own members still have projection names; retry on next refresh. */ }
     }
     val threads = remember(model) { ChatThreads.summaries(model) }
-    val threadParentChannel = remember(model, channel?.id) { channel?.takeIf { it.kind == "thread" }?.let { ChatThreads.parentChannel(model, it) } }
-    // the message a thread hangs from, as this reader may see it (older ones come from the replica)
-    val threadParent by produceState<ChatMessage?>(null, model, channel?.id, threadParentChannel?.id, viewingAs) {
+    val syncParentChannel = remember(model, channel?.id) { channel?.takeIf { it.kind == "thread" }?.let { ChatThreads.parentChannel(model, it) } }
+    // the message a thread hangs from, and its channel, from replica metadata when indexes lack them
+    val threadInfo by produceState<Pair<ChatChannel?, ChatMessage?>>(syncParentChannel to null, model, channel?.id, syncParentChannel?.id, viewingAs) {
         val thread = channel?.takeIf { it.kind == "thread" }
-        val home = threadParentChannel
         val s = space
-        value = null
-        if (thread == null || home == null || s == null) return@produceState
-        value = model.chatMessages[home.id].orEmpty().find {
-            it.id == thread.parentMessageId && memberVisible(it, s.kind, model.current, viewingAs, model.lineage, model.knownMemberIds) &&
-                accountVisible(it, s.kind, chorus.device?.accountId.orEmpty())
-        } ?: chorus.stageWindow(home.id, 10_000, s.kind, model.current, viewingAs).messages.find { it.id == thread.parentMessageId }
+        if (thread == null || s == null) { value = null to null; return@produceState }
+        value = chorus.threadParentInfo(thread, s.kind, model.current, viewingAs)
     }
+    val threadParentChannel = threadInfo.first ?: syncParentChannel
+    val threadParent = threadInfo.second
     BackHandler(active && conversationOpen && !infoOpen && channel?.kind == "thread" && threadParentChannel != null) {
         threadParentChannel?.let { selectedChannel = it.id }
     }
@@ -966,17 +964,19 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val pollOptions = paneComposer.options
     val attachments = paneComposer.files
     // a private chat in a DM (D-098): whose it is on each side; someone else's, not here now, is locked
-    val paneSides = channel?.let { ChatManage.inheritedSides(it, model, ownIds, threadParent) }
-    val closedForUs = channel?.let { ChatManage.closedUi(it, model, ownIds, threadParent) }
+    val paneSides = channel?.let { ChatManage.inheritedSides(it, model, ownIds, threadParent, threadParentChannel) }
+    val closedForUs = channel?.let { ChatManage.closedUi(it, model, ownIds, threadParent, threadParentChannel) }
     val view = LocalView.current
-    val closedKey = closedForUs?.let { it.remapId ?: channel?.let { c -> ChatManage.keptMembers(c, model, ownIds, threadParent).joinToString(",") } }
+    val closedKey = closedForUs?.let { it.remapId ?: channel?.let { c -> ChatManage.keptMembers(c, model, ownIds, threadParent, threadParentChannel).joinToString(",") } }
     var closedAnnouncement by remember { mutableStateOf(ChatManage.ClosedAnnouncementState()) }
     LaunchedEffect(channel?.id, closedKey) {
         val (nextState, announce) = ChatManage.nextClosedAnnouncement(closedAnnouncement, channel?.id, closedKey, closedForUs?.text.orEmpty())
         closedAnnouncement = nextState
         if (!announce.isNullOrEmpty()) view.announceForAccessibility(announce)
     }
-    val paneLocked = channel != null && !shownNow(channel.id)
+    val paneLocked = channel != null && if (channel.kind == "thread") {
+        threadParentChannel?.let { !shownNow(it.id) } ?: true
+    } else !shownNow(channel.id)
     val senderAccount = chorus.device?.accountId.orEmpty()
     val ownSenders = remember(model, senderAccount, paneSides) {
         ChatCompose.members(model, senderAccount).filter { paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine }
@@ -1512,7 +1512,8 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     onDismiss = { editingFile = null })
             }
             // whether the message can go, with [files] or without; the attach sheet sends from its caption row too (F5.8)
-            fun sendable(files: Boolean) = !busy && pendingPrivateReply == null && (draft.isNotBlank() || files || checklistReady) &&
+            fun sendable(files: Boolean) = !busy && pendingPrivateReply == null && ChatManage.threadSendingReady(channel, threadParentChannel) &&
+                    (draft.isNotBlank() || files || checklistReady) &&
                     (if (draft.isBlank()) author != null && (files || checklistReady)
                         else currentPreview?.authors?.isNotEmpty() == true && (currentPreview.text.isNotBlank() || files)) && (replyTo == null || target != null) &&
                     (audience != "members" || visibleTo.isNotEmpty()) &&
@@ -1544,6 +1545,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     chorus.model.value, targetChannelId, senderAccount,
                     ChatManage.precheckAuthors(draftSnapshot, currentPreview?.authors, speakerId),
                     quotedIds = quotingSnapshot.map { it.id }, viewingAs = viewingAs,
+                    parentChannelHint = parentChannel,
                 )
                 if (!precheck.ok) { error = precheck.reason; return }
                 busy = true
@@ -1569,7 +1571,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                                 quote = quoted.takeIf { it.isNotEmpty() }?.let { q -> ChatForward.quote(q, ChatForward.sourceName(latest.channels.find { it.id == q.first().channelId }, liveSpace.id), quotePartSnapshot) })
                             val payloadAuthors = payload.getJSONArray("authors").let { a -> List(a.length()) { a.getString(it) } }
                             val sendCheck = ChatManage.canSendNow(latest, liveTarget.id, senderAcct, payloadAuthors,
-                                quotedIds = quoted.map { it.id }, viewingAs = viewingAs)
+                                quotedIds = quoted.map { it.id }, viewingAs = viewingAs, parentChannelHint = parentChannel)
                             check(sendCheck.ok) { sendCheck.reason ?: "This chat is no longer available." }
                             val alsoOp = if (sendAlso && parentChannel != null && parentMsg != null) {
                                 val liveParent = latest.channels.find { it.id == parentChannel.id }
