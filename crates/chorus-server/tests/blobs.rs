@@ -501,6 +501,20 @@ async fn channel_images_follow_current_view_permission_and_thread_parent_privacy
     assert_eq!(status().await.unwrap().status(), 404, "a private thread parent keeps its image private");
 }
 
+/// Rows written straight into the database (no op) move the account's identity revisions as a
+/// projected op does (`Touch::Config` and `Touch::Presence`), so the warm identity cache, which
+/// every read's front and kept set come from since I3f r3, sees them.
+fn identity_moved(conn: &rusqlite::Connection, account: &str) {
+    conn.execute(
+        "INSERT INTO identity_cache(account_id, config_seq, config_op_id, presence_seq, presence_op_id)
+            VALUES (?1, 1, lower(hex(randomblob(8))), 1, lower(hex(randomblob(8))))
+            ON CONFLICT(account_id) DO UPDATE SET config_seq = config_seq + 1, config_op_id = excluded.config_op_id,
+                presence_seq = presence_seq + 1, presence_op_id = excluded.presence_op_id",
+        [account],
+    )
+    .unwrap();
+}
+
 #[tokio::test]
 async fn private_chat_attachment_rechecks_recipient_front_even_with_a_retained_hash() {
     let s = Server::new().await;
@@ -565,6 +579,7 @@ async fn private_chat_attachment_rechecks_recipient_front_even_with_a_retained_h
     {
         let conn = s.state.db.lock().unwrap();
         conn.execute("INSERT INTO front_interval(id,account_id,subject_type,subject_id,level,is_primary,position,start_at,start_switch_id,start_tz_offset_min) VALUES ('bob-live','bob','member','bob-member','front',1,0,0,'switch',0)",[]).unwrap();
+        identity_moved(&conn, "bob");
     }
     assert_eq!(client.get(&url).bearer_auth("bob-token").send().await.unwrap().status(), 200);
     // Each revocation independently hides the retained hash through inherited thread privacy.
@@ -606,7 +621,11 @@ async fn private_chat_attachment_rechecks_recipient_front_even_with_a_retained_h
             "UPDATE channel SET member_ids='[\"bob-garden\"]' WHERE id='private-channel'; UPDATE front_interval SET subject_id='bob-member' WHERE id='bob-live'",
         ),
     ] {
-        s.state.db.lock().unwrap().execute_batch(deny).unwrap();
+        {
+            let conn = s.state.db.lock().unwrap();
+            conn.execute_batch(deny).unwrap();
+            identity_moved(&conn, "bob");
+        }
         for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
             assert_eq!(
                 client.request(method, &url).bearer_auth("bob-token").send().await.unwrap().status(),
@@ -614,11 +633,17 @@ async fn private_chat_attachment_rechecks_recipient_front_even_with_a_retained_h
                 "{deny}"
             );
         }
-        s.state.db.lock().unwrap().execute_batch(restore).unwrap();
+        {
+            let conn = s.state.db.lock().unwrap();
+            conn.execute_batch(restore).unwrap();
+            identity_moved(&conn, "bob");
+        }
         assert_eq!(client.get(&url).bearer_auth("bob-token").send().await.unwrap().status(), 200, "{restore}");
     }
     {
-        s.state.db.lock().unwrap().execute("UPDATE front_interval SET end_at=2 WHERE id='bob-live'", []).unwrap();
+        let conn = s.state.db.lock().unwrap();
+        conn.execute("UPDATE front_interval SET end_at=2 WHERE id='bob-live'", []).unwrap();
+        identity_moved(&conn, "bob");
     }
     assert_eq!(client.get(&url).bearer_auth("bob-token").send().await.unwrap().status(), 404);
 }
