@@ -459,11 +459,11 @@ pub fn needs_for<'a>(ops_with_prefix: impl IntoIterator<Item = &'a Op>, enabled_
     if enabled_caps.is_empty() {
         return Vec::new();
     }
-    // A relation patch this core does not recognise projects nothing (`model::apply_op` asks
+    // A relation patch or time schedule this core does not recognise projects nothing (`model::apply_op` asks
     // `op::validate` the same), so it neither derives a capability nor lends prefix context: a
     // retained malformed v2 patch, an unknown version (R2a1 r2, Astra M3).
     let recognised = |o: &Op| {
-        !matches!(o.kind.as_str(), "relationship.set" | "reltype.set")
+        !matches!(o.kind.as_str(), "relationship.set" | "reltype.set" | "system.set")
             || matches!(op::validate(o), Ok(op::Known::Yes(_)))
     };
     let ops: Vec<&Op> = ops_with_prefix.into_iter().filter(|o| !op::is_purged(&o.payload) && recognised(o)).collect();
@@ -7268,7 +7268,7 @@ mod tests {
             "system.set",
             2,
             Some(&acct),
-            serde_json::json!({"time_rules": {"version": 1, "transitions": [[0, 0]], "covered_until": 100}}),
+            serde_json::json!({"time_rules": {"version": 1, "tz":"Etc/UTC", "transitions": [[0, 0]], "covered_until": 100}}),
         );
         assert_eq!(needs_for([&time_rules], ALL_CAPS), vec![CAP_IDENT4]);
 

@@ -363,3 +363,38 @@ fn legacy_fast_path_matches_rust_before_limit_on_counterexamples() {
         }
     }
 }
+
+#[test]
+fn a_presence_condition_changes_the_shortcut_when_the_front_switches() {
+    use chorus_server::access::identity::{ChatReader, uses_legacy_fast_path};
+    let mut b = base();
+    let ty = b.w.id();
+    b.w.push(&b.a, "reltype.set", &b.scope, &ty, json!({"name":"Allies","is_symmetric":true})).unwrap();
+    b.w.push(&b.a, "reltype.set", &b.scope, &ty, json!({"see":"both"})).unwrap();
+    let row = b.w.id();
+    b.w.push(
+        &b.a,
+        "relationship.set",
+        &b.scope,
+        &row,
+        json!({
+            "form":"v2", "type_id":ty, "ends":[end("peer","member",&b.kai),end("peer","member",&b.june)],
+            "condition":{"present":{"who":{"member":b.june}}}
+        }),
+    )
+    .unwrap();
+    let space: String =
+        b.w.c.query_row("SELECT space_id FROM channel WHERE id=?1", [&b.general], |r| r.get(0)).unwrap();
+    for (member, fast) in [(&b.kai, true), (&b.june, false), (&b.kai, true)] {
+        b.w.legacy_switch(&b.a, json!([{"subject_type":"member","subject_id":member,"level":"front"}]));
+        let at = b.w.at();
+        for _ in 0..2 {
+            assert_eq!(uses_legacy_fast_path(&b.w.c, &b.a, at).unwrap(), fast);
+            let mut reader = ChatReader::new(&b.a, at);
+            let answer = reader.visible(&b.w.c, &b.general, &space, &[]).unwrap();
+            let full = reader.visible_without_shortcut(&b.w.c, &b.general, &space).unwrap();
+            assert_eq!(answer, (!fast).then_some(full));
+            assert_eq!(full, stage4_visible(&b.w, &b.a, &b.general, at));
+        }
+    }
+}

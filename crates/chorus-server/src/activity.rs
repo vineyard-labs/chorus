@@ -312,23 +312,37 @@ fn own_kind(
     if level == "none" {
         return Ok(None);
     }
-    let raw_authors: Vec<String> = p
-        .get("authors")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
-    let authors = crate::access::identity::resolve_current(conn, account, &raw_authors, at)?;
-    let front = fronting(conn, account, channel_id, at)?;
-    let wants = |m: &str, which: &str| -> anyhow::Result<bool> {
+    // Most messages have neither a member mention nor a member DM. Resolve the
+    // authors only for an actual candidate and the alert pool only for a fronting rule.
+    let mut authors = None;
+    let mut front = None;
+    let mut wants = |m: &str, which: &str| -> anyhow::Result<bool> {
+        let authors = match &mut authors {
+            Some(ids) => ids,
+            slot => {
+                let raw_authors: Vec<String> = p
+                    .get("authors")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                slot.insert(crate::access::identity::resolve_current(conn, account, &raw_authors, at)?)
+            }
+        };
         if authors.iter().any(|a| a == m) {
             return Ok(false);
         }
         Ok(match member_rule(conn, account, m, which, at)?.as_str() {
             "always" => true,
-            "fronting" => front.iter().any(|f| f == m),
+            "fronting" => {
+                let members = match &mut front {
+                    Some(ids) => ids,
+                    slot => slot.insert(fronting(conn, account, channel_id, at)?),
+                };
+                members.iter().any(|f| f == m)
+            }
             _ => false,
         })
     };
@@ -1464,6 +1478,16 @@ fn process_due_scoped(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_internal_message_does_not_load_the_alert_pool() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute_batch("DROP TABLE front_interval").unwrap();
+        let p = json!({"authors":["m"],"entities":[]});
+        assert_eq!(own_kind(&conn, &p, 0, "a", "c", None).unwrap(), None);
+        assert!(fronting(&conn, "a", "c", 0).is_err());
+    }
 
     /// R2a2 review L2: a pool error on an `@front` mention reaches the caller instead of being
     /// swallowed into a recorded pool that a later fast-path answer could mistake for current.

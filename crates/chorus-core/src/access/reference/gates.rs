@@ -1297,6 +1297,13 @@ pub fn named_targets(op: &Op) -> Vec<NamedTarget> {
         }
         "group.add_member" | "group.remove_member" => push("member_id", NamedObject::Member, get("member_id")),
         "relationship.set" => {
+            for (table, id) in crate::identity::condition::references(op) {
+                push(
+                    "condition.ids[]",
+                    if table == "member" { NamedObject::Member } else { NamedObject::OwnRow },
+                    Some(id.to_string()),
+                );
+            }
             for end in p["ends"].as_array().into_iter().flatten() {
                 let kind = if end["kind"] == "group" { NamedObject::OwnRow } else { NamedObject::Member };
                 push("ends[].id", kind, end["id"].as_str().map(str::to_owned));
@@ -1349,7 +1356,7 @@ pub fn reader_id_fields(kind: &str) -> &'static [&'static str] {
         "list.add" | "list.remove" => &["entity", "member_id"],
         "bucket.assign" | "bucket.unassign" => &["entity", "follower_account_id"],
         "group.add_member" | "group.remove_member" => &["entity", "member_id"],
-        "relationship.set" => &["entity", "from_member_id", "to_id", "type_id", "ends[].id"],
+        "relationship.set" => &["entity", "from_member_id", "to_id", "type_id", "ends[].id", "condition.ids[]"],
         "field.set_value" => &["member_id", "field_id"],
         // IDENTITY §3.2 (I3a): `ingest::foreign_reference` -> `remap::refusal`
         "remap.create" => &["entity", "root", "maintainer", "entries[].from[]", "entries[].to[]", "companion_ids[]"],
@@ -2650,6 +2657,27 @@ fn check_account_entity_refs(w: &World, author: &str, op: &Op) -> Option<String>
         // a relationship's type is one of the author's own (D-119; the server's
         // `ingest::foreign_reference`, review r9 medium 3)
         "relationship.set" => {
+            for (table, id) in crate::identity::condition::references(op) {
+                let foreign = match table {
+                    "member" => w.members.get(id).is_some_and(|m| m.account_id != author),
+                    "member_group" => w.member_groups.get(id).is_some_and(|g| g.account_id != author),
+                    "named_front" | "front_layer" => {
+                        let owns = |acct: &str| {
+                            let current = w.front_current_at(acct, i64::MAX);
+                            if table == "named_front" {
+                                current.system.fronts.contains_key(id)
+                            } else {
+                                current.system.layers.contains_key(id)
+                            }
+                        };
+                        !owns(author) && w.accounts.keys().any(|a| a != author && owns(a))
+                    }
+                    _ => false,
+                };
+                if foreign {
+                    return Some(format!("that {table} belongs to another account"));
+                }
+            }
             for end in op.payload["ends"].as_array().into_iter().flatten() {
                 let Some(id) = end["id"].as_str() else { continue };
                 if end["kind"] == "group" {

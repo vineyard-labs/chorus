@@ -199,6 +199,40 @@ fn remaps_load_into_config_lineage_and_respect_reversal() {
 }
 
 #[test]
+fn current_boundary_and_interval_seeks_preserve_historical_membership() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("system", "b");
+    let first = w.member(&a, "First");
+    let second = w.member(&a, "Second");
+    let entries = |id: &str| json!([{"subject_type":"member","subject_id":id,"level":"front"}]);
+    let start = w.legacy_switch(&a, entries(&first)).time();
+    let change = w.legacy_switch(&a, entries(&second)).time();
+    w.legacy_switch(&b, json!([]));
+    let statements = chorus_server::access::identity::statements();
+    let sql = |name: &str| statements.iter().find(|(key, _)| *key == name).unwrap().1.as_str();
+    let current: i64 = w.c.query_row(sql("latest front op"), [format!("account:{a}")], |r| r.get(0)).unwrap();
+    assert_eq!(current, change);
+    let edges: (i64, i64) = w.c.query_row(sql("latest legacy edges"), [&a], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(edges, (change, change));
+    let mut stmt = w.c.prepare(sql("legacy front")).unwrap();
+    for (at, expected) in [
+        (start - 1, None),
+        (start, Some(&first)),
+        (change - 1, Some(&first)),
+        (change, Some(&second)),
+        (change + 1, Some(&second)),
+    ] {
+        let ids = stmt
+            .query_map(rusqlite::params![a, at], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(ids, expected.into_iter().cloned().collect::<Vec<_>>(), "at {at}");
+    }
+}
+
+#[test]
 fn every_statement_is_a_lookup_or_a_bounded_read() {
     let w = World::new();
     for (name, sql) in chorus_server::access::identity::statements() {
@@ -215,14 +249,16 @@ fn every_statement_is_a_lookup_or_a_bounded_read() {
             assert!(!step.starts_with("SCAN op"), "{name} scans op: {step}");
             assert!(!step.contains("SCAN message"), "{name} scans message: {step}");
         }
-        // ACCESS-0 (Neon #6): a front-only read must use the partial `op_front_scope_seq` index,
-        // which SQLite matches only when the statement itself says `kind GLOB 'front.*'`;
-        // `kind IN (...)` alone falls back to `op_scope_seq` and reads every op of the account.
-        if matches!(name, "front bounds" | "front times") {
-            assert!(
-                plan.iter().any(|step| step.contains("USING INDEX op_front_scope_seq")),
-                "{name} does not use op_front_scope_seq: {plan:?}"
-            );
+        // Current reads must seek by time, even when there are years of switches.
+        let uses = |index: &str| plan.iter().any(|step| step.contains("SEARCH") && step.contains(index));
+        match name {
+            "front bounds" => assert!(uses("op_front_scope_seq") || uses("op_front_time"), "{name}: {plan:?}"),
+            "latest front op" => assert!(uses("op_front_time"), "{name}: {plan:?}"),
+            "latest legacy edges" => assert!(uses("fi_account_time") && uses("fi_account_end"), "{name}: {plan:?}"),
+            "legacy front" => {
+                assert_eq!(plan.iter().filter(|step| step.contains("fi_account_end")).count(), 2, "{plan:?}")
+            }
+            _ => {}
         }
     }
 }
@@ -257,8 +293,8 @@ fn the_front_op_predicate_is_written_once() {
     };
     assert_eq!(
         predicate("front bounds"),
-        predicate("front times"),
-        "the cold bounds and the cached times are one definition"
+        predicate("latest front op"),
+        "the cold bounds and the cached maximum are one definition"
     );
     assert_eq!(predicate("front bounds"), spelled[0], "and it is the one in the source");
 }

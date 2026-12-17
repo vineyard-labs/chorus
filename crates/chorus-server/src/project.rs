@@ -39,16 +39,20 @@ use crate::oplog;
 /// - `2`: replays previously opaque relation v2 patches and indexes their ordered ends (0043).
 /// - `3`: D-537 four-state sparse overrides + v3 `"inherit"`, replay-derived relation provenance
 ///   and separate explicit legacy Contains targets, and `pref.op_id` tie-breaking (0044, R2a1).
-pub const PROJECTION_VERSION: u32 = 3;
+/// - `4`: projects system.set v2 schedules and recognizes relationship conditions (R2b, 0045).
+/// - `5`: stores every present relationship `condition` value as type-preserving JSON text, so
+///   v4 databases whose booleans were stored as numeric text `'1'`/`'0'` rebuild on startup (R2b).
+pub const PROJECTION_VERSION: u32 = 5;
 pub const PROJECTION_VERSION_KEY: &str = "projection_version";
 pub const NEEDS_REBUILD_MESSAGE: &str =
     "this database needs a one-time rebuild: start the server once, or stop it and run `chorus-server rebuild`";
 /// Pinned `(PROJECTION_VERSION, golden_digest)` checked by
 /// `tests::projection_rules_golden_digest_matches_pinned_version` (covers system, member, group,
 /// state, space, channel/thread, permissions, message/pin/reaction/read/handover/checklist,
-/// polls/votes/tallies/close, posts, lists/buckets, front switches, and prefs; server-scoped
-/// custom emoji and named fronts are not in the pin fixture). Bump [`PROJECTION_VERSION`] and
-/// update this constant together whenever projection rules change for the same op log.
+/// polls/votes/tallies/close, posts, lists/buckets, front switches, prefs, and relationships with a
+/// boolean condition; server-scoped custom emoji and named fronts are not in the pin fixture).
+/// Bump [`PROJECTION_VERSION`] and update this constant together whenever projection rules change
+/// for the same op log.
 ///
 /// Re-pinned at version 1 when E2a merged (2026-12-08): the digest moved only because the five key
 /// tables (`key_root` … `key_recovery`) joined [`DERIVED`]; hashed without them it is the old pin
@@ -72,8 +76,11 @@ pub const NEEDS_REBUILD_MESSAGE: &str =
 /// Version 3 preserves four-state relationship overrides + v3 `"inherit"` (D-537), records
 /// replay-derived relation provenance and explicit legacy Contains targets, and stores `pref.op_id`
 /// for canonical `(HLC, op_id)` tie-breaking (0044, R2a1).
+/// Version 4 projects system.set v2 schedules and recognizes relationship conditions (R2b, 0045).
+/// Version 5 JSON-encodes every present relationship condition value (v4 stored booleans as
+/// numeric text `'1'`/`'0'` and malformed strings as raw text); it also pins a boolean-conditioned row.
 #[cfg(test)]
-const PROJECTION_GOLDEN_PIN: (u32, &str) = (3, "0827c975d90f0a325c50162acc4642fa2485ae7558fbad906e08aeacdeea7a83");
+const PROJECTION_GOLDEN_PIN: (u32, &str) = (5, "2cccb4a79a7c00fa9b3125e387d500684f65de76e037f9da0a69f3b23f26d826");
 
 /// Read the stored projection-rules version from `server_meta` (`0` when absent).
 pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -163,6 +170,13 @@ fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     }?;
     if o.kind.starts_with("front.") && !REBUILDING.with(|r| r.get()) {
         crate::fronts::after_op(conn, o)?;
+    }
+    // Schedules need only this applied op. Use its account scope, never another
+    // account's history sharing the same entity id. needs_for owns the release gate.
+    if o.kind == "system.set"
+        && let Some(account) = account_of(&o.scope)
+    {
+        crate::accounts::sync_needs(conn, account, std::iter::once(o))?;
     }
     // A channel can arrive after an account override named it (an offline device's order): the
     // override granted nothing while the channel was unknown (`access::scope::refresh` needs the row), so
@@ -398,6 +412,11 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
     let Some(row) = proj.row(table, id).filter(|r| r.exists) else {
         return Ok(None);
     };
+    prepare_row(cols, table, id, &ops, row).map(Some)
+}
+
+/// Encode a projected row for SQLite, retaining the source ops for provenance and revisions.
+fn prepare_row(cols: &[String], table: &str, id: &str, ops: &[Op], row: &model::Row) -> anyhow::Result<Prepared> {
     // the create is the entity's only op: nothing derived from it has been written yet
     let fresh = ops.len() == 1;
     // the op that made the row: its create (a set written with an earlier clock must not move
@@ -424,7 +443,7 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
             // `space.roles` can only be written by `space.set_roles`; carry its winner's clock and
             // op id beside the value the fold chose, so the live projector can compare without
             // reading the log (see `special`, and migration 0028 for the columns).
-            if let Some(w) = winner_of(&ops, "space.set_roles") {
+            if let Some(w) = winner_of(ops, "space.set_roles") {
                 vals.insert("roles_hlc".into(), Value::String(w.hlc.to_string()));
                 vals.insert("roles_op".into(), Value::String(w.id.clone()));
             }
@@ -467,7 +486,16 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
         }
     }
     if table == "relationship" {
-        let prov = project_relationship_link(&ops);
+        // `condition` is JSON text of the projected value. Binding it through `to_sql` would turn
+        // booleans into SQLite integers 1/0 and strings into raw unquoted text, so the loader
+        // would decode a different JSON type (or treat `"null"` as an absent condition). Serialize
+        // every present non-null value as JSON; JSON null clears the column to SQL NULL.
+        if let Some(value) = vals.get_mut("condition")
+            && !value.is_null()
+        {
+            *value = Value::String(value.to_string());
+        }
+        let prov = project_relationship_link(ops);
         vals.insert("created_seq".into(), prov.created_seq.map(Value::from).unwrap_or(Value::Null));
         vals.insert(
             "created_hlc".into(),
@@ -502,7 +530,7 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
         Vec::new()
     };
     let message_rows = if table == "message" { Some(message_rows(&row.fields)?) } else { None };
-    Ok(Some(Prepared {
+    Ok(Prepared {
         table: table.to_string(),
         id: id.to_string(),
         fields: row.fields.clone(),
@@ -512,7 +540,7 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
         first_scope: first.map(|f| f.scope.clone()),
         revisions,
         message_rows,
-    }))
+    })
 }
 
 fn write(conn: &Connection, p: &Prepared) -> anyhow::Result<()> {
@@ -2826,6 +2854,55 @@ fn rebuild_on(
 mod tests {
     use super::*;
 
+    /// A malformed stored condition that is a JSON string (`"true"`, `"null"`, or a valid object
+    /// encoded as a string) must pass through the real projector's SQL encoding as a JSON string, not
+    /// become a boolean, an absent condition, or an object. The SQL loader and device projection must
+    /// agree on the exact string value, fail `condition::valid`, and leave the row inactive on both.
+    #[test]
+    fn malformed_condition_strings_stay_strings_and_inactive_through_projector() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let (a, row, _) = crate::tests::seed_boolean_condition_relationships(&conn);
+        let scope = format!("account:{a}");
+        let at = 1_790_000_100_000i64;
+        let ops = oplog::for_entity(&conn, &row).unwrap();
+        let mut source = model::project(ops.iter()).row("relationship", &row).unwrap().clone();
+        let cols = writable(&conn, "relationship").unwrap();
+        for raw in ["true", "null", r#"{"all":[true]}"#] {
+            let malformed = Value::String(raw.into());
+            assert!(!chorus_core::identity::condition::valid(&malformed), "{raw:?} stays invalid");
+            source.fields.insert("condition".into(), malformed.clone());
+            let prepared = prepare_row(&cols, "relationship", &row, &ops, &source).unwrap();
+            write(&conn, &prepared).unwrap();
+            let stored: String = conn
+                .query_row("SELECT condition FROM relationship WHERE id = ?1", [row.as_str()], |r| r.get(0))
+                .unwrap();
+            assert_eq!(stored, malformed.to_string(), "the projector encodes {raw:?} as JSON string text");
+            let loaded = crate::access::identity::load(&conn, &a, at).unwrap();
+            let server_row = loaded.config.relations.iter().find(|r| r.id == row).expect("the row loads");
+            assert_eq!(
+                server_row.condition,
+                Some(malformed.clone()),
+                "the SQL loader keeps the exact string type for {raw:?}"
+            );
+            assert!(matches!(server_row.condition, Some(Value::String(_))));
+            let (rows, _) = chorus_core::identity::expand::row_views(&loaded.config, at);
+            assert!(!rows.iter().any(|r| r.id == row), "{raw:?} is invalid: the row stays inactive on the server");
+            let ops = crate::oplog::scope_after(&conn, &scope, 0, 100_000).unwrap();
+            let mut projection = chorus_core::model::project(ops.iter()).canonical();
+            projection["rows"]["relationship"][row.as_str()]["fields"]["condition"] = malformed.clone();
+            let device = chorus_core::identity::device_config(&projection, &a);
+            let drow = device.relations.iter().find(|r| r.id == row).expect("the row loads on the device");
+            assert_eq!(
+                drow.condition, server_row.condition,
+                "{raw:?}: server and device have the same exact JSON type"
+            );
+            assert!(matches!(drow.condition, Some(Value::String(_))), "{raw:?} stays a string on the device");
+            let (drows, _) = chorus_core::identity::expand::row_views(&device, at);
+            assert!(!drows.iter().any(|r| r.id == row), "{raw:?} is invalid: the row stays inactive on the device");
+        }
+    }
+
     /// Trap 4 of E2a's plan: a `Special` kind with no arm in [`special`] falls to `_ => Ok(())` and
     /// projects nothing, silently. Every `Action::Special` kind of the catalogue is named by an arm
     /// of `special` (scanned from this file, so a new kind fails here until it has one).
@@ -2938,6 +3015,9 @@ mod tests {
         let bucket_id = chorus_core::id::new_id(now as u64, [13; 10]);
         let ho_chan = chorus_core::id::new_id(now as u64, [14; 10]);
         let ho_msg = chorus_core::id::new_id(now as u64, [15; 10]);
+        let mem2 = chorus_core::id::new_id(now as u64, [16; 10]);
+        let rel_ty = chorus_core::id::new_id(now as u64, [17; 10]);
+        let rel = chorus_core::id::new_id(now as u64, [18; 10]);
         let acct_scope = format!("account:{acct}");
         let space_scope = format!("space:{space}");
         c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'golden', 0)", [&acct])
@@ -2952,7 +3032,9 @@ mod tests {
             let op = Op {
                 id: chorus_core::id::new_id(ts as u64, [step as u8; 10]),
                 kind: kind.into(),
-                v: chorus_core::op::CURRENT_V,
+                // `system.set` v2 is the structural `time_rules` patch (R2b); v2 relation
+                // patches and every other op select their version the same way devices do.
+                v: chorus_core::op::patch_version(kind, &payload),
                 scope: scope.into(),
                 entity_id: id.map(str::to_string),
                 hlc: chorus_core::hlc::Hlc { pt: ts as u64, c: 0, node: 0 },
@@ -2974,7 +3056,7 @@ mod tests {
                 account_id: acct.clone(),
                 device_id: crate::ingest::SERVER_DEVICE.into(),
                 sample: chorus_core::time::ClockSample { server_time: ts, mono: None, boot_id: None, offset_ms: 0 },
-                caps: Vec::new(),
+                caps: chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.iter().map(|c| (*c).to_string()).collect(),
             };
             let (ack, accepted) = crate::ingest::accept(&c, &s, op, ts, false).unwrap();
             assert!(accepted.is_some(), "golden op {kind} rejected: {:?}", ack.error);
@@ -2982,6 +3064,7 @@ mod tests {
         add("system.set", &acct_scope, Some(&acct), serde_json::json!({"name": "Golden System"}));
         add("member.create", &acct_scope, Some(&mem), serde_json::json!({"name": "River", "color": "#112233"}));
         add("member.set", &acct_scope, Some(&mem), serde_json::json!({"pronouns": "they/them"}));
+        add("member.create", &acct_scope, Some(&mem2), serde_json::json!({"name": "Sky"}));
         add("group.create", &acct_scope, Some(&grp), serde_json::json!({"name": "Fronting"}));
         add("group.add_member", &acct_scope, Some(&grp), serde_json::json!({"member_id": mem}));
         add("state.create", &acct_scope, Some(&state_id), serde_json::json!({"name": "Calm"}));
@@ -3112,8 +3195,38 @@ mod tests {
             serde_json::json!({"entries": [{"subject_type": "member", "subject_id": mem, "level": "front", "is_primary": true}]}),
         );
         add("pref.set", &acct_scope, None, serde_json::json!({"key": "theme", "value": "dark"}));
+        // R2b: the zone, then a schedule bound to it (D-200), so `system.time_rules` is pinned too
+        add("system.set", &acct_scope, Some(&acct), serde_json::json!({"timezone": "Asia/Manila"}));
+        add(
+            "system.set",
+            &acct_scope,
+            Some(&acct),
+            serde_json::json!({"time_rules": {"version": 1, "tz": "Asia/Manila", "transitions": [[0, 480]], "covered_until": 40_000_000_000_i64}}),
+        );
+        // R2b: a boolean relationship condition is stored as JSON text and pinned in the digest.
+        add("reltype.set", &acct_scope, Some(&rel_ty), serde_json::json!({"name": "Allies", "is_symmetric": true}));
+        add(
+            "relationship.set",
+            &acct_scope,
+            Some(&rel),
+            serde_json::json!({
+                "form": "v2",
+                "type_id": rel_ty,
+                "ends": [
+                    {"role": "peer", "kind": "member", "id": mem},
+                    {"role": "peer", "kind": "member", "id": mem2}
+                ],
+                "condition": true
+            }),
+        );
 
         rebuild(&mut c).unwrap();
+        let rules: Option<String> =
+            c.query_row("SELECT time_rules FROM system WHERE account_id = ?1", [&acct], |r| r.get(0)).unwrap();
+        assert!(rules.is_some_and(|r| r.contains("Asia/Manila")), "the v2 schedule projects (R2b)");
+        let condition: Option<String> =
+            c.query_row("SELECT condition FROM relationship WHERE id = ?1", [&rel], |r| r.get(0)).unwrap();
+        assert_eq!(condition.as_deref(), Some("true"), "a boolean condition projects as JSON text (R2b)");
 
         // Assert every covered op kind produced projected rows so a silent no-op cannot hide in the digest.
         for table in [
@@ -3146,6 +3259,9 @@ mod tests {
             "switch",
             "front_interval",
             "pref",
+            "relationship_type",
+            "relationship",
+            "relation_end",
             "message_fts",
             "post_fts",
         ] {

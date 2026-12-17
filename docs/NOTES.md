@@ -5,6 +5,26 @@ area; add new findings to the right section (one or two lines, date + agent if u
 conclusion here and the investigation in the commit. The pre-2026-11-05 notes, with the full
 perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 
+## Identity conditions (R2b, 2026-12-15)
+
+- `identity::condition` owns the grammar, recorded-presence predicates, integer UTC/offset time
+  conversion, condition expiry window, condition id extraction and schedule renewal merge. A
+  presence switch can change eligibility without changing config: `GraphCache` compares the
+  condition truth vector as well as the config revision, release caps and `timed_bounds` window.
+- Schedule renewals keep offsets before their cutover; a timezone change without a replacement
+  schedule ends future coverage until a matching-zone renewal arrives. The optional `tz_clock`
+  also refuses a renewal from an older winning timezone write, even if the zone name matches.
+  Projection uses canonical HLC/op-id order on devices, the server and rebuilds.
+- Time ranges are half-open, with equal endpoints covering the whole local day. An overnight
+  range belongs to its starting weekday. Core checks zone identifier syntax and explicit integer
+  transitions; selecting an actual IANA zone, initial history + 365-day coverage and the <90-day
+  renewal policy belong to the device schedule writers (R2d1/R2e1), never an OS lookup in core.
+- `system.time_rules` is a derived column: the existing `system` entry in `project::DERIVED`
+  registers it with purge, backup, restore and export. Core projection version 15 and server
+  projection version 5 rebuild previously opaque v2 schedules/conditions and repair v4's numeric
+  boolean condition storage; config version 3 refuses old cached resolver inputs. No release
+  capability is enabled by this slice.
+
 ## Disks (owner's PC)
 
 - **C: is always nearly full** (~26 MB free on 2026-11-05). Build on F:: `CARGO_TARGET_DIR=F:\DunBuild\chorus-target`,
@@ -5143,3 +5163,45 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   The same ten seconds include retries and paged catch-up. Both outboxes must drain and
   confirmed op IDs must match. This server test does not measure device storage or jitter.
   The stalled-reader test separately checks the queue bound and closure.
+
+## Member scope lookup index (I-S2, 2026-12-17)
+
+- `ingest::foreign_scope` stays the one D-119 ownership rule; for `member` only it asks two ordered
+  ranges (`scope < ?2` / `scope > ?2`) in one `UNION ALL` statement, serving `op_member_scope`
+  (migration 0046: partial covering `(entity_id, scope, status, kind)` `WHERE status = 'applied' AND
+  kind IN (...)` in catalogue order). Other home tables keep the `scope <> ?2` query.
+- **SQLite traps:** a partial index's `IN (...)` list only matches with the same literal order as
+  the index predicate (catalogue order here); reversing it drops the index. With `ANALYZE` statistics
+  on a log with many unique message entities, `scope <> ?2` (no stats: scans same-scope entries; with
+  stats: may fall back to `op_entity`) and `scope < ?2 OR scope > ?2` (no multi-index OR split) are
+  not safe; the two ordered branches keep `SEARCH op USING COVERING INDEX op_member_scope
+  (entity_id=? AND scope<?/scope>?)` before and after `ANALYZE`. Tests:
+  `ingest::member_scope_tests` (bundled SQLite 3.53.2).
+
+## Relationship condition storage and live schedule needs (I-S2, 2026-12-17)
+
+- The relationship condition column holds JSON text. Serialize every present non-null
+  condition value as JSON before binding: the generic SQLite binding stores booleans as
+  1/0 and strings as raw text, which the loader would decode as numbers or other JSON
+  types (string `"null"` even becomes an absent condition). Malformed string conditions
+  such as `"true"`, `"null"` or an encoded object stay strings and fail closed as invalid;
+  SQL NULL still clears the condition. The server's version 5 projection rebuild replays
+  the source ops through the same conversion, so a version 4 database (whose booleans
+  were stored as numeric text `'1'`/`'0'`) is repaired automatically on startup.
+- A live system.set can introduce ident4 before the next startup. Pass the applied op and
+  its account scope to accounts::sync_needs so the next push sees the same requirements
+  as a rebuild. The rule for which fields require the capability stays in core needs_for.
+
+## Current front reads during ingestion (I-S2, 2026-12-18)
+
+- Plain messages in internal spaces have no alert-pool work until a candidate's rule
+  asks whether they are fronting. Resolve the authors once when checking the first
+  candidate and reuse the alert pool for the rest of that message.
+- A read-only lookup with no named front events can skip loading the switch history.
+  A positive index probe still requires decoding the events because legacy or purged
+  events may leave no usable named front.
+- The current identity cache bypasses historical reads. Its lower bound is the latest
+  applied front event or interval edge. Migration 0047 indexes the event time. Separate
+  maxima over interval starts and ends avoid collecting and sorting the entire history
+  on each switch. The legacy interval query uses disjoint open and later-ending ranges
+  so the end of an interval remains exclusive.

@@ -3,9 +3,8 @@
 //! I1 applies **containment**: the `Contains` type's rows (`from`: the subsystem member, `to`: its
 //! group) and, where a link has not been migrated, the `member_subsystem:` pref (§5.6, §3.6). The
 //! steps below are §5.3's steps 1–5 written over rows of any type, because that is what the
-//! document specifies; I1 ships no other template and evaluates none of §5.3's conditions, the
-//! `one_shown` pass (Φ₃), reciprocal units, state ends or exclusions — those are I4/I5/I6 and are
-//! named where they would be applied.
+//! document specifies. General effects, reciprocal units and `one_shown` share this engine;
+//! R2b supplies row eligibility through `identity::condition`. State ends wait for I6.
 //!
 //! Deterministic: rows are visited in a documented order, edges are sorted, and every pool keeps
 //! recorded seeds first and then breadth-first discovery order (§1.3).
@@ -203,7 +202,8 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
 // The pre-D-521 conformance suite exercises the full graph engine, including
 // effects that are dormant in step 1. Only its unit-test runner instantiates true.
 pub(super) fn counted_for<const FULL_GRAPH: bool>(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
-    counted_from(cfg, fronts, at, derive::<FULL_GRAPH>(cfg, at))
+    let conditions = condition_key(cfg, fronts, at);
+    counted_from(cfg, fronts, at, derive::<FULL_GRAPH>(cfg, at, &conditions))
 }
 
 /// Stage 3 reusing `cache`'s config-derived half when it is still good for `cfg` at `at`
@@ -215,11 +215,12 @@ pub fn counted_reusing(
     revision: &str,
     cache: &mut GraphCache,
 ) -> Settle<Counted> {
-    counted_from(cfg, fronts, at, cache.derived(cfg, at, revision))
+    counted_from(cfg, fronts, at, cache.derived(cfg, fronts, at, revision))
 }
 
-/// The part of stage 3 that reads only `Config`, the release and the time (never presence): the
-/// eligible rows' `one_shown` rules, the resolved edge graphs and their closed cycles.
+/// The graph derived from config, release, time and row-condition truth: the
+/// eligible rows' `one_shown` rules, resolved edges and closed cycles. A presence
+/// switch can reuse it when it leaves that truth vector unchanged.
 #[derive(Clone)]
 struct Derived {
     exclusive_set_aside: Vec<String>,
@@ -227,8 +228,8 @@ struct Derived {
     graph: Graph,
 }
 
-fn derive<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> Derived {
-    let (rows, exclusive_set_aside) = eligible::<FULL_GRAPH>(cfg, at);
+fn derive<const FULL_GRAPH: bool>(cfg: &Config, at: i64, conditions: &[bool]) -> Derived {
+    let (rows, exclusive_set_aside) = eligible::<FULL_GRAPH>(cfg, at, conditions);
     let rules = display_rules(cfg, at, &rows);
     let graph = edges(cfg, at, &rows);
     Derived { exclusive_set_aside, rules, graph }
@@ -242,7 +243,8 @@ fn derive<const FULL_GRAPH: bool>(cfg: &Config, at: i64) -> Derived {
 /// `revision` (which must change whenever any `Config` field does, as `identity_cache`'s
 /// `config_seq`/`config_op_id` do on the server), the release's enabled capabilities
 /// ([`Config::enabled_caps`]: `acting()` reads them), and the time window [`super::timed_bounds`]
-/// gives (no timed row, remap or composition starts or ends inside it). A value the caller owns:
+/// gives (no timed row, condition, remap or composition boundary inside it), and the current
+/// condition truth vector. A value the caller owns:
 /// no global state, so `chorus-core` stays pure.
 #[derive(Clone, Default)]
 pub struct GraphCache {
@@ -255,6 +257,7 @@ struct GraphEntry {
     caps: Vec<&'static str>,
     valid_from: i64,
     valid_until: i64,
+    conditions: Vec<bool>,
     derived: Derived,
 }
 
@@ -264,29 +267,40 @@ impl GraphCache {
         self.reused
     }
 
-    fn derived(&mut self, cfg: &Config, at: i64, revision: &str) -> Derived {
+    fn derived(&mut self, cfg: &Config, fronts: &Fronts, at: i64, revision: &str) -> Derived {
         let caps = cfg.enabled_caps();
+        let conditions = condition_key(cfg, fronts, at);
         if let Some(e) = &self.entry
             && e.revision == revision
             && e.caps == caps
             && e.valid_from <= at
             && at < e.valid_until
+            && conditions == e.conditions
         {
             self.reused = true;
             return e.derived.clone();
         }
-        let derived = derive::<false>(cfg, at);
+        let derived = derive::<false>(cfg, at, &conditions);
         let (valid_from, valid_until) = super::timed_bounds(cfg, at);
         self.entry = Some(std::sync::Arc::new(GraphEntry {
             revision: revision.to_string(),
             caps: caps.to_vec(),
             valid_from,
             valid_until,
+            conditions,
             derived: derived.clone(),
         }));
         self.reused = false;
         derived
     }
+}
+
+fn condition_key(cfg: &Config, fronts: &Fronts, at: i64) -> Vec<bool> {
+    if cfg.relations.is_empty() {
+        return Vec::new();
+    }
+    let recorded = super::condition::recorded(&fronts.fronts);
+    super::condition::eligibility(cfg, &recorded, at)
 }
 
 fn counted_from(cfg: &Config, fronts: &Fronts, at: i64, derived: Derived) -> Settle<Counted> {
@@ -808,8 +822,8 @@ pub struct Hidden {
 }
 
 type Resolved<'a> = [(&'a str, &'a [Presence])];
-pub(super) fn shown(cfg: &Config, fronts: &Resolved, at: i64) -> Hidden {
-    let rules = display_rules(cfg, at, &eligible::<false>(cfg, at).0);
+pub(super) fn shown(cfg: &Config, fronts: &Resolved, at: i64, conditions: &[bool]) -> Hidden {
+    let rules = display_rules(cfg, at, &eligible::<false>(cfg, at, conditions).0);
     let mut hidden = display_apply(cfg, fronts, at, &rules);
     hidden.groups = rules.into_iter().filter(|r| r.dual).map(|r| r.group).collect();
     hidden
@@ -1013,8 +1027,8 @@ fn display_apply(cfg: &Config, fronts: &Resolved, at: i64, rules: &[DisplayRule]
 
 /// §5.3 steps 1–2 for every live row at `at`: reciprocal units on unexpanded keys are formed
 /// and validated before greedy exclusivity runs.
-fn eligible<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64) -> (Vec<Row<'a>>, Vec<String>) {
-    let rows = live_rows::<FULL_GRAPH>(cfg, at);
+fn eligible<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64, conditions: &[bool]) -> (Vec<Row<'a>>, Vec<String>) {
+    let rows = live_rows::<FULL_GRAPH>(cfg, at, conditions);
     exclusivity(cfg, at, rows)
 }
 struct ExpandedRow {
@@ -1588,8 +1602,8 @@ impl<'a> EdgeIds<'a> {
 /// beyond display at `at`, exactly as [`live_rows`] decides it (its one `acting` call, D-443): the
 /// legacy fast path's "no acting non-Contains row". A row of a type that acts on display only
 /// under the release keeps just `one_shown`, so it is no reason.
-pub(super) fn rows_act_beyond_display(cfg: &Config, at: i64) -> bool {
-    live_rows::<false>(cfg, at).iter().any(|row| {
+pub(super) fn rows_act_beyond_display(cfg: &Config, fronts: &Fronts, at: i64) -> bool {
+    live_rows::<false>(cfg, at, &condition_key(cfg, fronts, at)).iter().any(|row| {
         !super::is_contains(&row.type_id, &cfg.account_id)
             && *row.effects != Effects { one_shown: row.effects.one_shown.clone(), ..Effects::default() }
     })
@@ -1597,14 +1611,14 @@ pub(super) fn rows_act_beyond_display(cfg: &Config, at: i64) -> bool {
 
 /// §5.3 step 1: live rows, with the `member_subsystem:` pref folded in as the fallback of the
 /// stable legacy link (§5.6, §3.6). Rows of unknown or deleted types are inactive.
-fn live_rows<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64) -> Vec<Row<'a>> {
+fn live_rows<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64, conditions: &[bool]) -> Vec<Row<'a>> {
     let links = containment_links(cfg);
     let by_member: BTreeMap<&str, &Link> = sort::map(links.iter().map(|l| (l.member.as_str(), l)));
     let mut out: Vec<Row> = Vec::new();
     let mut acting_by_type = BTreeMap::new();
-    let mut relations: Vec<&Relation> = cfg.relations.iter().collect();
-    sort::by(&mut relations, |a, b| a.id.cmp(&b.id));
-    for r in relations {
+    let mut relations: Vec<(usize, &Relation)> = cfg.relations.iter().enumerate().collect();
+    sort::by(&mut relations, |a, b| a.1.id.cmp(&b.1.id));
+    for (index, r) in relations {
         let Some(ty) = cfg.types.get(&r.type_id).filter(|t| !t.deleted) else { continue };
         let mut r = std::borrow::Cow::Borrowed(r);
         // Where the pref is newer than this row's own link controls it replaces this row's `to`
@@ -1630,10 +1644,8 @@ fn live_rows<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64) -> Vec<Row<'a
         if !super::ends_fit_type(ty, &r.ends) {
             continue;
         }
-        // §5.3 step 1: a row is live only when its condition is true. I1 cannot evaluate §9.2's
-        // grammar, and an unevaluated condition is not true: the row is inactive until I4 (§9.4).
-        // certain is not read: D-261 makes an uncertain row act exactly like a certain one.
-        if r.condition.is_some() {
+        // D-261: certainty never changes eligibility. All condition reads live at the choke point.
+        if !conditions[index] {
             continue;
         }
         // §5.3 step 1: a member end reading as nobody makes the row inactive, and a row whose
@@ -1748,8 +1760,20 @@ pub struct RowView {
 }
 
 /// §5.3 steps 1–3 as rows: the rows kept, sorted by id, and the ids exclusivity set aside.
+/// Without a recorded-front input, presence tests are false; previews of a Moment
+/// use [`row_views_with_presence`] with [`super::condition::recorded`].
 pub fn row_views(cfg: &Config, at: i64) -> (Vec<RowView>, Vec<String>) {
-    let (rows, aside) = eligible::<false>(cfg, at);
+    row_views_with_presence(cfg, at, &[])
+}
+
+/// The same eligibility as resolution, with the preview caller's recorded presence.
+pub fn row_views_with_presence(
+    cfg: &Config,
+    at: i64,
+    fronts: &super::condition::Recorded<'_>,
+) -> (Vec<RowView>, Vec<String>) {
+    let conditions = super::condition::eligibility(cfg, fronts, at);
+    let (rows, aside) = eligible::<false>(cfg, at, &conditions);
     let views = rows
         .iter()
         .map(|row| RowView {

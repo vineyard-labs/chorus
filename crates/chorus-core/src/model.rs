@@ -342,6 +342,11 @@ pub(crate) fn apply_op<'a>(
         }
         Action::Set => {
             let mut fields = payload.clone();
+            if spec.table == "system" {
+                let row = p.rows.entry("system".into()).or_default().entry(entity.into()).or_default();
+                crate::identity::condition::project_time_rules(row, o);
+                fields.remove("time_rules");
+            }
             for k in MANAGED_FIELDS {
                 fields.remove(*k);
             }

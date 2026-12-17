@@ -491,6 +491,109 @@ mod tests {
         assert_eq!(restored_clocks, rebuilt_clocks);
     }
 
+    /// Seed an account with a valid log holding two relationship rows whose boolean conditions are
+    /// `true` and `false`, through the server's normal op path. Returns the account and row ids.
+    pub(super) fn seed_boolean_condition_relationships(conn: &Connection) -> (String, String, String) {
+        let now = 1_790_000_000_000i64;
+        let account = chorus_core::id::new_id(now as u64, [21; 10]);
+        let member1 = chorus_core::id::new_id(now as u64, [22; 10]);
+        let member2 = chorus_core::id::new_id(now as u64, [23; 10]);
+        let reltype = chorus_core::id::new_id(now as u64, [24; 10]);
+        let row_true = chorus_core::id::new_id(now as u64, [25; 10]);
+        let row_false = chorus_core::id::new_id(now as u64, [26; 10]);
+        let scope = format!("account:{account}");
+        conn.execute(
+            "INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'condupgrade', 0)",
+            [&account],
+        )
+        .unwrap();
+        crate::access::scope::grant(conn, &account, &scope).unwrap();
+        let acct = account.clone();
+        let mut step = 0i64;
+        let mut push = |kind: &str, entity: &str, payload: serde_json::Value| {
+            step += 1;
+            ingest::server_op(conn, &acct, kind, &scope, Some(entity), payload, now + step).unwrap();
+        };
+        push("member.create", &member1, serde_json::json!({"name": "M1"}));
+        push("member.create", &member2, serde_json::json!({"name": "M2"}));
+        push("reltype.set", &reltype, serde_json::json!({"name": "Allies", "is_symmetric": true}));
+        let ends = serde_json::json!([
+            {"role": "peer", "kind": "member", "id": member1},
+            {"role": "peer", "kind": "member", "id": member2}
+        ]);
+        push(
+            "relationship.set",
+            &row_true,
+            serde_json::json!({"form": "v2", "type_id": reltype, "ends": ends, "condition": true}),
+        );
+        push(
+            "relationship.set",
+            &row_false,
+            serde_json::json!({"form": "v2", "type_id": reltype, "ends": ends, "condition": false}),
+        );
+        (account, row_true, row_false)
+    }
+
+    /// R2b upgrade: a parent-v4 database stamped `projection_version = 4` holds numeric text
+    /// `'1'`/`'0'` for boolean conditions, which decode as JSON numbers and leave rows inactive.
+    /// Ordinary server startup must see the stale version, rebuild from the valid log before
+    /// serving, and store/load the booleans as `Value::Bool` again.
+    #[test]
+    fn parent_v4_numeric_boolean_conditions_reproject_on_startup() {
+        let root = temp_tree("proj-v4-conditions");
+        let cfg = temp_cfg(&root.0);
+        let lock = server_lock::ServerLock::hold(&cfg).unwrap();
+        let (account, row_true, row_false) = {
+            let conn = open_for_server(&cfg, &lock).unwrap();
+            let (account, row_true, row_false) = seed_boolean_condition_relationships(&conn);
+            // Emulate the parent-4 projection: bound booleans land in the TEXT-affinity condition
+            // column as numeric text '1'/'0', stamped projection version 4.
+            conn.execute("UPDATE relationship SET condition = 1 WHERE id = ?1", [&row_true]).unwrap();
+            conn.execute("UPDATE relationship SET condition = 0 WHERE id = ?1", [&row_false]).unwrap();
+            db::set_meta(&conn, project::PROJECTION_VERSION_KEY, "4").unwrap();
+            assert_eq!(project::projection_version(&conn).unwrap(), 4);
+            for (id, expected) in [(&row_true, "1"), (&row_false, "0")] {
+                let stored: (String, String) = conn
+                    .query_row("SELECT typeof(condition), condition FROM relationship WHERE id = ?1", [id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .unwrap();
+                assert_eq!(stored, ("text".into(), expected.into()), "parent-v4 numeric storage shape");
+            }
+            let stale = crate::access::identity::load(&conn, &account, 1_790_000_000_100).unwrap();
+            let stale_row = stale.config.relations.iter().find(|r| r.id == row_true).expect("row loads");
+            assert_eq!(
+                stale_row.condition,
+                Some(serde_json::json!(1)),
+                "parent-v4 storage decodes as a number, not boolean true"
+            );
+            (account, row_true, row_false)
+        };
+
+        // Ordinary startup repairs the projections from the valid log before serving.
+        let conn = open_for_server(&cfg, &lock).unwrap();
+        assert_eq!(project::projection_version(&conn).unwrap(), project::PROJECTION_VERSION);
+        let at = 1_790_000_000_100;
+        for (id, text, condition) in
+            [(&row_true, "true", serde_json::Value::Bool(true)), (&row_false, "false", serde_json::Value::Bool(false))]
+        {
+            let stored: (String, String) = conn
+                .query_row("SELECT typeof(condition), condition FROM relationship WHERE id = ?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(stored, ("text".into(), text.into()), "startup reprojects the boolean as JSON text");
+            let loaded = crate::access::identity::load(&conn, &account, at).unwrap();
+            let row = loaded.config.relations.iter().find(|r| r.id == *id).expect("row loads");
+            assert_eq!(row.condition, Some(condition), "the SQL loader recovers the boolean after upgrade");
+        }
+        let loaded = crate::access::identity::load(&conn, &account, at).unwrap();
+        let (rows, _) = chorus_core::identity::expand::row_views(&loaded.config, at);
+        let live: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert!(live.contains(&row_true.as_str()), "true condition is active after the upgrade rebuild");
+        assert!(!live.contains(&row_false.as_str()), "false condition stays inactive after the upgrade rebuild");
+    }
+
     #[test]
     fn failed_auto_rebuild_refuses_to_start_with_plain_error_and_keeps_pre_migration_copy() {
         let root = temp_tree("proj-rebuild-fail");

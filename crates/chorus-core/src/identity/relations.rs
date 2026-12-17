@@ -355,7 +355,7 @@ pub fn legacy_fast_path(cfg: &Config, fronts: &super::presence::Fronts, at: i64)
     // is not the plain bridge could still give the resolver something the pref alone does not
     let contains_rows_plain =
         cfg.relations.iter().filter(|r| is_contains(&r.type_id, account)).all(|r| plain_bridge(account, r));
-    contains_rows_plain && !super::expand::rows_act_beyond_display(cfg, at)
+    contains_rows_plain && !super::expand::rows_act_beyond_display(cfg, fronts, at)
 }
 
 /// A Contains row (live or deleted: `live_rows` can revive a deleted bridge) that says exactly
@@ -364,7 +364,7 @@ fn plain_bridge(account: &str, r: &Relation) -> bool {
     is_stable_bridge(account, &r.id, Some(&r.type_id), RowEnds::Decoded(&r.ends))
         && r.since_at.is_none()
         && r.until_at.is_none()
-        && r.condition.is_none()
+        && condition::row_is_unconditional(r)
         && r.priority.is_none()
         && r.effects.is_all_inherit()
 }
@@ -547,7 +547,7 @@ pub(crate) fn validate_patch(op: &Op) -> Result<(), OpError> {
     let bad = || OpError::BadPayload("invalid v2 relation patch".into());
     let is_type = op.kind == "reltype.set";
     let has = |k: &str| p.get(k).is_some();
-    if has("condition")
+    if !condition::valid_patch(op)
         || ["directional", "reciprocal", "transitive", "certain"].iter().any(|k| has(k) && !p[k].is_boolean())
         || (has("priority")
             && (is_type || !p["priority"].is_null())
@@ -660,6 +660,9 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
         })
     };
     cfg.lineage = lineage::from_device(projection, account);
+    if let Some((_, fields)) = rows("system").find(|(id, _)| id.as_str() == account) {
+        cfg.time_rules = condition::from_fields(fields);
+    }
     for (id, f) in rows("member") {
         cfg.members.insert(
             id.clone(),
@@ -807,7 +810,7 @@ pub fn relation_from_fields(
     Some(row)
 }
 
-/// Own display at `at` (milliseconds). Pass only rows for member, member_group,
+/// Own display at `at` (milliseconds). Pass rows for system (time_rules), member, member_group,
 /// relationship_type, relationship, pref, remap, remap_entry and remap_member,
 /// sets.group_membership, and front_systems[account].resolved (or legacy
 /// fronts[account].current). No messages. Returns groups in priority order
@@ -816,20 +819,29 @@ pub fn relation_from_fields(
 pub fn identity_shown(projection: &Value, account: &str, at: i64) -> expand::Hidden {
     let cfg = device_config(projection, account);
     let resolved = &projection["front_systems"][account]["resolved"];
-    let mut fronts = Vec::new();
+    // D-181: an unavailable follow keeps its own entries for recovery display, while deleted
+    // fronts are not displayed and neither unavailable nor deleted fronts satisfy a condition.
+    // Both the displayed set and the condition input go through condition's shared adapters.
+    let mut decoded: Vec<(&str, bool, crate::front_system::FollowState, Vec<crate::front_system::Presence>)> =
+        Vec::new();
     if let Some(named) = resolved.as_object() {
         for (id, front) in named {
-            if front["deleted"] != true {
-                let entries: Vec<crate::front_system::Presence> =
-                    serde_json::from_value(front["effective"].clone()).unwrap_or_default();
-                fronts.push((id.as_str(), entries));
-            }
+            let (deleted, state, entries) = condition::projected_front(front);
+            decoded.push((id.as_str(), deleted, state, entries));
         }
     } else {
         let entries: Vec<crate::front::Entry> =
             serde_json::from_value(projection["fronts"][account]["current"].clone()).unwrap_or_default();
-        fronts.push((account, entries.iter().map(crate::front_history::presence).collect()));
+        decoded.push((
+            account,
+            false,
+            crate::front_system::FollowState::Independent,
+            entries.iter().map(crate::front_history::presence).collect(),
+        ));
     }
-    let active: Vec<_> = fronts.iter().map(|(id, e)| (*id, e.as_slice())).collect();
-    expand::shown(&cfg, &active, at)
+    let active: Vec<_> =
+        decoded.iter().filter(|(_, deleted, _, _)| !deleted).map(|(id, _, _, e)| (*id, e.as_slice())).collect();
+    let recorded = condition::recorded_projected(&decoded);
+    let conditions = condition::eligibility(&cfg, &recorded, at);
+    expand::shown(&cfg, &active, at, &conditions)
 }

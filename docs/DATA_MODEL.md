@@ -69,6 +69,15 @@ CREATE INDEX op_entity ON op(entity_id);
 -- ops pointing at a message (0005): late public sends release them, purge finds them
 CREATE INDEX op_message_ref ON op(json_extract(payload, '$.message_id'))
   WHERE json_extract(payload, '$.message_id') IS NOT NULL;
+-- 0047: latest front boundary by account for the identity cache.
+-- The current identity cache only needs the last applied front boundary.
+CREATE INDEX op_front_time ON op(scope, coalesce(occurred_at, device_at), kind)
+  WHERE status = 'applied' AND kind GLOB 'front.*';
+-- 0046 (D-119, SPEC 9): member-only partial covering index for ingest::foreign_scope; the kind
+-- list is catalogue order and must match ingest::kinds_writing("member") (tested).
+CREATE INDEX op_member_scope ON op(entity_id, scope, status, kind)
+  WHERE status = 'applied' AND kind IN ('member.create', 'member.set', 'member.archive',
+    'member.unarchive', 'member.delete', 'member.restore');
 ```
 
 Rules:
@@ -229,6 +238,7 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | --- | --- | --- |
 | `account.set` | `{fields}` display_name, handle, avatar, settings; the server writes one `{handle}` at enrolment (and once for older accounts) so devices know it offline (D-126) | LWW-F |
 | `system.set` | `{fields}` name, tag, description, colour, terminology, timezone | LWW-F |
+| `system.set` | `{time_rules}` (v2: `{version, tz, tz_clock?, transitions, covered_until}`, D-200, migration 0045) | LWW-F schedule bound to winning timezone; `identity::condition::merge_time_rules` rejects stale-zone renewals and preserves historical offsets |
 | `member.create` | full initial fields | APP (then LWW-F) |
 | `member.set` | `{fields}` any subset of member columns; `handles` must be ≤5 distinct claims, each unique on the server, a deleted member's claims included (ingest acks `conflict`, D-126, D-146) | LWW-F |
 | `member.archive` / `member.unarchive` | `{}` | LWW-F on `archived_at` |

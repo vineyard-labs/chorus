@@ -50,7 +50,8 @@ use crate::sync::Digest;
 /// closes a D-037 card (I2a1, IDENTITY §3.1, §8).
 /// v14: relationship v3 `"inherit"` overrides, replay-derived creation/link provenance and
 /// explicit legacy Contains targets, and `pref.op_id` tie-breaking (R2a1, D-537).
-pub const PROJECTION_VERSION: u32 = 14;
+/// v15: system.set v2 time_rules, timezone-bound renewals and relationship conditions (R2b).
+pub const PROJECTION_VERSION: u32 = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

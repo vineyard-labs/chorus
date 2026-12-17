@@ -133,7 +133,14 @@ fn decode(account: &str, row: &Cached) -> Option<Index> {
     Some(Index::from_cached(account, current, guard))
 }
 
+#[cfg(test)]
+thread_local! {
+    static HISTORY_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn account_ops(conn: &Connection, account: &str) -> anyhow::Result<Vec<Op>> {
+    #[cfg(test)]
+    HISTORY_LOADS.with(|count| count.set(count.get() + 1));
     oplog::for_scope_kinds(conn, &format!("account:{account}"), "front.")
 }
 
@@ -205,6 +212,11 @@ pub fn current_readonly(conn: &Connection, account: &str) -> anyhow::Result<Opti
         && let Some(current) = current_cache_hit(conn, account, &row)?
     {
         return Ok(Some(current));
+    }
+    // Match current's indexed negative probe. A positive hit still needs the fold:
+    // purged or malformed named events need not configure a front.
+    if !has_named_ops(conn, account)? {
+        return Ok(None);
     }
     let ops = account_ops(conn, account)?;
     if !any_named(account, &ops) {
@@ -491,6 +503,23 @@ mod tests {
             current(conn, account).unwrap().unwrap(),
             Current { system: expected.system, resolved: expected.resolved }
         );
+    }
+
+    #[test]
+    fn readonly_legacy_lookup_skips_history_until_a_named_event_arrives() {
+        let conn = database();
+        for i in 1..=100 {
+            insert(&conn, op(i, BODY, BODY, "front.switch", json!({"entries":[]})), false);
+        }
+        let before = HISTORY_LOADS.get();
+        assert!(current_readonly(&conn, BODY).unwrap().is_none());
+        assert_eq!(HISTORY_LOADS.get(), before, "legacy lookup decoded the switch log");
+
+        // A named op with no projection yet must still be folded without writing a cache.
+        insert(&conn, op(101, BODY, CHORUS, "front.define", json!({"name":"Chorus"})), false);
+        conn.execute_batch("PRAGMA query_only=ON").unwrap();
+        assert!(current_readonly(&conn, BODY).unwrap().is_some());
+        assert!(cached(&conn, BODY).unwrap().is_none());
     }
 
     #[test]

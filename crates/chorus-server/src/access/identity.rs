@@ -12,6 +12,7 @@
 //! | Input | Source |
 //! | --- | --- |
 //! | `Config.account_id` | the caller's account |
+//! | `Config.time_rules` | `system.time_rules`, decoded through `identity::condition::from_fields` (R2b) |
 //! | `Config.limit` | `pref` key `identity.limit`, device `''`; clamped 1..=32, else 8 |
 //! | `Config.members[].archived` / `.deleted` | `member.archived_at` / `member.deleted_at` (not null) |
 //! | `Config.members[].is_self` | `member.is_self` |
@@ -720,15 +721,13 @@ struct ChatsEntry {
 #[derive(Clone, Copy)]
 struct ReadableSpace;
 
-/// An account's front boundaries (every applied front op's time and every `front_interval` edge) at
-/// one presence revision, ascending. Read once per revision: a fan-out asks "is a front op after
-/// `at`" per recipient per op, and either way that answer is a binary search in this list.
+/// The last applied front op or interval edge. Earlier queries bypass the current cache.
 struct FrontEntry {
     generation: String,
     account: String,
     presence_seq: i64,
     presence_op_id: String,
-    boundaries: Rc<Vec<i64>>,
+    latest: i64,
 }
 
 /// Stage 4's answer for one channel, keyed on everything it reads: the identity entry's counters,
@@ -1039,16 +1038,15 @@ fn warm(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Option<Warm
             resolution,
         }));
     }
-    let boundaries = front_boundaries(conn, &generation, account, presence_seq, &presence_op_id)?;
-    let (front_le, front_gt) = bounds_in(&boundaries, at);
-    if front_gt != i64::MAX {
+    let front_le = latest_front_boundary(conn, &generation, account, presence_seq, &presence_op_id)?;
+    if at < front_le {
         BYPASSES.with(|c| c.set(c.get() + 1));
         return Ok(None);
     }
     let current = crate::fronts::current_readonly(conn, account)?;
     // stage 2's input once: the warm arm re-resolves from the cached config with it, the cold arm
     // loads the config and reuses the same presence (Neon, ACCESS-0 r2 finding 8)
-    let presence = presence_at(conn, account, at, current, front_gt)?;
+    let presence = presence_at(conn, account, at, current, i64::MAX)?;
     // a front change keeps `Config` and the edges: reuse a cached config of this exact revision,
     // and its stage-3 graph (`resolve_reusing` checks the release and the timed window itself)
     let warm = CACHES.with(|c| {
@@ -1079,7 +1077,7 @@ fn warm(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Option<Warm
     }
     // IDENTITY §1.7: the presence fold and the timed rows bound how long this answer holds
     let (timed_le, timed_gt) = chorus_core::identity::timed_bounds(&config, at);
-    let (valid_from, valid_until) = (front_le.max(timed_le), front_gt.min(timed_gt));
+    let (valid_from, valid_until) = (front_le.max(timed_le), timed_gt);
     let entry = IdentityEntry {
         generation: generation.clone(),
         account: account.to_string(),
@@ -1224,16 +1222,15 @@ impl AnswerEntry {
     }
 }
 
-/// The account's front boundaries at one presence revision: every applied front op's time and every
-/// `front_interval` edge. Ascending and deduplicated; a binary search then answers both "latest
-/// boundary at or before `at`" and "earliest boundary after it" without touching the database.
-fn front_boundaries(
+/// A current read needs only the greatest boundary. If any edge is later than
+/// the query, warm() bypasses this cache and the historical reader folds at that time.
+fn latest_front_boundary(
     conn: &Connection,
     generation: &str,
     account: &str,
     presence_seq: i64,
     presence_op_id: &str,
-) -> anyhow::Result<Rc<Vec<i64>>> {
+) -> anyhow::Result<i64> {
     let cached = CACHES.with(|c| {
         let mut c = c.borrow_mut();
         let i = c.fronts.iter().position(|e| {
@@ -1242,45 +1239,28 @@ fn front_boundaries(
                 && e.presence_seq == presence_seq
                 && e.presence_op_id == presence_op_id
         })?;
-        let boundaries = c.fronts[i].boundaries.clone();
+        let latest = c.fronts[i].latest;
         promote(&mut c.fronts, i);
-        Some(boundaries)
+        Some(latest)
     });
-    if let Some(boundaries) = cached {
-        return Ok(boundaries);
+    if let Some(latest) = cached {
+        return Ok(latest);
     }
-    let mut times: Vec<i64> = {
-        let mut st = conn.prepare_cached(FRONT_TIMES)?;
-        let rows = st.query_map(params![format!("account:{account}")], |r| r.get::<_, i64>(0))?;
-        rows.collect::<Result<_, _>>()?
-    };
-    {
-        let mut st = conn.prepare_cached(LEGACY_EDGES)?;
-        let rows = st.query_map(params![account], |r| r.get::<_, i64>(0))?;
-        times.extend(rows.collect::<Result<Vec<i64>, _>>()?);
-    }
-    times.sort_unstable();
-    times.dedup();
-    let boundaries = Rc::new(times);
+    let op: Option<i64> =
+        conn.prepare_cached(LATEST_FRONT_OP)?.query_row([format!("account:{account}")], |r| r.get(0))?;
+    let (start, end): (Option<i64>, Option<i64>) =
+        conn.prepare_cached(LATEST_LEGACY_EDGES)?.query_row([account], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let latest = [op, start, end].into_iter().flatten().max().unwrap_or(i64::MIN);
     if filling() {
         put_front(FrontEntry {
             generation: generation.to_string(),
             account: account.to_string(),
             presence_seq,
             presence_op_id: presence_op_id.to_string(),
-            boundaries: boundaries.clone(),
+            latest,
         });
     }
-    Ok(boundaries)
-}
-
-/// `(latest boundary at or before `at`, earliest boundary after it)` in an ascending list;
-/// `[i64::MIN, i64::MAX)` when it has none.
-fn bounds_in(boundaries: &[i64], at: i64) -> (i64, i64) {
-    let above = boundaries.partition_point(|&t| t <= at);
-    let le = if above == 0 { i64::MIN } else { boundaries[above - 1] };
-    let gt = boundaries.get(above).copied().unwrap_or(i64::MAX);
-    (le, gt)
+    Ok(latest)
 }
 
 /// One space's chats, from the LRU when its revision matches, else from the database.
@@ -1866,8 +1846,16 @@ fn load_config(conn: &Connection, account: &str) -> anyhow::Result<Config> {
 
     let lineage = crate::remap::load(conn, account)?;
     let (types, relations) = relation_rows(conn, account, &members)?;
+    let rules_json: Option<String> = conn
+        .query_row("SELECT time_rules FROM system WHERE account_id=?1", [account], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let time_rules = chorus_core::identity::condition::from_fields(
+        &serde_json::json!({"time_rules":rules_json.and_then(|s|serde_json::from_str::<serde_json::Value>(&s).ok())}),
+    );
     let config = Config {
         account_id: account.to_string(),
+        time_rules,
         limit,
         members,
         groups,
@@ -1994,7 +1982,6 @@ fn relation_rows(
             put("since_at", plain(row.get(5)?));
             put("until_at", plain(row.get(6)?));
             put("certain", boolean(row.get(7)?));
-            put("condition", json(row.get(8)?));
             put("priority", plain(row.get(9)?));
             put("deleted_at", plain(row.get(10)?));
             put("created_seq", plain(row.get(11)?));
@@ -2006,6 +1993,7 @@ fn relation_rows(
             for (i, key) in EFFECTS.iter().enumerate() {
                 put(key, effect(key, row.get(17 + i)?));
             }
+            chorus_core::identity::condition::insert_projected(&mut f, json(row.get(8)?));
             if let Some(list) = ends.remove(&id) {
                 f.insert("ends".into(), Value::Array(list));
             }
@@ -2248,8 +2236,15 @@ const MEMBER_NAMED: &str = "SELECT EXISTS(SELECT 1 FROM member m JOIN json_each(
         WHERE m.account_id = ?1)";
 
 /// `fi_account_end` / `fi_account_time` cover these rows.
-const LEGACY_FRONT: &str = "SELECT subject_type, subject_id, level, is_primary FROM front_interval
-        WHERE account_id = ?1 AND start_at <= ?2 AND (end_at IS NULL OR end_at > ?2) ORDER BY position";
+// Disjoint index ranges keep a current read proportional to open intervals, while
+// historical reads still include every interval with an end strictly after the query.
+const LEGACY_FRONT: &str = "SELECT subject_type, subject_id, level, is_primary, position, rowid
+        FROM front_interval INDEXED BY fi_account_end
+        WHERE account_id = ?1 AND end_at IS NULL AND start_at <= ?2
+        UNION ALL SELECT subject_type, subject_id, level, is_primary, position, rowid
+        FROM front_interval INDEXED BY fi_account_end
+        WHERE account_id = ?1 AND end_at > ?2 AND start_at <= ?2
+        ORDER BY position, rowid";
 
 /// A legacy account's front boundaries (§1.7): the latest interval edge at or before `at` and the
 /// earliest one after it. `fi_account_end` / `fi_account_time` cover these rows.
@@ -2260,7 +2255,7 @@ const LEGACY_FRONT_BOUNDS: &str = "SELECT max(CASE WHEN start_at <= ?2 THEN star
         FROM front_interval WHERE account_id = ?1";
 
 /// Which front ops bound presence: every applied front op of the account. One definition (D-443):
-/// the cold one-pass bounds [`FRONT_BOUNDS`] and the memoized time list [`FRONT_TIMES`] both build
+/// the cold one-pass bounds [`FRONT_BOUNDS`] and the cached latest time [`LATEST_FRONT_OP`] both build
 /// their `WHERE` from it, so the cache's bypass and interval cannot drift from the cold resolve when
 /// a kind is added to one list (Opus, ACCESS-0 r3 finding L1).
 ///
@@ -2288,14 +2283,16 @@ const FRONT_BOUNDS: &str = concat!(
     front_ops_where!()
 );
 
-/// Every applied front op's time for one account (`?1` is its scope): the boundaries
-/// [`front_boundaries`] memoizes, one list per presence revision.
-const FRONT_TIMES: &str =
-    concat!("SELECT coalesce(occurred_at, device_at) FROM op WHERE scope = ?1 AND ", front_ops_where!());
+/// Seek from the newest end of the partial expression index (0047).
+const LATEST_FRONT_OP: &str = concat!(
+    "SELECT max(coalesce(occurred_at, device_at)) FROM op INDEXED BY op_front_time WHERE scope = ?1 AND ",
+    front_ops_where!()
+);
 
-/// A legacy account's `front_interval` edges: the other half of [`front_boundaries`]'s list (§1.7).
-const LEGACY_EDGES: &str = "SELECT start_at FROM front_interval WHERE account_id = ?1
-        UNION ALL SELECT end_at FROM front_interval WHERE account_id = ?1 AND end_at IS NOT NULL";
+/// Separate scalar maxima let SQLite seek once per index instead of scanning all intervals.
+const LATEST_LEGACY_EDGES: &str = "SELECT
+    (SELECT max(start_at) FROM front_interval WHERE account_id = ?1),
+    (SELECT max(end_at) FROM front_interval WHERE account_id = ?1)";
 
 /// The accounts in the identity cache's own rows are bumped by their own ops only, in the op's
 /// transaction (`after_project`): `config_seq` is the last op that changed a `Config` input, and
@@ -2357,8 +2354,8 @@ pub fn statements() -> Vec<(&'static str, String)> {
         ("legacy front", LEGACY_FRONT.to_string()),
         ("legacy front bounds", LEGACY_FRONT_BOUNDS.to_string()),
         ("front bounds", FRONT_BOUNDS.to_string()),
-        ("front times", FRONT_TIMES.to_string()),
-        ("legacy edges", LEGACY_EDGES.to_string()),
+        ("latest front op", LATEST_FRONT_OP.to_string()),
+        ("latest legacy edges", LATEST_LEGACY_EDGES.to_string()),
         ("config revision", CONFIG_REV.to_string()),
         ("presence revision", PRESENCE_REV.to_string()),
         ("chats spaces by channel", CHATS_SPACES_BY_CHANNEL.to_string()),
@@ -2749,7 +2746,7 @@ mod tests {
                 account: "busy".into(),
                 presence_seq: seq,
                 presence_op_id: format!("p{seq}"),
-                boundaries: Rc::new(Vec::new()),
+                latest: i64::MIN,
             });
         }
         let fronts: Vec<i64> =

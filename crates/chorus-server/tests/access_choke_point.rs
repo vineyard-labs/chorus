@@ -952,6 +952,10 @@ const RULES: &[Rule] = &[
             },
         ],
         allow: &[
+            AllowEntry {
+                file: "crates/chorus-core/src/identity/condition.rs",
+                reason: "core row conditions (R2b, IDENTITY §9.3): explicit and recorded member ids read through lineage now",
+            },
             AllowEntry { file: "crates/chorus-core/src/identity/access.rs", reason: "core stage 4 lineage resolution" },
             AllowEntry { file: "crates/chorus-core/src/identity/expand.rs", reason: "core stage 3 lineage resolution" },
             AllowEntry { file: "crates/chorus-core/src/identity/remap.rs", reason: "core remap preview" },
@@ -1101,6 +1105,46 @@ const RULES: &[Rule] = &[
                 func: "stored_target",
                 reason: "a sparse write's stored v1 target, isolated until R2f2b",
             },
+            FnAllow {
+                file: "crates/chorus-server/src/project.rs",
+                func: "write",
+                reason: "replace the projected relationship ends",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/ingest.rs",
+                func: "foreign_reference",
+                reason: "validate sparse relationship writes against the stored row and type",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/api_journal.rs",
+                func: "profile",
+                reason: "list relationships for display on a member profile",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "REMAPS",
+                reason: "load the account remaps by their owning account",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "REMAP_ENTRIES",
+                reason: "load entries through their owning remap",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "REMAP_MEMBERS",
+                reason: "load members through their owning remap",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "HAS_ANY",
+                reason: "the account remap presence probe",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "refusal",
+                reason: "reject an already applied remap id",
+            },
         ],
         patterns: &[
             MatchKind::CodeWord("legacy_fast_path"),
@@ -1120,21 +1164,7 @@ const RULES: &[Rule] = &[
             MatchKind::StringSqlPhrase(&["FROM", "remap"]),
             MatchKind::StringSqlPhrase(&["JOIN", "remap"]),
         ],
-        allow: &[
-            AllowEntry {
-                file: "crates/chorus-server/src/project.rs",
-                reason: "the projector writes and reads its own rows",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/ingest.rs",
-                reason: "admission checks a write against the stored row and type (`ends_fit_type`)",
-            },
-            AllowEntry { file: "crates/chorus-server/src/remap.rs", reason: "`remap::load`, the one remap loader" },
-            AllowEntry {
-                file: "crates/chorus-server/src/api_journal.rs",
-                reason: "`GET /profiles/{member_id}`'s relationship listing (display, never access)",
-            },
-        ],
+        allow: &[],
     },
 ];
 
@@ -1409,6 +1439,24 @@ fn enclosing_fn(ranges: &[(usize, usize, String)], pos: usize) -> Option<&str> {
     ranges.iter().filter(|(s, e, _)| *s <= pos && pos < *e).min_by_key(|(s, e, _)| e - s).map(|(_, _, n)| n.as_str())
 }
 
+// These large functions each own one operation, not every pattern in their rule.
+fn permitted_site(src: &ParsedSource<'_>, func: &str, pos: usize) -> bool {
+    match (src.rel, func) {
+        ("crates/chorus-server/src/access/identity.rs", "load_config") => {
+            let call = "remap::load(conn,account)?";
+            src.lexed.code[pos..].iter().copied().filter(|c| !c.is_whitespace()).take(call.len()).eq(call.chars())
+        }
+        ("crates/chorus-server/src/project.rs", "write") => src.lexed.strings.iter().any(|&(start, end)| {
+            start == pos
+                && src.lexed.chars[start..end]
+                    .iter()
+                    .copied()
+                    .eq("DELETE FROM relation_end WHERE relationship_id=?1".chars())
+        }),
+        _ => true,
+    }
+}
+
 fn audit_files(files: &[(&str, &str)], check_stale: bool) -> Vec<String> {
     let mut violations = Vec::new();
     let parsed: Vec<ParsedSource<'_>> = files
@@ -1441,6 +1489,7 @@ fn audit_files(files: &[(&str, &str)], check_stale: bool) -> Vec<String> {
                 let func = enclosing_fn(&src.fns, pos);
                 if let Some(f) = func
                     && rule.fn_allow.iter().any(|a| a.file == src.rel && a.func == f)
+                    && permitted_site(src, f, pos)
                 {
                     matched_fns.insert((src.rel, f.to_string()));
                     continue;
@@ -1512,6 +1561,38 @@ fn access_choke_points_hold_across_server_and_core() {
 
     let violations = audit_files(&refs, true);
     assert!(violations.is_empty(), "§6.5 access choke-point violations:\n{}", violations.join("\n"));
+}
+
+#[test]
+fn loader_and_projector_cannot_hide_other_reads_in_allowed_functions() {
+    for (path, code, rule) in [
+        (
+            "crates/chorus-server/src/access/identity.rs",
+            "fn load_config() { remap::load(conn, account)?; lineage::resolve_current(id); }",
+            "lineage resolution / remap::load",
+        ),
+        (
+            "crates/chorus-server/src/project.rs",
+            r#"fn write() { exec("DELETE FROM relation_end WHERE relationship_id=?1"); query("SELECT id FROM relationship"); }"#,
+            "no ad-hoc remap or relation shortcut",
+        ),
+    ] {
+        let hits = audit_files(&[(path, code)], false);
+        assert_eq!(hits.iter().filter(|hit| hit.contains(rule)).count(), 1, "{path}: {hits:?}");
+    }
+}
+
+#[test]
+fn relation_sql_exceptions_do_not_cover_sibling_functions() {
+    for module in ["project", "ingest", "api_journal", "remap"] {
+        let path = format!("crates/chorus-server/src/{module}.rs");
+        let src = r#"fn shortcut() { query("SELECT id FROM relationship"); }"#;
+        let violations = audit_files(&[(&path, src)], false);
+        assert!(
+            violations.iter().any(|v| v.contains("no ad-hoc remap or relation shortcut")),
+            "{path}: {violations:?}"
+        );
+    }
 }
 
 #[test]
