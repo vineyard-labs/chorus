@@ -187,8 +187,8 @@ fn messages_with(
          FROM {source}
          JOIN channel c ON c.id=m.channel_id
          WHERE {matching} AND m.deleted_at IS NULL AND c.deleted_at IS NULL
-           AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id=?2 AND sa.scope='space:'||c.space_id)
            AND ({visible})
+           AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id=?2 AND sa.scope='space:'||c.space_id)
            AND (?13 IS NULL OR c.id=?13)
            AND (?3 IS NULL OR c.id IN (SELECT value FROM json_each(?3)))
            AND (?4 IS NULL OR EXISTS (SELECT 1 FROM

@@ -679,12 +679,20 @@ fn sql_current_selection_agrees_with_guard_for_malformed_audiences_and_cutoffs()
             if front {
                 conn.execute("INSERT OR REPLACE INTO front_interval(id,account_id,subject_type,subject_id,level,is_primary,position,start_at,start_switch_id,start_tz_offset_min) VALUES ('live',?1,'member','rose','front',1,0,0,'switch',0)",[ALICE]).unwrap();
             }
-            for cutoff in [0, 125, 200] {
-                conn.execute(
-                    "INSERT OR REPLACE INTO pref(account_id,device_id,key,value,hlc) VALUES (?1,'',?2,?3,'1')",
-                    params![account, format!("chat_hidden:{CHANNEL}"), cutoff.to_string()],
-                )
-                .unwrap();
+            for cutoff in [None, Some(0), Some(125), Some(200)] {
+                if let Some(at) = cutoff {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO pref(account_id,device_id,key,value,hlc) VALUES (?1,'',?2,?3,'1')",
+                        params![account, format!("chat_hidden:{CHANNEL}"), at.to_string()],
+                    )
+                    .unwrap();
+                } else {
+                    conn.execute(
+                        "DELETE FROM pref WHERE account_id=?1 AND key=?2",
+                        params![account, format!("chat_hidden:{CHANNEL}")],
+                    )
+                    .unwrap();
+                }
                 for p in [&owner, &token] {
                     let mut view = CurrentView::new(&conn, p).unwrap();
                     let (channels, front, cutoffs) = view.selection().unwrap();
@@ -717,7 +725,7 @@ fn sql_current_selection_agrees_with_guard_for_malformed_audiences_and_cutoffs()
                             assert_eq!(
                                 actual,
                                 expected,
-                                "context account={account}, token={}, front={front}, cutoff={cutoff}, after={after}",
+                                "context account={account}, token={}, front={front}, cutoff={cutoff:?}, after={after}",
                                 !p.is_device()
                             );
                         }

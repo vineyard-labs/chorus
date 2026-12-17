@@ -292,6 +292,10 @@ pub fn authors(conn: &Connection, me: &str, space: &str) -> Result<Value, SpaceE
 /// card linking back, the original's channel (`reply_to_channel_id`) — only for a reader who can
 /// read the original. Anyone else sees a plain message: not even that the original exists.
 pub(crate) fn link_replies(conn: &Connection, p: &Principal, items: &mut [Value]) -> Result<(), DataError> {
+    // Search builds one card at a time. Only a reply needs the original channel's reader.
+    if !items.iter().any(|item| item["reply_to"].is_string()) {
+        return Ok(());
+    }
     let sql = format!(
         "SELECT m.channel_id FROM message m JOIN channel c ON c.id=m.channel_id WHERE m.id=?1 AND {}",
         crate::access::read::message_sql()
