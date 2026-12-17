@@ -828,13 +828,10 @@ pub(crate) fn foreign_reference(
                     if table == "named_front" && id == author {
                         continue;
                     }
-                    if table == "named_front"
-                        && conn.query_row("SELECT EXISTS(SELECT 1 FROM account WHERE id=?1)", [id], |r| {
-                            r.get::<_, bool>(0)
-                        })?
-                    {
-                        return Ok(Some("that named_front belongs to another account".into()));
-                    }
+                    // The author's own row wins over another account's Body id (a client-chosen
+                    // front UUID may collide with any account id; reference `owns(author)` does
+                    // the same). Only when the author owns nothing with this id does another
+                    // account's account id mean another account's Body.
                     let owner: Option<String> = conn
                         .query_row(
                             &format!("SELECT account_id FROM {table} WHERE id=?1 ORDER BY account_id=?2 DESC LIMIT 1"),
@@ -842,8 +839,16 @@ pub(crate) fn foreign_reference(
                             |r| r.get(0),
                         )
                         .optional()?;
-                    if owner.is_some_and(|a| a != author) {
+                    if owner.as_deref().is_some_and(|a| a != author) {
                         return Ok(Some(format!("that {table} belongs to another account")));
+                    }
+                    if owner.is_none()
+                        && table == "named_front"
+                        && conn.query_row("SELECT EXISTS(SELECT 1 FROM account WHERE id=?1)", [id], |r| {
+                            r.get::<_, bool>(0)
+                        })?
+                    {
+                        return Ok(Some("that named_front belongs to another account".into()));
                     }
                 } else {
                     named.push((table, id));

@@ -74,6 +74,41 @@ fn conditions_reject_foreign_member_group_and_front_ids() {
     }
 }
 
+/// F4: a client-chosen named-front id may equal another account's account id. The author's own
+/// front wins over the other account's Body, while a front only another account owns stays
+/// foreign (matching the access reference evaluator).
+#[test]
+fn own_front_id_colliding_with_another_account_id_wins_but_foreign_body_stays_refused() {
+    let mut w = World::new();
+    let a = w.account("system", "r2bowna");
+    let b = w.account("system", "r2bownb");
+    let row_candidate = |w: &mut World, account: &str, n: u64, condition: Value| {
+        let entity = w.id();
+        let mut o = candidate(w, account, n, "relationship.set", json!({"condition":condition}));
+        o.entity_id = Some(entity);
+        o
+    };
+    // Before A defines its own front, naming B's Body id is another account's named_front.
+    let foreign = row_candidate(&mut w, &a, 300_000, json!({"present":{"who":"anyone","front":b}}));
+    assert!(submit(&w, &a, foreign).error.is_some(), "another account's Body stays foreign");
+    // A defines a named front whose client-chosen UUID equals B's account id.
+    w.define(&a, &b, json!({"name":"Borrowed"}));
+    let own = row_candidate(&mut w, &a, 300_001, json!({"present":{"who":"anyone","front":b}}));
+    assert!(submit(&w, &a, own).error.is_none(), "the author's own named front id wins over another account's Body id");
+    // A's own Body id still passes.
+    let body = row_candidate(&mut w, &a, 300_002, json!({"present":{"who":"anyone","front":a}}));
+    assert!(submit(&w, &a, body).error.is_none());
+    // B's own front id equal to A's account id likewise wins for B.
+    w.define(&b, &a, json!({"name":"Borrowed by B"}));
+    let own_b = row_candidate(&mut w, &b, 300_003, json!({"present":{"who":"anyone","front":a}}));
+    assert!(submit(&w, &b, own_b).error.is_none());
+    // A front only B owns remains refused for A.
+    let only_b = w.id();
+    w.define(&b, &only_b, json!({"name":"B only"}));
+    let refused = row_candidate(&mut w, &a, 300_004, json!({"present":{"who":"anyone","front":only_b}}));
+    assert!(submit(&w, &a, refused).error.is_some(), "another account's named front stays refused");
+}
+
 #[test]
 fn time_rules_migration_replays_on_a_rewound_schema() {
     let mut c = chorus_server::db::open_memory().unwrap();

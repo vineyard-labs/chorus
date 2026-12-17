@@ -5837,6 +5837,34 @@ fn access_differential_condition_ids_and_time_rules() {
             h.record_accepted(&accepted);
         }
     }
+    // F4: A defines its own named front whose id equals C's account id; the reference and server
+    // both allow the condition naming it (own front wins over another account's Body), while a
+    // front only C owns stays refused.
+    h.apply_seed_op(0, "front.define", &format!("account:{a}"), Some(&c), json!({"name":"Borrowed front"}));
+    let own_front = h.next_id(89);
+    h.apply_seed_op(2, "front.define", &format!("account:{c}"), Some(&own_front), json!({"name":"C own"}));
+    for (i, (condition, expected)) in [
+        (json!({"present":{"who":"anyone","front":c}}), true),
+        (json!({"present":{"who":"anyone","front":own_front}}), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = h.next_id(89);
+        let mut op =
+            h.next_op(0, 0, "relationship.set", &format!("account:{a}"), Some(&row), json!({"condition":condition}));
+        op.v = 2;
+        let world = h.world_snapshot();
+        let reference = judge_write(&world, &h.owner_subject(0), &op, Mode::Live, h.now);
+        let mut session = h.session(&a, &h.accounts[0].devices[0].0, h.now);
+        session.caps.push("ident4".into());
+        let (ack, accepted) = db_op(&h.env, |conn| ingest::accept(conn, &session, op, h.now, false).unwrap());
+        assert_eq!(reference.is_allowed(), expected, "collision reference case {i}: {reference:?}");
+        assert_eq!(ack.error.is_none(), expected, "collision server case {i}: {ack:?}");
+        if let Some(accepted) = accepted {
+            h.record_accepted(&accepted);
+        }
+    }
     let scope = format!("account:{a}");
     // A separate v1 timezone patch and v2 structural schedule follow the frozen
     // payload catalogue; persisted clocks and offsets must match the reference.
