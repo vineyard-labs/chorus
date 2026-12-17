@@ -939,6 +939,10 @@ const RULES: &[Rule] = &[
             AllowEntry { file: "crates/chorus-core/src/identity/access.rs", reason: "core stage 4 lineage resolution" },
             AllowEntry { file: "crates/chorus-core/src/identity/expand.rs", reason: "core stage 3 lineage resolution" },
             AllowEntry { file: "crates/chorus-core/src/identity/remap.rs", reason: "core remap preview" },
+            AllowEntry {
+                file: "crates/chorus-core/src/identity/held.rs",
+                reason: "core held-changes ledger (I2a1, IDENTITY §8): which fronts a remap makes ambiguous",
+            },
         ],
     },
     // D-097/D-098, D-265, D-443 (I3f r2 F7): the kept set of a chat and the readers of a `members`
