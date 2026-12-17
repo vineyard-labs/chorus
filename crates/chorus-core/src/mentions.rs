@@ -21,8 +21,8 @@ pub trait Directory {
     fn member_account(&self, member: &str) -> Option<String>;
     /// A group's account, its members and its direct subgroups (`None` if unknown or deleted).
     fn group(&self, group: &str) -> Option<(String, Vec<String>, Vec<String>)>;
-    /// Members fronting or co-conscious in `account` at `t`.
-    fn fronting_at(&self, account: &str, t: i64) -> Vec<String>;
+    /// Members fronting or co-conscious in `account` at `t`, already current at `t`.
+    fn fronting_at(&self, account: &str, t: i64) -> Result<Vec<String>, String>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -36,7 +36,7 @@ pub struct Mentioned {
 
 /// Everyone the entities mention, once each (the first way they're reached wins), in entity
 /// order. `author` is the writing account, `at` the message's `occurred_at`.
-pub fn resolve(entities: &Value, author: &str, at: i64, dir: &dyn Directory) -> Vec<Mentioned> {
+pub fn resolve(entities: &Value, author: &str, at: i64, dir: &dyn Directory) -> Result<Vec<Mentioned>, String> {
     let mut out: Vec<Mentioned> = Vec::new();
     let mut seen: BTreeSet<(String, Option<String>)> = BTreeSet::new();
     let mut add = |account: String, member: Option<String>, via: &str| {
@@ -80,14 +80,14 @@ pub fn resolve(entities: &Value, author: &str, at: i64, dir: &dyn Directory) -> 
             }
             Some("front") => {
                 let account = target.unwrap_or(author);
-                for m in dir.fronting_at(account, at) {
+                for m in dir.fronting_at(account, at)? {
                     add(account.to_string(), Some(m), "front");
                 }
             }
             _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -107,13 +107,13 @@ mod tests {
                 _ => None,
             }
         }
-        fn fronting_at(&self, account: &str, t: i64) -> Vec<String> {
-            match (account, t) {
+        fn fronting_at(&self, account: &str, t: i64) -> Result<Vec<String>, String> {
+            Ok(match (account, t) {
                 ("a", 10) => vec!["a.june".into()],
                 ("a", _) => vec!["a.rin".into()],
                 ("b", _) => vec!["b.sol".into()],
                 _ => vec![],
-            }
+            })
         }
     }
 
@@ -137,7 +137,7 @@ mod tests {
             mention("member", Some("unknown")),
         ]);
         let got: Vec<(String, Option<String>, String)> =
-            resolve(&e, "a", 10, &Dir).into_iter().map(|m| (m.account, m.member, m.via)).collect();
+            resolve(&e, "a", 10, &Dir).unwrap().into_iter().map(|m| (m.account, m.member, m.via)).collect();
         let s = |x: &str| x.to_string();
         assert_eq!(
             got,
@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn front_is_who_was_here_when_it_was_written() {
         let e = json!([mention("front", None)]);
-        assert_eq!(resolve(&e, "a", 10, &Dir)[0].member.as_deref(), Some("a.june"));
-        assert_eq!(resolve(&e, "a", 99, &Dir)[0].member.as_deref(), Some("a.rin"));
+        assert_eq!(resolve(&e, "a", 10, &Dir).unwrap()[0].member.as_deref(), Some("a.june"));
+        assert_eq!(resolve(&e, "a", 99, &Dir).unwrap()[0].member.as_deref(), Some("a.rin"));
     }
 }

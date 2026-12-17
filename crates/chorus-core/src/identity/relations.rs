@@ -181,6 +181,43 @@ pub fn is_stable_bridge(account: &str, row_id: &str, type_id: Option<&str>, ends
     (from_member(a) && to_group(b)) || (from_member(b) && to_group(a))
 }
 
+/// Whether a type is read from → to when its stored `directional` is unset: a v1 type carries only
+/// `is_symmetric`, and a type that is not symmetric reads its v1 row from → to (§3.5). The server
+/// loader, `device_config` and admission all read an unset value this way.
+pub fn directional_or_default(directional: Option<bool>, symmetric: bool) -> bool {
+    directional.unwrap_or(!symmetric)
+}
+
+/// IDENTITY §5.1–§5.3, the one shape rule (D-443): whether a row's `ends` fit type `ty`. A `pair`
+/// type takes exactly two ends; a symmetric type only `peer` ends; a directional type none; and
+/// when the type lists its allowed `ends`, every end's kind must be listed for its role. A type
+/// without `arity` (v1) is not limited in number. Admission asks it when the type is already
+/// stored (`ingest`), and the resolver asks it for every live row, so a row admitted before its
+/// type arrived, or before the type changed shape, gives no effect its type does not allow, on
+/// the server and on devices alike (R2a2, Astra's r4 Medium). A `group` type takes any number of
+/// ends that validate (2–32).
+pub fn ends_fit_type(ty: &RelType, ends: &[End]) -> bool {
+    if ty.arity.as_deref() == Some("pair") && ends.len() != 2 {
+        return false;
+    }
+    ends.iter().all(|e| {
+        let role = match e.role {
+            EndRole::From => "from",
+            EndRole::To => "to",
+            EndRole::Peer => "peer",
+        };
+        let kind = match e.kind {
+            EndKind::Member => "member",
+            EndKind::Group => "group",
+            EndKind::State => "state",
+        };
+        !(ty.is_symmetric && e.role != EndRole::Peer)
+            && !(ty.directional && e.role == EndRole::Peer)
+            && (ty.ends.is_null()
+                || ty.ends.get(role).and_then(Value::as_array).is_some_and(|k| k.iter().any(|x| x == kind)))
+    })
+}
+
 /// IDENTITY §3.6: whether `op` is a materialized copy of the `member_subsystem:` pref, which
 /// carries no link clock of its own. That is a `relationship.set` with a non-null
 /// `migration_source` that is, by its own payload, the whole bridge row ([`is_stable_bridge`]: the
@@ -267,12 +304,69 @@ pub fn payload_enables_see_messages(payload: &serde_json::Map<String, Value>, is
     serde_json::from_value::<Directed>(v.clone()).ok().is_none_or(|d| d != Directed::OFF && d != Directed::default())
 }
 
-/// Whether `relations` hold a row other than Contains (I3f r2 merge, Fox clash 2). A reader that
-/// answers from D-098's listing alone (the server's no-remap fast paths) is right only while this is
-/// false and the account has no remaps: any other row may reach stage 3, and step 2 lets its
-/// `see`/`act` change who is kept. Contains is what the legacy `member_subsystem:` pref states too.
-pub fn beyond_containment(relations: &[Relation], account: &str) -> bool {
-    relations.iter().any(|r| !is_contains(&r.type_id, account))
+/// IDENTITY_STEP2 §3 (R2a2), the positive legacy fast path: whether `cfg` holds nothing that a
+/// reader answering from D-098's listing, the recorded front and the legacy front tables would get
+/// wrong. True ONLY when every one of these holds:
+///
+/// - no active (unreversed) remap;
+/// - the Contains type is absent or exactly the shipped template ([`RelType::contains_for`]), not
+///   deleted;
+/// - no row of any other type live at `at` with an effect beyond display (`acting` under the
+///   release, asked only where §5.3 step 1 decides live rows);
+/// - every Contains row, deleted ones included (`live_rows` can revive one whose id a newer pref
+///   replaces), is the stable bridge ([`is_stable_bridge`]) with no time window, no condition, no
+///   priority and no effect override: what the `member_subsystem:` pref says;
+/// - `identity.fronting_layers` is unset and every front's `access` pool is unchanged
+///   ([`super::presence::access_pool_is_legacy`] over stage 2's `fronts`), so the `access` pool is the
+///   recorded Fronting and Co-conscious, and nothing above can widen it (no `present` edge);
+/// - no `chat_exclude:` pref, not even a cleared one.
+///
+/// Anything else is answered by the resolver. The server's one gate for its listing shortcuts
+/// (`access::identity::uses_legacy_fast_path`, D-443); false costs only time.
+pub fn legacy_fast_path(cfg: &Config, fronts: &super::presence::Fronts, at: i64) -> bool {
+    let account = cfg.account_id.as_str();
+    if cfg.lineage.remaps.iter().any(|r| !r.reversed)
+        || !super::presence::access_pool_is_legacy(fronts)
+        || !cfg.prefs.fronting_layers.is_empty()
+        || !cfg.prefs.chat_exclude.is_empty()
+    {
+        return false;
+    }
+    let contains_id = contains_type_id(account);
+    if let Some(ty) = cfg.types.get(&contains_id) {
+        let shipped = RelType::contains_for(account);
+        if ty.deleted
+            || ty.arity != shipped.arity
+            || ty.ends != shipped.ends
+            || ty.is_symmetric != shipped.is_symmetric
+            || ty.directional != shipped.directional
+            || ty.reciprocal != shipped.reciprocal
+            || ty.transitive != shipped.transitive
+            || ty.exclusive != shipped.exclusive
+            || ty.priority != shipped.priority
+            || ty.effects != shipped.effects
+        {
+            return false;
+        }
+    }
+    // every Contains row, live or deleted, is the plain bridge (a pref-era `contains` id has no
+    // type row and is read as the template): `live_rows` revives one whose id a newer
+    // `member_subsystem:` pref replaces, tombstone or not (R2a2 review L1), so a deleted row that
+    // is not the plain bridge could still give the resolver something the pref alone does not
+    let contains_rows_plain =
+        cfg.relations.iter().filter(|r| is_contains(&r.type_id, account)).all(|r| plain_bridge(account, r));
+    contains_rows_plain && !super::expand::rows_act_beyond_display(cfg, at)
+}
+
+/// A Contains row (live or deleted: `live_rows` can revive a deleted bridge) that says exactly
+/// what the `member_subsystem:` pref says (§3.6).
+fn plain_bridge(account: &str, r: &Relation) -> bool {
+    is_stable_bridge(account, &r.id, Some(&r.type_id), RowEnds::Decoded(&r.ends))
+        && r.since_at.is_none()
+        && r.until_at.is_none()
+        && r.condition.is_none()
+        && r.priority.is_none()
+        && r.effects.is_all_inherit()
 }
 
 /// Which effects of a type act (IDENTITY_STEP2 §3, D-536). Every type acts only once the release
@@ -627,73 +721,90 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
             }
         }
     }
-    for table in ["relationship_type", "relationship"] {
-        for (id, f) in rows(table) {
-            let mut data = f.clone();
-            data["id"] = Value::from(id.clone());
-            data["deleted"] = Value::from(!f["deleted_at"].is_null());
-            data["effects"] = f.clone();
-            if table == "relationship_type" {
-                let symmetric = f["is_symmetric"] == true || f["is_symmetric"] == 1;
-                data["is_symmetric"] = Value::Bool(symmetric);
-                if f["directional"].is_null() {
-                    data["directional"] = Value::Bool(!symmetric);
-                }
-                if let Ok(ty) = serde_json::from_value(data) {
-                    cfg.types.insert(id.clone(), ty);
-                }
-            } else {
-                if !f["created_seq"].is_null() {
-                    data["created_seq"] = f["created_seq"].clone();
-                }
-                if !f["created_hlc"].is_null() {
-                    data["created_hlc"] = f["created_hlc"].clone();
-                }
-                if !f["link_hlc"].is_null() {
-                    data["link_clock"] = f["link_hlc"].clone();
-                }
-                if !f["link_op_id"].is_null() {
-                    data["link_op"] = f["link_op_id"].clone();
-                }
-                let prov = f.as_object().map(RelationshipProvenance::from_fields).unwrap_or_default();
-                let ends = prov.link_ends(f.get("ends").filter(|v| v.is_array())).cloned();
-                if let Some(fields) = data.as_object_mut() {
-                    match ends {
-                        Some(ends) => fields.insert("ends".into(), ends),
-                        None => fields.remove("ends"),
-                    };
-                }
-                data["deleted"] = Value::Bool(prov.row_deleted(
-                    account,
-                    id,
-                    f["type_id"].as_str(),
-                    data.get("ends"),
-                    !f["deleted_at"].is_null(),
-                ));
-                if let Ok(mut row) = serde_json::from_value::<Relation>(data) {
-                    if row.ends.is_empty() {
-                        let (Some(from), Some(to)) = (f["from_member_id"].as_str(), f["to_id"].as_str()) else {
-                            continue;
-                        };
-                        if f["to_kind"] != "member" || !cfg.members.contains_key(from) || !cfg.members.contains_key(to)
-                        {
-                            continue;
-                        }
-                        let same = cfg.types.get(&row.type_id).is_some_and(|t| t.is_symmetric);
-                        for (id, role) in [(from, EndRole::From), (to, EndRole::To)] {
-                            row.ends.push(End {
-                                id: id.into(),
-                                kind: EndKind::Member,
-                                role: if same { EndRole::Peer } else { role },
-                            });
-                        }
-                    }
-                    cfg.relations.push(row);
-                }
-            }
+    for (id, f) in rows("relationship_type") {
+        if let Some(ty) = type_from_fields(id, f) {
+            cfg.types.insert(id.clone(), ty);
+        }
+    }
+    for (id, f) in rows("relationship") {
+        if let Some(row) = relation_from_fields(account, id, f, &cfg.types, &cfg.members) {
+            cfg.relations.push(row);
         }
     }
     cfg
+}
+
+/// The relation type a projected `relationship_type` row's fields describe (IDENTITY §3.3), field
+/// names as the op catalogue writes them (`directional`, `exclusive`, the effect keys, …). The one
+/// reading of a stored type (D-443): `device_config` passes the device projection's fields, and the
+/// server loader (`access::identity`) its SQL columns under the same names. An unset `directional`
+/// follows [`directional_or_default`]. `None` for fields that do not decode.
+pub fn type_from_fields(id: &str, f: &Value) -> Option<RelType> {
+    let mut data = f.clone();
+    data["id"] = Value::from(id);
+    data["deleted"] = Value::from(!f["deleted_at"].is_null());
+    data["effects"] = f.clone();
+    let symmetric = f["is_symmetric"] == true || f["is_symmetric"] == 1;
+    data["is_symmetric"] = Value::Bool(symmetric);
+    if f["directional"].is_null() {
+        data["directional"] = Value::Bool(directional_or_default(None, symmetric));
+    }
+    serde_json::from_value(data).ok()
+}
+
+/// The relation a projected `relationship` row's fields describe (IDENTITY §3.3, §3.6), read
+/// against the account's `types` and `members`: the ends are the winning link control's
+/// ([`RelationshipProvenance::link_ends`]), deletion is [`RelationshipProvenance::row_deleted`]
+/// (the stable bridge with a link clock follows its winning explicit link control both ways, and a
+/// deleted bridge keeps its ends), and a v1 row names its two members in its own columns. The one
+/// reading of a stored row (D-443) for `device_config` and the server loader. `None` for a row
+/// that does not decode, or a v1 row whose ends are not two of the account's members.
+pub fn relation_from_fields(
+    account: &str,
+    id: &str,
+    f: &Value,
+    types: &BTreeMap<String, RelType>,
+    members: &BTreeMap<String, Member>,
+) -> Option<Relation> {
+    let mut data = f.clone();
+    data["id"] = Value::from(id);
+    data["effects"] = f.clone();
+    if !f["created_seq"].is_null() {
+        data["created_seq"] = f["created_seq"].clone();
+    }
+    if !f["created_hlc"].is_null() {
+        data["created_hlc"] = f["created_hlc"].clone();
+    }
+    if !f["link_hlc"].is_null() {
+        data["link_clock"] = f["link_hlc"].clone();
+    }
+    if !f["link_op_id"].is_null() {
+        data["link_op"] = f["link_op_id"].clone();
+    }
+    let prov = f.as_object().map(RelationshipProvenance::from_fields).unwrap_or_default();
+    let ends = prov.link_ends(f.get("ends").filter(|v| v.is_array())).cloned();
+    if let Some(fields) = data.as_object_mut() {
+        match ends {
+            Some(ends) => fields.insert("ends".into(), ends),
+            None => fields.remove("ends"),
+        };
+    }
+    data["deleted"] =
+        Value::Bool(prov.row_deleted(account, id, f["type_id"].as_str(), data.get("ends"), !f["deleted_at"].is_null()));
+    let mut row = serde_json::from_value::<Relation>(data).ok()?;
+    if row.ends.is_empty() {
+        let (Some(from), Some(to)) = (f["from_member_id"].as_str(), f["to_id"].as_str()) else {
+            return None;
+        };
+        if f["to_kind"] != "member" || !members.contains_key(from) || !members.contains_key(to) {
+            return None;
+        }
+        let same = types.get(&row.type_id).is_some_and(|t| t.is_symmetric);
+        for (id, role) in [(from, EndRole::From), (to, EndRole::To)] {
+            row.ends.push(End { id: id.into(), kind: EndKind::Member, role: if same { EndRole::Peer } else { role } });
+        }
+    }
+    Some(row)
 }
 
 /// Own display at `at` (milliseconds). Pass only rows for member, member_group,

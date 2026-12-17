@@ -21,8 +21,9 @@
 //! | `Config.groups[]` | `member_group`: `kind`, `effective_parent_id`, `deleted_at`, `visibility` |
 //! | `Config.groups[].members` | `group_membership` rows with `is_present`, by member id |
 //! | `Config.states[]` | `custom_state`: `id`, `deleted_at` (I1 never reads states) |
-//! | `Config.types`, `.relations` | `relation_rows`: none until step 2 (§13.1): Dual display is device-only. Only the legacy `member_subsystem:` pref supplies containment (§3.6). `ChatReader`'s listing-only fast paths are gated on `beyond_listing` (remaps, or any non-Contains row from `relation_rows`), so step 2 fills one function and the gate follows |
-//! | `Config.prefs.member_subsystem` | `pref` keys `member_subsystem:<member>`, device `''`: the value and `pref.hlc` (the winning clock) |
+//! | `Config.types` | `relationship_type` (R2a2): the stored columns under the projection's field names, effects four-state (D-537), read by core's `type_from_fields` exactly as `device_config` reads the projection |
+//! | `Config.relations` | `relationship` with its provenance columns (`created_seq`, `created_hlc`, `link_hlc`, `link_op_id`, `explicit_ends`, `explicit_deleted`, migration 0044) and `relation_end` (the winning link control's ends, a deleted row's included), read by core's `relation_from_fields`: deletion through `RelationshipProvenance::row_deleted`, ends through `link_ends` (R2a2). Every reader that keeps a cheaper legacy answer asks [`uses_legacy_fast_path`] first |
+//! | `Config.prefs.member_subsystem` | `pref` keys `member_subsystem:<member>`, device `''`: the value, `pref.hlc` (the winning clock) and `pref.op_id` (§3.6's tie-break, migration 0044) |
 //! | `Config.prefs.hide_private` | `pref` key `chat.hide_private`: `false` turns it off, anything else leaves it on (§9.6) |
 //! | `Config.prefs.fronting_layers` | `pref` key `identity.fronting_layers`, device `''`: the layer ids (D-260); absent means Fronting and Co-conscious |
 //! | `Config.prefs.chat_exclude` | `pref` keys `chat_exclude:<channel>` (§5.7; I1 never applies them) |
@@ -33,11 +34,10 @@
 //!
 //! # The pref's op id
 //!
-//! `pref` keeps the winning value, its `hlc`, and no op id (the projection's `lww_keyed` writes the
-//! clock only). §3.6's equal-clock tie-break therefore has nothing to compare on today's data: the
-//! loader supplies the empty id, which loses to any id, and nothing competes with a pref today
-//! because there are no relation rows. When I1's rows land, an explicit link and its pref write are
-//! one batch, so the row's own id is what §3.6 compares.
+//! `pref` keeps the winning value, its `hlc` and, since migration 0044, the winning op's id, which
+//! §3.6's equal-clock tie-break compares against the stable bridge's link control. A row written
+//! before 0044 has no id; the loader supplies the empty id for it, which loses to any id, exactly
+//! as `device_config` reads a pref without one.
 //!
 //! # Cost
 //!
@@ -219,10 +219,8 @@ fn dm_lists_none_of_ours(
 pub struct ChatReader {
     account: String,
     at: i64,
-    /// The account's `chat_exclude:` channels, read once (one range read of `pref`).
-    excluded: Option<std::collections::HashSet<String>>,
-    /// [`beyond_listing`] for this account (remaps or non-Contains relation rows), read once.
-    beyond_listing: Option<bool>,
+    /// [`uses_legacy_fast_path`] for this account at `at`, asked once.
+    fast_path: Option<bool>,
     identity: Option<(Rc<Config>, Rc<chorus_core::identity::Resolution>)>,
     /// Stage 4's chats per space (`None`: a space the loader would not load for this account).
     chats: std::collections::HashMap<String, Option<Rc<access::Chats>>>,
@@ -233,20 +231,20 @@ impl ChatReader {
         Self {
             account: account.to_string(),
             at,
-            excluded: None,
-            beyond_listing: None,
+            fast_path: None,
             identity: None,
             chats: std::collections::HashMap::new(),
         }
     }
 
-    fn beyond_listing(&mut self, conn: &Connection) -> anyhow::Result<bool> {
-        if let Some(beyond) = self.beyond_listing {
-            return Ok(beyond);
+    /// [`uses_legacy_fast_path`] for this reader's account and time, from its warm identity.
+    fn fast_path(&mut self, conn: &Connection) -> anyhow::Result<bool> {
+        if let Some(fast) = self.fast_path {
+            return Ok(fast);
         }
-        let beyond = beyond_listing(conn, &self.account)?;
-        self.beyond_listing = Some(beyond);
-        Ok(beyond)
+        let fast = uses_legacy_fast_path(conn, &self.account, self.at)?;
+        self.fast_path = Some(fast);
+        Ok(fast)
     }
 
     fn identity(&mut self, conn: &Connection) -> anyhow::Result<(Rc<Config>, Rc<chorus_core::identity::Resolution>)> {
@@ -257,20 +255,39 @@ impl ChatReader {
     }
 
     /// Stage 4 for `channel`, whose `Root` walk in `space_id` the caller already has (`hops`).
-    /// `None` when no `chat_exclude:` row of the account lies on the chain and nothing reaches past
-    /// the listing ([`beyond_listing`]: no remaps, no non-Contains relation rows): then stage 4 reads
+    /// `None` on the legacy fast path ([`uses_legacy_fast_path`]: no remap, no exclusion, no row
+    /// beyond the plain legacy Contains link, the default fronting layers): then stage 4 reads
     /// nothing an exclusion, remap or relation changes, and the caller's own rules (liveness, and
     /// D-098's kept chats in `read::CurrentView`) stand. Otherwise `Some(visible)`.
+    ///
+    /// This is the only one of the reader's three paths with a shortcut: [`Self::front_and_audience_front`]
+    /// and [`Self::kept_chat_rule`] always read the warm resolution, so the gate cannot drift
+    /// between them (IDENTITY_STEP2 §4).
     pub fn visible(
         &mut self,
         conn: &Connection,
         channel: &str,
         space_id: &str,
-        hops: &[crate::access::chain::ChainStep],
+        _hops: &[crate::access::chain::ChainStep],
     ) -> anyhow::Result<Option<bool>> {
-        if !exclusion_on_chain(conn, &self.account, hops, &mut self.excluded)? && !self.beyond_listing(conn)? {
+        if self.fast_path(conn)? {
             return Ok(None);
         }
+        Ok(Some(self.visible_without_shortcut(conn, channel, space_id)?))
+    }
+
+    /// [`Self::visible`]'s stage-4 answer without the fast-path shortcut: `access::chat` over this
+    /// space's chats and the warm resolution at `self.at` (`false` for a space the loader would not
+    /// load; a space holds no chat stage 4 could show). Public only so the fast-path equivalence
+    /// test (`identity_fast_path`) can compare the shortcut's `None` with the full answer on a
+    /// world where the fast path holds; production callers ask [`Self::visible`].
+    #[doc(hidden)]
+    pub fn visible_without_shortcut(
+        &mut self,
+        conn: &Connection,
+        channel: &str,
+        space_id: &str,
+    ) -> anyhow::Result<bool> {
         let chats = match self.chats.get(space_id) {
             Some(chats) => chats.clone(),
             None => {
@@ -280,9 +297,9 @@ impl ChatReader {
             }
         };
         // a space the loader would not load holds no chat stage 4 could show
-        let Some(chats) = chats else { return Ok(Some(false)) };
+        let Some(chats) = chats else { return Ok(false) };
         let (config, resolution) = self.identity(conn)?;
-        Ok(Some(access::chat(&config, resolution.counted.value(), &chats, channel, None).visible))
+        Ok(access::chat(&config, resolution.counted.value(), &chats, channel, None).visible)
     }
 
     /// The reader's `(front, audience_front)` sets for `CurrentView`, always from the warm
@@ -342,6 +359,79 @@ impl ChatReader {
         let (config, resolution) = self.identity(conn)?;
         Ok(access::kept_open(&config, resolution.counted.value(), channel, space, kind, listed, |m| front.contains(m)))
     }
+}
+
+/// THE server answer to "may a listing shortcut answer for `account` at `at`" (IDENTITY_STEP2 §3
+/// and §4, R2a2, D-443): core's positive predicate `identity::legacy_fast_path` over the account's
+/// warm `Config` ([`identity`]). `ChatReader`, the purpose pools ([`present_pool`]) and every other
+/// server reader that keeps a cheaper legacy answer ask this, and nothing else; the fan-out's 4b/4c
+/// ([`policy_walked`]) are exact for every account and ask nothing.
+pub fn uses_legacy_fast_path(conn: &Connection, account: &str, at: i64) -> anyhow::Result<bool> {
+    let (config, resolution) = identity(conn, account, at)?;
+    Ok(chorus_core::identity::legacy_fast_path(&config, resolution.presence.value(), at))
+}
+
+/// One D-085 purpose pool as [`present_pool`] answers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PurposePool {
+    /// The legacy fast path holds: the caller's own reading (the channel front's pool through
+    /// `fronts::purpose_members`, or the legacy front tables, as recorded ids it reads through
+    /// lineage once) is exact.
+    Legacy,
+    /// Stage 3's `present[front][purpose]` (IDENTITY §2): already read through lineage and widened by
+    /// `present` edges, in pool order. A caller never reads these ids through lineage again (a swap
+    /// would map back, I3f r2).
+    Current(Vec<chorus_core::identity::expand::Entry>),
+}
+
+/// THE server answer to "who is in `account`'s `purpose` pool for `channel` at `at`" (D-085,
+/// IDENTITY §2 and §5.8, R2a2, D-443): `@front` mentions, chat alerts and the REST default author all
+/// ask it. On the legacy fast path ([`uses_legacy_fast_path`]) the caller keeps its legacy reading;
+/// otherwise the pool of the channel's selected front (`authorship_front:<channel>`, Body when
+/// unset; Body for an unconfigured account) from the resolution at `at`. A front that is missing or
+/// deleted reaches nobody.
+pub fn present_pool(
+    conn: &Connection,
+    account: &str,
+    channel: &str,
+    purpose: &str,
+    at: i64,
+) -> anyhow::Result<PurposePool> {
+    if uses_legacy_fast_path(conn, account, at)? {
+        return Ok(PurposePool::Legacy);
+    }
+    Ok(PurposePool::Current(present_pool_current(conn, account, channel, purpose, at)?))
+}
+
+/// [`present_pool`]'s stage-3 answer (`Current`) without the fast-path decision: the pool of the
+/// channel's selected front (`authorship_front:<channel>`, Body when unset or when the account is
+/// unconfigured) from the warm resolution at `at`; a front that is missing or deleted reaches
+/// nobody. Public only so the fast-path equivalence test (`identity_fast_path`) can compare this
+/// arm with the legacy reading on a world where the fast path holds; production callers ask
+/// [`present_pool`].
+#[doc(hidden)]
+pub fn present_pool_current(
+    conn: &Connection,
+    account: &str,
+    channel: &str,
+    purpose: &str,
+    at: i64,
+) -> anyhow::Result<Vec<chorus_core::identity::expand::Entry>> {
+    let (_, resolution) = identity(conn, account, at)?;
+    // an unconfigured account has Body alone (`System::legacy`), whatever a stray channel front says,
+    // exactly as its legacy readers ignore it
+    let front = if crate::fronts::current_readonly(conn, account)?.is_some() {
+        crate::fronts::channel_front(conn, account, channel)?
+    } else {
+        account.to_string()
+    };
+    let counted = resolution.counted.value();
+    let deleted = resolution.presence.value().fronts.get(&front).is_some_and(|f| f.deleted);
+    Ok(if deleted {
+        Vec::new()
+    } else {
+        counted.present.get(&front).and_then(|p| p.get(purpose)).cloned().unwrap_or_default()
+    })
 }
 
 /// THE server answer to "what are this account's remaps" (IDENTITY §4.4, D-443): its `Lineage`,
@@ -489,13 +579,15 @@ pub fn member_notify_rule(
 /// [`chorus_core::speaker::default_speaker_from_choices`] so core picks the first chosen speaker the
 /// account may still write as through lineage before falling back (D-103), so a REST send never
 /// writes every room speaker as a co-author; every other mode calls
-/// [`chorus_core::speaker::default_speaker_with_lineage`]. `None`: the room is set to `off` with no
-/// chosen speakers, nobody by default.
+/// [`chorus_core::speaker::default_speaker_over`]. `pool` says whether `c`'s fronting pool holds
+/// recorded ids or [`present_pool`]'s current ones (never read through lineage twice). `None`: the
+/// room is set to `off` with no chosen speakers, nobody by default.
 pub fn default_speaker(
     conn: &Connection,
     account: &str,
     channel: &str,
     mut c: chorus_core::speaker::SpeakerContext,
+    pool: chorus_core::speaker::FrontPool,
     at: i64,
 ) -> anyhow::Result<Option<Vec<String>>> {
     use chorus_core::speaker::Autoproxy;
@@ -517,7 +609,7 @@ pub fn default_speaker(
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect();
             c.mode = Autoproxy::Member;
-            chorus_core::speaker::default_speaker_from_choices(&c, &choices, lineage.as_ref(), at)
+            chorus_core::speaker::default_speaker_from_choices_over(&c, &choices, lineage.as_ref(), at, pool)
         }
         mode => {
             (c.mode, c.member) = match mode {
@@ -526,7 +618,7 @@ pub fn default_speaker(
                 Some("member") => (Autoproxy::Member, word("member").or_else(|| word("member_id"))),
                 _ => (Autoproxy::Front, None),
             };
-            chorus_core::speaker::default_speaker_with_lineage(&c, lineage.as_ref(), at)
+            chorus_core::speaker::default_speaker_over(&c, lineage.as_ref(), at, pool)
         }
     };
     Ok((c.mode != Autoproxy::Off || !chosen.is_empty()).then_some(chosen))
@@ -1693,7 +1785,10 @@ fn load_config(conn: &Connection, account: &str) -> anyhow::Result<Config> {
             } else if let Some(member) = key.strip_prefix("member_subsystem:") {
                 let group = value.as_str().map(str::to_string);
                 let clock: Hlc = row.get::<_, String>(2)?.parse().unwrap_or_default();
-                member_subsystem.insert(member.to_string(), (group, clock, String::new()));
+                // §3.6's equal-clock tie-break compares the pref's op id with the row's link op
+                // (`pref.op_id`, migration 0044); a pref written before 0044 has none, and loses
+                let op_id: String = row.get(3)?;
+                member_subsystem.insert(member.to_string(), (group, clock, op_id));
             } else if let Some(channel) = key.strip_prefix("chat_exclude:") {
                 let ids =
                     value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
@@ -1770,7 +1865,7 @@ fn load_config(conn: &Connection, account: &str) -> anyhow::Result<Config> {
     }
 
     let lineage = crate::remap::load(conn, account)?;
-    let (types, relations) = relation_rows(conn, account)?;
+    let (types, relations) = relation_rows(conn, account, &members)?;
     let config = Config {
         account_id: account.to_string(),
         limit,
@@ -1786,27 +1881,142 @@ fn load_config(conn: &Connection, account: &str) -> anyhow::Result<Config> {
     Ok(config)
 }
 
-/// The relation rows this loader hands stages 1–3 (`Config.types`, `.relations`): none until
-/// identity step 2 (§13.1; Dual display is device-only), so nothing is read. One function for the
-/// loader and [`beyond_listing`], so when step 2 fills it the fast paths turn off with it.
+/// The relation rows this loader hands stages 1–3 (`Config.types`, `.relations`; R2a2): every
+/// `relationship_type` and `relationship` row of the account, deleted ones included (the resolver
+/// decides what is live), each read by core's one reading of a stored row
+/// (`relations::type_from_fields`, `relation_from_fields`) from the same field names a device's
+/// projection holds. A row's ends are its `relation_end` rows (the winning link control's), its
+/// deletion `RelationshipProvenance::row_deleted` exactly as `device_config` decides it: the stable
+/// bridge with a link clock follows its winning explicit link control both ways, and a deleted
+/// bridge keeps its ends, so an older pref cannot relink it.
 fn relation_rows(
-    _conn: &Connection,
-    _account: &str,
+    conn: &Connection,
+    account: &str,
+    members: &BTreeMap<String, Member>,
 ) -> anyhow::Result<(BTreeMap<String, chorus_core::identity::RelType>, Vec<chorus_core::identity::Relation>)> {
-    Ok(Default::default())
-}
-
-/// Whether stage 4 can answer anything for `account` beyond D-098's listing and `chat_exclude:`:
-/// it has remaps, or the loader hands stage 3 a relation row other than Contains
-/// (`identity::beyond_containment`). `ChatReader`'s fast paths hold only while this is false
-/// (I3f r2 merge, Fox clash 2: "no remaps and no acting non-Contains rows"; every non-Contains row
-/// counts, since core alone decides which of them act).
-fn beyond_listing(conn: &Connection, account: &str) -> anyhow::Result<bool> {
-    if crate::remap::has_any(conn, account)? {
-        return Ok(true);
+    use rusqlite::types::Value as Sql;
+    // A column as the field a device projection holds: integers stay numbers, JSON text is parsed
+    // where the field is JSON (`ends`, `condition`), and NULL is an absent field.
+    fn plain(v: Sql) -> Option<Value> {
+        match v {
+            Sql::Null => None,
+            Sql::Integer(i) => Some(Value::from(i)),
+            Sql::Real(f) => Some(Value::from(f)),
+            Sql::Text(s) => Some(Value::String(s)),
+            Sql::Blob(_) => None,
+        }
     }
-    let (_, relations) = relation_rows(conn, account)?;
-    Ok(chorus_core::identity::beyond_containment(&relations, account))
+    fn text(v: Sql) -> Option<String> {
+        match v {
+            Sql::Integer(i) => Some(i.to_string()),
+            Sql::Real(f) => Some(f.to_string()),
+            Sql::Text(s) => Some(s),
+            Sql::Null | Sql::Blob(_) => None,
+        }
+    }
+    fn json(v: Sql) -> Option<Value> {
+        text(v).and_then(|s| serde_json::from_str(&s).ok())
+    }
+    fn boolean(v: Sql) -> Option<Value> {
+        match v {
+            Sql::Integer(i) => Some(Value::Bool(i != 0)),
+            _ => None,
+        }
+    }
+    // An effect column as its field (D-537: NULL inherits, `"null"` defers), the decoding the
+    // projector's encoding pairs with (`identity::decode_sql_effect_override`).
+    fn effect(key: &str, v: Sql) -> Option<Value> {
+        let raw = text(v)?;
+        if raw.starts_with('[') {
+            return serde_json::from_str(&raw).ok();
+        }
+        chorus_core::identity::decode_sql_effect_override(key, Some(&raw))
+    }
+    const EFFECTS: [&str; 10] =
+        ["see", "act", "side", "shown", "listed", "posts", "see_messages", "inseparable", "one_shown", "present"];
+
+    let mut types = BTreeMap::new();
+    {
+        let mut st = conn.prepare_cached(REL_TYPES)?;
+        let mut rows = st.query(params![account])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let mut f = serde_json::Map::new();
+            let mut put = |k: &str, v: Option<Value>| {
+                if let Some(v) = v {
+                    f.insert(k.to_string(), v);
+                }
+            };
+            put("is_symmetric", boolean(row.get(1)?));
+            put("directional", boolean(row.get(2)?));
+            put("reciprocal", boolean(row.get(3)?));
+            put("transitive", boolean(row.get(4)?));
+            put("exclusive", plain(row.get(5)?));
+            put("arity", plain(row.get(6)?));
+            put("template", plain(row.get(7)?));
+            put("priority", plain(row.get(8)?));
+            put("ends", json(row.get(9)?));
+            put("deleted_at", plain(row.get(10)?));
+            for (i, key) in EFFECTS.iter().enumerate() {
+                put(key, effect(key, row.get(11 + i)?));
+            }
+            if let Some(ty) = chorus_core::identity::type_from_fields(&id, &Value::Object(f)) {
+                types.insert(id, ty);
+            }
+        }
+    }
+    let mut ends: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    {
+        let mut st = conn.prepare_cached(REL_ENDS)?;
+        let mut rows = st.query(params![account])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let (role, kind, end): (String, String, String) = (row.get(1)?, row.get(2)?, row.get(3)?);
+            ends.entry(id).or_default().push(serde_json::json!({"role": role, "kind": kind, "id": end}));
+        }
+    }
+    let mut relations = Vec::new();
+    {
+        let mut st = conn.prepare_cached(RELATIONS)?;
+        let mut rows = st.query(params![account])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let mut f = serde_json::Map::new();
+            let mut put = |k: &str, v: Option<Value>| {
+                if let Some(v) = v {
+                    f.insert(k.to_string(), v);
+                }
+            };
+            put("type_id", plain(row.get(1)?));
+            put("from_member_id", plain(row.get(2)?));
+            put("to_kind", plain(row.get(3)?));
+            put("to_id", plain(row.get(4)?));
+            put("since_at", plain(row.get(5)?));
+            put("until_at", plain(row.get(6)?));
+            put("certain", boolean(row.get(7)?));
+            put("condition", json(row.get(8)?));
+            put("priority", plain(row.get(9)?));
+            put("deleted_at", plain(row.get(10)?));
+            put("created_seq", plain(row.get(11)?));
+            put("created_hlc", plain(row.get(12)?));
+            put("link_hlc", plain(row.get(13)?));
+            put("link_op_id", plain(row.get(14)?));
+            put("explicit_ends", json(row.get(15)?));
+            put("explicit_deleted", boolean(row.get(16)?));
+            for (i, key) in EFFECTS.iter().enumerate() {
+                put(key, effect(key, row.get(17 + i)?));
+            }
+            if let Some(list) = ends.remove(&id) {
+                f.insert("ends".into(), Value::Array(list));
+            }
+            if let Some(rel) =
+                chorus_core::identity::relation_from_fields(account, &id, &Value::Object(f), &types, members)
+            {
+                relations.push(rel);
+            }
+        }
+    }
+    Ok((types, relations))
 }
 
 /// Build the resolver's inputs for `account` at `at` from today's tables. Read-only.
@@ -1976,7 +2186,27 @@ const STATES: &str = "SELECT id, deleted_at IS NOT NULL FROM custom_state WHERE 
 const PREF_VALUE: &str = "SELECT value FROM pref WHERE account_id = ?1 AND device_id = '' AND key = ?2";
 
 /// Keyed `(account_id, device_id, key)`: one account's own preferences.
-const PREFS: &str = "SELECT key, value, hlc FROM pref WHERE account_id = ?1 AND device_id = '' ORDER BY key";
+const PREFS: &str =
+    "SELECT key, value, hlc, coalesce(op_id, '') FROM pref WHERE account_id = ?1 AND device_id = '' ORDER BY key";
+
+/// The account's relation types, every column `relations::type_from_fields` reads (IDENTITY §3.3).
+/// Configuration rows, bounded by the account's types (not by history), as [`GROUPS`] is.
+const REL_TYPES: &str = "SELECT id, is_symmetric, is_directional, is_reciprocal, is_transitive, exclusive, arity,
+        template, priority, ends, deleted_at, see, act, side, shown, listed, posts, see_messages, inseparable,
+        one_shown, present FROM relationship_type WHERE account_id = ?1 ORDER BY id";
+
+/// The account's relationship rows with their provenance (migration 0044) and effect overrides
+/// (four-state, D-537). Their ends come from [`REL_ENDS`].
+const RELATIONS: &str = "SELECT id, type_id, from_member_id, to_kind, to_id, since_at, until_at, is_certain,
+        condition, priority, deleted_at, created_seq, created_hlc, link_hlc, link_op_id, explicit_ends,
+        explicit_deleted, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present
+        FROM relationship WHERE account_id = ?1 ORDER BY id";
+
+/// The `relation_end` index of those rows, in order: the projector writes it from the winning link
+/// control's ends (`RelationshipProvenance::link_ends`), a deleted row's included.
+const REL_ENDS: &str = "SELECT e.relationship_id, e.role, e.kind, e.end_id FROM relation_end e
+        JOIN relationship r ON r.id = e.relationship_id WHERE r.account_id = ?1
+        ORDER BY e.relationship_id, e.idx";
 
 /// The channels of `PREFS`'s `chat_exclude:` keys (the key after its 13-character prefix): `':'` is
 /// followed by `';'` in byte order, so the range is exactly the prefix, served by the primary key
@@ -2114,6 +2344,9 @@ pub fn statements() -> Vec<(&'static str, String)> {
         ("group members", GROUP_MEMBERS.to_string()),
         ("states", STATES.to_string()),
         ("prefs", PREFS.to_string()),
+        ("relation types", REL_TYPES.to_string()),
+        ("relations", RELATIONS.to_string()),
+        ("relation ends", REL_ENDS.to_string()),
         ("pref value", PREF_VALUE.to_string()),
         ("excluded channels", EXCLUDED_CHANNELS.to_string()),
         ("space for policy", SPACE_FOR_POLICY.to_string()),

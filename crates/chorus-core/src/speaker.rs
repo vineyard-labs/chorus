@@ -428,6 +428,27 @@ pub fn default_speaker_with_lineage(
     lineage: &crate::identity::lineage::Lineage,
     at: i64,
 ) -> Vec<String> {
+    default_speaker_over(c, lineage, at, FrontPool::Recorded)
+}
+
+/// What the context's `fronting` / `eligible_fronting` ids are (R2a2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontPool {
+    /// As recorded: read through lineage once here.
+    Recorded,
+    /// Already current: stage 3's purpose pool (IDENTITY §2), read through lineage and widened by
+    /// `present` edges. Read again, a swap A ↔ B would map back (I3f r2), so it is taken as is.
+    Current,
+}
+
+/// [`default_speaker_with_lineage`] with the fronting pool's ids as `pool` says. The sticky member
+/// and the latch authors are recorded ids either way and are read through lineage once.
+pub fn default_speaker_over(
+    c: &SpeakerContext,
+    lineage: &crate::identity::lineage::Lineage,
+    at: i64,
+    pool: FrontPool,
+) -> Vec<String> {
     if lineage.remaps.is_empty() {
         return default_speaker(c);
     }
@@ -467,8 +488,10 @@ pub fn default_speaker_with_lineage(
     };
     let mut resolved = c.clone();
     resolved.mode = Autoproxy::Front;
-    resolved.fronting = resolve_pool(&c.fronting);
-    resolved.eligible_fronting = c.eligible_fronting.as_ref().map(|p| resolve_pool(p));
+    if pool == FrontPool::Recorded {
+        resolved.fronting = resolve_pool(&c.fronting);
+        resolved.eligible_fronting = c.eligible_fronting.as_ref().map(|p| resolve_pool(p));
+    }
     default_speaker(&resolved)
 }
 
@@ -482,6 +505,18 @@ pub fn default_speaker_from_choices(
     choices: &[String],
     lineage: &crate::identity::lineage::Lineage,
     at: i64,
+) -> Vec<String> {
+    default_speaker_from_choices_over(c, choices, lineage, at, FrontPool::Recorded)
+}
+
+/// [`default_speaker_from_choices`] whose exhausted fallback reads the fronting pool as `pool` says
+/// ([`default_speaker_over`]).
+pub fn default_speaker_from_choices_over(
+    c: &SpeakerContext,
+    choices: &[String],
+    lineage: &crate::identity::lineage::Lineage,
+    at: i64,
+    pool: FrontPool,
 ) -> Vec<String> {
     if let Some(me) = c.self_member.as_ref().filter(|m| c.members.contains(m)) {
         return vec![me.clone()];
@@ -497,7 +532,7 @@ pub fn default_speaker_from_choices(
         }
     }
     let exhausted = SpeakerContext { mode: Autoproxy::Member, member: None, ..c.clone() };
-    default_speaker_with_lineage(&exhausted, lineage, at)
+    default_speaker_over(&exhausted, lineage, at, pool)
 }
 
 #[cfg(test)]

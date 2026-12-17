@@ -355,6 +355,10 @@ pub struct PrefEntry {
     pub hlc: Hlc,
     /// Server `received_at` when this pref won LWW, used for D-131 `share_reads` cutoff.
     pub received_at: i64,
+    /// The winning op's id: §3.6's equal-clock tie-break against the stable bridge (`pref.op_id`,
+    /// migration 0044), as the server loader reads it (R2a2).
+    #[serde(default)]
+    pub op_id: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1296,6 +1300,7 @@ impl World {
                         value: val,
                         hlc: o.hlc,
                         received_at: rec_at,
+                        op_id: o.id.clone(),
                     };
                 }
                 if key == "share_reads" && cur.device_id.is_empty() {
@@ -1342,6 +1347,7 @@ impl World {
     }
 
     fn build_identity_configs(&mut self, proj: &model::Projection) {
+        let canonical = proj.canonical();
         let mut acct_ids: BTreeSet<String> = self.accounts.keys().cloned().collect();
         for m in self.members.values() {
             acct_ids.insert(m.account_id.clone());
@@ -1371,7 +1377,7 @@ impl World {
                 } else if let Some(member) = k.strip_prefix("member_subsystem:") {
                     prefs.member_subsystem.insert(
                         member.to_string(),
-                        (entry.value.as_str().map(str::to_string), entry.hlc, String::new()),
+                        (entry.value.as_str().map(str::to_string), entry.hlc, entry.op_id.clone()),
                     );
                 } else if let Some(ch) = k.strip_prefix("chat_exclude:") {
                     let ids = entry
@@ -1433,8 +1439,17 @@ impl World {
                         .map(|&deleted| (sid.clone(), State { id: sid.clone(), deleted, composition: Vec::new() }))
                 })
                 .collect();
-            let types: BTreeMap<String, RelType> = BTreeMap::new();
-            let relations: Vec<Relation> = Vec::new();
+            // R2a2: the account's relation types and rows, read as a device reads them
+            // (`relations::type_from_fields` / `relation_from_fields`, the server loader's readers)
+            // and only this account's: the reference holds every account's rows, a device its own
+            let device = identity::device_config(&canonical, &acct);
+            let types: BTreeMap<String, RelType> =
+                device.types.into_iter().filter(|(id, _)| self.relationship_types.get(id) == Some(&acct)).collect();
+            let relations: Vec<Relation> = device
+                .relations
+                .into_iter()
+                .filter(|r| self.relationships.get(&r.id).is_some_and(|row| row.account_id == acct))
+                .collect();
             let lineage = identity::lineage::from_projection(proj, &acct);
             self.identity_configs.insert(
                 acct.clone(),

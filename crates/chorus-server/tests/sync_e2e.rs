@@ -1598,15 +1598,49 @@ async fn sign_in_is_limited_per_address() {
 impl Device {
     /// Process frames until `done` holds (true) or `max` passes (false).
     async fn until(&mut self, max: Duration, done: impl Fn(&MemStore) -> bool) -> bool {
+        self.until_with_reconnect(max, done, None).await
+    }
+
+    /// SYNC §6.3a: an online peer can overflow during a burst. Only an explicit
+    /// slow_consumer permits one reconnect, with the same cursors and deadline.
+    async fn until_with_reconnect(
+        &mut self,
+        max: Duration,
+        done: impl Fn(&MemStore) -> bool,
+        mut reconnect: Option<&Server>,
+    ) -> bool {
         let end = tokio::time::Instant::now() + max;
         while !done(&self.store) {
             let ws = self.ws.as_mut().unwrap();
             let msg = match tokio::time::timeout_at(end, ws.next()).await {
                 Ok(Some(Ok(Message::Text(t)))) => t,
                 Ok(Some(Ok(_))) => continue,
-                _ => return false,
+                Ok(Some(Err(err))) => {
+                    eprintln!("socket read failed: {err}");
+                    return false;
+                }
+                Ok(None) => {
+                    eprintln!("socket ended before catch-up");
+                    return false;
+                }
+                Err(_) => {
+                    eprintln!("catch-up timeout");
+                    return false;
+                }
             };
             let f: Frame = serde_json::from_str(&msg).unwrap();
+            if let Frame::Error { code, .. } = &f {
+                eprintln!("sync error: {code}");
+                if code == "slow_consumer"
+                    && let Some(server) = reconnect.take()
+                {
+                    self.disconnect();
+                    let wait = Duration::from_millis(server.state.cfg.server.sync_cooldown_ms.try_into().unwrap());
+                    tokio::time::sleep(wait).await;
+                    self.connect(server).await;
+                    continue;
+                }
+            }
             let out = self.engine.on_frame(&mut self.store, f);
             self.send(out).await;
         }
@@ -1676,18 +1710,32 @@ async fn sync_budgets() {
         phone.create("message.send", &space, &id, msg(i)).await;
     }
     phone.drain(Duration::from_millis(200)).await;
+    assert!(phone.store.pending(&Default::default(), 1, false).is_empty(), "phone still has unsent ops");
     let total = phone.store.confirmed().count() + 5000;
     let t = std::time::Instant::now();
     desk.connect(&s).await;
-    let synced = desk
-        .until(Duration::from_secs(60), |st| {
-            st.pending(&Default::default(), 1, false).is_empty() && st.confirmed().count() >= total
-        })
-        .await;
-    let took = t.elapsed();
-    assert!(synced, "desk never caught up");
-    assert!(phone.until(Duration::from_secs(60), |st| st.confirmed().count() >= total).await, "phone never caught up");
+    // The phone stays online during the desk's upload. Keep both sockets serviced
+    // from the same start time so this measures catch-up with two active readers.
+    let done = |st: &MemStore| st.pending(&Default::default(), 1, false).is_empty() && st.confirmed().count() >= total;
+    let ((synced, took), caught) = tokio::join!(
+        async {
+            let synced = desk.until(Duration::from_secs(60), done).await;
+            (synced, t.elapsed())
+        },
+        phone.until_with_reconnect(Duration::from_secs(60), done, Some(&s)),
+    );
     let both = t.elapsed();
+    let metrics = chorus_server::metrics::get();
+    println!(
+        "phone {}/{total}, queue closures {}, peak ops {}",
+        phone.store.confirmed().count(),
+        metrics.queue_closed.load(std::sync::atomic::Ordering::Relaxed),
+        metrics.queue_ops_high.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    assert!(synced, "desk never caught up");
+    assert!(caught, "phone never caught up");
+    let ids = |d: &Device| d.store.confirmed().map(|o| o.id.clone()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids(&phone), ids(&desk));
     println!("reconnect with 5 000 queued (+1 000 to fetch): desk synced in {took:?}, phone has them in {both:?}");
     assert!(p95 <= Duration::from_secs(1), "SPEC §9: switch visible on other devices ≤ 1 s p95");
     assert!(both <= Duration::from_secs(10), "SPEC §9: reconnect with 5 000 queued ops ≤ 10 s");

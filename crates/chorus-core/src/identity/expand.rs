@@ -1584,6 +1584,17 @@ impl<'a> EdgeIds<'a> {
     }
 }
 
+/// IDENTITY_STEP2 §3 (R2a2): whether a live row of a type other than Contains carries any effect
+/// beyond display at `at`, exactly as [`live_rows`] decides it (its one `acting` call, D-443): the
+/// legacy fast path's "no acting non-Contains row". A row of a type that acts on display only
+/// under the release keeps just `one_shown`, so it is no reason.
+pub(super) fn rows_act_beyond_display(cfg: &Config, at: i64) -> bool {
+    live_rows::<false>(cfg, at).iter().any(|row| {
+        !super::is_contains(&row.type_id, &cfg.account_id)
+            && *row.effects != Effects { one_shown: row.effects.one_shown.clone(), ..Effects::default() }
+    })
+}
+
 /// §5.3 step 1: live rows, with the `member_subsystem:` pref folded in as the fallback of the
 /// stable legacy link (§5.6, §3.6). Rows of unknown or deleted types are inactive.
 fn live_rows<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64) -> Vec<Row<'a>> {
@@ -1612,6 +1623,11 @@ fn live_rows<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64) -> Vec<Row<'a
             }
         }
         if r.deleted || !in_force(&r, at) {
+            continue;
+        }
+        // §5.1–§5.3: a row whose ends its type does not allow gives nothing, however it was
+        // admitted (before the type arrived, or before the type changed shape; R2a2).
+        if !super::ends_fit_type(ty, &r.ends) {
             continue;
         }
         // §5.3 step 1: a row is live only when its condition is true. I1 cannot evaluate §9.2's

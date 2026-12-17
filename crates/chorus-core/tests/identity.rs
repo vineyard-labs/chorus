@@ -1,12 +1,16 @@
-//! The shipping release exercises the step-1 acting set (Contains acts, every other type is display
-//! only); a test release with `ident4` exercises `Acting::All` (IDENTITY_STEP2 §3). The full graph
-//! fixtures live in `identity::conformance`.
+//! The shipping release (R2a2 on) enables `ident4`, so every relation type acts (`Acting::All`,
+//! IDENTITY_STEP2 §3); deploy 5's release, where Contains acts and every other type is display only,
+//! is pinned as `DEPLOY5_RELEASE` where a test compares the two. The full graph fixtures live in
+//! `identity::conformance`.
 use chorus_core::identity::{self, RelType, access, device_config};
 use serde_json::{Value, json};
 
 /// Release set with `ident4`: what R2a2 ships, when every type acts (IDENTITY_STEP2 §3).
 const IDENT4_RELEASE: &[&str] =
     &[chorus_core::sync::CAP_SEAL1, chorus_core::sync::CAP_IDENT2, chorus_core::sync::CAP_IDENT4];
+
+/// Deploy 5's release (R2a1): no `ident4`, so only Contains acts.
+const DEPLOY5_RELEASE: &[&str] = &[chorus_core::sync::CAP_SEAL1, chorus_core::sync::CAP_IDENT2];
 
 #[test]
 fn dual_groups() {
@@ -48,9 +52,11 @@ fn dual_groups() {
         };
         // Deploy-5 release (no ident4): a Dual acts on display only, so access is exactly as if the
         // row were absent, as on 0be5e579 (R2a1 r2, Astra H1, Fox H1).
-        assert_eq!(answer(&cfg), answer(&plain), "{}", case["name"]);
-        // With ident4 every type acts (R2a2).
+        let deploy5 = |c: &identity::Config| identity::Config { release_caps: Some(DEPLOY5_RELEASE), ..c.clone() };
+        assert_eq!(answer(&deploy5(&cfg)), answer(&deploy5(&plain)), "{}", case["name"]);
+        // With ident4 every type acts (R2a2), and this release enables it.
         let ident4 = |c: &identity::Config| identity::Config { release_caps: Some(IDENT4_RELEASE), ..c.clone() };
+        assert_eq!(answer(&cfg), answer(&ident4(&cfg)), "{}: the default release is ident4's", case["name"]);
         let (with_dual, speak_dual) = answer(&ident4(&cfg));
         let (_, speak_plain) = answer(&ident4(&plain));
         if case["name"] == "ab primary" {
@@ -97,48 +103,135 @@ fn web_remap_preview_over_a_dual_is_step_one_until_ident4() {
         )
         .unwrap()
     };
-    // The deploy-5 release: byte-identical to 0be5e579's answer for the same sheet (captured by
-    // running this test there). The Dual row's own end moves; no chat line comes through it.
-    assert_eq!(preview(&projection), STEP_ONE_PREVIEW);
     assert!(!preview(&without).contains("\"room\""));
 
-    // ident4 (R2a2): the same Dual acts, so b's reach into a's chat moves to c.
     let chats: access::Chats = serde_json::from_value(chats.clone()).unwrap();
     let remap: identity::lineage::Remap = serde_json::from_value(remap.clone()).unwrap();
     let system = chorus_core::front_system::System::default();
     let presence = chorus_core::front_projection::Current { resolved: system.resolve(), system };
     let moment = identity::Moment { at: 20, presence: &presence, reader: None };
-    let run = |p: &Value| {
-        let cfg = identity::Config { release_caps: Some(IDENT4_RELEASE), ..device_config(p, "acct") };
+    let run = |p: &Value, release: &'static [&'static str]| {
+        let cfg = identity::Config { release_caps: Some(release), ..device_config(p, "acct") };
         serde_json::to_string(&identity::remap::preview(&cfg, &moment, &chats, &Default::default(), &remap)).unwrap()
     };
-    let acting = run(&projection);
-    assert_ne!(acting, run(&without), "ident4: the Dual changes the preview");
+    // The deploy-5 release: byte-identical to 0be5e579's answer for the same sheet (captured by
+    // running this test there). The Dual row's own end moves; no chat line comes through it.
+    assert_eq!(run(&projection, DEPLOY5_RELEASE), STEP_ONE_PREVIEW);
+
+    // ident4 (R2a2): the same Dual acts, so b's reach into a's chat moves to c. This release
+    // enables ident4, so the web sheet's preview (the API's default release) is that one now.
+    let acting = run(&projection, IDENT4_RELEASE);
+    assert_ne!(acting, run(&without, IDENT4_RELEASE), "ident4: the Dual changes the preview");
     assert!(acting.contains("\"room\""), "ident4: the chat line is there: {acting}");
+    assert_eq!(preview(&projection), acting, "the web sheet previews under this release");
 }
 
-/// I3f r2 merge (Fox, clash 2): the server's no-remap fast paths read D-098's listing alone, so they
-/// hold only while no relation row other than Contains reaches stage 3. Core says which rows those
-/// are; a Dual row turns them off even though it acts on display only today, so step 2 cannot widen
-/// `see`/`act` past a fast path that ignores the graph.
+/// IDENTITY_STEP2 §3 (R2a2): the positive legacy fast path, condition by condition, on `Config`s no
+/// device can write today as well (a conditional row is refused at the door until I4). It replaces
+/// I3f's `beyond_containment`, which only asked whether a non-Contains row existed.
 #[test]
-fn rows_beyond_containment_turn_the_listing_fast_paths_off() {
-    let row = |id: &str, type_id: String| identity::Relation {
-        id: id.into(),
-        type_id,
-        ends: Vec::new(),
-        since_at: None,
-        until_at: None,
-        ..serde_json::from_value(json!({"id": id, "type_id": "x"})).unwrap()
+fn the_legacy_fast_path_holds_only_for_the_plain_legacy_account() {
+    use identity::{End, EndKind, EndRole};
+    let acct = "acct";
+    let bridge = || identity::Relation {
+        id: identity::legacy_contains_id(acct, "g_member"),
+        type_id: identity::contains_type_id(acct),
+        ends: vec![
+            End { role: EndRole::From, kind: EndKind::Member, id: "g_member".into() },
+            End { role: EndRole::To, kind: EndKind::Group, id: "g".into() },
+        ],
+        ..serde_json::from_value(json!({"id": "x", "type_id": "x"})).unwrap()
     };
-    let contains = row("c", identity::contains_type_id("acct"));
-    let legacy = row("l", identity::CONTAINS_RELTYPE.into());
-    let dual = row("d", RelType::dual("acct").id);
-    assert!(!identity::beyond_containment(&[], "acct"));
-    assert!(!identity::beyond_containment(&[contains.clone(), legacy.clone()], "acct"));
-    assert!(identity::beyond_containment(&[contains, legacy, dual], "acct"));
-    // another account's Contains id is no Contains here
-    assert!(identity::beyond_containment(&[row("o", identity::contains_type_id("other"))], "acct"));
+    let base = identity::Config { account_id: acct.into(), relations: vec![bridge()], ..Default::default() };
+    let system = chorus_core::front_system::System::legacy(acct, Vec::new());
+    let fronts = identity::presence::resolve(
+        &system,
+        &Default::default(),
+        &Default::default(),
+        8,
+        &["front".to_string(), "cocon".to_string()],
+    );
+    let fronts = fronts.value();
+    assert!(identity::legacy_fast_path(&base, fronts, 8), "a plain bridge is what the pref says");
+    let with_template = {
+        let mut c = base.clone();
+        let t = RelType::contains_for(acct);
+        c.types.insert(t.id.clone(), t);
+        c
+    };
+    assert!(identity::legacy_fast_path(&with_template, fronts, 8), "the shipped template, unchanged");
+    let changed = |f: &dyn Fn(&mut identity::Config)| {
+        let mut c = with_template.clone();
+        f(&mut c);
+        identity::legacy_fast_path(&c, fronts, 8)
+    };
+    fn row(c: &mut identity::Config) -> &mut identity::Relation {
+        &mut c.relations[0]
+    }
+    assert!(!changed(&|c| c.types.get_mut(&identity::contains_type_id(acct)).unwrap().priority = 5), "edited template");
+    assert!(
+        !changed(&|c| c.types.get_mut(&identity::contains_type_id(acct)).unwrap().deleted = true),
+        "deleted template"
+    );
+    assert!(!changed(&|c| row(c).until_at = Some(10)), "timed");
+    assert!(!changed(&|c| row(c).since_at = Some(10)), "timed");
+    assert!(!changed(&|c| row(c).condition = Some(json!({"all": []}))), "conditional");
+    assert!(!changed(&|c| row(c).priority = Some(1)), "its own priority");
+    assert!(!changed(&|c| row(c).effects.inseparable = identity::Override::Set(true)), "overridden");
+    assert!(!changed(&|c| row(c).effects.see = identity::Override::Defer), "a deferred effect is no inherit");
+    assert!(!changed(&|c| row(c).id = "extra".into()), "an extra Contains row");
+    assert!(!changed(&|c| c.prefs.fronting_layers = vec!["front".into()]), "fronting layers");
+    assert!(!changed(&|c| drop(c.prefs.chat_exclude.insert("ch".into(), Default::default()))), "chat_exclude");
+    assert!(changed(&|c| row(c).deleted = true), "a deleted plain bridge says nothing the pref does not");
+    assert!(
+        !changed(&|c| {
+            row(c).until_at = Some(10);
+            row(c).deleted = true
+        }),
+        "a deleted timed bridge can come back when an older pref replaces it (R2a2 review L1)"
+    );
+    assert!(
+        !changed(&|c| {
+            row(c).effects.inseparable = identity::Override::Set(true);
+            row(c).deleted = true
+        }),
+        "a deleted overridden bridge can come back too"
+    );
+    let dual = |c: &mut identity::Config| {
+        let t = RelType::dual(acct);
+        let mut r = bridge();
+        r.id = "d".into();
+        r.type_id = t.id.clone();
+        r.ends = ["kai", "june"].map(|id| End { role: EndRole::Peer, kind: EndKind::Member, id: id.into() }).to_vec();
+        c.types.insert(t.id.clone(), t);
+        c.relations.push(r);
+    };
+    assert!(!changed(&dual), "a non-Contains row acts under this release");
+    let misshapen = |c: &mut identity::Config| {
+        dual(c);
+        c.relations[1].ends = bridge().ends;
+    };
+    assert!(changed(&misshapen), "a row its type does not fit is not live");
+    let ended = |c: &mut identity::Config| {
+        dual(c);
+        c.relations[1].until_at = Some(5);
+    };
+    assert!(changed(&ended), "a row that ended before `at` is not live");
+    assert!(
+        identity::legacy_fast_path(
+            &identity::Config {
+                release_caps: Some(DEPLOY5_RELEASE),
+                ..{
+                    let mut c = with_template.clone();
+                    dual(&mut c);
+                    c
+                }
+            },
+            fronts,
+            8
+        ),
+        "the same row on display only (deploy 5) is no reason"
+    );
 }
 
 /// I3f r3 (Astra r2 4, IDENTITY §4.4): the reply-as choice wants a unique active, non-author,
@@ -826,4 +919,154 @@ fn a_winning_v1_relink_is_not_overruled_by_older_v2_ends() {
     let mut want = vec![a.clone(), b.clone()];
     want.sort();
     assert_eq!(ends_of(&newer_v2), want);
+}
+
+/// R2a2 (Astra's R2a1 r4 Medium): pair arity does not depend on arrival order. A Contains row with
+/// one `from` member and two `to` groups is admitted when it arrives before the Contains type
+/// (nothing to check it against yet). Once the pair type is there it must give nothing, exactly as
+/// when the type came first and admission refused it, on every device: the resolver asks the same
+/// shape rule as admission (`identity::ends_fit_type`). A group-arity type (Overseer) takes the same
+/// three ends and acts for every target. Fed in both orders, incrementally and as a rebuild.
+#[test]
+fn pair_arity_is_checked_against_the_type_whatever_arrived_first() {
+    let acct = bridge_acct();
+    let id = |n: u8| chorus_core::id::new_id(1_790_000_000_000, [n; 10]);
+    let (m, p1, p2, g1, g2, row) = (id(10), id(11), id(12), id(21), id(22), id(30));
+    let base = 1_790_000_100_000u64;
+    let three = |a: &str, b: &str, c: &str| {
+        json!([
+            {"role": "from", "kind": "member", "id": a},
+            {"role": "to", "kind": "group", "id": b},
+            {"role": "to", "kind": "group", "id": c},
+        ])
+    };
+    let world = [
+        bridge_op(40, base, 1, "member.create", 1, Some(&m), json!({"name": "m"})),
+        bridge_op(41, base + 1, 1, "member.create", 1, Some(&p1), json!({"name": "p1"})),
+        bridge_op(42, base + 2, 1, "member.create", 1, Some(&p2), json!({"name": "p2"})),
+        bridge_op(43, base + 3, 1, "group.create", 1, Some(&g1), json!({"name": "G1", "kind": "subsystem"})),
+        bridge_op(44, base + 4, 1, "group.create", 1, Some(&g2), json!({"name": "G2", "kind": "subsystem"})),
+        bridge_op(45, base + 5, 1, "group.add_member", 1, Some(&g1), json!({"member_id": p1})),
+        bridge_op(46, base + 6, 1, "group.add_member", 1, Some(&g2), json!({"member_id": p2})),
+    ];
+    // the control: the same Contains type with a two-end row at another id acts
+    {
+        let (ty, [v1, v2]) = identity::template_patches(&acct, "contains").unwrap();
+        let two = json!([{"role": "from", "kind": "member", "id": m}, {"role": "to", "kind": "group", "id": g1}]);
+        let ops: Vec<chorus_core::op::Op> = world
+            .iter()
+            .cloned()
+            .chain([
+                bridge_op(50, base + 100, 1, "reltype.set", 1, Some(&ty), v1),
+                bridge_op(51, base + 101, 1, "reltype.set", 2, Some(&ty), v2),
+                bridge_op(
+                    60,
+                    base + 50,
+                    1,
+                    "relationship.set",
+                    2,
+                    Some(&row),
+                    json!({"form": "v2", "type_id": ty, "ends": two}),
+                ),
+            ])
+            .collect();
+        let refs: Vec<&chorus_core::op::Op> = ops.iter().collect();
+        assert!(contained_by(&refs, &m, &p1), "a two-end Contains row acts: p1 sees m");
+    }
+    for template in ["contains", "overseer"] {
+        let (ty, [v1, v2]) = identity::template_patches(&acct, template).unwrap();
+        let type_ops = [
+            bridge_op(50, base + 100, 1, "reltype.set", 1, Some(&ty), v1),
+            bridge_op(51, base + 101, 1, "reltype.set", 2, Some(&ty), v2),
+        ];
+        let row_op = bridge_op(
+            60,
+            base + 50,
+            1,
+            "relationship.set",
+            2,
+            Some(&row),
+            json!({"form": "v2", "type_id": ty, "ends": three(&m, &g1, &g2)}),
+        );
+        let row_first: Vec<&chorus_core::op::Op> = world.iter().chain([&row_op]).chain(&type_ops).collect();
+        let type_first: Vec<&chorus_core::op::Op> = world.iter().chain(&type_ops).chain([&row_op]).collect();
+        for (order, ops) in [("row first", &row_first), ("type first", &type_first)] {
+            // the device's log in this arrival order, and the same log rebuilt in the other order
+            let reversed: Vec<&chorus_core::op::Op> = ops.iter().rev().copied().collect();
+            for (how, prefix) in [("as it arrived", ops.as_slice()), ("rebuilt in reverse", reversed.as_slice())] {
+                let cfg = device_config(&chorus_core::model::project(prefix.iter().copied()).canonical(), &acct);
+                let found = cfg.relations.iter().find(|r| r.id == row).expect("the row is projected");
+                let t = cfg.types.get(&ty).expect("the type is projected");
+                let fits = identity::ends_fit_type(t, &found.ends);
+                let (rows, _) = identity::expand::row_views(&cfg, 1_790_000_200_000);
+                let live = rows.iter().any(|r| r.id == row);
+                match template {
+                    "contains" => {
+                        assert!(!fits, "{order}, {how}: three ends never fit a pair type");
+                        assert!(!live, "{order}, {how}: a three-end row of the pair type gives nothing");
+                        assert!(
+                            !contained_by(prefix, &m, &p1) && !contained_by(prefix, &m, &p2),
+                            "{order}, {how}: no Contains effect for either target"
+                        );
+                    }
+                    _ => {
+                        assert!(fits && live, "{order}, {how}: a group-arity type takes all three ends");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The shape rule itself, case by case: pair arity, roles against symmetry and direction, allowed
+/// kinds per role, and an untyped (v1) type that limits nothing.
+#[test]
+fn ends_fit_type_is_the_one_shape_rule() {
+    use identity::{End, EndKind, EndRole};
+    let end = |role, kind, id: &str| End { role, kind, id: id.into() };
+    let contains = RelType::contains();
+    let pair = [end(EndRole::From, EndKind::Member, "m"), end(EndRole::To, EndKind::Group, "g")];
+    assert!(identity::ends_fit_type(&contains, &pair));
+    let three = [
+        end(EndRole::From, EndKind::Member, "m"),
+        end(EndRole::To, EndKind::Group, "g"),
+        end(EndRole::To, EndKind::Group, "h"),
+    ];
+    assert!(!identity::ends_fit_type(&contains, &three), "pair arity");
+    let to_member = [end(EndRole::From, EndKind::Member, "m"), end(EndRole::To, EndKind::Member, "n")];
+    assert!(!identity::ends_fit_type(&contains, &to_member), "a kind the role does not allow");
+    let peers = [end(EndRole::Peer, EndKind::Member, "a"), end(EndRole::Peer, EndKind::Member, "b")];
+    assert!(!identity::ends_fit_type(&contains, &peers), "peer ends on a directional type");
+    let dual = RelType::dual("acct");
+    assert!(identity::ends_fit_type(&dual, &peers));
+    assert!(!identity::ends_fit_type(&dual, &to_member), "from/to ends on a symmetric type");
+    let three_peers = [
+        end(EndRole::Peer, EndKind::Member, "a"),
+        end(EndRole::Peer, EndKind::Member, "b"),
+        end(EndRole::Peer, EndKind::Member, "c"),
+    ];
+    assert!(identity::ends_fit_type(&dual, &three_peers), "a group-arity type takes three");
+    // a v1 type: no arity and no allowed kinds; not symmetric, so read from → to
+    let v1 = RelType {
+        id: "t".into(),
+        is_symmetric: false,
+        directional: identity::directional_or_default(None, false),
+        ..RelType::default()
+    };
+    assert!(identity::ends_fit_type(&v1, &to_member) && identity::ends_fit_type(&v1, &three));
+    assert!(!identity::ends_fit_type(&v1, &peers), "an unset direction on an asymmetric type is from → to");
+}
+
+/// R2a2 (IDENTITY §3.2's table, ENCRYPTION §2.2): the prefs the server's identity loader reads stay
+/// plain once accounts seal, so the server enforces what devices resolve: `chat_exclude:<channel>`,
+/// `identity.fronting_layers`, `identity.limit`. The match is exact: a longer key is content.
+#[test]
+fn the_identity_loaders_prefs_stay_plain() {
+    use chorus_core::seal::classes::server_reads_pref;
+    for key in ["chat_exclude:ch1", "identity.fronting_layers", "identity.limit", "member_subsystem:m"] {
+        assert!(server_reads_pref(key), "{key} is read by the server");
+    }
+    for key in ["identity.limits", "identity.fronting_layers_x", "chat_excluded:ch1", "view.active"] {
+        assert!(!server_reads_pref(key), "{key} is content");
+    }
 }

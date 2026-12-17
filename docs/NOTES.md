@@ -5120,3 +5120,24 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
 - Fixed: `verify.perf_args` adds `--include-ignored` (scripts/test_verify.py guards it). Each list
   entry already matches exactly one test (`listed_tests`), so nothing else ignored is swept in.
 - Reading a gate log: a budget test that says `ignored` in the perf section is a gate bug, not a pass.
+
+## Identity R2a2: reference/server refusal order for foreign-scope relation writes (2026-12-17)
+
+- A `relationship.set` (and `field.set_value`, `highlight.*`, `group.*_member`) written into
+  another account's scope and naming that account's members is refused by both sides, but at
+  different gates: the access reference answers G0 `foreign_reference` ("that member belongs to
+  another account"), while the server answers G1 `scope_writable` ("account:... not writable").
+  Both refuse with `forbidden`, so it is not a safety gap. `access_differential_with_relations_matches_reference`
+  writes foreign-scope rows in the writer's own scope to avoid this known ordering difference;
+  fixing the server's ingest gate order belongs to a later ingest slice, not R2a2.
+
+## Offline sync budget on a bounded socket (2026-12-17)
+
+- A 500-op desktop push can fill the phone's outgoing queue even when both devices read
+  concurrently. In the 5,000-op reconnect test, the server sent `slow_consumer` after the
+  first 20 account ops. The phone then missed the messages until it reconnected (SYNC
+  section 6.3a). Treating the close as a timeout obscured the cause.
+- Keep the real queue limits. The budget fixture allows the phone one explicit slow-consumer
+  reconnect, including the configured cooldown and paged catch-up in the same ten seconds.
+  It checks both outboxes and compares confirmed op IDs. The stalled-reader test separately
+  checks the queue bound and closure.

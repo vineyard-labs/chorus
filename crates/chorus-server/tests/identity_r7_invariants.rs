@@ -54,7 +54,8 @@ fn replay(c: &rusqlite::Connection, account: &str, mut o: Op, at: i64) -> ingest
 
 fn session(account: &str, at: i64) -> ingest::Session {
     ingest::Session {
-        caps: Vec::new(),
+        // a current device: an account with a `chat_exclude:` needs ident4 since R2a2
+        caps: chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.iter().map(|c| c.to_string()).collect(),
         account_id: account.into(),
         device_id: "phone".into(),
         sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },

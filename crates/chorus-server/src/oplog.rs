@@ -183,6 +183,16 @@ pub fn applied_after_raw(conn: &Connection, after: i64, limit: usize) -> anyhow:
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Applied ops of every account scope after `after`, in seq order (the release backfill's
+/// catch-up window: what an older build wrote while it ran on this database, M2).
+pub fn account_ops_after(conn: &Connection, after: i64) -> anyhow::Result<Vec<Op>> {
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT {COLS} FROM op WHERE seq > ?1 AND status = 'applied' AND scope LIKE 'account:%' ORDER BY seq"
+    ))?;
+    let rows = st.query_map([after], from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 pub fn for_entity(conn: &Connection, entity_id: &str) -> anyhow::Result<Vec<Op>> {
     let mut st = conn.prepare_cached(&format!("SELECT {COLS} FROM op WHERE entity_id = ?1 AND status = 'applied'"))?;
     let rows = st.query_map([entity_id], from_row)?;

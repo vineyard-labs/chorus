@@ -264,7 +264,9 @@ impl FixtureWorld {
         let dev = self.dev_for(account).to_string();
         let now = self.now;
         let (ack, acc) = db_op(&self.env, |conn| {
-            let s = make_session(account, &dev, now, 0);
+            // a current device: it states this release, so an account whose writes need ident4
+            // (a `chat_exclude:` since R2a2) keeps writing, as the reference's owner device does
+            let s = release_session(account, &dev, now);
             ingest::accept(conn, &s, op.clone(), now, false).unwrap()
         });
         if let Some(accepted) = acc {
@@ -285,6 +287,13 @@ impl FixtureWorld {
     fn world(&self) -> World {
         World::from_log(&self.reflog.ops, &self.reflog.facts())
     }
+}
+
+/// [`make_session`] stating every capability of this release (`sync::ENABLED_CAPS_FOR_RELEASE`).
+fn release_session(account_id: &str, device_id: &str, server_time: i64) -> ingest::Session {
+    let mut s = make_session(account_id, device_id, server_time, 0);
+    s.caps = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.iter().map(|c| c.to_string()).collect();
+    s
 }
 
 /// 24 damaged-database scenarios + Tier C corruption: every damaged row must fail closed with
@@ -1050,7 +1059,7 @@ fn reg_r7_subsystem_exclusions_and_member_names() {
     );
     assert!(!judge_write(&world2, &Subject::owner(&a, true), &blocked_send, Mode::Live, w.now + 10).is_allowed());
     let ack_excl = db_op(&w.env, |conn| {
-        let s = make_session(&a, &w.dev_alpha, w.now + 10, 0);
+        let s = release_session(&a, &w.dev_alpha, w.now + 10);
         with_savepoint(conn, "excl_send", || ingest::accept(conn, &s, blocked_send, w.now + 10, false).unwrap().0)
     });
     assert_eq!(ack_excl.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"));

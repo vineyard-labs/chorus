@@ -28,11 +28,19 @@ fn nested_subsystems_load_their_groups_members_and_pref_clocks() {
     assert_eq!(loaded.config.groups[&garden_group].kind, chorus_core::identity::GroupKind::Subsystem);
     assert_eq!(loaded.config.groups[&garden_group].members, vec![moss.clone()]);
     assert_eq!(loaded.config.groups[&moss_group].members, vec![fern.clone()]);
-    // Both prefs, each with the clock the projection kept, and no op id (today's `pref` has none).
+    // Both prefs, each with the clock and the op id the projection kept (`pref.hlc`, `pref.op_id`,
+    // migration 0044; R2a2 reads the id, which was the empty id before).
     let (group, clock, op) = loaded.config.prefs.member_subsystem.get(&garden).expect("garden's pref");
     assert_eq!(group.as_deref(), Some(garden_group.as_str()));
     assert!(clock.pt > 0, "the pref's HLC comes from `pref.hlc`");
-    assert!(op.is_empty());
+    let stored: String =
+        w.c.query_row(
+            "SELECT op_id FROM pref WHERE account_id = ?1 AND key = ?2",
+            [&a, &format!("member_subsystem:{garden}")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!op.is_empty() && *op == stored, "the pref's op id comes from `pref.op_id`");
     assert_eq!(loaded.config.prefs.member_subsystem[&moss].0.as_deref(), Some(moss_group.as_str()));
     // Members: active, not self, with the stored visibility and notify policy.
     assert!(!loaded.config.members[&garden].archived && !loaded.config.members[&garden].deleted);
@@ -343,4 +351,149 @@ fn a_v1_relink_after_an_unmarked_v2_ends_patch_leaves_no_stale_relation_ends() {
     let ends: Vec<(&str, chorus_core::identity::EndRole)> = rel.ends.iter().map(|e| (e.id.as_str(), e.role)).collect();
     use chorus_core::identity::EndRole::{From, To};
     assert_eq!(ends, vec![(m1.as_str(), From), (m4.as_str(), To)], "the device agrees");
+}
+
+/// R2a2 (IDENTITY_STEP2 row 3): the server loads relation types, rows, their ends and provenance,
+/// and the `member_subsystem:` pref with its op id exactly as `device_config` reads the same ops:
+/// a row's four effect states (absent, `null`, a value, an object, and a v3 `"inherit"` reset), a
+/// deleted row that keeps its ends, and the stable bridge with its link clock.
+#[test]
+fn the_server_loads_relations_exactly_as_the_device_reads_them() {
+    use chorus_core::identity::{self, Override};
+    let mut w = World::new();
+    w.enable_release_caps();
+    let a = w.account("system", "a");
+    let scope = format!("account:{a}");
+    let (garden, garden_group) = w.subsystem_named(&a, "Garden");
+    let fern = w.member(&a, "Fern");
+    let moss = w.member(&a, "Moss");
+    w.group_member(&a, &garden_group, &fern);
+    let mut types = std::collections::BTreeMap::new();
+    for name in ["contains", "dual", "overseer"] {
+        let (ty, [v1, v2]) = identity::template_patches(&a, name).unwrap();
+        w.push(&a, "reltype.set", &scope, &ty, v1).unwrap();
+        w.push(&a, "reltype.set", &scope, &ty, v2).unwrap();
+        types.insert(name, ty);
+    }
+    let end = |role: &str, kind: &str, id: &str| json!({"role": role, "kind": kind, "id": id});
+    let dual = w.id();
+    let dual_ends = json!([end("peer", "member", &fern), end("peer", "member", &moss)]);
+    w.push(
+        &a,
+        "relationship.set",
+        &scope,
+        &dual,
+        json!({"form": "v2", "type_id": types["dual"], "ends": dual_ends, "shown": null, "see": "back",
+               "present": {"mentions": "both"}, "priority": 3, "since_at": common::identity::NOW, "certain": false}),
+    )
+    .unwrap();
+    w.push(&a, "relationship.set", &scope, &dual, json!({"act": "both"})).unwrap();
+    w.push(&a, "relationship.set", &scope, &dual, json!({"act": "inherit"})).unwrap();
+    let gone = w.id();
+    let gone_ends = json!([end("from", "member", &moss), end("to", "group", &garden_group)]);
+    w.push(
+        &a,
+        "relationship.set",
+        &scope,
+        &gone,
+        json!({"form": "v2", "type_id": types["overseer"], "ends": gone_ends}),
+    )
+    .unwrap();
+    w.push(&a, "relationship.delete", &scope, &gone, json!({})).unwrap();
+    let bridge = identity::legacy_contains_id(&a, &garden);
+    let bridge_ends = json!([end("from", "member", &garden), end("to", "group", &garden_group)]);
+    w.push(
+        &a,
+        "relationship.set",
+        &scope,
+        &bridge,
+        json!({"form": "v2", "type_id": types["contains"], "ends": bridge_ends}),
+    )
+    .unwrap();
+    let at = w.at();
+
+    let server = chorus_server::access::identity::load(&w.c, &a, at).unwrap().config;
+    // every op of the account's scope, as its device holds them
+    let ops = chorus_server::oplog::scope_after(&w.c, &scope, 0, 100_000).unwrap();
+    let device = identity::device_config(&chorus_core::model::project(ops.iter()).canonical(), &a);
+    assert_eq!(server.types, device.types, "types");
+    assert_eq!(server.relations, device.relations, "rows, ends, provenance and effects");
+    assert_eq!(server.prefs.member_subsystem, device.prefs.member_subsystem, "the pref with its op id");
+    assert_eq!(server.types.len(), 3);
+
+    let row = |id: &str| server.relations.iter().find(|r| r.id == id).expect("the row loads");
+    let d = row(&dual);
+    assert_eq!(d.ends.len(), 2);
+    assert!(!d.certain && d.priority == Some(3) && d.since_at == Some(common::identity::NOW));
+    assert!(matches!(d.effects.shown, Override::Defer), "null defers: {:?}", d.effects.shown);
+    assert!(matches!(d.effects.see, Override::Set(_)), "a value overrides");
+    assert!(matches!(d.effects.present, Override::Set(_)), "an object overrides");
+    assert!(d.effects.act.is_inherit(), "\"inherit\" resets the override");
+    assert!(d.effects.listed.is_inherit(), "absent inherits");
+    let g = row(&gone);
+    assert!(g.deleted, "the delete is read through `row_deleted`");
+    assert_eq!(g.ends.len(), 2, "a deleted row keeps its ends");
+    let b = row(&bridge);
+    assert!(identity::is_stable_bridge(&a, &b.id, Some(&b.type_id), identity::RowEnds::Decoded(&b.ends)));
+    assert!(b.link_clock.is_some() && b.link_op.is_some(), "the explicit link's control");
+    let (_, _, op) = &server.prefs.member_subsystem[&garden];
+    assert!(!op.is_empty(), "the pref's own op id (migration 0044), not the empty id");
+}
+
+/// R2a2 (Astra's R2a1 r4 Medium): a pair type's arity does not depend on arrival order. With the
+/// type stored, a three-end row is refused at the door; written before the type arrived, it is
+/// stored but gives no effect once the type says `pair`, on the server's resolver as on a device
+/// (`identity::ends_fit_type`, one predicate). A group-arity type takes the same three ends.
+#[test]
+fn pair_arity_holds_on_the_server_whichever_arrived_first() {
+    use chorus_core::identity;
+    let end = |role: &str, kind: &str, id: &str| json!({"role": role, "kind": kind, "id": id});
+    for template in ["contains", "overseer"] {
+        for type_first in [true, false] {
+            let mut w = World::new();
+            w.enable_release_caps();
+            let a = w.account("system", "a");
+            let scope = format!("account:{a}");
+            let m = w.member(&a, "M");
+            let p1 = w.member(&a, "P1");
+            let p2 = w.member(&a, "P2");
+            let g1 = w.group(&a, "G1", "subsystem");
+            let g2 = w.group(&a, "G2", "subsystem");
+            w.group_member(&a, &g1, &p1);
+            w.group_member(&a, &g2, &p2);
+            let (ty, [v1, v2]) = identity::template_patches(&a, template).unwrap();
+            let row = w.id();
+            let three = json!({"form": "v2", "type_id": ty,
+                               "ends": [end("from", "member", &m), end("to", "group", &g1), end("to", "group", &g2)]});
+            let write_type = |w: &mut World| {
+                w.push(&a, "reltype.set", &scope, &ty, v1.clone()).unwrap();
+                w.push(&a, "reltype.set", &scope, &ty, v2.clone()).unwrap();
+            };
+            let order = if type_first { "type first" } else { "row first" };
+            if type_first {
+                write_type(&mut w);
+                let pushed = w.push(&a, "relationship.set", &scope, &row, three.clone());
+                if template == "contains" {
+                    let refusal = pushed.expect_err("a three-end row of a pair type is refused");
+                    assert!(refusal.contains("relation ends disagree with type"), "{order}: {refusal}");
+                    continue;
+                }
+                pushed.expect("a group-arity type takes three ends");
+            } else {
+                w.push(&a, "relationship.set", &scope, &row, three.clone()).expect("no type yet to check against");
+                write_type(&mut w);
+            }
+            let at = w.at();
+            let cfg = chorus_server::access::identity::load(&w.c, &a, at).unwrap().config;
+            let stored = cfg.relations.iter().find(|r| r.id == row).expect("the row is stored");
+            let (rows, _) = identity::expand::row_views(&cfg, at);
+            let live = rows.iter().any(|r| r.id == row);
+            let fits = identity::ends_fit_type(&cfg.types[&ty], &stored.ends);
+            if template == "contains" {
+                assert!(!fits && !live, "{order}: a three-end row of the pair type gives nothing");
+            } else {
+                assert!(fits && live, "{order}: a group-arity type takes all three ends");
+            }
+        }
+    }
 }

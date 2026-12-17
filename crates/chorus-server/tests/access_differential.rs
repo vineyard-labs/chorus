@@ -394,6 +394,15 @@ enum GenStep {
         to_idx: u8,
         temporal: u8,
     },
+    /// R2a2: a relation type (Dual, Overseer, Equivalent) and its rows between an account's own
+    /// members, with an effect override; a foreign actor's write must be refused.
+    Relation {
+        actor: u8,
+        template: u8,
+        from_idx: u8,
+        to_idx: u8,
+        effect: u8,
+    },
     RemapReverse {
         actor: u8,
         which: u8,
@@ -485,6 +494,17 @@ fn step_strategy_with_remaps() -> impl Strategy<Value = GenStep> {
             .prop_map(|(actor, mode, from_idx, to_idx, temporal)| GenStep::Remap { actor, mode, from_idx, to_idx, temporal }),
         1 => (any::<u8>(), any::<u8>(), any::<bool>())
             .prop_map(|(actor, which, reversed)| GenStep::RemapReverse { actor, which, reversed }),
+    ]
+}
+
+/// R2a2: relation steps beside the ordinary ones (and remaps, which a relation may meet).
+fn step_strategy_with_relations() -> impl Strategy<Value = GenStep> {
+    prop_oneof![
+        7 => step_strategy(),
+        1 => (any::<u8>(), 0u8..=5, any::<u8>(), any::<u8>(), 0u8..=3)
+            .prop_map(|(actor, mode, from_idx, to_idx, temporal)| GenStep::Remap { actor, mode, from_idx, to_idx, temporal }),
+        3 => (any::<u8>(), 0u8..=2, any::<u8>(), any::<u8>(), 0u8..=5)
+            .prop_map(|(actor, template, from_idx, to_idx, effect)| GenStep::Relation { actor, template, from_idx, to_idx, effect }),
     ]
 }
 
@@ -851,6 +871,9 @@ struct WorldHarness {
     ident2_devices: bool,
     /// Accepted `(owner_acct_idx, remap_id)` pairs created during this run, for `RemapReverse`.
     remaps: Vec<(usize, String)>,
+    /// R2a2: (owner, template) types written, and (owner, row id) relation rows accepted.
+    rel_types: Vec<(usize, &'static str)>,
+    relations: Vec<(usize, String)>,
 }
 
 type BuiltOp = (usize, usize, Op, bool, Option<MsgMeta>, Option<(String, String)>);
@@ -988,6 +1011,8 @@ impl WorldHarness {
             wants_touched: BTreeSet::new(),
             ident2_devices: !init.identity_level,
             remaps: Vec::new(),
+            rel_types: Vec::new(),
+            relations: Vec::new(),
         };
         w.bootstrap(init);
         w
@@ -1457,7 +1482,9 @@ impl WorldHarness {
     fn session(&self, acct: &str, dev: &str, now: i64) -> ingest::Session {
         let mut s = make_session(acct, dev, now, 0);
         if self.ident2_devices {
+            // a current device states this release's identity caps (R2a2 adds ident4)
             s.caps.push(chorus_core::sync::CAP_IDENT2.to_string());
+            s.caps.push(chorus_core::sync::CAP_IDENT4.to_string());
         }
         s
     }
@@ -1467,7 +1494,11 @@ impl WorldHarness {
             account: self.accounts[idx].id.clone(),
             principal: Principal::Device {
                 device_id: self.accounts[idx].devices[dev_idx].0.clone(),
-                caps: if self.ident2_devices { vec![chorus_core::sync::CAP_IDENT2.into()] } else { Vec::new() },
+                caps: if self.ident2_devices {
+                    vec![chorus_core::sync::CAP_IDENT2.into(), chorus_core::sync::CAP_IDENT4.into()]
+                } else {
+                    Vec::new()
+                },
             },
             is_admin: self.accounts[idx].is_admin,
         }
@@ -1817,6 +1848,18 @@ impl WorldHarness {
                             && let Some(rid) = &eid_hint
                         {
                             self.remaps.push((actor, rid.clone()));
+                        }
+                        if let GenStep::Relation { template, .. } = step
+                            && let Some(eid) = &eid_hint
+                        {
+                            let name = RELATION_TEMPLATES[(*template as usize) % RELATION_TEMPLATES.len()];
+                            if eid.as_str()
+                                == chorus_core::identity::template_patches(&self.accounts[actor].id, name).unwrap().0
+                            {
+                                self.rel_types.push((actor, name));
+                            } else if !self.relations.iter().any(|(_, r)| r == eid) {
+                                self.relations.push((actor, eid.clone()));
+                            }
                         }
                     }
                     if let Some(c) = ch_hint {
@@ -2427,6 +2470,51 @@ impl WorldHarness {
                     payload["until_at"] = json!(u);
                 }
                 let op = self.next_op(a, 0, "remap.create", &scope, Some(&rid), payload);
+                Some((a, 0, op, false, None, None))
+            }
+            GenStep::Relation { actor, template, from_idx, to_idx, effect } => {
+                // the multi-member system accounts (0 = alpha, 2 = charlie) own types and rows
+                let owner = if actor % 2 == 0 { 0 } else { 2 };
+                let name = RELATION_TEMPLATES[(*template as usize) % RELATION_TEMPLATES.len()];
+                let owner_id = self.accounts[owner].id.clone();
+                let (ty, [_, v2]) = chorus_core::identity::template_patches(&owner_id, name).unwrap();
+                // one write in six is another account's, in its own scope, naming the owner's type,
+                // members or row (must be refused: D-119, a63)
+                let a = if actor % 6 == 5 { (owner + 1) % self.accounts.len() } else { owner };
+                let scope = format!("account:{}", self.accounts[a].id);
+                let (kind, entity, payload) = if !self.rel_types.contains(&(owner, name)) {
+                    // the type first: its structural patch makes the row (`set` upserts)
+                    ("reltype.set", ty.clone(), v2)
+                } else if *effect == 5 && !self.relations.is_empty() {
+                    let (_, rid) = self.relations[(*from_idx as usize) % self.relations.len()].clone();
+                    ("relationship.delete", rid, json!({}))
+                } else {
+                    let members = &self.accounts[owner].members;
+                    if members.len() < 2 {
+                        return None;
+                    }
+                    let fi = (*from_idx as usize) % members.len();
+                    let mut ti = (*to_idx as usize) % members.len();
+                    if ti == fi {
+                        ti = (ti + 1) % members.len();
+                    }
+                    let role = |r: &str| if name == "overseer" { r.to_string() } else { "peer".to_string() };
+                    let ends = json!([
+                        {"role": role("from"), "kind": "member", "id": members[fi]},
+                        {"role": role("to"), "kind": "member", "id": members[ti]},
+                    ]);
+                    let mut payload = json!({"form": "v2", "type_id": ty, "ends": ends});
+                    match effect % 5 {
+                        1 => payload["see"] = json!("both"),
+                        2 => payload["see_messages"] = json!("both"),
+                        3 => payload["act"] = json!("off"),
+                        4 => payload["present"] = json!({"access": "both"}),
+                        _ => {}
+                    }
+                    ("relationship.set", self.next_id(87), payload)
+                };
+                let mut op = self.next_op(a, 0, kind, &scope, Some(&entity), payload);
+                op.v = chorus_core::op::patch_version(&op.kind, &op.payload);
                 Some((a, 0, op, false, None, None))
             }
             GenStep::RemapReverse { actor, which, reversed } => {
@@ -5769,5 +5857,49 @@ fn access_differential_with_remaps_matches_reference() {
     let mut runner = TestRunner::new(cfg);
     if let Err(e) = runner.run(&remap_spec, |spec| run_case(&spec, &case_num, &steps)) {
         panic!("access_differential_with_remaps failed: {e}");
+    }
+}
+
+/// The templates a generated [`GenStep::Relation`] writes (R2a2, D-540).
+const RELATION_TEMPLATES: [&str; 3] = ["dual", "overseer", "equivalent"];
+
+/// R2a2: with `ident4` on, the server (its loader of types, rows and ends, the positive fast path,
+/// the purpose pools) and the reference evaluator (the same rows through `device_config`) agree on
+/// every gate over generated worlds holding Dual, Overseer and Equivalent rows with `see`, `act`,
+/// `see_messages` and `present` overrides, deletes, foreign writes and remaps beside them.
+#[test]
+fn access_differential_with_relations_matches_reference() {
+    let cases = configured_cases().min(12);
+    let seed: u64 = 0x2a2_acce_5502;
+    let cfg = PropConfig {
+        cases,
+        rng_algorithm: RngAlgorithm::ChaCha,
+        rng_seed: RngSeed::Fixed(seed),
+        max_shrink_iters: 30,
+        max_shrink_time: 15_000,
+        failure_persistence: None,
+        ..PropConfig::default()
+    };
+    let spec = (
+        (any::<u64>(), any::<bool>(), any::<bool>(), any::<bool>()),
+        prop::collection::vec(step_strategy_with_relations(), 12..=20),
+    )
+        .prop_map(|((seed, d_is_admin, has_guest_c, follow_b_to_a), steps)| TestCaseSpec {
+            init: InitConfig {
+                seed,
+                d_is_admin,
+                has_guest_c,
+                follow_b_to_a,
+                open_restore_early: false,
+                build_deep_thread: false,
+                identity_level: false,
+            },
+            steps,
+        });
+    let case_num = AtomicU64::new(0);
+    let steps = AtomicU64::new(0);
+    let mut runner = TestRunner::new(cfg);
+    if let Err(e) = runner.run(&spec, |spec| run_case(&spec, &case_num, &steps)) {
+        panic!("access_differential_with_relations failed: {e}");
     }
 }

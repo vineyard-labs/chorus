@@ -1093,11 +1093,11 @@ async fn what_an_outdated_device_wrote_lands_once_after_it_updates() {
 }
 
 /// D-536 (R2a1): atomic per-release capability activation and backfill preserve prior `account.needs`.
-/// Under R2a1's `ENABLED_CAPS_FOR_RELEASE` (`[seal1, ident2]`), writing Dual does not activate
-/// `ident4`; enabling `ident4` and running `accounts::backfill_needs` adds `ident4` atomically
-/// while preserving prior needs (including capabilities outside `enabled_caps`); and `reset_sealed`
-/// with `project::rebuild` preserves capabilities outside `ENABLED_CAPS_FOR_RELEASE` while
-/// re-deriving those inside it.
+/// Under R2a2's `ENABLED_CAPS_FOR_RELEASE` (`[seal1, ident2, ident4]`), writing Dual activates
+/// `ident4` live (under R2a1's it did not); a recorded set that lost it (an older database) gets it
+/// back from `accounts::backfill_needs` while keeping prior needs (including capabilities outside
+/// `enabled_caps`); and `reset_sealed` with `project::rebuild` preserves capabilities outside
+/// `ENABLED_CAPS_FOR_RELEASE` while re-deriving those inside it.
 #[test]
 fn needs_for_release_activation_and_backfill_preserves_prior_needs() {
     let mut conn = db::open_memory().unwrap();
@@ -1115,7 +1115,7 @@ fn needs_for_release_activation_and_backfill_preserves_prior_needs() {
     chorus_server::ingest::server_op(&conn, &acct, "member.create", &scope, Some(&m2), json!({"name": "B"}), now + 1)
         .unwrap();
 
-    // Write a Dual template and row under R2a1's ENABLED_CAPS_FOR_RELEASE ([seal1, ident2]).
+    // Write a Dual template and row under this release's ENABLED_CAPS_FOR_RELEASE.
     let (dual_ty, [v1, v2]) = chorus_core::identity::template_patches(&acct, "dual").unwrap();
     chorus_server::ingest::server_op(&conn, &acct, "reltype.set", &scope, Some(&dual_ty), v1, now + 2).unwrap();
     chorus_server::ingest::server_op(&conn, &acct, "reltype.set", &scope, Some(&dual_ty), v2, now + 3).unwrap();
@@ -1137,11 +1137,11 @@ fn needs_for_release_activation_and_backfill_preserves_prior_needs() {
         now + 4,
     )
     .unwrap();
-    // R2a1 activates nothing new by itself.
-    assert_eq!(accounts::needs(&conn, &acct).unwrap(), Vec::<String>::new());
+    // R2a2: the Dual activates ident4 live (R2a1's release activated nothing here).
+    assert_eq!(accounts::needs(&conn, &acct).unwrap(), vec!["ident4"]);
 
-    // Record a pre-existing capability outside the release set (e.g., from a parallel deploy) plus
-    // a remap (ident2).
+    // An older database's recorded set: a capability outside the release set (e.g., from a parallel
+    // deploy) and no ident4, then a remap (ident2).
     conn.execute("UPDATE account SET needs = '[\"ident5\"]' WHERE id = ?1", [&acct]).unwrap();
     let remap_id = new_id(now as u64 + 5, [4; 10]);
     chorus_server::ingest::server_op(
@@ -1180,6 +1180,220 @@ fn needs_for_release_activation_and_backfill_preserves_prior_needs() {
     // preserving capabilities outside ENABLED_CAPS_FOR_RELEASE (ident4, ident5).
     chorus_server::project::rebuild(&mut conn).unwrap();
     assert_eq!(accounts::needs(&conn, &acct).unwrap(), vec!["ident2", "ident4", "ident5"]);
+}
+
+/// R2a2 (D-536, IDENTITY §11.1): the startup backfill that turns `ident4` on for old accounts.
+/// Data written while the release lacked `ident4` (simulated by an `account.needs` and a release
+/// marker from before R2a2) is backfilled once, through `sync::needs_for`, keeping every prior
+/// capability: an account with a `chat_exclude:` row needs `ident4`, even one cleared since (every
+/// accepted write counts, as live projection counts it); an account whose identity data is only the
+/// exempt legacy writes (the `member_subsystem:` pref, the shipped Contains template, the stable
+/// bridge's pref copy) needs nothing, so its old devices still meet the gate. A restore (rebuild
+/// over the log) re-derives the same sets, and a restored older database without the marker is
+/// backfilled again.
+#[test]
+fn needs_for_old_accounts_exclusions_restore_exempt_writes() {
+    use chorus_core::sync::{CAP_IDENT2, CAP_IDENT4, CAP_SEAL1};
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    let now = 1_790_000_300_000i64;
+    let mut n = 0u8;
+    let mut next = || {
+        n += 1;
+        new_id(now as u64 + u64::from(n), [n; 10])
+    };
+    let account = |conn: &rusqlite::Connection, handle: &str, id: String| {
+        conn.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', ?2, 0)", [&id, handle])
+            .unwrap();
+        chorus_server::access::scope::grant(conn, &id, &format!("account:{id}")).unwrap();
+        id
+    };
+    let (excluding, cleared, exempt) =
+        (account(&conn, "ex", next()), account(&conn, "cl", next()), account(&conn, "le", next()));
+    let mut t = now;
+    let mut write = |conn: &rusqlite::Connection, acct: &str, kind: &str, entity: &str, payload: Value| {
+        t += 1;
+        chorus_server::ingest::server_op(conn, acct, kind, &format!("account:{acct}"), Some(entity), payload, t)
+            .unwrap()
+            .op
+    };
+    let pref = |key: String, value: Value| json!({"device": "", "key": key, "value": value});
+    for acct in [&excluding, &cleared, &exempt] {
+        let m = next();
+        write(&conn, acct, "member.create", &m, json!({"name": "M"}));
+        let ch = next();
+        if *acct == exempt {
+            // the exempt legacy writes: a subsystem pref, the shipped Contains template, the
+            // stable bridge's pref copy
+            let g = next();
+            write(&conn, acct, "group.create", &g, json!({"name": "G", "kind": "subsystem", "can_front": false}));
+            let pref_op = write(&conn, acct, "pref.set", &next(), pref(format!("member_subsystem:{m}"), json!(g)));
+            let (ty, [v1, v2]) = chorus_core::identity::template_patches(acct, "contains").unwrap();
+            write(&conn, acct, "reltype.set", &ty, v1);
+            write(&conn, acct, "reltype.set", &ty, v2);
+            let bridge = chorus_core::identity::legacy_contains_id(acct, &m);
+            let ends = json!([{"role": "from", "kind": "member", "id": m}, {"role": "to", "kind": "group", "id": g}]);
+            write(
+                &conn,
+                acct,
+                "relationship.set",
+                &bridge,
+                json!({"form": "v2", "type_id": ty, "ends": ends, "migration_source": pref_op.id}),
+            );
+        } else {
+            write(&conn, acct, "pref.set", &next(), pref(format!("chat_exclude:{ch}"), json!([m])));
+            if *acct == cleared {
+                write(&conn, acct, "pref.set", &next(), pref(format!("chat_exclude:{ch}"), Value::Null));
+            }
+        }
+    }
+    // The database as R2a1 left it: no ident4 derived, one capability from elsewhere kept, and
+    // R2a1's release recorded.
+    for acct in [&excluding, &cleared, &exempt] {
+        conn.execute("UPDATE account SET needs = '[\"ident5\"]' WHERE id = ?1", [acct]).unwrap();
+    }
+    db::set_meta(&conn, accounts::RELEASE_CAPS_KEY, &[CAP_SEAL1, CAP_IDENT2].join(",")).unwrap();
+
+    let expect = |conn: &rusqlite::Connection, when: &str| {
+        assert_eq!(accounts::needs(conn, &excluding).unwrap(), vec!["ident4", "ident5"], "{when}: an exclusion");
+        assert_eq!(accounts::needs(conn, &cleared).unwrap(), vec!["ident4", "ident5"], "{when}: a cleared one");
+        assert_eq!(accounts::needs(conn, &exempt).unwrap(), vec!["ident5"], "{when}: exempt writes need nothing");
+        let old_device: Vec<String> = [CAP_SEAL1, CAP_IDENT2, "ident5"].iter().map(|c| c.to_string()).collect();
+        assert_eq!(accounts::gate_of(conn, &exempt, &old_device).unwrap(), accounts::Gate::Met, "{when}");
+        assert_ne!(accounts::gate_of(conn, &excluding, &old_device).unwrap(), accounts::Gate::Met, "{when}");
+        let current: Vec<String> =
+            [CAP_SEAL1, CAP_IDENT2, CAP_IDENT4, "ident5"].iter().map(|c| c.to_string()).collect();
+        assert_eq!(accounts::gate_of(conn, &excluding, &current).unwrap(), accounts::Gate::Met, "{when}");
+    };
+    assert!(accounts::ensure_release_needs(&conn).unwrap(), "the first start on R2a2 backfills");
+    expect(&conn, "backfilled");
+    assert!(!accounts::ensure_release_needs(&conn).unwrap(), "and only once");
+    // a restore replays the log: the release's capabilities are re-derived, ident5 is kept
+    chorus_server::project::rebuild(&mut conn).unwrap();
+    expect(&conn, "rebuilt");
+    // an older database restored into this build has no marker: it is backfilled again
+    conn.execute("DELETE FROM server_meta WHERE key = ?1", [accounts::RELEASE_CAPS_KEY]).unwrap();
+    for acct in [&excluding, &cleared, &exempt] {
+        conn.execute("UPDATE account SET needs = '[\"ident5\"]' WHERE id = ?1", [acct]).unwrap();
+    }
+    assert!(accounts::ensure_release_needs(&conn).unwrap());
+    expect(&conn, "restored");
+}
+
+/// R2a2 review M2: the startup backfill catches up after a rollback and roll-forward. A deploy-5
+/// build started on the same database writes a Dual (its `dual-edit.ts` is shipped) and records
+/// its `account.needs` as deploy 5 knew them, without `ident4`; rolling forward again finds
+/// `release_caps` already naming this release, yet the ops appended after the covered position
+/// must still be backfilled through `sync::needs_for`, keeping every prior capability, and the
+/// catch-up is a no-op once it has run.
+#[test]
+fn the_release_backfill_catches_up_after_a_rollback_and_roll_forward() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    let now = 1_790_000_400_000i64;
+    let acct = new_id(now as u64, [61; 10]);
+    let scope = format!("account:{acct}");
+    conn.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'rb', 0)", [&acct]).unwrap();
+    chorus_server::access::scope::grant(&conn, &acct, &scope).unwrap();
+    let mut n = 0u8;
+    let mut next = || {
+        n += 1;
+        new_id(now as u64 + u64::from(n), [n; 10])
+    };
+    let (m1, m2) = (next(), next());
+    let mut t = now;
+    let mut write = |conn: &rusqlite::Connection, kind: &str, entity: &str, payload: Value| {
+        t += 1;
+        chorus_server::ingest::server_op(conn, &acct, kind, &scope, Some(entity), payload, t).unwrap().op
+    };
+    write(&conn, "member.create", &m1, json!({"name": "A"}));
+    write(&conn, "member.create", &m2, json!({"name": "B"}));
+    // This release's first start on the database: backfilled and covered through these ops.
+    assert!(accounts::ensure_release_needs(&conn).unwrap(), "the first start backfills");
+    assert_eq!(accounts::needs(&conn, &acct).unwrap(), Vec::<String>::new());
+    assert!(!accounts::ensure_release_needs(&conn).unwrap(), "caught up");
+
+    // Roll back to deploy 5: it writes a Dual and keeps needs as it knew them (no ident4).
+    let (dual_ty, [v1, v2]) = chorus_core::identity::template_patches(&acct, "dual").unwrap();
+    write(&conn, "reltype.set", &dual_ty, v1);
+    write(&conn, "reltype.set", &dual_ty, v2);
+    let row = next();
+    write(
+        &conn,
+        "relationship.set",
+        &row,
+        json!({
+            "form": "v2",
+            "type_id": dual_ty,
+            "ends": [
+                {"role": "peer", "kind": "member", "id": m1},
+                {"role": "peer", "kind": "member", "id": m2}
+            ]
+        }),
+    );
+    conn.execute("UPDATE account SET needs = '[\"ident5\"]' WHERE id = ?1", [&acct]).unwrap();
+
+    // Roll forward: the marker still names this release, but the ops after the covered position
+    // are backfilled, keeping the capability recorded outside the release.
+    assert!(accounts::ensure_release_needs(&conn).unwrap(), "the roll-forward catches up");
+    assert_eq!(accounts::needs(&conn, &acct).unwrap(), vec!["ident4", "ident5"]);
+    assert!(!accounts::ensure_release_needs(&conn).unwrap(), "and is a no-op once caught up");
+}
+
+/// R2a2 review M2: the catch-up (`backfill_needs_since`) closes each touched relation entity's
+/// earlier `relationship.set` history within the account before asking `sync::needs_for`, so a
+/// sparse patch written by a rolled-back build that omits `type_id` still folds its stored
+/// type (the Contains bridge) and writes no false `ident4` need that would lock old devices out.
+#[test]
+fn the_release_backfill_catch_up_closes_relation_prefixes_per_account() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    let now = 1_790_000_500_000i64;
+    let acct = new_id(now as u64, [71; 10]);
+    let scope = format!("account:{acct}");
+    conn.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'pf', 0)", [&acct]).unwrap();
+    chorus_server::access::scope::grant(&conn, &acct, &scope).unwrap();
+    let mut n = 0u8;
+    let mut next = || {
+        n += 1;
+        new_id(now as u64 + u64::from(n), [n; 10])
+    };
+    let (m, g) = (next(), next());
+    let mut t = now;
+    let mut write = |conn: &rusqlite::Connection, kind: &str, entity: &str, payload: Value| {
+        t += 1;
+        chorus_server::ingest::server_op(conn, &acct, kind, &scope, Some(entity), payload, t).unwrap().op
+    };
+    write(&conn, "member.create", &m, json!({"name": "A"}));
+    write(&conn, "group.create", &g, json!({"name": "G", "kind": "subsystem", "can_front": false}));
+    let pref =
+        write(&conn, "pref.set", &next(), json!({"device": "", "key": format!("member_subsystem:{m}"), "value": g}));
+    let (ty, [v1, v2]) = chorus_core::identity::template_patches(&acct, "contains").unwrap();
+    write(&conn, "reltype.set", &ty, v1);
+    write(&conn, "reltype.set", &ty, v2);
+    let bridge = chorus_core::identity::legacy_contains_id(&acct, &m);
+    let ends = json!([
+        {"role": "from", "kind": "member", "id": m},
+        {"role": "to", "kind": "group", "id": g}
+    ]);
+    write(
+        &conn,
+        "relationship.set",
+        &bridge,
+        json!({"form": "v2", "type_id": ty, "ends": ends, "migration_source": pref.id}),
+    );
+    assert!(accounts::ensure_release_needs(&conn).unwrap(), "the first start backfills");
+    assert_eq!(accounts::needs(&conn, &acct).unwrap(), Vec::<String>::new(), "exempt legacy writes");
+    assert!(!accounts::ensure_release_needs(&conn).unwrap());
+
+    // Roll back: a sparse patch on the bridge with no `type_id` (the prefix says Contains, so its
+    // effect is ident1, not ident4). The old build keeps needs as it knew them.
+    write(&conn, "relationship.set", &bridge, json!({"form": "v2", "see": "off"}));
+    conn.execute("UPDATE account SET needs = '[\"ident5\"]' WHERE id = ?1", [&acct]).unwrap();
+
+    assert!(accounts::ensure_release_needs(&conn).unwrap(), "the roll-forward catches up");
+    assert_eq!(accounts::needs(&conn, &acct).unwrap(), vec!["ident5"], "no false ident4 from the sparse patch");
+    assert!(!accounts::ensure_release_needs(&conn).unwrap(), "and is a no-op once caught up");
 }
 
 /// D-443 / IDENTITY_STEP2 §4 caller matrix: projection, rebuild, backfill, warnings (`needs_for`

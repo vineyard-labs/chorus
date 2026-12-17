@@ -94,6 +94,8 @@ fn an_empty_account_resolves_to_empty_pools() {
 
 /// The release R2a2 ships: with `ident4`, every relation type acts (IDENTITY_STEP2 §3).
 const IDENT4_RELEASE: &[&str] = &[crate::sync::CAP_SEAL1, crate::sync::CAP_IDENT2, crate::sync::CAP_IDENT4];
+/// Deploy 5's release, before R2a2 turned `ident4` on: pinned where a test compares the two.
+const DEPLOY5_RELEASE: &[&str] = &[crate::sync::CAP_SEAL1, crate::sync::CAP_IDENT2];
 
 // ─── the I1 release bench (§13) ──────────────────────────────────────────────
 
@@ -1084,7 +1086,7 @@ fn empty_group_end_makes_a_one_shown_row_inactive_for_display() {
 
 #[test]
 fn acting_widens_to_all_types_only_with_ident4() {
-    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    let mut cfg = Config { account_id: "acct".into(), release_caps: Some(DEPLOY5_RELEASE), ..Default::default() };
     for id in ["sol", "luna"] {
         cfg.members.insert(id.into(), Member { id: id.into(), ..Default::default() });
     }
@@ -1209,12 +1211,22 @@ fn a_config_change_rebuilds_the_graph() {
 fn a_release_caps_change_rebuilds_the_graph() {
     let mut cache = GraphCache::default();
     // The same config revision under two releases: acting() reads the release (Astra H1).
-    assert!(!reused_equals_fresh(&reuse_config(1, None), "c1", 300, "sol", &mut cache));
+    assert!(!reused_equals_fresh(&reuse_config(1, Some(DEPLOY5_RELEASE)), "c1", 300, "sol", &mut cache));
     assert!(
         !reused_equals_fresh(&reuse_config(1, Some(IDENT4_RELEASE)), "c1", 300, "sol", &mut cache),
         "ident4 rebuilds"
     );
-    assert!(!reused_equals_fresh(&reuse_config(1, None), "c1", 300, "sol", &mut cache), "and so does a rollback");
+    assert!(
+        !reused_equals_fresh(&reuse_config(1, Some(DEPLOY5_RELEASE)), "c1", 300, "sol", &mut cache),
+        "and so does a rollback"
+    );
+    // The default is the shipped release, which carries ident4 since R2a2: the same caps as
+    // IDENT4_RELEASE, so it rebuilds after the rollback and is then reused by the explicit set.
+    assert!(!reused_equals_fresh(&reuse_config(1, None), "c1", 300, "sol", &mut cache), "the shipped release");
+    assert!(
+        reused_equals_fresh(&reuse_config(1, Some(IDENT4_RELEASE)), "c1", 300, "sol", &mut cache),
+        "the shipped release is ident4's"
+    );
 }
 
 #[test]
