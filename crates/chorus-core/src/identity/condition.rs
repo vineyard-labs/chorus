@@ -364,16 +364,33 @@ pub(crate) fn project_time_rules(row: &mut Row, op: &Op) {
     let zone_clock = if zone_wins { Some(op.hlc) } else { current_clock };
     let mut previous: TimeRules =
         row.fields.get("time_rules").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let had_schedule = previous.version != 0;
     if zone_wins && previous.tz != zone {
+        // A zone change ends future coverage and keeps only offsets strictly before the change.
         previous.covered_until = previous.covered_until.min(op.time());
         previous.transitions.retain(|(t, _)| *t < previous.covered_until);
+    }
+    if zone_wins && had_schedule {
+        // Bind retained schedule metadata to the winning zone and its field clock (zone-only
+        // change or same-zone newer clock). Offsets and coverage are untouched here.
+        previous.tz = zone.to_string();
+        previous.tz_clock = zone_clock;
     }
     let merged = op
         .payload
         .get("time_rules")
         .filter(|_| row.clocks.wins("time_rules", op.hlc))
         .and_then(|v| serde_json::from_value::<TimeRules>(v.clone()).ok())
-        .and_then(|r| merge_time_rules(&previous, &r, zone, zone_clock, op.time()));
+        .and_then(|r| merge_time_rules(&previous, &r, zone, zone_clock, op.time()))
+        .map(|mut r| {
+            // The projected schedule always labels the winning zone; once a schedule existed,
+            // its binding clock is the winning timezone field clock that renewals must match.
+            r.tz = zone.to_string();
+            if had_schedule {
+                r.tz_clock = zone_clock;
+            }
+            r
+        });
     if let Some(r) = merged {
         previous = r;
         row.clocks.0.insert("time_rules".into(), op.hlc);

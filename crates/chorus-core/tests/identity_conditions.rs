@@ -39,6 +39,15 @@ fn time_rules_stale_zone_renewal_rejected_preserves_history() {
     let change = patch(20, json!({"time_rules":rules("Asia/Manila",480)}));
     let stale = patch(30, json!({"time_rules":rules("Europe/London",60)}));
     let renewal = patch(40, json!({"time_rules":rules("Asia/Manila",500)}));
+    // Change-only intermediate state: the retained historical schedule is rebound to the winning
+    // zone and timezone clock, and coverage ends at the change (no London label left behind).
+    let intermediate = model::project([&london, &initial, &manila]);
+    let r = intermediate.row("system", london.entity().unwrap()).unwrap();
+    let held: TimeRules = serde_json::from_value(r.fields["time_rules"].clone()).unwrap();
+    assert_eq!(held.tz, "Asia/Manila");
+    assert_eq!(held.tz_clock, Some(manila.hlc));
+    assert_eq!(held.covered_until, 19);
+    assert_eq!(held.transitions, vec![(0, 0)]);
     let ops = [london, initial, manila, change, stale, renewal];
     let expected = json!([[0, 0], [19, 480], [40, 500]]);
     for ordered in [ops.iter().collect::<Vec<_>>(), ops.iter().rev().collect()] {
@@ -46,6 +55,116 @@ fn time_rules_stale_zone_renewal_rejected_preserves_history() {
         let r = p.row("system", ops[0].entity().unwrap()).unwrap();
         assert_eq!(r.fields["time_rules"]["tz"], "Asia/Manila");
         assert_eq!(r.fields["time_rules"]["transitions"], expected);
+    }
+}
+
+/// F3: zone-only changes and same-zone clock changes rebind projected schedule metadata to the
+/// winning timezone/clock, preserve historical offsets, never add coverage, refuse stale writes,
+/// and replay identically in any op order. A time condition is false (and `not time` true) in the
+/// coverage gap until a matching-zone renewal arrives.
+#[test]
+fn timezone_and_clock_changes_rebind_metadata_without_new_coverage() {
+    let rules = |extra: Value, offset: i64, covered: i64| {
+        let mut r = json!({"version":1,"tz":"Asia/Manila","transitions":[[0,offset]],"covered_until":covered});
+        if let Some(tz_clock) = extra.get("tz_clock") {
+            r["tz_clock"] = tz_clock.clone();
+        }
+        json!({"time_rules": r})
+    };
+    let mut london = patch(9, json!({"timezone":"Europe/London"}));
+    london.v = 1;
+    let initial = patch(
+        10,
+        json!({"time_rules":{"version":1,"tz":"Europe/London","transitions":[[0,0]],"covered_until":40_000_000_000_i64}}),
+    );
+    let mut manila = patch(19, json!({"timezone":"Asia/Manila"}));
+    manila.v = 1;
+    // Same-zone timezone write with a newer clock: metadata binds to this clock, no truncation.
+    let mut clock = patch(25, json!({"timezone":"Asia/Manila"}));
+    clock.v = 1;
+    let stale = patch(30, rules(json!({"tz_clock": manila.hlc}), 60, 50_000_000_000));
+    let renewal = patch(40, rules(json!({}), 500, 50_000_000_000));
+    let ops = [london.clone(), initial.clone(), manila.clone(), clock.clone(), stale.clone(), renewal.clone()];
+    let row_of = |ordered: Vec<&op::Op>| {
+        let p = model::project(ordered);
+        let r = p.row("system", ops[0].entity().unwrap()).unwrap();
+        let rules: TimeRules = serde_json::from_value(r.fields["time_rules"].clone()).unwrap();
+        assert_eq!(r.fields["timezone"], "Asia/Manila");
+        assert_eq!(rules.tz, "Asia/Manila");
+        assert_eq!(rules.tz_clock, Some(clock.hlc), "binding clock follows the winning timezone write");
+        assert_eq!(
+            rules.transitions,
+            vec![(0, 0), (19, 500)],
+            "historical offset kept; renewal continues from coverage end"
+        );
+        assert_eq!(
+            rules.covered_until, 50_000_000_000,
+            "the renewal sets its own coverage; zone changes never add any"
+        );
+        assert_eq!(r.clocks.get("time_rules"), Some(renewal.hlc));
+        rules
+    };
+    let forward = row_of(ops.iter().collect());
+    let reverse = row_of(ops.iter().rev().collect());
+    assert_eq!(forward, reverse, "replay order converges");
+
+    // After the zone change, before any same-zone renewal: coverage ended at the change time.
+    let zone_only = model::project([&london, &initial, &manila]);
+    let r = zone_only.row("system", ops[0].entity().unwrap()).unwrap();
+    let held: TimeRules = serde_json::from_value(r.fields["time_rules"].clone()).unwrap();
+    assert_eq!(held.tz, "Asia/Manila");
+    assert_eq!(held.tz_clock, Some(manila.hlc));
+    assert_eq!(held.covered_until, 19);
+    assert_eq!(held.transitions, vec![(0, 0)]);
+    let cfg = Config { time_rules: held, ..Config::default() };
+    let time = json!({"time":{"from":"00:00","to":"23:59","zone":"system"}});
+    assert!(!condition::eval(&cfg, &[], 100, &time), "outside coverage a time test is false");
+    assert!(condition::eval(&cfg, &[], 100, &json!({"not":time})), "and its negation is true in the gap");
+
+    // Same-zone clock change alone never truncates or extends coverage.
+    let same_zone = model::project([&london, &initial, &manila, &clock]);
+    let r = same_zone.row("system", ops[0].entity().unwrap()).unwrap();
+    let held: TimeRules = serde_json::from_value(r.fields["time_rules"].clone()).unwrap();
+    assert_eq!(held.tz, "Asia/Manila");
+    assert_eq!(held.tz_clock, Some(clock.hlc));
+    assert_eq!(held.covered_until, 19);
+    assert_eq!(held.transitions, vec![(0, 0)]);
+
+    // The stale renewal (older timezone clock) is refused; the matching renewal restores coverage.
+    let after_renewal = model::project(ops.iter().rev().collect::<Vec<_>>());
+    let r = after_renewal.row("system", ops[0].entity().unwrap()).unwrap();
+    let cfg =
+        Config { time_rules: serde_json::from_value(r.fields["time_rules"].clone()).unwrap(), ..Config::default() };
+    assert!(condition::eval(&cfg, &[], 100, &time), "the matching renewal restores time tests");
+}
+
+/// F6: the warm GraphCache crossing an offset transition boundary rebuilds for the new offset and
+/// matches a cold resolve on both sides of the transition and the next local-time boundary.
+#[test]
+fn warm_condition_crosses_an_offset_transition_and_rebuilds() {
+    let transition = 12 * 60 * 60_000_i64;
+    let mut cfg = config(json!({"time":{"from":"12:30","to":"13:30","zone":"system"}}));
+    cfg.time_rules = serde_json::from_value(json!({
+        "version":1,"tz":"Etc/UTC","transitions":[[0,0],[transition,60]],"covered_until":10*transition
+    }))
+    .unwrap();
+    assert_eq!(timed_bounds(&cfg, transition - 1).1, transition, "the transition is a cache expiry");
+    assert_eq!(timed_bounds(&cfg, transition).0, transition);
+    let system = System::legacy("acct", vec![]);
+    let presence = Current { resolved: system.resolve(), system };
+    let mut cache = GraphCache::default();
+    for (at, active, reused) in [
+        (transition - 1, false, false),           // 11:59:59.999 local: outside 12:30-13:30
+        (transition, true, false),                // crossing the offset transition rebuilds: 13:00 local
+        (transition + 1, true, true),             // reused inside the new offset's window
+        (transition + 30 * 60_000, false, false), // 13:30 local boundary rebuilds
+        (transition + 30 * 60_000 + 1, false, true),
+    ] {
+        let m = Moment { at, presence: &presence, reader: None };
+        let result = resolve_reusing(&cfg, &m, "offset", &mut cache);
+        assert_eq!(!result.counted.value().edges.is_empty(), active, "at {at}");
+        assert_eq!(cache.reused(), reused, "at {at}");
+        assert_eq!(result.counted, resolve(&cfg, &m).counted, "at {at}");
     }
 }
 
