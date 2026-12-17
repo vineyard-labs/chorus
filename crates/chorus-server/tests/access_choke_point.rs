@@ -945,8 +945,7 @@ const RULES: &[Rule] = &[
             },
         ],
         patterns: &[
-            MatchKind::CodePath("remap::load"),
-            MatchKind::CodePath("remap::has_any"),
+            MatchKind::Imported { module: "remap", names: &["load", "has_any"] },
             MatchKind::Imported {
                 module: "lineage",
                 names: &["resolve", "resolve_current", "ancestors", "paths_and_why"],
@@ -1106,7 +1105,7 @@ const RULES: &[Rule] = &[
         patterns: &[
             MatchKind::CodeWord("legacy_fast_path"),
             MatchKind::CodeWord("access_pool_is_legacy"),
-            MatchKind::CodePath("remap::has_any"),
+            MatchKind::Imported { module: "remap", names: &["has_any"] },
             MatchKind::CodeWord("exclusion_on_chain"),
             MatchKind::CodeWord("has_remaps"),
             MatchKind::CodeWord("no_contains"),
@@ -1513,6 +1512,23 @@ fn access_choke_points_hold_across_server_and_core() {
 
     let violations = audit_files(&refs, true);
     assert!(violations.is_empty(), "§6.5 access choke-point violations:\n{}", violations.join("\n"));
+}
+
+#[test]
+fn remap_probe_aliases_cannot_bypass_either_guard() {
+    for (import, probe) in [
+        ("use crate::remap::{has_any as any_remap};", "any_remap"),
+        ("use crate::remap as history;", "history::has_any"),
+    ] {
+        let src = format!("{import} impl ChatReader {{ fn alias_probe() {{ {probe}(c, a); }} }}");
+        let violations = audit_files(&[("crates/chorus-server/src/access/identity.rs", &src)], false);
+        for rule in ["lineage resolution / remap::load", "no ad-hoc remap or relation shortcut"] {
+            assert!(
+                violations.iter().any(|v| v.contains(rule) && v.contains("fn `alias_probe`")),
+                "{rule} missed {probe}: {violations:?}"
+            );
+        }
+    }
 }
 
 #[test]
