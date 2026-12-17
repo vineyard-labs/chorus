@@ -5137,7 +5137,9 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   concurrently. In the 5,000-op reconnect test, the server sent `slow_consumer` after the
   first 20 account ops. The phone then missed the messages until it reconnected (SYNC
   section 6.3a). Treating the close as a timeout obscured the cause.
-- Keep the real queue limits. The budget fixture allows the phone one explicit slow-consumer
-  reconnect, including the configured cooldown and paged catch-up in the same ten seconds.
-  It checks both outboxes and compares confirmed op IDs. The stalled-reader test separately
-  checks the queue bound and closure.
+- Keep the real queue limits. On an explicit slow-consumer error, the test phone uses
+  the clients' exponential backoff with zero jitter (1, 2, 4 seconds). A refused hello
+  keeps the backoff growing until a welcome. The server cooldown is unknown to the phone.
+  The same ten seconds include retries and paged catch-up. Both outboxes must drain and
+  confirmed op IDs must match. This server test does not measure device storage or jitter.
+  The stalled-reader test separately checks the queue bound and closure.

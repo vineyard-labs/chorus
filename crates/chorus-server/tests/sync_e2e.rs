@@ -1602,14 +1602,16 @@ impl Device {
     }
 
     /// SYNC §6.3a: an online peer can overflow during a burst. Only an explicit
-    /// slow_consumer permits one reconnect, with the same cursors and deadline.
+    /// slow_consumer permits a retry. Use the clients' nominal exponential backoff
+    /// (zero jitter), without reading the server's cooldown or extending the deadline.
     async fn until_with_reconnect(
         &mut self,
         max: Duration,
         done: impl Fn(&MemStore) -> bool,
-        mut reconnect: Option<&Server>,
+        reconnect: Option<&Server>,
     ) -> bool {
         let end = tokio::time::Instant::now() + max;
+        let mut delay = Duration::from_secs(1);
         while !done(&self.store) {
             let ws = self.ws.as_mut().unwrap();
             let msg = match tokio::time::timeout_at(end, ws.next()).await {
@@ -1629,15 +1631,26 @@ impl Device {
                 }
             };
             let f: Frame = serde_json::from_str(&msg).unwrap();
+            if matches!(&f, Frame::Welcome { .. }) {
+                delay = Duration::from_secs(1);
+            }
             if let Frame::Error { code, .. } = &f {
                 eprintln!("sync error: {code}");
                 if code == "slow_consumer"
-                    && let Some(server) = reconnect.take()
+                    && let Some(server) = reconnect
                 {
                     self.disconnect();
-                    let wait = Duration::from_millis(server.state.cfg.server.sync_cooldown_ms.try_into().unwrap());
-                    tokio::time::sleep(wait).await;
-                    self.connect(server).await;
+                    eprintln!("retrying after {delay:?}");
+                    if tokio::time::timeout_at(end, async {
+                        tokio::time::sleep(delay).await;
+                        self.connect(server).await;
+                    })
+                    .await
+                    .is_err()
+                    {
+                        return false;
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(300));
                     continue;
                 }
             }
