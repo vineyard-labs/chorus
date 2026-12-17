@@ -25,14 +25,30 @@ class IdentityConformanceTest {
         "hiddenLists", "hiddenFronts", "dualGroups", "closedCycles", "nextExpiryMs",
     )
 
-    private fun fixtureFiles(): List<File> = root.listFiles().orEmpty()
-        .filter { it.isDirectory && it.name !in setOf("held", "records") }
-        .sortedBy { it.name }
-        .flatMap { area ->
-            area.listFiles().orEmpty()
-                .filter { it.isFile && it.extension == "json" && it.name != "dual_groups.json" }
-                .sortedBy { it.name }
+    private fun fixtureFiles(dir: File = root): List<File> = dir.walkTopDown()
+        .onEnter { it.name != "held" && it.name != "records" }
+        .onFail { _, error -> throw error }
+        .filter { it.isFile && it.extension == "json" && it.name != "dual_groups.json" }
+        .sortedBy { it.relativeTo(dir).invariantSeparatorsPath }
+        .toList()
+
+    @Test
+    fun nestedResolverFixturesRunButDedicatedSuitesStaySeparate() {
+        val temp = org.junit.rules.TemporaryFolder()
+        temp.create()
+        try {
+            temp.newFolder("access", "nested")
+            temp.newFolder("access", "nested", "held")
+            temp.newFolder("access", "nested", "records")
+            val included = temp.newFile("access/nested/new.json")
+            temp.newFile("access/nested/held/ledger.json")
+            temp.newFile("access/nested/records/remap.json")
+            temp.newFile("access/nested/dual_groups.json")
+            assertEquals(listOf(included), fixtureFiles(temp.root))
+        } finally {
+            temp.delete()
         }
+    }
 
     @Test
     fun identityCallCasesMatchTheSharedContract() {

@@ -31,8 +31,8 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   never release defaults).
 - Wasm size checkpoint (fresh builds at base 70128695 and after R2r): shipped
   `web/dist/assets/chorus_wasm_bg-*.wasm` grew from 1,804,144 B raw / 557,862 B gz9 (544.8 KB) to
-  1,842,741 B raw / 569,977 B gz9 (556.6 KB). D-524 ceiling is 560 KB (573,440 B), leaving ~3.4 KB
-  gz headroom; R2p and I2a2a bindings must fit that or trim.
+  1,842,808 B raw / 570,044 B gz9 (556.68 KB). D-524 sets a 560 KB (573,440 B) ceiling.
+  R2p and I2a2a have 3,396 B of compressed headroom between them.
 
 ## Identity conditions (R2b, 2026-12-15)
 
