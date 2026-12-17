@@ -182,7 +182,21 @@ fn the_legacy_fast_path_holds_only_for_the_plain_legacy_account() {
     assert!(!changed(&|c| row(c).id = "extra".into()), "an extra Contains row");
     assert!(!changed(&|c| c.prefs.fronting_layers = vec!["front".into()]), "fronting layers");
     assert!(!changed(&|c| drop(c.prefs.chat_exclude.insert("ch".into(), Default::default()))), "chat_exclude");
-    assert!(changed(&|c| row(c).deleted = true), "a deleted row is nothing");
+    assert!(changed(&|c| row(c).deleted = true), "a deleted plain bridge says nothing the pref does not");
+    assert!(
+        !changed(&|c| {
+            row(c).until_at = Some(10);
+            row(c).deleted = true
+        }),
+        "a deleted timed bridge can come back when an older pref replaces it (R2a2 review L1)"
+    );
+    assert!(
+        !changed(&|c| {
+            row(c).effects.inseparable = identity::Override::Set(true);
+            row(c).deleted = true
+        }),
+        "a deleted overridden bridge can come back too"
+    );
     let dual = |c: &mut identity::Config| {
         let t = RelType::dual(acct);
         let mut r = bridge();

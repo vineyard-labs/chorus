@@ -313,8 +313,9 @@ pub fn payload_enables_see_messages(payload: &serde_json::Map<String, Value>, is
 ///   deleted;
 /// - no row of any other type live at `at` with an effect beyond display (`acting` under the
 ///   release, asked only where §5.3 step 1 decides live rows);
-/// - every live Contains row is the stable bridge ([`is_stable_bridge`]) with no time window, no
-///   condition, no priority and no effect override: what the `member_subsystem:` pref says;
+/// - every Contains row, deleted ones included (`live_rows` can revive one whose id a newer pref
+///   replaces), is the stable bridge ([`is_stable_bridge`]) with no time window, no condition, no
+///   priority and no effect override: what the `member_subsystem:` pref says;
 /// - `identity.fronting_layers` is unset and every front's `access` pool is unchanged
 ///   ([`super::presence::access_pool_is_legacy`] over stage 2's `fronts`), so the `access` pool is the
 ///   recorded Fronting and Co-conscious, and nothing above can widen it (no `present` edge);
@@ -348,17 +349,17 @@ pub fn legacy_fast_path(cfg: &Config, fronts: &super::presence::Fronts, at: i64)
             return false;
         }
     }
-    // every Contains row, live or not, is the plain bridge (a pref-era `contains` id has no type
-    // row and is read as the template)
-    let contains_rows_plain = cfg
-        .relations
-        .iter()
-        .filter(|r| !r.deleted && is_contains(&r.type_id, account))
-        .all(|r| plain_bridge(account, r));
+    // every Contains row, live or deleted, is the plain bridge (a pref-era `contains` id has no
+    // type row and is read as the template): `live_rows` revives one whose id a newer
+    // `member_subsystem:` pref replaces, tombstone or not (R2a2 review L1), so a deleted row that
+    // is not the plain bridge could still give the resolver something the pref alone does not
+    let contains_rows_plain =
+        cfg.relations.iter().filter(|r| is_contains(&r.type_id, account)).all(|r| plain_bridge(account, r));
     contains_rows_plain && !super::expand::rows_act_beyond_display(cfg, at)
 }
 
-/// A live Contains row that says exactly what the `member_subsystem:` pref says (§3.6).
+/// A Contains row (live or deleted: `live_rows` can revive a deleted bridge) that says exactly
+/// what the `member_subsystem:` pref says (§3.6).
 fn plain_bridge(account: &str, r: &Relation) -> bool {
     is_stable_bridge(account, &r.id, Some(&r.type_id), RowEnds::Decoded(&r.ends))
         && r.since_at.is_none()
