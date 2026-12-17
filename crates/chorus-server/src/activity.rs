@@ -206,29 +206,38 @@ impl chorus_core::mentions::Directory for Directory<'_> {
         let subgroups = list("SELECT id FROM member_group WHERE effective_parent_id = ?1 AND deleted_at IS NULL");
         Some((account, members, subgroups))
     }
-    /// D-085: `@front` is the `mentions` pool of the channel's front. On the legacy fast path the
-    /// ids are as recorded, like every other mention target: each caller reads them through
-    /// lineage once (I3f r2, Astra 3; resolving here too mapped a swap back). Off it they are stage
-    /// 3's current pool ([`crate::access::identity::present_pool`], R2a2), which [`mention_heirs`]
-    /// takes as is.
-    fn fronting_at(&self, account: &str, t: i64) -> Vec<String> {
-        if let Ok(crate::access::identity::PurposePool::Current(pool)) =
-            crate::access::identity::present_pool(self.conn, account, self.channel, "mentions", t)
-        {
-            return pool.into_iter().map(|e| e.member).collect();
+    /// D-085: `@front` is the `mentions` pool of the channel's front. Both arms return current
+    /// ids: off the legacy fast path stage 3's pool ([`crate::access::identity::present_pool`],
+    /// R2a2), on it the legacy reading resolved through lineage once here (I3f r2, Astra 3: a
+    /// caller must not map a swap back). Errors are propagated, never swallowed into the wrong
+    /// pool (R2a2 review L2).
+    fn fronting_at(&self, account: &str, t: i64) -> Result<Vec<String>, String> {
+        match crate::access::identity::present_pool(self.conn, account, self.channel, "mentions", t) {
+            Ok(crate::access::identity::PurposePool::Current(pool)) => Ok(pool.into_iter().map(|e| e.member).collect()),
+            Ok(crate::access::identity::PurposePool::Legacy) => {
+                let raw = legacy_mentions_raw(self.conn, account, self.channel, t).map_err(|e| e.to_string())?;
+                crate::access::identity::resolve_current(self.conn, account, &raw, t).map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.to_string()),
         }
-        if let Ok(Some(members)) = crate::fronts::purpose_members(self.conn, account, self.channel, "mentions", t) {
-            return members;
-        }
-        self.conn
-            .prepare_cached(
-                "SELECT subject_id FROM front_interval WHERE account_id = ?1 AND subject_type = 'member'
-                 AND level IN ('front', 'cocon') AND start_at <= ?2 AND (end_at IS NULL OR end_at > ?2)
-                 ORDER BY position",
-            )
-            .and_then(|mut st| st.query_map(params![account, t], |r| r.get(0))?.collect::<Result<Vec<String>, _>>())
-            .unwrap_or_default()
     }
+}
+
+/// The legacy fast path's recorded `mentions` pool for a channel's front at `t` (before lineage):
+/// a configured account's `fronts::purpose_members`, else the live `front_interval` rows in
+/// position order. Public only so the fast-path equivalence test can compare it with stage 3's
+/// pool; production uses it through [`Directory::fronting_at`].
+#[doc(hidden)]
+pub fn legacy_mentions_raw(conn: &Connection, account: &str, channel: &str, at: i64) -> anyhow::Result<Vec<String>> {
+    if let Some(members) = crate::fronts::purpose_members(conn, account, channel, "mentions", at)? {
+        return Ok(members);
+    }
+    let mut st = conn.prepare_cached(
+        "SELECT subject_id FROM front_interval WHERE account_id = ?1 AND subject_type = 'member'
+         AND level IN ('front', 'cocon') AND start_at <= ?2 AND (end_at IS NULL OR end_at > ?2)
+         ORDER BY position",
+    )?;
+    Ok(st.query_map(params![account, at], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?)
 }
 
 /// Everyone a message's mentions reach (`chorus_core::mentions`): `@front` is who was here when
@@ -239,8 +248,25 @@ fn mentioned(
     author: &str,
     at: i64,
     channel: &str,
-) -> Vec<chorus_core::mentions::Mentioned> {
+) -> anyhow::Result<Vec<chorus_core::mentions::Mentioned>> {
     chorus_core::mentions::resolve(p.get("entities").unwrap_or(&Value::Null), author, at, &Directory { conn, channel })
+        .map_err(anyhow::Error::msg)
+}
+
+/// The legacy fast path's recorded `chat_alerts` pool for a channel's front at `at` (before
+/// lineage): a configured account's `fronts::purpose_members`, else the open `front_interval` rows
+/// at `front`/`cocon`. Public only so the fast-path equivalence test can compare it with stage 3's
+/// pool; production uses it through [`fronting`].
+#[doc(hidden)]
+pub fn legacy_chat_alerts_raw(conn: &Connection, account: &str, channel: &str, at: i64) -> anyhow::Result<Vec<String>> {
+    if let Some(members) = crate::fronts::purpose_members(conn, account, channel, "chat_alerts", at)? {
+        return Ok(members);
+    }
+    let mut st = conn.prepare_cached(
+        "SELECT subject_id FROM front_interval WHERE account_id = ?1 AND subject_type = 'member'
+         AND end_at IS NULL AND level IN ('front', 'cocon')",
+    )?;
+    Ok(st.query_map([account], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?)
 }
 
 /// Who a `fronting` chat rule counts at `at`: a configured account's `chat_alerts` pool for the
@@ -248,34 +274,26 @@ fn mentioned(
 /// compatibility note keeps the unconfigured fallback on the open rows), read through lineage
 /// (`Current` at `at`, IDENTITY §4.4).
 fn fronting(conn: &Connection, account: &str, channel: &str, at: i64) -> anyhow::Result<Vec<String>> {
-    // off the legacy fast path: stage 3's `chat_alerts` pool, already current (R2a2)
-    if let crate::access::identity::PurposePool::Current(pool) =
-        crate::access::identity::present_pool(conn, account, channel, "chat_alerts", at)?
-    {
-        return Ok(pool.into_iter().map(|e| e.member).collect());
+    match crate::access::identity::present_pool(conn, account, channel, "chat_alerts", at)? {
+        // off the legacy fast path: stage 3's `chat_alerts` pool, already current (R2a2)
+        crate::access::identity::PurposePool::Current(pool) => Ok(pool.into_iter().map(|e| e.member).collect()),
+        crate::access::identity::PurposePool::Legacy => {
+            let raw = legacy_chat_alerts_raw(conn, account, channel, at)?;
+            crate::access::identity::resolve_current(conn, account, &raw, at)
+        }
     }
-    let raw = if let Some(members) = crate::fronts::purpose_members(conn, account, channel, "chat_alerts", at)? {
-        members
-    } else {
-        let mut st = conn.prepare_cached(
-            "SELECT subject_id FROM front_interval WHERE account_id = ?1 AND subject_type = 'member'
-             AND end_at IS NULL AND level IN ('front', 'cocon')",
-        )?;
-        st.query_map([account], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?
-    };
-    crate::access::identity::resolve_current(conn, account, &raw, at)
 }
 
 /// The members a mention of `member` reaches in its account (`m.account`): a recorded id read through
-/// lineage once; an `@front` member off the legacy fast path is already current
-/// ([`Directory::fronting_at`]) and is taken as is, so a swap is not mapped back (I3f r2, R2a2).
+/// lineage once; an `@front` member is already current ([`Directory::fronting_at`], resolved there
+/// exactly once) and is taken as is, so a swap is not mapped back (I3f r2, R2a2).
 fn mention_heirs(
     conn: &Connection,
     m: &chorus_core::mentions::Mentioned,
     member: &String,
     at: i64,
 ) -> anyhow::Result<Vec<String>> {
-    if m.via == "front" && !crate::access::identity::uses_legacy_fast_path(conn, &m.account, at)? {
+    if m.via == "front" {
         return Ok(vec![member.clone()]);
     }
     crate::access::identity::resolve_current(conn, &m.account, std::slice::from_ref(member), at)
@@ -317,7 +335,7 @@ fn own_kind(
     let mut kind = None;
     // its own members the message mentions: by name, through a group, or as `@front` (who was
     // fronting when it was written), each read through lineage (`Current`) under that member's rule
-    'mentions: for m in mentioned(conn, p, account, at, channel_id) {
+    'mentions: for m in mentioned(conn, p, account, at, channel_id)? {
         if m.account == account
             && let Some(member) = &m.member
         {
@@ -423,7 +441,7 @@ fn on_op_scoped(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
     // a mention of one of their members, a group of theirs, their `@front` or the account
     // itself; only accounts that may view the channel (`others`) are asked. An `ended` member
     // stops pinging (§4.4).
-    for m in mentioned(conn, p, author, o.time(), channel_id) {
+    for m in mentioned(conn, p, author, o.time(), channel_id)? {
         if others.contains(&m.account) {
             if let Some(member) = &m.member
                 && mention_heirs(conn, &m, member, o.time())?.is_empty()
@@ -1441,4 +1459,20 @@ fn process_due_scoped(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::O
         pushes.extend(push::prepare_except(conn, &recipient, &p, skip.as_deref())?);
     }
     Ok(pushes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R2a2 review L2: a pool error on an `@front` mention reaches the caller instead of being
+    /// swallowed into a recorded pool that a later fast-path answer could mistake for current.
+    #[test]
+    fn a_front_mention_pool_error_propagates() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute_batch("DROP TABLE pref;").unwrap();
+        let p = json!({"entities": [{"type": "mention", "target_type": "front", "offset": 0, "length": 1}]});
+        assert!(mentioned(&conn, &p, "a", 0, "c").is_err(), "the pool error must propagate");
+    }
 }

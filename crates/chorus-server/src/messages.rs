@@ -287,6 +287,76 @@ fn member_id(conn: &Connection, account: &str, who: &str) -> Result<String, Data
     }
 }
 
+/// Stage 3's authorship pool (off the legacy fast path, R2a2) as default-speaker fronters: a
+/// configured front orders by its own pool, an unconfigured account speaks from its `front` level
+/// only, as its legacy table read does. Public only so the fast-path equivalence test can compare
+/// it with the legacy pool; production uses it through [`default_authors`].
+#[doc(hidden)]
+pub fn authorship_fronters(
+    pool: &[chorus_core::identity::expand::Entry],
+    configured: bool,
+) -> Vec<chorus_core::speaker::Fronter> {
+    use chorus_core::speaker::Fronter;
+    pool.iter()
+        .filter(|e| configured || e.layers.iter().any(|l| l == "front"))
+        .map(|e| Fronter {
+            member_id: e.member.clone(),
+            is_primary: e.primary,
+            level: if e.layers.iter().any(|l| l == "front") {
+                "front".into()
+            } else {
+                e.layers.first().cloned().unwrap_or_default()
+            },
+        })
+        .collect()
+}
+
+/// The legacy fast path's authorship pool (before lineage) and whether the account is configured:
+/// a configured account's channel front's owned `authorship` entries, else the open
+/// `front_interval` rows at `front`. Public only so the fast-path equivalence test can compare it
+/// with stage 3's pool; production uses it through [`default_authors`].
+#[doc(hidden)]
+pub fn legacy_authorship_fronters(
+    conn: &Connection,
+    account: &str,
+    channel: &str,
+) -> Result<(Vec<chorus_core::speaker::Fronter>, bool), DataError> {
+    let current = crate::fronts::current(conn, account)?;
+    let configured = current.is_some();
+    Ok((legacy_authorship_fronters_with(conn, account, channel, current.as_ref())?, configured))
+}
+
+fn legacy_authorship_fronters_with(
+    conn: &Connection,
+    account: &str,
+    channel: &str,
+    current: Option<&chorus_core::front_projection::Current>,
+) -> Result<Vec<chorus_core::speaker::Fronter>, DataError> {
+    use chorus_core::speaker::Fronter;
+    if let Some(current) = current {
+        let front = crate::fronts::channel_front(conn, account, channel)?;
+        let pool = match current.resolved.get(&front).filter(|f| !f.deleted) {
+            Some(f) => crate::fronts::owned_presence(conn, account, &f.authorship)?,
+            None => Vec::new(),
+        };
+        Ok(pool
+            .iter()
+            .filter(|p| p.subject_type == SubjectType::Member)
+            .map(|p| Fronter { member_id: p.subject_id.clone(), is_primary: p.is_primary, level: p.layer_id.clone() })
+            .collect())
+    } else {
+        Ok(conn
+            .prepare_cached(
+                "SELECT subject_id, is_primary FROM front_interval WHERE account_id=?1 AND subject_type='member'
+                   AND end_at IS NULL AND level='front' ORDER BY is_primary DESC, position",
+            )?
+            .query_map([account], |r| {
+                Ok(Fronter { member_id: r.get(0)?, is_primary: r.get(1)?, level: "front".into() })
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+}
+
 /// Who speaks by default (D-074, D-103, API.md): the channel's speaker setting through core's one
 /// rule (`access::identity::default_speaker`, lineage read at `now`): a person account's own
 /// member; else the sticky member (the first chosen one in `members` mode), `latch`'s latest
@@ -296,62 +366,30 @@ fn member_id(conn: &Connection, account: &str, who: &str) -> Result<String, Data
 /// speaks as that member.
 fn default_authors(conn: &Connection, account: &str, channel: &str, now: i64) -> Result<Vec<String>, DataError> {
     use crate::access::identity::PurposePool;
-    use chorus_core::speaker::{Fronter, SpeakerContext};
+    use chorus_core::speaker::SpeakerContext;
     let current = crate::fronts::current(conn, account)?;
     let configured = current.is_some();
     let mut c = SpeakerContext::default();
     let mut pool_kind = chorus_core::speaker::FrontPool::Recorded;
-    if let PurposePool::Current(pool) =
-        crate::access::identity::present_pool(conn, account, channel, "authorship", now)?
-    {
-        // off the legacy fast path: stage 3's authorship pool, current ids (R2a2); a configured
-        // front orders by its own pool, an unconfigured account speaks from its `front` level
-        // only, as its legacy table read does
-        let fronters: Vec<Fronter> = pool
-            .iter()
-            .filter(|e| configured || e.layers.iter().any(|l| l == "front"))
-            .map(|e| Fronter {
-                member_id: e.member.clone(),
-                is_primary: e.primary,
-                level: if e.layers.iter().any(|l| l == "front") {
-                    "front".into()
-                } else {
-                    e.layers.first().cloned().unwrap_or_default()
-                },
-            })
-            .collect();
-        if configured {
-            c.eligible_fronting = Some(fronters);
-        } else {
-            c.fronting = fronters;
+    match crate::access::identity::present_pool(conn, account, channel, "authorship", now)? {
+        PurposePool::Current(pool) => {
+            // off the legacy fast path: stage 3's authorship pool, current ids (R2a2)
+            let fronters = authorship_fronters(&pool, configured);
+            if configured {
+                c.eligible_fronting = Some(fronters);
+            } else {
+                c.fronting = fronters;
+            }
+            pool_kind = chorus_core::speaker::FrontPool::Current;
         }
-        pool_kind = chorus_core::speaker::FrontPool::Current;
-    } else if let Some(current) = current {
-        let front = crate::fronts::channel_front(conn, account, channel)?;
-        let pool = match current.resolved.get(&front).filter(|f| !f.deleted) {
-            Some(f) => crate::fronts::owned_presence(conn, account, &f.authorship)?,
-            None => Vec::new(),
-        };
-        c.eligible_fronting = Some(
-            pool.iter()
-                .filter(|p| p.subject_type == SubjectType::Member)
-                .map(|p| Fronter {
-                    member_id: p.subject_id.clone(),
-                    is_primary: p.is_primary,
-                    level: p.layer_id.clone(),
-                })
-                .collect(),
-        );
-    } else {
-        c.fronting = conn
-            .prepare_cached(
-                "SELECT subject_id, is_primary FROM front_interval WHERE account_id=?1 AND subject_type='member'
-                   AND end_at IS NULL AND level='front' ORDER BY is_primary DESC, position",
-            )?
-            .query_map([account], |r| {
-                Ok(Fronter { member_id: r.get(0)?, is_primary: r.get(1)?, level: "front".into() })
-            })?
-            .collect::<Result<_, _>>()?;
+        PurposePool::Legacy => {
+            let fronters = legacy_authorship_fronters_with(conn, account, channel, current.as_ref())?;
+            if configured {
+                c.eligible_fronting = Some(fronters);
+            } else {
+                c.fronting = fronters;
+            }
+        }
     }
     c.members = conn
         .prepare_cached("SELECT id FROM member WHERE account_id=?1 AND deleted_at IS NULL ORDER BY id")?
