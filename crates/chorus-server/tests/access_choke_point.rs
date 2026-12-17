@@ -923,6 +923,26 @@ const RULES: &[Rule] = &[
                 func: "poll_nudge_payload",
                 reason: "reference evaluator: nudged members read through lineage",
             },
+            FnAllow {
+                file: "crates/chorus-server/src/access/identity.rs",
+                func: "lineage_unscoped",
+                reason: "the one server lineage loader: `remap::has_any` probe and `remap::load`",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/access/identity.rs",
+                func: "resolve_current",
+                reason: "the one server current-id resolution choke point",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/access/identity.rs",
+                func: "member_notify_rule",
+                reason: "`notify_member:<id>` fallback through lineage ancestors",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/access/identity.rs",
+                func: "load_config",
+                reason: "the Config loader reads the account's lineage through `remap::load`",
+            },
         ],
         patterns: &[
             MatchKind::CodePath("remap::load"),
@@ -933,10 +953,6 @@ const RULES: &[Rule] = &[
             },
         ],
         allow: &[
-            AllowEntry {
-                file: "crates/chorus-server/src/access/identity.rs",
-                reason: "the server's one identity/lineage choke point (I3f)",
-            },
             AllowEntry { file: "crates/chorus-core/src/identity/access.rs", reason: "core stage 4 lineage resolution" },
             AllowEntry { file: "crates/chorus-core/src/identity/expand.rs", reason: "core stage 3 lineage resolution" },
             AllowEntry { file: "crates/chorus-core/src/identity/remap.rs", reason: "core remap preview" },
@@ -1062,6 +1078,21 @@ const RULES: &[Rule] = &[
                 reason: "the loader's relation ends",
             },
             FnAllow {
+                file: "crates/chorus-server/src/access/identity.rs",
+                func: "lineage_unscoped",
+                reason: "the one server remap probe (`remap::has_any`), never a fast-path answer",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/access/identity.rs",
+                func: "exclusion_on_chain",
+                reason: "the one chain exclusion predicate definition",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/access/identity.rs",
+                func: "policy_on",
+                reason: "the sole caller of `exclusion_on_chain` (the exact 4b/4c fan-out shortcut)",
+            },
+            FnAllow {
                 file: "crates/chorus-server/src/profiles.rs",
                 func: "listed_relationships",
                 reason: "the profile card's v1 listing (display), isolated until R2f2b",
@@ -1075,6 +1106,8 @@ const RULES: &[Rule] = &[
         patterns: &[
             MatchKind::CodeWord("legacy_fast_path"),
             MatchKind::CodeWord("access_pool_is_legacy"),
+            MatchKind::CodePath("remap::has_any"),
+            MatchKind::CodeWord("exclusion_on_chain"),
             MatchKind::CodeWord("has_remaps"),
             MatchKind::CodeWord("no_contains"),
             MatchKind::CodeWord("beyond_listing"),
@@ -1655,6 +1688,16 @@ fn shortcut() -> &'static str { \"SELECT mode FROM remap_entry\" }",
             "crates/chorus-server/src/activity.rs",
             "fn rogue_fast(c: &Config, f: &Fronts) -> bool { chorus_core::identity::legacy_fast_path(c, f) }",
         ),
+        // R2a2 review L5: a second shortcut inside the choke-point module, outside the named
+        // functions (`ChatReader`) asking the remap probe or the chain exclusion directly
+        (
+            "crates/chorus-server/src/access/identity.rs",
+            "impl ChatReader {
+                fn rogue_shortcut(&self, c: &C, a: &str) -> bool {
+                    crate::remap::has_any(c, a).unwrap_or(false) || exclusion_on_chain(c, a, &[], &mut None).unwrap_or(true)
+                }
+            }",
+        ),
         // Non-access / comment / test module mentions must NEVER falsely fail
         (
             "crates/chorus-server/src/innocent_clean.rs",
@@ -1716,6 +1759,7 @@ fn shortcut() -> &'static str { \"SELECT mode FROM remap_entry\" }",
         "no ad-hoc remap or relation shortcut (R2a2, D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/access/read.rs` (fn `has_remaps`)",
         "no ad-hoc remap or relation shortcut (R2a2, D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/perms.rs` (fn `no_contains`)",
         "no ad-hoc remap or relation shortcut (R2a2, D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/activity.rs` (fn `rogue_fast`)",
+        "no ad-hoc remap or relation shortcut (R2a2, D-443)] pattern leaked outside allow-list in `crates/chorus-server/src/access/identity.rs` (fn `rogue_shortcut`)",
     ] {
         assert!(
             violations.iter().any(|v| v.contains(expected_file)),
