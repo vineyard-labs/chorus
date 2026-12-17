@@ -327,6 +327,15 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
 {"t":"error","code":"unauthenticated"|"too_many_connections"|"rate_limited"|…,"message":"…"}
 ```
 
+**Capability acknowledgement (D-536; IDENTITY §11.1).** A writable `welcome` alone does not say
+which capabilities the server supports; it only says the account may write. Clients enable a gated
+writer only from the server's explicit welcome acknowledgement of the exact capability names (the
+sorted names the release enables; absent on an older server means the empty set, `enabledCaps = []`).
+They must not infer support from `read_only` being absent, or fall back to the release's enabled
+set. `chorus_core::api::needs_for_ops(prefix, ops, enabledCaps)` filters by that acknowledged set
+(`[]` answers `[]`). The acknowledgement on the wire lands with the first `ident4` writer slice;
+R2r adds only the core helper and this contract.
+
 Socket limits (OPS.md §9): an account's 21st open socket closes its oldest
 (`too_many_connections`); a socket sending more than 200 frames at once or 50 a second sustained
 is closed (`rate_limited`). Both are configurable. The client simply reconnects with its usual

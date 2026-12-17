@@ -1,8 +1,10 @@
-"""Command-line tests for verify.py's changed-stage selection."""
+"""Command-line tests for verify.py's changed-stage selection and bundle budgets."""
 
 import contextlib
 import io
+import os
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -48,6 +50,37 @@ class PerfArgsTests(unittest.TestCase):
         # resolve_500_members and the front benches are #[ignore]d; the perf pass must still run them
         self.assertIn('--include-ignored', verify.perf_args('resolve_500_members'))
         self.assertEqual(verify.perf_args('x')[-1], 'x')
+
+
+class WasmBudgetTests(unittest.TestCase):
+    def make_dist(self, root, wasm_bytes):
+        os.makedirs(os.path.join(root, 'assets'))
+        with open(os.path.join(root, 'index.html'), 'w', encoding='utf-8') as f:
+            f.write('<script type="module" src="/assets/app.js"></script>')
+        with open(os.path.join(root, 'assets', 'app.js'), 'w', encoding='utf-8') as f:
+            f.write('console.log("ok");')
+        with open(os.path.join(root, 'assets', 'chorus_wasm_bg.wasm'), 'wb') as f:
+            f.write(wasm_bytes)
+        with open(os.path.join(root, 'sw.js'), 'w', encoding='utf-8') as f:
+            f.write('const ASSETS = ["/", "/assets/app.js"];\n')
+
+    def test_wasm_size_under_560kb_gz(self):
+        # D-524: the shipped wasm budget is 560 KB gzip-9 (exact bytes: 560 * 1024).
+        self.assertEqual(verify.WASM_BUDGET_KB, 560)
+        with tempfile.TemporaryDirectory() as root:
+            # Incompressible bytes over the ceiling fail; zero bytes compress well under it.
+            dist = os.path.join(root, 'over')
+            self.make_dist(dist, os.urandom(verify.WASM_BUDGET_KB * 1024))
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                verify.bundle_budgets(dist)
+            dist = os.path.join(root, 'under')
+            self.make_dist(dist, b'\0' * (verify.WASM_BUDGET_KB * 1024))
+            with contextlib.redirect_stdout(io.StringIO()):
+                verify.bundle_budgets(dist)
 
 
 if __name__ == '__main__':

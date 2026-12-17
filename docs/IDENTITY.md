@@ -2790,6 +2790,49 @@ and must get the same answers.
 | `view/` | I7 | rules, sealed view.active, three values, `on_unknown`, live and locked, explicit device-zone inputs, sentences, built-in rule equal to ui_chat_visible.json |
 | `worked/` | each | `r01.json` (§7.9) and `r02.json`–`r06.json` (§12) |
 
+**Device resolver bridge (R2r).** `chorus-wasm` and `chorus-ffi` export one JSON-in / JSON-out
+entry point each, both one-line wrappers over `chorus_core::api` (no logic in the bindings):
+
+- `identityResolve(cfg, moment)` (`api::identity_resolve(cfg_json, moment_json)`). `cfg` carries
+  **exactly one** of `{config}` (a full `identity::Config`, as fixtures use) or
+  `{projection, account}` (a device `model::Projection` and a non-empty account id, read through
+  `identity::device_config`); neither, both or a projection without an account is an error. `moment`
+  carries `at` (ms, default 0), `presence` (the folded `front_system::System`; missing = empty
+  `{layers:{}, fronts:{}}`, and a `front_projection::Current` or other invalid shape is an error),
+  `reader` (string or null; devices only), `chats` (`identity::access::Chats`, default empty) and an
+  optional `query` object: `channel`, `member`, `speakers` and `listed`. A missing `query` or key
+  leaves those DTO results null; `listed: null` is `"any"`, `[]` is `{"only":[]}`, and an array is
+  `{"only":[...]}`. Empty or unknown member ids never grant: `maySpeak` is `false` and
+  `profilePosts` is `[]`; missing `channel`/`member` yields null rather than a decision. A chat's
+  malformed `listed` fails closed. The answer has exactly the 13 keys `{counted, chatAccess,
+  maySpeak, side, profilePosts, audience, listed, shown, hiddenLists, hiddenFronts, dualGroups,
+  closedCycles, nextExpiryMs}`, with `counted` unchanged from §1.3's `Counted` JSON.
+  `listed` is the ordered direct `Counted.edges[listed]` array, each a serialized `Edge` including
+  `relation` and `reltype` (empty when absent; no transitive closure or external `others`).
+  `dualGroups` is the Dual groups from the same `display_rules` pass as `hiddenLists`/`hiddenFronts`
+  (it is skipped from `Counted`'s own JSON). `closedCycles` is `Settle::closed` (or
+  `expand::closed_cycles` on an unsettled value). `nextExpiryMs` is
+  `identity::timed_bounds(&cfg, at).1`: an integer strictly greater than `at`, or null when it is
+  `i64::MAX` (no finite boundary; never the sentinel or infinity). This is own-account device
+  display/decision structure only (ids and reasons already in `Config`/`Counted`/`Chats`; no names,
+  notes, sealed values, server read or external `others`).
+- `relationTemplates(account)` (`api::relation_templates`): a JSON object keyed by the four D-540
+  starter template names `contains`, `dual`, `equivalent`, `overseer` (no `duality`), each the
+  existing `dualTemplate` shape `{id, patches: [v1, v2]}` built by `identity::template_patches`.
+  `dualTemplate` (`api::dual_template`) is unchanged, and `relationTemplates(account).dual`
+  deep-equals it.
+- `needsForOps(prefix, opsJson, enabledCaps)` (`api::needs_for_ops`, three JSON strings):
+  `prefix` and `opsJson` are arrays of `op::Op`, `enabledCaps` an array of exact capability names.
+  It chains `prefix` then `ops` into `sync::needs_for(..., enabledCaps)` with the same earlier
+  account prefix context the server gives it and returns a sorted array of names. `enabledCaps`
+  is the server's explicit welcome acknowledgement (§11.1, SYNC §6.5): `[]` on an older server with
+  no acknowledgement answers `[]` and never falls back to `ENABLED_CAPS_FOR_RELEASE`; malformed JSON
+  is an error. No `add_need` or numeric level comparison exists at the bridge.
+
+The web and Android wrappers expose the same shapes and semantics; the resolver cases in
+`fixtures/identity` run through all three runtimes (§11.5), with DTO-gap, template and
+`needsForOps` unit tests in Rust, web and Android.
+
 ---
 
 ## 12. Worked examples as fixtures

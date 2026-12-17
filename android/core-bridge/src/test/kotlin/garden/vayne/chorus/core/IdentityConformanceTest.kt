@@ -7,26 +7,37 @@ import org.json.JSONTokener
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.chorus_ffi.identityResolve
 import uniffi.chorus_ffi.lineageResolve
 import uniffi.chorus_ffi.lineageResolveMany
 import uniffi.chorus_ffi.remapPreview
 
 /**
  * IDENTITY §11.5: the identity call cases (fixtures/identity/<area>/<file>.json, every case with a
- * `call`) through generated Kotlin and the real host DLL, the same vectors chorus-core's
- * tests/identity.rs and the web's identity.test.ts run. Resolver cases (no `call`) are Rust-only
- * until the bridge exports the whole resolver.
+ * `call`) and resolver cases (no `call`) through generated Kotlin and the real host DLL, the same
+ * vectors chorus-core's tests/identity.rs and the web's identity.test.ts run. Resolver cases now
+ * run through `identityResolve` too, with the same fixture-to-wire mapping as Rust conformance.
  */
 class IdentityConformanceTest {
     private val root = File(requireNotNull(System.getProperty("chorus.fixtures")), "identity")
+    private val dtoKeys = listOf(
+        "counted", "chatAccess", "maySpeak", "side", "profilePosts", "audience", "listed", "shown",
+        "hiddenLists", "hiddenFronts", "dualGroups", "closedCycles", "nextExpiryMs",
+    )
+
+    private fun fixtureFiles(): List<File> = root.listFiles().orEmpty()
+        .filter { it.isDirectory && it.name !in setOf("held", "records") }
+        .sortedBy { it.name }
+        .flatMap { area ->
+            area.listFiles().orEmpty()
+                .filter { it.isFile && it.extension == "json" && it.name != "dual_groups.json" }
+                .sortedBy { it.name }
+        }
 
     @Test
     fun identityCallCasesMatchTheSharedContract() {
-        val files = root.listFiles().orEmpty().filter { it.isDirectory }.sortedBy { it.name }.flatMap { area ->
-            area.listFiles().orEmpty().filter { it.extension == "json" }.sortedBy { it.name }
-        }
         val calls = mutableMapOf<String, Int>()
-        for (file in files) {
+        for (file in fixtureFiles()) {
             val cases = JSONObject(file.readText()).getJSONArray("cases")
             for (i in 0 until cases.length()) {
                 val case = cases.getJSONObject(i)
@@ -55,6 +66,141 @@ class IdentityConformanceTest {
             assertTrue("No $call cases found under $root", (calls[call] ?: 0) > 0)
         }
     }
+
+    @Test
+    fun wasm_and_ffi_resolver_conformance() {
+        var cases = 0
+        var queries = 0
+        val seenFiles = mutableSetOf<String>()
+        for (file in fixtureFiles()) {
+            val data = JSONObject(file.readText())
+            val list = data.getJSONArray("cases")
+            for (i in 0 until list.length()) {
+                val case = list.getJSONObject(i)
+                if (case.has("call")) continue
+                cases += 1
+                seenFiles += file.name
+                queries += checkResolverCase(file, case)
+            }
+        }
+        assertTrue("No resolver cases found under $root", cases >= 116)
+        assertTrue("Expected the resolver query calls", queries >= 302)
+        assertTrue("contains fixtures missing", seenFiles.any { it in setOf("order.json", "transitive.json") })
+        assertTrue("effects/conditions.json missing", seenFiles.contains("conditions.json"))
+    }
+
+    private fun baseMoment(case: JSONObject): JSONObject {
+        val moment = JSONObject()
+        moment.put("at", case.optLong("at", 0))
+        moment.put(
+            "presence",
+            if (case.has("presence") && !case.isNull("presence")) case.get("presence")
+            else JSONObject().put("layers", JSONObject()).put("fronts", JSONObject()),
+        )
+        moment.put(
+            "reader",
+            if (case.has("reader") && !case.isNull("reader")) case.get("reader") else JSONObject.NULL,
+        )
+        moment.put(
+            "chats",
+            if (case.has("chats") && !case.isNull("chats")) case.get("chats") else JSONObject(),
+        )
+        return moment
+    }
+
+    private fun checkResolverCase(file: File, case: JSONObject): Int {
+        val cfg = JSONObject().put("config", case.get("config"))
+        val expect = case.getJSONObject("expect")
+        val counted = expect.getJSONObject("counted")
+        val label = "${file.parentFile?.name}/${file.name}: ${case.getString("name")}"
+        val dto = JSONTokener(identityResolve(cfg.toString(), baseMoment(case).toString())).nextValue() as JSONObject
+        val gotKeys = dto.keys().asSequence().toMutableList()
+        gotKeys.sort()
+        assertEquals("$label: DTO keys", dtoKeys.sorted(), gotKeys)
+        assertEquals("$label: counted", normalized(counted), normalized(dto.get("counted")))
+        assertEquals("$label: closedCycles", normalized(expect.opt("closed") ?: JSONArray()), normalized(dto.get("closedCycles")))
+        assertEquals(
+            "$label: shown",
+            normalized(orDefault(counted, "shown", JSONArray())),
+            normalized(dto.get("shown")),
+        )
+        assertEquals(
+            "$label: hiddenLists",
+            normalized(orDefault(counted, "hidden_lists", JSONArray())),
+            normalized(dto.get("hiddenLists")),
+        )
+        assertEquals(
+            "$label: hiddenFronts",
+            normalized(orDefault(counted, "hidden_fronts", JSONObject())),
+            normalized(dto.get("hiddenFronts")),
+        )
+        val edges = counted.optJSONObject("edges")
+        val listed = if (edges != null) orDefault(edges, "listed", JSONArray()) else JSONArray()
+        assertEquals("$label: listed", normalized(listed), normalized(dto.get("listed")))
+        assertTrue("$label: dualGroups is an array", dto.get("dualGroups") is JSONArray)
+        val expiry = dto.get("nextExpiryMs")
+        assertTrue("$label: nextExpiryMs is integer/null", expiry == JSONObject.NULL || expiry is Number)
+        for (key in listOf("chatAccess", "maySpeak", "side", "profilePosts", "audience")) {
+            assertEquals("$label: $key without query", null, normalized(dto.get(key)))
+        }
+        val list = expect.optJSONArray("queries") ?: JSONArray()
+        for (i in 0 until list.length()) {
+            val q = list.getJSONObject(i)
+            checkQuery(label, cfg, case, q)
+        }
+        return list.length()
+    }
+
+    private fun checkQuery(label: String, cfg: JSONObject, case: JSONObject, q: JSONObject) {
+        val moment = baseMoment(case)
+        val query = JSONObject()
+        val call = q.getString("call")
+        val outputKey: String
+        val nullKeys: List<String>
+        when (call) {
+            "chat" -> {
+                query.put("channel", q.opt("channel") ?: JSONObject.NULL)
+                if (q.has("reader") && !q.isNull("reader")) moment.put("reader", q.get("reader"))
+                outputKey = "chatAccess"
+                nullKeys = listOf("maySpeak", "side", "profilePosts", "audience")
+            }
+            "may_speak" -> {
+                query.put("channel", q.opt("channel") ?: JSONObject.NULL)
+                query.put("member", q.opt("member") ?: JSONObject.NULL)
+                // channel + member also request chatAccess and profilePosts; side/audience are absent.
+                outputKey = "maySpeak"
+                nullKeys = listOf("side", "audience")
+            }
+            "side" -> {
+                query.put("speakers", q.optJSONArray("speakers") ?: JSONArray())
+                outputKey = "side"
+                nullKeys = listOf("chatAccess", "maySpeak", "profilePosts", "audience")
+            }
+            "profile_posts" -> {
+                query.put("member", q.opt("member") ?: JSONObject.NULL)
+                outputKey = "profilePosts"
+                nullKeys = listOf("chatAccess", "maySpeak", "side", "audience")
+            }
+            "audience" -> {
+                query.put(
+                    "listed",
+                    if (q.has("listed") && !q.isNull("listed")) q.get("listed") else JSONObject.NULL,
+                )
+                outputKey = "audience"
+                nullKeys = listOf("chatAccess", "maySpeak", "side", "profilePosts")
+            }
+            else -> error("Unsupported identity query: $call")
+        }
+        moment.put("query", query)
+        val dto = JSONTokener(identityResolve(cfg.toString(), moment.toString())).nextValue() as JSONObject
+        assertEquals("$label: query $call", normalized(q.get("expect")), normalized(dto.get(outputKey)))
+        for (key in nullKeys) {
+            assertEquals("$label: query $call unrequested $key", null, normalized(dto.get(key)))
+        }
+    }
+
+    private fun orDefault(obj: JSONObject, key: String, fallback: Any): Any =
+        if (obj.has(key) && !obj.isNull(key)) obj.get(key) else fallback
 
     private fun normalized(value: Any?): Any? = when (value) {
         null, JSONObject.NULL -> null

@@ -971,3 +971,24 @@ impl CoreReplica {
         wrap(self.lock().import_pluralkit_records(&export_json, &scope, &device_now_json))
     }
 }
+
+// ---- R2r device resolver bindings (IDENTITY_STEP2 row R2r) ----
+
+/// The device resolver DTO (`chorus_core::api::identity_resolve`): `cfg` is `{config}` or
+/// `{projection, account}`, `moment` is `{at, presence, reader?, chats?, query?}`.
+#[uniffi::export]
+pub fn identity_resolve(cfg: String, moment: String) -> Result<String, CoreError> {
+    wrap(api::identity_resolve(&cfg, &moment))
+}
+
+/// All four D-540 starter templates keyed by lowercase name (`chorus_core::api::relation_templates`).
+#[uniffi::export]
+pub fn relation_templates(account_id: String) -> String {
+    api::relation_templates(&account_id)
+}
+
+/// Capability names for prefix + ops filtered to the server's explicit enabled caps (D-536).
+#[uniffi::export]
+pub fn needs_for_ops(prefix: String, ops_json: String, enabled_caps: String) -> Result<String, CoreError> {
+    wrap(api::needs_for_ops(&prefix, &ops_json, &enabled_caps))
+}

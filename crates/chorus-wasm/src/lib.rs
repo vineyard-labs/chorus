@@ -827,3 +827,24 @@ impl WebReplica {
         wrap(self.0.import_pluralkit_records(export_json, scope, device_now_json))
     }
 }
+
+// ---- R2r device resolver bindings (IDENTITY_STEP2 row R2r) ----
+
+/// The device resolver DTO (`chorus_core::api::identity_resolve`): `cfg` is `{config}` or
+/// `{projection, account}`, `moment` is `{at, presence, reader?, chats?, query?}`.
+#[wasm_bindgen(js_name = "identityResolve")]
+pub fn identity_resolve(cfg: &str, moment: &str) -> Result<String, JsError> {
+    wrap(api::identity_resolve(cfg, moment))
+}
+
+/// All four D-540 starter templates keyed by lowercase name (`chorus_core::api::relation_templates`).
+#[wasm_bindgen(js_name = "relationTemplates")]
+pub fn relation_templates(account_id: &str) -> String {
+    api::relation_templates(account_id)
+}
+
+/// Capability names for prefix + ops filtered to the server's explicit enabled caps (D-536).
+#[wasm_bindgen(js_name = "needsForOps")]
+pub fn needs_for_ops(prefix: &str, ops_json: &str, enabled_caps: &str) -> Result<String, JsError> {
+    wrap(api::needs_for_ops(prefix, ops_json, enabled_caps))
+}

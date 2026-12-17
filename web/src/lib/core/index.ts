@@ -84,6 +84,45 @@ export interface Heirs {
   why: { lineage: { remap: string; entry: string; from: string } }[];
 }
 
+/** R2r: one `identityResolve` input. Exactly one of `config` (fixture Config) or `projection` +
+ *  non-empty `account` (device projection, read through core's one loader). */
+export interface IdentityCfg { config?: Json; projection?: Json; account?: string }
+/** Optional stage-4 query inputs; an absent key is not asked and stays null in the DTO.
+ *  `listed: null` is an unrestricted audience, `[]` is restricted to nobody. */
+export interface IdentityQuery {
+  channel?: string | null;
+  member?: string | null;
+  speakers?: string[] | null;
+  listed?: string[] | null;
+}
+/** R2r moment: `presence` is a folded `front_system::System`, not a `front_projection::Current`. */
+export interface IdentityMoment {
+  at?: number;
+  presence?: Json;
+  reader?: string | null;
+  chats?: Json;
+  query?: IdentityQuery;
+}
+/** R2r device resolver DTO: all 13 keys always present; unrequested query results are null. */
+export interface IdentityResolution {
+  counted: Json;
+  chatAccess: Json;
+  maySpeak: boolean | null;
+  side: string[] | null;
+  profilePosts: string[] | null;
+  audience: 'any' | { only: string[] } | null;
+  listed: Json[];
+  shown: Json[];
+  hiddenLists: string[];
+  hiddenFronts: Record<string, string[]>;
+  dualGroups: { rows: string[]; members: string[] }[];
+  closedCycles: string[][];
+  nextExpiryMs: number | null;
+}
+export interface RelationTemplate { id: string; patches: Record<string, unknown>[] }
+/** R2r: the four D-540 starter templates keyed by lowercase name (no duality). */
+export type RelationTemplates = Record<'contains' | 'dual' | 'equivalent' | 'overseer', RelationTemplate>;
+
 let ready: Promise<void> | null = null;
 
 /** Load the wasm module once. In Node tests pass the bytes. */
@@ -133,6 +172,16 @@ export const core = {
   /** Which of our alternates rest in lists and on each front, and the groups they form (IDENTITY
    *  §5.4.1). Only `lib/duals.ts` asks (D-443). */
   identityShown: (projection: Json, accountId: string, at: number): Shown => JSON.parse(wasm.identityShown(JSON.stringify(projection), accountId, at)),
+  /** R2r: the device resolver DTO through core's one JSON entry point (IDENTITY_STEP2 row R2r). */
+  identityResolve: (cfg: IdentityCfg, moment: IdentityMoment): IdentityResolution =>
+    JSON.parse(wasm.identityResolve(JSON.stringify(cfg), JSON.stringify(moment))),
+  /** R2r: all four D-540 starter templates, keyed `contains`, `dual`, `equivalent`, `overseer`;
+   *  each value is the existing `dualTemplate` shape `{id, patches: [v1, v2]}`. */
+  relationTemplates: (accountId: string): RelationTemplates => JSON.parse(wasm.relationTemplates(accountId)),
+  /** R2r: capability names needed by prefix + ops, filtered to the exact names the server's
+   *  welcome acknowledged (`[]` on an older server enables nothing; D-536). */
+  needsForOps: (prefix: Json[], ops: Json[], enabledCaps: string[]): string[] =>
+    JSON.parse(wasm.needsForOps(JSON.stringify(prefix), JSON.stringify(ops), JSON.stringify(enabledCaps))),
   feedParse: (q: string): Json => JSON.parse(wasm.feedParse(q)),
   /** Who the speaker chip shows before anyone picks, resolved through lineage (SPEC §5.2, D-074). */
   defaultSpeakerForFrontWithLineage: (

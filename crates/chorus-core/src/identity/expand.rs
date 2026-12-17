@@ -191,6 +191,11 @@ pub struct Counted {
     /// Relation ids losing an `exclusive` tie (§5.3 step 2), in visit order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclusive_set_aside: Vec<String>,
+    /// Dual display groups from the same `display_rules` pass as `hidden_lists`/`hidden_fronts`
+    /// (R2r `identityResolve`). Presentation only and skipped from serialization so `Counted`'s
+    /// fixture/JSON shape stays byte-identical.
+    #[serde(skip)]
+    pub dual_groups: Vec<DualGroup>,
 }
 
 /// Stage 3 (§1.3). I1 never iterates, so the result is always `Settled` with 0 rounds; a
@@ -308,6 +313,7 @@ fn counted_from(cfg: &Config, fronts: &Fronts, at: i64, derived: Derived) -> Set
     let active: Vec<_> =
         fronts.fronts.iter().filter(|(_, f)| !f.deleted).map(|(id, f)| (id.as_str(), f.effective.as_slice())).collect();
     let hidden = display_apply(cfg, &active, at, &rules);
+    let dual_groups = dual_groups_of(rules);
     let Graph { effects: edges, present: present_edges, inseparable, closed } = graph;
     let body = cfg.account_id.as_str();
     let front = fronts.fronts.get(body).filter(|f| !f.deleted);
@@ -369,6 +375,7 @@ fn counted_from(cfg: &Config, fronts: &Fronts, at: i64, derived: Derived) -> Set
             hidden_fronts: hidden.hidden_fronts,
             hidden_lists: hidden.hidden_lists,
             exclusive_set_aside,
+            dual_groups,
         },
         rounds: 0,
         closed,
@@ -825,8 +832,14 @@ type Resolved<'a> = [(&'a str, &'a [Presence])];
 pub(super) fn shown(cfg: &Config, fronts: &Resolved, at: i64, conditions: &[bool]) -> Hidden {
     let rules = display_rules(cfg, at, &eligible::<false>(cfg, at, conditions).0);
     let mut hidden = display_apply(cfg, fronts, at, &rules);
-    hidden.groups = rules.into_iter().filter(|r| r.dual).map(|r| r.group).collect();
+    hidden.groups = dual_groups_of(rules);
     hidden
+}
+
+/// The Dual groups of `display_rules` in priority order, the one reading shared by
+/// `counted_from` (R2r `dualGroups`) and [`shown`] (`Hidden.groups`).
+fn dual_groups_of(rules: Vec<DisplayRule>) -> Vec<DualGroup> {
+    rules.into_iter().filter(|r| r.dual).map(|r| r.group).collect()
 }
 
 /// One effective entry, retaining the id the front card actually displays.

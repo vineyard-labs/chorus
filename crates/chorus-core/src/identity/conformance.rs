@@ -217,6 +217,156 @@ fn run(case: &Case) -> Result<(), String> {
     Ok(())
 }
 
+/// R2r: the same resolver cases through the JSON bridge every device wraps
+/// (`chorus_core::api::identity_resolve`). The wire input is the fixture's `config` or device
+/// projection plus the moment (`at`, `presence`, `reader`, `chats`, optional `query`); every DTO
+/// key is present, unrequested query results are null, and the convenience fields equal the
+/// expectation's own pieces. The web (`identity.test.ts`) and Android (`IdentityConformanceTest`)
+/// runners mirror this mapping.
+#[test]
+fn wasm_and_ffi_resolver_conformance() {
+    const KEYS: [&str; 13] = [
+        "counted",
+        "chatAccess",
+        "maySpeak",
+        "side",
+        "profilePosts",
+        "audience",
+        "listed",
+        "shown",
+        "hiddenLists",
+        "hiddenFronts",
+        "dualGroups",
+        "closedCycles",
+        "nextExpiryMs",
+    ];
+    let mut paths = Vec::new();
+    collect(&root(), &mut paths);
+    paths.sort();
+    let mut failures = Vec::new();
+    let mut count = 0usize;
+    for path in &paths {
+        let text = std::fs::read_to_string(path).expect("read");
+        let file: File = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        for raw in &file.cases {
+            if raw.get("call").is_some() {
+                continue;
+            }
+            let case: Case = serde_json::from_value(raw.clone()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            count += 1;
+            if let Err(why) = run_resolver_wire(&case, raw, &KEYS) {
+                failures.push(format!("{}: {}\n  pins: {}\n{why}", path.display(), case.name, case.why));
+            }
+        }
+    }
+    assert!(count > 0, "no resolver cases found");
+    assert!(failures.is_empty(), "{} resolver wire case(s) failed:\n\n{}", failures.len(), failures.join("\n\n"));
+}
+
+fn run_resolver_wire(case: &Case, raw: &Value, keys: &[&str; 13]) -> Result<(), String> {
+    // Keep the fixture's own JSON for config/presence/chats: a malformed `listed` (`null`) has no
+    // JSON form once deserialized into `Chats`, and the bridge must fail closed on the same input.
+    let cfg = json!({"config": raw.get("config").cloned().ok_or("resolver case has no config")?});
+    let base = json!({
+        "at": raw.get("at").cloned().unwrap_or_else(|| json!(0)),
+        "presence": raw.get("presence").cloned().unwrap_or_else(|| json!({"layers": {}, "fronts": {}})),
+        "reader": raw.get("reader").cloned().unwrap_or(Value::Null),
+        "chats": raw.get("chats").cloned().unwrap_or_else(|| json!({})),
+    });
+    let ask = |moment: &Value| -> Result<Value, String> {
+        let out = crate::api::identity_resolve(&cfg.to_string(), &moment.to_string())?;
+        serde_json::from_str(&out).map_err(|e| format!("bad identityResolve JSON: {e}"))
+    };
+    let dto = ask(&base)?;
+    let obj = dto.as_object().ok_or("identityResolve answer is not an object")?;
+    let mut got_keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    got_keys.sort_unstable();
+    let mut want_keys: Vec<&str> = keys.to_vec();
+    want_keys.sort_unstable();
+    if got_keys != want_keys {
+        return Err(format!("DTO keys: expected {want_keys:?}\n got {got_keys:?}"));
+    }
+    let counted = &case.expect.counted;
+    if dto["counted"] != *counted {
+        return Err(format!("counted: expected\n{}\n got\n{}", pretty(counted), pretty(&dto["counted"])));
+    }
+    let expect_eq = |name: &str, got: &Value, want: Value| -> Result<(), String> {
+        if *got != want {
+            return Err(format!("{name}: expected\n{}\n got\n{}", pretty(&want), pretty(got)));
+        }
+        Ok(())
+    };
+    expect_eq("closedCycles", &dto["closedCycles"], json!(case.expect.closed))?;
+    expect_eq("shown", &dto["shown"], counted.get("shown").cloned().unwrap_or_else(|| json!([])))?;
+    expect_eq("hiddenLists", &dto["hiddenLists"], counted.get("hidden_lists").cloned().unwrap_or_else(|| json!([])))?;
+    expect_eq(
+        "hiddenFronts",
+        &dto["hiddenFronts"],
+        counted.get("hidden_fronts").cloned().unwrap_or_else(|| json!({})),
+    )?;
+    let listed = counted.get("edges").and_then(|e| e.get("listed")).cloned().unwrap_or_else(|| json!([]));
+    expect_eq("listed", &dto["listed"], listed)?;
+    if !dto["dualGroups"].is_array() {
+        return Err(format!("dualGroups is not an array: {}", pretty(&dto["dualGroups"])));
+    }
+    if !(dto["nextExpiryMs"].is_null() || dto["nextExpiryMs"].is_i64()) {
+        return Err(format!("nextExpiryMs is not integer/null: {}", pretty(&dto["nextExpiryMs"])));
+    }
+    let query_keys = ["chatAccess", "maySpeak", "side", "profilePosts", "audience"];
+    for key in query_keys {
+        expect_eq(&format!("{key} without query"), &dto[key], Value::Null)?;
+    }
+    for query in &case.expect.queries {
+        let mut moment = base.as_object().expect("moment object").clone();
+        let mut q = serde_json::Map::new();
+        moment.remove("query");
+        let (output_key, null_keys): (&str, &[&str]) = match query.call.as_str() {
+            "chat" => {
+                q.insert("channel".into(), json!(query.channel));
+                if query.reader.is_some() {
+                    moment.insert("reader".into(), json!(query.reader));
+                }
+                ("chatAccess", &["maySpeak", "side", "profilePosts", "audience"])
+            }
+            "may_speak" => {
+                q.insert("channel".into(), json!(query.channel));
+                q.insert("member".into(), json!(query.member));
+                // channel + member also request chatAccess and profilePosts; side/audience are absent.
+                ("maySpeak", &["side", "audience"])
+            }
+            "side" => {
+                q.insert("speakers".into(), json!(query.speakers));
+                ("side", &["chatAccess", "maySpeak", "profilePosts", "audience"])
+            }
+            "profile_posts" => {
+                q.insert("member".into(), json!(query.member));
+                ("profilePosts", &["chatAccess", "maySpeak", "side", "audience"])
+            }
+            "audience" => {
+                q.insert("listed".into(), json!(query.listed));
+                ("audience", &["chatAccess", "maySpeak", "side", "profilePosts"])
+            }
+            other => return Err(format!("unknown query call {other:?}")),
+        };
+        moment.insert("query".into(), Value::Object(q));
+        let got = ask(&Value::Object(moment))?;
+        if got[output_key] != query.expect {
+            return Err(format!(
+                "query {}: expected\n{}\n got\n{}",
+                query.call,
+                pretty(&query.expect),
+                pretty(&got[output_key])
+            ));
+        }
+        for key in null_keys {
+            if got[*key] != Value::Null {
+                return Err(format!("query {}: unrequested {key} is {}", query.call, pretty(&got[*key])));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),

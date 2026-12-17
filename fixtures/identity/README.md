@@ -5,11 +5,15 @@ area, each a `description` and a list of `cases`. They are written by hand from 
 rules — not blessed from the resolver — so a case that disagrees with the code is a bug in one of
 them, and the diff says which.
 
-They name no Rust type, so the wasm (web vitest) and UniFFI (Android JVM) conformance runs can
-carry the same files once those bridges export the resolver. `chorus-core/tests/identity.rs` runs
-every case; the bridges export lineage and the remap preview so far, and their runners
-(`web/src/lib/core/identity.test.ts`, `android/core-bridge/.../IdentityConformanceTest.kt`) run the
-call cases below.
+They name no Rust type, so the wasm (web vitest) and UniFFI (Android JVM) conformance runs carry the
+same files through the real bridges. `identity::conformance` and `chorus-core/tests/identity.rs` run
+every case; the bridges export the whole resolver as `identityResolve` plus lineage, the remap
+preview and the templates, and their runners (`web/src/lib/core/identity.test.ts`,
+`android/core-bridge/.../IdentityConformanceTest.kt`) run both the call cases below and every
+resolver case (including `contains/*.json`, `access/*.json`, `relations/*.json` except the
+projection-only `relations/dual_groups.json`, and `effects/conditions.json`) through
+`identityResolve`. The resolver runner compares all 13 DTO keys and maps each fixture `queries`
+entry onto the optional `moment.query` fields, with unrequested query results null.
 
 | File | Pins |
 | --- | --- |

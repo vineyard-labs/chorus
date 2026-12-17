@@ -5,6 +5,35 @@ area; add new findings to the right section (one or two lines, date + agent if u
 conclusion here and the investigation in the commit. The pre-2026-11-05 notes, with the full
 perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 
+## Identity resolver bridge (R2r, 2026-12-18)
+
+- `identityResolve(cfg, moment)` in wasm/UniFFI is one shared `chorus_core::api::identity_resolve`.
+  `cfg` takes exactly one of `{config}` (fixtures) or `{projection, account}` (devices, through
+  `identity::device_config`). `moment.presence` is a folded `front_system::System` (missing = empty;
+  a `front_projection::Current` shape errors because `System`'s fields are required); hosts pass
+  `projection.front_systems[account].system`, not `Current`.
+- `Counted.dual_groups` is `#[serde(skip)]` and filled in the same `display_rules` pass as hidden
+  lists/fronts (`dual_groups_of`), so `Counted` fixture JSON stays byte-identical and
+  `identityResolve` does not run a second graph pass.
+- `listed` is the ordered direct `Counted.edges[listed]` list (serialized `Edge`s including
+  relation/reltype); no transitive closure or external `others`. `nextExpiryMs` is
+  `identity::timed_bounds(&cfg, at).1` strictly after `at`, null when `i64::MAX` (no finite
+  boundary). `closedCycles` is `Settle::closed`, falling back to `expand::closed_cycles` only
+  when unsettled.
+- Query inputs fail closed in `identity::access::resolve_queries` (the D-443 `may_speak` scan
+  stays strict): absent query/key leaves results null; `listed: null` is `"any"`, `[]` is
+  `{"only":[]}`; `maySpeak`/`profilePosts` require a non-empty own member id in `cfg.members`
+  (unknown/empty gives `false`/`[]`); malformed chat `listed` fails closed.
+- `relationTemplates(account)` returns the four D-540 templates keyed `contains`, `dual`,
+  `equivalent`, `overseer` (no `duality`), each the `dualTemplate` shape `{id, patches:[v1,v2]}`.
+  `needsForOps(prefix, ops, enabledCaps)` calls `sync::needs_for(prefix.chain(ops), enabledCaps)`
+  with the explicit acknowledged caps (older writable welcome with no acknowledgement = `[]`,
+  never release defaults).
+- Wasm size checkpoint (fresh builds at base 70128695 and after R2r): shipped
+  `web/dist/assets/chorus_wasm_bg-*.wasm` grew from 1,804,144 B raw / 557,862 B gz9 (544.8 KB) to
+  1,842,741 B raw / 569,977 B gz9 (556.6 KB). D-524 ceiling is 560 KB (573,440 B), leaving ~3.4 KB
+  gz headroom; R2p and I2a2a bindings must fit that or trim.
+
 ## Identity conditions (R2b, 2026-12-15)
 
 - `identity::condition` owns the grammar, recorded-presence predicates, integer UTC/offset time

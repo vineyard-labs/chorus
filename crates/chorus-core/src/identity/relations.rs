@@ -32,6 +32,19 @@ pub fn is_permanent_template(account: &str, id: &str) -> bool {
     matches!(template(account, id), Some("contains" | "dual"))
 }
 
+/// The four D-540 starter templates in their stable order: Dual, Equivalent, Overseer, Contains
+/// (no separate Duality template).
+pub const STARTER_TEMPLATES: [&str; 4] = ["dual", "equivalent", "overseer", "contains"];
+
+/// Every D-540 starter template for `account` as `(name, stable_id, [v1_patch, v2_patch])`, built
+/// through [`template_patches`] so the bridge export and the named helpers share one definition.
+pub fn template_patches_all(account: &str) -> Vec<(&'static str, String, [Value; 2])> {
+    STARTER_TEMPLATES
+        .iter()
+        .filter_map(|name| template_patches(account, name).map(|(id, patches)| (*name, id, patches)))
+        .collect()
+}
+
 /// Build the `(stable_id, [v1_patch, v2_patch])` pair for one of the four D-540 starter templates
 /// (`"dual"`, `"equivalent"`, `"overseer"`, `"contains"`). One builder so web and Android write
 /// identical templates.

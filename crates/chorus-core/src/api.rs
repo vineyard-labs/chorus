@@ -2792,6 +2792,176 @@ mod seal_crypto_api {
 #[cfg(feature = "seal")]
 pub use seal_crypto_api::*;
 
+// ---- R2r device resolver bindings (IDENTITY_STEP2 row R2r) ----
+
+#[derive(Deserialize)]
+struct IdentityCfgIn {
+    #[serde(default)]
+    config: Option<crate::identity::Config>,
+    #[serde(default)]
+    projection: Option<Value>,
+    #[serde(default)]
+    account: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct IdentityQueryIn {
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    member: Option<String>,
+    #[serde(default)]
+    speakers: Option<Vec<String>>,
+    /// `None` = key absent (not asked); `Some(None)` = explicit `null` (unrestricted); `Some(Some(ids))`
+    /// = an explicit list (`[]` = restricted to nobody). Plain `Option<Option<T>>` loses absent vs null.
+    #[serde(default, deserialize_with = "identity_query_listed")]
+    listed: Option<Option<Vec<String>>>,
+}
+
+fn identity_query_listed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Vec<String>>>, D::Error> {
+    Option::<Vec<String>>::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize, Default)]
+struct IdentityMomentIn {
+    #[serde(default)]
+    at: i64,
+    #[serde(default)]
+    presence: crate::front_system::System,
+    #[serde(default)]
+    reader: Option<String>,
+    #[serde(default)]
+    chats: crate::identity::access::Chats,
+    #[serde(default)]
+    query: Option<IdentityQueryIn>,
+}
+
+#[derive(serde::Serialize)]
+struct IdentityResolutionOut<'a> {
+    counted: &'a crate::identity::expand::Counted,
+    #[serde(rename = "chatAccess")]
+    chat_access: Option<crate::identity::access::ChatAccess>,
+    #[serde(rename = "maySpeak")]
+    speak: Option<bool>,
+    side: Option<crate::map::Set<String>>,
+    #[serde(rename = "profilePosts")]
+    profile_posts: Option<Vec<String>>,
+    audience: Option<crate::identity::access::Readers>,
+    listed: &'a [crate::identity::expand::Edge],
+    shown: &'a [crate::identity::expand::Entry],
+    #[serde(rename = "hiddenLists")]
+    hidden_lists: &'a crate::map::Set<String>,
+    #[serde(rename = "hiddenFronts")]
+    hidden_fronts: &'a crate::map::Map<String, crate::map::Set<String>>,
+    #[serde(rename = "dualGroups")]
+    dual_groups: &'a [crate::identity::expand::DualGroup],
+    #[serde(rename = "closedCycles")]
+    closed_cycles: Vec<Vec<String>>,
+    #[serde(rename = "nextExpiryMs")]
+    next_expiry_ms: Option<i64>,
+}
+
+/// R2r: device resolver bridge (`identityResolve(cfg, moment)` in wasm and UniFFI).
+///
+/// `cfg_json` carries `{config}` (a full `identity::Config`, as fixtures use) or
+/// `{projection, account}` (a device `model::Projection` and non-empty account id, read through
+/// `identity::device_config`). Exactly one form is required.
+///
+/// `moment_json` carries `at` (ms, default 0), `presence` (the folded `front_system::System`;
+/// default empty, not a `front_projection::Current`), `reader` (devices only, optional), `chats`
+/// (`identity::access::Chats`, default empty) and an optional `query` object with `channel`,
+/// `member`, `speakers` and `listed`. A missing `query` or key leaves those results null; an
+/// explicit `listed: null` is `"any"`, `[]` is `{"only":[]}`, and only a present key is answered.
+///
+/// Returns the 13-key DTO `{counted, chatAccess, maySpeak, side, profilePosts, audience, listed,
+/// shown, hiddenLists, hiddenFronts, dualGroups, closedCycles, nextExpiryMs}`. `listed` is the
+/// ordered direct `Counted.edges[listed]` array (empty if absent); `dualGroups` is from the same
+/// `display_rules` pass as `hiddenLists`/`hiddenFronts`; `nextExpiryMs` is
+/// `identity::timed_bounds(&cfg, at).1`, null when it is `i64::MAX` (no finite boundary strictly
+/// after `at`). Malformed or missing required input is an `Err`, never a grant.
+pub fn identity_resolve(cfg_json: &str, moment_json: &str) -> Result<String, String> {
+    let c: IdentityCfgIn = parse("identity cfg", cfg_json)?;
+    let m: IdentityMomentIn = parse("identity moment", moment_json)?;
+    let cfg = match (c.config, c.projection) {
+        (Some(cfg), None) => cfg,
+        (None, Some(projection)) => {
+            let account = c
+                .account
+                .filter(|a| !a.is_empty())
+                .ok_or("bad identity cfg JSON: projection requires a non-empty account")?;
+            crate::identity::device_config(&projection, &account)
+        }
+        _ => return Err("bad identity cfg JSON: give exactly one of config or projection".into()),
+    };
+    let resolved = m.presence.resolve();
+    let presence = crate::front_projection::Current { system: m.presence, resolved };
+    let moment = crate::identity::Moment { at: m.at, presence: &presence, reader: m.reader.as_deref() };
+    let resolution = crate::identity::resolve(&cfg, &moment);
+    let (counted, closed_cycles) = match resolution.counted {
+        crate::identity::Settle::Settled { value, closed, .. } => (value, closed),
+        crate::identity::Settle::Unsettled { value, .. } => {
+            let closed = crate::identity::expand::closed_cycles(&value.edges, &value.present_edges);
+            (value, closed)
+        }
+    };
+    let (channel, member, speakers, listed) = match &m.query {
+        Some(q) => {
+            (q.channel.as_deref(), q.member.as_deref(), q.speakers.as_deref(), q.listed.as_ref().map(|l| l.as_deref()))
+        }
+        None => (None, None, None, None),
+    };
+    let answers = crate::identity::access::resolve_queries(
+        &cfg,
+        &counted,
+        &m.chats,
+        m.reader.as_deref(),
+        crate::identity::access::Query { channel, member, speakers, listed },
+    );
+    let (_, gt) = crate::identity::timed_bounds(&cfg, m.at);
+    let out = IdentityResolutionOut {
+        counted: &counted,
+        chat_access: answers.chat,
+        speak: answers.speak,
+        side: answers.side,
+        profile_posts: answers.profile_posts,
+        audience: answers.audience,
+        listed: counted.edges.get(&crate::identity::Effect::Listed).map(Vec::as_slice).unwrap_or(&[]),
+        shown: &counted.shown,
+        hidden_lists: &counted.hidden_lists,
+        hidden_fronts: &counted.hidden_fronts,
+        dual_groups: &counted.dual_groups,
+        closed_cycles,
+        next_expiry_ms: (gt != i64::MAX).then_some(gt),
+    };
+    Ok(js(&out))
+}
+
+/// R2r: all four D-540 starter templates for `account_id` keyed by lowercase template name
+/// (`contains`, `dual`, `equivalent`, `overseer`; no `duality` key). Each value is the existing
+/// `dualTemplate` shape `{id, patches: [v1, v2]}`; `dual` deep-equals `dualTemplate`.
+pub fn relation_templates(account_id: &str) -> String {
+    let mut out = serde_json::Map::new();
+    for (name, id, patches) in crate::identity::template_patches_all(account_id) {
+        out.insert(name.to_string(), serde_json::json!({"id": id, "patches": patches}));
+    }
+    js(&Value::Object(out))
+}
+
+/// R2r: capability names `ops_json` (with earlier account prefix `prefix_json` for sparse
+/// override context) needs, filtered to the exact names in `enabled_caps_json`, through the one
+/// `sync::needs_for` choke point (D-536). Each argument is a JSON array: prefix/ops of `op::Op`,
+/// enabled caps of exact strings (the explicit server `welcome` acknowledgement; `[]` on an older
+/// server with no acknowledgement enables nothing, never release defaults). Returns a sorted JSON
+/// array of capability names; malformed JSON is an `Err`.
+pub fn needs_for_ops(prefix_json: &str, ops_json: &str, enabled_caps_json: &str) -> Result<String, String> {
+    let prefix = parse_ops(prefix_json)?;
+    let ops = parse_ops(ops_json)?;
+    let enabled: Vec<String> = parse("enabled caps", enabled_caps_json)?;
+    let enabled: Vec<&str> = enabled.iter().map(String::as_str).collect();
+    let needed = crate::sync::needs_for(prefix.iter().chain(ops.iter()), &enabled);
+    Ok(js(&needed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4010,5 +4180,413 @@ mod tests {
             Err(bad_input()),
             "a value one container past the limit must be bad_input"
         );
+    }
+
+    // ---- R2r device resolver bindings (IDENTITY_STEP2 row R2r) ----
+
+    mod r2r_tests {
+        use super::*;
+        use serde_json::json;
+
+        const DTO_KEYS: [&str; 13] = [
+            "counted",
+            "chatAccess",
+            "maySpeak",
+            "side",
+            "profilePosts",
+            "audience",
+            "listed",
+            "shown",
+            "hiddenLists",
+            "hiddenFronts",
+            "dualGroups",
+            "closedCycles",
+            "nextExpiryMs",
+        ];
+
+        fn resolve(cfg: Value, moment: Value) -> Result<Value, String> {
+            let out = identity_resolve(&cfg.to_string(), &moment.to_string())?;
+            serde_json::from_str(&out).map_err(|e| e.to_string())
+        }
+
+        fn ok(cfg: Value, moment: Value) -> Value {
+            let dto = resolve(cfg, moment).expect("identityResolve succeeds");
+            let mut got: Vec<&str> = dto.as_object().expect("object").keys().map(String::as_str).collect();
+            got.sort_unstable();
+            let mut want = DTO_KEYS.to_vec();
+            want.sort_unstable();
+            assert_eq!(got, want, "the DTO carries exactly its 13 keys");
+            dto
+        }
+
+        #[test]
+        fn listed_is_ordered_direct_edges_only_and_next_expiry_is_timed_bounds() {
+            let cfg = json!({
+                "account_id": "acct",
+                "members": {"a": {"id": "a"}, "b": {"id": "b"}, "c": {"id": "c"}},
+                "types": {"overseer": {
+                    "id": "overseer", "arity": "group", "directional": true, "is_symmetric": false,
+                    "transitive": true, "exclusive": false, "priority": 10, "template": "overseer",
+                    "ends": {"from": ["member"], "to": ["member", "group"]},
+                    "effects": {"listed": "forward"}
+                }},
+                "relations": [
+                    {"id": "r1", "type_id": "overseer", "ends": [
+                        {"role": "from", "kind": "member", "id": "a"},
+                        {"role": "to", "kind": "member", "id": "b"}
+                    ]},
+                    {"id": "r2", "type_id": "overseer", "until_at": 500, "ends": [
+                        {"role": "from", "kind": "member", "id": "b"},
+                        {"role": "to", "kind": "member", "id": "c"}
+                    ]}
+                ]
+            });
+            let dto = ok(json!({"config": cfg.clone()}), json!({"at": 100, "chats": {}}));
+            assert_eq!(
+                dto["listed"],
+                json!([
+                    {"from": "a", "to": "b", "relation": "r1", "reltype": "overseer", "kind": "direct", "transitive": true},
+                    {"from": "b", "to": "c", "relation": "r2", "reltype": "overseer", "kind": "direct", "transitive": true}
+                ]),
+                "listed is the ordered direct edges array, no transitive closure"
+            );
+            assert_eq!(dto["dualGroups"], json!([]));
+            assert_eq!(dto["nextExpiryMs"], json!(500));
+            for key in ["chatAccess", "maySpeak", "side", "profilePosts", "audience"] {
+                assert_eq!(dto[key], Value::Null, "{key} without query");
+            }
+            let at_boundary = ok(json!({"config": cfg}), json!({"at": 500, "chats": {}}));
+            assert_eq!(at_boundary["nextExpiryMs"], Value::Null, "strictly after at; infinity is null");
+        }
+
+        #[test]
+        fn next_expiry_follows_time_rules_and_relation_windows() {
+            let timed = json!({
+                "account_id": "acct",
+                "time_rules": {
+                    "version": 1, "tz": "Etc/UTC", "transitions": [[300, 0]], "covered_until": 600
+                }
+            });
+            for (at, want) in [(100, json!(300)), (300, json!(600)), (600, Value::Null)] {
+                let dto = ok(json!({"config": timed.clone()}), json!({"at": at, "chats": {}}));
+                assert_eq!(dto["nextExpiryMs"], want, "at {at}");
+            }
+            let windowed = json!({
+                "account_id": "acct",
+                "members": {"a": {"id": "a"}, "b": {"id": "b"}},
+                "types": {"pal": {"id": "pal", "directional": false}},
+                "relations": [{"id": "r", "type_id": "pal", "since_at": 250, "ends": [
+                    {"role": "peer", "kind": "member", "id": "a"},
+                    {"role": "peer", "kind": "member", "id": "b"}
+                ]}]
+            });
+            let dto = ok(json!({"config": windowed}), json!({"at": 100, "chats": {}}));
+            assert_eq!(dto["nextExpiryMs"], json!(250));
+        }
+
+        #[test]
+        fn dual_groups_come_from_the_same_display_pass_and_are_not_in_counted_json() {
+            let dual_id = crate::identity::stable_id("acct", "reltype:dual");
+            let cfg = json!({
+                "account_id": "acct",
+                "members": {"a": {"id": "a"}, "b": {"id": "b"}},
+                "types": {
+                    dual_id.clone(): {
+                        "id": dual_id, "arity": "group", "directional": false, "is_symmetric": true,
+                        "exclusive": false, "priority": 25, "template": "dual",
+                        "ends": {"peer": ["member"]},
+                        "effects": {"one_shown": {"scopes": ["fronts", "lists", "others"]}}
+                    }
+                },
+                "relations": [{"id": "r", "type_id": dual_id, "ends": [
+                    {"role": "peer", "kind": "member", "id": "a"},
+                    {"role": "peer", "kind": "member", "id": "b"}
+                ]}]
+            });
+            let presence = json!({
+                "layers": {},
+                "fronts": {"acct": {
+                    "id": "acct", "name": "Body",
+                    "own": [
+                        {"subject_type": "member", "subject_id": "a", "layer_id": "front", "is_primary": false},
+                        {"subject_type": "member", "subject_id": "b", "layer_id": "front", "is_primary": true}
+                    ],
+                    "authorship_layers": null, "notification_layers": null
+                }}
+            });
+            let dto = ok(json!({"config": cfg}), json!({"at": 10, "presence": presence, "chats": {}}));
+            assert_eq!(dto["dualGroups"], json!([{"rows": ["r"], "members": ["a", "b"]}]));
+            assert_eq!(dto["hiddenLists"], json!(["a"]));
+            assert_eq!(dto["hiddenFronts"], json!({"acct": ["a"]}));
+            assert_eq!(dto["counted"]["hidden_lists"], json!(["a"]));
+            assert_eq!(dto["counted"]["hidden_fronts"], json!({"acct": ["a"]}));
+            assert!(
+                dto["counted"].get("dualGroups").is_none() && dto["counted"].get("dual_groups").is_none(),
+                "Counted JSON stays byte-compatible; dualGroups is skipped"
+            );
+            assert_eq!(dto["shown"], dto["counted"]["shown"]);
+        }
+
+        #[test]
+        fn resolver_queries_distinguish_absent_null_empty_and_fail_closed() {
+            let cfg = json!({"account_id": "acct", "members": {"a": {"id": "a"}, "b": {"id": "b"}}});
+            let chats = json!({
+                "open": {"id": "open", "kind": "text", "space": "shared"},
+                "bad": {"id": "bad", "kind": "text", "space": "internal", "listed": null}
+            });
+            let ask = |query: Value| -> Result<Value, String> {
+                resolve(json!({"config": cfg.clone()}), json!({"at": 100, "chats": chats.clone(), "query": query}))
+            };
+            let no_query = ok(json!({"config": cfg.clone()}), json!({"at": 100, "chats": chats.clone()}));
+            let empty = ask(json!({})).unwrap();
+            for key in ["chatAccess", "maySpeak", "side", "profilePosts", "audience"] {
+                assert_eq!(no_query[key], Value::Null, "no query {key}");
+                assert_eq!(empty[key], Value::Null, "empty query {key}");
+            }
+            let chat_only = ask(json!({"channel": "open"})).unwrap();
+            assert_eq!(chat_only["chatAccess"]["visible"], json!(true));
+            assert_eq!(chat_only["maySpeak"], Value::Null, "no member asked");
+            assert_eq!(chat_only["profilePosts"], Value::Null);
+
+            let full = ask(json!({"channel": "open", "member": "a"})).unwrap();
+            assert_eq!(full["chatAccess"]["visible"], json!(true));
+            assert_eq!(full["maySpeak"], json!(true));
+            assert_eq!(full["profilePosts"], json!(["a"]));
+            assert_eq!(full["side"], Value::Null);
+            assert_eq!(full["audience"], Value::Null);
+
+            for missing in ["ghost", ""] {
+                let r = ask(json!({"channel": "open", "member": missing})).unwrap();
+                assert_eq!(r["maySpeak"], json!(false), "unknown/empty member never speaks ({missing:?})");
+                assert_eq!(r["profilePosts"], json!([]), "unknown/empty member has no profile posts");
+            }
+            let bad = ask(json!({"channel": "bad", "member": "a"})).unwrap();
+            assert_eq!(bad["chatAccess"]["visible"], json!(false), "malformed listed fails closed");
+            assert_eq!(bad["maySpeak"], json!(false));
+
+            assert_eq!(ask(json!({"speakers": []})).unwrap()["side"], json!([]));
+            assert_eq!(ask(json!({"speakers": ["a", "ghost"]})).unwrap()["side"], json!(["a"]));
+            assert_eq!(ask(json!({"listed": null})).unwrap()["audience"], json!("any"));
+            assert_eq!(ask(json!({"listed": []})).unwrap()["audience"], json!({"only": []}));
+            assert_eq!(ask(json!({"listed": ["a"]})).unwrap()["audience"], json!({"only": ["a"]}));
+            assert_eq!(ask(json!({"listed": ["ghost"]})).unwrap()["audience"], json!({"only": []}));
+
+            assert_eq!(ask(json!({"member": "a"})).unwrap()["maySpeak"], Value::Null, "missing channel never grants");
+            assert_eq!(
+                ask(json!({"channel": "open"})).unwrap()["maySpeak"],
+                Value::Null,
+                "missing member never grants"
+            );
+            assert!(ask(json!({"listed": "all"})).is_err());
+            assert!(ask(json!({"speakers": "a"})).is_err());
+            assert!(ask(json!({"channel": 5})).is_err());
+            assert!(identity_resolve("{", "{}").is_err());
+            assert!(identity_resolve("{}", "{}").is_err());
+            assert!(
+                identity_resolve(&json!({"config": {"account_id": "acct"}, "projection": {}}).to_string(), "{}")
+                    .is_err()
+            );
+            assert!(identity_resolve(&json!({"account_id": "acct"}).to_string(), "{}").is_err());
+            assert!(
+                identity_resolve(
+                    &json!({"config": {"account_id": "acct"}}).to_string(),
+                    "{\"presence\":{\"system\":{},\"resolved\":{}}}"
+                )
+                .is_err(),
+                "a front_projection::Current shape is not a System"
+            );
+            assert!(identity_resolve(&json!({"projection": {}}).to_string(), "{}").is_err());
+            assert!(identity_resolve(&json!({"projection": {}, "account": ""}).to_string(), "{}").is_err());
+        }
+
+        #[test]
+        fn projection_path_matches_the_config_path() {
+            let config = json!({
+                "account_id": "acct",
+                "members": {"a": {"id": "a"}, "b": {"id": "b"}},
+                "types": {"overseer": {
+                    "id": "overseer", "arity": "group", "directional": true, "is_symmetric": false,
+                    "reciprocal": false, "transitive": true, "exclusive": false, "priority": 10,
+                    "template": "overseer", "ends": {"from": ["member"], "to": ["member", "group"]},
+                    "effects": {
+                        "see": "forward", "listed": "forward", "see_messages": "off", "one_shown": "off",
+                        "present": "off", "inseparable": false, "act": "off", "side": "off", "shown": "off",
+                        "posts": "off"
+                    }
+                }},
+                "relations": [{"id": "r1", "type_id": "overseer", "ends": [
+                    {"role": "from", "kind": "member", "id": "a"},
+                    {"role": "to", "kind": "member", "id": "b"}
+                ]}]
+            });
+            let mut type_fields = config["types"]["overseer"].as_object().unwrap().clone();
+            if let Some(serde_json::Value::Object(effects)) = type_fields.remove("effects") {
+                type_fields.extend(effects);
+            }
+            let projection = json!({
+                "rows": {
+                    "member": {
+                        "a": {"exists": true, "fields": {}},
+                        "b": {"exists": true, "fields": {}}
+                    },
+                    "relationship_type": {"overseer": {"exists": true, "fields": type_fields}},
+                    "relationship": {"r1": {"exists": true, "fields": {
+                        "type_id": "overseer", "form": "v2",
+                        "ends": [
+                            {"role": "from", "kind": "member", "id": "a"},
+                            {"role": "to", "kind": "member", "id": "b"}
+                        ]
+                    }}}
+                },
+                "sets": {},
+                "fronts": {}
+            });
+            let from_config = ok(json!({"config": config}), json!({"at": 100, "chats": {}}));
+            let from_projection =
+                ok(json!({"projection": projection, "account": "acct"}), json!({"at": 100, "chats": {}}));
+            assert_eq!(from_projection, from_config);
+        }
+
+        #[test]
+        fn relation_templates_expose_all_four_d540_templates_without_duality() {
+            let account = "acct";
+            let templates: Value = serde_json::from_str(&relation_templates(account)).unwrap();
+            let mut keys: Vec<&str> = templates.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["contains", "dual", "equivalent", "overseer"], "no duality template");
+            let dual: Value = serde_json::from_str(&dual_template(account)).unwrap();
+            assert_eq!(templates["dual"], dual, "dualTemplate stays byte-compatible in shape/values");
+            for (name, priority) in [("dual", 25), ("equivalent", 30), ("overseer", 10), ("contains", 0)] {
+                let entry = &templates[name];
+                assert_eq!(entry["id"], json!(crate::identity::stable_id(account, &format!("reltype:{name}"))));
+                let patches = entry["patches"].as_array().unwrap();
+                assert_eq!(patches.len(), 2);
+                assert_eq!(patches[1]["template"], json!(name));
+                assert_eq!(patches[1]["priority"], json!(priority));
+            }
+            let dual_v2 = &templates["dual"]["patches"][1];
+            assert_eq!(dual_v2["one_shown"]["scopes"], json!(["fronts", "lists", "others"]));
+            assert_eq!(dual_v2["present"]["authorship"], json!("off"));
+            assert_eq!(dual_v2["present"]["access"], json!("both"));
+            assert_eq!(dual_v2["see"], json!("both"));
+            assert_eq!(dual_v2["inseparable"], json!(false));
+            assert_eq!(dual_v2["listed"], json!("off"));
+            assert_eq!(dual_v2["see_messages"], json!("off"));
+            let eq = &templates["equivalent"]["patches"][1];
+            assert_eq!(eq["transitive"], json!(true));
+            assert_eq!(eq["inseparable"], json!(true));
+            for purpose in ["authorship", "mentions", "reading", "chat_alerts", "access"] {
+                assert_eq!(eq["present"][purpose], json!("both"));
+            }
+            let ov = &templates["overseer"]["patches"][1];
+            assert_eq!(ov["directional"], json!(true));
+            assert_eq!(ov["listed"], json!("forward"));
+            assert_eq!(ov["see"], json!("forward"));
+            assert_eq!(ov["act"], json!("off"));
+            let ct = &templates["contains"]["patches"][1];
+            assert_eq!(ct["arity"], json!("pair"));
+            assert_eq!(ct["directional"], json!(true));
+            assert_eq!(ct["transitive"], json!(true));
+            assert_eq!(ct["exclusive"], json!("from"));
+            assert_eq!(ct["see"], json!("back"));
+            assert_eq!(ct["act"], json!("back"));
+            assert_eq!(ct["side"], json!("back"));
+            assert_eq!(ct["posts"], json!("forward"));
+            let other: Value = serde_json::from_str(&relation_templates("other")).unwrap();
+            assert_ne!(other["dual"]["id"], templates["dual"]["id"]);
+        }
+
+        #[test]
+        fn needs_for_ops_uses_prefix_context_and_explicit_enabled_caps() {
+            let account = "0190a000-0000-7000-8000-00000000acc1";
+            let contains_ty = crate::identity::contains_type_id(account);
+            let legacy_row = crate::identity::legacy_contains_id(account, "m1");
+            let hlc = |t: u64| format!("{t:012x}-0000-00000001");
+            let op = |id: &str, kind: &str, entity: Option<&str>, v: u32, t: u64, payload: Value| -> Value {
+                let mut o = json!({
+                    "id": id, "kind": kind, "v": v, "scope": format!("account:{account}"),
+                    "hlc": hlc(t), "device_at": t as i64, "payload": payload
+                });
+                if let Some(e) = entity {
+                    o["entity_id"] = json!(e);
+                }
+                o
+            };
+            let run = |prefix: Value, ops: Value, caps: Value| -> Result<Value, String> {
+                let out = needs_for_ops(&prefix.to_string(), &ops.to_string(), &caps.to_string())?;
+                serde_json::from_str(&out).map_err(|e| e.to_string())
+            };
+            let all = json!(["seal1", "ident1", "ident2", "ident4"]);
+            let create = op(
+                "0190a000-0000-7000-8000-000000000001",
+                "relationship.set",
+                Some(&legacy_row),
+                2,
+                1000,
+                json!({
+                    "form": "v2", "type_id": contains_ty,
+                    "ends": [
+                        {"role": "from", "kind": "member", "id": "m1"},
+                        {"role": "to", "kind": "group", "id": "g1"}
+                    ]
+                }),
+            );
+            let sparse = op(
+                "0190a000-0000-7000-8000-000000000002",
+                "relationship.set",
+                Some(&legacy_row),
+                2,
+                1010,
+                json!({"form": "v2", "see": "forward"}),
+            );
+            assert_eq!(
+                run(json!([create.clone()]), json!([sparse.clone()]), all.clone()).unwrap(),
+                json!(["ident1"]),
+                "prefix context gives the sparse override its type_id"
+            );
+            assert_eq!(
+                run(json!([]), json!([sparse.clone()]), all.clone()).unwrap(),
+                json!(["ident4"]),
+                "without the prefix a sparse effect fails safe to ident4"
+            );
+            assert_eq!(
+                run(json!([]), json!([sparse.clone(), create.clone()]), all.clone()).unwrap(),
+                json!(["ident1"]),
+                "out-of-order patches in one array agree"
+            );
+            assert_eq!(
+                run(json!([create.clone()]), json!([sparse]), json!([])).unwrap(),
+                json!([]),
+                "an older writable server with no capability acknowledgement enables nothing"
+            );
+
+            let (dual_id, patches) = crate::identity::template_patches(account, "dual").unwrap();
+            let dual1 =
+                op("0190a000-0000-7000-8000-000000000011", "reltype.set", Some(&dual_id), 1, 1060, patches[0].clone());
+            let dual2 =
+                op("0190a000-0000-7000-8000-000000000012", "reltype.set", Some(&dual_id), 2, 1061, patches[1].clone());
+            assert_eq!(
+                run(json!([]), json!([dual1.clone(), dual2.clone()]), json!(["ident4"])).unwrap(),
+                json!(["ident4"])
+            );
+            assert_eq!(
+                run(json!([]), json!([dual1.clone(), dual2]), json!(["seal1", "ident2"])).unwrap(),
+                json!([]),
+                "filtered enabled caps hide an unsupported capability"
+            );
+            let lim = op(
+                "0190a000-0000-7000-8000-000000000013",
+                "pref.set",
+                None,
+                1,
+                1070,
+                json!({"device": "", "key": "identity.limit", "value": 4}),
+            );
+            assert_eq!(run(json!([]), json!([lim.clone()]), json!(["ident1", "ident4"])).unwrap(), json!(["ident1"]));
+            assert_eq!(run(json!([]), json!([lim]), json!([])).unwrap(), json!([]));
+            assert!(needs_for_ops("not json", "[]", "[]").is_err());
+            assert!(needs_for_ops("[]", "not json", "[]").is_err());
+            assert!(needs_for_ops("[]", "[]", "\"ident4\"").is_err());
+        }
     }
 }

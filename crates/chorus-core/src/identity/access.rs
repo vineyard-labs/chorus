@@ -790,6 +790,56 @@ pub fn profile_posts(cfg: &Config, c: &Counted, member: &str) -> Vec<String> {
     out
 }
 
+/// R2r device resolver's optional stage-4 query answers, one DTO field each.
+pub struct QueryAnswers {
+    pub chat: Option<ChatAccess>,
+    pub speak: Option<bool>,
+    pub side: Option<BTreeSet<String>>,
+    pub profile_posts: Option<Vec<String>>,
+    pub audience: Option<Readers>,
+}
+
+/// R2r query inputs: `None` means the key was absent (not asked). `listed` nests so an explicit
+/// `null` (`Some(None)` = `Any`) stays distinct from an absent key (`None`) and an explicit list
+/// (`Some(Some(list))`, where `[]` is restricted to nobody).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Query<'a> {
+    pub channel: Option<&'a str>,
+    pub member: Option<&'a str>,
+    pub speakers: Option<&'a [String]>,
+    pub listed: Option<Option<&'a [String]>>,
+}
+
+/// The five optional stage-4 queries for one resolved account (R2r). Each answer is computed
+/// only when its query input was present. Missing, empty or unknown inputs never become a
+/// permission grant: `chat` is absent without a channel id (an unknown/empty id is the normal
+/// hidden answer), `speak` needs both a channel id and a non-empty own member id (empty or
+/// unknown member id is `false` rather than asking `Speakers::Open` about a stranger),
+/// `profile_posts` needs a non-empty own member id (otherwise `[]`), `side` takes an explicit
+/// speaker list (`[]` stays `[]`), and `audience` distinguishes an absent `listed` key (`None`)
+/// from explicit `null` (`Some(None)` = `Any`) and an explicit list (`Some(Some(list))`, where
+/// `[]` is restricted to nobody).
+pub fn resolve_queries(cfg: &Config, c: &Counted, chats: &Chats, reader: Option<&str>, q: Query<'_>) -> QueryAnswers {
+    let chat_answer = q.channel.map(|ch| chat(cfg, c, chats, ch, reader));
+    let speak_answer = match (q.channel, q.member) {
+        (Some(ch), Some(m)) if !m.is_empty() && cfg.members.contains_key(m) => Some(may_speak(cfg, c, chats, ch, m)),
+        (Some(_), Some(_)) => Some(false),
+        _ => None,
+    };
+    let side_answer = q.speakers.map(|speakers| side(cfg, c, speakers));
+    let posts_answer = q
+        .member
+        .map(|m| if m.is_empty() || !cfg.members.contains_key(m) { Vec::new() } else { profile_posts(cfg, c, m) });
+    let audience_answer = q.listed.map(|listed| audience(cfg, c, listed));
+    QueryAnswers {
+        chat: chat_answer,
+        speak: speak_answer,
+        side: side_answer,
+        profile_posts: posts_answer,
+        audience: audience_answer,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
