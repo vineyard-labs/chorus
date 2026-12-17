@@ -273,6 +273,21 @@ impl ChatReader {
         if self.fast_path(conn)? {
             return Ok(None);
         }
+        Ok(Some(self.visible_without_shortcut(conn, channel, space_id)?))
+    }
+
+    /// [`Self::visible`]'s stage-4 answer without the fast-path shortcut: `access::chat` over this
+    /// space's chats and the warm resolution at `self.at` (`false` for a space the loader would not
+    /// load; a space holds no chat stage 4 could show). Public only so the fast-path equivalence
+    /// test (`identity_fast_path`) can compare the shortcut's `None` with the full answer on a
+    /// world where the fast path holds; production callers ask [`Self::visible`].
+    #[doc(hidden)]
+    pub fn visible_without_shortcut(
+        &mut self,
+        conn: &Connection,
+        channel: &str,
+        space_id: &str,
+    ) -> anyhow::Result<bool> {
         let chats = match self.chats.get(space_id) {
             Some(chats) => chats.clone(),
             None => {
@@ -282,9 +297,9 @@ impl ChatReader {
             }
         };
         // a space the loader would not load holds no chat stage 4 could show
-        let Some(chats) = chats else { return Ok(Some(false)) };
+        let Some(chats) = chats else { return Ok(false) };
         let (config, resolution) = self.identity(conn)?;
-        Ok(Some(access::chat(&config, resolution.counted.value(), &chats, channel, None).visible))
+        Ok(access::chat(&config, resolution.counted.value(), &chats, channel, None).visible)
     }
 
     /// The reader's `(front, audience_front)` sets for `CurrentView`, always from the warm
@@ -385,6 +400,23 @@ pub fn present_pool(
     if uses_legacy_fast_path(conn, account, at)? {
         return Ok(PurposePool::Legacy);
     }
+    Ok(PurposePool::Current(present_pool_current(conn, account, channel, purpose, at)?))
+}
+
+/// [`present_pool`]'s stage-3 answer (`Current`) without the fast-path decision: the pool of the
+/// channel's selected front (`authorship_front:<channel>`, Body when unset or when the account is
+/// unconfigured) from the warm resolution at `at`; a front that is missing or deleted reaches
+/// nobody. Public only so the fast-path equivalence test (`identity_fast_path`) can compare this
+/// arm with the legacy reading on a world where the fast path holds; production callers ask
+/// [`present_pool`].
+#[doc(hidden)]
+pub fn present_pool_current(
+    conn: &Connection,
+    account: &str,
+    channel: &str,
+    purpose: &str,
+    at: i64,
+) -> anyhow::Result<Vec<chorus_core::identity::expand::Entry>> {
     let (_, resolution) = identity(conn, account, at)?;
     // an unconfigured account has Body alone (`System::legacy`), whatever a stray channel front says,
     // exactly as its legacy readers ignore it
@@ -395,12 +427,11 @@ pub fn present_pool(
     };
     let counted = resolution.counted.value();
     let deleted = resolution.presence.value().fronts.get(&front).is_some_and(|f| f.deleted);
-    let pool = if deleted {
+    Ok(if deleted {
         Vec::new()
     } else {
         counted.present.get(&front).and_then(|p| p.get(purpose)).cloned().unwrap_or_default()
-    };
-    Ok(PurposePool::Current(pool))
+    })
 }
 
 /// THE server answer to "what are this account's remaps" (IDENTITY §4.4, D-443): its `Lineage`,

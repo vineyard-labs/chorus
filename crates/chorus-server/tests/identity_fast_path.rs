@@ -98,6 +98,35 @@ fn bridge(b: &mut Base, extra: Value) {
 fn worlds() -> Vec<(&'static str, bool, Box<dyn Fn(&mut Base)>)> {
     vec![
         ("the base (the pref alone)", true, Box::new(|_| {})),
+        (
+            "a legacy co-conscious member",
+            true,
+            Box::new(|b| {
+                b.w.legacy_switch(
+                    &b.a,
+                    json!([
+                        common::identity::World::entry("front", &b.kai),
+                        common::identity::World::entry("cocon", &b.june)
+                    ]),
+                );
+            }),
+        ),
+        (
+            "a configured front with two fronters",
+            true,
+            Box::new(|b| {
+                let (a, kai, june) = (b.a.clone(), b.kai.clone(), b.june.clone());
+                b.w.define(&a, &a, json!({"name": "Body"}));
+                b.w.named_switch(
+                    &a,
+                    &a,
+                    json!([
+                        common::identity::World::named_entry("front", &june),
+                        common::identity::World::named_entry("front", &kai)
+                    ]),
+                );
+            }),
+        ),
         ("the Contains template written unchanged", true, Box::new(|b| drop(contains_type(b)))),
         ("a plain stable bridge", true, Box::new(|b| bridge(b, json!({})))),
         (
@@ -261,10 +290,76 @@ fn legacy_fast_path_matches_rust_before_limit_on_counterexamples() {
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
-        for channel in channel_ids {
-            if v.channel_visible(&channel).unwrap() {
-                assert!(stage4_visible(w, a, &channel, at), "{name}: {channel} is shown, but stage 4 hides it");
+        for channel in &channel_ids {
+            if v.channel_visible(channel).unwrap() {
+                assert!(stage4_visible(w, a, channel, at), "{name}: {channel} is shown, but stage 4 hides it");
             }
+        }
+        if !fast {
+            continue;
+        }
+        // R2a2 review M1: on every fast world every consumer's two arms agree, and the reader's
+        // shortcut agrees with full stage 4 in both directions.
+        for channel in &channel_ids {
+            for purpose in ["mentions", "chat_alerts", "authorship"] {
+                assert_eq!(
+                    chorus_server::access::identity::present_pool(&w.c, a, channel, purpose, at).unwrap(),
+                    chorus_server::access::identity::PurposePool::Legacy,
+                    "{name}: {channel} {purpose} takes the legacy arm"
+                );
+            }
+            // @front mentions: current pool = legacy raw ids read through lineage once
+            let current = chorus_server::access::identity::present_pool_current(&w.c, a, channel, "mentions", at)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.member)
+                .collect::<Vec<_>>();
+            let raw = chorus_server::activity::legacy_mentions_raw(&w.c, a, channel, at).unwrap();
+            let legacy = chorus_server::access::identity::resolve_current(&w.c, a, &raw, at).unwrap();
+            assert_eq!(current, legacy, "{name}: {channel} mentions pool");
+            // chat alerts: current pool = legacy raw ids read through lineage once
+            let current = chorus_server::access::identity::present_pool_current(&w.c, a, channel, "chat_alerts", at)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.member)
+                .collect::<Vec<_>>();
+            let raw = chorus_server::activity::legacy_chat_alerts_raw(&w.c, a, channel, at).unwrap();
+            let legacy = chorus_server::access::identity::resolve_current(&w.c, a, &raw, at).unwrap();
+            assert_eq!(current, legacy, "{name}: {channel} chat_alerts pool");
+            // REST default author: stage 3's authorship pool = legacy fronters read through lineage
+            let (legacy_fronters, configured) =
+                chorus_server::messages::legacy_authorship_fronters(&w.c, a, channel).unwrap();
+            let legacy: Vec<(String, bool, String)> = legacy_fronters
+                .iter()
+                .map(|f| {
+                    let ids = chorus_server::access::identity::resolve_current(
+                        &w.c,
+                        a,
+                        std::slice::from_ref(&f.member_id),
+                        at,
+                    )
+                    .unwrap();
+                    assert_eq!(ids.len(), 1, "{name}: {channel} one current heir on a fast world");
+                    (ids[0].clone(), f.is_primary, f.level.clone())
+                })
+                .collect();
+            let pool =
+                chorus_server::access::identity::present_pool_current(&w.c, a, channel, "authorship", at).unwrap();
+            let current: Vec<(String, bool, String)> = chorus_server::messages::authorship_fronters(&pool, configured)
+                .into_iter()
+                .map(|f| (f.member_id, f.is_primary, f.level))
+                .collect();
+            assert_eq!(current, legacy, "{name}: {channel} authorship pool");
+            // ChatReader::visible returns None on the fast path; forced off, full stage 4 equals the
+            // effective visibility the shortcut stands for, in both directions.
+            let space: String =
+                w.c.query_row("SELECT space_id FROM channel WHERE id = ?1", [channel], |r| r.get(0)).unwrap();
+            let mut reader = chorus_server::access::identity::ChatReader::new(a, at);
+            assert_eq!(reader.visible(&w.c, channel, &space, &[]).unwrap(), None, "{name}: {channel} shortcut");
+            let mut full_reader = chorus_server::access::identity::ChatReader::new(a, at);
+            let full = full_reader.visible_without_shortcut(&w.c, channel, &space).unwrap();
+            let effective = v.channel_visible(channel).unwrap();
+            assert_eq!(full, effective, "{name}: {channel} full stage 4 equals the shortcut's effective answer");
         }
     }
 }
