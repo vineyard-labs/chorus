@@ -431,19 +431,147 @@ pub fn backfill_needs(conn: &Connection, enabled_caps: &[&str]) -> anyhow::Resul
 /// The `server_meta` key naming the release capability set [`ensure_release_needs`] last backfilled.
 pub const RELEASE_CAPS_KEY: &str = "release_caps";
 
+/// The `server_meta` key holding the highest account-scoped op `seq` the startup backfill has
+/// covered, so a rollback's later writes are seen on the next roll-forward (M2): the release set
+/// alone cannot tell that an older build ran in between.
+pub const RELEASE_NEEDS_SEQ_KEY: &str = "release_needs_seq";
+/// The `server_meta` key holding the op id at [`RELEASE_NEEDS_SEQ_KEY`]: when the log no longer
+/// holds that op at that seq (a purge took it, or a reused rowid holds another op) the covered
+/// position is not trusted and the whole log is scanned again. An empty account log stores seq 0
+/// with the empty id, so an empty database is also caught up on the next start.
+pub const RELEASE_NEEDS_OP_KEY: &str = "release_needs_op";
+
+/// The catch-up half of [`backfill_needs`]: only the account-scoped ops applied after `after`,
+/// with the full prefix context `sync::needs_for` folds for each relation/type entity they touch
+/// (every earlier `relationship.set`/`reltype.set` of those entities, and every `reltype.set` of
+/// each type any of those rows names, so a sparse patch folds its row's earlier `type_id`/`ends`
+/// and whether the type was ever functional). Needed because a build rolled back to (deploy 5)
+/// writes ops without this release's needs and has no startup backfill of its own: the marker
+/// alone would call the database up to date when the newer build returns (R2a2 review M2).
+pub fn backfill_needs_since(conn: &Connection, enabled_caps: &[&str], after: i64) -> anyhow::Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let window = crate::oplog::account_ops_after(conn, after)?;
+    if window.is_empty() {
+        return Ok(());
+    }
+    let mut by_account: BTreeMap<String, Vec<chorus_core::op::Op>> = BTreeMap::new();
+    let mut touched: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for o in window {
+        let Some(acct) = o.scope.strip_prefix("account:") else { continue };
+        if matches!(o.kind.as_str(), "relationship.set" | "reltype.set")
+            && let Some(entity) = o.entity()
+        {
+            touched.entry(o.scope.clone()).or_default().insert(entity.to_string());
+        }
+        by_account.entry(acct.to_string()).or_default().push(o);
+    }
+    if by_account.is_empty() {
+        return Ok(());
+    }
+    for (acct, mut ops) in by_account {
+        let scope = format!("account:{acct}");
+        let mut types: BTreeSet<String> = BTreeSet::new();
+        // Full history of every relation/type entity the window touched: `needs_for` folds each
+        // entity's earlier `type_id`/`ends` (LWW) and whether the type was ever functional.
+        for entity in touched.get(&scope).into_iter().flatten() {
+            for p in crate::oplog::for_entity(conn, entity)? {
+                if p.scope == scope && matches!(p.kind.as_str(), "relationship.set" | "reltype.set") {
+                    ops.push(p);
+                }
+            }
+        }
+        // Every relationship row in that pool names the type whose functional history pass 2 asks
+        // for; `type_ever_functional` is keyed on the type entity, not on the row.
+        for o in &ops {
+            if o.kind == "relationship.set"
+                && let Some(payload) = o.payload_obj()
+                && let Some(tid) = payload.get("type_id").and_then(serde_json::Value::as_str)
+            {
+                types.insert(tid.to_string());
+            }
+        }
+        for tid in types {
+            for p in crate::oplog::for_entity_of_kinds(conn, &tid, &["reltype.set"])? {
+                if p.scope == scope {
+                    ops.push(p);
+                }
+            }
+        }
+        ops.sort_by(|a, b| a.id.cmp(&b.id));
+        ops.dedup_by(|a, b| a.id == b.id);
+        let mut keep = Vec::with_capacity(ops.len());
+        for o in &ops {
+            if o.kind.starts_with("key.") && !crate::keys::admitted(conn, o)? {
+                continue;
+            }
+            keep.push(o.clone());
+        }
+        sync_needs_with(conn, &acct, keep.iter(), enabled_caps)?;
+    }
+    Ok(())
+}
+
 /// D-536's atomic per-release activation, run once at startup (R2a2 turns `ident4` on): when the
 /// capability set this release enables (`ENABLED_CAPS_FOR_RELEASE`) differs from the one recorded
 /// under [`RELEASE_CAPS_KEY`], backfill every account's `needs` under it ([`backfill_needs`],
 /// keeping every capability already recorded) and record the set, in one transaction, so a
-/// crash leaves either neither or both. True when it backfilled.
+/// crash leaves either neither or both. A marker that already names this release still catches
+/// up on ops appended after the covered position ([`RELEASE_NEEDS_SEQ_KEY`],
+/// [`backfill_needs_since`]) — what a rollback to an older build writes (R2a2 review M2); when
+/// the covered op is gone or the log shrank, the whole log is scanned again. True when it
+/// backfilled anything.
 pub fn ensure_release_needs(conn: &Connection) -> anyhow::Result<bool> {
+    // one snapshot: the covered position, the high-water mark and the marker are read and
+    // written in the same transaction, so a concurrent append is never skipped
+    let tx = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
     let release = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.join(",");
-    if crate::db::meta(conn, RELEASE_CAPS_KEY)?.as_deref() == Some(release.as_str()) {
+    let recorded = crate::db::meta(conn, RELEASE_CAPS_KEY)?;
+    let covered: Option<(i64, String)> =
+        match (crate::db::meta(conn, RELEASE_NEEDS_SEQ_KEY)?, crate::db::meta(conn, RELEASE_NEEDS_OP_KEY)?) {
+            (Some(seq), Some(op)) => seq.parse::<i64>().ok().map(|s| (s, op)),
+            _ => None,
+        };
+    // the high-water mark of the account-scoped applied log now, and the op at the covered position
+    let top: i64 = conn.query_row(
+        "SELECT coalesce(max(seq), 0) FROM op WHERE status = 'applied' AND scope LIKE 'account:%'",
+        [],
+        |r| r.get(0),
+    )?;
+    let at_covered: Option<String> = match &covered {
+        // seq 0 is the covered position of an empty account log (no account-scoped op yet)
+        Some((0, _)) => Some(String::new()),
+        Some((seq, _)) => conn
+            .prepare_cached("SELECT id FROM op WHERE seq = ?1 AND status = 'applied'")?
+            .query_row([seq], |r| r.get(0))
+            .optional()?,
+        None => None,
+    };
+    let same_release = recorded.as_deref() == Some(release.as_str());
+    let position_holds =
+        covered.as_ref().is_some_and(|(seq, id)| at_covered.as_deref() == Some(id.as_str()) && *seq <= top);
+    if same_release && position_holds && covered.as_ref().is_some_and(|(seq, _)| *seq == top) {
+        drop(tx);
         return Ok(false);
     }
-    let tx = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
-    backfill_needs(conn, chorus_core::sync::ENABLED_CAPS_FOR_RELEASE)?;
+    match &covered {
+        Some((seq, id)) if same_release && at_covered.as_deref() == Some(id.as_str()) && *seq < top => {
+            backfill_needs_since(conn, chorus_core::sync::ENABLED_CAPS_FOR_RELEASE, *seq)?;
+        }
+        _ => backfill_needs(conn, chorus_core::sync::ENABLED_CAPS_FOR_RELEASE)?,
+    }
+    let top_id: Option<String> = if top > 0 {
+        conn.prepare_cached("SELECT id FROM op WHERE seq = ?1 AND status = 'applied'")?
+            .query_row([top], |r| r.get(0))
+            .optional()?
+    } else {
+        // always record a covered position, so an empty log is also "caught up" next start
+        Some(String::new())
+    };
     crate::db::set_meta(conn, RELEASE_CAPS_KEY, &release)?;
+    if let Some(id) = top_id {
+        crate::db::set_meta(conn, RELEASE_NEEDS_SEQ_KEY, &top.to_string())?;
+        crate::db::set_meta(conn, RELEASE_NEEDS_OP_KEY, &id)?;
+    }
     if let Some(tx) = tx {
         tx.commit()?;
     }
