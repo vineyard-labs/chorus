@@ -1,19 +1,64 @@
 //! D-200 / D-443: the sole relationship-condition and offset-schedule interpreter.
 //! All moments, recorded presence and UTC transitions come from the caller.
 use super::{Config, TimeRules, lineage};
-use crate::{front::SubjectType, front_system::Presence, hlc::Hlc, model::Row, op::Op};
+use crate::{
+    front::SubjectType,
+    front_system::{FollowState, Presence, ResolvedFront},
+    hlc::Hlc,
+    model::Row,
+    op::Op,
+};
 use serde_json::{Value, json};
 
 pub type Recorded<'a> = [(&'a str, &'a [Presence])];
 const MINUTE: i128 = 60_000;
 const DAY: i128 = 86_400_000;
 
-/// Unavailable-follow recovery entries are display-only, not presence that can
-/// activate a functional relation (D-181). All resolved-front adapters use this.
-pub fn recorded(fronts: &crate::map::Map<String, crate::front_system::ResolvedFront>) -> Vec<(&str, &[Presence])> {
+/// D-181: which resolved fronts count as recorded presence for a condition. A deleted front is
+/// never present, and an unavailable follow's retained own entries are display-only recovery
+/// fallback. This is the one predicate every front adapter (resolver, preview, display bridge)
+/// uses; display bridges keep unavailable entries in their displayed set, only conditions exclude
+/// them.
+pub fn recorded_presence(deleted: bool, state: FollowState) -> bool {
+    !deleted && state != FollowState::Unavailable
+}
+
+/// Decode `(deleted, state, effective)` from one projected resolved front. Partial and legacy
+/// front objects are tolerated: a missing `deleted` is false, a missing `state` is independent,
+/// and an unknown state is treated as unavailable so it never acts as recorded presence.
+pub fn projected_front(front: &Value) -> (bool, FollowState, Vec<Presence>) {
+    let deleted = front.get("deleted").and_then(Value::as_bool).unwrap_or(false);
+    let state = match front.get("state").and_then(Value::as_str) {
+        Some(s) => {
+            serde_json::from_value::<FollowState>(Value::String(s.to_owned())).unwrap_or(FollowState::Unavailable)
+        }
+        None => FollowState::Independent,
+    };
+    let entries = front
+        .get("effective")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<Vec<Presence>>(v).ok())
+        .unwrap_or_default();
+    (deleted, state, entries)
+}
+
+/// The shared recorded-presence filter for projected fronts. The display bridge and any JSON front
+/// adapter build their condition input through this and [`recorded_presence`], never their own copy.
+pub fn recorded_projected<'a>(
+    fronts: &'a [(&'a str, bool, FollowState, Vec<Presence>)],
+) -> Vec<(&'a str, &'a [Presence])> {
     fronts
         .iter()
-        .filter(|(_, f)| !f.deleted && f.state != crate::front_system::FollowState::Unavailable)
+        .filter(|(_, deleted, state, _)| recorded_presence(*deleted, *state))
+        .map(|(id, _, _, effective)| (*id, effective.as_slice()))
+        .collect()
+}
+
+/// Resolved-front adapter for stage 2 presence; uses the same predicate as [`recorded_projected`].
+pub fn recorded(fronts: &crate::map::Map<String, ResolvedFront>) -> Vec<(&str, &[Presence])> {
+    fronts
+        .iter()
+        .filter(|(_, f)| recorded_presence(f.deleted, f.state))
         .map(|(id, f)| (id.as_str(), f.effective.as_slice()))
         .collect()
 }

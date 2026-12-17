@@ -708,28 +708,29 @@ pub fn device_config(projection: &Value, account: &str) -> Config {
 pub fn identity_shown(projection: &Value, account: &str, at: i64) -> expand::Hidden {
     let cfg = device_config(projection, account);
     let resolved = &projection["front_systems"][account]["resolved"];
-    let mut fronts = Vec::new();
-    // Fronts whose recorded presence may satisfy a row condition: an unavailable follow keeps
-    // its own entries only for recovery display (D-181), as `condition::recorded` says.
-    let mut unavailable = Vec::new();
+    // D-181: an unavailable follow keeps its own entries for recovery display, while deleted
+    // fronts are not displayed and neither unavailable nor deleted fronts satisfy a condition.
+    // Both the displayed set and the condition input go through condition's shared adapters.
+    let mut decoded: Vec<(&str, bool, crate::front_system::FollowState, Vec<crate::front_system::Presence>)> =
+        Vec::new();
     if let Some(named) = resolved.as_object() {
         for (id, front) in named {
-            if front["deleted"] != true {
-                let entries: Vec<crate::front_system::Presence> =
-                    serde_json::from_value(front["effective"].clone()).unwrap_or_default();
-                if front["state"] == "unavailable" {
-                    unavailable.push(id.as_str());
-                }
-                fronts.push((id.as_str(), entries));
-            }
+            let (deleted, state, entries) = condition::projected_front(front);
+            decoded.push((id.as_str(), deleted, state, entries));
         }
     } else {
         let entries: Vec<crate::front::Entry> =
             serde_json::from_value(projection["fronts"][account]["current"].clone()).unwrap_or_default();
-        fronts.push((account, entries.iter().map(crate::front_history::presence).collect()));
+        decoded.push((
+            account,
+            false,
+            crate::front_system::FollowState::Independent,
+            entries.iter().map(crate::front_history::presence).collect(),
+        ));
     }
-    let active: Vec<_> = fronts.iter().map(|(id, e)| (*id, e.as_slice())).collect();
-    let recorded: Vec<_> = active.iter().copied().filter(|(id, _)| !unavailable.contains(id)).collect();
+    let active: Vec<_> =
+        decoded.iter().filter(|(_, deleted, _, _)| !deleted).map(|(id, _, _, e)| (*id, e.as_slice())).collect();
+    let recorded = condition::recorded_projected(&decoded);
     let conditions = condition::eligibility(&cfg, &recorded, at);
     expand::shown(&cfg, &active, at, &conditions)
 }

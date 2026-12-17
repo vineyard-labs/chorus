@@ -316,3 +316,138 @@ fn identity_shown_conditions_read_the_displayed_recorded_fronts() {
         assert_eq!(!got.groups.is_empty(), grouped, "{state}: {got:?}");
     }
 }
+
+/// F2 / F6: the display bridge and the resolver share one D-181 recorded-presence predicate across
+/// every follow state, deleted exclusion, partial front JSON and the legacy `fronts` fallback.
+#[test]
+fn identity_shown_conditions_follow_the_shared_recorded_predicate() {
+    use chorus_core::front_system::{FollowState, Presence, ResolvedFront};
+    use chorus_core::map::Map as BTreeMap;
+
+    let data: Value =
+        serde_json::from_str(include_str!("../../../fixtures/identity/relations/dual_groups.json")).unwrap();
+    let original =
+        data["cases"].as_array().unwrap().iter().find(|c| c["name"] == "ab primary").unwrap()["projection"].clone();
+    let entry = |id: &str| json!({"subject_type":"member","subject_id":id,"layer_id":"front","is_primary":id == "b"});
+    let effective = json!([entry("a"), entry("b")]);
+    let states: [(&str, FollowState, bool); 4] = [
+        ("independent", FollowState::Independent, true),
+        ("following", FollowState::Following, true),
+        ("overridden", FollowState::Overridden, true),
+        ("unavailable", FollowState::Unavailable, false),
+    ];
+    for (name, state, recorded) in states {
+        let entries: Vec<Presence> = serde_json::from_value(effective.clone()).unwrap();
+        let decoded_state = serde_json::from_value::<FollowState>(json!(name)).unwrap();
+        assert_eq!(decoded_state, state);
+        let projected = [("acct", false, decoded_state, entries.clone())];
+        let from_projection = condition::recorded_projected(&projected);
+        let mut typed = BTreeMap::new();
+        typed.insert(
+            "acct".to_string(),
+            ResolvedFront {
+                id: "acct".into(),
+                name: "Body".into(),
+                deleted: false,
+                own: entries.clone(),
+                effective: entries.clone(),
+                source: None,
+                state,
+                issue: None,
+                authorship: entries.clone(),
+                notifications: entries.clone(),
+                purpose_candidates: Default::default(),
+            },
+        );
+        let from_resolver = condition::recorded(&typed);
+        assert_eq!(
+            from_projection.iter().map(|(id, e)| (*id, *e)).collect::<Vec<_>>(),
+            from_resolver.iter().map(|(id, e)| (*id, *e)).collect::<Vec<_>>(),
+            "{name}: the shared predicate gives the resolver's answer"
+        );
+        assert_eq!(!from_projection.is_empty(), recorded, "{name}: recorded presence");
+
+        // The display bridge's condition input follows the same predicate for full JSON.
+        let mut p = original.clone();
+        p["rows"]["relationship"]["r"]["fields"]["condition"] = json!({"present":{"who":{"member":"a"}}});
+        p.as_object_mut().unwrap().remove("fronts");
+        p["front_systems"] = json!({"acct":{"resolved":{"acct":{"deleted":false,"state":name,"effective":effective}}}});
+        let got = identity_shown(&p, "acct", 10);
+        assert_eq!(!got.groups.is_empty(), recorded, "{name}: condition sees recorded presence");
+
+        // Availability still leaves an unavailable follow visible for recovery display: an
+        // unconditional Dual row still acts on its entries while the condition above stays false.
+        if state == FollowState::Unavailable {
+            p["rows"]["relationship"]["r"]["fields"]["condition"] = json!(true);
+            let got = identity_shown(&p, "acct", 10);
+            assert!(!got.hidden_lists.is_empty(), "unavailable follow keeps its display entries for recovery: {got:?}");
+        }
+    }
+
+    // A deleted front is neither displayed nor recorded.
+    let mut p = original.clone();
+    p["rows"]["relationship"]["r"]["fields"]["condition"] = json!(true);
+    p.as_object_mut().unwrap().remove("fronts");
+    p["front_systems"] =
+        json!({"acct":{"resolved":{"acct":{"deleted":true,"state":"independent","effective":effective}}}});
+    let got = identity_shown(&p, "acct", 10);
+    assert!(got.hidden_fronts.is_empty(), "deleted front is never displayed: {got:?}");
+    let projected = ("acct", true, FollowState::Independent, Vec::new());
+    assert!(condition::recorded_projected(&[projected]).is_empty(), "deleted front is never recorded");
+
+    // Partial JSON (no `state`, no `deleted`) and an unknown state decode through the same predicate.
+    let (deleted, state, entries) = condition::projected_front(&json!({"effective": effective}));
+    assert!(!deleted && state == FollowState::Independent && entries.len() == 2);
+    let mut p = original.clone();
+    p["rows"]["relationship"]["r"]["fields"]["condition"] = json!({"present":{"who":{"member":"a"}}});
+    p.as_object_mut().unwrap().remove("fronts");
+    p["front_systems"] = json!({"acct":{"resolved":{"acct":{"effective":effective}}}});
+    assert!(!identity_shown(&p, "acct", 10).groups.is_empty(), "partial front JSON still records presence");
+    let (_, unknown, _) = condition::projected_front(&json!({"state":"future_state","effective":effective}));
+    assert_eq!(unknown, FollowState::Unavailable, "an unknown state never acts as recorded presence");
+
+    // The legacy `fronts` fallback (no `front_systems`) feeds the same predicate.
+    let mut legacy = original.clone();
+    legacy["rows"]["relationship"]["r"]["fields"]["condition"] = json!({"present":{"who":{"member":"a"}}});
+    assert!(!identity_shown(&legacy, "acct", 10).groups.is_empty(), "legacy fronts fallback records presence");
+}
+
+/// F6: a remap preview reads its eligible rows through the same recorded-presence input as the
+/// resolver (condition-bearing rows are active only while their condition holds).
+#[test]
+fn remap_preview_reads_condition_bearing_rows_from_recorded_presence() {
+    use chorus_core::front::SubjectType;
+    use chorus_core::front_system::Presence;
+
+    let run = |condition: Value| {
+        let mut cfg = config(condition);
+        cfg.members.insert("c".into(), Member { id: "c".into(), ..Member::default() });
+        let remap: lineage::Remap = serde_json::from_value(json!({
+            "id": "rm",
+            "effective_at": 50,
+            "scope": "partial",
+            "entries": [{"id": "e1", "from": ["a"], "to": ["c"], "mode": "replaced", "past": "heirs"}]
+        }))
+        .unwrap();
+        let system = System::legacy(
+            "acct",
+            vec![Presence {
+                subject_type: SubjectType::Member,
+                subject_id: "a".into(),
+                layer_id: "front".into(),
+                is_primary: false,
+            }],
+        );
+        let presence = Current { resolved: system.resolve(), system };
+        let moment = Moment { at: 100, presence: &presence, reader: None };
+        remap::preview(&cfg, &moment, &Default::default(), &Default::default(), &remap)
+    };
+    let active = run(json!({"present":{"who":{"member":"a"}}}));
+    let inactive = run(json!({"present":{"who":{"member":"missing"}}}));
+    let relation = |p: &remap::Preview| {
+        p.gains.iter().any(|g| g.what == remap::What::Relation && g.id == "r")
+            || p.losses.iter().any(|l| l.what == remap::What::Relation && l.id == "r")
+    };
+    assert!(relation(&active), "a satisfied condition keeps the row in the preview");
+    assert!(!relation(&inactive), "a false condition drops the row from the preview");
+}
