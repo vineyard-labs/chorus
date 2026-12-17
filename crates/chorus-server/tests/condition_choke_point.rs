@@ -3,12 +3,50 @@ mod common;
 use common::source_scan::{blank, collect_rs_files, is_ident, lex, test_module_ranges};
 use std::path::Path;
 
+fn allowed_reader(path: &str) -> bool {
+    matches!(
+        path,
+        "crates/chorus-core/src/identity/condition.rs"
+            | "crates/chorus-core/src/op.rs"
+            | "crates/chorus-server/src/project.rs"
+            | "crates/chorus-server/src/ingest.rs"
+            | "crates/chorus-core/src/identity/preview.rs"
+    )
+}
+
+fn tokens(code: &[char]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < code.len() {
+        let c = code[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if is_ident(c) {
+            let start = i;
+            while i < code.len() && is_ident(code[i]) {
+                i += 1;
+            }
+            out.push(code[start..i].iter().collect());
+        } else if c == ':' && code.get(i + 1) == Some(&':') {
+            out.push("::".into());
+            i += 2;
+        } else {
+            out.push(c.to_string());
+            i += 1;
+        }
+    }
+    out
+}
+
 fn scan(path: &str, src: &str) -> Vec<String> {
     let mut parsed = lex(src);
     let ranges = test_module_ranges(&parsed.code);
     for &(a, b) in &ranges {
         blank(&mut parsed.code, a, b);
     }
+    // Identifier tokens come from code with every string content blanked: a string literal
+    // `"condition"` is handled by the literal check below, not as an identifier.
+    let toks = tokens(&parsed.code);
     // Restore only the field-name literal, so indexing/get reads are recognized
     // without treating comments or example strings as executable source.
     for &(a, b) in &parsed.strings {
@@ -18,8 +56,7 @@ fn scan(path: &str, src: &str) -> Vec<String> {
         }
     }
     let code: String = parsed.code.iter().filter(|c| !c.is_whitespace()).collect();
-    let allowed = path.ends_with("/identity/condition.rs")
-        || ["op.rs", "project.rs", "ingest.rs", "preview.rs"].iter().any(|n| path.ends_with(&format!("/{n}")));
+    let allowed = allowed_reader(path);
     let mut out = Vec::new();
     let direct =
         code.match_indices(".condition").any(|(i, _)| code[i + 10..].chars().next().is_none_or(|c| !is_ident(c)));
@@ -28,6 +65,47 @@ fn scan(path: &str, src: &str) -> Vec<String> {
             || ["[\"condition\"]", ".get(\"condition\")", ".get_mut(\"condition\")"].iter().any(|p| code.contains(p)))
     {
         out.push(format!("condition read outside the choke point: {path}"));
+    }
+    // Destructuring/pattern bindings and bound reads use the identifier directly (F5):
+    // `Relation { condition, .. }`, `Relation { condition: c, .. }`, `let condition = ...`.
+    // Path segments (`condition::...`), module declarations, field declarations and the
+    // default initializer in the type definition are not reads.
+    for (i, t) in toks.iter().enumerate() {
+        if t != "condition" {
+            continue;
+        }
+        let prev = i.checked_sub(1).and_then(|k| toks.get(k)).map(String::as_str);
+        let next = toks.get(i + 1).map(String::as_str);
+        let next2 = toks.get(i + 2).map(String::as_str);
+        let benign = matches!(prev, Some("." | "::" | "mod"))
+            || next == Some("::")
+            || (prev == Some("pub") && next == Some(":"))
+            || (next == Some(":") && next2 == Some("None"));
+        if !allowed && !benign {
+            out.push(format!("condition identifier read outside the choke point: {path}"));
+            break;
+        }
+    }
+    // A dynamic key (`let key = "condition"; p.get(key)`) hides the field name from the
+    // syntax checks. Only the catalogue/type metadata files may spell it as a bare literal.
+    let literal = parsed.strings.iter().any(|&(a, b)| {
+        parsed.chars[a..b].iter().collect::<String>() == "condition" && !ranges.iter().any(|&(x, y)| x <= a && a < y)
+    });
+    let metadata_literal = path == "crates/chorus-core/src/sync.rs" || path == "crates/chorus-core/src/seal/classes.rs";
+    if !allowed && !metadata_literal && literal {
+        out.push(format!("dynamic condition field literal outside the choke point: {path}"));
+    }
+    // Time-rule arithmetic is part of the same choke point: only condition.rs reads schedule
+    // transitions/coverage/binding clocks.
+    if path != "crates/chorus-core/src/identity/condition.rs"
+        && [".transitions", ".covered_until", ".tz_clock"].iter().any(|p| {
+            code.match_indices(p).any(|(i, _)| {
+                let rest = &code[i + p.len()..];
+                rest.chars().next().is_none_or(|c| !is_ident(c))
+            })
+        })
+    {
+        out.push(format!("time-rule arithmetic outside the choke point: {path}"));
     }
     if path.starts_with("crates/chorus-core/") {
         if parsed.code.iter().collect::<String>().split(|c: char| !is_ident(c)).any(|t| {
@@ -77,6 +155,11 @@ fn conditions_have_one_choke_point_and_core_has_no_timezone_database() {
     let mut errors = Vec::new();
     for path in files {
         let name = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        // Standalone test modules under `src` (e.g. identity/tests.rs) are cfg(test)-only,
+        // like the inline `#[cfg(test)] mod` blocks the scanner already blanks.
+        if name.ends_with("/tests.rs") {
+            continue;
+        }
         errors.extend(scan(&name, &std::fs::read_to_string(path).unwrap()));
     }
     let cargo = std::fs::read_to_string(root.join("crates/chorus-core/Cargo.toml")).unwrap();
@@ -94,6 +177,13 @@ fn guard_catches_planted_condition_and_timezone_bypasses() {
         "if row . condition == true {}",
         r#"if p["condition"] == true {}"#,
         r#"if p.get("condition").is_some() {}"#,
+        "fn leak(r: Relation) { let Relation { condition, .. } = r; let _ = condition.is_some(); }",
+        "fn leak(r: Relation) { let Relation { condition: c, .. } = r; let _ = c.is_some(); }",
+        "fn leak(r: Relation) { let Relation { mut condition, .. } = r; let _ = condition; }",
+        r#"let key = "condition"; if p.get(key).is_some() {}"#,
+        "let t = rules.transitions.last().map(|x| x.0);",
+        "let u = rules.covered_until;",
+        "let c = rules.tz_clock;",
         "use chrono::Local;",
         "use chrono as c;",
         "let t=std::time::SystemTime::now();",
@@ -103,8 +193,28 @@ fn guard_catches_planted_condition_and_timezone_bypasses() {
     }
     assert!(scan(path, "// row.condition\nlet x=1; /* p[\"condition\"] */").is_empty());
     assert!(scan(path, r#"let example = "row.condition";"#).is_empty());
-    assert!(scan(path, "#[cfg(test)] mod tests { fn x(){ row.condition; } }").is_empty());
+    assert!(scan(path, "#[cfg(test)] mod tests { fn x(){ let key = \"condition\"; row.condition; } }").is_empty());
     assert!(!scan(path, "#[cfg(test)] mod tests {}\nfn real(){row.condition;}").is_empty());
     assert!(scan("crates/chorus-core/src/identity/condition.rs", "row.condition;").is_empty());
+    assert!(scan("crates/chorus-core/src/identity/condition.rs", "rules.transitions[0];").is_empty());
     assert!(!scan("crates/chorus-core/src/identity/condition.rs", "chrono::Local::now();").is_empty());
+    // Allow-list entries are exact files, never any nested file with the same basename (F5).
+    for allowed in [
+        "crates/chorus-core/src/identity/condition.rs",
+        "crates/chorus-core/src/op.rs",
+        "crates/chorus-server/src/project.rs",
+        "crates/chorus-server/src/ingest.rs",
+        "crates/chorus-core/src/identity/preview.rs",
+    ] {
+        assert!(scan(allowed, "row.condition;").is_empty(), "{allowed} is the allow-listed path");
+    }
+    for nested in [
+        "crates/chorus-core/src/nested/project.rs",
+        "crates/chorus-server/src/nested/ingest.rs",
+        "crates/chorus-core/src/identity/nested/op.rs",
+        "crates/chorus-core/src/nested/preview.rs",
+        "crates/chorus-core/src/identity/nested/condition.rs",
+    ] {
+        assert!(!scan(nested, "row.condition;").is_empty(), "nested lookalike {nested} must be scanned");
+    }
 }
