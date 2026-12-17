@@ -5109,3 +5109,13 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   before starting the full export. Checking once left an empty document on the emulator.
 - Back can hide a Material sheet before its dismiss callback. On Keep editing, mount the drawer
   again with the retained step and draft so the selection stays visible.
+
+## Identity R2a2: reference/server refusal order for foreign-scope relation writes (2026-12-17)
+
+- A `relationship.set` (and `field.set_value`, `highlight.*`, `group.*_member`) written into
+  another account's scope and naming that account's members is refused by both sides, but at
+  different gates: the access reference answers G0 `foreign_reference` ("that member belongs to
+  another account"), while the server answers G1 `scope_writable` ("account:... not writable").
+  Both refuse with `forbidden`, so it is not a safety gap. `access_differential_with_relations_matches_reference`
+  writes foreign-scope rows in the writer's own scope to avoid this known ordering difference;
+  fixing the server's ingest gate order belongs to a later ingest slice, not R2a2.

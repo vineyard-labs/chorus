@@ -278,7 +278,7 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | `post.edit` / `post.delete` / `post.set_visibility` | | APP / LWW-F |
 | `draft.set` / `draft.delete` | composer drafts (per channel or post), synced | LWW-F |
 | `highlight.add` / `highlight.remove` / `highlight.reorder` | `{profile_member_id, post_id, sort_key}` | SET + LWW-F |
-| `relationship.set` | `{form, type_id, note, to_label, visibility, since_at, until_at, certain, condition, supersedes, migration_source, priority, ends, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present}` (v2–v3 sparse, IDENTITY §3.2, D-537: v3 adds `"inherit"` override reset; v1 unchanged) | LWW-F |
+| `relationship.set` | `{form, type_id, note, to_label, visibility, since_at, until_at, certain, condition, supersedes, migration_source, priority, ends, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present}` (v2–v3 sparse, IDENTITY §3.2, D-537: v3 adds `"inherit"` override reset; v2 ends must fit the resolved type (`identity::ends_fit_type`), so a type with `directional` unset and not symmetric refuses `peer` ends; v1 unchanged) | LWW-F |
 | `relationship.delete` | | LWW-F |
 | `reltype.set` | `{arity, directional, reciprocal, transitive, exclusive, template, priority, ends, see, act, side, shown, listed, posts, see_messages, inseparable, one_shown, present}` (v2 sparse, IDENTITY §3.2, v1 unchanged) | LWW-F |
 | `reltype.delete` | | LWW-F |
