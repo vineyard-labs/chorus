@@ -69,6 +69,11 @@ CREATE INDEX op_entity ON op(entity_id);
 -- ops pointing at a message (0005): late public sends release them, purge finds them
 CREATE INDEX op_message_ref ON op(json_extract(payload, '$.message_id'))
   WHERE json_extract(payload, '$.message_id') IS NOT NULL;
+-- 0046 (D-119, SPEC 9): member-only partial covering index for ingest::foreign_scope; the kind
+-- list is catalogue order and must match ingest::kinds_writing("member") (tested).
+CREATE INDEX op_member_scope ON op(entity_id, scope, status, kind)
+  WHERE status = 'applied' AND kind IN ('member.create', 'member.set', 'member.archive',
+    'member.unarchive', 'member.delete', 'member.restore');
 ```
 
 Rules:

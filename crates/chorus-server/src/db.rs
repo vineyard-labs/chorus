@@ -65,6 +65,9 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     // Contains link columns + canonical pref.op_id. Reserved in NUMBERS.md.
     ("0044_rel_prov", include_str!("../migrations/0044_rel_prov.sql")),
     ("0045_time_rules", include_str!("../migrations/0045_time_rules.sql")),
+    // I-S2 (SPEC §9, D-119): member-only partial covering index for `ingest::foreign_scope`.
+    // Reserved in NUMBERS.md as 0046 after R2b's 0045.
+    ("0046_member_scope", include_str!("../migrations/0046_member_scope.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.

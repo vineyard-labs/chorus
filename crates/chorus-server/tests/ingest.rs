@@ -152,6 +152,34 @@ fn rejects_invalid_and_forbidden() {
     assert_eq!(oplog::count(&c).unwrap(), 0);
 }
 
+/// D-119 + I-S2: an earlier foreign-scope `member.set` stored before the local `member.create`
+/// arrives still owns the entity; the create is refused in the existing not-found/foreign wording
+/// and nothing is stored.
+#[test]
+fn foreign_member_set_before_local_create_is_refused() {
+    let (c, a, b) = setup();
+    let entity = new_id(NOW as u64, [180; 10]);
+    let foreign_id = new_id(NOW as u64, [181; 10]);
+    c.execute(
+        "INSERT INTO op(id, scope, kind, entity_id, payload, hlc, account_id, device_id,
+                        occurred_at, device_at, tz_offset_min, received_at, status)
+         VALUES (?1, ?2, 'member.set', ?3, '{}', '01a0c27d1e3f-0001-00000000', ?4, 'dev',
+                 ?5, ?5, 0, ?5, 'applied')",
+        rusqlite::params![foreign_id, format!("account:{b}"), &entity, &b, NOW],
+    )
+    .unwrap();
+    let mut create = op(182, "member.create", &format!("account:{a}"), json!({"name": "Kai"}), NOW);
+    create.entity_id = Some(entity);
+    let (ack, accepted) = ingest::accept(&c, &session(&a, 0), create, NOW, false).unwrap();
+    assert!(accepted.is_none());
+    let err = ack.error.expect("the earlier foreign member.set owns the entity");
+    assert_eq!(
+        (err.code.as_str(), err.message.as_str(), err.retry),
+        ("forbidden", "that member belongs to another account", false)
+    );
+    assert_eq!(oplog::count(&c).unwrap(), 1, "it left the seeded foreign op and stored nothing else");
+}
+
 #[test]
 fn duplicate_live_emoji_names_are_rejected_without_losing_ops() {
     let (c, admin, other) = setup();

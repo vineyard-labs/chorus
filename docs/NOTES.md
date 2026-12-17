@@ -5128,3 +5128,17 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   before starting the full export. Checking once left an empty document on the emulator.
 - Back can hide a Material sheet before its dismiss callback. On Keep editing, mount the drawer
   again with the retained step and draft so the selection stays visible.
+
+## Member scope lookup index (I-S2, 2026-12-17)
+
+- `ingest::foreign_scope` stays the one D-119 ownership rule; for `member` only it asks two ordered
+  ranges (`scope < ?2` / `scope > ?2`) in one `UNION ALL` statement, serving `op_member_scope`
+  (migration 0046: partial covering `(entity_id, scope, status, kind)` `WHERE status = 'applied' AND
+  kind IN (...)` in catalogue order). Other home tables keep the `scope <> ?2` query.
+- **SQLite traps:** a partial index's `IN (...)` list only matches with the same literal order as
+  the index predicate (catalogue order here); reversing it drops the index. With `ANALYZE` statistics
+  on a log with many unique message entities, `scope <> ?2` (no stats: scans same-scope entries; with
+  stats: may fall back to `op_entity`) and `scope < ?2 OR scope > ?2` (no multi-index OR split) are
+  not safe; the two ordered branches keep `SEARCH op USING COVERING INDEX op_member_scope
+  (entity_id=? AND scope<?/scope>?)` before and after `ANALYZE`. Tests:
+  `ingest::member_scope_tests` (bundled SQLite 3.53.2).
