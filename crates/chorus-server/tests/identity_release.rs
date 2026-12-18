@@ -30,7 +30,9 @@ fn backup_rebuild_keeps_waiting_provenance_and_committed_view() {
     let mut restored = db::open(&path).unwrap();
     chorus_server::project::rebuild(&mut restored).unwrap();
     journal::verify(&restored).unwrap();
-    let waiting = journal::waiting_plan(&restored, "s", V).unwrap().unwrap();
+    let raw: String =
+        restored.query_row("SELECT staged -> '$.input' FROM identity_release_viewer", [], |r| r.get(0)).unwrap();
+    let waiting: PlanInput = serde_json::from_str(&raw).unwrap();
     assert_eq!(waiting.pending, input.pending);
     assert!(waiting.stored.iter().any(|s| s.reader.is_some()));
     assert_eq!(original.validator, journal::released_view(&restored, "s", V).unwrap().unwrap().validator);
@@ -52,6 +54,47 @@ fn replacement_fact_keeps_the_waiting_revision_floor() {
     assert!(journal::process_due(&c, 33_000_000).unwrap().is_empty());
     assert!(journal::process_due(&c, 39_999_999).unwrap().is_empty());
     assert_eq!(journal::process_due(&c, 40_000_000).unwrap().len(), 1);
+}
+
+#[test]
+fn staged_proof_covers_the_stored_input_before_defaults() {
+    use sha2::{Digest, Sha256};
+    let c = memory();
+    journal::stage(&c, "s", V, case("time-only")).unwrap();
+    // A writer with a different schema omits a default and includes an unknown field.
+    let raw: String = c.query_row("SELECT json_set(json_remove(staged,'$.input.facts[0].accepted_at'),'$.input.future',1) -> '$.input' FROM identity_release_viewer", [], |r| r.get(0)).unwrap();
+    let bytes = format!(r#"["s","identity_release_viewer","v",0,{raw}]"#);
+    let proof = format!("{:x}", Sha256::digest(bytes));
+    c.execute(
+        "UPDATE identity_release_viewer SET staged=json_set(staged,'$.input',json(?1),'$.proof',?2)",
+        [raw, proof],
+    )
+    .unwrap();
+    journal::verify(&c).unwrap();
+    assert_eq!(journal::process_due(&c, 32_475_000).unwrap().len(), 1);
+}
+
+#[test]
+fn damaged_rows_do_not_block_other_releases_or_backup() {
+    let c = memory();
+    for source in ["bad", "bad_view", "good"] {
+        journal::stage(&c, source, V, case("time-only")).unwrap();
+    }
+    c.execute("UPDATE identity_release_viewer SET staged='{}' WHERE source_id='bad'", []).unwrap();
+    c.execute("UPDATE identity_release_viewer SET released='{}' WHERE source_id='bad_view'", []).unwrap();
+    let notices = journal::process_due(&c, 32_475_000).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].source, "good");
+    assert_eq!(journal::verify(&c).unwrap(), 2);
+    assert!(journal::stage(&c, "bad", V, case("time-only")).is_err());
+    let kept: i64 = c
+        .query_row(
+            "SELECT count(*) FROM identity_release_viewer WHERE staged IS NOT NULL AND due_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 2);
 }
 
 #[test]
@@ -187,6 +230,6 @@ fn registry_and_restore() {
     journal::stage(&c, "s", V, case("time-only")).unwrap();
     journal::verify(&c).unwrap();
     c.execute("UPDATE identity_release_viewer SET due_at=1", []).unwrap();
-    assert!(journal::verify(&c).is_err());
+    assert_eq!(journal::verify(&c).unwrap(), 1);
     assert!(journal::process_due(&c, 1).unwrap().is_empty());
 }

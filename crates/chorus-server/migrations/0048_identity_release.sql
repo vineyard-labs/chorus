@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS identity_release_viewer (
     audience_id TEXT NOT NULL,
     staged TEXT CHECK(json_valid(staged)),
     due_at INTEGER,
+    quarantined INTEGER NOT NULL DEFAULT 0,
     released TEXT CHECK(json_valid(released)),
     PRIMARY KEY(source_id, audience_id),
     CHECK(due_at IS NULL OR staged IS NOT NULL)
@@ -14,6 +15,7 @@ CREATE TABLE IF NOT EXISTS identity_release_space (
     audience_id TEXT NOT NULL,
     staged TEXT CHECK(json_valid(staged)),
     due_at INTEGER,
+    quarantined INTEGER NOT NULL DEFAULT 0,
     released TEXT CHECK(json_valid(released)),
     PRIMARY KEY(source_id, audience_id),
     CHECK(due_at IS NULL OR staged IS NOT NULL)

@@ -5,6 +5,7 @@ use anyhow::{Result, ensure};
 use chorus_core::identity::release::{self, Observable, PlanInput};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -52,23 +53,27 @@ impl Audience<'_> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Candidate {
+struct Candidate<T = PlanInput> {
     seq: i64,
-    input: PlanInput,
+    input: T,
     proof: String,
 }
 
 impl Candidate {
-    fn proof(source: &str, a: Audience, seq: i64, input: &PlanInput) -> Result<String> {
+    fn proof(source: &str, a: Audience, seq: i64, input: impl Serialize) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(source, a.table(), a.id(), seq, input))?)))
+    }
+
+    // Authenticate the stored bytes before applying defaults or skipping unknown fields.
+    fn parse(source: &str, a: Audience, raw: &str) -> Result<Self> {
+        let row: Candidate<Box<RawValue>> = serde_json::from_str(raw)?;
+        ensure!(row.proof == Self::proof(source, a, row.seq, &row.input)?, "invalid staged identity provenance");
+        Ok(Self { seq: row.seq, input: serde_json::from_str(row.input.get())?, proof: row.proof })
     }
 
     // The same transaction checks every account that supplied access or a delay,
     // plus shared membership. Unrelated accounts and chat traffic cannot starve a timer.
     fn current(&self, c: &Connection, source: &str, a: Audience) -> Result<bool> {
-        if self.proof != Self::proof(source, a, self.seq, &self.input)? {
-            return Ok(false);
-        }
         let now = watermark(c)?;
         if now <= self.seq {
             return Ok(now == self.seq);
@@ -102,9 +107,9 @@ pub struct View {
     pub observable: Observable,
 }
 #[derive(Serialize, Deserialize)]
-pub struct Released {
+pub struct Released<T = Vec<View>> {
     pub validator: String,
-    pub actions: Vec<View>,
+    pub actions: T,
 }
 pub struct Notice {
     pub source: String,
@@ -112,7 +117,7 @@ pub struct Notice {
     pub space: Option<String>,
     pub validator: String,
 }
-fn validator(source: &str, a: Audience, views: &[View]) -> Result<String> {
+fn validator(source: &str, a: Audience, views: impl Serialize) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(source, a.table(), a.id(), views))?)))
 }
 
@@ -167,23 +172,22 @@ fn evaluate(input: &PlanInput, a: Audience) -> Option<(i64, Vec<View>)> {
 
 /// Private input for policy rejudgment only. Contains other readers' delay
 /// provenance and must never be sent to a client.
-pub fn waiting_plan(c: &Connection, source: &str, a: Audience) -> Result<Option<PlanInput>> {
+pub(crate) fn waiting_plan(c: &Connection, source: &str, a: Audience) -> Result<Option<PlanInput>> {
     let table = a.table();
-    let old: Option<String> = c
-        .query_row(
-            &format!("SELECT staged FROM {table} WHERE source_id=?1 AND audience_id=?2"),
-            params![source, a.id()],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    let Some(raw) = old else { return Ok(None) };
-    let candidate: Candidate = serde_json::from_str(&raw)?;
-    ensure!(
-        candidate.proof == Candidate::proof(source, a, candidate.seq, &candidate.input)?,
-        "invalid staged identity provenance"
-    );
-    Ok(Some(candidate.input))
+    let mut st = c.prepare_cached(&format!(
+        "SELECT staged,due_at,released,quarantined FROM {table} WHERE source_id=?1 AND audience_id=?2"
+    ))?;
+    let mut rows = st.query(params![source, a.id()])?;
+    let Some(row) = rows.next()? else { return Ok(None) };
+    ensure!(!row.get::<_, bool>(3)?, "quarantined identity revision");
+    let checked = check(
+        source,
+        a,
+        row.get::<_, Option<String>>(0)?.as_deref(),
+        row.get(1)?,
+        row.get::<_, Option<String>>(2)?.as_deref(),
+    )?;
+    Ok(checked.candidate.map(|c| c.input))
 }
 
 /// Replace the complete waiting revision, carrying forward the journal's original
@@ -226,9 +230,31 @@ pub fn released_view(c: &Connection, source: &str, a: Audience) -> Result<Option
         .optional()?
         .flatten();
     let Some(raw) = raw else { return Ok(None) };
-    let released: Released = serde_json::from_str(&raw)?;
+    parse_released(source, a, &raw).map(Some)
+}
+
+fn parse_released(source: &str, a: Audience, raw: &str) -> Result<Released> {
+    let released: Released<Box<RawValue>> = serde_json::from_str(raw)?;
     ensure!(released.validator == validator(source, a, &released.actions)?, "invalid identity validator");
-    Ok(Some(released))
+    Ok(Released { validator: released.validator, actions: serde_json::from_str(released.actions.get())? })
+}
+
+struct Checked {
+    candidate: Option<Candidate>,
+    previous: Option<Released>,
+    actions: Option<Vec<View>>,
+}
+
+fn check(source: &str, a: Audience, staged: Option<&str>, due: Option<i64>, released: Option<&str>) -> Result<Checked> {
+    let previous = released.map(|raw| parse_released(source, a, raw)).transpose()?;
+    let candidate = staged.map(|raw| Candidate::parse(source, a, raw)).transpose()?;
+    let actions = if let Some(due) = due {
+        let ready = candidate.as_ref().and_then(|row| evaluate(&row.input, a));
+        Some(ready.filter(|(at, _)| *at == due).ok_or_else(|| anyhow::anyhow!("identity schedule mismatch"))?.1)
+    } else {
+        None
+    };
+    Ok(Checked { candidate, previous, actions })
 }
 
 /// A single commit covers the snapshot, all front/layer views, selector nulls,
@@ -236,33 +262,39 @@ pub fn released_view(c: &Connection, source: &str, a: Audience) -> Result<Option
 pub fn process_due(c: &Connection, now: i64) -> Result<Vec<Notice>> {
     let tx = c.unchecked_transaction()?;
     let mut notices = Vec::new();
+    let mut damaged = 0;
     for space in [false, true] {
         let audience = |id| if space { Audience::Space(id) } else { Audience::Viewer(id) };
         let table = audience("").table();
         let rows = tx
             .prepare_cached(&format!(
-                "SELECT source_id,audience_id,staged,due_at FROM {table} WHERE due_at<=?1 ORDER BY due_at LIMIT 64"
+                "SELECT source_id,audience_id,staged,due_at,released FROM {table} WHERE due_at<=?1 ORDER BY due_at LIMIT 64"
             ))?
             .query_map([now], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_,Option<String>>(4)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (source, id, raw, due) in rows {
+        for (source, id, raw, due, old) in rows {
             let a = if space { Audience::Space(&id) } else { Audience::Viewer(&id) };
-            let candidate: Candidate = serde_json::from_str(&raw)?;
-            // Until the external reader can rebuild a changed access projection, a
-            // different op horizon invalidates the proof. Preserve schedules for restaging.
-            let ready = evaluate(&candidate.input, a).filter(|(at, _)| *at == due);
-            if ready.is_none() || !candidate.current(&tx, &source, a)? {
+            let Ok(Checked { candidate: Some(candidate), previous, actions: Some(actions) }) =
+                check(&source, a, Some(&raw), Some(due), old.as_deref())
+            else {
+                tx.execute(
+                    &format!("UPDATE {table} SET due_at=NULL,quarantined=1 WHERE source_id=?1 AND audience_id=?2"),
+                    params![source, id],
+                )?;
+                damaged += 1;
+                continue;
+            };
+            if !candidate.current(&tx, &source, a)? {
                 tx.execute(
                     &format!("UPDATE {table} SET due_at=NULL WHERE source_id=?1 AND audience_id=?2"),
                     params![source, id],
                 )?;
                 continue;
             }
-            let (_, actions) = ready.unwrap();
             let validator = validator(&source, a, &actions)?;
-            let unchanged = released_view(&tx, &source, a)?.is_some_and(|v| v.validator == validator);
+            let unchanged = previous.is_some_and(|v| v.validator == validator);
             let released = Released { validator: validator.clone(), actions };
             tx.execute(
                 &format!(
@@ -281,40 +313,50 @@ pub fn process_due(c: &Connection, now: i64) -> Result<Vec<Notice>> {
         }
     }
     tx.commit()?;
+    if damaged > 0 {
+        tracing::warn!(damaged, "quarantined identity revisions");
+    }
     Ok(notices)
 }
 
 /// Called on the migrated backup copy, including restores of older schemas
 /// whose journal starts empty. Never seed an absent snapshot from projections.
-pub fn verify(c: &Connection) -> Result<()> {
+pub fn verify(c: &Connection) -> Result<usize> {
+    let mut damaged = 0;
     for is_space in [false, true] {
         let table = if is_space { Audience::Space("") } else { Audience::Viewer("") }.table();
-        let mut st = c.prepare(&format!("SELECT source_id,audience_id,staged,due_at FROM {table}"))?;
+        let mut st =
+            c.prepare(&format!("SELECT source_id,audience_id,staged,due_at,released,quarantined FROM {table}"))?;
         let mut rows = st.query([])?;
         while let Some(row) = rows.next()? {
             let source: String = row.get(0)?;
             let id: String = row.get(1)?;
             let a = if is_space { Audience::Space(&id) } else { Audience::Viewer(&id) };
-            released_view(c, &source, a)?;
-            if let Some(raw) = row.get::<_, Option<String>>(2)? {
-                let candidate: Candidate = serde_json::from_str(&raw)?;
-                ensure!(
-                    candidate.proof == Candidate::proof(&source, a, candidate.seq, &candidate.input)?,
-                    "invalid staged identity provenance"
-                );
-                if let Some(due) = row.get::<_, Option<i64>>(3)? {
-                    ensure!(
-                        evaluate(&candidate.input, a).is_some_and(|(at, _)| at == due),
-                        "identity schedule mismatch"
-                    );
-                }
+            if row.get::<_, bool>(5)?
+                || check(
+                    &source,
+                    a,
+                    row.get::<_, Option<String>>(2)?.as_deref(),
+                    row.get(3)?,
+                    row.get::<_, Option<String>>(4)?.as_deref(),
+                )
+                .is_err()
+            {
+                damaged += 1;
             }
         }
     }
     let mut st = c.prepare("SELECT manifest FROM identity_companion_stage")?;
     for raw in st.query_map([], |r| r.get::<_, String>(0))? {
         let raw = raw?;
-        ensure!(manifest_ok(&serde_json::from_str::<Vec<&str>>(&raw)?), "invalid manifest");
+        if !serde_json::from_str::<Vec<String>>(&raw)
+            .is_ok_and(|ids| manifest_ok(&ids.iter().map(String::as_str).collect::<Vec<_>>()))
+        {
+            damaged += 1;
+        }
     }
-    Ok(())
+    if damaged > 0 {
+        tracing::warn!(damaged, "backup contains damaged identity journal rows");
+    }
+    Ok(damaged)
 }
