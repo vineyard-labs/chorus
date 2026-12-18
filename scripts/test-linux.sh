@@ -36,9 +36,7 @@ say() { printf '\n\033[36m== %s\033[0m\n' "$*"; }
 
 if [ "$build" = 1 ]; then
   say "web app"
-  (cd "$root" && cargo build -p chorus-wasm --target wasm32-unknown-unknown --profile wasm)
-  wasm="${CARGO_TARGET_DIR:-$root/target}/wasm32-unknown-unknown/wasm/chorus_wasm.wasm"
-  wasm-bindgen "$wasm" --out-dir "$root/web/src/lib/core/pkg" --target web
+  node "$root/web/build-core.mjs"
   (cd "$root/web" && npm run build)
 
   say "Linux server ($image)"

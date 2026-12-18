@@ -401,7 +401,7 @@ resource costs and versioned enrollment remain open.
   `ord`): each std sort instantiation costs ~4 KB of wasm. Its ordered maps and sets are
   `chorus_core::map`'s, never the std ones: see "Compact maps" below. Avoid serde
   internally tagged enums and `flatten` (use `tagged!`); with `#[serde(remote = "Self")]` call
-  `<T as Deserialize>::deserialize`, not `T::deserialize`. `wasm-opt`, `opt-level = "s"` and fat
+  `<T as Deserialize>::deserialize`, not `T::deserialize`. `wasm-opt -Oz`, `opt-level = "s"` and fat
   LTO don't help gzip size. The core `editor` feature is enabled by `chorus-ffi` only.
 - **The identity resolver costs the web core ~60 KB gz** (I3p, 2026-12-12). At 79ed89a1 the wasm
   was 472.5 KB gz; the lineage readers add 7.6 KB, and anything that takes an `identity::Config`
@@ -410,15 +410,14 @@ resource costs and versioned enrollment remain open.
   (D-524) and the preview ships in the one core. The real headroom was
   ~3 KB (557.4 KB at bef03b18). I3b added the remaps reader and `create_batch` (+5 KB) and moved the
   identity code's std sorts and `collect()`ed maps and sets onto `chorus_core::sort` (-5 KB): 557.3 KB.
-  I3u's upgrade recovery added 0.4 KB: 557.7 KB, 2.3 KB left. The gate builds the wasm but not its bindings: run `scripts/build-web-core.ps1` first,
-  or its web tests and bundle line are about the old core. D1a's device `Config` builder shares this code, but measure every addition. To see
+  I3u's upgrade recovery added 0.4 KB: 557.7 KB, 2.3 KB left. D1a's device `Config` builder shares this code, but measure every addition. To see
   what is large, build with `CARGO_PROFILE_WASM_STRIP=none` and sum the code section by function name;
   D1a on 365cc710 measured 568.7 KB gz before sharing the device loader and reading the
   projected remap columns directly. Using sorted slices for the lineage join and reciprocal
   units, and shared sorts for handles, acknowledgments and canonical keys brought the combined
   build to 558.6 KB gz. Keep the JSON projection and the in-memory projection on the same
   `lineage::projected` reader and the preview and `identityShown` on `device_config`. Measure with
-  `cargo build -p chorus-wasm --target wasm32-unknown-unknown --profile wasm`, `wasm-bindgen`, then
+  `node web/build-core.mjs`, then
   gzip -9 of `chorus_wasm_bg.wasm` (the gate's bundle line reads the same bytes after `npm run build`).
 - **Compact maps** (2026-12-12, for D-524's budget). In core write
   `use crate::map::{Map as BTreeMap, Set as BTreeSet};` (inline: `crate::map::Map`), never
@@ -4398,15 +4397,15 @@ on offsite code.
 
 ## D7 H1 re-review: the web tests need a fresh `web/src/lib/core/pkg` (2026-11-27)
 
-`scripts/verify.py` builds `chorus-wasm` into the cargo target and then runs `npm test`, but it never
-runs `scripts/build-web-core.ps1`, which is what copies the built `.wasm` plus the `wasm-bindgen`
-shims into `web/src/lib/core/pkg/`. That directory is gitignored, so a worktree that never built it
-inherits a stale copy (or none), and the conformance tests that load the real bridge
-(`web/src/lib/core/validate.test.ts` and friends) then run against an old core: ten new
-`fixtures/validate/` cases failed as "expected to throw" while the Rust side passed, which reads
-like a validation bug and is not. Run `pwsh -NoProfile -File scripts/build-web-core.ps1` once in the
-worktree after any `chorus-core` / `chorus-wasm` change (`wasm-bindgen` CLI 0.2.129 processes the
-0.2.128 crate in this workspace without complaint).
+Since D-541, `scripts/verify.py` rebuilds the bindings before web checks. For standalone npm
+tests run `npm ci` in `web/` and `node web/build-core.mjs` from the root first. Stale bindings once
+made ten validation fixtures fail with “expected to throw” even though Rust passed.
+
+**Binaryen trap (D-541).** Keep the explicit feature flags in the shared build. The stripped
+baseline lacks `target_features`, so Binaryen rejects `memory.copy` without them. Never use
+`--all-features` (compact imports failed in Node 26.12.1). Retaining names changes imports and
+exports, so keep the matching JS glue. Measure gzip-9 on the shipped file. Smaller raw wasm
+can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 
 ## Sealing cost (E1f, 2026-11-16)
 

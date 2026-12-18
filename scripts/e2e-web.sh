@@ -20,8 +20,7 @@ target="${CARGO_TARGET_DIR:-$root/target}"
 
 if [ "$build" = 1 ]; then
   (cd "$root" && cargo build -p chorus-server)
-  (cd "$root" && cargo build -p chorus-wasm --target wasm32-unknown-unknown --profile wasm)
-  wasm-bindgen "$target/wasm32-unknown-unknown/wasm/chorus_wasm.wasm" --out-dir "$root/web/src/lib/core/pkg" --target web
+  node "$root/web/build-core.mjs"
   (cd "$root/web" && npm run build)
 fi
 server="$target/debug/chorus-server"

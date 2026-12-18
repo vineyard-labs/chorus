@@ -61,10 +61,6 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen@${{ env.WASM_BINDGEN_VERSION }}
-      - name: Core for the web app (scripts/build-web-core.ps1)
-        run: |
-          cargo build -p chorus-wasm --target wasm32-unknown-unknown --profile wasm
-          wasm-bindgen target/wasm32-unknown-unknown/wasm/chorus_wasm.wasm --out-dir web/src/lib/core/pkg --target web
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -72,6 +68,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
         working-directory: web
+      - run: node web/build-core.mjs
       - run: npm run check
         working-directory: web
       # Mounted Search regressions exercise real Svelte client state in Chromium.
@@ -82,7 +79,7 @@ jobs:
       - run: npm run build
         working-directory: web
       - name: Bundle budgets (SPEC §9)
-        run: python3 -c "import sys; sys.path.insert(0, 'scripts'); import verify; verify.bundle_budgets('web/dist/assets')"
+        run: python3 -c "import sys; sys.path.insert(0, 'scripts'); import verify; verify.bundle_budgets('web/dist')"
 
   # the browser suite (web/e2e, scripts/e2e-web.sh): a real server, three browsers, the v1 flows
   e2e:
