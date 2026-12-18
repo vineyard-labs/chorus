@@ -89,7 +89,12 @@ pub fn owned_presence(conn: &Connection, account: &str, entries: &[Presence]) ->
 
 // Bump when the stored contract, recognized front kinds/versions or folding semantics change.
 // An old cache rebuilds from the log; it is never a migration of user-authored data.
-const CACHE_VERSION: i64 = 1;
+const CACHE_VERSION: i64 = 2;
+
+#[test]
+fn held_fold_invalidates_pre_ledger_cache() {
+    assert_eq!(CACHE_VERSION, 2);
+}
 
 type Cached = (i64, i64, String, String);
 

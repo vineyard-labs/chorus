@@ -1355,6 +1355,8 @@ pub enum Touch {
     Nothing,
     /// A front op: stage 2's presence refolds, stages 1 and 3 stay (`presence_seq`).
     Presence,
+    /// Resolving a held item can release lineage and change the front at once.
+    ConfigAndPresence,
     /// A member, group, state, relation or identity-pref op: a cold resolve (`config_seq`).
     Config,
     /// A `channel.*` op: stage 4's own lists in that channel's space (`space.chats_seq`).
@@ -1377,18 +1379,9 @@ pub enum Touch {
 fn classified(kind: &str) -> Option<Touch> {
     use Touch::{Chats, ChatsIfParent, Config, Nothing, Presence, SpaceChats};
     Some(match kind {
-        // a front op refolds presence only; `Config` carries none of it today
-        "front.switch"
-        | "front.add"
-        | "front.remove"
-        | "front.update"
-        | "front.retract"
-        | "front.unretract"
-        | "front.amend"
-        | "front.review_resolve"
-        | "front.define"
-        | "front.layer"
-        | "front.change" => Presence,
+        "front.review_resolve" => Touch::ConfigAndPresence,
+        "front.switch" | "front.add" | "front.remove" | "front.update" | "front.retract" | "front.unretract"
+        | "front.amend" | "front.define" | "front.layer" | "front.change" => Presence,
 
         // the resolver's configuration rows and the identity prefs
         "member.create"
@@ -1542,6 +1535,13 @@ pub fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let seq = o.seq.unwrap_or(0);
     match classify(o) {
         Touch::Nothing => Ok(()),
+        Touch::ConfigAndPresence => {
+            if let Some(account) = o.scope.strip_prefix("account:") {
+                bump_config(conn, account, seq, o)?;
+                bump_presence(conn, account, seq, o)?;
+            }
+            Ok(())
+        }
         Touch::Presence => match o.scope.strip_prefix("account:") {
             Some(account) => bump_presence(conn, account, seq, o),
             None => Ok(()),
@@ -2773,6 +2773,16 @@ mod tests {
     /// stays NULL (the resolved `Config` lives in the process LRU: a read handle may run this under
     /// `PRAGMA query_only`, which must never write it). The revision ids are chained
     /// ([`chained_rev`]), so the assertion walks the same chain the projector builds (Opus r3 M1).
+    #[test]
+    fn resolution_invalidates_both_identity_inputs() {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        let review = op("front.review_resolve", "account:a", "r", json!({}), 17);
+        after_project(&c, &review).unwrap();
+        let revision = chained_rev("", &review);
+        assert_eq!(cache(&c), (17, revision.clone(), 17, revision));
+    }
+
     #[test]
     fn the_projector_bumps_only_the_counters_an_op_changes() {
         let mut c = crate::db::open_memory().unwrap();
