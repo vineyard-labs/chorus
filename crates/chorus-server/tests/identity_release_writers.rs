@@ -11,9 +11,19 @@ fn routes_through_choke_points(source: &str) -> bool {
     // Checking only for call names lets an extra condition silently veto either call.
     let compact = |s: &str| s.split_whitespace().collect::<String>();
     let code = compact(source);
-    let decision = r#"if crate::notifier::policy_edit(&kind, &payload)
+    let decision = r#"let mut st = c.prepare_cached(
+        "SELECT kind,payload FROM op WHERE scope=?1 AND seq>?2 AND status='applied' AND kind NOT GLOB 'message.*'",
+    )?;
+    for scope in scopes {
+        let mut rows = st.query(params![scope, self.seq])?;
+        while let Some(row) = rows.next()? {
+            let (kind, payload) = (row.get::<_, String>(0)?, serde_json::from_str(&row.get::<_, String>(1)?)?);
+            if crate::notifier::policy_edit(&kind, &payload)
         || (kind != "member.set" && crate::access::identity::changes_config(&kind, &payload))
-        || extra_access_edit(&kind, &payload) { return Ok(false); }"#;
+        || extra_access_edit(&kind, &payload) { return Ok(false); }
+        }
+    }
+    Ok(true)"#;
     let extra = r#"fn extra_access_edit(kind: &str, payload: &serde_json::Value) -> bool {
         match kind {
             "member.set" => ["visibility", "field_visibility", "is_locked"].iter().any(|key| payload.get(key).is_some()),
@@ -90,6 +100,12 @@ fn planted_bypass() {
     assert!(!routes_through_choke_points(&format!("{good} kind GLOB 'pref.*'")));
     assert!(!routes_through_choke_points(&format!("{good} key == \"identity.fronting_layers\"")));
     for (needle, replacement) in [
+        ("WHERE scope=?1", "WHERE json_extract(payload,'$.key') != 'identity.limit' AND scope=?1"),
+        ("WHERE scope=?1", "WHERE kind NOT GLOB 'relation*' AND scope=?1"),
+        (
+            "if crate::notifier::policy_edit",
+            "if kind.starts_with(\"rel\") { continue; } if crate::notifier::policy_edit",
+        ),
         ("WHERE scope=?1", "WHERE kind GLOB 'relationship.*' OR scope=?1"),
         (r#""is_locked""#, r#""is_locked", "name""#),
         ("if crate::notifier::policy_edit", "if false && crate::notifier::policy_edit"),
