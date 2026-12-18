@@ -321,14 +321,16 @@ impl Membership {
     }
 }
 
-struct Answer {
-    access: ChatAccess,
+pub(super) struct Answer {
+    pub(super) access: ChatAccess,
+    /// Root chat's listed members after lineage, before reachability.
+    pub(super) seeds: Pool,
     determined: bool,
     malformed: bool,
     /// Our members this chat is closed to (§5.7), the chain's exclusions included.
-    excluded: Vec<String>,
+    pub(super) excluded: Vec<String>,
     /// The root channel's space. A thread inherits whether the exclusions are hard.
-    space: SpaceKind,
+    pub(super) space: SpaceKind,
     /// D-098: the chat has a real speaker list, even if exclusions remove every speaker.
     speaker_limited: bool,
 }
@@ -338,6 +340,7 @@ impl Answer {
     fn unknown(why: Vec<Reason>) -> Answer {
         Answer {
             access: ChatAccess::hidden(why),
+            seeds: Vec::new(),
             determined: false,
             malformed: false,
             excluded: Vec::new(),
@@ -429,7 +432,11 @@ pub fn exclusions(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> Ve
 
 /// §1.3 stage 4: what one account sees in one channel. `reader` is "Read as" (devices only).
 pub fn chat(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> ChatAccess {
-    chat_at(cfg, c, chats, channel, reader, &mut Descent::default(), Membership::Strict).access
+    chat_answer(cfg, c, chats, channel, reader).access
+}
+
+pub(super) fn chat_answer(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> Answer {
+    chat_at(cfg, c, chats, channel, reader, &mut Descent::default(), Membership::Strict)
 }
 
 /// One descent into a thread chain: the channels already visited (cycle safety) and how many thread
@@ -615,6 +622,7 @@ fn chat_at(
     };
     why.extend(decision);
     Answer {
+        seeds,
         access: ChatAccess { visible, kept, speakers, closed_for_us, why },
         determined: !indeterminate,
         malformed,

@@ -217,8 +217,8 @@
       "active_now": 0,
       "conditional_or_future": 1,
       "conditional": [
-        "When Ember and Sol are both here, Ember will be able to speak in 1 private DM (DM with @sam).",
-        "When Ember and Sol are both here, Ember will see Kai's private chats (1 chat: DM with @sam)."
+        "When Ember and Sol are both here holds, Ember will be able to speak in 1 private DM (DM with @sam).",
+        "When Ember and Sol are both here holds, Ember will see Kai's private chats (1 chat)."
       ]
     }
   },
@@ -312,6 +312,237 @@
       ],
       "gains": [],
       "losses": []
+    }
+  },
+  {
+    "kind": "type",
+    "cfg": {
+      "config": {
+        "account_id": "us",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          },
+          "d": {
+            "id": "d"
+          }
+        },
+        "types": {
+          "t": {
+            "id": "t",
+            "directional": true,
+            "transitive": false
+          }
+        },
+        "relations": [
+          {
+            "id": "ab",
+            "type_id": "t",
+            "ends": [
+              {
+                "kind": "member",
+                "role": "from",
+                "id": "a"
+              },
+              {
+                "kind": "member",
+                "role": "to",
+                "id": "b"
+              }
+            ]
+          },
+          {
+            "id": "cd",
+            "type_id": "t",
+            "ends": [
+              {
+                "kind": "member",
+                "role": "from",
+                "id": "c"
+              },
+              {
+                "kind": "member",
+                "role": "to",
+                "id": "d"
+              }
+            ]
+          }
+        ],
+        "prefs": {
+          "chat_exclude": {
+            "X": [
+              "a"
+            ],
+            "Y": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 0,
+      "names": {
+        "a": "Ember",
+        "b": "Kai",
+        "c": "Sol",
+        "d": "Dawn",
+        "d_b": "B",
+        "d_c": "C",
+        "X": "X",
+        "Y": "Y"
+      },
+      "chats": {
+        "X": {
+          "id": "X",
+          "space": "shared"
+        },
+        "Y": {
+          "id": "Y",
+          "space": "shared"
+        }
+      }
+    },
+    "change": {
+      "id": "t",
+      "directional": true,
+      "transitive": false,
+      "effects": {
+        "inseparable": true
+      }
+    },
+    "expect": {
+      "losses": [
+        "Ember and Kai will both be excluded from chats where either is excluded (1 chat: X).",
+        "Sol and Dawn will both be excluded from chats where either is excluded (1 chat: Y)."
+      ]
+    }
+  },
+  {
+    "kind": "type",
+    "cfg": {
+      "config": {
+        "account_id": "us",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          },
+          "d": {
+            "id": "d"
+          }
+        },
+        "types": {
+          "t": {
+            "id": "t",
+            "directional": true,
+            "transitive": false,
+            "effects": {
+              "see": "forward",
+              "act": "forward"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "ab",
+            "type_id": "t",
+            "ends": [
+              {
+                "kind": "member",
+                "role": "from",
+                "id": "a"
+              },
+              {
+                "kind": "member",
+                "role": "to",
+                "id": "b"
+              }
+            ]
+          },
+          {
+            "id": "ca",
+            "type_id": "t",
+            "ends": [
+              {
+                "kind": "member",
+                "role": "from",
+                "id": "c"
+              },
+              {
+                "kind": "member",
+                "role": "to",
+                "id": "a"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "moment": {
+      "at": 0,
+      "names": {
+        "a": "Ember",
+        "b": "Kai",
+        "c": "Sol",
+        "d": "Dawn",
+        "d_b": "B",
+        "d_c": "C",
+        "X": "X",
+        "Y": "Y"
+      },
+      "chats": {
+        "d_b": {
+          "id": "d_b",
+          "space": "dm",
+          "kind": "member_dm",
+          "listed": [
+            "b"
+          ]
+        },
+        "d_c": {
+          "id": "d_c",
+          "space": "dm",
+          "kind": "member_dm",
+          "listed": [
+            "c"
+          ]
+        }
+      }
+    },
+    "change": {
+      "id": "t",
+      "directional": true,
+      "transitive": false,
+      "effects": {
+        "see": "back",
+        "act": "back"
+      }
+    },
+    "expect": {
+      "gains": [
+        "Ember will be able to speak in 1 private DM (C).",
+        "Kai can speak in private chats kept to Ember.",
+        "While Ember is here, Ember will see Sol's private chats (1 chat: C).",
+        "While Kai is here, Kai will see Ember's private chats."
+      ],
+      "losses": [
+        "Ember will no longer be able to speak in 1 private DM (B).",
+        "Ember will no longer see Kai's private chats (1 chat).",
+        "Sol can no longer speak in private chats kept to Ember.",
+        "Sol will no longer see Ember's private chats."
+      ]
     }
   }
 ]

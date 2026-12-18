@@ -272,12 +272,17 @@ impl Scenario<'_> {
     ) {
         let (cfg, x, left) = old;
         let (after, y, right) = new;
-        let mut seen = BTreeMap::<String, Vec<String>>::new();
-        let mut spoke = BTreeMap::<String, Vec<String>>::new();
+        let mut changed_chats = BTreeMap::<(Effect, bool, String, String), Vec<String>>::new();
+        let mut exclusions = Vec::new();
         let mut chats = BTreeMap::new();
         for id in self.chats.keys() {
-            let a = access::chat(cfg, x, self.chats, id, None);
-            let b = access::chat(after, y, self.chats, id, None);
+            let old = access::chat_answer(cfg, x, self.chats, id, None);
+            let new = access::chat_answer(after, y, self.chats, id, None);
+            if old.space != access::SpaceKind::Internal && old.excluded != new.excluded {
+                exclusions.push((id, old.excluded, new.excluded));
+            }
+            let a = old.access;
+            let b = new.access;
             if a.visible == b.visible && a.kept == b.kept && a.speakers == b.speakers {
                 continue;
             }
@@ -293,10 +298,16 @@ impl Scenario<'_> {
                     speakers_removed: added(&a.speakers, &b.speakers),
                 },
             );
-            for (map, was, now) in [(&mut seen, a.kept, b.kept), (&mut spoke, a.speakers, b.speakers)] {
-                for member in was.iter().chain(&now) {
-                    if was.contains(member) != now.contains(member) {
-                        map.entry(member.clone()).or_default().push(id.clone());
+            // A fact reaches a listed seed, not every other member kept by that chat.
+            for (effect, was, now) in [(Effect::See, a.kept, b.kept), (Effect::Act, a.speakers, b.speakers)] {
+                for (gain, from, to, seeds) in [(true, &was, &now, &new.seeds), (false, &now, &was, &old.seeds)] {
+                    for member in to.iter().filter(|m| !from.contains(m)) {
+                        for seed in seeds {
+                            changed_chats
+                                .entry((effect, gain, member.clone(), seed.member.clone()))
+                                .or_default()
+                                .push(id.clone());
+                        }
                     }
                 }
             }
@@ -330,11 +341,12 @@ impl Scenario<'_> {
                 let subject = if gain {
                     format!("Only one of {a} and {b} will show")
                 } else {
-                    format!("{a} and {b} can both show")
+                    format!("{a} and {b} will be able to show together")
                 };
                 let own = self.copy.scopes(&changed);
                 if !own.is_empty() {
-                    p.display.insert(format!("{prefix}{subject} at a time {own}."));
+                    let timing = if gain { " at a time" } else { "" };
+                    p.display.insert(format!("{prefix}{subject}{timing} {own}."));
                 }
                 if changed.contains(&ShowScope::Others) {
                     p.display.insert(format!("{prefix}{subject} to friends (at your next normal reveal, if shared)."));
@@ -344,36 +356,42 @@ impl Scenario<'_> {
                 let a = self.copy.name(u);
                 let b = self.copy.name(v);
                 let fronting = self.copy.term("fronting");
-                let chats = |map: &BTreeMap<String, Vec<String>>, dm| {
-                    self.copy.chats(map.get(u).map(Vec::as_slice).unwrap_or_default(), dm)
-                };
+                let ids =
+                    || changed_chats.get(&(*effect, gain, u.clone(), v.clone())).map(Vec::as_slice).unwrap_or_default();
                 let line = match effect {
                     Effect::See => {
-                        let while_here =
-                            if gain && prefix.is_empty() { format!("While {a} is here, ") } else { String::new() };
-                        format!("{while_here}{a} {will} see {b}'s private chats{}.", chats(&seen, false))
+                        let ids = ids();
+                        let named = gain && prefix.is_empty();
+                        let while_here = if named { format!("While {a} is here, ") } else { String::new() };
+                        let count = if named || ids.is_empty() {
+                            self.copy.chats(ids, false)
+                        } else {
+                            let plural = if ids.len() == 1 { "" } else { "s" };
+                            format!(" ({} chat{plural})", ids.len())
+                        };
+                        format!("{while_here}{a} {will} see {b}'s private chats{count}.")
                     }
                     Effect::Act => {
-                        let target = if spoke.contains_key(u) {
-                            chats(&spoke, true)
+                        let ids = ids();
+                        if ids.is_empty() {
+                            let can = if gain { "can" } else { "can no longer" };
+                            format!("{a} {can} speak in private chats kept to {b}.")
                         } else {
-                            format!("private chats kept to {b}")
-                        };
-                        format!("{a} {will} be able to speak in {target}.")
+                            format!("{a} {will} be able to speak in {}.", self.copy.chats(ids, true))
+                        }
                     }
                     Effect::SeeMessages => {
                         format!("While {a} is {fronting} or co-conscious, {a} {will} read messages kept to {b}.")
                     }
                     Effect::Inseparable => {
-                        let ids: Vec<_> = self
-                            .chats
+                        let ids: Vec<_> = exclusions
                             .iter()
-                            .filter(|(_, chat)| chat.listed.is_ok() && chat.space != access::SpaceKind::Internal)
-                            .filter(|(id, _)| {
-                                access::exclusions(cfg, x, self.chats, id)
-                                    != access::exclusions(new.0, y, self.chats, id)
+                            .filter_map(|(id, old, new)| {
+                                let (from, to) = if gain { (old, new) } else { (new, old) };
+                                // Joining the pair spreads an existing exclusion to its other end.
+                                ((from.contains(u) != from.contains(v)) && to.contains(u) && to.contains(v))
+                                    .then(|| (*id).clone())
                             })
-                            .map(|(id, _)| id.clone())
                             .collect();
                         format!(
                             "{a} and {b} {will} both be excluded from chats where either is excluded{}.",
@@ -554,7 +572,7 @@ pub fn impact(
                 if !summary.is_empty() {
                     prefix.push_str(if future { "when " } else { "When " });
                     prefix.push_str(&summary);
-                    prefix.push_str(", ");
+                    prefix.push_str(" holds, ");
                 }
                 cases.push((system, at, prefix));
             }

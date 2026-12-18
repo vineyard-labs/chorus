@@ -2,6 +2,24 @@ use chorus_core::{api, identity::*};
 use serde_json::{Value, json};
 
 #[test]
+fn preview_removed_suppression() {
+    let cfg = json!({"config":{"account_id":"us","members":{"a":{"id":"a"},"b":{"id":"b"}},"types":{"t":{"id":"t","directional":true,"effects":{"one_shown":{"scopes":["fronts","lists"]}}}},"relations":[row("r")]}});
+    let p: Value = serde_json::from_str(
+        &api::identity_preview_type(
+            &cfg.to_string(),
+            r#"{"at":0,"names":{"a":"Ember","b":"Kai"}}"#,
+            &change().to_string(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        p["display"],
+        json!(["Ember and Kai will be able to show together on your front card and in your member lists."])
+    );
+}
+
+#[test]
 fn preview_500_rows() {
     let mut members = serde_json::Map::new();
     let mut rows = Vec::new();
@@ -115,7 +133,9 @@ fn preview_joint_presence_and_absence_scenarios() {
         assert_eq!(p["conditional_or_future"], usize::from(phrase != "Sol is away"), "{p}");
         let lines = p["conditional"].to_string();
         assert!(
-            lines.contains(phrase) && lines.contains("Ember will see Kai's private chats") && lines.contains("#quiet"),
+            lines.contains(phrase)
+                && lines.contains("holds, Ember will see Kai's private chats (1 chat).")
+                && !lines.contains("#quiet"),
             "{p}"
         );
     }

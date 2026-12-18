@@ -282,6 +282,7 @@ urgency; terminology substitutions apply everywhere).
   - `"<Dawn> will be listed as \"<Overseer>\" on <Luna>'s profile."`
 - **No access change line** (only when gains, losses and conditional changes are all empty):
   - `No member's chat or speaking access changes.`
+  - Omit this line when `incomplete` is nonempty because an unchecked scenario could change access.
 - **Below-`ident4` device warning** (only when `sync::needs_for` with prefix reports `ident4` newly added and devices lack it):
   - `<Phone> will be read-only until it updates Chorus.`
 - **Buttons:** `Apply to <N> relationships` (or `Save changes`) · `Back`
