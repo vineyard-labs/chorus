@@ -115,6 +115,8 @@ tasks.withType<Test>().configureEach {
         .withPropertyName("chorusRemapCallers").withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.dir(fixtures.resolve("remap_batch"))
         .withPropertyName("chorusRemapFixtures").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(fixtures.resolve("welcome_caps/cases.json"))
+        .withPropertyName("chorusWelcomeCapsFixture").withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.file(fixtures.resolve("ui_chat_visible.json"))
         .withPropertyName("chorusChatVisibleFixture").withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.file(fixtures.resolve("server_auth/bytes/v1.json"))

@@ -1314,6 +1314,8 @@ fn hello_start(
     let gated = gate == crate::accounts::Gate::Seal;
     let read_only =
         chorus_core::sync::read_only_value(gate != crate::accounts::Gate::Met, suspended).map(str::to_string);
+    // D-536 / SYNC §6.2: the sorted exact names this release enables, acknowledged in both welcomes.
+    let enabled_caps = chorus_core::sync::release_enabled_caps();
     // the device's latest caps, which its REST writes are judged by (`accounts::device_caps`)
     conn.execute(
         "UPDATE device SET clock_offset_ms = ?2, caps = ?3 WHERE id = ?1",
@@ -1363,6 +1365,7 @@ fn hello_start(
                 reconcile: true,
                 core_min: "0.1.0".into(),
                 read_only: read_only.clone(),
+                enabled_caps: enabled_caps.clone(),
             },
         );
         register(s, &conn, queue, &who.account_id, &who.device_id, scopes, h.window, h.caps.clone(), gone);
@@ -1386,6 +1389,7 @@ fn hello_start(
             reconcile: false,
             core_min: "0.1.0".into(),
             read_only: read_only.clone(),
+            enabled_caps: enabled_caps.clone(),
         },
     );
     if let Err(e) = crate::reconcile::hello(&conn, &who.device_id, h.outbox, now) {

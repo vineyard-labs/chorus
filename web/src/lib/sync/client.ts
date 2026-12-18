@@ -20,6 +20,7 @@ import { apiFetch } from '../http';
 import type { CurrentFrontSystem } from '../core/fronts';
 import type { RecordedRemap } from '../remap-input';
 import { heartbeat, MOVES, signedOutBy, WELCOME_WITHIN_MS, wipeIn, type Status } from './lifecycle';
+import { capabilitySnapshot, sameCapabilityGrant, STATED_CAPS, welcomeGrant, type CapabilityGrant, type CapabilitySnapshot } from './caps';
 
 export type { Status } from './lifecycle';
 
@@ -86,6 +87,7 @@ type BusMessage =
   | { t: 'changed'; commit: number }
   | { t: 'ask'; req: string; act: 'dismiss' | 'cancel-held'; id: string }
   | { t: 'answer'; req: string; ok: boolean; refused?: boolean }
+  | { t: 'caps'; gen: number; server: string; account: string; caps: string[]; readOnly: string | null }
   | { t: 'erased' }
   | { t: 'relinked' };
 
@@ -191,6 +193,10 @@ export class SyncClient {
   private listeners = new Set<Listener>();
   private projectionListeners = new Set<ProjectionListener>();
   private cached: Projection | null = null;
+  /** The current server's welcome acknowledgement (D-536), bound to the account it answered for. */
+  private capGrant: CapabilityGrant | null = null;
+  /** Last bus lock/fence generation whose capability message this tab accepted (D-481, D-536). */
+  private capsGen = 0;
   private frontHistories = new FrontHistoryCache();
   private saving: Promise<void> = Promise.resolve();
   /** ops are still being read and indexed (opening from a snapshot); no sync until done */
@@ -294,6 +300,29 @@ export class SyncClient {
     return this.device?.signed_out ?? null;
   }
 
+  /** Snapshot to copy into component state on `subscribe` (D-536, SYNC §6.2): exact server
+   * acknowledgement, writable state, active server/account and the client's stated caps. */
+  get capabilityState(): CapabilitySnapshot {
+    return capabilitySnapshot(this.capGrant, apiBase(), this.device?.account_id, this.signedOut !== null || this.status === 'signed-out', STATED_CAPS);
+  }
+
+  /** Exact server-acknowledged names for the active server/account (support-only; `needsForOps`). */
+  get enabledCaps(): readonly string[] {
+    return this.capabilityState.caps;
+  }
+
+  /** Exact server support acknowledgement (D-536), for `needsForOps`; independent of `read_only`
+   * and signed-out state. Never itself a writer enablement. */
+  acknowledges(cap: string): boolean {
+    return this.capabilityState.acknowledges(cap);
+  }
+
+  /** Editor-facing writer gate (D-536): acknowledged name, writable current welcome, stated by this
+   * build, active server/account and not signed out. False for ident4 until the writer-complete build. */
+  mayWriteCapability(cap: string): boolean {
+    return this.capabilityState.mayWrite(cap);
+  }
+
   /** Fetches the code that reads the journals back (recovery.ts, kept out of the opening script). */
   private loadRecovery: () => Promise<typeof import('./recovery')> = () => import('./recovery');
 
@@ -307,6 +336,7 @@ export class SyncClient {
   async start(restoring?: (attempt: number) => Promise<void>): Promise<void> {
     // open-time marks (CLIENTS.md §4.3: a 100k-op device opens in ≤ 2 s); web/perf measures them
     performance.mark('chorus:start');
+    this.clearCaps(); // a fresh start has no welcome for this session yet
     onStorageWait((w) => this.waitStorage(w));
     // listening first: a commit the syncing tab tells of from here on is heard, never dropped, and
     // applied once this tab has opened (SYNC §6.5)
@@ -406,6 +436,7 @@ export class SyncClient {
     this.storageWait = w;
     if (w === 'newer') {
       if (this.status === 'connecting' || this.status === 'live' || this.status === 'renewing') this.move('offline');
+      this.clearCaps();
       this.leader = false;
       this.waitingOps = null;
       this.letLockGo();
@@ -572,6 +603,7 @@ export class SyncClient {
     const had = this.fence !== null && !isNoLocks(this.fence);
     const led = this.leader;
     const mine = this.release;
+    this.clearCaps(); // a handoff never carries the old leader's grant (D-536)
     this.release = null;
     mine?.(); // a lock this tab still thinks it holds is another tab's now
     this.fence = null;
@@ -704,7 +736,10 @@ export class SyncClient {
    * sent while it got ready joins the outbox, then it connects. */
   private lead(fence: Fence): boolean {
     if (this.fence !== fence) return false;
+    const gen = 'gen' in fence ? fence.gen : 0;
+    this.capsGen = Math.max(this.capsGen, gen);
     this.leader = true;
+    this.clearCaps(); // a new syncing generation has no welcome yet; followers must drop an old grant
     const waiting = this.waitingOps ?? [];
     this.waitingOps = null;
     // the last syncing tab learned this device was signed out: so is this one
@@ -734,6 +769,20 @@ export class SyncClient {
     }
     if (m.t === 'status' && m.status === 'signed-out' && !this.leader && this.status !== 'signed-out') {
       void this.followSignedOut();
+      return;
+    }
+    if (m.t === 'caps') {
+      if (!this.leader) {
+        if (typeof m.gen !== 'number' || !Number.isFinite(m.gen) || m.gen < this.capsGen) return;
+        if (m.gen > this.capsGen) this.capsGen = m.gen;
+        const next = this.grantFromBus(m);
+        const changed = !sameCapabilityGrant(this.capGrant, next);
+        this.capGrant = next;
+        // A restore or scope loss can send caps before its durable commit.
+        // Revoke immediately, but never republish the opening snapshot here.
+        // clearOpeningSnapshot or openOps emits once the visible state is safe.
+        if (changed && !this.openingSnapshot) this.emit();
+      }
       return;
     }
     if (m.t === 'answer') {
@@ -772,7 +821,11 @@ export class SyncClient {
     }
     if (this.leader) {
       if (m.t === 'typing-send') this.transmitTyping(m.frame);
-      if (m.t === 'hello') this.bus?.postMessage({ t: 'status', status: this.status } satisfies BusMessage);
+      if (m.t === 'hello') {
+        this.bus?.postMessage({ t: 'status', status: this.status } satisfies BusMessage);
+        // Answer with the current state even when empty, so a follower that missed a handoff clears.
+        this.postCaps(this.liveCaps());
+      }
       if (m.t === 'ask') void this.answer(m);
       if (m.t === 'flush') this.flushFiles();
       if (m.t === 'local' && m.rows.length) {
@@ -907,6 +960,7 @@ export class SyncClient {
     this.snapshotDirty = false;
     this.openingSnapshot = null;
     this.snapshotSource = Promise.resolve(null);
+    this.clearCaps();
     this.replica = null;
     this.cached = null;
     this.emit();
@@ -1023,6 +1077,7 @@ export class SyncClient {
       location.reload();
       return;
     }
+    this.clearCaps();
     this.device = dev;
     await this.start();
   }
@@ -1537,8 +1592,9 @@ export class SyncClient {
       this.replica!.setWindow(this.keepAll ? undefined : Date.now() - WINDOW_DAYS * 86_400_000);
       // the server keeps the newest generation it has seen for this device (D-481)
       this.replica!.setFence(this.fence && 'gen' in this.fence ? this.fence.gen : undefined);
-      // what this build's screens can show (IDENTITY §11.2): the remap sheet
-      this.replica!.setCaps(JSON.stringify(['ident2']));
+      // This build's screens can show the remap sheet only; ident4 stays unstated until the
+      // writer-complete R2d1/R2e1 integration (IDENTITY §11.2, D-536).
+      this.replica!.setCaps(JSON.stringify(STATED_CAPS));
       // like every frame: after the save of what connecting changed (what the window dropped leaves
       // storage too), through the fenced send
       this.changed([this.replica!.connect(JSON.stringify(clock), this.device!.session)]);
@@ -1591,6 +1647,9 @@ export class SyncClient {
         return;
       }
       if (frame.t === 'welcome') {
+        // The current socket has presented a welcome: the previous grant no longer applies until
+        // the core accepts this frame; follower tabs are told too (D-536).
+        this.clearCaps();
         this.typingOffset = frame.server_time - Date.now();
         this.move('live');
         // absent = this device may write (SYNC §5); any value, one this build does not know too, is read-only
@@ -1605,7 +1664,12 @@ export class SyncClient {
         return;
       }
       if (frame.t === 'ops' || frame.t === 'caught') this.streamRefused = false;
-      if (frame.t === 'welcome' && frame.reconcile) void this.reuploadAfterRestore();
+      if (frame.t === 'welcome') {
+        // changed(out) refreshes the projection before notifying local readers.
+        // A replacement welcome can have just removed messages from the core.
+        this.acceptWelcomeCaps(frame);
+        if (frame.reconcile) void this.reuploadAfterRestore();
+      }
       this.changed(out);
       if (frame.t === 'caught') this.caughtWatch?.(frame.scope);
     };
@@ -1624,7 +1688,60 @@ export class SyncClient {
   private refused(ws: WebSocket, e: unknown): void {
     console.warn('sync: a frame from the server was refused; connecting again', e);
     this.streamRefused = true;
+    if (this.ws === ws) this.clearCaps(); // a current-socket core refusal grants nothing (D-536)
     if (this.ws === ws && (this.status === 'connecting' || this.status === 'live')) this.move('offline');
+  }
+
+  /** The grant that still belongs to this device's account and the server it is on (D-536). */
+  private liveCaps(): CapabilityGrant | null {
+    const g = this.capGrant;
+    if (!g || !this.device || g.server !== apiBase() || g.account !== this.device.account_id) return null;
+    return g;
+  }
+
+  /** The lock/fence generation of this syncing tab (0 without Web Locks, D-481). */
+  private capGen(): number {
+    const f = this.fence;
+    return f && 'gen' in f ? f.gen : 0;
+  }
+
+  /** Tell follower tabs the capability state (D-536, D-481): only the leader broadcasts, tagged with
+   * its lock generation; an empty state has empty server/account. */
+  private postCaps(grant: CapabilityGrant | null): void {
+    if (!this.bus || !this.leader) return;
+    this.bus.postMessage({
+      t: 'caps',
+      gen: this.capGen(),
+      server: grant?.server ?? '',
+      account: grant?.account ?? '',
+      caps: [...(grant?.caps ?? [])],
+      readOnly: grant?.readOnly ?? null,
+    } satisfies BusMessage);
+  }
+
+  /** The grant a caps bus message carries (D-536, D-481): an empty server/account is no grant. */
+  private grantFromBus(m: Extract<BusMessage, { t: 'caps' }>): CapabilityGrant | null {
+    if (typeof m.server !== 'string' || !m.server || typeof m.account !== 'string' || !m.account) return null;
+    const caps = Array.isArray(m.caps) && m.caps.every((c: unknown) => typeof c === 'string') ? (m.caps as string[]) : [];
+    const readOnly = m.readOnly === null || typeof m.readOnly === 'string' ? m.readOnly : 'invalid';
+    return { server: m.server, account: m.account, caps, readOnly };
+  }
+
+  /** Broadcast every accepted welcome, including empty grants and read-only changes. */
+  private acceptWelcomeCaps(frame: Record<string, unknown>): void {
+    const dev = this.device;
+    this.capGrant = dev ? welcomeGrant(frame, apiBase(), dev.account_id) : null;
+    this.postCaps(this.capGrant);
+  }
+
+  /** Drop the local grant and tell followers (leader only) with the current generation: used on a
+   * fresh start, sign-out/erase, account/server adoption, a lock handoff, a new syncing generation,
+   * and before the core validates a welcome from the current socket (D-536). */
+  private clearCaps(): void {
+    const changed = this.capGrant !== null;
+    this.capGrant = null;
+    this.postCaps(null);
+    if (changed) this.emit();
   }
 
   reconnectNow(): void {

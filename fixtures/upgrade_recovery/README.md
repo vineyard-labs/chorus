@@ -17,7 +17,8 @@ and Android's `UpgradeRecoveryTest`.
   "cases": [{
     "name",
     "caps": [],           // what the reopened build states
-    "welcome": {},        // the server's answer, its "read_only" absent when every need is met
+    "welcome": {},        // the server's answer, its "read_only" absent when every need is met;
+                          // an old server omits "enabled_caps" (= [], D-536)
     "pushed": [],         // op ids put on the wire, in this order, each answered as landed; each is the
                           // saved row unchanged (id, payload, times, seen_seq). The outbox's own
                           // order: as written, but the read mark and the reply, which name the first

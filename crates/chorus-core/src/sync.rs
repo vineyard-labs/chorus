@@ -268,6 +268,11 @@ pub enum Frame {
         /// when it may write; a client that does not know a value treats it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         read_only: Option<String>,
+        /// Sorted exact capability names this server release enables (D-536, IDENTITY §11.1,
+        /// SYNC §6.2). The server's explicit welcome acknowledgement; absent on an older server
+        /// means the empty set. Clients never infer it from `read_only` or a release list.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        enabled_caps: Vec<String>,
     },
     Push {
         batch: String,
@@ -443,6 +448,16 @@ pub const CAP_IDENT6: &str = "ident6";
 /// server loader and the startup backfill (`accounts::ensure_release_needs`); S1a adds
 /// `CAP_IDENT1`, I2a2c adds `CAP_IDENT3`, I3m adds `CAP_IDENT4M`.
 pub const ENABLED_CAPS_FOR_RELEASE: &[&str] = &[CAP_SEAL1, CAP_IDENT2, CAP_IDENT4];
+
+/// Sorted exact capability names a server running this release acknowledges in `welcome` (D-536,
+/// IDENTITY §11.1, SYNC §6.2). The one canonical source for server emission, so no host or server
+/// keeps its own copy of the release's enabled set.
+pub fn release_enabled_caps() -> Vec<String> {
+    let mut caps: Vec<String> = ENABLED_CAPS_FOR_RELEASE.iter().map(|c| (*c).to_string()).collect();
+    caps.sort();
+    caps.dedup();
+    caps
+}
 
 /// Every defined capability name (used by `Subject::owner` in the access reference).
 pub const ALL_CAPS: &[&str] =
@@ -3237,6 +3252,7 @@ impl MemServer {
                         reconcile,
                         core_min: "0.1.0".into(),
                         read_only: None,
+                        enabled_caps: release_enabled_caps(),
                     },
                 ));
                 if !reconcile {
@@ -3364,6 +3380,7 @@ mod tests {
                 reconcile: false,
                 core_min: String::new(),
                 read_only: None,
+                enabled_caps: Vec::new(),
             },
         );
         engine
@@ -3685,6 +3702,7 @@ mod tests {
                 reconcile: false,
                 core_min: String::new(),
                 read_only: None,
+                enabled_caps: Vec::new(),
             },
         );
         (engine, out)
@@ -3848,6 +3866,7 @@ mod tests {
             reconcile: false,
             core_min: String::new(),
             read_only: None,
+            enabled_caps: Vec::new(),
         }
     }
 
@@ -4493,6 +4512,7 @@ mod tests {
             reconcile: false,
             core_min: "0.1.0".into(),
             read_only: read_only.map(str::to_string),
+            enabled_caps: Vec::new(),
         };
         let json = serde_json::to_value(welcome(None)).unwrap();
         assert!(json.get("read_only").is_none(), "absent when writes are allowed: {json}");
@@ -5274,6 +5294,7 @@ mod tests {
                 reconcile: false,
                 core_min: String::new(),
                 read_only: None,
+                enabled_caps: Vec::new(),
             },
         );
         let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 1, digest: other });
@@ -5354,6 +5375,7 @@ mod tests {
             reconcile,
             core_min: String::new(),
             read_only: None,
+            enabled_caps: Vec::new(),
         };
         let out = engine.on_frame(&mut store, welcome(true));
         let pushed: Vec<(String, Vec<Op>)> = out
@@ -5449,6 +5471,7 @@ mod tests {
             reconcile: false,
             core_min: String::new(),
             read_only: None,
+            enabled_caps: Vec::new(),
         };
         engine.on_frame(&mut store, welcome);
         assert!(engine.recheck(&store).is_empty(), "not beside the catch-up the welcome promised");
@@ -5490,6 +5513,7 @@ mod tests {
                 reconcile: false,
                 core_min: String::new(),
                 read_only: None,
+                enabled_caps: Vec::new(),
             },
         );
         let entity = crate::id::new_id(10, [9; 10]);
@@ -5557,6 +5581,7 @@ mod tests {
                 reconcile: false,
                 core_min: String::new(),
                 read_only: None,
+                enabled_caps: Vec::new(),
             },
         );
         engine
@@ -5678,6 +5703,7 @@ mod tests {
                 reconcile: false,
                 core_min: String::new(),
                 read_only: None,
+                enabled_caps: Vec::new(),
             },
         );
         // 1. Orphan edit whose parent never arrives must move to `rejected` (Sync issues) after hold cap.
@@ -5730,6 +5756,7 @@ mod tests {
                 reconcile: false,
                 core_min: String::new(),
                 read_only: None,
+                enabled_caps: Vec::new(),
             },
             1000,
         );

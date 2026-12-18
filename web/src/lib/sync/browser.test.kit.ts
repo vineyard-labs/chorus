@@ -386,6 +386,7 @@ export class FakeLocks {
 }
 
 export type Client = {
+  readonly capabilityState: import('./caps').CapabilitySnapshot;
   start(): Promise<void>;
   subscribe(fn: () => void): () => void;
   subscribeProjection(fn: () => void): () => void;

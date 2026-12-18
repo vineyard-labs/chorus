@@ -306,6 +306,10 @@ fn fixtures_pass() {
                 if f.extension().is_some_and(|e| e == "json")
                     && !f.ends_with("keys/alg.json")
                     && !f.ends_with("keys/root.json")
+                    // Multi-case protocol and resolver vectors have dedicated runners in
+                    // tests/welcome_caps.rs and api::tests::r2r_tests::device_chat_vectors.
+                    && !f.ends_with("welcome_caps/cases.json")
+                    && !f.ends_with("device_chat/cases.json")
                 {
                     files.push(f);
                 }

@@ -77,6 +77,26 @@ async function repairHistory(idb: FakeIdb, sa: FakeSocket, m3: Op): Promise<void
 }
 
 describe('a tab opening while the syncing tab commits (finding 3)', () => {
+  it.each(changes)('a syncing tab publishes its new grant only with refreshed messages: %s', async (_what, change) => {
+    const { idb, m } = await seededBrowser();
+    const a = await tab('A', idb);
+    await a.start();
+    await settle();
+    const socket = FakeSocket.all[0];
+    socket.frame(welcome('e1', false));
+    await settle();
+    expect(messages(a)).toContain(m[2].entity_id);
+    const frames: string[] = [];
+    a.subscribe(() => {
+      if (a.capabilityState.writable) frames.push(JSON.stringify(a.projection()));
+    });
+    frames.length = 0;
+    socket.frame(change());
+    await settle(20);
+    expect(frames.length).toBeGreaterThan(0);
+    expectHidden(frames, m[2]);
+  });
+
   it.each(changes)('cold_start_does_not_show_snapshot_when_restore_or_scope_changes_after_head_read: %s', async (_what, change) => {
     const { idb, m3, sa } = await syncingWithSnapshot();
     // B opens; its head read is slow (the result comes late), and A commits the change meanwhile

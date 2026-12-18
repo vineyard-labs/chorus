@@ -1868,6 +1868,53 @@ async fn a_welcome_says_when_the_account_may_not_write() {
     s.state.shutdown();
 }
 
+/// D-536 / SYNC §6.2: welcome acknowledges the sorted exact names this server release enables, on
+/// normal and reconcile hellos alike, from the canonical release constant (never an unsorted set).
+#[tokio::test(flavor = "multi_thread")]
+async fn welcome_acknowledges_sorted_release_caps() {
+    let s = start_with(Config::default()).await;
+    let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let token = a["session"].as_str().unwrap();
+    let device = a["device_id"].as_str().unwrap();
+    let expected = chorus_core::sync::release_enabled_caps();
+    let mut release: Vec<String> = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.iter().map(|c| c.to_string()).collect();
+    release.sort();
+    assert_eq!(expected, release, "welcome emission uses the canonical release constant, sorted");
+    assert!(expected.contains(&chorus_core::sync::CAP_IDENT4.to_string()), "R2c ships ident4 enabled");
+    assert!(expected.windows(2).all(|w| w[0] < w[1]), "sorted exact names, once each: {expected:?}");
+
+    let (_normal, frame) = signed_socket_welcome(&s, token, device).await;
+    match frame {
+        Frame::Welcome { enabled_caps, reconcile, .. } => {
+            assert!(!reconcile);
+            assert_eq!(enabled_caps, expected, "normal welcome acknowledges this release's names");
+        }
+        other => panic!("not a welcome: {other:?}"),
+    }
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
+    let clock = ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None };
+    let mut hello = ClientEngine::new(device).on_connect(&mut MemStore::default(), clock, token);
+    if let Frame::Hello { epoch, .. } = &mut hello {
+        *epoch = Some("older-epoch".into());
+    }
+    ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
+    let reconcile = loop {
+        match next_frame(&mut ws).await {
+            Some(Frame::Welcome { enabled_caps, reconcile, .. }) => {
+                assert_eq!(enabled_caps, expected, "reconcile welcome acknowledges the same names");
+                break reconcile;
+            }
+            Some(Frame::Error { message, .. }) => panic!("hello refused: {message}"),
+            Some(_) => {}
+            None => panic!("closed before welcome"),
+        }
+    };
+    assert!(reconcile, "a stale epoch asks for reconciliation");
+    drop(ws);
+    s.state.shutdown();
+}
+
 /// Is the socket still served? (A ping gets its pong.)
 async fn answers(ws: &mut Ws) -> bool {
     let ping =

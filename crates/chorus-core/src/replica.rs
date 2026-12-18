@@ -1507,6 +1507,7 @@ mod tests {
             reconcile,
             core_min: String::new(),
             read_only: None,
+            enabled_caps: Vec::new(),
         };
         let clock = ClockReading { wall: 5000, mono: None, boot_id: None };
         // both tabs hold M confirmed under the old epoch
@@ -1639,6 +1640,7 @@ mod tests {
                     reconcile,
                     core_min: String::new(),
                     read_only: None,
+                    enabled_caps: Vec::new(),
                 };
                 let clock = ClockReading { wall: 5000, mono: None, boot_id: None };
                 let pushed = |frames: &[Frame]| -> Vec<String> {
@@ -1787,6 +1789,7 @@ mod tests {
             reconcile,
             core_min: String::new(),
             read_only: None,
+            enabled_caps: Vec::new(),
         };
         let clock = ClockReading { wall: 5000, mono: None, boot_id: None };
         let send = |n: u8| NewOp {
@@ -1902,6 +1905,7 @@ mod tests {
                 reconcile: false,
                 core_min: String::new(),
                 read_only: None,
+                enabled_caps: Vec::new(),
             },
             1000,
         );
@@ -1978,6 +1982,7 @@ mod tests {
                 reconcile: false,
                 core_min: String::new(),
                 read_only: None,
+                enabled_caps: Vec::new(),
             },
             1000,
         );
@@ -2130,6 +2135,7 @@ mod tests {
             reconcile,
             core_min: String::new(),
             read_only: None,
+            enabled_caps: Vec::new(),
         }
     }
 

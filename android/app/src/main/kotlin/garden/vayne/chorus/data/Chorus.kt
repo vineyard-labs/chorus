@@ -78,6 +78,13 @@ class Chorus private constructor(private val ctx: Context) {
 
     private val _status = MutableStateFlow(Status.Loading)
     val status: StateFlow<Status> = _status
+    private val capabilityAck = CapabilityAck()
+    private val _capabilities = MutableStateFlow(CapabilityAck.Snapshot())
+    /** Reactive capability snapshot (D-536): exact server ack, writable state, stated caps. */
+    val capabilities: StateFlow<CapabilityAck.Snapshot> = _capabilities
+    private val _enabledCaps = MutableStateFlow<List<String>>(emptyList())
+    /** Exact server-acknowledged names for the active server/account (support-only; `needsForOps`). */
+    val enabledCaps: StateFlow<List<String>> = _enabledCaps
     // the connection banner (F2.5, F10.3): sockets lost or refused since the last welcome, and
     // whether Android has a network at all
     private val _connectFailures = MutableStateFlow(0)
@@ -139,6 +146,23 @@ class Chorus private constructor(private val ctx: Context) {
 
     val accountScope: String get() = "account:${device?.accountId.orEmpty()}"
 
+    /** Exact server support acknowledgement (D-536): for `needsForOps`; independent of read_only
+     * and signed-out state. Never itself a writer enablement. */
+    fun acknowledges(cap: String): Boolean {
+        val dev = device ?: return false
+        return capabilityAck.acknowledges(cap, dev.base, dev.accountId)
+    }
+
+    /** Editor-facing writer gate (D-536): acknowledged name, writable current welcome, stated by this
+     * build, active server/account and not signed out. False for ident4 until the writer-complete build. */
+    fun mayWriteCapability(cap: String): Boolean {
+        if (capabilitySignedOut()) return false
+        val dev = device ?: return false
+        return capabilityAck.mayWrite(cap, dev.base, dev.accountId)
+    }
+
+    private fun capabilitySignedOut(): Boolean = signedOut || _status.value == Status.SignedOut || _signedOut.value != null
+
     /** Live and caught up with every scope. */
     val upToDate: StateFlow<Boolean> get() = syncReady
 
@@ -169,6 +193,7 @@ class Chorus private constructor(private val ctx: Context) {
     }
 
     private fun start() {
+        clearCapabilities() // a fresh start has no welcome for this session yet
         // an erase cut short goes on first; a kept copy whose time is up goes now (D-152)
         if (Erase.pending(ctx)) erase(Erase.Reason.Resumed)
         val kept = store.get(SIGNED_OUT)?.let(SignedOutRecord::fromJson)
@@ -184,6 +209,7 @@ class Chorus private constructor(private val ctx: Context) {
         _fixedIssues.value = SyncIssues.parseFixed(store.get(SyncIssues.KEY))
         val dev = store.get("device")?.let { runCatching { DeviceRecord.fromJson(it) }.getOrNull() }
         device = dev
+        publishCapabilities()
         typingNames = TypingNames(dev?.accountId.orEmpty())
         Pins.trust(dev?.pin)
         if (dev == null) {
@@ -875,6 +901,7 @@ class Chorus private constructor(private val ctx: Context) {
 
     private fun storageFailed(e: Exception) {
         clearTyping()
+        clearCapabilities()
         Log.e(TAG, "local replica unavailable", e)
         syncReady.value = false
         heldTimer?.cancel()
@@ -983,7 +1010,7 @@ class Chorus private constructor(private val ctx: Context) {
                     if (!current(n)) return@launch
                     val clock = JSONObject().put("wall", System.currentTimeMillis())
                         .put("mono", SystemClock.elapsedRealtime()).put("boot_id", bootId())
-                    r.setCaps(JSONArray().put("ident2").toString())
+                    r.setCaps(JSONArray(CapabilityAck.STATED_CAPS).toString())
                     webSocket.send(r.connect(clock.toString(), device!!.session))
                 }
             }
@@ -993,6 +1020,7 @@ class Chorus private constructor(private val ctx: Context) {
                 // core can't read one way is refused before anything here changes
                 val kind = FrameRoute.kind(text) ?: run {
                     Log.w(TAG, "frame refused by core before routing; connecting again")
+                    if (current(n)) clearCapabilities() // a current-socket refusal grants nothing (D-536)
                     transition(SyncLink.Event.Refused(n))
                     return
                 }
@@ -1009,33 +1037,59 @@ class Chorus private constructor(private val ctx: Context) {
                     if (!current(n) || _status.value == Status.StorageError) return@launch
                     if (kind == "typing" && frame != null) { receiveTyping(frame); return@launch }
                     if (kind == "read" && frame != null) { _receipts.value = ReadReceipts.receive(_receipts.value, frame); return@launch }
+                    var welcomeLive = false
                     val out = try {
-                        JSONArray(r.onFrameRecords(text, System.currentTimeMillis()))
+                        if (kind == "welcome") {
+                            // Current socket welcome (D-536, SYNC §6.2): invalidate the previous grant
+                            // before core validates it, install only after core accepts and it is live,
+                            // and always publish (the UI/reactive snapshot sees the change either way).
+                            capabilityAck.welcomeThroughCore(
+                                welcome = frame,
+                                base = device?.base,
+                                accountId = device?.accountId,
+                                socketCurrent = { current(n) },
+                                publish = { publishCapabilities() },
+                                core = {
+                                    val arr = JSONArray(r.onFrameRecords(text, System.currentTimeMillis()))
+                                    changed(r) // durable before any dependent frame goes out
+                                    arr
+                                },
+                                live = {
+                                    if (_status.value == Status.StorageError) false
+                                    else transition(SyncLink.Event.Welcome(n)).liveOn(n).also { welcomeLive = it }
+                                },
+                            )
+                        } else {
+                            val arr = JSONArray(r.onFrameRecords(text, System.currentTimeMillis()))
+                            if (kind == "ops" || kind == "caught") transition(SyncLink.Event.Accepted(n))
+                            changed(r) // durable before any dependent frame goes out
+                            arr
+                        }
                     } catch (e: Exception) {
                         // nothing of it was applied, and core refuses every later frame of this socket: close it
                         // and connect again after the backoff. The hello is made on this thread, after the saves of
                         // the pages accepted before it, so it resumes from the saved cursor (D-488 phase 2C).
+                        if (current(n)) clearCapabilities()
                         Log.w(TAG, "frame refused by core; connecting again", e)
                         transition(SyncLink.Event.Refused(n))
                         return@launch
                     }
-                    if (kind == "ops" || kind == "caught") transition(SyncLink.Event.Accepted(n))
-                    changed(r) // durable before any dependent frame goes out
                     if (_status.value == Status.StorageError) return@launch
-                    if (kind == "welcome" && frame != null) {
-                        // a welcome from a socket closed meanwhile changes nothing
-                        if (!transition(SyncLink.Event.Welcome(n)).liveOn(n)) return@launch
-                        clearTyping()
-                        typingOffset = frame.getLong("server_time") - System.currentTimeMillis()
-                        refreshTypingNames()
-                        scheduleFileFill()
-                        if (frame.optBoolean("reconcile")) {
-                            val hashes = JSONArray(r.restoringBlobs())
-                            val localDevice = device
-                            if (localDevice != null && hashes.length() > 0) {
-                                val names = (0 until hashes.length()).map { hashes.getString(it) }
-                                scope.launch(Dispatchers.IO) {
-                                    if (Blobs.queueRestore(ctx, localDevice, names) > 0) UploadWork.enqueue(ctx)
+                    if (kind == "welcome") {
+                        if (!welcomeLive) return@launch
+                        if (frame != null) {
+                            clearTyping()
+                            typingOffset = frame.getLong("server_time") - System.currentTimeMillis()
+                            refreshTypingNames()
+                            scheduleFileFill()
+                            if (frame.optBoolean("reconcile")) {
+                                val hashes = JSONArray(r.restoringBlobs())
+                                val localDevice = device
+                                if (localDevice != null && hashes.length() > 0) {
+                                    val names = (0 until hashes.length()).map { hashes.getString(it) }
+                                    scope.launch(Dispatchers.IO) {
+                                        if (Blobs.queueRestore(ctx, localDevice, names) > 0) UploadWork.enqueue(ctx)
+                                    }
                                 }
                             }
                         }
@@ -1092,11 +1146,27 @@ class Chorus private constructor(private val ctx: Context) {
     private fun signOut(record: SignedOutRecord) {
         try { store.put(SIGNED_OUT, record.toJson()) } catch (e: Exception) { storageFailed(e); return }
         _signedOut.value = record
+        clearCapabilities()
         transition(SyncLink.Event.RenewalDone(SyncLink.Renewal.Refused))
         val now = System.currentTimeMillis()
         if (record.due(now)) { erase(Erase.Reason.WipeAtPassed); start(); return }
         record.delay(now)?.let { WipeWork.schedule(ctx, it) }
         rebuild()
+    }
+
+    /** Publish the reactive snapshot for the active device (D-536). */
+    private fun publishCapabilities() {
+        val dev = device
+        val signedOut = capabilitySignedOut()
+        val snap = capabilityAck.snapshot(dev?.base, dev?.accountId, signedOut)
+        _capabilities.value = snap
+        _enabledCaps.value = snap.caps
+    }
+
+    /** Drop the grant on sign-out, erase, account/server change, storage loss or a fresh local start. */
+    private fun clearCapabilities() {
+        capabilityAck.clear()
+        publishCapabilities()
     }
 
     /** [WipeWork]: erase if the deadline has passed; else how long is left (null: nothing to do). */
@@ -1132,9 +1202,11 @@ class Chorus private constructor(private val ctx: Context) {
         heldTimer = null
         clearTyping()
         _receipts.value = emptyMap()
+        clearCapabilities()
         runCatching { store.close() }
         replica = null
         device = null
+        publishCapabilities()
         projectionCache = null
         val failed = Erase.run({ Erase.markPending(ctx) }, Erase.deviceSteps(ctx, pushState), { Erase.clearPending(ctx) })
         if (failed.isNotEmpty()) Log.w(TAG, "erase incomplete ($failed); it goes on at the next start")

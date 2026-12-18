@@ -3110,6 +3110,7 @@ mod tests {
                 reconcile: true,
                 core_min: String::new(),
                 read_only: None,
+                enabled_caps: Vec::new(),
             },
             10_001,
         );
@@ -3687,6 +3688,7 @@ mod tests {
             reconcile: true,
             core_min: String::new(),
             read_only: None,
+            enabled_caps: Vec::new(),
         }
     }
 

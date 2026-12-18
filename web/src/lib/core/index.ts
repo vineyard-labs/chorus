@@ -180,7 +180,7 @@ export const core = {
   relationTemplates: (accountId: string): RelationTemplates => JSON.parse(wasm.relationTemplates(accountId)),
   /** R2r: capability names needed by prefix + ops, filtered to the exact names the server's
    *  welcome acknowledged (`[]` on an older server enables nothing; D-536). */
-  needsForOps: (prefix: Json[], ops: Json[], enabledCaps: string[]): string[] =>
+  needsForOps: (prefix: Json[], ops: Json[], enabledCaps: readonly string[]): string[] =>
     JSON.parse(wasm.needsForOps(JSON.stringify(prefix), JSON.stringify(ops), JSON.stringify(enabledCaps))),
   feedParse: (q: string): Json => JSON.parse(wasm.feedParse(q)),
   /** Who the speaker chip shows before anyone picks, resolved through lineage (SPEC §5.2, D-074). */

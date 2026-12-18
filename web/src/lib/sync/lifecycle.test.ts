@@ -7,7 +7,9 @@ import { heartbeat, PING_AFTER_MS, PONG_GRACE_MS, signedOutBy, wipeIn } from './
 import type { DeviceRecord } from './persist';
 
 const renew = vi.fn();
-vi.mock('./device', () => ({ renew: (...a: unknown[]) => renew(...a), apiBase: () => 'http://chorus.test/api/v1' }));
+let base = 'http://chorus.test/api/v1';
+let generation = 0;
+vi.mock('./device', () => ({ renew: (...a: unknown[]) => renew(...a), apiBase: () => base }));
 const device = { device_id: 'd1', short_id: '0a', account_id: 'a1', is_admin: false, session: 's1', expires_at: 0, keys: {} } as unknown as DeviceRecord;
 /** what IndexedDB holds */
 const disk: { device: DeviceRecord | null } = { device };
@@ -24,7 +26,7 @@ vi.mock('./persist', async (importOriginal) => ({
   save: async () => {},
   saveSnapshot: async () => {},
   mergeJournal: () => [],
-  claimGeneration: async () => ({ gen: 1, token: 't1' }),
+  claimGeneration: async () => ({ gen: ++generation, token: `t${generation}` }),
   fenceHolds: async () => true,
   FenceLost: class FenceLost extends Error {},
   onStorageWait: () => () => {},
@@ -44,7 +46,15 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
     begin: () => ({
       addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, setCaps: (caps: string) => { stated = caps; }, disconnect() {},
       connect: (_clock: string, session: string) => { sessions.push(session); caps.push(stated); return '{"t":"hello"}'; },
-      onFrameRecords: () => '[]', held: () => '[]', takeRecordChanges: () => '{"v":2,"ops":[],"removed":[],"hlc_last":"","local_ids":[]}',
+      onFrameRecords: (text: string) => {
+        // Same typed-frame refusal the real core has for malformed enabled_caps (D-536).
+        const f = JSON.parse(text) as { t?: string; enabled_caps?: unknown };
+        if (f.t === 'welcome' && 'enabled_caps' in f) {
+          const value = f.enabled_caps;
+          if (!Array.isArray(value) || !value.every((c) => typeof c === 'string')) throw new Error('malformed enabled_caps');
+        }
+        return '[]';
+      }, held: () => '[]', takeRecordChanges: () => '{"v":2,"ops":[],"removed":[],"hlc_last":"","local_ids":[]}',
       projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
     }),
   },
@@ -69,18 +79,42 @@ class FakeSocket {
   pings() { return this.sent.filter((f) => f.t === 'ping').length; }
 }
 
+class FakeChannel {
+  static all: FakeChannel[] = [];
+  onmessage: ((e: { data: unknown }) => void) | null = null;
+  sent: Record<string, unknown>[] = [];
+  constructor() { FakeChannel.all.push(this); }
+  postMessage(data: unknown) { this.sent.push(data as Record<string, unknown>); }
+  close() {}
+  /** Test-driven delivery: BroadcastChannel has no cross-sender order, so tests deliver explicitly. */
+  receive(data: unknown) { this.onmessage?.({ data }); }
+}
+/** A Web Locks stand-in: an open slot grants ifAvailable requests; queued requests stay pending. */
+function fakeLocks(open: boolean) {
+  return {
+    request(_name: string, optsOrCb: unknown, maybeCb?: unknown) {
+      const callback = (typeof optsOrCb === 'function' ? optsOrCb : maybeCb) as (lock: object | null) => unknown;
+      const ifAvailable = typeof optsOrCb === 'object' && optsOrCb !== null && 'ifAvailable' in optsOrCb;
+      if (!ifAvailable) return new Promise(() => {});
+      if (!open) return Promise.resolve().then(() => callback(null));
+      return Promise.resolve().then(() => callback({ name: 'chorus-sync' }));
+    },
+  };
+}
+function busOf(c: unknown): FakeChannel { return (c as { bus: FakeChannel }).bus; }
+
 const listeners: Record<string, () => void> = {};
 let reloads = 0;
 const { SyncClient } = await import('./client');
 const last = () => FakeSocket.all[FakeSocket.all.length - 1];
 const tick = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
-async function live(serverAhead = 0) {
+async function live(serverAhead = 0, welcome: Record<string, unknown> = {}) {
   const c = new SyncClient();
   await c.start();
   await tick(0);
   last().accept();
-  last().frame({ t: 'welcome', server_time: Date.now() + serverAhead, reconcile: false });
+  last().frame({ t: 'welcome', server_time: Date.now() + serverAhead, account_id: 'a1', reconcile: false, ...welcome });
   expect(c.status).toBe('live');
   return c;
 }
@@ -90,8 +124,246 @@ it('says in its hello that this build has the remap screens (IDENTITY §11.2)', 
   expect(caps.at(-1)).toBe('["ident2"]');
 });
 
+describe('welcome capability acknowledgement (D-536, SYNC §6.2)', () => {
+  const modern = { enabled_caps: ['ident2', 'ident4', 'seal1'] };
+
+  it('leaves gated writers off for an older writable welcome without enabled_caps', async () => {
+    const c = await live();
+    expect(c.enabledCaps).toEqual([]);
+    expect(c.acknowledges('ident4')).toBe(false);
+    expect(c.acknowledges('ident2')).toBe(false);
+    expect(c.capabilityState.writable).toBe(true);
+    expect(c.mayWriteCapability('ident2')).toBe(false);
+  });
+
+  it('enables only exact acknowledged names for this account and server', async () => {
+    const c = await live(0, modern);
+    expect(c.enabledCaps).toEqual(['ident2', 'ident4', 'seal1']);
+    expect(c.acknowledges('ident4')).toBe(true);
+    expect(c.acknowledges('ident2')).toBe(true);
+    expect(c.acknowledges('ident4m')).toBe(false);
+    expect(c.acknowledges('Ident4')).toBe(false);
+    // Server support acknowledgement is not client writer enablement: this patch states ident2 only.
+    expect(c.mayWriteCapability('ident4')).toBe(false);
+    expect(c.mayWriteCapability('ident2')).toBe(true);
+  });
+
+  it('does not infer ident4 from another capability set or a writable welcome', async () => {
+    const c = await live(0, { enabled_caps: ['ident2', 'seal1'] });
+    expect(c.enabledCaps).toEqual(['ident2', 'seal1']);
+    expect(c.acknowledges('ident4')).toBe(false);
+    expect(c.mayWriteCapability('ident4')).toBe(false);
+  });
+
+  it('drops the previous grant when the current socket presents a welcome the core refuses', async () => {
+    const c = await live(0, modern);
+    expect(c.acknowledges('ident4')).toBe(true);
+    last().drop();
+    expect(c.status).toBe('offline');
+    expect(c.acknowledges('ident4')).toBe(true); // documented offline retention for the same account/server
+    await tick(1500);
+    last().accept();
+    last().frame({ t: 'welcome', server_time: Date.now(), account_id: 'a1', reconcile: false, enabled_caps: ['ident4', 4] });
+    expect(c.enabledCaps).toEqual([]);
+    expect(c.acknowledges('ident4')).toBe(false);
+    expect(c.mayWriteCapability('ident4')).toBe(false);
+    expect(c.status).toBe('offline');
+  });
+
+  it('fails closed on a non-array enabled_caps and on a malformed welcome', async () => {
+    const c = await live(0, modern);
+    last().frame({ t: 'welcome', server_time: Date.now(), account_id: 'a1', reconcile: false, enabled_caps: 'ident4' });
+    expect(c.enabledCaps).toEqual([]);
+    expect(c.acknowledges('ident4')).toBe(false);
+    expect(c.status).toBe('offline');
+  });
+
+  it('separates the server acknowledgement from writable state for suspended and upgrade_required', async () => {
+    for (const reason of ['suspended', 'upgrade_required']) {
+      const c = await live(0, { enabled_caps: ['ident2', 'ident4'], read_only: reason });
+      expect(c.enabledCaps).toEqual(['ident2', 'ident4']);
+      expect(c.acknowledges('ident4')).toBe(true);
+      expect(c.capabilityState.writable).toBe(false);
+      expect(c.capabilityState.readOnly).toBe(reason);
+      expect(c.mayWriteCapability('ident2')).toBe(false);
+      expect(c.mayWriteCapability('ident4')).toBe(false);
+    }
+    const c = await live(0, modern);
+    expect(c.capabilityState.readOnly).toBeNull();
+    expect(c.mayWriteCapability('ident2')).toBe(true);
+    expect(c.mayWriteCapability('ident4')).toBe(false);
+    let changes = 0;
+    c.subscribe(() => changes++);
+    last().frame({
+      t: 'welcome',
+      server_time: Date.now(),
+      account_id: 'a1',
+      reconcile: false,
+      enabled_caps: ['ident2', 'ident4', 'seal1'],
+      read_only: 'suspended',
+    });
+    expect(c.acknowledges('ident4')).toBe(true);
+    expect(c.capabilityState.readOnly).toBe('suspended');
+    expect(c.mayWriteCapability('ident2')).toBe(false);
+    expect(changes).toBeGreaterThan(0);
+    last().frame({ t: 'welcome', server_time: Date.now(), account_id: 'a1', reconcile: false, enabled_caps: ['ident2', 'ident4', 'seal1'] });
+    expect(c.capabilityState.readOnly).toBeNull();
+    expect(c.mayWriteCapability('ident2')).toBe(true);
+  });
+
+  it('does not grant from a welcome naming another account', async () => {
+    const c = await live(0, { account_id: 'a2', enabled_caps: ['ident2', 'ident4', 'seal1'] });
+    expect(c.enabledCaps).toEqual([]);
+    expect(c.acknowledges('ident4')).toBe(false);
+    expect(c.capabilityState.writable).toBe(false);
+  });
+
+  it('keeps the grant offline for the same account and server; a later welcome without it clears it', async () => {
+    const c = await live(0, modern);
+    expect(c.acknowledges('ident4')).toBe(true);
+    expect(c.mayWriteCapability('ident2')).toBe(true);
+    last().drop();
+    expect(c.status).toBe('offline');
+    expect(c.acknowledges('ident4')).toBe(true);
+    expect(c.mayWriteCapability('ident2')).toBe(true);
+    await tick(1500);
+    last().accept();
+    last().frame({ t: 'welcome', server_time: Date.now(), account_id: 'a1', reconcile: false });
+    expect(c.enabledCaps).toEqual([]);
+    expect(c.acknowledges('ident4')).toBe(false);
+    expect(c.mayWriteCapability('ident2')).toBe(false);
+  });
+
+  it('never carries a grant across an account or server change', async () => {
+    const c = await live(0, modern);
+    expect(c.acknowledges('ident4')).toBe(true);
+    const first = c.device!;
+    c.device = { ...first, account_id: 'a2' } as DeviceRecord;
+    expect(c.enabledCaps).toEqual([]);
+    expect(c.acknowledges('ident4')).toBe(false);
+    expect(c.mayWriteCapability('ident2')).toBe(false);
+    base = 'http://other.test/api/v1';
+    expect(c.enabledCaps).toEqual([]);
+    expect(c.acknowledges('ident4')).toBe(false);
+  });
+
+  it('clears the grant on sign-out', async () => {
+    renew.mockRejectedValue(new ApiError(403, 'forbidden', 'unknown or revoked device'));
+    const c = await live(0, modern);
+    expect(c.acknowledges('ident4')).toBe(true);
+    last().frame({ t: 'error', code: 'unauthenticated', message: 'this device was signed out' });
+    await tick(0);
+    expect(c.status).toBe('signed-out');
+    expect(c.enabledCaps).toEqual([]);
+    expect(c.acknowledges('ident4')).toBe(false);
+    expect(c.mayWriteCapability('ident2')).toBe(false);
+  });
+
+  it('copies capabilityState in subscribe for reactive editor gating', async () => {
+    const c = await live();
+    let snapshot = c.capabilityState;
+    const stop = c.subscribe(() => { snapshot = c.capabilityState; });
+    expect(snapshot.mayWrite('ident2')).toBe(false);
+    last().frame({ t: 'welcome', server_time: Date.now(), account_id: 'a1', reconcile: false, enabled_caps: ['ident2', 'ident4'] });
+    expect(snapshot.acknowledges('ident4')).toBe(true);
+    expect(snapshot.mayWrite('ident2')).toBe(true);
+    expect(snapshot.mayWrite('ident4')).toBe(false);
+    expect(snapshot.statedCaps).toEqual(['ident2']);
+    stop();
+  });
+
+  it('clears the grant when a former leader follows a new empty welcome (leader handoff)', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeChannel);
+    FakeChannel.all = [];
+    // Follower B holds a stale grant from old leader A (generation 1).
+    vi.stubGlobal('navigator', { onLine: true, locks: fakeLocks(false) });
+    const b = new SyncClient();
+    await b.start();
+    await tick(0);
+    const bBus = busOf(b);
+    bBus.receive({ t: 'caps', gen: 1, server: 'http://chorus.test/api/v1', account: 'a1', caps: ['ident2', 'ident4'], readOnly: null });
+    expect(b.acknowledges('ident4')).toBe(true);
+    // New leader C starts with no local grant and accepts an old-server welcome without enabled_caps.
+    generation = 1; // C's lock claim raises generation 2
+    vi.stubGlobal('navigator', { onLine: true, locks: fakeLocks(true) });
+    FakeSocket.all = [];
+    const c = await live();
+    expect(c.acknowledges('ident4')).toBe(false);
+    const lastCaps = busOf(c).sent.filter((m) => m.t === 'caps').at(-1);
+    expect(lastCaps).toMatchObject({ gen: 2, server: 'http://chorus.test/api/v1', account: 'a1', caps: [], readOnly: null });
+    bBus.receive(lastCaps);
+    expect(b.acknowledges('ident4')).toBe(false);
+    expect(b.enabledCaps).toEqual([]);
+  });
+
+  it('ignores a delayed old-leader grant after a newer empty generation', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeChannel);
+    FakeChannel.all = [];
+    vi.stubGlobal('navigator', { onLine: true, locks: fakeLocks(false) });
+    const b = new SyncClient();
+    await b.start();
+    await tick(0);
+    const bBus = busOf(b);
+    const oldGrant = { t: 'caps', gen: 1, server: 'http://chorus.test/api/v1', account: 'a1', caps: ['ident2', 'ident4'], readOnly: null };
+    bBus.receive(oldGrant);
+    expect(b.acknowledges('ident4')).toBe(true);
+    bBus.receive({ t: 'caps', gen: 2, server: '', account: '', caps: [], readOnly: null });
+    expect(b.acknowledges('ident4')).toBe(false);
+    bBus.receive(oldGrant); // delayed old leader frame must not overwrite the higher generation
+    expect(b.acknowledges('ident4')).toBe(false);
+    expect(b.enabledCaps).toEqual([]);
+  });
+
+  it('notifies a follower subscriber on a capability bus message and ignores repeats', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeChannel);
+    FakeChannel.all = [];
+    vi.stubGlobal('navigator', { onLine: true, locks: fakeLocks(false) });
+    const b = new SyncClient();
+    await b.start();
+    await tick(0);
+    let changes = 0;
+    b.subscribe(() => changes++);
+    const bBus = busOf(b);
+    const msg = { t: 'caps', gen: 3, server: 'http://chorus.test/api/v1', account: 'a1', caps: ['ident2'], readOnly: null };
+    bBus.receive(msg);
+    expect(b.acknowledges('ident2')).toBe(true);
+    expect(changes).toBe(1);
+    bBus.receive(msg);
+    expect(changes).toBe(1);
+  });
+
+  it('broadcasts invalidation to followers before core validation of a malformed welcome', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeChannel);
+    FakeChannel.all = [];
+    vi.stubGlobal('navigator', { onLine: true, locks: fakeLocks(false) });
+    const b = new SyncClient();
+    await b.start();
+    await tick(0);
+    const bBus = busOf(b);
+    bBus.receive({ t: 'caps', gen: 1, server: 'http://chorus.test/api/v1', account: 'a1', caps: ['ident2', 'ident4'], readOnly: null });
+    expect(b.acknowledges('ident4')).toBe(true);
+    generation = 1;
+    vi.stubGlobal('navigator', { onLine: true, locks: fakeLocks(true) });
+    FakeSocket.all = [];
+    const c = await live(0, modern);
+    for (const m of busOf(c).sent.filter((x) => x.t === 'caps')) bBus.receive(m);
+    expect(b.acknowledges('ident2')).toBe(true);
+    const sentBefore = busOf(c).sent.length;
+    last().frame({ t: 'welcome', server_time: Date.now(), account_id: 'a1', reconcile: false, enabled_caps: ['ident4', 4] });
+    const invalidation = busOf(c).sent.slice(sentBefore).filter((m) => m.t === 'caps');
+    expect(invalidation.length).toBeGreaterThan(0);
+    expect(invalidation[0]).toMatchObject({ gen: 2, server: '', account: '', caps: [] });
+    for (const m of invalidation) bBus.receive(m);
+    expect(b.acknowledges('ident2')).toBe(false);
+    expect(c.acknowledges('ident4')).toBe(false);
+  });
+});
+
 beforeEach(() => {
   vi.useFakeTimers();
+  base = 'http://chorus.test/api/v1';
+  generation = 0;
+  FakeChannel.all = [];
   FakeSocket.all = [];
   sessions.length = 0;
   renew.mockReset();

@@ -1,0 +1,192 @@
+{
+  "description": "Welcome capability acknowledgement (D-536, IDENTITY §11.1, SYNC §6.2). The server's welcome.enabled_caps lists the sorted exact names its release enables; absent on an older server means the empty set. A writable welcome alone grants nothing, and a grant belongs to the account and server whose welcome gave it. Server support acknowledgement is separate from the welcome's writable state (read_only), the client's hello.caps statement, and the active account/server.",
+  "server": "http://chorus.test/api/v1",
+  "device_account": "a1",
+  "cases": [
+    {
+      "name": "old server: absent enabled_caps is empty even when the welcome allows writes",
+      "why": "read_only absent only says the account may write; it must not imply capability support.",
+      "welcome": {
+        "t": "welcome",
+        "server_time": 1000,
+        "epoch": "e1",
+        "account_id": "a1",
+        "offset_ms": 0,
+        "scopes": ["account:a1"],
+        "max_seq": {},
+        "reconcile": false,
+        "core_min": "0.1.0"
+      },
+      "expect": {
+        "welcome_caps": [],
+        "granted_caps": [],
+        "ident4": false,
+        "read_only": null,
+        "writable": true
+      }
+    },
+    {
+      "name": "modern server acknowledges sorted exact names",
+      "why": "The release's sorted enabled set is carried as-is; ident4 is acknowledged for our account and the welcome is writable.",
+      "welcome": {
+        "t": "welcome",
+        "server_time": 1000,
+        "epoch": "e1",
+        "account_id": "a1",
+        "offset_ms": 0,
+        "scopes": ["account:a1"],
+        "max_seq": {},
+        "reconcile": false,
+        "core_min": "0.1.0",
+        "enabled_caps": ["ident2", "ident4", "seal1"]
+      },
+      "expect": {
+        "welcome_caps": ["ident2", "ident4", "seal1"],
+        "granted_caps": ["ident2", "ident4", "seal1"],
+        "ident4": true,
+        "read_only": null,
+        "writable": true
+      }
+    },
+    {
+      "name": "acknowledgement without ident4 keeps the R2c writer gated",
+      "why": "A server enabling other capabilities but not ident4 must not enable the exclusion editor.",
+      "welcome": {
+        "t": "welcome",
+        "server_time": 1000,
+        "epoch": "e1",
+        "account_id": "a1",
+        "offset_ms": 0,
+        "scopes": ["account:a1"],
+        "max_seq": {},
+        "reconcile": false,
+        "core_min": "0.1.0",
+        "enabled_caps": ["ident2", "seal1"]
+      },
+      "expect": {
+        "welcome_caps": ["ident2", "seal1"],
+        "granted_caps": ["ident2", "seal1"],
+        "ident4": false,
+        "read_only": null,
+        "writable": true
+      }
+    },
+    {
+      "name": "unknown exact names are carried but do not grant ident4",
+      "why": "Clients keep exact server names without inventing capability; only exact ident4 enables it.",
+      "welcome": {
+        "t": "welcome",
+        "server_time": 1000,
+        "epoch": "e1",
+        "account_id": "a1",
+        "offset_ms": 0,
+        "scopes": ["account:a1"],
+        "max_seq": {},
+        "reconcile": false,
+        "core_min": "0.1.0",
+        "enabled_caps": ["ident2", "future9"]
+      },
+      "expect": {
+        "welcome_caps": ["ident2", "future9"],
+        "granted_caps": ["ident2", "future9"],
+        "ident4": false,
+        "read_only": null,
+        "writable": true
+      }
+    },
+    {
+      "name": "empty enabled_caps grants nothing",
+      "why": "An explicit empty acknowledgement is the empty set, never the release list.",
+      "welcome": {
+        "t": "welcome",
+        "server_time": 1000,
+        "epoch": "e1",
+        "account_id": "a1",
+        "offset_ms": 0,
+        "scopes": ["account:a1"],
+        "max_seq": {},
+        "reconcile": false,
+        "core_min": "0.1.0",
+        "enabled_caps": []
+      },
+      "expect": {
+        "welcome_caps": [],
+        "granted_caps": [],
+        "ident4": false,
+        "read_only": null,
+        "writable": true
+      }
+    },
+    {
+      "name": "welcome naming another account grants nothing",
+      "why": "A stale or misrouted welcome for another account cannot grant this device's writer.",
+      "welcome": {
+        "t": "welcome",
+        "server_time": 1000,
+        "epoch": "e1",
+        "account_id": "a2",
+        "offset_ms": 0,
+        "scopes": ["account:a2"],
+        "max_seq": {},
+        "reconcile": false,
+        "core_min": "0.1.0",
+        "enabled_caps": ["ident2", "ident4", "seal1"]
+      },
+      "expect": {
+        "welcome_caps": ["ident2", "ident4", "seal1"],
+        "granted_caps": [],
+        "ident4": false,
+        "read_only": null,
+        "writable": false
+      }
+    },
+    {
+      "name": "suspended welcome acknowledges server capability names but is not writable",
+      "why": "Server support acknowledgement is separate from read_only; the editor writer gate stays false.",
+      "welcome": {
+        "t": "welcome",
+        "server_time": 1000,
+        "epoch": "e1",
+        "account_id": "a1",
+        "offset_ms": 0,
+        "scopes": ["account:a1"],
+        "max_seq": {},
+        "reconcile": false,
+        "core_min": "0.1.0",
+        "read_only": "suspended",
+        "enabled_caps": ["ident2", "ident4", "seal1"]
+      },
+      "expect": {
+        "welcome_caps": ["ident2", "ident4", "seal1"],
+        "granted_caps": ["ident2", "ident4", "seal1"],
+        "ident4": true,
+        "read_only": "suspended",
+        "writable": false
+      }
+    },
+    {
+      "name": "upgrade_required welcome acknowledges server capability names but is not writable",
+      "why": "A device below the gate still sees the server's capability names; read_only keeps the writer gate false.",
+      "welcome": {
+        "t": "welcome",
+        "server_time": 1000,
+        "epoch": "e1",
+        "account_id": "a1",
+        "offset_ms": 0,
+        "scopes": ["account:a1"],
+        "max_seq": {},
+        "reconcile": false,
+        "core_min": "0.1.0",
+        "read_only": "upgrade_required",
+        "enabled_caps": ["ident2", "ident4", "seal1"]
+      },
+      "expect": {
+        "welcome_caps": ["ident2", "ident4", "seal1"],
+        "granted_caps": ["ident2", "ident4", "seal1"],
+        "ident4": true,
+        "read_only": "upgrade_required",
+        "writable": false
+      }
+    }
+  ]
+}

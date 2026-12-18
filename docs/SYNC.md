@@ -289,7 +289,9 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
 {"t":"welcome","server_time":1790000000123,"epoch":"…","account_id":"…","offset_ms":-340,
  "scopes":["account:…","space:…"],"snapshot":["space:new…"],"core_min":"1.0.0",
  "reconcile":false,
- "read_only":"suspended"}   // optional: absent when the account may write; "upgrade_required" wins
+ "read_only":"suspended",   // optional: absent when the account may write; "upgrade_required" wins
+ "enabled_caps":["ident2","ident4","seal1"]}   // optional: sorted exact names the release enables (D-536);
+                                                // absent on an older server means [] (never a release fallback)
 
 // C→S: outbox, in creation order, ≤ 500 ops or 1 MB per batch
 {"t":"push","batch":"b-17","ops":[{…op envelope…}]}          // "restore":true for reconcile pushes
@@ -328,13 +330,28 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
 ```
 
 **Capability acknowledgement (D-536; IDENTITY §11.1).** A writable `welcome` alone does not say
-which capabilities the server supports; it only says the account may write. Clients enable a gated
-writer only from the server's explicit welcome acknowledgement of the exact capability names (the
-sorted names the release enables; absent on an older server means the empty set, `enabledCaps = []`).
-They must not infer support from `read_only` being absent, or fall back to the release's enabled
-set. `chorus_core::api::needs_for_ops(prefix, ops, enabledCaps)` filters by that acknowledged set
-(`[]` answers `[]`). The acknowledgement on the wire lands with the first `ident4` writer slice;
-R2r adds only the core helper and this contract.
+which capabilities the server supports; it only says the account may write. `welcome.enabled_caps`
+is the server's explicit acknowledgement: the sorted exact names the server release enables (once
+each, from its canonical release constant). Absent on an older server means the empty set
+(`enabledCaps = []`). Clients keep separate facts: exact server support (`acknowledges(cap)`, used
+by `needs_for_ops`), whether the latest active welcome is writable (`read_only` absent; suspended,
+`upgrade_required` and unknown values stay read-only), the capabilities this build states in
+`hello.caps`, and the active server/account (never signed out). An editor writer gate
+(`mayWriteCapability(cap)`) requires the acknowledged exact name, a writable current welcome, the
+client build stating that capability, and the active server/account: never infer support from
+`read_only` being absent, and never fall back to the release's enabled set. The R2c wire field and
+client plumbing record the acknowledgement; until the writer-complete R2d1/R2e1 integration, web
+and Android `hello.caps` state only `ident2` (no `ident4` enablement in this patch). A grant is
+bound to the server and account whose welcome gave it: an account or server change, sign-out or
+erase clears it, and a later welcome replaces it (an absent acknowledgement is the empty set and
+the new `read_only` state). A welcome on the current socket invalidates the previous grant before
+core validation and installs only after core accepts the frame (a malformed refused welcome leaves
+no grant); multi-tab messages carry the lock generation and a new syncing generation clears any old
+grant. Before any acknowledgement for the current server and account, offline writers stay
+disabled; after one, going offline keeps the acknowledgement and writable state and gated writes
+queue in the outbox as ordinary ops. `chorus_core::api::needs_for_ops(prefix, ops, enabledCaps)`
+filters by that acknowledged set (`[]` answers `[]`). The acknowledgement on the wire landed with
+R2c; R2r added only the core helper and this contract.
 
 Socket limits (OPS.md §9): an account's 21st open socket closes its oldest
 (`too_many_connections`); a socket sending more than 200 frames at once or 50 a second sustained
@@ -1110,7 +1127,7 @@ closes the window with `reconcile-close` or `POST /admin/reconcile/close`.
 Areas: `hlc`, `time`, `lww`, `set`, `groups_cycle`, `front`, `review`, `text_entities` (`fixtures/text/`, headings: `headings_*`, D-134),
 `speaker_parse`, `feed_query`, `visibility`, `digest`, `poll` (D-081/D-086; test-only helper
 adapters documented in `fixtures/poll/README.md`), `search` (message search: the web's word
-index runs these too, `web/src/lib/search.test.ts`). `ticks` (D-131: `ticks_for` and `ticks_upto`; the web and Android clients call the same core). `member_state` (D-138/D-159/D-527: reading a member's state, clear on leave, the shared part, and `validate_op` for its pref; test-only adapters in `fixtures/member_state/README.md`; the web and Android state readers run the `parse_*` and `clear_on_leave_*` vectors, and the `last_leaves_*` ones through a replica). `perms` (D-133: `space_perms`, the permission rule with channel and space levels; the clients call the same core through wasm/UniFFI). `handover` (D-132: `handover_view`, delivery at the next switch, unread, checklist and "last fronted"; `fixtures/handover/README.md`), and `text/hashtags.json` (`note_tags`, Notes' tag chips); the clients call the same core through wasm/UniFFI. Rust runs all of them in CI. Any non-Rust
+index runs these too, `web/src/lib/search.test.ts`). `ticks` (D-131: `ticks_for` and `ticks_upto`; the web and Android clients call the same core). `member_state` (D-138/D-159/D-527: reading a member's state, clear on leave, the shared part, and `validate_op` for its pref; test-only adapters in `fixtures/member_state/README.md`; the web and Android state readers run the `parse_*` and `clear_on_leave_*` vectors, and the `last_leaves_*` ones through a replica). `perms` (D-133: `space_perms`, the permission rule with channel and space levels; the clients call the same core through wasm/UniFFI). `welcome_caps` (D-536: the welcome `enabled_caps` acknowledgement and the exact-name writer gate; `fixtures/welcome_caps/README.md`). `handover` (D-132: `handover_view`, delivery at the next switch, unread, checklist and "last fronted"; `fixtures/handover/README.md`), and `text/hashtags.json` (`note_tags`, Notes' tag chips); the clients call the same core through wasm/UniFFI. Rust runs all of them in CI. Any non-Rust
 reimplementation must run them too.
 
 ### 9.2 Convergence simulator

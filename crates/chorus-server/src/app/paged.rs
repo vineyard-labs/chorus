@@ -902,6 +902,7 @@ mod tests {
                 reconcile: false,
                 core_min: "0.1.0".into(),
                 read_only: None,
+                enabled_caps: Vec::new(),
             },
         );
         let mut cursors = BTreeMap::new();

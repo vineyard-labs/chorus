@@ -532,6 +532,8 @@ describe('needsForOps uses prefix context and explicit enabled caps', () => {
     expect(core.needsForOps([create], [sparse], [])).toEqual([]);
     expect(core.needsForOps([], [dual1, dual2], ['ident4'])).toEqual(['ident4']);
     expect(core.needsForOps([], [dual1, dual2], ['seal1', 'ident2'])).toEqual([]);
+    const readonlyCaps: readonly string[] = ['ident4'];
+    expect(core.needsForOps([], [dual1, dual2], readonlyCaps)).toEqual(['ident4']);
     expect(core.needsForOps([], [limit], ['ident1', 'ident4'])).toEqual(['ident1']);
     expect(core.needsForOps([], [limit], [])).toEqual([]);
     expect(core.needsForOps([], [], all)).toEqual([]);
