@@ -56,6 +56,8 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val online by chorus.upToDate.collectAsState()
+    val chatRefresh = rememberDeviceChatRevision(model)
+    val reviewShown = remember(model, chatRefresh) { ChatOrganize.shown(model) }
     var step by remember { mutableStateOf(session.step.coerceAtMost(RemapStep.Preview)) }
     var draft by remember { mutableStateOf(session.draft ?: RemapDraft(chorus.newId())) }
     var change by remember { mutableStateOf(session.change ?: RemapChange(chorus.newId())) }
@@ -405,7 +407,7 @@ internal fun RemapEditor(chorus: Chorus, model: Model, owner: String, session: R
                                 FormNote(failed.orEmpty())
                             }
                             p == null -> item { FormNote("Working out what changes…") }
-                            else -> remapReview(model, draft, p) { draft = it }
+                            else -> remapReview(model, draft, p, reviewShown) { draft = it }
                         }
                     }
                     RemapStep.Export -> block {

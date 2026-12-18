@@ -227,9 +227,13 @@ class Model(
     val checklistChecks: List<ChecklistCheck> = emptyList(),
     /** The server's custom emoji (D-054), retired ones too: an old message still names them. */
     val customEmoji: List<CustomEmoji> = emptyList(),
-    private val viewerAccountId: String? = null,
+    internal val viewerAccountId: String? = null,
+    /** Minimal identity projection snapshot; also lets first-time editor notes resolve core. */
+    internal val identityProjection: JSONObject? = null,
 ) {
     val emojiById: Map<String, CustomEmoji> by lazy { customEmoji.associateBy { it.id } }
+    /** Per-model identity answers shared by chat guards; a fresh Model invalidates it. */
+    internal val identityCache = java.util.concurrent.ConcurrentHashMap<String, DeviceIdentity>()
 
     /** The handle a member of ours is shown with (D-126). */
     fun handle(id: String): String? = memberHandles[id]?.shown
@@ -561,10 +565,12 @@ class Model(
                 .sortedWith(compareBy<SavedStage> { it.name.lowercase() }.thenBy { it.id })
             val highlights = ProfileHighlights.fromProjection(p.optJSONObject("sets"))
             val systemZone = rows(p, "system").firstOrNull { it.first == accountId }?.second?.str("timezone")
+            val accountPrefs = AccountPrefs.fromProjection(p, accountId)
+            val identityProjection = identitySnapshot(p, accountId)
             return Model(members, groups, membership, current, since.takeIf { namedFronts == null }, switches, spaces, channels, chatMessages,
                 followCeilings, posts, postReactions, memberLists, savedFeeds, highlights, frontSpans, systemZone,
                 messageCounts, LocalProfileFields.fromProjection(p), LocalRelationships.types(p),
-                LocalRelationships.links(p), AccountPrefs.fromProjection(p, accountId), searchMessages, savedStages,
+                LocalRelationships.links(p), accountPrefs, searchMessages, savedStages,
                 ChatSpeaker.preferences(p, accountId, channels), lastAuthorsByChannel,
                 ReadTracking.marks(p, accountId), frontIntervals, fold != null, namedFronts, Polls.fromProjection(p), typingNames,
                 messageReactions = ChatReactions.fromProjection(p.optJSONObject("sets")), pinnedMessages = pinnedMessages,
@@ -596,7 +602,8 @@ class Model(
                 handoverAcks = rows(p, "handover_ack").map { (_, f) -> HandoverAck(f.optString("message_id"), f.optString("member_id"), f.optLong("acked_at")) },
                 checklistChecks = rows(p, "checklist_item_state").map { (_, f) ->
                     ChecklistCheck(f.optString("message_id"), f.optString("item_id"), f.optBoolean("done"), f.optString("member_id")) },
-                customEmoji = CustomEmojis.parse(p), viewerAccountId = accountId)
+                customEmoji = CustomEmojis.parse(p), viewerAccountId = accountId,
+                identityProjection = identityProjection)
         }
     }
 }

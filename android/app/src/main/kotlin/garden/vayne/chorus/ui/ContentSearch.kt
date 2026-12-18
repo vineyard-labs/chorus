@@ -91,6 +91,7 @@ internal fun ContentSearch(chorus: Chorus, model: Model, online: Boolean, onClos
     onOpenMessage: (SearchDocument) -> Unit, onOpenPost: (String) -> Unit, channelId: String? = null, initialSection: String = "Messages",
     onOpenChat: (String) -> Unit = {}) {
     val p = LocalChorusPalette.current
+    val chatRefresh = rememberDeviceChatRevision(model)
     val actions = rememberCoroutineScope()
     var query by rememberSaveable { mutableStateOf("") }
     var section by rememberSaveable { mutableStateOf(initialSection) }
@@ -106,7 +107,7 @@ internal fun ContentSearch(chorus: Chorus, model: Model, online: Boolean, onClos
             value=dependencyOwner to found
         }
     }
-    val visibility = remember(model, channelId, dependencyOwner, dependencies) {
+    val visibility = remember(model, channelId, dependencyOwner, dependencies, chatRefresh) {
         SearchVisibility(model,chorus.device?.accountId.orEmpty(),channelId,if(dependencies.first===dependencyOwner && online) dependencies.second else emptyMap())
     }
     val frontRevision by chorus.frontHistoryRevision.collectAsState()
@@ -204,7 +205,7 @@ internal fun ContentSearch(chorus: Chorus, model: Model, online: Boolean, onClos
         if (section !in setOf("Media", "Files", "Links")) emptyList()
         else model.chatMessages.values.flatten().filter { (channelId == null || it.channelId == channelId) && visibility.message(it) }
     }
-    val chats = remember(model, accountId, section, words) {
+    val chats = remember(model, accountId, section, words, chatRefresh) {
         if (section != "Chats") emptyList()
         else chatListRows(model, null, accountId, emptyMap(), emptyMap(), emptyMap())
             .filter { SearchFilters.matches(words, it.title, it.space.name) }.sortedByDescending { it.latest?.occurredAt ?: 0L }
@@ -364,7 +365,7 @@ internal fun ContentSearch(chorus: Chorus, model: Model, online: Boolean, onClos
                 { it?.shownName ?: "Any member" }, { m -> query = SearchFilters.set(query, "from", m?.shownName); chip = null }, { chip = null })
         }
         "in" -> {
-            val rows = remember(model, accountId) { chatListRows(model, null, accountId, emptyMap(), emptyMap(), emptyMap()) }
+            val rows = remember(model, accountId, chatRefresh) { chatListRows(model, null, accountId, emptyMap(), emptyMap(), emptyMap()) }
             ChoiceDrawer(true, "In", listOf<ChatListRow?>(null) + rows,
                 rows.firstOrNull { it.channel.name.equals(SearchFilters.value(query, "in"), ignoreCase = true) },
                 { it?.title ?: "All chats" }, { r -> query = SearchFilters.set(query, "in", r?.channel?.name?.ifBlank { r.channel.id }); chip = null }, { chip = null })

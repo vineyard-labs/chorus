@@ -136,6 +136,8 @@ object ChatManage {
         replyToChannelId: String? = null,
         viewingAs: String? = null,
         parentChannelHint: ChatChannel? = null,
+        ancestors: Map<String, ChatMessage> = emptyMap(),
+        now: Long = System.currentTimeMillis(),
     ): SendCheck {
         val channel = model.channels.firstOrNull { it.id == channelId }
             ?: return SendCheck(false, "This chat is no longer available.")
@@ -146,8 +148,9 @@ object ChatManage {
             return SendCheck(false, closed.composerLine ?: COMPOSER_CLOSED)
         }
         val openable = ChatOrganize.openable(model, viewingAs, accountId)
+        val guard = deviceChatGuard(model, accountId, viewingAs, now, ancestors)
         val openableTarget = if (channel.kind == "thread" && parentChannelHint != null) root.id else channelId
-        if (!openable(openableTarget)) {
+        if (!openable(openableTarget) || !guard.visible(channel)) {
             return SendCheck(false, "This chat is private.")
         }
         if (replyToChannelId != null && (!openable(replyToChannelId) ||
@@ -161,7 +164,7 @@ object ChatManage {
         val writable = ChatCompose.members(model, accountId)
             .filter { sides?.mine.isNullOrEmpty() || it.id in sides!!.mine }
             .mapTo(LinkedHashSet()) { it.id }
-        if (authors.isEmpty() || authors.any { it !in writable }) {
+        if (authors.isEmpty() || authors.any { it !in writable } || authors.any { !guard.maySpeak(channel, it) }) {
             return SendCheck(false, "Choose one of your members to speak.")
         }
         return SendCheck(true, authors = authors)

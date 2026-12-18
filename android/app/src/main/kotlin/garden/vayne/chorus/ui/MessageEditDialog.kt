@@ -13,7 +13,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun MessageEditDialog(chorus: Chorus, model: Model, id: String, viewingAs: String? = null, onDone: () -> Unit) {
+internal fun MessageEditDialog(chorus: Chorus, model: Model, id: String, viewingAs: String? = null,
+    ancestors: Map<String, ChatMessage> = emptyMap(), onDone: () -> Unit) {
     val account = chorus.device?.accountId
     val owner = chorus.editorOwner
     val actions = rememberCoroutineScope()
@@ -33,13 +34,13 @@ internal fun MessageEditDialog(chorus: Chorus, model: Model, id: String, viewing
         catch (e: Exception) { error = "Could not discard this draft. Try again." }
     }
     fun save() {
-        val current = ChatOrganize.actionMessage(chorus.model.value, original.id, viewingAs, account.orEmpty())
-        if (account == null || original.accountId != account || current == null || current.text != original.text ||
-            current.entities != original.entities || current.segments != original.segments || current.accountId != account) {
+        val currentAccount = chorus.device?.accountId
+        val current = ChatOrganize.actionMessage(chorus.model.value, original.id, viewingAs, currentAccount.orEmpty())
+        if (currentAccount == null || original.accountId != currentAccount || current == null || current.text != original.text ||
+            current.entities != original.entities || current.segments != original.segments || current.accountId != currentAccount) {
             error = "The message changed. Close Edit and reopen it."
             return
         }
-        val space = model.channels.find { it.id == original.channelId }?.spaceId
         busy = true; error = null
         controllers.forEach { it.capture() }
         val snapshot = requireNotNull(editor.value)
@@ -49,10 +50,13 @@ internal fun MessageEditDialog(chorus: Chorus, model: Model, id: String, viewing
                     ChatEdit.payload(original, snapshot.parts.map { it.current.text }, ChatEdit.names(original, model), snapshot.parts.map { it.legacyState() })
                 }
                 check(chorus.device?.accountId == account) { "The account changed. Reopen Edit in its account." }
-                check(ChatOrganize.actionMessage(chorus.model.value, original.id, viewingAs, account.orEmpty()) == current) {
-                    "This message is no longer available. Close Edit and reopen it."
+                chorus.sendValidated(expectedEditorOwner = owner) { latest, acct ->
+                    check(acct == account) { "The account changed. Reopen Edit in its account." }
+                    val op = ChatExclusions.editOpNow(latest, acct, original, payload, viewingAs,
+                        now = System.currentTimeMillis(), ancestors = ancestors)
+                        ?: throw IllegalStateException("This message is no longer available. Close Edit and reopen it.")
+                    listOf(op) to Unit
                 }
-                chorus.create("message.edit", original.id, payload, scope = "space:${requireNotNull(space) { "Space unavailable" }}", expectedEditorOwner = owner)
                 editor.finish(); onDone()
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (e: Exception) { error = e.message ?: "Could not edit the message." }

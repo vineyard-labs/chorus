@@ -279,6 +279,7 @@ internal fun ChatInfoPane(chorus: Chorus, channel: ChatChannel, space: ChatSpace
                     }
                     if (advanced) ChatPermissions(chorus, model, channel, directory, connections)
                 }
+                ChatExclusionsSection(chorus, model, channel, space)
             }
         }
         }

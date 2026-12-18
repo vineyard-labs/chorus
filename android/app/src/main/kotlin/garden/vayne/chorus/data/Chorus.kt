@@ -267,31 +267,53 @@ class Chorus private constructor(private val ctx: Context) {
      * Create a local op; it is shown at once and synced when connected. Returns the op id.
      * Throws [uniffi.chorus_ffi.CoreException] when the core rejects it.
      */
+    /**
+     * Save our account's exclusion list for [channelId]; an empty list writes the null reset. The
+     * writer permission and captured account are rechecked on the store dispatcher inside the same
+     * synchronous turn as the enqueue, so a stale UI check or account switch cannot write.
+     */
+    suspend fun saveChatExclusions(channelId: String, selected: Collection<String>, expectedEditorOwner: String? = null): String {
+        val owner = editorOwner
+        return withContext(dispatcher) {
+            check(expectedEditorOwner == null || editorOwner == expectedEditorOwner) { "The account changed. Reopen the exclusions in its account." }
+            check(ChatExclusions.canSaveNow(mayWriteCapability("ident4"), owner, editorOwner)) { "Chat exclusions are not available." }
+            check(channelId.isNotBlank()) { "This chat is no longer available." }
+            createOnDispatcher("pref.set", null, ChatExclusions.exclusionPayload(channelId, selected), accountScope,
+                null, null, owner)
+        }
+    }
+
     suspend fun create(kind: String, entityId: String?, payload: JSONObject, scope: String = accountScope, userTime: Long? = null,
         memberId: String? = null, expectedEditorOwner: String? = null): String =
         withContext(dispatcher) {
-            check(expectedEditorOwner == null || editorOwner == expectedEditorOwner) { "The account changed. Reopen this draft in its account." }
-            check(_status.value != Status.StorageError) { "The local replica could not be saved." }
-            val r = replica ?: error("not set up")
-            // a delete names who is here, for Trash's "Deleted by" (F9.5)
-            val acting = memberId ?: Trash.actingMember(kind, _model.value)
-            val n = JSONObject().put("kind", kind).put("scope", scope).put("entity_id", entityId ?: JSONObject.NULL)
-                .put("payload", payload).put("member_id", acting ?: JSONObject.NULL).put("user_time", userTime ?: JSONObject.NULL)
-            val out = JSONObject(r.createRecords(n.toString(), deviceNow(), bytes()))
-            try {
-                store.save(r.takeRecordChanges())
-            } catch (e: Exception) {
-                storageFailed(e)
-                throw e
-            }
-            rebuild()
-            refreshHeld(r)
-            sendAll(out.getJSONArray("frames"))
-            syncReady.value = false
-            SyncWork.enqueue(ctx)
-            if (kind == "post.create" && (payload.optJSONArray("attachments")?.length() ?: 0) > 0) UploadWork.enqueue(ctx)
-            out.getJSONObject("op").getString("id")
+            createOnDispatcher(kind, entityId, payload, scope, userTime, memberId, expectedEditorOwner)
         }
+
+    /** The body of [create], already on the store thread: one synchronous turn, no suspension gap. */
+    private fun createOnDispatcher(kind: String, entityId: String?, payload: JSONObject, scope: String, userTime: Long?,
+        memberId: String?, expectedEditorOwner: String?): String {
+        check(expectedEditorOwner == null || editorOwner == expectedEditorOwner) { "The account changed. Reopen this draft in its account." }
+        check(_status.value != Status.StorageError) { "The local replica could not be saved." }
+        val r = replica ?: error("not set up")
+        // a delete names who is here, for Trash's "Deleted by" (F9.5)
+        val acting = memberId ?: Trash.actingMember(kind, _model.value)
+        val n = JSONObject().put("kind", kind).put("scope", scope).put("entity_id", entityId ?: JSONObject.NULL)
+            .put("payload", payload).put("member_id", acting ?: JSONObject.NULL).put("user_time", userTime ?: JSONObject.NULL)
+        val out = JSONObject(r.createRecords(n.toString(), deviceNow(), bytes()))
+        try {
+            store.save(r.takeRecordChanges())
+        } catch (e: Exception) {
+            storageFailed(e)
+            throw e
+        }
+        rebuild()
+        refreshHeld(r)
+        sendAll(out.getJSONArray("frames"))
+        syncReady.value = false
+        SyncWork.enqueue(ctx)
+        if (kind == "post.create" && (payload.optJSONArray("attachments")?.length() ?: 0) > 0) UploadWork.enqueue(ctx)
+        return out.getJSONObject("op").getString("id")
+    }
 
     /**
      * Validate [validateAndBuild] against the live store-thread model and commit all produced ops in
@@ -913,6 +935,7 @@ class Chorus private constructor(private val ctx: Context) {
     fun setForeground(active: Boolean) {
         main.post {
             foreground = active
+            if (active) DeviceChatRefresh.resume()
             if (active && until(_model.value) <= System.currentTimeMillis()) rebuild()
             transition(SyncLink.Event.Wanted(foreground || workLeases > 0))
         }

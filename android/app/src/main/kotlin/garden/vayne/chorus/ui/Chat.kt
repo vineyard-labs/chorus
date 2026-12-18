@@ -119,7 +119,9 @@ import garden.vayne.chorus.data.Ticks
 import garden.vayne.chorus.data.HeldMessage
 import garden.vayne.chorus.data.PrivateReplies
 import garden.vayne.chorus.data.ChatCompose
+import garden.vayne.chorus.data.ChatExclusions
 import garden.vayne.chorus.data.RichTextEdit
+import garden.vayne.chorus.data.deviceChatGuard
 import garden.vayne.chorus.data.ChatEdit
 import garden.vayne.chorus.data.ChatSpace
 import garden.vayne.chorus.data.SearchAncestors
@@ -212,6 +214,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     /** Open Friends (to connect with someone before inviting them). */
     onFriends: () -> Unit = {}) {
     val p = LocalChorusPalette.current
+    val chatRefresh = rememberDeviceChatRevision(model)
     val heldMessages by chorus.heldMessages.collectAsState()
     val syncStatus by chorus.status.collectAsState()
     var searchHere by rememberSaveable { mutableStateOf(false) }
@@ -417,27 +420,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             finally { busy = false }
         }
     }
-    // add and remove carry the identical element (LWW element set), as the acting speaker
-    fun react(message: ChatMessage, emoji: String, on: Boolean) {
-        val member = replySpeakerId ?: run { error = "Choose who is speaking first."; return }
-        val home = space ?: return
-        actions.launch {
-            try {
-                chorus.create(if (on) "reaction.add" else "reaction.remove", message.id,
-                    ChatReactions.payload(message.id, emoji, member), scope = "space:${home.id}")
-            } catch (e: Exception) { error = e.message ?: "Could not save the reaction." }
-        }
-    }
-    // D-142: the same reaction as several members at once, each its own element
-    fun reactAs(message: ChatMessage, emoji: String, change: ManyMembers.Change) {
-        val home = space ?: return
-        actions.launch {
-            try {
-                for (id in change.add) chorus.create("reaction.add", message.id, ChatReactions.payload(message.id, emoji, id), scope = "space:${home.id}")
-                for (id in change.remove) chorus.create("reaction.remove", message.id, ChatReactions.payload(message.id, emoji, id), scope = "space:${home.id}")
-            } catch (e: Exception) { error = e.message ?: "Could not save the reactions." }
-        }
-    }
+    // Reaction writes are defined below with the loaded history ancestors; they route through the shared guard.
     fun setChannelFront(frontId: String) {
         val id = channel?.id ?: return
         if (busy) return
@@ -493,13 +476,51 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         catch(_:Exception) {if(history.owns(request)) {error="That message isn't available here.";jumpTo=null;history.latest()}}
     }
     val loadedHistory=history.window(model)
-    val jumpVisibility=remember(model,loadedHistory) {SearchVisibility(model,chorus.device?.accountId.orEmpty(),ancestors=loadedHistory?.ancestors.orEmpty())}
-    val shownNow = remember(model, viewingAs, loadedHistory) {
+    val exclusionAncestors = remember(model, loadedHistory?.ancestors, threadParent) {
+        loadedHistory?.ancestors.orEmpty() + listOfNotNull(threadParent).associateBy { it.id }
+    }
+    val jumpVisibility=remember(model,loadedHistory,chatRefresh) {SearchVisibility(model,chorus.device?.accountId.orEmpty(),ancestors=loadedHistory?.ancestors.orEmpty())}
+    val shownNow = remember(model, viewingAs, loadedHistory, chatRefresh) {
         val base=ChatOrganize.openable(model,viewingAs,chorus.device?.accountId.orEmpty())
         val byChannel=model.channels.associateBy {it.id}
         val guard:(String?)->Boolean={id -> base(id) ||
             (loadedHistory!=null && byChannel[id]?.kind=="thread" && loadedHistory.messages.any {it.channelId==id && jumpVisibility.message(it)})}
         guard
+    }
+    // add and remove carry the identical element (LWW element set), as the acting speaker
+    fun react(message: ChatMessage, emoji: String, on: Boolean) {
+        val member = replySpeakerId ?: run { error = "Choose who is speaking first."; return }
+        if (space == null) return
+        val owner = chorus.editorOwner
+        actions.launch {
+            try {
+                chorus.sendValidated(expectedEditorOwner = owner) { latest, acct ->
+                    val ops = ChatExclusions.reactionOpsNow(latest, acct, message.id, message.channelId, emoji,
+                        add = if (on) listOf(member) else emptyList(),
+                        remove = if (on) emptyList() else listOf(member),
+                        viewingAs = viewingAs, ancestors = exclusionAncestors)
+                        ?: throw IllegalStateException("Could not save the reaction.")
+                    ops to Unit
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { error = e.message ?: "Could not save the reaction." }
+        }
+    }
+    // D-142: the same reaction as several members at once, each its own element
+    fun reactAs(message: ChatMessage, emoji: String, change: ManyMembers.Change) {
+        if (space == null) return
+        val owner = chorus.editorOwner
+        actions.launch {
+            try {
+                chorus.sendValidated(expectedEditorOwner = owner) { latest, acct ->
+                    val ops = ChatExclusions.reactionOpsNow(latest, acct, message.id, message.channelId, emoji,
+                        add = change.add, remove = change.remove, viewingAs = viewingAs, ancestors = exclusionAncestors)
+                        ?: throw IllegalStateException("Could not save the reactions.")
+                    ops to Unit
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { error = e.message ?: "Could not save the reactions." }
+        }
     }
     val locked = channel != null && !shownNow(channel.id)
     val shownMessages = if (locked) emptyList() else history.messages(model,model.chatMessages[channel?.id].orEmpty()).filter {
@@ -656,7 +677,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             catch (_: Exception) { /* the partner's name stands in until the next refresh */ }
         }
     }
-    val listRows = remember(model, viewingAs, chorus.device?.accountId, directory, foreignAuthors, privateCards, receipts) {
+    val listRows = remember(model, viewingAs, chorus.device?.accountId, directory, foreignAuthors, privateCards, receipts, chatRefresh) {
         chatListRows(model, viewingAs, chorus.device?.accountId.orEmpty(), directory, foreignAuthors, privateCards, receipts)
     }
     var arrangingPins by rememberSaveable { mutableStateOf(false) }
@@ -718,6 +739,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     fun forwardBundle(items: List<ChatMessage>, row: ChatListRow, comment: String = "", showAuthors: Boolean = true) {
         val live = chorus.model.value
         val account = chorus.device?.accountId.orEmpty()
+        val owner = chorus.editorOwner
         fun stillHere(m: List<ChatMessage>) = m.all { ChatOrganize.actionMessage(chorus.model.value, it.id, viewingAs, account) == it } &&
             ChatOrganize.shown(chorus.model.value, viewingAs)(row.channel.id)
         if (items.isEmpty() || !stillHere(items)) { bundleForward = emptyList(); error = "These messages or that chat are no longer available."; return }
@@ -728,9 +750,9 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         actions.launch {
             try {
                 val scope = "space:${row.space.id}"
-                chorus.sendValidated { latest, acct ->
+                chorus.sendValidated(expectedEditorOwner = owner) { latest, acct ->
                     check(items.all { ChatOrganize.actionMessage(latest, it.id, viewingAs, acct) == it } &&
-                        ChatManage.canSendNow(latest, row.channel.id, acct, listOf(speaker), quotedIds = items.map { it.id }, viewingAs = viewingAs).ok) {
+                        ChatManage.canSendNow(latest, row.channel.id, acct, listOf(speaker), quotedIds = items.map { it.id }, viewingAs = viewingAs, ancestors = exclusionAncestors).ok) {
                         "These messages or that chat are no longer available."
                     }
                     val ids = ArrayList<String>()
@@ -752,6 +774,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     }
     fun forward(message: ChatMessage, row: ChatListRow, comment: String = "", showAuthors: Boolean = true) {
         val live = chorus.model.value
+        val owner = chorus.editorOwner
         val current = ChatOrganize.actionMessage(live, message.id, viewingAs, chorus.device?.accountId.orEmpty())
         if (current != message || !ChatOrganize.shown(live, viewingAs)(row.channel.id)) {
             forwarding = null; error = "This message or chat is no longer available."
@@ -764,9 +787,9 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         actions.launch {
             try {
                 val scope = "space:${row.space.id}"
-                chorus.sendValidated { latest, acct ->
+                chorus.sendValidated(expectedEditorOwner = owner) { latest, acct ->
                     check(ChatOrganize.actionMessage(latest, message.id, viewingAs, acct) == message &&
-                        ChatManage.canSendNow(latest, row.channel.id, acct, listOf(speaker), quotedIds = listOf(message.id), viewingAs = viewingAs).ok) {
+                        ChatManage.canSendNow(latest, row.channel.id, acct, listOf(speaker), quotedIds = listOf(message.id), viewingAs = viewingAs, ancestors = exclusionAncestors).ok) {
                         "This message or chat is no longer available."
                     }
                     val ids = ArrayList<String>()
@@ -978,11 +1001,21 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         if (!announce.isNullOrEmpty()) view.announceForAccessibility(announce)
     }
     val paneLocked = channel != null && if (channel.kind == "thread") {
-        threadParentChannel?.let { !shownNow(it.id) } ?: true
+        val parentVisible = threadParentChannel?.let { shownNow(it.id) } ?: false
+        !parentVisible || !shownNow(channel.id)
     } else !shownNow(channel.id)
     val senderAccount = chorus.device?.accountId.orEmpty()
-    val ownSenders = remember(model, senderAccount, paneSides) {
-        ChatCompose.members(model, senderAccount).filter { paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine }
+    val sendAncestors = remember(model, loadedHistory?.ancestors, threadParent) {
+        loadedHistory?.ancestors.orEmpty() + listOfNotNull(threadParent).associateBy { it.id }
+    }
+    val exclusionGuard = remember(model, senderAccount, viewingAs, chatRefresh, sendAncestors) {
+        deviceChatGuard(model, senderAccount, viewingAs, ancestors = sendAncestors)
+    }
+    val ownSenders = remember(model, senderAccount, paneSides, channel?.id, exclusionGuard) {
+        ChatCompose.members(model, senderAccount).filter {
+            (paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine) &&
+                (channel == null || exclusionGuard.canSpeak(channel, it.id))
+        }
     }
     val writableSenderIds = remember(ownSenders) { ownSenders.mapTo(LinkedHashSet()) { it.id } }
     val defaultAuthorId = remember(model, channel?.id) { channel?.id?.let { ChatSpeaker.pick(model, it) } }
@@ -1008,8 +1041,11 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         ChatPresentation.aligned(model, channel?.id?.let { ChatSpeaker.speakers(model, it, writable) }.orEmpty() + listOfNotNull(replySpeakerId))
     }
     // D-142: who may react here as well as the speaker, held down (a private chat: only its own members)
-    val reactors = remember(model, paneSides) {
-        ChatCompose.members(model, chorus.device?.accountId.orEmpty()).filter { paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine }
+    val reactors = remember(model, paneSides, channel?.id, exclusionGuard) {
+        ChatCompose.members(model, chorus.device?.accountId.orEmpty()).filter {
+            (paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine) &&
+                (channel == null || exclusionGuard.canSpeak(channel, it.id))
+        }
     }
     // a DM with someone you follow: who's fronting there, as far as they share it (FriendFronts)
     val dmPartner = space?.takeIf { it.kind == "dm" }?.let { s -> directory[s.id]?.accounts?.firstOrNull { it.id != chorus.device?.accountId } }
@@ -1317,7 +1353,8 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                         selectedIds = if (message.id in selectedIds) selectedIds - message.id else selectedIds + message.id }) else null,
                     onReplyPrivately = if (canPrivate) ({ replyPrivately(message) }) else null,
                     onEdit = if (chorus.device?.accountId?.let { it == message.accountId } == true &&
-                        heldMessages[message.id] == null)
+                        heldMessages[message.id] == null && channel != null &&
+                        exclusionGuard.canSpeak(channel, message.authors + message.segments.flatMap { it.authors }))
                         ({ editingMessageId = message.id }) else null,
                     extras = message.handover?.let { def -> {
                         HandoverBubble(def, handover?.of(message.id), handover?.waiting(message.id) == true, enabled = replySpeakerId != null) { item ->
@@ -1521,8 +1558,12 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                         else currentPreview?.authors?.isNotEmpty() == true && (currentPreview.text.isNotBlank() || files)) && (replyTo == null || target != null) &&
                     (audience != "members" || visibleTo.isNotEmpty()) &&
                     // in a private chat a sigil can't hand the message to someone it isn't kept to
-                    (paneSides?.mine.isNullOrEmpty() || draft.isBlank() || currentPreview?.authors?.all { it in paneSides!!.mine } == true)
+                    (paneSides?.mine.isNullOrEmpty() || draft.isBlank() || currentPreview?.authors?.all { it in paneSides!!.mine } == true) &&
+                    !paneLocked &&
+                    (if (draft.isBlank()) author?.id?.let { exclusionGuard.canSpeak(channel, it) } == true
+                        else currentPreview?.authors?.all { exclusionGuard.canSpeak(channel, it) } == true)
             fun sendNow() {
+                val owner = chorus.editorOwner
                 val speakerId = author?.id
                 val targetChannelId = channel.id
                 val targetSpaceId = space.id
@@ -1548,7 +1589,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     chorus.model.value, targetChannelId, senderAccount,
                     ChatManage.precheckAuthors(draftSnapshot, currentPreview?.authors, speakerId),
                     quotedIds = quotingSnapshot.map { it.id }, viewingAs = viewingAs,
-                    parentChannelHint = parentChannel,
+                    parentChannelHint = parentChannel, ancestors = sendAncestors,
                 )
                 if (!precheck.ok) { error = precheck.reason; return }
                 busy = true
@@ -1558,7 +1599,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                         val scope = "space:$targetSpaceId"
                         val stagedFiles = attachments.map { a -> stageAttachment(chorus, ctx, a) }
                         val attachmentIds = List(stagedFiles.size) { chorus.newId() }
-                        chorus.sendValidated { latest, senderAcct ->
+                        chorus.sendValidated(expectedEditorOwner = owner) { latest, senderAcct ->
                             val liveTarget = latest.channels.find { it.id == targetChannelId }
                                 ?: throw IllegalStateException("This chat is no longer available.")
                             val liveSpace = latest.spaces.find { it.id == liveTarget.spaceId }
@@ -1576,14 +1617,16 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                                 quote = quoted.takeIf { it.isNotEmpty() }?.let { q -> ChatForward.quote(q, ChatForward.sourceName(latest.channels.find { it.id == q.first().channelId }, liveSpace.id), quotePartSnapshot) })
                             val payloadAuthors = payload.getJSONArray("authors").let { a -> List(a.length()) { a.getString(it) } }
                             val sendCheck = ChatManage.canSendNow(latest, liveTarget.id, senderAcct, payloadAuthors,
-                                quotedIds = quoted.map { it.id }, viewingAs = viewingAs, parentChannelHint = liveParent)
+                                quotedIds = quoted.map { it.id }, viewingAs = viewingAs, parentChannelHint = liveParent,
+                                ancestors = sendAncestors)
                             check(sendCheck.ok) { sendCheck.reason ?: "This chat is no longer available." }
                             val alsoOp = if (sendAlso && liveParent != null && parentMsg != null) {
                                 check(parentMsg.id == liveTarget.parentMessageId) { ChatManage.THREAD_GONE }
                                 val p = ChatCompose.payload(latest, liveParent.id, speakerId, draftSnapshot, cwSnapshot,
                                     effectiveAudience, visibleToSnapshot, liveSpace.kind, replyTo = parentMsg.id, attachmentIds = attachmentIds, accountId = senderAcct)
                                 val alsoAuthors = p.getJSONArray("authors").let { a -> List(a.length()) { a.getString(it) } }
-                                val alsoCheck = ChatManage.canSendNow(latest, liveParent.id, senderAcct, alsoAuthors, viewingAs = viewingAs)
+                                val alsoCheck = ChatManage.canSendNow(latest, liveParent.id, senderAcct, alsoAuthors,
+                                    viewingAs = viewingAs, ancestors = sendAncestors)
                                 check(alsoCheck.ok) { alsoCheck.reason ?: "Parent chat is no longer available." }
                                 ChatManage.QueuedOp("message.send", chorus.newId(), p.put("channel_id", liveParent.id), scope)
                             } else null
@@ -1879,13 +1922,13 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     if (switchOpen) Switcher(chorus, model, if (expanded) channel?.id?.let { ChatSpeaker.frontOf(model, it) } else model.namedFronts?.bodyId) { switchOpen = false }
     val editableMessage = ChatOrganize.actionMessage(model, editingMessageId, viewingAs, chorus.device?.accountId.orEmpty())
     val forwardableMessage = ChatOrganize.actionMessage(model, forwarding?.id, viewingAs, chorus.device?.accountId.orEmpty())
-    LaunchedEffect(model, viewingAs, editingMessageId, forwarding?.id, deleting?.id) {
+    LaunchedEffect(model, viewingAs, editingMessageId, forwarding?.id, deleting?.id, chatRefresh) {
         if (editingMessageId != null && editableMessage == null) editingMessageId = null
         if (forwarding != null && forwardableMessage == null) forwarding = null
         if (deleting != null && ChatOrganize.actionMessage(model, deleting?.id, viewingAs, chorus.device?.accountId.orEmpty()) == null) deleting = null
     }
     editingMessageId?.takeIf { editableMessage != null }?.let { id ->
-        MessageEditDialog(chorus, model, id, viewingAs) { editingMessageId = null }
+        MessageEditDialog(chorus, model, id, viewingAs, ancestors = exclusionAncestors) { editingMessageId = null }
     }
     // the red card (F5.20) when a copy leaves where it was written; who is on the other side
     fun forwardWarning(items: List<ChatMessage>, row: ChatListRow): Pair<String, String>? {

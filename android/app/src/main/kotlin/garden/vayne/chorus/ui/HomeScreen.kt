@@ -128,6 +128,7 @@ internal class HomeRoutes(
 internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
     val p = LocalChorusPalette.current
     val ctx = LocalContext.current
+    val chatRefresh = rememberDeviceChatRevision(model)
     val status by chorus.status.collectAsState()
     val live = status == Status.Live
     val accountId = chorus.device?.accountId.orEmpty()
@@ -188,7 +189,7 @@ internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
         Handover.card(handoverView, model.handoverMessages, model.lineage) { model.member(it)?.shownName ?: model.goneNames[it].orEmpty() }
     }
     var reading by remember { mutableStateOf(false) }
-    val chatRows = remember(model, accountId, directory, privateCards) { chatListRows(model, null, accountId, directory, emptyMap(), privateCards) }
+    val chatRows = remember(model, accountId, directory, privateCards, chatRefresh) { chatListRows(model, null, accountId, directory, emptyMap(), privateCards) }
     val waiting = HomeDashboard.waiting(chatRows, { it.unread }, { it.muted }, { it.archived }, { it.latest?.occurredAt ?: 0L })
     val friendCards = remember(friends, now) { HomeDashboard.friends(friends.rows, now) }
     val feed = remember(friends) {
