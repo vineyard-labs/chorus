@@ -106,8 +106,8 @@ class WasmBudgetTests(unittest.TestCase):
             f.write('const ASSETS = ["/", "/assets/app.js"];\n')
 
     def test_wasm_size_under_560kb_gz(self):
-        # D-524: the shipped wasm budget is 560 KB gzip-9 (exact bytes: 560 * 1024).
-        self.assertEqual(verify.WASM_BUDGET_KB, 560)
+        # D-542: the shipped wasm budget is 640 KB gzip-9 (exact bytes: 640 * 1024).
+        self.assertEqual(verify.WASM_BUDGET_KB, 640)
         with tempfile.TemporaryDirectory() as root:
             # Incompressible bytes over the ceiling fail; zero bytes compress well under it.
             dist = os.path.join(root, 'over')

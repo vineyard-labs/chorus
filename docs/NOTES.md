@@ -31,7 +31,7 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   never release defaults).
 - Wasm size checkpoint (fresh builds at base 70128695 and after R2r): shipped
   `web/dist/assets/chorus_wasm_bg-*.wasm` grew from 1,804,144 B raw / 557,862 B gz9 (544.8 KB) to
-  1,842,808 B raw / 570,044 B gz9 (556.68 KB). D-524 sets a 560 KB (573,440 B) ceiling.
+  1,842,808 B raw / 570,044 B gz9 (556.68 KB). D-524 set a 560 KB (573,440 B) ceiling; D-542 raised it to 640 KB (655,360 B) on 2026-12-18.
   R2p and I2a2a have 3,396 B of compressed headroom between them.
 
 ## Identity conditions (R2b, 2026-12-15)
@@ -156,7 +156,7 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   took 180 ms on the 150 ms 50k-search first screen (2026-11-07). A new timing assert should read it.
 - Budgets checked by `verify.py`: the web JS that opens the app ≤ 300 KB gz (D-116; since D-156 the
   entry script and its static imports, not every chunk; over budget, move a screen into
-  `web/src/lib/lazy-screens.ts`), wasm ≤ 560 KB gz (D-108, raised by D-524). Notes or handoffs quoting 200 KB JS / 300 KB wasm predate those decisions.
+  `web/src/lib/lazy-screens.ts`), wasm ≤ 640 KB gz (D-108, raised by D-524 and D-542). Notes or handoffs quoting 200 KB JS / 300 KB wasm predate those decisions.
   Moving code behind `import()` used to make the opening script *bigger*: rolldown (Vite 8) put every
   module that both the opening script and a lazy file import into a shared chunk of its own, and each
   chunk costs gzip overhead (the remap screen alone: +3.1 KB for nothing new in the opening). Since

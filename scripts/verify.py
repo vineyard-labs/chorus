@@ -189,11 +189,11 @@ def list_of(entry):
 
 
 # D-108 set 500 KB; D-524 (owner, 2026-12-12) raised it so the identity tools ship in the one core.
-WASM_BUDGET_KB = 560
+WASM_BUDGET_KB = 640
 
 
 def bundle_budgets(dist):
-    """SPEC §9: the JS that opens the app ≤ 300 KB gz (D-116, D-156), wasm ≤ 560 KB gz (D-108, D-524).
+    """SPEC §9: the JS that opens the app ≤ 300 KB gz (D-116, D-156), wasm ≤ 640 KB gz (D-108, D-524, D-542).
 
     The opening JS is index.html's script and everything it imports statically, followed through the
     chunks; screens behind `import()` (web/src/lib/lazy-screens.ts) are fetched later and only counted
