@@ -284,7 +284,8 @@ urgency; terminology substitutions apply everywhere).
   - `"Only one of <Sol> and <Luna> will show at a time on your front card and in your member lists."`
   - `"Only one of <Sol> and <Luna> will show to friends (at your next normal reveal, if shared)."`
   - `"<Dawn> will be listed as \"<Overseer>\" on <Luna>'s profile."`
-- **No access change line** (only when gains, losses and conditional changes are all empty):
+- **No access change line** (only when there are no access gains or losses):
+  - Ignore display-only changes, whether unconditional, conditional or future.
   - `No member's chat or speaking access changes.`
   - Omit this line when `incomplete` is nonempty because an unchecked scenario could change access.
 - **Below-`ident4` device warning** (only when `sync::needs_for` with prefix reports `ident4` newly added and devices lack it):

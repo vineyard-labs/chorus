@@ -218,7 +218,7 @@
       "conditional_or_future": 1,
       "conditional": [
         "When Ember and Sol are both here: Ember will be able to speak in 1 private DM (DM with @sam).",
-        "When Ember and Sol are both here: Ember will see Kai's private chats (1 chat)."
+        "When Ember and Sol are both here: Ember will see Kai's private chats (1 chat: DM with @sam)."
       ]
     }
   },
@@ -720,7 +720,7 @@
       "gains": [],
       "losses": [],
       "display": [],
-      "conditional": ["When Sol is here: Ember will see Kai's private chats (1 chat)."],
+      "conditional": ["When Sol is here: Ember will see Kai's private chats (1 chat: B)."],
       "incomplete": ["f2", "z"],
       "incomplete_warning": "Some conditional changes weren't fully checked (2 relationships). They may change access too."
     }
@@ -954,7 +954,7 @@
       "gains": [],
       "losses": [],
       "display": [],
-      "conditional": ["Starting 1970-01-02: Ember will see Kai's private chats (1 chat)."]
+      "conditional": ["Starting 1970-01-02: Ember will see Kai's private chats (1 chat: B)."]
     }
   },
   {
@@ -997,7 +997,94 @@
       "gains": [],
       "losses": [],
       "display": [],
-      "conditional": ["Starting 1970-01-02, when Sol is here: Ember will see Kai's private chats (1 chat)."]
+      "conditional": ["Starting 1970-01-02, when Sol is here: Ember will see Kai's private chats (1 chat: B)."]
+    }
+  },
+  {
+    "kind": "type",
+    "cfg": {
+      "config": {
+        "account_id": "us",
+        "members": {"a": {"id": "a"}, "b": {"id": "b"}, "c": {"id": "c"}},
+        "types": {"t": {"id": "t", "directional": true}},
+        "relations": [
+          {
+            "id": "z",
+            "type_id": "t",
+            "ends": [{"role": "from", "kind": "member", "id": "a"}, {"role": "to", "kind": "member", "id": "b"}],
+            "condition": {"present": {"who": {"member": "c"}}}
+          }
+        ]
+      }
+    },
+    "moment": {
+      "at": 0,
+      "names": {"a": "Ember", "b": "Kai", "c": "Sol", "d_b": "B"},
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "us": {
+            "id": "us",
+            "name": "Body",
+            "own": [{"subject_type": "member", "subject_id": "c", "layer_id": "front"}],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {"d_b": {"id": "d_b", "kind": "member_dm", "space": "dm", "listed": ["b"]}}
+    },
+    "change": {"id": "t", "directional": true, "effects": {"one_shown": {"scopes": ["fronts", "lists"]}}},
+    "expect": {
+      "gains": [],
+      "losses": [],
+      "display": [],
+      "conditional": [
+        "When Sol is here: Only one of Ember and Kai will show at a time on your front card and in your member lists."
+      ],
+      "no_access_change": "No member's chat or speaking access changes."
+    }
+  },
+  {
+    "kind": "type",
+    "cfg": {
+      "config": {
+        "account_id": "us",
+        "members": {"a": {"id": "a"}, "b": {"id": "b"}, "c": {"id": "c"}},
+        "types": {"t": {"id": "t", "directional": true}},
+        "relations": [
+          {
+            "id": "z",
+            "type_id": "t",
+            "ends": [{"role": "from", "kind": "member", "id": "a"}, {"role": "to", "kind": "member", "id": "b"}]
+          }
+        ]
+      }
+    },
+    "moment": {
+      "at": 0,
+      "names": {"a": "Ember", "b": "Kai", "c": "Sol", "d_b": "B"},
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "us": {
+            "id": "us",
+            "name": "Body",
+            "own": [{"subject_type": "member", "subject_id": "c", "layer_id": "front"}],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {"d_b": {"id": "d_b", "kind": "member_dm", "space": "dm", "listed": ["b"]}}
+    },
+    "change": {"id": "t", "directional": true, "effects": {"one_shown": {"scopes": ["fronts", "lists"]}}},
+    "expect": {
+      "gains": [],
+      "losses": [],
+      "display": ["Only one of Ember and Kai will show at a time on your front card and in your member lists."],
+      "conditional": [],
+      "no_access_change": "No member's chat or speaking access changes."
     }
   }
 ]

@@ -174,7 +174,8 @@ impl Lines {
         let b = unconditional(after);
         self.independent = [a.difference(&b).cloned().collect(), b.difference(&a).cloned().collect()];
     }
-    fn finish(mut self, p: &mut ImpactPreview) {
+    fn finish(mut self, p: &mut ImpactPreview) -> bool {
+        let mut conditional_access = false;
         // A checked witness is more specific than a coincident capped row.
         for (key, line) in self.observed {
             self.qualified.entry(key).or_insert_with(|| BTreeSet::from([line]));
@@ -185,6 +186,7 @@ impl Lines {
                 continue;
             }
             self.ordinary.remove(&key);
+            conditional_access |= !display(key.1.0);
             p.conditional.extend(lines);
         }
         for ((gain, (effect, _, _, _)), line) in self.ordinary {
@@ -197,6 +199,7 @@ impl Lines {
             };
             dest.insert(line);
         }
+        conditional_access
     }
 }
 fn display(effect: Effect) -> bool {
@@ -374,7 +377,7 @@ impl Scenario<'_> {
                         let ids = ids();
                         let named = gain && prefix.is_empty();
                         let while_here = if named { format!("While {a} is here, ") } else { String::new() };
-                        let count = if named || ids.is_empty() {
+                        let count = if gain || ids.is_empty() {
                             self.copy.chats(ids, false)
                         } else {
                             let plural = if ids.len() == 1 { "" } else { "s" };
@@ -717,8 +720,8 @@ pub fn impact(
             (r, y.counted.value(), &right),
         );
     }
-    lines.finish(&mut p);
-    if p.gains.is_empty() && p.losses.is_empty() && p.conditional.is_empty() && p.incomplete.is_empty() {
+    let conditional_access = lines.finish(&mut p);
+    if p.gains.is_empty() && p.losses.is_empty() && !conditional_access && p.incomplete.is_empty() {
         p.no_access_change = Some(format!("No {}'s chat or speaking access changes.", copy.term("member")));
     }
     p
