@@ -88,21 +88,28 @@ impl Candidate {
             scopes.extend(space.readers.iter().map(|r| format!("account:{}", r.id)));
         }
         let mut st = c.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM op WHERE scope=?1 AND seq>?2
-            AND status='applied' AND (
+            "SELECT kind,payload,(
               kind GLOB 'relationship.*' OR kind GLOB 'reltype.*' OR kind GLOB 'remap.*'
               OR kind GLOB 'group.*' OR kind GLOB 'follow.*' OR kind GLOB 'space.*'
-              OR kind GLOB 'identity.*' OR kind GLOB 'state.*' OR kind GLOB 'pref.*'
+              OR kind GLOB 'identity.*' OR kind GLOB 'state.*'
               OR kind GLOB 'policy.*' OR kind GLOB 'time_rules.*' OR kind GLOB 'blend.*'
               OR kind IN ('account.set','system.set','front.define','front.layer','admin.purge',
                           'member.create','member.archive','member.unarchive','member.delete','member.restore')
               OR (kind='member.set' AND EXISTS (SELECT 1 FROM json_each(op.payload)
-                    WHERE key IN ('visibility','field_visibility','notify_policy','is_locked')))
-            ))",
+                    WHERE key IN ('visibility','field_visibility','is_locked')))
+            ) FROM op WHERE scope=?1 AND seq>?2 AND status='applied' AND kind NOT GLOB 'message.*'",
         )?;
         for scope in scopes {
-            if st.query_row(params![scope, self.seq], |r| r.get::<_, bool>(0))? {
-                return Ok(false);
+            let mut rows = st.query(params![scope, self.seq])?;
+            while let Some(row) = rows.next()? {
+                if row.get::<_, bool>(2)?
+                    || crate::notifier::policy_edit(
+                        &row.get::<_, String>(0)?,
+                        &serde_json::from_str(&row.get::<_, String>(1)?)?,
+                    )
+                {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)

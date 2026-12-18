@@ -119,6 +119,14 @@ fn restriction_with_a_new_fact_waits_for_the_stricter_due() {
 fn access_change_requires_restage_but_unrelated_traffic_does_not() {
     for (scope, kind, payload, visible) in [
         ("account:source", "relationship.set", "{}", false),
+        ("account:source", "bucket.unassign", r#"{"bucket":"close","follower":"v"}"#, false),
+        ("account:source", "bucket.assign", "{}", false),
+        ("account:source", "bucket.delete", "{}", false),
+        ("account:source", "bucket.set", r#"{"ceiling":null}"#, false),
+        ("account:source", "bucket.set", r#"{"name":"close"}"#, true),
+        ("account:source", "pref.set", r#"{"key":"follow_ceiling"}"#, false),
+        ("account:source", "pref.set", r#"{"key":"theme","device":"d"}"#, true),
+        ("account:source", "pref.set", r#"{"key":"follow_ceiling","device":"d"}"#, true),
         ("account:source", "front.change", "{}", true),
         ("account:source", "front.switch", "{}", true),
         ("account:source", "front.define", "{}", false),

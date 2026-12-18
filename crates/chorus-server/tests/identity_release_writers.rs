@@ -1,3 +1,10 @@
+fn copied_policy(source: &str) -> bool {
+    source.contains("bucket.unassign")
+        || source.contains("bucket.*")
+        || source.contains("bucket.%")
+        || source.contains("fn changes_policy(")
+}
+
 fn bypass(source: &str) -> bool {
     let sql = source.to_ascii_lowercase().replace(['"', '\u{60}', '[', ']', '\\'], "");
     // Ban references themselves, including consts used in formatted SQL.
@@ -11,10 +18,16 @@ fn journal_has_one_writer() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 walk(&path)
-            } else if path.extension().is_some_and(|e| e == "rs")
-                && path != std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/identity_release.rs")
-            {
+            } else if path.extension().is_some_and(|e| e == "rs") {
                 let source = std::fs::read_to_string(&path).unwrap();
+                // access/identity classifies op kinds for cache invalidation.
+                if !path.ends_with("src/notifier.rs") && !path.ends_with("src/access/identity.rs") {
+                    assert!(!copied_policy(&source), "{}", path.display());
+                }
+                if path.ends_with("src/identity_release.rs") {
+                    assert!(source.contains("notifier::policy_edit("));
+                    continue;
+                }
                 for line in source.lines() {
                     if path.ends_with("src/data_locations.rs") && line.trim().starts_with("name: ") {
                         continue;
@@ -28,6 +41,8 @@ fn journal_has_one_writer() {
 }
 #[test]
 fn planted_bypass() {
+    assert!(copied_policy(r#""bucket.unassign" => true"#));
+    assert!(copied_policy("kind GLOB 'bucket.*'"));
     for sql in [
         "UPDATE OR ABORT main.identity_release_viewer",
         "delete\nfrom identity_companion_stage",
