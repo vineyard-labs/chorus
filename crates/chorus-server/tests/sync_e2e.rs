@@ -1718,12 +1718,21 @@ async fn sync_budgets() {
             desk.create("message.send", &space, &id, msg(i)).await;
         }
     }
+    let expected = phone.store.confirmed().count() + 1000;
     for i in 0..1000usize {
         let id = new_id(chorus_server::now_ms() as u64, rand::random());
         phone.create("message.send", &space, &id, msg(i)).await;
     }
-    phone.drain(Duration::from_millis(200)).await;
-    assert!(phone.store.pending(&Default::default(), 1, false).is_empty(), "phone still has unsent ops");
+    // A quiet socket is not an acknowledgement. Establish the complete remote
+    // backlog before starting the desk's timed reconnect.
+    assert!(
+        phone
+            .until(Duration::from_secs(10), |st| {
+                st.confirmed().count() == expected && st.pending(&Default::default(), 1, false).is_empty()
+            })
+            .await,
+        "phone did not confirm its 1,000 setup writes"
+    );
     let total = phone.store.confirmed().count() + 5000;
     let t = std::time::Instant::now();
     desk.connect(&s).await;
