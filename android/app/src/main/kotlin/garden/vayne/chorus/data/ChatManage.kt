@@ -21,6 +21,9 @@ object ChatManage {
     class SendTurn(val sendModel: Model, projection: () -> JSONObject?) {
         private val p by lazy(projection)
 
+        // A remote-only hit has no locally verifiable audience. Leave it read-only.
+        internal fun localMessage(id: String) = p?.let { Model.messageCards(it, setOf(id))[id] }
+
         /**
          * A thread's parent channel as the store has it this turn, from its indexes or else the replica's
          * row for the parent message; null outside threads. Throws when the ancestry is unknown, or when

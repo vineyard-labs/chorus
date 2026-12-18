@@ -250,6 +250,7 @@ object ChatExclusions {
         now: Long = System.currentTimeMillis(),
         ancestors: Map<String, ChatMessage> = emptyMap(),
         resolver: IdentityResolveFn = defaultIdentityResolver,
+        turn: ChatManage.SendTurn? = null,
     ): ChatManage.QueuedOp? {
         if (accountId.isBlank() || original.accountId != accountId) return null
         if (payload.optString("message_id") != original.id) return null
@@ -273,7 +274,7 @@ object ChatExclusions {
                 authors.add(id)
             }
         }
-        val current = ChatOrganize.actionMessage(model, original.id, viewingAs, accountId) ?: return null
+        val current = ChatOrganize.actionMessage(model, original.id, viewingAs, accountId, turn) ?: return null
         if (current.channelId != original.channelId || current.text != original.text ||
             current.entities != original.entities || current.segments != original.segments ||
             current.accountId != original.accountId) return null
@@ -299,6 +300,7 @@ object ChatExclusions {
         now: Long = System.currentTimeMillis(),
         ancestors: Map<String, ChatMessage> = emptyMap(),
         resolver: IdentityResolveFn = defaultIdentityResolver,
+        turn: ChatManage.SendTurn? = null,
     ): List<ChatManage.QueuedOp>? {
         if (accountId.isBlank() || messageId.isBlank() || channelId.isBlank() || emoji.isBlank()) return null
         val additions = add.toList()
@@ -309,7 +311,7 @@ object ChatExclusions {
             if (id.isBlank()) return null
             actors.add(id)
         }
-        val message = ChatOrganize.actionMessage(model, messageId, viewingAs, accountId) ?: return null
+        val message = ChatOrganize.actionMessage(model, messageId, viewingAs, accountId, turn) ?: return null
         if (message.channelId != channelId) return null
         val channel = model.channels.firstOrNull { it.id == channelId } ?: return null
         if (!canSpeakNow(model, channelId, accountId, actors, viewingAs, now, ancestors, resolver)) return null

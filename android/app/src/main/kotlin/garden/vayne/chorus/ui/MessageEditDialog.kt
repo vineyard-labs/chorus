@@ -53,7 +53,7 @@ internal fun MessageEditDialog(chorus: Chorus, model: Model, id: String, viewing
                 chorus.sendValidated(expectedEditorOwner = owner) { latest, acct ->
                     check(acct == account) { "The account changed. Reopen Edit in its account." }
                     val op = ChatExclusions.editOpNow(latest, acct, original, payload, viewingAs,
-                        now = System.currentTimeMillis(), ancestors = ancestors)
+                        now = System.currentTimeMillis(), ancestors = ancestors, turn = this)
                         ?: throw IllegalStateException("This message is no longer available. Close Edit and reopen it.")
                     listOf(op) to Unit
                 }

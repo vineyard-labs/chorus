@@ -344,10 +344,20 @@ class Model(
         }
 
         fun messageCards(p: JSONObject, ids: Set<String>): Map<String, ChatMessage> {
-            val attachments = rows(p, "attachment").associate { it.first to it.second }
-            return rows(p, "message").filter { (id,f) -> id in ids && !f.present("deleted_at") }
-                .associate { (id,f) -> id to chatMessage(id,f,attachments,
-                    (p.optJSONObject("rows")?.optJSONObject("message")?.optJSONObject(id)?.optInt("edits") ?: 0) > 0) }
+            val tables = p.optJSONObject("rows") ?: return emptyMap()
+            val messages = tables.optJSONObject("message") ?: return emptyMap()
+            val files = tables.optJSONObject("attachment")
+            return buildMap {
+                for (id in ids) {
+                    val row = messages.optJSONObject(id)?.takeIf { it.optBoolean("exists") } ?: continue
+                    val f = row.optJSONObject("fields")?.takeUnless { it.present("deleted_at") } ?: continue
+                    val attachments = strings(f.optJSONArray("attachments")).mapNotNull { key ->
+                        files?.optJSONObject(key)?.takeIf { it.optBoolean("exists") }
+                            ?.optJSONObject("fields")?.let { key to it }
+                    }.toMap()
+                    put(id, chatMessage(id, f, attachments, row.optInt("edits") > 0))
+                }
+            }
         }
 
         /** Page backward through locally replicated messages without enlarging the chat model. */

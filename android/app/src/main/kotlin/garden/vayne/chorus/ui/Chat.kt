@@ -498,7 +498,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     val ops = ChatExclusions.reactionOpsNow(latest, acct, message.id, message.channelId, emoji,
                         add = if (on) listOf(member) else emptyList(),
                         remove = if (on) emptyList() else listOf(member),
-                        viewingAs = viewingAs, ancestors = exclusionAncestors)
+                        viewingAs = viewingAs, ancestors = exclusionAncestors, turn = this)
                         ?: throw IllegalStateException("Could not save the reaction.")
                     ops to Unit
                 }
@@ -514,7 +514,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             try {
                 chorus.sendValidated(expectedEditorOwner = owner) { latest, acct ->
                     val ops = ChatExclusions.reactionOpsNow(latest, acct, message.id, message.channelId, emoji,
-                        add = change.add, remove = change.remove, viewingAs = viewingAs, ancestors = exclusionAncestors)
+                        add = change.add, remove = change.remove, viewingAs = viewingAs, ancestors = exclusionAncestors, turn = this)
                         ?: throw IllegalStateException("Could not save the reactions.")
                     ops to Unit
                 }

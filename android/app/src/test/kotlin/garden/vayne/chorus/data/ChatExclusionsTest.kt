@@ -504,6 +504,30 @@ class ChatExclusionsTest {
         assertTrue(resumed.maySpeak(resumeQuiet, "a"))
     }
 
+    @Test fun olderLocalTargetsUseTheSendTurnAndRemovedHitsFailClosed() {
+        val p = projection()
+        val original = message(Model.parse(p, ACCOUNT, now = NOW), "mquiet")
+        val rows = p.getJSONObject("rows").getJSONObject("message")
+        repeat(101) { rows.put("new$it", row(fields("channel_id" to "quiet", "occurred_at" to it + 10))) }
+        fun checkTarget(allowed: Boolean) {
+            val model = Model.parse(p, ACCOUNT, now = NOW)
+            assertFalse(model.chatMessages.getValue("quiet").any { it.id == original.id })
+            val turn = ChatManage.SendTurn(model) { p }
+            for (actor in listOf("a", "b")) {
+                val expected = allowed && actor == "a"
+                assertEquals(expected, ChatExclusions.reactionOpsNow(model, ACCOUNT, original.id, "quiet",
+                    "+", listOf(actor), emptyList(), now = NOW, turn = turn) != null)
+                assertEquals(expected, ChatExclusions.editOpNow(model, ACCOUNT, original,
+                    editPayload(original.id, listOf(actor)), now = NOW, turn = turn) != null)
+            }
+        }
+        checkTarget(true)
+        rows.getJSONObject(original.id).getJSONObject("fields").put("deleted_at", NOW)
+        checkTarget(false)
+        rows.remove(original.id)
+        checkTarget(false)
+    }
+
     @Test fun editActionGateChecksEverySegmentAuthorAndCurrentVisibility() {
         val model = Model.parse(projection(prefs = mapOf("quiet" to listOf("b"), "shared" to listOf("b"), "dmchat" to listOf("b"))), ACCOUNT, now = NOW)
         val original = message(model, "mquiet")

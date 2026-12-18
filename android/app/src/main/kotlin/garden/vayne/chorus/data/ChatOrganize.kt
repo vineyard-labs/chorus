@@ -98,9 +98,11 @@ object ChatOrganize {
     }
 
     /** Revalidate retained message actions against today's channel, audience and clear cutoff. */
-    fun actionMessage(model: Model, id: String?, viewingAs: String?, accountId: String): ChatMessage? {
-        if (id == null) return null
-        val message = model.chatMessages.values.asSequence().flatten().firstOrNull { it.id == id } ?: return null
+    fun actionMessage(model: Model, id: String?, viewingAs: String?, accountId: String,
+        turn: ChatManage.SendTurn? = null): ChatMessage? {
+        if (id == null || (turn != null && turn.sendModel !== model)) return null
+        val message = model.chatMessages.values.asSequence().flatten().firstOrNull { it.id == id }
+            ?: turn?.localMessage(id) ?: return null
         if (!shown(model, viewingAs, accountId)(message.channelId)) return null
         val channel = model.channels.firstOrNull { it.id == message.channelId } ?: return null
         val space = model.spaces.firstOrNull { it.id == channel.spaceId } ?: return null
