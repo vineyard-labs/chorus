@@ -1,0 +1,317 @@
+[
+  {
+    "kind": "type",
+    "cfg": {
+      "config": {
+        "account_id": "us",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "t": {
+            "id": "t",
+            "directional": true,
+            "effects": {
+              "see": "forward"
+            }
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 0,
+      "names": {
+        "a": "Ember",
+        "b": "Kai",
+        "t": "Guide"
+      },
+      "terminology": {
+        "system": "collective",
+        "member": "fragment"
+      }
+    },
+    "change": {
+      "id": "t",
+      "directional": true,
+      "effects": {
+        "see": "forward",
+        "one_shown": {
+          "scopes": [
+            "fronts",
+            "lists",
+            "others"
+          ]
+        }
+      }
+    },
+    "expect": {
+      "total_rows": 0,
+      "title": "What this type will do",
+      "sentences": [
+        "From sees To's private chats while From is here.",
+        "Only one of them shows at a time on your front card and in your fragment lists, and to friends at your next normal reveal (if shared)."
+      ],
+      "footer": "Access and presence effects apply inside your collective only. Shared relationships may hide one end from friends at your next normal reveal."
+    }
+  },
+  {
+    "kind": "relation",
+    "cfg": {
+      "config": {
+        "account_id": "us",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "t": {
+            "id": "t",
+            "directional": true,
+            "effects": {
+              "see": "forward"
+            }
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 0,
+      "names": {
+        "a": "Ember",
+        "b": "Kai",
+        "t": "Guide"
+      },
+      "terminology": {
+        "system": "collective",
+        "member": "fragment"
+      }
+    },
+    "change": {
+      "id": "r",
+      "type_id": "t",
+      "certain": false,
+      "ends": [
+        {
+          "kind": "member",
+          "role": "from",
+          "id": "a"
+        },
+        {
+          "kind": "member",
+          "role": "to",
+          "id": "b"
+        }
+      ]
+    },
+    "expect": {
+      "total_rows": 1,
+      "active_now": 1,
+      "sentences": [
+        "Ember sees Kai's private chats while Ember is here."
+      ],
+      "gains": [
+        "While Ember is here, Ember will see Kai's private chats."
+      ],
+      "impossible_conditions": []
+    }
+  },
+  {
+    "kind": "type",
+    "cfg": {
+      "config": {
+        "account_id": "us",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "types": {
+          "t": {
+            "id": "t",
+            "directional": true
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t",
+            "ends": [
+              {
+                "kind": "member",
+                "role": "from",
+                "id": "a"
+              },
+              {
+                "kind": "member",
+                "role": "to",
+                "id": "b"
+              }
+            ],
+            "condition": {
+              "all": [
+                {
+                  "present": {
+                    "who": {
+                      "member": "a"
+                    }
+                  }
+                },
+                {
+                  "present": {
+                    "who": {
+                      "member": "c"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "moment": {
+      "at": 0,
+      "names": {
+        "a": "Ember",
+        "b": "Kai",
+        "c": "Sol",
+        "d": "DM with @sam",
+        "t": "Guide"
+      },
+      "chats": {
+        "d": {
+          "id": "d",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "b"
+          ]
+        }
+      }
+    },
+    "change": {
+      "id": "t",
+      "directional": true,
+      "effects": {
+        "see": "forward",
+        "act": "forward"
+      }
+    },
+    "expect": {
+      "total_rows": 1,
+      "active_now": 0,
+      "conditional_or_future": 1,
+      "conditional": [
+        "When Ember and Sol are both here, Ember will be able to speak in 1 private DM (DM with @sam).",
+        "When Ember and Sol are both here, Ember will see Kai's private chats (1 chat: DM with @sam)."
+      ]
+    }
+  },
+  {
+    "kind": "type",
+    "cfg": {
+      "config": {
+        "account_id": "us",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "types": {
+          "t": {
+            "id": "t",
+            "directional": true
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t",
+            "ends": [
+              {
+                "kind": "member",
+                "role": "from",
+                "id": "a"
+              },
+              {
+                "kind": "member",
+                "role": "to",
+                "id": "b"
+              }
+            ],
+            "condition": {
+              "all": [
+                {
+                  "present": {
+                    "who": {
+                      "member": "a"
+                    }
+                  }
+                },
+                {
+                  "present": {
+                    "who": {
+                      "member": "c"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "moment": {
+      "at": 0,
+      "names": {
+        "a": "Ember",
+        "b": "Kai",
+        "c": "Sol",
+        "d": "DM with @sam",
+        "t": "Guide"
+      },
+      "chats": {
+        "d": {
+          "id": "d",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "b"
+          ]
+        }
+      }
+    },
+    "change": {
+      "id": "t",
+      "is_symmetric": true
+    },
+    "expect": {
+      "blocking_rows": [
+        "r"
+      ],
+      "gains": [],
+      "losses": []
+    }
+  }
+]

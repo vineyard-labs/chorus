@@ -974,6 +974,15 @@ impl CoreReplica {
 
 // ---- R2r device resolver bindings (IDENTITY_STEP2 row R2r) ----
 
+#[uniffi::export]
+pub fn identity_preview_type(cfg: String, moment: String, change: String) -> Result<String, CoreError> {
+    wrap(api::identity_preview_type(&cfg, &moment, &change))
+}
+
+#[uniffi::export]
+pub fn identity_preview_relation(cfg: String, moment: String, change: String) -> Result<String, CoreError> {
+    wrap(api::identity_preview_relation(&cfg, &moment, &change))
+}
 /// The device resolver DTO (`chorus_core::api::identity_resolve`): `cfg` is `{config}` or
 /// `{projection, account}`, `moment` is `{at, presence, reader?, chats?, query?}`.
 #[uniffi::export]

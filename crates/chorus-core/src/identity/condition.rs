@@ -1,5 +1,6 @@
 //! D-200 / D-443: the sole relationship-condition and offset-schedule interpreter.
 //! All moments, recorded presence and UTC transitions come from the caller.
+pub(super) mod scenarios;
 use super::{Config, TimeRules, lineage};
 use crate::{
     front::SubjectType,
@@ -185,6 +186,14 @@ pub fn valid_patch(op: &Op) -> bool {
     op.payload.get("condition").is_none_or(|e| e.is_null() || valid(e))
 }
 
+/// Illustrative local week for an editor without recorded coverage. Never used for "now".
+pub(super) fn preview_rules(rules: &TimeRules, at: i64) -> TimeRules {
+    if offset(rules, at).is_some() {
+        return rules.clone();
+    }
+    TimeRules { version: 1, transitions: vec![(i64::MIN, 0)], covered_until: i64::MAX, ..Default::default() }
+}
+
 /// A time test is false outside explicit coverage; no timezone database is consulted.
 fn offset(rules: &TimeRules, at: i64) -> Option<i32> {
     if rules.version != 1 || at >= rules.covered_until {
@@ -239,6 +248,20 @@ impl PresenceSet<'_> {
     }
 }
 
+fn subjects(cfg: &Config, at: i64, member: Option<&str>, group: Option<&str>) -> Vec<String> {
+    if let Some(m) = member {
+        lineage::resolve_current(&cfg.lineage, &[m.to_owned()], at)
+    } else if let Some(g) = group {
+        cfg.groups
+            .get(g)
+            .filter(|g| !g.deleted)
+            .map(|g| lineage::resolve_current(&cfg.lineage, &g.members, at))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
 fn eval_valid_where<'a>(cfg: &Config, at: i64, e: &Value, find: &dyn Fn(&str) -> Option<PresenceSet<'a>>) -> bool {
     if let Some(b) = e.as_bool() {
         return b;
@@ -257,17 +280,7 @@ fn eval_valid_where<'a>(cfg: &Config, at: i64, e: &Value, find: &dyn Fn(&str) ->
         let Some(entries) = find(front) else { return false };
         let who = &p["who"];
         let anyone = who == "anyone";
-        let ids: Vec<String> = if let Some(m) = who["member"].as_str() {
-            lineage::resolve_current(&cfg.lineage, &[m.to_string()], at)
-        } else if let Some(g) = who["group"].as_str() {
-            cfg.groups
-                .get(g)
-                .filter(|g| !g.deleted)
-                .map(|g| lineage::resolve_current(&cfg.lineage, &g.members, at))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let ids = subjects(cfg, at, who["member"].as_str(), who["group"].as_str());
         let layer_ok = |layer: &str| {
             p.get("layers")
                 .is_none_or(|ls| ls.as_array().is_some_and(|xs| xs.iter().any(|l| l.as_str() == Some(layer))))

@@ -1,0 +1,561 @@
+//! IDENTITY_STEP2 §5. Compare two ordinary resolutions, including synthetic moments.
+//! Changes are complete editor snapshots, never LWW patches.
+use super::*;
+use crate::front::SubjectType;
+use crate::front_system::{Presence, System};
+use access::Chats;
+use expand::{Counted, Entry, Walk};
+use explain::{Copy, Words};
+
+pub enum Change {
+    Type(RelType),
+    Relation(Relation),
+}
+
+#[derive(Serialize)]
+pub struct ChatDelta {
+    pub visible_before: bool,
+    pub visible_after: bool,
+    pub kept_added: Vec<String>,
+    pub kept_removed: Vec<String>,
+    pub speakers_added: Vec<String>,
+    pub speakers_removed: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct Situation {
+    pub at: i64,
+    pub here: Vec<String>,
+    pub when: String,
+    pub chats: BTreeMap<String, ChatDelta>,
+}
+
+#[derive(Default, Serialize)]
+pub struct ImpactPreview {
+    pub scenarios: Vec<Situation>,
+    pub blocking_rows: Vec<String>,
+    pub total_rows: usize,
+    pub active_now: usize,
+    pub conditional_or_future: usize,
+    pub partially_overridden: usize,
+    pub fully_overridden: usize,
+    pub impossible_conditions: Vec<String>,
+    pub incomplete: Vec<String>,
+    pub future: Vec<String>,
+    pub false_condition: Vec<String>,
+    pub set_aside: Vec<String>,
+    pub title: String,
+    pub banner: Vec<String>,
+    pub sentences: Vec<String>,
+    pub footer: String,
+    pub gains: BTreeSet<String>,
+    pub losses: BTreeSet<String>,
+    pub conditional: BTreeSet<String>,
+    pub display: BTreeSet<String>,
+    pub no_access_change: Option<String>,
+    pub uncertain_warning: Option<String>,
+}
+
+pub fn validate_shape_compatibility(cfg: &Config, ty: &RelType) -> Vec<String> {
+    let mut ids = vec![];
+    for row in expand::preview_rows(cfg) {
+        if row.type_id == ty.id && (ty.deleted || !ends_fit_type(ty, &row.ends)) {
+            ids.push(row.id);
+        }
+    }
+    crate::sort::by(&mut ids, Ord::cmp);
+    ids
+}
+
+// Compare only changed slots. A row overriding an unrelated effect still inherits
+// this edit. Use D-537's merge for both sides, including purpose-level resets.
+fn overrides(row: &Relation, old: &RelType, new: &RelType) -> (bool, bool) {
+    let a = &old.effects;
+    let b = &new.effects;
+    let x = row.effects.merged_over(a);
+    let y = row.effects.merged_over(b);
+    let mut kept = false;
+    let mut changed =
+        old.transitive != new.transitive || old.exclusive != new.exclusive || old.reciprocal != new.reciprocal;
+    let mut slot = |diff: bool, applies: bool| {
+        if diff {
+            kept |= !applies;
+            changed |= applies
+        }
+    };
+    slot(old.priority != new.priority, row.priority.is_none());
+    slot(a.inseparable != b.inseparable, x.inseparable != y.inseparable);
+    slot(a.one_shown != b.one_shown, x.one_shown != y.one_shown);
+    for forward in [true, false] {
+        for effect in expand::DIRECT_EFFECTS {
+            let read = |e: &Effects| e.of(effect).and_then(|d| d.in_direction(forward));
+            slot(read(a) != read(b), read(&x) != read(&y));
+        }
+        for p in expand::PURPOSES {
+            let read = |e: &Effects| match &e.present {
+                None => None,
+                Some(PresentValue::Off) => Some(false),
+                Some(PresentValue::ByPurpose(m)) => m.get(p).and_then(|d| d.in_direction(forward)),
+            };
+            slot(read(a) != read(b), read(&x) != read(&y));
+        }
+    }
+    (kept && changed, kept && !changed)
+}
+
+impl ImpactPreview {
+    fn banner(&mut self) {
+        let (n, p, f, c, i) = (
+            self.total_rows,
+            self.partially_overridden,
+            self.fully_overridden,
+            self.conditional_or_future,
+            self.impossible_conditions.len(),
+        );
+        if n == 0 {
+            return;
+        }
+        let plural = |n| if n == 1 { "" } else { "s" };
+        if p + f == 0 {
+            self.banner.push(format!("Applies to {n} relationship{}.", plural(n)));
+        } else {
+            let mut clauses = vec![];
+            if p > 0 {
+                clauses.push(format!("{p} partially overridden"));
+            }
+            if f > 0 {
+                clauses.push(format!("{f} kept by their own overrides"));
+            }
+            self.banner.push(format!(
+                "Applies to {} of {n} relationship{} ({}).",
+                n - f,
+                plural(n),
+                clauses.join(", ")
+            ));
+        }
+        if c > 0 {
+            self.banner.push(format!("Includes {c} conditional or future relationship{}.", plural(c)));
+        }
+        if i > 0 {
+            self.banner.push(format!(
+                "{i} relationship{} {} a condition that can never match.",
+                plural(i),
+                if i == 1 { "has" } else { "have" }
+            ));
+        }
+    }
+}
+
+type Facts = BTreeSet<(Effect, String, String, String)>;
+fn facts(cfg: &Config, c: &Counted) -> Facts {
+    let mut result = Facts::new();
+    for (effect, edges, purpose) in c
+        .edges
+        .iter()
+        .map(|(k, v)| (*k, v, ""))
+        .chain(c.present_edges.iter().map(|(k, v)| (Effect::Present, v, k.as_str())))
+    {
+        let mut seen = BTreeSet::new();
+        for edge in edges {
+            let to = edge.to.as_str();
+            if effect == Effect::Listed {
+                result.insert((effect, edge.from.to_string(), to.into(), edge.reltype.to_string()));
+                continue;
+            }
+            if effect == Effect::Posts {
+                let from = edge.from.as_str();
+                if seen.insert(from) {
+                    for id in access::profile_posts(cfg, c, from).into_iter().skip(1) {
+                        result.insert((effect, from.into(), id, String::new()));
+                    }
+                }
+                continue;
+            }
+            if !seen.insert(to) {
+                continue;
+            }
+            let id = to.to_string();
+            let seeds = std::slice::from_ref(&id);
+            let ids: Vec<String> = match effect {
+                Effect::SeeMessages => match access::audience(cfg, c, Some(seeds)) {
+                    access::Readers::Only(ids) => ids,
+                    access::Readers::Any => vec![],
+                },
+                Effect::Side => access::side(cfg, c, seeds).into_iter().collect(),
+                _ => expand::reach(
+                    &vec![Entry { member: id.clone(), primary: false, layers: vec![], why: vec![] }],
+                    effect,
+                    edges,
+                    Walk::Against,
+                )
+                .into_iter()
+                .map(|e| e.member)
+                .collect(),
+            };
+            for from in ids {
+                if from != to {
+                    result.insert((effect, from, id.clone(), purpose.into()));
+                }
+            }
+        }
+    }
+    for (a, group) in &c.inseparable {
+        for b in group {
+            if a < b {
+                result.insert((Effect::Inseparable, a.clone(), b.clone(), String::new()));
+            }
+        }
+    }
+    result
+}
+
+struct Scenario<'a> {
+    copy: &'a Copy<'a>,
+    chats: &'a Chats,
+    prefix: &'a str,
+}
+
+impl Scenario<'_> {
+    fn compare(
+        &self,
+        p: &mut ImpactPreview,
+        old: (&Config, &Counted, &GraphCache),
+        new: (&Config, &Counted, &GraphCache),
+    ) {
+        let (cfg, x, left) = old;
+        let (after, y, right) = new;
+        let mut seen = BTreeMap::<String, Vec<String>>::new();
+        let mut spoke = BTreeMap::<String, Vec<String>>::new();
+        let mut chats = BTreeMap::new();
+        for id in self.chats.keys() {
+            let a = access::chat(cfg, x, self.chats, id, None);
+            let b = access::chat(after, y, self.chats, id, None);
+            if a.visible == b.visible && a.kept == b.kept && a.speakers == b.speakers {
+                continue;
+            }
+            let added = |new: &[String], old: &[String]| new.iter().filter(|m| !old.contains(m)).cloned().collect();
+            chats.insert(
+                id.clone(),
+                ChatDelta {
+                    visible_before: a.visible,
+                    visible_after: b.visible,
+                    kept_added: added(&b.kept, &a.kept),
+                    kept_removed: added(&a.kept, &b.kept),
+                    speakers_added: added(&b.speakers, &a.speakers),
+                    speakers_removed: added(&a.speakers, &b.speakers),
+                },
+            );
+            for (map, was, now) in [(&mut seen, a.kept, b.kept), (&mut spoke, a.speakers, b.speakers)] {
+                for member in was.iter().chain(&now) {
+                    if was.contains(member) != now.contains(member) {
+                        map.entry(member.clone()).or_default().push(id.clone());
+                    }
+                }
+            }
+        }
+        if !chats.is_empty() {
+            p.scenarios.push(Situation {
+                at: y.at,
+                here: y.here.iter().map(|e| e.member.clone()).collect(),
+                when: self.prefix.into(),
+                chats,
+            });
+        }
+        if left.reused() && right.reused() && self.prefix.is_empty() {
+            return;
+        }
+        let a = facts(cfg, x);
+        let b = facts(after, y);
+        let before = left.preview_scopes();
+        let after = right.preview_scopes();
+        for (gain, from, to, scopes, other) in [(true, &a, &b, &after, &before), (false, &b, &a, &before, &after)] {
+            let will = if gain { "will" } else { "will no longer" };
+            let prefix = self.prefix;
+            for ((u, v), list) in scopes {
+                let changed: Vec<_> = list
+                    .iter()
+                    .copied()
+                    .filter(|s| !other.get(&(u.clone(), v.clone())).is_some_and(|xs| xs.contains(s)))
+                    .collect();
+                let a = self.copy.name(u);
+                let b = self.copy.name(v);
+                let subject = if gain {
+                    format!("Only one of {a} and {b} will show")
+                } else {
+                    format!("{a} and {b} can both show")
+                };
+                let own = self.copy.scopes(&changed);
+                if !own.is_empty() {
+                    p.display.insert(format!("{prefix}{subject} at a time {own}."));
+                }
+                if changed.contains(&ShowScope::Others) {
+                    p.display.insert(format!("{prefix}{subject} to friends (at your next normal reveal, if shared)."));
+                }
+            }
+            for (effect, u, v, key) in to.difference(from) {
+                let a = self.copy.name(u);
+                let b = self.copy.name(v);
+                let fronting = self.copy.term("fronting");
+                let chats = |map: &BTreeMap<String, Vec<String>>, dm| {
+                    self.copy.chats(map.get(u).map(Vec::as_slice).unwrap_or_default(), dm)
+                };
+                let line = match effect {
+                    Effect::See => {
+                        let while_here =
+                            if gain && prefix.is_empty() { format!("While {a} is here, ") } else { String::new() };
+                        format!("{while_here}{a} {will} see {b}'s private chats{}.", chats(&seen, false))
+                    }
+                    Effect::Act => {
+                        let target = if spoke.contains_key(u) {
+                            chats(&spoke, true)
+                        } else {
+                            format!("private chats kept to {b}")
+                        };
+                        format!("{a} {will} be able to speak in {target}.")
+                    }
+                    Effect::SeeMessages => {
+                        format!("While {a} is {fronting} or co-conscious, {a} {will} read messages kept to {b}.")
+                    }
+                    Effect::Inseparable => {
+                        let ids: Vec<_> = self
+                            .chats
+                            .iter()
+                            .filter(|(_, chat)| chat.listed.is_ok() && chat.space != access::SpaceKind::Internal)
+                            .filter(|(id, _)| {
+                                access::exclusions(cfg, x, self.chats, id)
+                                    != access::exclusions(new.0, y, self.chats, id)
+                            })
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        format!(
+                            "{a} and {b} {will} both be excluded from chats where either is excluded{}.",
+                            self.copy.chats(&ids, false)
+                        )
+                    }
+                    Effect::Present => {
+                        let has = |k: &str| {
+                            let t = (*effect, u.clone(), v.clone(), k.to_owned());
+                            to.contains(&t) && !from.contains(&t)
+                        };
+                        if expand::PURPOSES.iter().find(|k| has(k)).copied() != Some(key.as_str()) {
+                            continue;
+                        }
+                        format!("When {b} counts for {}, {a} {will} count too.", explain::purposes(has))
+                    }
+                    Effect::Shown => format!("{a} {will} show as {fronting} with {b} on your own screens."),
+                    Effect::Side => format!("{a}'s messages {will} sit on your side when {b} is speaking."),
+                    Effect::Listed => format!("{a} {will} be listed as \"{}\" on {b}'s profile.", self.copy.name(key)),
+                    Effect::Posts => format!("{a}'s profile {will} list {b}'s posts on your devices."),
+                    Effect::OneShown => continue,
+                };
+                let dest = if matches!(effect, Effect::Listed | Effect::Shown | Effect::Side | Effect::Posts) {
+                    &mut p.display
+                } else if !prefix.is_empty() {
+                    &mut p.conditional
+                } else if gain != (*effect == Effect::Inseparable) {
+                    &mut p.gains
+                } else {
+                    &mut p.losses
+                };
+                dest.insert(format!("{prefix}{line}"));
+            }
+        }
+    }
+}
+
+pub fn impact(
+    cfg: &Config,
+    m: &Moment<'_>,
+    chats: &Chats,
+    change: Change,
+    names: &Words,
+    terminology: &Words,
+) -> ImpactPreview {
+    let mut p = ImpactPreview::default();
+    let copy = Copy { names, terms: terminology };
+    let mut after = cfg.clone();
+    let mut row_id = None;
+    let ty = match change {
+        Change::Type(ty) => {
+            p.blocking_rows = validate_shape_compatibility(cfg, &ty);
+            after.types.insert(ty.id.clone(), ty.clone());
+            ty
+        }
+        Change::Relation(r) => {
+            let Some(ty) = cfg.types.get(&r.type_id).cloned().or_else(|| {
+                (r.type_id == contains_type_id(&cfg.account_id)).then(|| RelType::contains_for(&cfg.account_id))
+            }) else {
+                p.blocking_rows.push(r.id);
+                return p;
+            };
+            if !r.deleted && !ends_fit_type(&ty, &r.ends) {
+                p.blocking_rows.push(r.id);
+                return p;
+            }
+            row_id = Some(r.id.clone());
+            after.relations.retain(|old| old.id != r.id);
+            after.relations.push(r);
+            ty
+        }
+    };
+    if !p.blocking_rows.is_empty() {
+        return p;
+    }
+    let old = cfg.types.get(&ty.id).cloned().unwrap_or_else(|| {
+        if ty.id == contains_type_id(&cfg.account_id) {
+            RelType::contains_for(&cfg.account_id)
+        } else {
+            RelType::default()
+        }
+    });
+    let rows: Vec<_> = expand::preview_rows(&after)
+        .into_iter()
+        .filter(|r| r.type_id == ty.id && row_id.as_ref().is_none_or(|id| *id == r.id))
+        .collect();
+    p.total_rows = rows.len();
+    let row = row_id.as_ref().and_then(|_| rows.first());
+    let effects = row.map_or_else(|| ty.effects.clone(), |r| r.effects.merged_over(&ty.effects));
+    let mut a = "From";
+    let mut b = "To";
+    if let Some(r) = row {
+        if let Some(end) = r.ends.iter().find(|e| e.role != EndRole::To) {
+            a = copy.name(&end.id)
+        }
+        if let Some(end) = r.ends.iter().rev().find(|e| e.role != EndRole::From) {
+            b = copy.name(&end.id)
+        }
+    }
+    p.sentences = copy.sentences(&ty, &effects, a, b);
+    if row.is_some_and(|r| !r.certain) && !p.sentences[0].starts_with("Name only.") {
+        p.uncertain_warning = Some(format!(
+            "Marked uncertain, but it still changes who sees and speaks: {} Turn off its effects below if you only want a label.",
+            p.sentences.join(" ")
+        ));
+    }
+    p.footer =
+        copy.footer(matches!(&effects.one_shown,Some(OneShown::In(scopes)) if scopes.contains(&ShowScope::Others)));
+    p.title = if rows.is_empty() && row_id.is_none() {
+        "What this type will do".into()
+    } else {
+        format!("Review changes to \"{}\"", copy.name(&ty.id))
+    };
+    if rows.is_empty() && row_id.is_none() {
+        return p;
+    }
+
+    let mut left = GraphCache::default();
+    let mut right = GraphCache::default();
+    let x = resolve_reusing(cfg, m, "now", &mut left);
+    let y = resolve_reusing(&after, m, "now", &mut right);
+    let recorded = condition::recorded(&y.presence.value().fronts);
+    let (active, aside) = expand::row_views_with_presence(&after, m.at, &recorded);
+    let mut ends = BTreeSet::new();
+    let mut cases = vec![];
+    let mut hypothetical = after.clone();
+    hypothetical.time_rules = condition::preview_rules(&after.time_rules, m.at);
+    for r in &rows {
+        if row_id.is_none() {
+            let (partial, full) = overrides(r, &old, &ty);
+            p.partially_overridden += usize::from(partial);
+            p.fully_overridden += usize::from(full);
+        }
+        if active
+            .iter()
+            .any(|v| v.id == r.id && v.type_id == r.type_id && !expand::inactive_after_expansion(&v.expanded))
+        {
+            p.active_now += 1
+        }
+        let future = r.since_at.is_some_and(|at| at > m.at);
+        let conditional = r.condition.as_ref().is_some_and(|e| !condition::eval(&after, &recorded, m.at, e));
+        let lost = aside.contains(&r.id);
+        if future {
+            p.future.push(r.id.clone())
+        }
+        if conditional {
+            p.false_condition.push(r.id.clone())
+        }
+        if lost {
+            p.set_aside.push(r.id.clone())
+        }
+        if future || conditional || lost {
+            p.conditional_or_future += 1
+        }
+        for (_, ids) in expand::expanded_ends(cfg, &r.ends, m.at) {
+            ends.extend(ids);
+        }
+    }
+    // Check both conditions on a row edit: removing a condition can revoke the old grant.
+    let prior = cfg.relations.iter().filter(|r| {
+        row_id.as_ref() == Some(&r.id)
+            && !r.deleted
+            && !rows.iter().any(|new| new.condition == r.condition && new.since_at == r.since_at)
+    });
+    for r in rows.iter().chain(prior) {
+        let start = m.at.max(r.since_at.unwrap_or(m.at));
+        let future = start > m.at;
+        let date = if future {
+            format!("Starting {}, ", crate::front::civil_date(start.div_euclid(86400000)))
+        } else {
+            String::new()
+        };
+        if let Some(e) = &r.condition {
+            let (witnesses, limited) = condition::scenarios::witnesses(&hypothetical, e, start, &copy);
+            if limited {
+                p.incomplete.push(r.id.clone())
+            } else if witnesses.is_empty() && rows.contains(r) {
+                p.impossible_conditions.push(r.id.clone())
+            }
+            for (system, at, summary) in witnesses {
+                let mut prefix = date.clone();
+                if !summary.is_empty() {
+                    prefix.push_str(if future { "when " } else { "When " });
+                    prefix.push_str(&summary);
+                    prefix.push_str(", ");
+                }
+                cases.push((system, at, prefix));
+            }
+        } else if future {
+            cases.push((m.presence.system.clone(), start, date))
+        }
+    }
+    p.banner();
+    Scenario { copy: &copy, chats, prefix: "" }.compare(
+        &mut p,
+        (cfg, x.counted.value(), &left),
+        (&after, y.counted.value(), &right),
+    );
+    let mut before = cfg.clone();
+    before.time_rules = hypothetical.time_rules.clone();
+    let ordinary = ends.into_iter().map(|id| {
+        (
+            System::legacy(
+                &cfg.account_id,
+                vec![Presence {
+                    subject_type: SubjectType::Member,
+                    subject_id: id,
+                    layer_id: "front".into(),
+                    is_primary: true,
+                }],
+            ),
+            m.at,
+            String::new(),
+        )
+    });
+    for (system, at, prefix) in ordinary.chain(cases) {
+        let presence = crate::front_projection::Current { resolved: system.resolve(), system };
+        let moment = Moment { at, presence: &presence, reader: None };
+        let (l, r, revision) =
+            if prefix.is_empty() { (cfg, &after, "now") } else { (&before, &hypothetical, "example") };
+        let x = resolve_reusing(l, &moment, revision, &mut left);
+        let y = resolve_reusing(r, &moment, revision, &mut right);
+        Scenario { copy: &copy, chats, prefix: &prefix }.compare(
+            &mut p,
+            (l, x.counted.value(), &left),
+            (r, y.counted.value(), &right),
+        );
+    }
+    if p.gains.is_empty() && p.losses.is_empty() && p.conditional.is_empty() && p.incomplete.is_empty() {
+        p.no_access_change = Some(format!("No {}'s chat or speaking access changes.", copy.term("member")));
+    }
+    p
+}
