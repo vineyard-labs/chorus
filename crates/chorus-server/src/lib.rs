@@ -29,6 +29,7 @@ pub mod handover;
 pub mod health;
 pub mod home;
 pub mod home_install;
+pub mod identity_release;
 
 pub mod import;
 pub mod ingest;

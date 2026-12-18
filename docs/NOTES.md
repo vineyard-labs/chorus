@@ -5,6 +5,20 @@ area; add new findings to the right section (one or two lines, date + agent if u
 conclusion here and the investigation in the commit. The pre-2026-11-05 notes, with the full
 perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 
+## Identity release journal (R2f2a, 2026-12-18)
+
+- R2f2b should call `identity_release::stage` with the complete eligible `PlanInput` for
+  each source and audience in the transaction that read access. Keep cause and path ids
+  stable. Use `waiting_plan` privately for rejudgment and `released_view` for reads.
+  Missing journal means empty. Seed a new conservative plan on first entitlement or restore.
+- The five-second job advances staged time boundaries without a switch. A relevant op
+  after staging parks the revision with its schedules intact until the access reader
+  restages it. Replan on access changes and enqueue the next boundary after release.
+  Only the notices returned after commit may invalidate other caches.
+- Core's `plan_with_schedules` captures per-reader draws inside the planner. A space's
+  combined due alone cannot reproduce them. Use `revision_due` for mixed edits so a
+  new fact cannot outrun a stricter pending reveal.
+
 ## Identity resolver bridge (R2r, 2026-12-18)
 
 - `identityResolve(cfg, moment)` in wasm/UniFFI is one shared `chorus_core::api::identity_resolve`.

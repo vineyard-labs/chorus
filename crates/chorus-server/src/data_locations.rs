@@ -165,6 +165,33 @@ macro_rules! suffix_match {
 /// devices before their account). Plus `post_revision`, a projection the rebuild keeps (D-107).
 pub const TABLES: &[Table] = &[
     Table {
+        name: "identity_release_viewer",
+        content: &["staged", "released"],
+        plain: &[("source_id", ACCOUNT_ID), ("audience_id", ID)],
+        erase: Erase::Rules(&[Rule { targets: &[TargetKind::Op, TargetKind::Account], sql: crate::identity_release::PURGE_VIEWER }]),
+        unreached: &[(TargetKind::Message, "identity revisions and companion manifests contain no message content")],
+        // Private delivery state, like follower_front_view. Exporting it would reveal other readers.
+        export: None,
+    },
+    Table {
+        name: "identity_release_space",
+        content: &["staged", "released"],
+        plain: &[("source_id", ACCOUNT_ID), ("audience_id", ID)],
+        erase: Erase::Rules(&[Rule { targets: &[TargetKind::Op, TargetKind::Account], sql: crate::identity_release::PURGE_SPACE }]),
+        unreached: &[(TargetKind::Message, "identity revisions and companion manifests contain no message content")],
+        // Private delivery state, like follower_front_view. Exporting it would reveal other readers.
+        export: None,
+    },
+    Table {
+        name: "identity_companion_stage",
+        content: &["manifest"],
+        plain: &[("source_id", ACCOUNT_ID), ("revision", ID)],
+        erase: Erase::Rules(&[Rule { targets: &[TargetKind::Op, TargetKind::Account], sql: crate::identity_release::PURGE_COMPANION }]),
+        unreached: &[(TargetKind::Message, "identity revisions and companion manifests contain no message content")],
+        // Private delivery state, like follower_front_view. Exporting it would reveal other readers.
+        export: None,
+    },
+    Table {
         name: "op",
         content: &["payload"],
         plain: &[

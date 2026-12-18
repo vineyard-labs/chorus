@@ -1093,6 +1093,7 @@ impl std::error::Error for ProjectionMismatch {}
 fn compare_rebuild(verify: &Path, database: &Path) -> anyhow::Result<()> {
     let mut rebuilt = db::open(verify)?;
     crate::project::rebuild(&mut rebuilt).context("the snapshot's database could not be rebuilt")?;
+    crate::identity_release::verify(&rebuilt).context("invalid identity release journal")?;
     // read-only but not immutable, so the staged copy's WAL stays visible
     let source_uri = sqlite_uri(database, "mode=ro").context("the staged database has no SQLite name")?;
     rebuilt.execute("ATTACH DATABASE ?1 AS source", [source_uri])?;

@@ -1,0 +1,177 @@
+use chorus_core::identity::release::PlanInput;
+use chorus_server::{
+    db,
+    identity_release::{self as journal, Audience},
+};
+use rusqlite::Connection;
+
+fn case(name: &str) -> PlanInput {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../fixtures/identity/effects/release_plan.json")).unwrap();
+    serde_json::from_value(fixture["cases"].as_array().unwrap().iter().find(|c|c["name"].as_str().unwrap().starts_with(name)).unwrap()["input"].clone()).unwrap()
+}
+fn memory() -> Connection {
+    let mut c = db::open_memory().unwrap();
+    db::migrate(&mut c).unwrap();
+    c
+}
+
+#[test]
+fn backup_rebuild_keeps_waiting_provenance_and_committed_view() {
+    let c = memory();
+    journal::stage(&c, "s", V, case("time-only")).unwrap();
+    journal::process_due(&c, 32475000).unwrap();
+    let original = journal::released_view(&c, "s", V).unwrap().unwrap();
+    let mut input = case("H4 fact path");
+    input.pending = case("H2 per-planned").pending;
+    journal::stage(&c, "s", V, input.clone()).unwrap();
+    let path = std::env::temp_dir().join(format!("journal-copy-{}.db", std::process::id()));
+    db::backup_to(&c, &path).unwrap();
+    let mut restored = db::open(&path).unwrap();
+    chorus_server::project::rebuild(&mut restored).unwrap();
+    journal::verify(&restored).unwrap();
+    let waiting = journal::waiting_plan(&restored, "s", V).unwrap().unwrap();
+    assert_eq!(waiting.pending, input.pending);
+    assert!(waiting.stored.iter().any(|s| s.reader.is_some()));
+    assert_eq!(original.validator, journal::released_view(&restored, "s", V).unwrap().unwrap().validator);
+    drop(restored);
+    std::fs::remove_file(path).unwrap();
+}
+const V: Audience = Audience::Viewer("v");
+
+#[test]
+fn restriction_with_a_new_fact_waits_for_the_stricter_due() {
+    let c = memory();
+    let mut input = case("time-only");
+    input.pending = case("D-531 loss-only").pending;
+    for pending in &mut input.pending {
+        pending.schedule_floor = Some(40_000_000);
+    }
+    journal::stage(&c, "s", V, input.clone()).unwrap();
+    // A second policy edit cannot shorten the original stricter schedule.
+    for pending in &mut input.pending {
+        pending.schedule_floor = None;
+    }
+    journal::stage(&c, "s", V, input).unwrap();
+    assert!(journal::process_due(&c, 39_999_999).unwrap().is_empty());
+    assert_eq!(journal::process_due(&c, 40_000_000).unwrap().len(), 1);
+}
+
+#[test]
+fn access_change_requires_restage_but_unrelated_traffic_does_not() {
+    for (scope, kind, visible) in [
+        ("account:source", "relationship.set", false),
+        ("account:v", "follow.end", false),
+        ("account:other", "member.set", true),
+        ("space:chat", "message.send", true),
+    ] {
+        let c = memory();
+        journal::stage(&c, "source", V, case("time-only")).unwrap();
+        c.execute("INSERT INTO op(id,scope,kind,payload,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,received_at) VALUES('op',?1,?2,'{}','h','a','d',0,0,0,0)",[scope,kind]).unwrap();
+        assert_eq!(!journal::process_due(&c, 32475000).unwrap().is_empty(), visible, "{scope}");
+    }
+}
+
+#[test]
+fn space_and_viewer_matrix() {
+    for (name, visible) in [("H4 fact path", true), ("H3 permitted", false)] {
+        let c = memory();
+        let input = case(name);
+        let space = Audience::Space("hive");
+        for a in [V, space] {
+            journal::stage(&c, "s", a, input.clone()).unwrap();
+        }
+        let due = chorus_core::identity::release::plan(&input).releases[0].due_at;
+        assert!(journal::process_due(&c, due - 1).unwrap().is_empty());
+        assert_eq!(journal::process_due(&c, due).unwrap().len(), 1 + usize::from(visible));
+        assert!(journal::released_view(&c, "s", V).unwrap().is_some());
+        assert_eq!(journal::released_view(&c, "s", space).unwrap().is_some(), visible);
+    }
+}
+
+#[test]
+fn idle_tick_with_500_members_300_relations() {
+    let c = memory();
+    c.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<500)
+ INSERT INTO member(id,account_id,created_at) SELECT i,'s',0 FROM n;
+ INSERT INTO relationship(id,account_id,created_at) SELECT id,'s',0 FROM member LIMIT 300;",
+    )
+    .unwrap();
+    journal::stage(&c, "s", V, case("time-only")).unwrap();
+    let before = c.total_changes();
+    let start = std::time::Instant::now();
+    for _ in 0..1000 {
+        assert!(journal::process_due(&c, 1).unwrap().is_empty());
+    }
+    eprintln!("idle tick {:?}", start.elapsed() / 1000);
+    assert_eq!(before, c.total_changes());
+}
+
+#[test]
+fn identity_release_atomic_commit_before_emission() {
+    let c = memory();
+    let input = case("time-only");
+    journal::stage(&c, "source", V, input).unwrap();
+    c.execute_batch("CREATE TRIGGER fail BEFORE UPDATE OF released ON identity_release_viewer BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    assert!(journal::process_due(&c, 32475000).is_err());
+    assert!(journal::released_view(&c, "source", V).unwrap().is_none());
+    c.execute_batch("DROP TRIGGER fail").unwrap();
+    let notices = journal::process_due(&c, 32475000).unwrap();
+    let released = journal::released_view(&c, "source", V).unwrap().unwrap();
+    assert_eq!(released.validator, notices[0].validator);
+    assert!(released.actions[0].eligible.contains("r1"));
+    assert!(journal::process_due(&c, i64::MAX).unwrap().is_empty());
+}
+#[test]
+fn identity_release_time_only_job_and_restart() {
+    let path = std::env::temp_dir().join(format!("release-{}.db", std::process::id()));
+    let mut c = db::open(&path).unwrap();
+    db::migrate(&mut c).unwrap();
+    journal::stage(&c, "source", V, case("time-only")).unwrap();
+    drop(c);
+    let c = db::open(&path).unwrap();
+    assert!(journal::process_due(&c, 32474999).unwrap().is_empty());
+    assert_eq!(journal::process_due(&c, 32475000).unwrap().len(), 1);
+    drop(c);
+    std::fs::remove_file(path).unwrap();
+}
+#[test]
+fn empty_account_no_writes() {
+    let c = memory();
+    let before = c.total_changes();
+    journal::stage(&c, "s", V, serde_json::from_str("{}").unwrap()).unwrap();
+    assert!(journal::process_due(&c, 0).unwrap().is_empty());
+    assert_eq!(before, c.total_changes());
+}
+#[test]
+fn reader_draws_survive() {
+    let input = case("H4 fact path");
+    let (result, stored) = chorus_core::identity::release::plan_with_schedules(&input);
+    assert!(stored.iter().any(|s| s.reader.is_some() && s.path.is_some()));
+    let mut replay = input;
+    replay.stored = stored;
+    assert_eq!(result, chorus_core::identity::release::plan(&replay));
+}
+
+#[test]
+fn manifest_is_immutable() {
+    let c = memory();
+    journal::stage_manifest(&c, "s", "rev", &["a", "b"]).unwrap();
+    journal::stage_manifest(&c, "s", "rev", &["a", "b"]).unwrap();
+    assert!(journal::stage_manifest(&c, "s", "rev", &["b", "a"]).is_err());
+    assert!(journal::stage_manifest(&c, "s", "bad", &["a", "a"]).is_err());
+}
+#[test]
+fn registry_and_restore() {
+    let c = memory();
+    for name in ["identity_release_viewer", "identity_release_space", "identity_companion_stage"] {
+        assert!(chorus_server::data_locations::TABLES.iter().any(|t| t.name == name));
+        assert!(!chorus_server::data_locations::projections().contains(&name));
+    }
+    journal::stage(&c, "s", V, case("time-only")).unwrap();
+    journal::verify(&c).unwrap();
+    c.execute("UPDATE identity_release_viewer SET due_at=1", []).unwrap();
+    assert!(journal::verify(&c).is_err());
+    assert!(journal::process_due(&c, 1).unwrap().is_empty());
+}
