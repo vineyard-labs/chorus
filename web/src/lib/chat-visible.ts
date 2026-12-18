@@ -4,7 +4,8 @@ import { chatMembers } from './subsystems';
 // search. One rule, chat-list.ts `privateVisible`; this binds it to a projection.
 import { channels, members, messageById, spaces, type ChannelRow } from './data';
 import { canWriteAs } from './posts';
-import { chatPrefs, privateVisible } from './chat-list';
+import { chatExclusions, chatPrefs, privateVisible } from './chat-list';
+import { deviceIdentity } from './identity-device';
 import { privateSides } from './chat-manage';
 import { bodyPresence } from './front-view';
 import { closedFor, lineageOf, type Lineage } from './lineage';
@@ -20,19 +21,100 @@ function indexChatView(p: Projection) {
   };
 }
 
-/** Resolve thread privacy through every ancestor, refusing incomplete or cyclic ancestry. */
-export function privacyChannel(p: Projection, channel: ChannelRow | undefined, byId = new Map(channels(p, undefined, true).map((c) => [c.id, c]))): ChannelRow | undefined {
+/** The channel chain from the channel up to its root channel (threads only), refusing
+ *  incomplete, cyclic or cross-space ancestry. */
+export function threadChain(p: Projection, channel: ChannelRow | undefined, byId = new Map(channels(p, undefined, true).map((c) => [c.id, c])), ancestors?: ReadonlyMap<string, { channel_id: string }>): ChannelRow[] | undefined {
+  const chain: ChannelRow[] = [];
   const seen = new Set<string>();
   let c = channel;
-  while (c?.kind === 'thread') {
-    if (seen.has(c.id) || !c.parent_message_id) return undefined;
+  while (c) {
+    if (seen.has(c.id)) return undefined;
     seen.add(c.id);
-    const parent = messageById(p, c.parent_message_id);
+    chain.push(c);
+    if (c.kind !== 'thread') return chain;
+    if (!c.parent_message_id) return undefined;
+    const id = c.parent_message_id;
+    const parent = (id in (p.rows.message ?? {}) ? messageById(p, id) : ancestors?.get(id)) as { channel_id: string } | undefined;
     const next = parent && byId.get(parent.channel_id);
     if (!next || next.space_id !== c.space_id) return undefined;
     c = next;
   }
-  return c;
+  return undefined;
+}
+
+/** Resolve thread privacy through every ancestor, refusing incomplete or cyclic ancestry. */
+export function privacyChannel(p: Projection, channel: ChannelRow | undefined, byId = new Map(channels(p, undefined, true).map((c) => [c.id, c]))): ChannelRow | undefined {
+  const chain = threadChain(p, channel, byId);
+  return chain?.[chain.length - 1];
+}
+
+export interface DeviceChatGuard {
+  readonly hasExclusions: boolean;
+  visible(channel: ChannelRow | undefined): boolean;
+  maySpeak(channel: ChannelRow | undefined, memberId: string): boolean;
+}
+
+/** The one client adapter for §5.7 list/composer visibility. Without any active exclusion
+ *  pref it does not ask core at all, preserving today's behavior; otherwise core's `identityResolve`
+ *  with the opt-in device view flag answers for this projection snapshot and reader (cached there).
+ *  Malformed membership, unknown channels and non-own or unknown members fail closed everywhere,
+ *  including on unaffected channels and the no-exclusion fast path. */
+export function deviceChatGuard(p: Projection, accountId: string, viewingAs: string | null = null, now?: number, ancestors?: ReadonlyMap<string, { channel_id: string }>): DeviceChatGuard {
+  let ownIds: Set<string> | undefined;
+  const isOwnMember = (id: unknown): id is string => {
+    if (typeof id !== 'string' || !id) return false;
+    if (!ownIds) {
+      ownIds = new Set();
+      for (const [memberId, row] of Object.entries(p.rows.member ?? {})) {
+        if (!row?.exists) continue;
+        const owner = row.fields.account_id;
+        const by = row.fields.created_by_account_id;
+        if ((!owner || owner === accountId) && (!by || by === accountId)) ownIds.add(memberId);
+      }
+    }
+    return ownIds.has(id);
+  };
+  const knownChannel = (channel: ChannelRow | undefined): channel is ChannelRow => {
+    if (!channel || channel.invalid_membership) return false;
+    const raw = p.rows.channel?.[channel.id];
+    if (!raw?.exists) return false;
+    const listed = raw.fields.member_ids;
+    return listed == null || (Array.isArray(listed) && listed.every((id) => typeof id === 'string'));
+  };
+  const exclusions = chatExclusions(p.rows.pref ?? {}, accountId);
+  const affected = new Set<string>();
+  for (const [channel, ids] of exclusions) if (ids && ids.length) affected.add(channel);
+  if (!affected.size) return {
+    hasExclusions: false,
+    visible: (channel) => knownChannel(channel),
+    maySpeak: (channel, memberId) => knownChannel(channel) && isOwnMember(memberId),
+  };
+  const identity = deviceIdentity(p, accountId, { reader: viewingAs, ancestors });
+  const at = () => now ?? Date.now();
+  let byId: Map<string, ChannelRow> | undefined;
+  // Threads may inherit an exclusion from any parent; a complete chain with no affected ancestor
+  // needs no core query, while an incomplete chain fails closed through core like `threadChain`.
+  const mayBeAffected = (channel: ChannelRow) => {
+    if (affected.has(channel.id)) return true;
+    if (channel.kind !== 'thread') return false;
+    byId ??= new Map(channels(p, undefined, true).map((c) => [c.id, c]));
+    const chain = threadChain(p, channel, byId, ancestors);
+    return !chain || chain.some((c) => affected.has(c.id));
+  };
+  return {
+    hasExclusions: true,
+    visible(channel) {
+      if (!knownChannel(channel)) return false;
+      if (!mayBeAffected(channel)) return true;
+      const access = identity.resolution(channel.id, null, at()).chatAccess as { visible?: boolean } | null;
+      return access?.visible === true;
+    },
+    maySpeak(channel, memberId) {
+      if (!knownChannel(channel) || !isOwnMember(memberId)) return false;
+      if (!mayBeAffected(channel)) return true;
+      return identity.resolution(channel.id, memberId, at()).maySpeak === true;
+    },
+  };
 }
 
 function chatShownFrom(
@@ -42,6 +124,8 @@ function chatShownFrom(
   viewingAs: string | null = null,
   lineage: Lineage | null = lineageOf(p, accountId),
   inside: (ids: string[]) => string[] = chatMembers(p, accountId, lineage),
+  now?: number,
+  guard: DeviceChatGuard = deviceChatGuard(p, accountId, viewingAs, now),
 ): (c: ChannelRow | undefined) => boolean {
   const switched = bodyPresence(p, accountId);
   // the front exactly as switched for both (D-102)
@@ -50,7 +134,8 @@ function chatShownFrom(
   return (channel) => {
     const c = privacyChannel(p, channel, index.byId);
     if (!c || !index.bySpace.has(c.space_id)) return false;
-    return privateVisible(c, index.bySpace.get(c.space_id), front, viewingAs, hidePrivate, (m) => index.ownIds.has(m), switched, inside, lineage);
+    return privateVisible(c, index.bySpace.get(c.space_id), front, viewingAs, hidePrivate, (m) => index.ownIds.has(m), switched, inside, lineage)
+      && guard.visible(channel);
   };
 }
 
@@ -84,14 +169,16 @@ export function canSendNow(
   if (!root || !sp) {
     return { ok: false, reason: ch.kind === 'thread' ? 'This thread is no longer available.' : 'This chat is no longer available.', authors: [] };
   }
-  const lineage = lineageOf(p, accountId, opts.now ?? Date.now());
+  const now = opts.now ?? Date.now();
+  const lineage = lineageOf(p, accountId, now);
   const sides = privateSides(root, sp, (id) => index.ownIds.has(id));
   const closedIds = sides?.mine.length ? sides.mine : sp.kind === 'internal' && root.member_ids?.length ? root.member_ids : [];
   if (closedFor(lineage, closedIds)) {
     return { ok: false, reason: "You can't write here any more.", authors: [] };
   }
   const inside = chatMembers(p, accountId, lineage);
-  const shown = chatShownFrom(p, index, accountId, opts.viewingAs ?? null, lineage, inside);
+  const guard = deviceChatGuard(p, accountId, opts.viewingAs ?? null, now);
+  const shown = chatShownFrom(p, index, accountId, opts.viewingAs ?? null, lineage, inside, now, guard);
   if (!shown(ch)) {
     return { ok: false, reason: 'This chat is private.', authors: [] };
   }
@@ -111,7 +198,117 @@ export function canSendNow(
   if (!authors.length || !authors.every((id) => writable.has(id))) {
     return { ok: false, reason: 'Choose who is speaking first.', authors: [] };
   }
+  if (!authors.every((id) => guard.maySpeak(ch, id))) {
+    return { ok: false, reason: 'Choose who is speaking first.', authors: [] };
+  }
   return { ok: true, authors: [...authors] };
+}
+
+/** Whether every listed own member may speak in this chat under the same device view as the
+ *  composer and send guard; without exclusions this preserves today's behavior. */
+export function canSpeakAllInChat(
+  p: Projection,
+  accountId: string,
+  channelId: string,
+  memberIds: readonly string[],
+  opts: { viewingAs?: string | null; now?: number } = {},
+): boolean {
+  if (!channelId || !memberIds.length) return false;
+  const index = indexChatView(p);
+  const ch = index.byId.get(channelId);
+  if (!ch || !memberIds.every((id) => typeof id === 'string' && id !== '' && index.ownIds.has(id))) return false;
+  const guard = deviceChatGuard(p, accountId, opts.viewingAs ?? null, opts.now);
+  return memberIds.every((id) => guard.maySpeak(ch, id));
+}
+
+/** Whether one own member may speak in this chat under the same device view as the composer and
+ *  send guard; without exclusions this preserves today's behavior. Used by the Chat composer UI. */
+export function canSpeakInChat(
+  p: Projection,
+  accountId: string,
+  channelId: string,
+  memberId: string,
+  opts: { viewingAs?: string | null; now?: number } = {},
+): boolean {
+  const ids = typeof memberId === 'string' && memberId ? [memberId] : [];
+  return canSpeakAllInChat(p, accountId, channelId, ids, opts);
+}
+
+export type OpCreate = (kind: string, scope: string, entityId: string | null, payload: Record<string, unknown>) => unknown;
+
+export interface EditWritePayload {
+  text: string;
+  entities: readonly unknown[];
+  segments: readonly { offset?: number; length?: number; authors: readonly string[] }[];
+}
+
+/** The one action-time gate for message edits: every effective author in every resulting segment
+ *  must still be an own member allowed to speak in that chat (core device view for exclusions),
+ *  then one message.edit op is queued with the exact payload. */
+export function queueEditNow(
+  create: OpCreate,
+  p: Projection,
+  accountId: string,
+  channelId: string,
+  scope: string,
+  messageId: string,
+  payload: EditWritePayload,
+  opts: { viewingAs?: string | null; now?: number } = {},
+): boolean {
+  if (!channelId || !scope || !messageId || typeof payload?.text !== 'string') return false;
+  if (!Array.isArray(payload.entities) || !Array.isArray(payload.segments) || !payload.segments.length) return false;
+  const authors = new Set<string>();
+  for (const segment of payload.segments) {
+    if (!segment || !Array.isArray(segment.authors) || !segment.authors.length) return false;
+    for (const id of segment.authors) {
+      if (typeof id !== 'string' || !id) return false;
+      authors.add(id);
+    }
+  }
+  if (!canSpeakAllInChat(p, accountId, channelId, [...authors], opts)) return false;
+  create('message.edit', scope, messageId, {
+    message_id: messageId,
+    text: payload.text,
+    entities: payload.entities,
+    segments: payload.segments,
+  });
+  return true;
+}
+
+export interface ReactionChange {
+  add?: readonly string[];
+  remove?: readonly string[];
+}
+
+/** The one action-time gate for single and multi-member reactions: every id in both add and remove
+ *  sets must be an own member allowed to speak in that chat; otherwise nothing is queued. */
+export function queueReactionNow(
+  create: OpCreate,
+  p: Projection,
+  accountId: string,
+  channelId: string,
+  scope: string,
+  messageId: string,
+  emoji: string,
+  change: ReactionChange,
+  opts: { viewingAs?: string | null; now?: number } = {},
+): boolean {
+  if (!channelId || !scope || !messageId || typeof emoji !== 'string' || !emoji) return false;
+  if (!change || typeof change !== 'object') return false;
+  const add = change.add === undefined ? [] : change.add;
+  const remove = change.remove === undefined ? [] : change.remove;
+  if (!Array.isArray(add) || !Array.isArray(remove)) return false;
+  const ids: string[] = [];
+  for (const list of [add, remove]) {
+    for (const id of list) {
+      if (typeof id !== 'string' || !id) return false;
+      ids.push(id);
+    }
+  }
+  if (!ids.length || !canSpeakAllInChat(p, accountId, channelId, ids, opts)) return false;
+  for (const id of add) create('reaction.add', scope, messageId, { target_type: 'message', target_id: messageId, emoji, member_id: id });
+  for (const id of remove) create('reaction.remove', scope, messageId, { target_type: 'message', target_id: messageId, emoji, member_id: id });
+  return true;
 }
 
 /** Last message in the view whose authors' current membership can still speak now (used for ArrowUp edit). */

@@ -407,7 +407,7 @@
         <div class="reacts">
           {#each [...reacts] as [emoji, who] (emoji)}
             {@const mine = !!speaker && who.includes(speaker)}
-            <button class="react" class:mine disabled={readOnly} onclick={() => onreact(emoji, !mine)} title={who.map(nameOf).join(', ')}
+            <button class="react" class:mine disabled={readOnly || !speaker} onclick={() => onreact(emoji, !mine)} title={who.map(nameOf).join(', ')}
               oncontextmenu={(e) => holdReaction(emoji, e)} use:longPress={{ enabled: canMany, onpress: () => holdReaction(emoji) }}>
               {#if emoji.startsWith('custom:') && emojiById.has(emoji.slice(7))}
                 {@const custom = emojiById.get(emoji.slice(7))!}

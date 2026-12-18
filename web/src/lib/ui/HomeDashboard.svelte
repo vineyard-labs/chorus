@@ -8,6 +8,7 @@
   import { channels, latestMessage, members, selfMember, spaces, unread, type ChannelRow, type SpaceRow } from '../data';
   import { andNames, authorIds, lineageOf, subjectLine } from '../lineage';
   import { chatPrefs, chatTime, discColor, groupsInto, previewOf, privateVisible, stillArchived } from '../chat-list';
+  import { deviceChatGuard } from '../chat-visible';
   import { chatMembers } from '../subsystems';
   import { bodyAuthors, bodyPresence, frontLayers, frontView } from '../front-view';
   import { activeViewers, memberVisible } from '../hidden';
@@ -122,10 +123,11 @@
     const mine = new Set(members(projection).map((m) => m.id));
     const ss = spaces(projection);
     const names = new Map(members(projection).map((m) => [m.id, m.display_name ?? m.name]));
+    const exclusions = deviceChatGuard(projection, accountId);
     const out: Chat[] = [];
     for (const c of all) {
       const space = ss.find((s) => s.id === c.space_id);
-      if (!privateVisible(c, space, switched, null, organize.hidePrivate, (m) => mine.has(m), switched, inside, lineage)) continue;
+      if (!privateVisible(c, space, switched, null, organize.hidePrivate, (m) => mine.has(m), switched, inside, lineage) || !exclusions.visible(c)) continue;
       const latest = latestMessage(projection, c.id, (m) => memberVisible(m, space?.kind, active, null, lineage, (id) => mine.has(id)));
       const cleared = organize.hidden.get(c.id);
       if (cleared !== undefined && (latest?.occurred_at ?? 0) <= cleared) continue;

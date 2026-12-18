@@ -17,6 +17,7 @@ import { activeViewers, memberVisible } from '../hidden';
   import { authorCards, spaceTitle, type SpaceInfo } from '../spaces';
   import { defaultLevel, SPECIAL_LOOK, specialSubtitle } from '../special';
   import { privateSides } from '../chat-manage';
+  import { deviceChatGuard } from '../chat-visible';
   import { sync, type Projection } from '../sync/client';
   import AvatarImage from './AvatarImage.svelte';
   import Icon from './Icon.svelte';
@@ -91,11 +92,12 @@ import { activeViewers, memberVisible } from '../hidden';
     const inside = chatMembers(projection, sync.accountId, lineage);
     const own = new Set(members(projection).map((m) => m.id));
     const active = activeViewers(switched, lineage);
+    const exclusions = deviceChatGuard(projection, sync.accountId, viewingAs);
     const list: Row[] = [];
     for (const c of all) {
       const space = ss.find((s) => s.id === c.space_id);
       // a member's private chats only while one of them is here (D-097)
-      if (!privateVisible(c, space, front, viewingAs, organize.hidePrivate, (m) => own.has(m), switched, inside, lineage)) continue;
+      if (!privateVisible(c, space, front, viewingAs, organize.hidePrivate, (m) => own.has(m), switched, inside, lineage) || !exclusions.visible(c)) continue;
       const latest = latestMessage(projection, c.id, (m) => memberVisible(m, space?.kind, active, viewingAs, lineage, (id) => own.has(id)));
       // cleared for us: gone until something newer arrives
       const cleared = organize.hidden.get(c.id);

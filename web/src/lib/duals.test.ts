@@ -479,7 +479,7 @@ const READERS: Record<string, string> = {
   'duals.ts': 'the choke point',
   'remap-input.ts': "hands the rows to core's preview, unread",
 };
-const READS = /\bidentityShown\(|\bhidden_(lists|fronts)\b|\brows\.relationship\b|\brelationship, pref\b|['"`]relationship['"`]|===? ['"`]dual['"`]/;
+const READS = /['"]relation['"]\s*\+\s*['"]ship['"]|\bidentityShown\(|\bhidden_(lists|fronts)\b|\brows\.relationship\b|\brelationship, pref\b|['"`]relationship['"`]|===? ['"`]dual['"`]/;
 it('only the listed modules read Dual rows (D-443)', () => {
   const root = fileURLToPath(new URL('./', import.meta.url));
   const files: string[] = [];
@@ -493,5 +493,5 @@ it('only the listed modules read Dual rows (D-443)', () => {
   walk(root);
   const readers = files.filter((f) => READS.test(readFileSync(f, 'utf8'))).map((f) => f.slice(root.length).replaceAll('\\', '/'));
   expect(readers.sort()).toEqual(Object.keys(READERS).sort());
-  for (const bad of ['core.identityShown(x)', 'p.rows.relationship ?? {}', "p.rows['relationship']", 'shown.hidden_lists', "t.template === 'dual'"]) expect(READS.test(bad), bad).toBe(true);
+  for (const bad of ["'relation' + 'ship'", 'core.identityShown(x)', 'p.rows.relationship ?? {}', "p.rows['relationship']", 'shown.hidden_lists', "t.template === 'dual'"]) expect(READS.test(bad), bad).toBe(true);
 });

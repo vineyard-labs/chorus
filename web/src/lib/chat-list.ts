@@ -122,8 +122,9 @@ export const PINS = 'chat_pins';
 export const HIDE_PRIVATE = 'chat.hide_private';
 export const HIDDEN = 'chat_hidden:';
 export const ARCHIVED = 'chat_archived:';
+export const CHAT_EXCLUDE = 'chat_exclude:';
 
-type PrefRows = Record<string, { fields: Record<string, unknown> } | undefined>;
+type PrefRows = Record<string, { exists?: boolean; fields: Record<string, unknown> } | undefined>;
 
 /** Account-wide chat prefs; a pending local change (empty account id) wins over the stamped row. */
 export function chatPrefs(prefs: PrefRows, accountId: string): { pins: string[]; hidePrivate: boolean; hidden: Map<string, number>; archived: Map<string, number> } {
@@ -148,6 +149,27 @@ export function chatPrefs(prefs: PrefRows, accountId: string): { pins: string[];
     hidden: stampsUnder(HIDDEN),
     archived: stampsUnder(ARCHIVED),
   };
+}
+
+/** Our account's per-channel exclusion prefs: channel id -> listed member ids, or null when
+ * cleared. A pending local change (empty account id) wins over the stamped row; malformed or
+ * empty values read as no exclusions. */
+export function chatExclusions(prefs: PrefRows, accountId: string): Map<string, string[] | null> {
+  const stamped = new Map<string, unknown>();
+  const pending = new Map<string, unknown>();
+  for (const [k, row] of Object.entries(prefs)) {
+    const [account, device, key] = k.split('|');
+    if (device || (account && account !== accountId) || !key?.startsWith(CHAT_EXCLUDE) || !row || row.exists === false) continue;
+    const channel = key.slice(CHAT_EXCLUDE.length);
+    if (!channel) continue;
+    (account ? stamped : pending).set(channel, row.fields.value);
+  }
+  const out = new Map<string, string[] | null>();
+  for (const [channel, value] of new Map([...stamped, ...pending])) {
+    if (!Array.isArray(value) || value.some((v) => typeof v !== 'string')) { out.set(channel, null); continue; }
+    out.set(channel, [...new Set(value.filter((v): v is string => typeof v === 'string' && v !== ''))]);
+  }
+  return out;
 }
 
 /** Still archived (D-111): nothing newer than when it was archived; a new message brings it back. */

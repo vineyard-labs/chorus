@@ -50,7 +50,7 @@
   import { startFrom } from '../new-chat';
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
-  import { canSendNow, chatShown, latestEditableMessage, privacyChannel } from '../chat-visible';
+  import { canSendNow, canSpeakAllInChat, canSpeakInChat, chatShown, latestEditableMessage, privacyChannel, queueEditNow, queueReactionNow } from '../chat-visible';
   import { executeStagedSend, type SendSnapshot } from '../chat-send';
   import { andNames, asRead, authorIds, authorText, closedFor, closedLine, COMPOSER_CLOSED, lineageOf, nextClosedAnnouncement, privateWith, readMarks, resolveMemberPool, subjectLine, type ClosedAnnouncementState } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
@@ -211,7 +211,8 @@
   const liveTargets = $derived(lineage ? new Set(lineage.currentIds(members(projection).map((m) => m.id))) : null);
   const ownSenders = $derived(closedForUs ? [] : members(projection).filter((m) =>
     canWriteAs(projection, m.id, sync.accountId) &&
-    (sides?.mine.length ? allowedMine.includes(m.id) : !liveTargets || liveTargets.has(m.id))));
+    (sides?.mine.length ? allowedMine.includes(m.id) : !liveTargets || liveTargets.has(m.id)) &&
+    (!current || canSpeakInChat(projection, sync.accountId, current.id, m.id, { viewingAs }))));
   const lastOwnAuthors = $derived(msgs.findLast((m) => m.account_id === sync.accountId && !m.deleted)?.authors ?? []);
   const liveFronting = $derived(resolveMemberPool(lineage, frontingMembers));
   // the room's speakers (D-103): the composer offers each with a tap; their messages sit on our side
@@ -693,7 +694,10 @@
   const aside = $derived(hasAside && visibilityMode === 'system_only');
   const canSend = $derived(!!current && (!!preview?.rich.text.trim() || pending.length > 0 || (isHandover && hoReady)) &&
     messageAuthors.length > 0 && messageAuthors.every((id) => canWriteAs(projection, id, sync.accountId)) &&
+    messageAuthors.every((id) => canSpeakInChat(projection, sync.accountId, current?.id ?? '', id, { viewingAs })) &&
     (visibilityMode !== 'members' || visibleTo.length > 0));
+  const editAuthors = $derived(editing ? (editingParts ? editing.segments.flatMap((s) => s.authors) : editing.authors) : []);
+  const editAllowed = $derived(!editing || (!!current && canSpeakAllInChat(projection, sync.accountId, current.id, editAuthors, { viewingAs })));
   const previewNames = $derived(
     preview ? preview.segments.map((s) => s.authors.map((a) => people.get(a)?.name ?? '?').join(' & ')).join(' → ') : '',
   );
@@ -727,9 +731,11 @@
         : { rich: parseComposer(draftProvenance, names).rich, segments: [{ offset: 0, length: 0, authors: [...editing.authors] }] };
       if (!result.rich.text.trim()) return;
       if (!editingParts) result.segments[0].length = result.rich.text.length;
-      sync.create('message.edit', scope, editing.id, {
-        message_id: editing.id, text: result.rich.text, entities: result.rich.entities, segments: result.segments,
-      });
+      const create = (kind: string, opScope: string, id: string | null, payload: Record<string, unknown>) => sync.create(kind, opScope, id, payload);
+      const saved = queueEditNow(create, projection, sync.accountId, current.id, scope, editing.id, {
+        text: result.rich.text, entities: result.rich.entities, segments: result.segments,
+      }, { viewingAs });
+      if (!saved) return;
       editing = null;
       editingParts = null;
       draftDoc = beforeEdit ?? { text: '', entities: [] };
@@ -859,6 +865,12 @@
   }
 
   function startEdit(m: MessageRow) {
+    if (!current) return;
+    const authors = [...new Set([
+      ...(m.segments.length ? m.segments.flatMap((segment) => segment.authors) : []),
+      ...m.authors,
+    ])];
+    if (!authors.length || !canSpeakAllInChat(projection, sync.accountId, current.id, authors, { viewingAs })) return;
     if (!editing) beforeEdit = structuredClone($state.snapshot(draftProvenance));
     editing = m;
     editingDocs = m.segments.map((segment) => markupDraft(segmentRich(m, segment)));
@@ -1241,21 +1253,18 @@
   const reacts = $derived(reactions(projection));
 
   function react(m: MessageRow, emoji: string, on: boolean) {
-    if (!speaker) return;
+    if (!current || !speaker) return;
+    const create = (kind: string, opScope: string, id: string | null, payload: Record<string, unknown>) => sync.create(kind, opScope, id, payload);
     // add and remove must carry the identical element key (LWW element set)
-    sync.create(on ? 'reaction.add' : 'reaction.remove', scope, m.id, {
-      target_type: 'message',
-      target_id: m.id,
-      emoji,
-      member_id: speaker,
-    });
+    queueReactionNow(create, projection, sync.accountId, current.id, scope, m.id, emoji,
+      on ? { add: [speaker] } : { remove: [speaker] }, { viewingAs });
   }
   // D-142: the same reaction as several of our members at once (in a private chat only its own)
   const frontingIds = $derived(new Set(fronting.filter((e) => e.subject_type === 'member').map((e) => e.subject_id)));
   function reactAs(m: MessageRow, emoji: string, change: MemberChange) {
-    for (const [on, ids] of [[true, change.add], [false, change.remove]] as const) {
-      for (const id of ids) sync.create(on ? 'reaction.add' : 'reaction.remove', scope, m.id, { target_type: 'message', target_id: m.id, emoji, member_id: id });
-    }
+    if (!current) return;
+    const create = (kind: string, opScope: string, id: string | null, payload: Record<string, unknown>) => sync.create(kind, opScope, id, payload);
+    queueReactionNow(create, projection, sync.accountId, current.id, scope, m.id, emoji, change, { viewingAs });
   }
 
   // reading the channel moves the read mark forward (never backward, SYNC.md §5.5); only while
@@ -1923,8 +1932,8 @@
           {#if gates.attach || gates.poll}<button class="in-pill" onclick={() => (attaching = true)} title="Attach" aria-label="Attach"><Icon name="attach" size={22} /></button>{/if}
         {/if}
       </div>
-      <button class="send" class:ready={editing ? true : canSend} onclick={() => void send()} aria-label={editing ? 'Save' : aside ? 'Send as aside' : 'Send'} title={editing ? 'Save' : aside ? 'Send as aside' : 'Send'}
-        disabled={editing ? (editingParts ? !editingParts.some((part) => part.trim()) : !draft.trim()) : !canSend}><Icon name={editing ? 'read' : 'send'} size={20} /></button>
+      <button class="send" class:ready={editing ? editAllowed : canSend} onclick={() => void send()} aria-label={editing ? 'Save' : aside ? 'Send as aside' : 'Send'} title={editing ? 'Save' : aside ? 'Send as aside' : 'Send'}
+        disabled={editing ? (!editAllowed || (editingParts ? !editingParts.some((part) => part.trim()) : !draft.trim())) : !canSend}><Icon name={editing ? 'read' : 'send'} size={20} /></button>
     </div>
     {:else if isDmClosed}
       <p class="composer-closed">{COMPOSER_CLOSED}</p>
@@ -1956,6 +1965,11 @@
         <SpacePanel {projection} {dark} {space} channel={current} info={directory.get(space.id)} {people} {speaker} isShown={shownNow}
           onchanged={() => dirTick++} oneditgroup={() => (editingGroup = true)} onpermissions={() => (spacePerms = true)}
           oneditchannel={canEditChannel && !(groupEditable && spaceChannels.length <= 1) ? () => (editingChannel = true) : undefined} />
+      {/if}
+      {#if current && !lockedOut}
+        {#key current.id}
+          <Lazy load={screens.chatExclusions} {projection} channel={current} space={space} />
+        {/key}
       {/if}
       {#if !lockedOut}
       <div class="info-tabs"><UnderlineTabs tabs={infoTabs} bind:value={infoTab} label="Chat info" /></div>

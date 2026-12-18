@@ -48,6 +48,12 @@ export const endNote = (e: End, name: (id: string) => string, archived: (id: str
 
 /** The rows `identityShown` reads beside the remaps, and nothing more (no messages). */
 const TABLES = ['member', 'member_group', 'relationship_type', 'relationship', 'pref'] as const;
+export function identityRows(p: Projection) {
+  return { ...Object.fromEntries(TABLES.map((t) => [t, p.rows[t] ?? {}])), ...remapRows(p) };
+}
+
+export const hasRelationRows = (p: Projection) => !!p.rows.relationship && !!p.rows.relationship_type;
+
 /** §3.2's fields of a v2 row besides who is in it and when. */
 const KEPT = ['certain', 'priority', 'note', 'to_label', 'visibility', 'see', 'act', 'side', 'shown', 'listed', 'posts', 'see_messages', 'inseparable', 'one_shown', 'present'];
 const NONE: Shown = { groups: [], hidden_lists: [], hidden_fronts: {} };
@@ -92,7 +98,7 @@ export class Duals {
     const current = rows.filter((r) => (r.since ?? -Infinity) <= at && at < (r.until ?? Infinity));
     const named = p.front_systems?.[me];
     const shown = !current.length ? NONE : core.identityShown({
-      rows: { ...Object.fromEntries(TABLES.map((t) => [t, p.rows[t] ?? {}])), ...remapRows(p) },
+      rows: identityRows(p),
       sets: { group_membership: p.sets.group_membership ?? {} },
       ...(named ? { front_systems: { [me]: { resolved: named.resolved } } } : { fronts: { [me]: { current: p.fronts[me]?.current ?? [] } } }),
     }, me, at);
@@ -304,7 +310,7 @@ let bound: { from: unknown[]; me: string; duals: Duals | null; at: number; until
 /** The account's duals over this projection, or null when it has none. Read in a `$derived`, it is
  *  read again when a dual starts or ends on its own. */
 export function dualsOf(p: Projection | null | undefined, me: string = sync.accountId, now: number = Date.now()): Duals | null {
-  if (!p?.rows.relationship || !p.rows.relationship_type) return null;
+  if (!p || !hasRelationRows(p)) return null;
   // new objects when a row changes (sync/delta.ts)
   const from = [...TABLES.map((t) => p.rows[t]), ...Object.values(remapRows(p)), p.sets.group_membership, p.front_systems?.[me]?.resolved, p.fronts[me]?.current];
   if (!bound || bound.me !== me || !bound.from.every((t, i) => t === from[i]) || now < bound.at || now >= bound.until) {
