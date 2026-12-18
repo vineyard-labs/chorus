@@ -121,6 +121,17 @@ fn preview_joint_presence_and_absence_scenarios() {
     }
 }
 #[test]
+fn preview_conditions_do_not_relabel_unrelated_grants() {
+    let mut later = row("later");
+    later["ends"][0]["id"] = json!("c");
+    later["condition"] = json!({"present":{"who":{"member":"c"}}});
+    let p = run(json!([row("always"), later]), change());
+    assert!(!p["conditional"].to_string().contains("Ember"), "{p}");
+    assert!(!p["gains"].to_string().contains("Sol"), "{p}");
+    assert!(p["conditional"].to_string().contains("Sol will see Kai"), "{p}");
+}
+
+#[test]
 fn preview_impossible_condition_flagged() {
     let mut r = row("r");
     let a = json!({"present":{"who":{"member":"a"}}});

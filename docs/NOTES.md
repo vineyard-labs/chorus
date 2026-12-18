@@ -5,6 +5,25 @@ area; add new findings to the right section (one or two lines, date + agent if u
 conclusion here and the investigation in the commit. The pre-2026-11-05 notes, with the full
 perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 
+## Identity effect previews (R2p, 2026-12-18)
+
+- `identityPreviewType(cfg, moment, change)` and `identityPreviewRelation(cfg, moment, change)`
+  take three JSON strings and return JSON. Use the resolver bridge inputs below, adding
+  `moment.names` (id to display name, including chats, types and groups) and
+  `moment.terminology` (word to preferred word). Pass a complete proposed `RelType` or
+  `Relation`, including ids and unchanged fields. A sparse op patch could silently clear fields.
+  The editor supplies device warnings from `needsForOps` and its device list.
+- A nonempty `blocking_rows` stops preview. The five row counts overlap. `future`,
+  `false_condition`, `set_aside`, `impossible_conditions` and `incomplete` contain row ids.
+  `scenarios` lists changed chat answers only. A stored membership change and a visibility
+  change can differ when nobody is here. Remap previews include `speaker_changes` for private
+  DMs where changed speakers differ from readers, keyed by chat id with [before, after] ids.
+- The evaluator checks each synthetic witness. Without current timezone coverage, an
+  illustrative local week at offset zero supplies examples only. Current counts always use
+  recorded rules. Search caps (256 branches or candidate fronts, 16,384 presence trials per
+  expression and 1,024 time boundaries per branch) report `incomplete` separately. Never
+  describe a truncated search as proof a condition cannot match.
+
 ## Identity resolver bridge (R2r, 2026-12-18)
 
 - `identityResolve(cfg, moment)` in wasm/UniFFI is one shared `chorus_core::api::identity_resolve`.

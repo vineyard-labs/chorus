@@ -146,7 +146,54 @@ impl ImpactPreview {
     }
 }
 
-type Facts = BTreeSet<(Effect, String, String, String)>;
+type Fact = (Effect, String, String, String);
+type Facts = BTreeSet<Fact>;
+
+// Classify the sentences after all witnesses have been evaluated. A grant that is
+// already independent of conditions must not be attributed to every other row's
+// witness. Conversely a single-member probe can itself satisfy a condition.
+#[derive(Default)]
+struct Lines {
+    independent: [Facts; 2],
+    ordinary: BTreeMap<(bool, Fact), String>,
+    qualified: BTreeMap<(bool, Fact), BTreeSet<String>>,
+}
+
+impl Lines {
+    fn classify(&mut self, before: &Config, after: &Config, moment: &Moment<'_>) {
+        let unconditional = |cfg: &Config| {
+            let mut cfg = cfg.clone();
+            cfg.relations.retain(condition::row_is_unconditional);
+            facts(&cfg, resolve(&cfg, moment).counted.value())
+        };
+        let a = unconditional(before);
+        let b = unconditional(after);
+        self.independent = [a.difference(&b).cloned().collect(), b.difference(&a).cloned().collect()];
+    }
+    fn finish(mut self, p: &mut ImpactPreview) {
+        for ((gain, fact), lines) in self.qualified {
+            let key = (gain, fact);
+            if self.independent[usize::from(gain)].contains(&key.1) && self.ordinary.contains_key(&key) {
+                continue;
+            }
+            self.ordinary.remove(&key);
+            if display(key.1.0) { p.display.extend(lines) } else { p.conditional.extend(lines) }
+        }
+        for ((gain, (effect, _, _, _)), line) in self.ordinary {
+            let dest = if display(effect) {
+                &mut p.display
+            } else if gain != (effect == Effect::Inseparable) {
+                &mut p.gains
+            } else {
+                &mut p.losses
+            };
+            dest.insert(line);
+        }
+    }
+}
+fn display(effect: Effect) -> bool {
+    matches!(effect, Effect::Listed | Effect::Shown | Effect::Side | Effect::Posts)
+}
 fn facts(cfg: &Config, c: &Counted) -> Facts {
     let mut result = Facts::new();
     for (effect, edges, purpose) in c
@@ -219,6 +266,7 @@ impl Scenario<'_> {
     fn compare(
         &self,
         p: &mut ImpactPreview,
+        lines: &mut Lines,
         old: (&Config, &Counted, &GraphCache),
         new: (&Config, &Counted, &GraphCache),
     ) {
@@ -292,7 +340,7 @@ impl Scenario<'_> {
                     p.display.insert(format!("{prefix}{subject} to friends (at your next normal reveal, if shared)."));
                 }
             }
-            for (effect, u, v, key) in to.difference(from) {
+            for fact @ (effect, u, v, key) in to.difference(from) {
                 let a = self.copy.name(u);
                 let b = self.copy.name(v);
                 let fronting = self.copy.term("fronting");
@@ -348,16 +396,12 @@ impl Scenario<'_> {
                     Effect::Posts => format!("{a}'s profile {will} list {b}'s posts on your devices."),
                     Effect::OneShown => continue,
                 };
-                let dest = if matches!(effect, Effect::Listed | Effect::Shown | Effect::Side | Effect::Posts) {
-                    &mut p.display
-                } else if !prefix.is_empty() {
-                    &mut p.conditional
-                } else if gain != (*effect == Effect::Inseparable) {
-                    &mut p.gains
+                let key = (gain, fact.clone());
+                if prefix.is_empty() {
+                    lines.ordinary.entry(key).or_insert(line);
                 } else {
-                    &mut p.losses
-                };
-                dest.insert(format!("{prefix}{line}"));
+                    lines.qualified.entry(key).or_default().insert(format!("{prefix}{line}"));
+                }
             }
         }
     }
@@ -519,8 +563,13 @@ pub fn impact(
         }
     }
     p.banner();
+    let mut lines = Lines::default();
+    if !cases.is_empty() {
+        lines.classify(cfg, &after, m);
+    }
     Scenario { copy: &copy, chats, prefix: "" }.compare(
         &mut p,
+        &mut lines,
         (cfg, x.counted.value(), &left),
         (&after, y.counted.value(), &right),
     );
@@ -550,10 +599,12 @@ pub fn impact(
         let y = resolve_reusing(r, &moment, revision, &mut right);
         Scenario { copy: &copy, chats, prefix: &prefix }.compare(
             &mut p,
+            &mut lines,
             (l, x.counted.value(), &left),
             (r, y.counted.value(), &right),
         );
     }
+    lines.finish(&mut p);
     if p.gains.is_empty() && p.losses.is_empty() && p.conditional.is_empty() && p.incomplete.is_empty() {
         p.no_access_change = Some(format!("No {}'s chat or speaking access changes.", copy.term("member")));
     }
