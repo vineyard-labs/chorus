@@ -55,20 +55,33 @@ impl Audience<'_> {
 #[derive(Serialize, Deserialize)]
 struct Candidate<T = PlanInput> {
     seq: i64,
+    // A withheld replacement has no timer. Carry its predecessor's due until
+    // a permitted replacement can use it, even if all fact ids changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    withheld_floor: Option<i64>,
     input: T,
     proof: String,
 }
 
 impl Candidate {
-    fn proof(source: &str, a: Audience, seq: i64, input: impl Serialize) -> Result<String> {
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(source, a.table(), a.id(), seq, input))?)))
+    fn proof(source: &str, a: Audience, seq: i64, input: impl Serialize, floor: Option<i64>) -> Result<String> {
+        let mut digest = Sha256::new();
+        digest.update(serde_json::to_vec(&(source, a.table(), a.id(), seq, input))?);
+        if let Some(at) = floor {
+            digest.update(at.to_be_bytes());
+        }
+        Ok(format!("{:x}", digest.finalize()))
     }
 
     // Authenticate the stored bytes before applying defaults or skipping unknown fields.
     fn parse(source: &str, a: Audience, raw: &str) -> Result<Self> {
         let row: Candidate<Box<RawValue>> = serde_json::from_str(raw)?;
-        ensure!(row.proof == Self::proof(source, a, row.seq, &row.input)?, "invalid staged identity provenance");
-        Ok(Self { seq: row.seq, input: serde_json::from_str(row.input.get())?, proof: row.proof })
+        let withheld_floor = row.withheld_floor;
+        ensure!(
+            row.proof == Self::proof(source, a, row.seq, &row.input, withheld_floor)?,
+            "invalid staged identity provenance"
+        );
+        Ok(Self { seq: row.seq, input: serde_json::from_str(row.input.get())?, proof: row.proof, withheld_floor })
     }
 
     // The same transaction checks every account that supplied access or a delay,
@@ -188,22 +201,30 @@ fn evaluate(input: &PlanInput, a: Audience) -> Option<(i64, Vec<View>)> {
 
 /// Private input for policy rejudgment only. Contains other readers' delay
 /// provenance and must never be sent to a client.
-pub(crate) fn waiting_plan(c: &Connection, source: &str, a: Audience) -> Result<Option<PlanInput>> {
+#[derive(Default)]
+struct Waiting {
+    plan: Option<PlanInput>,
+    floor: Option<i64>,
+    discard_invalid_view: bool,
+}
+
+fn waiting_plan(c: &Connection, source: &str, a: Audience) -> Result<Waiting> {
     let table = a.table();
     let mut st = c.prepare_cached(&format!(
         "SELECT staged,due_at,released,quarantined FROM {table} WHERE source_id=?1 AND audience_id=?2"
     ))?;
     let mut rows = st.query(params![source, a.id()])?;
-    let Some(row) = rows.next()? else { return Ok(None) };
-    ensure!(!row.get::<_, bool>(3)?, "quarantined identity revision");
-    let checked = check(
-        source,
-        a,
-        row.get::<_, Option<String>>(0)?.as_deref(),
-        row.get(1)?,
-        row.get::<_, Option<String>>(2)?.as_deref(),
-    )?;
-    Ok(checked.candidate.map(|c| c.input))
+    let Some(row) = rows.next()? else { return Ok(Waiting::default()) };
+    let staged = row.get::<_, Option<String>>(0)?;
+    let released = row.get::<_, Option<String>>(2)?;
+    let candidate = staged.as_deref().map(|raw| Candidate::parse(source, a, raw)).transpose();
+    let discard_invalid_view = released.is_some_and(|raw| parse_released(source, a, &raw).is_err());
+    if row.get::<_, bool>(3)? || candidate.is_err() || discard_invalid_view {
+        tracing::warn!(discard_invalid_view, "restaging damaged identity revision from trusted input");
+    }
+    let candidate = candidate.ok().flatten();
+    let floor = row.get::<_, Option<i64>>(1)?.max(candidate.as_ref().and_then(|c| c.withheld_floor));
+    Ok(Waiting { plan: candidate.map(|c| c.input), floor, discard_invalid_view })
 }
 
 /// Replace the complete waiting revision, carrying forward the journal's original
@@ -216,22 +237,26 @@ pub fn stage(c: &Connection, source: &str, a: Audience, mut input: PlanInput) ->
         return Ok(tx.commit()?);
     }
     let table = a.table();
-    if let Some(prior) = waiting_plan(c, source, a)? {
+    let waiting = waiting_plan(c, source, a)?;
+    if let Some(prior) = waiting.plan {
         input.stored.extend(prior.stored);
     } else if input.facts.is_empty() {
         return Ok(());
     }
     let (_, saved) = release::plan_with_schedules(&input);
     input.stored = saved;
-    let due = evaluate(&input, a).map(|x| x.0);
+    let due = evaluate(&input, a).map(|x| x.0.max(waiting.floor.unwrap_or(i64::MIN)));
     let seq = watermark(c)?;
-    let candidate = Candidate { proof: Candidate::proof(source, a, seq, &input)?, seq, input };
+    let withheld_floor = if due.is_none() { waiting.floor } else { None };
+    let candidate =
+        Candidate { proof: Candidate::proof(source, a, seq, &input, withheld_floor)?, seq, input, withheld_floor };
     c.execute(
         &format!(
             "INSERT INTO {table}(source_id,audience_id,staged,due_at) VALUES(?1,?2,?3,?4)
- ON CONFLICT(source_id,audience_id) DO UPDATE SET staged=excluded.staged,due_at=excluded.due_at,needs_restage=0"
+ ON CONFLICT(source_id,audience_id) DO UPDATE SET staged=excluded.staged,due_at=excluded.due_at,
+ released=CASE WHEN ?5 THEN NULL ELSE released END,needs_restage=0,quarantined=0"
         ),
-        params![source, a.id(), serde_json::to_string(&candidate)?, due],
+        params![source, a.id(), serde_json::to_string(&candidate)?, due, waiting.discard_invalid_view],
     )?;
     Ok(())
 }
@@ -258,19 +283,12 @@ fn parse_released(source: &str, a: Audience, raw: &str) -> Result<Released> {
 struct Checked {
     candidate: Option<Candidate>,
     previous: Option<Released>,
-    actions: Option<Vec<View>>,
 }
 
-fn check(source: &str, a: Audience, staged: Option<&str>, due: Option<i64>, released: Option<&str>) -> Result<Checked> {
+fn check(source: &str, a: Audience, staged: Option<&str>, released: Option<&str>) -> Result<Checked> {
     let previous = released.map(|raw| parse_released(source, a, raw)).transpose()?;
     let candidate = staged.map(|raw| Candidate::parse(source, a, raw)).transpose()?;
-    let actions = if let Some(due) = due {
-        let ready = candidate.as_ref().and_then(|row| evaluate(&row.input, a));
-        Some(ready.filter(|(at, _)| *at == due).ok_or_else(|| anyhow::anyhow!("identity schedule mismatch"))?.1)
-    } else {
-        None
-    };
-    Ok(Checked { candidate, previous, actions })
+    Ok(Checked { candidate, previous })
 }
 
 /// R2f2b drains this durable work list on the worker tick. Re-read access
@@ -294,31 +312,41 @@ pub fn process_due(c: &Connection, now: i64) -> Result<Vec<Notice>> {
         let table = audience("").table();
         let rows = tx
             .prepare_cached(&format!(
-                "SELECT source_id,audience_id,staged,due_at,released FROM {table} WHERE due_at<=?1 ORDER BY due_at LIMIT 64"
+                "SELECT source_id,audience_id,staged,due_at,released FROM {table}
+                 WHERE due_at<=?1 AND quarantined=0 AND needs_restage=0 ORDER BY due_at LIMIT 64"
             ))?
             .query_map([now], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_,Option<String>>(4)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (source, id, raw, due, old) in rows {
             let a = if space { Audience::Space(&id) } else { Audience::Viewer(&id) };
-            let Ok(Checked { candidate: Some(candidate), previous, actions: Some(actions) }) =
-                check(&source, a, Some(&raw), Some(due), old.as_deref())
+            let Ok(Checked { candidate: Some(candidate), previous }) = check(&source, a, Some(&raw), old.as_deref())
             else {
                 tx.execute(
-                    &format!("UPDATE {table} SET due_at=NULL,quarantined=1 WHERE source_id=?1 AND audience_id=?2"),
+                    &format!("UPDATE {table} SET quarantined=1 WHERE source_id=?1 AND audience_id=?2"),
                     params![source, id],
                 )?;
                 damaged += 1;
                 continue;
             };
-            if !candidate.current(&tx, &source, a)? {
+            let ready = evaluate(&candidate.input, a);
+            let floor = ready.as_ref().map_or(due, |(fresh, _)| due.max(*fresh));
+            let park = ready.is_none() || !candidate.current(&tx, &source, a)?;
+            if park || floor > now {
                 tx.execute(
-                    &format!("UPDATE {table} SET due_at=NULL,needs_restage=1 WHERE source_id=?1 AND audience_id=?2"),
-                    params![source, id],
+                    &format!("UPDATE {table} SET due_at=?3,needs_restage=?4 WHERE source_id=?1 AND audience_id=?2"),
+                    params![source, id, floor, park],
                 )?;
                 continue;
             }
+            let (_, actions) = ready.expect("withheld revisions parked above");
             let validator = validator(&source, a, &actions)?;
             let unchanged = previous.is_some_and(|v| v.validator == validator);
             let released = Released { validator: validator.clone(), actions };
@@ -351,20 +379,18 @@ pub fn verify(c: &Connection) -> Result<usize> {
     let mut damaged = 0;
     for is_space in [false, true] {
         let table = if is_space { Audience::Space("") } else { Audience::Viewer("") }.table();
-        let mut st =
-            c.prepare(&format!("SELECT source_id,audience_id,staged,due_at,released,quarantined FROM {table}"))?;
+        let mut st = c.prepare(&format!("SELECT source_id,audience_id,staged,released,quarantined FROM {table}"))?;
         let mut rows = st.query([])?;
         while let Some(row) = rows.next()? {
             let source: String = row.get(0)?;
             let id: String = row.get(1)?;
             let a = if is_space { Audience::Space(&id) } else { Audience::Viewer(&id) };
-            if row.get::<_, bool>(5)?
+            if row.get::<_, bool>(4)?
                 || check(
                     &source,
                     a,
                     row.get::<_, Option<String>>(2)?.as_deref(),
-                    row.get(3)?,
-                    row.get::<_, Option<String>>(4)?.as_deref(),
+                    row.get::<_, Option<String>>(3)?.as_deref(),
                 )
                 .is_err()
             {

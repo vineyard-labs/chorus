@@ -86,15 +86,17 @@ fn damaged_rows_do_not_block_other_releases_or_backup() {
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].source, "good");
     assert_eq!(journal::verify(&c).unwrap(), 2);
-    assert!(journal::stage(&c, "bad", V, case("time-only")).is_err());
     let kept: i64 = c
-        .query_row(
-            "SELECT count(*) FROM identity_release_viewer WHERE staged IS NOT NULL AND due_at IS NULL",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT count(*) FROM identity_release_viewer WHERE staged IS NOT NULL AND quarantined=1", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(kept, 2);
+    for source in ["bad", "bad_view"] {
+        journal::stage(&c, source, V, case("time-only")).unwrap();
+    }
+    assert_eq!(journal::verify(&c).unwrap(), 0);
+    assert_eq!(journal::process_due(&c, 32_475_000).unwrap().len(), 2);
 }
 
 #[test]
@@ -249,6 +251,30 @@ fn registry_and_restore() {
     journal::stage(&c, "s", V, case("time-only")).unwrap();
     journal::verify(&c).unwrap();
     c.execute("UPDATE identity_release_viewer SET due_at=1", []).unwrap();
-    assert_eq!(journal::verify(&c).unwrap(), 1);
+    assert_eq!(journal::verify(&c).unwrap(), 0);
     assert!(journal::process_due(&c, 1).unwrap().is_empty());
+    assert_eq!(journal::process_due(&c, 32_475_000).unwrap().len(), 1);
+}
+
+#[test]
+fn repaired_revision_keeps_readable_due_through_withholding() {
+    let c = memory();
+    journal::stage(&c, "s", V, case("time-only")).unwrap();
+    c.execute("UPDATE identity_release_viewer SET staged='{}', due_at=40000000", []).unwrap();
+    assert!(journal::process_due(&c, 40_000_000).unwrap().is_empty());
+    assert_eq!(journal::verify(&c).unwrap(), 1);
+    journal::stage(&c, "s", V, case("follow with no permitted reveal")).unwrap();
+    journal::stage(&c, "s", V, case("time-only")).unwrap();
+    assert!(journal::process_due(&c, 39_999_999).unwrap().is_empty());
+    assert_eq!(journal::process_due(&c, 40_000_000).unwrap().len(), 1);
+}
+
+#[test]
+fn later_stored_due_survives_replanning() {
+    let c = memory();
+    journal::stage(&c, "s", V, case("time-only")).unwrap();
+    c.execute("UPDATE identity_release_viewer SET due_at=40000000", []).unwrap();
+    journal::stage(&c, "s", V, case("time-only")).unwrap();
+    assert!(journal::process_due(&c, 39_999_999).unwrap().is_empty());
+    assert_eq!(journal::process_due(&c, 40_000_000).unwrap().len(), 1);
 }

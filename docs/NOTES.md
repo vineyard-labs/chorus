@@ -9,7 +9,7 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 
 - R2f2b should call `identity_release::stage` with the complete eligible `PlanInput` for
   each source and audience in the transaction that read access. Keep cause and path ids
-  stable. Use `waiting_plan` privately for rejudgment and `released_view` for reads.
+  stable. Staging recovers prior schedules privately. Use `released_view` for reads.
   Missing journal means empty. Seed a new conservative plan on first entitlement or restore.
 - The five-second job advances staged time boundaries across ordinary switches and
   card renames. Access, relation and policy edits park a due revision with its schedules
@@ -24,10 +24,14 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   its change through another or remove the previous interpretation. R2f2b must
   supply a complete eligible replacement when access changes. Preserve the prior
   aggregate schedules until commit even when the replacement names new causes.
-- Check proofs against the stored JSON before applying schema defaults. The worker
-  quarantines damaged revisions in place and clears their timer. Backup verification
-  reports a count and preserves the bytes. Recovery requires repairing the row from
-  trusted data before clearing quarantine. Never reset a damaged floor to release now.
+- Check proofs against the stored JSON before applying schema defaults. A new planner
+  may change the due. Wait for the later of the stored and recomputed dues. A withheld
+  replacement carries its predecessor's due in the proof-covered `withheld_floor`.
+  Quarantine and access parking disable the timer while retaining the due as a floor.
+  To repair a quarantined audience, rebuild its complete plan from trusted source data
+  and current access and call `identity_release::stage` in the same write transaction.
+  It logs replacement, keeps authenticated schedules and the readable due, and clears
+  an invalid old view. Do not clear quarantine or edit the due by hand.
 - Core's `plan_with_schedules` captures per-reader draws inside the planner. A space's
   combined due alone cannot reproduce them. Use `revision_due` for mixed edits so a
   new fact cannot outrun a stricter pending reveal.
