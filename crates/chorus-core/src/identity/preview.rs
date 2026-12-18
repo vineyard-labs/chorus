@@ -152,12 +152,9 @@ type Facts = BTreeSet<Fact>;
 
 // A witness costs two scenarios: the edit and the same edit with this row
 // disabled on both sides. Checking the old state too preserves revocations.
-fn without(cfg: &Config, row: Option<&str>) -> Config {
+fn without(cfg: &Config, gone: impl Fn(&Relation) -> bool) -> Config {
     let mut cfg = cfg.clone();
-    cfg.relations.retain(|r| match row {
-        Some(id) => r.id != id,
-        None => condition::row_is_unconditional(r),
-    });
+    cfg.relations.retain(|r| !gone(r));
     cfg
 }
 
@@ -565,6 +562,7 @@ pub fn impact(
     const MAX_CASES: usize = 32;
     let mut budget = condition::scenarios::Budget::new();
     let mut checked = Vec::new();
+    let mut witnessed_ids = BTreeSet::new();
     for r in rows.iter().chain(prior) {
         let start = m.at.max(r.since_at.unwrap_or(m.at));
         let future = start > m.at;
@@ -576,6 +574,7 @@ pub fn impact(
         if r.condition.is_none() && !future {
             continue;
         }
+        witnessed_ids.insert(r.id.clone());
         let key = (start, r.condition.as_ref());
         let mut limited = cases.len() * 2 == MAX_CASES;
         if !limited {
@@ -628,8 +627,14 @@ pub fn impact(
             "Some conditional changes weren't fully checked ({n} relationship{suffix}). They may change access too."
         ));
     }
-    let independent = (!checked.is_empty())
-        .then(|| changes(&mut [cfg, &after].map(|c| (without(c, None), GraphCache::default())), m));
+    // Only rows that receive witnesses leave the baseline: conditional or future
+    // rows of the edited type and the old version of an edited row. Conditional
+    // rows of other types stay, so changes that depend on them are current.
+    let witnessed = |r: &Relation| {
+        witnessed_ids.contains(&r.id) && (!condition::row_is_unconditional(r) || r.since_at.is_some_and(|at| at > m.at))
+    };
+    let independent = (!witnessed_ids.is_empty())
+        .then(|| changes(&mut [cfg, &after].map(|c| (without(c, witnessed), GraphCache::default())), m));
     Scenario { copy: &copy, chats, prefix: "", without: independent.as_ref() }.compare(
         &mut p,
         &mut lines,
@@ -667,8 +672,8 @@ pub fn impact(
             if inactive.as_ref().is_some_and(|(last, _)| *last != id) {
                 inactive = None;
             }
-            let (_, pair) =
-                inactive.get_or_insert_with(|| (id, [l, r].map(|c| (without(c, Some(id)), GraphCache::default()))));
+            let (_, pair) = inactive
+                .get_or_insert_with(|| (id, [l, r].map(|c| (without(c, |r| r.id == id), GraphCache::default()))));
             changes(pair, &moment)
         });
         Scenario { copy: &copy, chats, prefix: &prefix, without: disabled.as_ref().or(independent.as_ref()) }.compare(

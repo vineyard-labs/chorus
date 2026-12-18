@@ -32,6 +32,11 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   reuse the disabled configs and graph caches. Keep current and single-end probes
   separate. Only checked witnesses produce qualified lines. Mark rows with any
   unchecked examples in `incomplete`, even if the row is currently active.
+- The current and single-end probes keep only changes that survive with the witnessed
+  rows inactive: conditional or future rows of the edited type and the old version of
+  an edited row. Conditional rows of other types stay in that baseline, so a change
+  that needs one which holds now reads as current (for example an exclusion spreading
+  through another type's inseparable row).
 
 ## Identity resolver bridge (R2r, 2026-12-18)
 
