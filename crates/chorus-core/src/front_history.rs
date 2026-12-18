@@ -119,37 +119,45 @@ pub enum Change {
 impl<'de> Deserialize<'de> for Change {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let fields = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
-        parse_change(fields).map_err(serde::de::Error::custom)
+        parse_change(Fields::new(&fields)).map_err(serde::de::Error::custom)
     }
 }
 
-fn required<T: serde::de::DeserializeOwned>(
-    fields: &mut serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Result<T, String> {
-    serde_json::from_value(fields.remove(key).ok_or_else(|| format!("missing {key}"))?)
-        .map_err(|e| format!("{key}: {e}"))
+// Consume borrowed fields, keeping unknown keys in wire-map order for diagnostics.
+// A front change has only a handful of keys, but its entries may be large.
+struct Fields<'a>(Vec<(&'a str, &'a serde_json::Value)>);
+
+impl<'a> Fields<'a> {
+    fn new(map: &'a serde_json::Map<String, serde_json::Value>) -> Self {
+        Self(map.iter().map(|(k, v)| (k.as_str(), v)).collect())
+    }
+
+    fn remove(&mut self, key: &str) -> Option<&'a serde_json::Value> {
+        let index = self.0.iter().position(|(k, _)| *k == key)?;
+        Some(self.0.remove(index).1)
+    }
 }
 
-fn optional<T: serde::de::DeserializeOwned>(
-    fields: &mut serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Result<Option<T>, String> {
+fn required<'a, T: Deserialize<'a>>(fields: &mut Fields<'a>, key: &str) -> Result<T, String> {
+    T::deserialize(fields.remove(key).ok_or_else(|| format!("missing {key}"))?).map_err(|e| format!("{key}: {e}"))
+}
+
+fn optional<T: serde::de::DeserializeOwned>(fields: &mut Fields<'_>, key: &str) -> Result<Option<T>, String> {
+    fields.remove(key).map(Option::<T>::deserialize).transpose().map(Option::flatten).map_err(|e| format!("{key}: {e}"))
+}
+
+fn notification(fields: &mut Fields<'_>) -> Result<Notify, String> {
     fields
-        .remove(key)
-        .map(serde_json::from_value::<Option<T>>)
+        .remove("notify")
+        .map(Notify::deserialize)
         .transpose()
-        .map(Option::flatten)
-        .map_err(|e| format!("{key}: {e}"))
+        .map(|v| v.unwrap_or(Notify::Default))
+        .map_err(|e| format!("notify: {e}"))
 }
 
-fn notification(fields: &mut serde_json::Map<String, serde_json::Value>) -> Result<Notify, String> {
-    if fields.contains_key("notify") { required(fields, "notify") } else { Ok(Notify::Default) }
-}
-
-fn parse_change(mut fields: serde_json::Map<String, serde_json::Value>) -> Result<Change, String> {
-    let action: String = required(&mut fields, "action")?;
-    let change = match action.as_str() {
+fn parse_change(mut fields: Fields<'_>) -> Result<Change, String> {
+    let action: &str = required(&mut fields, "action")?;
+    let change = match action {
         "switch" => Change::Switch {
             entries: required(&mut fields, "entries")?,
             based_on: optional(&mut fields, "based_on")?,
@@ -183,15 +191,11 @@ fn parse_change(mut fields: serde_json::Map<String, serde_json::Value>) -> Resul
             target_op_id: required(&mut fields, "target_op_id")?,
             occurred_at: optional(&mut fields, "occurred_at")?,
             entries: optional(&mut fields, "entries")?,
-            note: fields
-                .remove("note")
-                .map(serde_json::from_value::<Option<String>>)
-                .transpose()
-                .map_err(|e| e.to_string())?,
+            note: fields.remove("note").map(Option::<String>::deserialize).transpose().map_err(|e| e.to_string())?,
         },
         _ => return Err(format!("unknown front action {action}")),
     };
-    if let Some(field) = fields.keys().next() {
+    if let Some((field, _)) = fields.0.first() {
         return Err(format!("unknown field {field} for {action}"));
     }
     Ok(change)
@@ -428,8 +432,7 @@ impl Event {
 /// `front.change` v2 (IDENTITY §3.2, frozen at step 2) is exactly a v1 single-layer presence action
 /// with `history_only: true` and a `replaces` list of held item ids; a v1 one has no `replaces`.
 fn change_payload(value: &serde_json::Value) -> Result<(Change, Option<i64>, bool, Vec<String>), String> {
-    let mut payload = value.clone();
-    let fields = payload.as_object_mut().ok_or("front.change payload must be an object")?;
+    let mut fields = Fields::new(value.as_object().ok_or("front.change payload must be an object")?);
     let effective_at = fields
         .remove("effective_at")
         .map(|v| v.as_i64().ok_or("effective_at must be an integer timestamp"))
@@ -440,16 +443,16 @@ fn change_payload(value: &serde_json::Value) -> Result<(Change, Option<i64>, boo
     let replaces = match fields.remove("replaces") {
         None => Vec::new(),
         Some(list) => {
-            if let Some(why) = crate::identity::held::replaces_problem(&list) {
+            if let Some(why) = crate::identity::held::replaces_problem(list) {
                 return Err(why);
             }
             if !history_only {
                 return Err("a replacement is history_only".into());
             }
-            serde_json::from_value(list).map_err(|e| e.to_string())?
+            Vec::<String>::deserialize(list).map_err(|e| e.to_string())?
         }
     };
-    let change = parse_change(std::mem::take(fields))?;
+    let change = parse_change(fields)?;
     if !change.is_presence() && (effective_at.is_some() || history.is_some()) {
         return Err("effective_at and history_only apply only to switch/add/remove/update".into());
     }
@@ -1658,10 +1661,12 @@ mod tests {
             json!({"action":"amend","target_op_id":"a","entries":[],"note":"new"}),
         ] {
             let change: Change = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(change_payload(&payload).unwrap().0, change);
             let serialized = serde_json::to_value(&change).unwrap();
             assert_eq!(serde_json::from_value::<Change>(serialized).unwrap(), change);
             let mut unknown = payload;
             unknown["unexpected"] = json!(true);
+            assert!(change_payload(&unknown).is_err());
             assert!(serde_json::from_value::<Change>(unknown).is_err());
         }
         let missing: Change = serde_json::from_value(json!({"action":"amend","target_op_id":"a"})).unwrap();
