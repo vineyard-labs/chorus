@@ -23,18 +23,20 @@ const OTHER_COLUMNS: &[(&str, &str)] =
 const MODES: &[&str] = &["Dormant", "Recreated", "Replaced", "Shared", "Unknown", "Ended"];
 const PASTS: &[&str] = &["Keep", "Heirs", "Both"];
 
-/// Every line of `source` that answers the lineage question, as `line: text`. `file` is the path
-/// relative to `src/` with forward slashes.
+#[test]
+fn lineage_scan_continues_after_test_helper() {
+    let src = "#[cfg(test)]\nfn helper() {}\nfn bypass() { let _ = RemapMode::Ended; }";
+    assert_eq!(lineage_answers("other.rs", src).len(), 1);
+}
+
+/// Every line that answers the lineage question outside the allowed functions.
 fn lineage_answers(file: &str, source: &str) -> Vec<String> {
     if file == LINEAGE {
         return Vec::new();
     }
     let mut found = Vec::new();
     let mut function = String::new();
-    for (number, line) in source.lines().enumerate() {
-        if line.trim_start().starts_with("#[cfg(test)]") {
-            break;
-        }
+    for (number, line) in production_lines(source) {
         let code = line.split("//").next().unwrap_or_default();
         if let Some(name) = fn_name(code) {
             function = name;
