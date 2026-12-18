@@ -38,6 +38,26 @@ object ChatManage {
         }
     }
 
+    /** Derive the target and authors from the final payload on the store thread. */
+    internal fun checkedMessageOp(
+        model: Model, account: String, id: String, payload: JSONObject, scope: String,
+        viewingAs: String? = null, ancestors: Map<String, ChatMessage> = emptyMap(),
+        parent: ChatChannel? = null, quotedIds: List<String> = emptyList(), forward: Boolean = false,
+    ): QueuedOp {
+        val channelId = payload.getString("channel_id")
+        val authors = payload.getJSONArray("authors")
+        val result = canSendNow(model, channelId, account, List(authors.length()) { authors.getString(it) },
+            quotedIds = quotedIds, viewingAs = viewingAs, parentChannelHint = parent, ancestors = ancestors)
+        check(result.ok) { result.reason ?: "This chat is no longer available." }
+        check(model.channels.any { it.id == channelId && scope == "space:${it.spaceId}" })
+        return QueuedOp(if (forward) "message.forward" else "message.send", id, payload, scope)
+    }
+
+    internal fun attachmentOp(id: String, payload: JSONObject, scope: String, kind: String = "attachment.create"): QueuedOp {
+        require(kind == "attachment.create" || kind == "post.attachment")
+        return QueuedOp(kind, id, payload, scope)
+    }
+
     const val THREAD_GONE = "This thread is no longer available."
 
     /** Run validation and op construction against the latest store-thread model atomically before committing [commit]. */

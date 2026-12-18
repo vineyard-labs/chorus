@@ -612,6 +612,51 @@ class ChatExclusionsTest {
         }
     }
 
+    @Test fun queuedConstructorsStayInCheckedFactories() {
+        val constructor = Regex("""\bQueuedOp\s*\(""")
+        val function = Regex("""\bfun\s+(\w+)\s*\(""")
+        val allowed = mapOf(
+            "data/ChatManage.kt" to setOf("checkedMessageOp", "attachmentOp"),
+            "data/ChatExclusions.kt" to setOf("editOpNow", "reactionOpsNow"),
+        )
+        fun violations(files: Map<String, String>) = files.filter { (path, source) ->
+            constructor.findAll(source).any { match ->
+                val prefix = source.substring(0, match.range.first)
+                !(path == "data/ChatManage.kt" && prefix.endsWith("data class ")) &&
+                    function.findAll(prefix).lastOrNull()?.groupValues?.get(1) !in allowed[path].orEmpty()
+            }
+        }.keys
+        for (kind in listOf("reaction.add", "reaction.remove", "message.edit", "message.send", "message.forward")) {
+            val bypass = "fun reactAs() { val kind = \"$kind\"\nChatManage.QueuedOp(kind, id, payload, scope) }"
+            for (path in allowed.keys + "ui/Plant.kt")
+                assertEquals(setOf(path), violations(mapOf(path to bypass)))
+        }
+        val files = sourceFiles()
+        assertEquals(emptySet<String>(), violations(files))
+        val chat = files.getValue("ui/Chat.kt")
+        for (name in listOf("react", "reactAs")) {
+            val callback = chat.substringAfter("fun $name(").substringBefore("\n    }")
+            assertTrue(name, callback.contains("sendValidated(expectedEditorOwner = owner)"))
+            assertTrue(name, callback.contains("ChatExclusions.reactionOpsNow("))
+            assertTrue(name, callback.contains("turn = this"))
+        }
+        assertEquals(4, Regex("""ChatManage\.checkedMessageOp\(""").findAll(chat).count())
+        assertTrue(files.getValue("data/Reply.kt").contains("ChatManage.checkedMessageOp("))
+    }
+
+    @Test fun checkedMessageFactoryValidatesFinalPayloadAndAttachmentKinds() {
+        val model = Model.parse(projection(), ACCOUNT, now = NOW)
+        for (forward in listOf(false, true)) {
+            fun build(actor: String) = ChatManage.checkedMessageOp(model, ACCOUNT, "id",
+                Reply.payload("quiet", null, actor, "hi"), "space:home", forward = forward)
+            assertEquals(if (forward) "message.forward" else "message.send", build("a").kind)
+            assertTrue(runCatching { build("b") }.exceptionOrNull() is IllegalStateException)
+        }
+        assertTrue(runCatching {
+            ChatManage.attachmentOp("id", JSONObject(), "space:home", "reaction.add")
+        }.exceptionOrNull() is IllegalArgumentException)
+    }
+
     @Test fun editActionGateChecksEverySegmentAuthorAndCurrentVisibility() {
         val model = Model.parse(projection(prefs = mapOf("quiet" to listOf("b"), "shared" to listOf("b"), "dmchat" to listOf("b"))), ACCOUNT, now = NOW)
         val original = message(model, "mquiet")

@@ -95,7 +95,7 @@ object Reply {
         replyAs: String?, text: String, newId: () -> String): Pair<List<ChatManage.QueuedOp>, Outcome> =
         when (val out = prepare(latest, accountId, channelId, messageId, replyAs, text)) {
             is Outcome.Refused -> emptyList<ChatManage.QueuedOp>() to out
-            is Outcome.Ready -> listOf(ChatManage.QueuedOp("message.send", newId(), out.payload, spaceScope)) to out
+            is Outcome.Ready -> listOf(ChatManage.checkedMessageOp(latest, accountId, newId(), out.payload, spaceScope)) to out
         }
 
     /** The payload for the reply op. */
