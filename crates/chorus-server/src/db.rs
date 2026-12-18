@@ -69,7 +69,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     // Reserved in NUMBERS.md as 0046 after R2b's 0045.
     ("0046_member_scope", include_str!("../migrations/0046_member_scope.sql")),
     ("0047_front_time", include_str!("../migrations/0047_front_time.sql")),
-    ("0049_identity_release", include_str!("../migrations/0049_identity_release.sql")),
+    ("0048_identity_release", include_str!("../migrations/0048_identity_release.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.
