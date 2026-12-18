@@ -552,6 +552,9 @@ pub fn impact(
             && !r.deleted
             && !rows.iter().any(|new| new.condition == r.condition && new.since_at == r.since_at)
     });
+    const MAX_CASES: usize = 32;
+    let mut budget = condition::scenarios::Budget::new();
+    let mut checked = Vec::new();
     for r in rows.iter().chain(prior) {
         let start = m.at.max(r.since_at.unwrap_or(m.at));
         let future = start > m.at;
@@ -560,13 +563,23 @@ pub fn impact(
         } else {
             String::new()
         };
-        if let Some(e) = &r.condition {
-            let (witnesses, limited) = condition::scenarios::witnesses(&hypothetical, e, start, &copy);
-            if limited {
-                p.incomplete.push(r.id.clone())
-            } else if witnesses.is_empty() && rows.contains(r) {
-                p.impossible_conditions.push(r.id.clone())
-            }
+        if r.condition.is_none() && !future {
+            continue;
+        }
+        let key = (start, r.condition.as_ref());
+        // Equal expressions at the same instant reuse the entire search, including
+        // truncation or contradiction. Distinct expressions can share individual cases.
+        let (limited, impossible) = if let Some((_, status)) = checked.iter().find(|(k, _)| *k == key) {
+            *status
+        } else {
+            let (witnesses, mut limited) = if cases.len() == MAX_CASES && r.condition.is_some() {
+                (vec![], true)
+            } else if let Some(e) = &r.condition {
+                condition::scenarios::witnesses(&hypothetical, e, start, &copy, &mut budget)
+            } else {
+                (vec![(m.presence.system.clone(), start, String::new())], false)
+            };
+            let impossible = witnesses.is_empty() && !limited;
             for (system, at, summary) in witnesses {
                 let mut prefix = date.clone();
                 if !summary.is_empty() {
@@ -574,10 +587,26 @@ pub fn impact(
                     prefix.push_str(&summary);
                     prefix.push_str(" holds, ");
                 }
-                cases.push((system, at, prefix));
+                let case = (system, at, prefix);
+                if cases.contains(&case) {
+                    continue;
+                }
+                if cases.len() == MAX_CASES {
+                    limited = true;
+                    break;
+                }
+                cases.push(case);
             }
-        } else if future {
-            cases.push((m.presence.system.clone(), start, date))
+            let status = (limited, impossible);
+            if checked.len() < 256 {
+                checked.push((key, status));
+            }
+            status
+        };
+        if limited && !p.incomplete.contains(&r.id) {
+            p.incomplete.push(r.id.clone());
+        } else if impossible && rows.contains(r) {
+            p.impossible_conditions.push(r.id.clone());
         }
     }
     p.banner();

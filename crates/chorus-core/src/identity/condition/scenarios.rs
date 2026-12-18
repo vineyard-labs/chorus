@@ -97,6 +97,18 @@ fn describe(cfg: &Config, clause: &Clause<'_>, copy: &Copy<'_>) -> String {
     parts.join(" and ")
 }
 
+/// Shared across all expressions in one preview, including unsuccessful searches.
+pub(in crate::identity) struct Budget {
+    trials: usize,
+    boundaries: usize,
+    branches: usize,
+}
+impl Budget {
+    pub(in crate::identity) fn new() -> Self {
+        Self { trials: 16384, boundaries: 4096, branches: LIMIT }
+    }
+}
+
 /// Each disjunct gets a witness. Try all clause boundaries in a local week, including
 /// overnight tails. A missing schedule uses an illustrative week only for the preview.
 pub(in crate::identity) fn witnesses(
@@ -104,14 +116,21 @@ pub(in crate::identity) fn witnesses(
     e: &Value,
     start: i64,
     copy: &Copy<'_>,
+    budget: &mut Budget,
 ) -> (Vec<(System, i64, String)>, bool) {
     let mut limited = false;
     let mut out = vec![];
     if !valid(e) {
         return (out, true);
     }
-    let mut remaining = 16384usize;
+    if budget.branches == 0 {
+        return (out, true);
+    }
     for branch in branches(e, true, &mut limited) {
+        if budget.branches == 0 {
+            return (out, true);
+        }
+        budget.branches -= 1;
         let mut at = start;
         let mut found = false;
         for i in 0..=1024 {
@@ -126,6 +145,10 @@ pub(in crate::identity) fn witnesses(
                 found = true;
                 break;
             }
+            if budget.boundaries == 0 {
+                return (out, true);
+            }
+            budget.boundaries -= 1;
             let Some(next) = next_time_boundary(&cfg.time_rules, e, at) else {
                 if offset(&cfg.time_rules, at).is_none() {
                     limited = true
@@ -167,11 +190,11 @@ pub(in crate::identity) fn witnesses(
                     }
                     for id in &members {
                         for layer in &layers {
-                            if remaining == 0 {
+                            if budget.trials == 0 {
                                 limited = true;
                                 break 'outer;
                             }
-                            remaining -= 1;
+                            budget.trials -= 1;
                             let mut candidate = s.clone();
                             let f = candidate
                                 .fronts

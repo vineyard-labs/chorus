@@ -20,9 +20,17 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   DMs where changed speakers differ from readers, keyed by chat id with [before, after] ids.
 - The evaluator checks each synthetic witness. Without current timezone coverage, an
   illustrative local week at offset zero supplies examples only. Current counts always use
-  recorded rules. Search caps (256 branches or candidate fronts, 16,384 presence trials per
-  expression and 1,024 time boundaries per branch) report `incomplete` separately. Never
-  describe a truncated search as proof a condition cannot match.
+  recorded rules. Across one preview, search visits at most 256 branches, tries 16,384
+  presence candidates and advances 4,096 time boundaries (at most 1,024 per branch).
+  Each candidate pool holds at most 256 fronts. A truncated search marks the row
+  `incomplete`. Never describe it as proof a condition cannot match.
+- Resolve at most 32 distinct extra scenarios across conditional and future rows. Reuse
+  identical conditions at the same start and identical (front system, time, sentence
+  prefix) examples. Distinct members may share a display name. Mark rows whose examples
+  could not be checked in `incomplete`. Keep current and single-end probes separate.
+  Each example compares every loaded chat twice. With 100 rows, 16 alternatives per
+  row and 20 DMs, 32 examples kept a native debug tap near 250 ms (10.38 s uncapped).
+  This bounds the extra comparisons, not latency on every device or dataset.
 
 ## Identity resolver bridge (R2r, 2026-12-18)
 

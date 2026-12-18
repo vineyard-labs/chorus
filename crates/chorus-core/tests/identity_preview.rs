@@ -20,6 +20,38 @@ fn preview_removed_suppression() {
 }
 
 #[test]
+fn preview_conditional_budget() {
+    let mut members = json!({"a":{"id":"a"},"b":{"id":"b"}});
+    let mut rows = vec![];
+    for i in 0..100 {
+        let mut r = row(&format!("r{i}"));
+        let mut any = vec![];
+        // Each adjacent pair has identical witnesses. Distinct pairs use disjoint triggers.
+        for j in 0..16 {
+            let id = format!("m{}", (i / 2) * 16 + j);
+            members[&id] = json!({"id":id});
+            any.push(json!({"present":{"who":{"member":id}}}));
+        }
+        r["condition"] = json!({"any":any});
+        rows.push(r);
+    }
+    let mut moment = json!({"at":0,"chats":{}});
+    for i in 0..20 {
+        let id = format!("d{i}");
+        moment["chats"][&id] = json!({"id":id,"kind":"member_dm","space":"dm","listed":["b"]});
+    }
+    let cfg=json!({"config":{"account_id":"us","members":members,"types":{"t":{"id":"t","directional":true}},"relations":rows}}).to_string();
+    let start = std::time::Instant::now();
+    let output = api::identity_preview_type(&cfg, &moment.to_string(), &change().to_string()).unwrap();
+    eprintln!("100 conditional rows, 20 chats: {:?}", start.elapsed());
+    let p: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(p["scenarios"].as_array().unwrap().len(), 32);
+    assert_eq!(p["incomplete"].as_array().unwrap().len(), 96);
+    assert_eq!(p["impossible_conditions"], json!([]));
+    assert_eq!(p["no_access_change"], Value::Null);
+}
+
+#[test]
 fn preview_500_rows() {
     let mut members = serde_json::Map::new();
     let mut rows = Vec::new();
