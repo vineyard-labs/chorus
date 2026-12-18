@@ -1011,11 +1011,17 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val exclusionGuard = remember(model, senderAccount, viewingAs, chatRefresh, sendAncestors) {
         deviceChatGuard(model, senderAccount, viewingAs, ancestors = sendAncestors)
     }
-    val ownSenders = remember(model, senderAccount, paneSides, channel?.id, exclusionGuard) {
+    val candidates = remember(model, senderAccount, paneSides) {
         ChatCompose.members(model, senderAccount).filter {
-            (paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine) &&
-                (channel == null || exclusionGuard.canSpeak(channel, it.id))
+            paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine
         }
+    }
+    val ownSenders = if (channel == null || !exclusionGuard.hasExclusions) candidates else {
+        var allowed by remember(exclusionGuard, channel.id, candidates) { mutableStateOf(emptyList<Member>()) }
+        LaunchedEffect(exclusionGuard, channel.id, candidates) {
+            allowed = exclusionGuard.speakers(channel, candidates) { allowed = it }
+        }
+        allowed
     }
     val writableSenderIds = remember(ownSenders) { ownSenders.mapTo(LinkedHashSet()) { it.id } }
     val defaultAuthorId = remember(model, channel?.id) { channel?.id?.let { ChatSpeaker.pick(model, it) } }
@@ -1041,12 +1047,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         ChatPresentation.aligned(model, channel?.id?.let { ChatSpeaker.speakers(model, it, writable) }.orEmpty() + listOfNotNull(replySpeakerId))
     }
     // D-142: who may react here as well as the speaker, held down (a private chat: only its own members)
-    val reactors = remember(model, paneSides, channel?.id, exclusionGuard) {
-        ChatCompose.members(model, chorus.device?.accountId.orEmpty()).filter {
-            (paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine) &&
-                (channel == null || exclusionGuard.canSpeak(channel, it.id))
-        }
-    }
+    val reactors = ownSenders
     // a DM with someone you follow: who's fronting there, as far as they share it (FriendFronts)
     val dmPartner = space?.takeIf { it.kind == "dm" }?.let { s -> directory[s.id]?.accounts?.firstOrNull { it.id != chorus.device?.accountId } }
     fun infoTitle(c: garden.vayne.chorus.data.ChatChannel, s: ChatSpace): String = when {

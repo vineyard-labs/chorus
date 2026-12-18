@@ -707,6 +707,12 @@ class Chorus private constructor(private val ctx: Context) {
     /** The projection as last applied (store thread only). */
     private var projectionCache: JSONObject? = null
 
+    // Snapshot on the store dispatcher. applyDelta mutates projectionCache in place.
+    internal suspend fun exclusionEditorModel(shown: Model, account: String): Model? = withContext(dispatcher) {
+        if (signedOut || device?.accountId != account || _model.value !== shown) null
+        else projectionCache?.let { shown.forExclusionEditor(it, account) }
+    }
+
     suspend fun searchCards(ids: Set<String>): Map<String, ChatMessage> = withContext(dispatcher) {
         projectionCache?.let { Model.messageCards(it, ids) }.orEmpty()
     }

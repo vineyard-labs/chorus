@@ -257,7 +257,10 @@ class ChatExclusionsTest {
     }
 
     @Test fun inseparableNoteShowsBeforeTheFirstSavedExclusion() {
-        val model = Model.parse(projection(prefs = emptyMap(), withInseparable = true), ACCOUNT, now = NOW)
+        val p = projection(prefs = emptyMap(), withInseparable = true)
+        val clean = Model.parse(p, ACCOUNT, now = NOW)
+        assertNull(clean.identityProjection)
+        val model = clean.forExclusionEditor(p, ACCOUNT)
         assertTrue(model.accountPrefs.chatExclusions.isEmpty())
         assertNotNull(model.identityProjection)
         val inseparable = ChatExclusions.deviceInseparable(model, ACCOUNT, NOW)
@@ -347,7 +350,7 @@ class ChatExclusionsTest {
         assertFalse(guard.maySpeak(ChatChannel("ghost", "home", "text", "ghost", null), "a"))
 
         val clean = Model.parse(projection(prefs = emptyMap(), fronts = listOf("b")), ACCOUNT, now = NOW)
-        assertNotNull(clean.identityProjection)
+        assertNull(clean.identityProjection)
         val never = deviceChatGuard(clean, ACCOUNT, resolver = { _, _ -> error("core was asked") })
         val cleanQuiet = clean.channels.first { it.id == "quiet" }
         val cleanBad = clean.channels.first { it.id == "bad" }
@@ -366,7 +369,7 @@ class ChatExclusionsTest {
         assertTrue(ChatExclusions.canSpeakNow(clean, "quiet", ACCOUNT, listOf("b"), now = NOW))
 
         val cleared = Model.parse(projection(prefs = mapOf("quiet" to null, "shared" to emptyList<String>()), fronts = listOf("b")), ACCOUNT, now = NOW)
-        assertNotNull(cleared.identityProjection)
+        assertNull(cleared.identityProjection)
         assertNull(cleared.accountPrefs.chatExclusions["quiet"])
         assertEquals(emptyList<String>(), cleared.accountPrefs.chatExclusions["shared"])
         val clearedGuard = deviceChatGuard(cleared, ACCOUNT, resolver = { _, _ -> error("core was asked") })
@@ -531,7 +534,10 @@ class ChatExclusionsTest {
     }
 
     @Test fun firstDraftArmsAndAdvancesTheWakeEvenWhenAlreadyDue() = runBlocking {
-        val model = Model.parse(projection(prefs = emptyMap(), withInseparable = true), ACCOUNT, now = NOW)
+        val p = projection(prefs = emptyMap(), withInseparable = true)
+        val clean = Model.parse(p, ACCOUNT, now = NOW)
+        assertNull(clean.identityProjection)
+        val model = clean.forExclusionEditor(p, ACCOUNT)
         var now = NOW
         val revision = DeviceChatRefresh.revision.value
         val waiting = kotlinx.coroutines.CompletableDeferred<Long>()
@@ -558,6 +564,51 @@ class ChatExclusionsTest {
             assertEquals(NOW + 100, model.identityDeadline.value)
         } finally {
             watcher.cancel()
+        }
+    }
+
+    @Test fun historyAndSpeakerBudget() {
+        val p = projection(prefs = emptyMap())
+        val rows = p.getJSONObject("rows")
+        repeat(497) { rows.getJSONObject("member").put("speaker$it", memberRow("Speaker $it")) }
+        repeat(50_000) { rows.getJSONObject("message").put("history$it",
+            row(fields("channel_id" to "quiet", "occurred_at" to it, "authors" to array("a"), "text" to "local"))) }
+        for (saved in listOf(false, true)) {
+            if (saved) rows.put("pref", projection().getJSONObject("rows").getJSONObject("pref"))
+            val start = System.nanoTime()
+            val model = Model.parse(p, ACCOUNT, now = NOW)
+            val parsed = System.nanoTime()
+            assertTrue(ChatManage.canSendNow(model, "quiet", ACCOUNT, listOf("a"), now = NOW).ok)
+            val sent = System.nanoTime()
+            if (!saved) assertTrue("clean parse must skip snapshot", model.identityProjection == null)
+            else assertEquals(2, model.identityProjection!!.getJSONObject("rows").getJSONObject("message").length())
+            val candidates = ChatCompose.members(model, ACCOUNT)
+            assertEquals(500, candidates.size)
+            val channel = model.channels.first { it.id == "quiet" }
+            val guard = deviceChatGuard(model, ACCOUNT, now = NOW)
+            var first = 0L
+            val speakers = runBlocking {
+                guard.speakers(channel, candidates) { if (first == 0L) first = System.nanoTime() }
+            }
+            if (saved) assertTrue(first > sent) else first = System.nanoTime()
+            val done = System.nanoTime()
+            assertEquals(if (saved) 499 else 500, speakers.size)
+            println("saved=$saved parseMs=${(parsed-start)/1e6} sendMs=${(sent-parsed)/1e6} firstMs=${(first-sent)/1e6} speakersMs=${(done-sent)/1e6}")
+            assertTrue(done - start < 30_000_000_000L)
+        }
+    }
+
+    @Test fun coreConfigOmitsGuardTablesAndResumeDropsOldEpochs() {
+        val model = Model.parse(projection(), ACCOUNT, now = NOW)
+        val resolver: IdentityResolveFn = { cfg, _ ->
+            val rows = JSONObject(cfg).getJSONObject("projection").getJSONObject("rows")
+            for (table in listOf("space", "channel", "message")) assertFalse(rows.has(table))
+            "{}"
+        }
+        repeat(4) {
+            DeviceChatRefresh.resume()
+            deviceIdentity(model, ACCOUNT, resolver = resolver)!!.counted(NOW)
+            assertEquals(1, model.identityCache.size)
         }
     }
 

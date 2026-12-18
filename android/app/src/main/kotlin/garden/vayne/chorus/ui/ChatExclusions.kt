@@ -71,8 +71,12 @@ internal fun ChatExclusionsSection(chorus: Chorus, model: Model, channel: ChatCh
     val caps by chorus.capabilities.collectAsState()
     val canWrite = caps.mayWrite("ident4")
     val accountId = model.viewerAccountId ?: chorus.device?.accountId.orEmpty()
-    val revision = rememberDeviceChatRevision(model)
     var open by rememberSaveable(channel.id) { mutableStateOf(false) }
+    var editor by remember(model, accountId, open) { mutableStateOf(model.takeIf { it.identityProjection != null }) }
+    LaunchedEffect(model, accountId, open) {
+        if (open && editor == null) editor = chorus.exclusionEditorModel(model, accountId)
+    }
+    val revision = rememberDeviceChatRevision(model)
     val actions = rememberCoroutineScope()
     val stored = remember(model, accountId, channel.id, revision) { ChatExclusions.exclusionSelection(model, channel.id) }
     val storedKey = stored.joinToString("\u0000")
@@ -92,8 +96,9 @@ internal fun ChatExclusionsSection(chorus: Chorus, model: Model, channel: ChatCh
         }
     }
     val chosen = selected.distinct()
-    val inseparable = remember(model, accountId, chosen, revision) {
-        if (chosen.isEmpty()) emptyMap() else ChatExclusions.deviceInseparable(model, accountId)
+    val inseparable = remember(editor, open, accountId, chosen, revision) {
+        if (!open || chosen.isEmpty()) emptyMap()
+        else editor?.let { ChatExclusions.deviceInseparable(it, accountId) }.orEmpty()
     }
     val notes = remember(model, accountId, chosen, inseparable, inherited) {
         ChatExclusions.exclusionNotes(chosen, nameOf, inseparable, inherited)
@@ -148,7 +153,7 @@ internal fun ChatExclusionsSection(chorus: Chorus, model: Model, channel: ChatCh
                         busy = false
                     }
                 }
-            }, enabled = canWrite && !busy && dirty, busy = busy)
+            }, enabled = canWrite && editor != null && !busy && dirty, busy = busy)
             error?.let { Text(it, color = p.danger, fontSize = 13.sp) }
         }
     }

@@ -2,7 +2,10 @@ package garden.vayne.chorus.data
 
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -53,17 +56,20 @@ internal fun identitySnapshot(p: JSONObject, accountId: String): JSONObject {
     for (table in tables) source?.optJSONObject(table)?.let { rows.put(table, JSONObject(it.toString())) }
     // Guard-only tables: keep the fields the raw channel/member checks and thread chain read, never
     // message bodies or unrelated channel metadata.
-    fun pruned(table: String, keep: Set<String>) {
+    fun pruned(table: String, keep: Set<String>, ids: Set<String>? = null) {
         val tableRows = source?.optJSONObject(table) ?: return
         val out = JSONObject()
-        for (id in tableRows.keys()) {
+        for (id in ids?.iterator() ?: tableRows.keys()) {
             val row = tableRows.optJSONObject(id) ?: continue
             val copy = JSONObject()
             if (row.has("exists")) copy.put("exists", row.opt("exists"))
             val fields = row.optJSONObject("fields")
             if (fields != null) {
                 val kept = JSONObject()
-                for (key in keep) if (fields.has(key)) kept.put(key, fields.opt(key))
+                for (key in keep) if (fields.has(key)) {
+                    val value = fields.opt(key)
+                    kept.put(key, if (value is JSONArray) JSONArray(value.toString()) else value)
+                }
                 copy.put("fields", kept)
             }
             out.put(id, copy)
@@ -72,12 +78,19 @@ internal fun identitySnapshot(p: JSONObject, accountId: String): JSONObject {
     }
     pruned("space", setOf("kind", "deleted_at"))
     pruned("channel", setOf("space_id", "kind", "name", "parent_message_id", "member_ids", "archived_at", "deleted_at"))
-    pruned("message", setOf("channel_id"))
+    val channels = rows.optJSONObject("channel")
+    val parents = channels?.keys()?.asSequence().orEmpty().mapNotNull { id ->
+        val fields = rowFields(channels, id)
+        if (rawString(fields, "kind") == "thread") rawString(fields, "parent_message_id") else null
+    }.toSet()
+    // Keep an explicit tombstone so a stale history hint cannot resurrect its ancestry.
+    pruned("message", setOf("channel_id"), parents)
     val sets = JSONObject()
     p.optJSONObject("sets")?.optJSONObject("group_membership")
         ?.let { sets.put("group_membership", JSONObject(it.toString())) }
     val copied = JSONObject().put("rows", rows).put("sets", sets)
-    Lineage.remapRows(p, copied)
+    val remaps = Lineage.remapRows(p, JSONObject().put("rows", JSONObject())).getJSONObject("rows")
+    for (key in remaps.keys()) rows.put(key, JSONObject(remaps.getJSONObject(key).toString()))
     val snapshot = JSONObject().put("rows", copied.getJSONObject("rows")).put("sets", copied.getJSONObject("sets"))
     val fronts = JSONObject()
     p.optJSONObject("fronts")?.optJSONObject(accountId)?.let { fronts.put(accountId, JSONObject(it.toString())) }
@@ -277,21 +290,38 @@ internal fun deviceIdentity(
     val ancestorKey = if (ancestors.isEmpty()) "" else ancestors.entries.sortedBy { it.key }
         .joinToString("\u0001") { "${it.key}:${it.value.channelId.orEmpty()}" }
     val resolverKey = if (resolver === defaultIdentityResolver) "" else "\u0000r${System.identityHashCode(resolver)}"
-    val key = "$accountId\u0000${reader.orEmpty()}\u0000$ancestorKey$resolverKey\u0000e${DeviceChatRefresh.epoch()}"
-    model.identityCache[key]?.let { return it }
+    val epoch = DeviceChatRefresh.epoch()
+    val key = "$accountId\u0000${reader.orEmpty()}\u0000$ancestorKey$resolverKey\u0000e$epoch"
+    synchronized(model.identityCache) {
+        if (epoch != DeviceChatRefresh.epoch()) return null
+        if (model.identityEpoch != epoch) {
+            model.identityCache.clear()
+            model.identityDeadline.value = null
+            model.identityEpoch = epoch
+        }
+        model.identityCache[key]?.let { return it }
+    }
+    val rows = snapshot.getJSONObject("rows")
+    val coreRows = JSONObject()
+    for (table in rows.keys()) if (table !in setOf("message", "channel", "space"))
+        coreRows.put(table, rows.get(table))
+    val projection = JSONObject().put("rows", coreRows).put("sets", snapshot.getJSONObject("sets"))
     val created = DeviceIdentity(
-        cfgJson = JSONObject().put("projection", snapshot).put("account", accountId).toString(),
+        cfgJson = JSONObject().put("projection", projection).put("account", accountId).toString(),
         presence = devicePresence(snapshot, accountId),
         reader = reader,
         chats = deviceChats(snapshot, ancestors),
         resolver = resolver,
         publish = { at ->
             synchronized(model.identityCache) {
-                model.identityDeadline.update { current -> minOf(current ?: Long.MAX_VALUE, at) }
+                if (model.identityEpoch == epoch)
+                    model.identityDeadline.update { current -> minOf(current ?: Long.MAX_VALUE, at) }
             }
         },
     )
-    return model.identityCache.putIfAbsent(key, created) ?: created
+    return synchronized(model.identityCache) {
+        if (model.identityEpoch != epoch) null else model.identityCache.putIfAbsent(key, created) ?: created
+    }
 }
 
 internal data class RawChannelInfo(
@@ -459,6 +489,25 @@ internal class DeviceChatGuard(
         if (!mayBeAffected(info)) return true
         val id = identity ?: return false
         return id.resolution(info.id, member, at()).optBoolean("maySpeak", false)
+    }
+
+    /** Resolve the picker once for both compose and react. Stop between native calls on a model change. */
+    suspend fun speakers(channel: ChatChannel, candidates: List<Member>,
+        onPartial: (List<Member>) -> Unit = {}): List<Member> {
+        if (!hasExclusions) return candidates
+        val allowed = ArrayList<Member>()
+        for (batch in candidates.chunked(16)) {
+            val next = withContext(Dispatchers.Default) {
+                if (!visible(channel)) return@withContext null
+                batch.filter {
+                    ensureActive()
+                    maySpeak(channel, it.id)
+                }
+            } ?: return emptyList()
+            allowed.addAll(next)
+            if (next.isNotEmpty()) onPartial(allowed.toList())
+        }
+        return allowed
     }
 
     /** Visibility and every listed actor's right to speak, through this one guard. */

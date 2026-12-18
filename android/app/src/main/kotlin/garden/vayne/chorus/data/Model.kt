@@ -228,13 +228,34 @@ class Model(
     /** The server's custom emoji (D-054), retired ones too: an old message still names them. */
     val customEmoji: List<CustomEmoji> = emptyList(),
     internal val viewerAccountId: String? = null,
-    /** Minimal identity projection snapshot; also lets first-time editor notes resolve core. */
-    internal val identityProjection: JSONObject? = null,
+    /** Only saved exclusions and an open editor need a detached identity snapshot. */
+    identityProjection: JSONObject? = null,
 ) {
     val emojiById: Map<String, CustomEmoji> by lazy { customEmoji.associateBy { it.id } }
     /** Per-model identity answers shared by chat guards; a fresh Model invalidates it. */
     internal val identityCache = java.util.concurrent.ConcurrentHashMap<String, DeviceIdentity>()
     internal val identityDeadline = kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
+    internal var identityEpoch = DeviceChatRefresh.epoch()
+
+    /** Only threads need this index. Keep the same live-parent precedence for every chat reader. */
+    internal val threadParents by lazy {
+        val ids = channels.mapNotNullTo(HashSet()) { it.parentMessageId }
+        buildMap {
+            if (ids.isNotEmpty()) {
+                for (m in searchMessages) if (m.id in ids) put(m.id, m.channelId)
+                for (window in chatMessages.values) for (m in window) if (m.id in ids) put(m.id, m.channelId)
+            }
+        }
+    }
+
+    @Volatile internal var identityProjection: JSONObject? = identityProjection
+        private set
+
+    internal fun forExclusionEditor(p: JSONObject, account: String): Model {
+        require(viewerAccountId == account)
+        if (identityProjection == null) identityProjection = identitySnapshot(p, account)
+        return this
+    }
 
     /** The handle a member of ours is shown with (D-126). */
     fun handle(id: String): String? = memberHandles[id]?.shown
@@ -577,7 +598,8 @@ class Model(
             val highlights = ProfileHighlights.fromProjection(p.optJSONObject("sets"))
             val systemZone = rows(p, "system").firstOrNull { it.first == accountId }?.second?.str("timezone")
             val accountPrefs = AccountPrefs.fromProjection(p, accountId)
-            val identityProjection = identitySnapshot(p, accountId)
+            val identityProjection = if (accountPrefs.chatExclusions.values.any { !it.isNullOrEmpty() })
+                identitySnapshot(p, accountId) else null
             return Model(members, groups, membership, current, since.takeIf { namedFronts == null }, switches, spaces, channels, chatMessages,
                 followCeilings, posts, postReactions, memberLists, savedFeeds, highlights, frontSpans, systemZone,
                 messageCounts, LocalProfileFields.fromProjection(p), LocalRelationships.types(p),

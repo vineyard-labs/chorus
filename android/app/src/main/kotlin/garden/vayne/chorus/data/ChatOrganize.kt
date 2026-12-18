@@ -59,14 +59,12 @@ object ChatOrganize {
         val own = model.knownMemberIds
         val spaces = model.spaces.associateBy { it.id }
         val channels = model.channels.associateBy { it.id }
-        val messageChannel = model.searchMessages.associate { it.id to it.channelId }
-        val loadedChannel = model.chatMessages.values.asSequence().flatten().associate { it.id to it.channelId }
         val guard = deviceChatGuard(model, accountId, viewingAs)
         fun ok(id: String?, depth: Int): Boolean {
             val c = channels[id ?: return false] ?: return false
             if (c.invalidMembership) return false
             if (c.kind == "thread" && depth < 4) {
-                val home = c.parentMessageId?.let { loadedChannel[it] ?: messageChannel[it] }
+                val home = c.parentMessageId?.let { model.threadParents[it] }
                 return home != null && ok(home, depth + 1) && guard.visible(c)
             }
             if (c.kind == "thread") return false
@@ -86,12 +84,10 @@ object ChatOrganize {
     fun openable(model: Model, viewingAs: String?, account: String): (String?) -> Boolean {
         val base = shown(model, viewingAs, account)
         val byChannel = model.channels.associateBy { it.id }
-        val parents = model.searchMessages.associate { it.id to it.channelId }
-        val loadedParents = model.chatMessages.values.asSequence().flatten().associate { it.id to it.channelId }
         fun permitted(id: String?, seen: MutableSet<String>): Boolean {
             val c = byChannel[id] ?: return false
             if (c.invalidMembership || seen.size > 256 || !seen.add(c.id)) return false
-            return if (c.kind == "thread") permitted(loadedParents[c.parentMessageId] ?: parents[c.parentMessageId], seen)
+            return if (c.kind == "thread") permitted(model.threadParents[c.parentMessageId], seen)
                 else ChannelPermissions.canView(model.channelPermissionState, c, account)
         }
         return { id -> base(id) && permitted(id, HashSet()) }
