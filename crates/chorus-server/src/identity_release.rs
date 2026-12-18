@@ -33,6 +33,11 @@ pub(crate) const PURGE_COMPANION: &str = "DELETE FROM identity_companion_stage W
     OR revision IN (SELECT id FROM temp.purge_op)
     OR EXISTS (SELECT 1 FROM json_each(manifest) WHERE value IN (SELECT id FROM temp.purge_op))";
 
+#[cfg(test)]
+pub(crate) fn seed_damaged_revision(c: &Connection) {
+    c.execute("INSERT INTO identity_release_viewer(source_id,audience_id,staged) VALUES('s','v','{}')", []).unwrap();
+}
+
 #[derive(Clone, Copy)]
 pub enum Audience<'a> {
     Viewer(&'a str),

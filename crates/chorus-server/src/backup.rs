@@ -1093,7 +1093,14 @@ impl std::error::Error for ProjectionMismatch {}
 fn compare_rebuild(verify: &Path, database: &Path) -> anyhow::Result<()> {
     let mut rebuilt = db::open(verify)?;
     crate::project::rebuild(&mut rebuilt).context("the snapshot's database could not be rebuilt")?;
-    crate::identity_release::verify(&rebuilt).context("invalid identity release journal")?;
+    let damaged = crate::identity_release::verify(&rebuilt).context("invalid identity release journal")?;
+    if damaged > 0 {
+        let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        anyhow::ensure!(
+            damaged <= crate::identity_release::verify(&source)?,
+            "rebuild copy introduced identity release journal damage"
+        );
+    }
     // read-only but not immutable, so the staged copy's WAL stays visible
     let source_uri = sqlite_uri(database, "mode=ro").context("the staged database has no SQLite name")?;
     rebuilt.execute("ATTACH DATABASE ?1 AS source", [source_uri])?;
@@ -2189,6 +2196,20 @@ mod tests {
     use rusqlite::params;
 
     use super::*;
+
+    #[test]
+    fn rebuild_rejects_new_journal_damage() {
+        let tree = test_tree("journal");
+        let source = tree.0.join("source.db");
+        let copy = tree.0.join("copy.db");
+        for path in [&source, &copy] {
+            db::migrate(&mut db::open(path).unwrap()).unwrap();
+        }
+        crate::identity_release::seed_damaged_revision(&db::open(&copy).unwrap());
+        assert!(compare_rebuild(&copy, &source).unwrap_err().to_string().contains("identity release"));
+        crate::identity_release::seed_damaged_revision(&db::open(&source).unwrap());
+        compare_rebuild(&copy, &source).unwrap();
+    }
 
     fn test_tree(name: &str) -> private_fs::Tree {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
