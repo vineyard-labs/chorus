@@ -347,6 +347,45 @@ fn empty_placement_requires_an_ended_prefix() {
     }
 }
 
+#[test]
+fn restored_without_proof_is_quarantined_until_evidence_returns() {
+    let mut ops = [holds(1, 1), switch_to(2, 2, "pc", &["kit"], 2000), split_kit(3, 3, "phone", 1)];
+    let original = held::fold(ACCT, &ops, &Default::default());
+    let remap = ops[2].clone();
+    let restored = [remap.id.clone()].into_iter().collect();
+    ops[2].seq = Some(8);
+    let unproven = held::restore_evidence(ACCT, &ops, &Default::default(), &restored).unwrap();
+    assert!(unproven.remap_out.contains(remap.entity().unwrap()));
+    assert!(!unproven.evidence.judged.contains_key(&remap.id));
+    assert!(!unproven.never_applied.contains(&remap.id));
+    let proven = held::restore_evidence(ACCT, &ops, &original.evidence, &restored).unwrap();
+    assert_eq!(proven.evidence, original.evidence);
+    assert_eq!(proven.never_applied, original.never_applied);
+    let mut damaged = original.evidence.clone();
+    damaged.items.values_mut().next().unwrap().op_id = ops[1].id.clone();
+    assert!(held::restore_evidence(ACCT, &ops, &damaged, &restored).is_err());
+    assert!(held::restore_evidence("other", &ops, &original.evidence, &restored).is_err());
+}
+
+#[test]
+fn purged_items_do_not_hydrate_or_remove_unrelated_proof() {
+    let mut ops = [
+        holds(1, 1),
+        split_kit(2, 2, "pc", 1),
+        switch_to(3, 3, "pc", &["kit"], 2000),
+        switch_to(4, 4, "pc", &["kit"], 3000),
+    ];
+    let original = held::fold(ACCT, &ops, &Default::default());
+    assert_eq!(original.items.len(), 2);
+    ops[2].payload = json!({"purged":true});
+    let rebuilt = held::restore_evidence(ACCT, &ops, &original.evidence, &Default::default()).unwrap();
+    assert_eq!(rebuilt.items, [original.items[1].clone()]);
+    assert!(!rebuilt.evidence.judged.contains_key(&ops[2].id));
+    assert_eq!(rebuilt.evidence.applied, original.evidence.applied);
+    assert!(rebuilt.never_applied.contains(&ops[3].id));
+    assert_eq!(held::restore_evidence(ACCT, &ops, &rebuilt.evidence, &Default::default()).unwrap(), rebuilt);
+}
+
 fn holds(n: u64, seq: i64) -> Op {
     acked(n, seq, "pc", "pref.set", 1, None, json!({"device": "", "key": "identity.holds_on", "value": true}))
 }

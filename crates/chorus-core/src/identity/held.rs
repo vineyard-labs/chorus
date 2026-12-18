@@ -707,6 +707,90 @@ pub fn fold<'a>(account: &str, ops: impl IntoIterator<Item = &'a Op>, evidence: 
     fold_ops(account, ops.into_iter().collect(), evidence)
 }
 
+/// Rebuild from account-bound evidence. A restore push has a new local sequence number,
+/// which cannot establish a verdict. Keep these writes out of the judgment prefix and
+/// both public folds until a trusted pin is available. Tombstones retain their op ids.
+pub fn restore_evidence(
+    account: &str,
+    ops: &[Op],
+    evidence: &Evidence,
+    restored: &BTreeSet<String>,
+) -> Result<Ledger, &'static str> {
+    let scope = format!("account:{account}");
+    let rows: BTreeMap<_, _> = ops.iter().filter(|o| o.scope == scope).map(|o| (o.id.as_str(), o)).collect();
+    let bound = |id: &str| rows.get(id).copied().ok_or("held evidence outside account log");
+    let mut pins = evidence.clone();
+    let mut removed = BTreeSet::new();
+    for (id, seq) in &pins.judged {
+        let o = bound(id)?;
+        if *seq <= 0 || o.seq.is_none() || !(o.kind.starts_with("front.") || o.kind.starts_with("remap.")) {
+            return Err("invalid held sequence binding");
+        }
+        if crate::op::is_purged(&o.payload) {
+            removed.insert(id.clone());
+        }
+    }
+    match (&pins.t_held_op, pins.t_held) {
+        (None, None) => {}
+        (Some(id), Some(seq)) if seq > 0 => {
+            let o = bound(id)?;
+            if o.kind != "pref.set"
+                || o.payload["key"] != HOLDS_ON
+                || o.payload["value"] != true
+                || o.payload["device"] != ""
+            {
+                return Err("invalid held watermark");
+            }
+        }
+        _ => return Err("incomplete held watermark"),
+    }
+    for id in pins.before.iter().chain(&pins.applied).chain(&pins.ever_won) {
+        if !pins.judged.contains_key(id) {
+            return Err("missing held judgment");
+        }
+    }
+    for (key, pin) in &pins.items {
+        let item = parse_item(key).ok_or("invalid held item")?;
+        let o = bound(&pin.op_id)?;
+        if item.op_id != pin.op_id
+            || pin.kind != o.kind
+            || !pins.judged.contains_key(&pin.op_id)
+            || !pins.judged.contains_key(&pin.decided_by)
+            || pins.before.contains(&pin.op_id)
+            || !matches!((item.part, pin.reason), (Part::Whole, Reason::Late) | (Part::Lineage, Reason::Lineage))
+        {
+            return Err("invalid held item binding");
+        }
+    }
+    pins.items.retain(|_, p| !removed.contains(&p.op_id));
+    for id in removed {
+        pins.judged.remove(&id);
+        pins.before.remove(&id);
+        pins.applied.remove(&id);
+        pins.ever_won.remove(&id);
+    }
+    let unknown = |o: &Op| {
+        restored.contains(&o.id)
+            && !pins.judged.contains_key(&o.id)
+            && pins.t_held_op.as_ref() != Some(&o.id)
+            && !crate::op::is_purged(&o.payload)
+    };
+    let mut ledger = fold(account, ops.iter().filter(|o| !unknown(o)), &pins);
+    for o in rows.values().filter(|o| unknown(o)) {
+        if o.kind.starts_with("front.") || o.kind.starts_with("remap.") {
+            ledger.mask.out.insert(o.id.clone());
+            if o.kind.starts_with("remap.")
+                && let Some(entity) = o.entity()
+            {
+                ledger.remap_out.insert(entity.into());
+            }
+            // An unproven resolution could have applied a different held item.
+            ledger.never_applied.clear();
+        }
+    }
+    Ok(ledger)
+}
+
 // not generic, so the web core carries one copy (NOTES.md, R25)
 fn fold_ops(account: &str, ops: Vec<&Op>, evidence: &Evidence) -> Ledger {
     let scope = format!("account:{account}");
