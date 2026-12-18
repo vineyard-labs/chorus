@@ -347,7 +347,6 @@ struct Front {
 struct Correction<T> {
     hlc: Hlc,
     op_id: String,
-    front: String,
     value: T,
 }
 
@@ -380,8 +379,8 @@ struct State<'a> {
     remaps: Vec<RemapOp>,
     remap_at: BTreeMap<String, usize>,
     reversed: BTreeMap<String, (Hlc, String, bool)>,
-    retracted: BTreeMap<String, Correction<bool>>,
-    amended: BTreeMap<String, Correction<Change>>,
+    retracted: BTreeMap<(String, String), Correction<bool>>,
+    amended: BTreeMap<(String, String), Correction<Change>>,
     regs: BTreeMap<String, Reg>,
     items: BTreeMap<String, HeldItem>,
     by_op: BTreeMap<String, Vec<String>>,
@@ -454,7 +453,7 @@ impl State<'_> {
     }
 
     fn front_participates(&self, f: &Front) -> bool {
-        if self.retracted.get(&f.id).is_some_and(|r| r.front == f.front && r.value) {
+        if self.retracted.get(&(f.front.clone(), f.id.clone())).is_some_and(|r| r.value) {
             return false;
         }
         if !f.replaces.is_empty() {
@@ -492,7 +491,7 @@ impl State<'_> {
     /// A write as the history fold reads it: the member ids it names after its winning amendment
     /// on its own front (Astra r2 H3), and the time it counts at.
     fn read(&self, f: &Front) -> (Vec<String>, i64) {
-        let amend = self.amended.get(&f.id).filter(|a| a.front == f.front).map(|a| &a.value);
+        let amend = self.amended.get(&(f.front.clone(), f.id.clone())).map(|a| &a.value);
         let (change, at) = front_history::amended(&f.change, f.at, amend);
         (members(&change), at)
     }
@@ -848,10 +847,11 @@ fn front_op(st: &mut State, o: &Op) {
     match change {
         Change::Retract { target_op_id } | Change::Unretract { target_op_id } => {
             let value = matches!(change, Change::Retract { .. });
-            let old = st.retracted.get(target_op_id);
+            let key = (e.front_id.clone(), target_op_id.clone());
+            let old = st.retracted.get(&key);
             if old.is_none_or(|r| front_history::supersedes((e.hlc, &e.id), (r.hlc, &r.op_id))) {
-                let c = Correction { hlc: e.hlc, op_id: e.id.clone(), front: e.front_id.clone(), value };
-                st.retracted.insert(target_op_id.clone(), c);
+                let c = Correction { hlc: e.hlc, op_id: e.id.clone(), value };
+                st.retracted.insert(key, c);
             }
             if value {
                 st.consider(&e.id, o.seq);
@@ -860,11 +860,11 @@ fn front_op(st: &mut State, o: &Op) {
             }
         }
         Change::Amend { target_op_id, .. } => {
-            let old = st.amended.get(target_op_id);
+            let key = (e.front_id.clone(), target_op_id.clone());
+            let old = st.amended.get(&key);
             if old.is_none_or(|r| front_history::supersedes((e.hlc, &e.id), (r.hlc, &r.op_id))) {
-                let c =
-                    Correction { hlc: e.hlc, op_id: e.id.clone(), front: e.front_id.clone(), value: change.clone() };
-                st.amended.insert(target_op_id.clone(), c);
+                let c = Correction { hlc: e.hlc, op_id: e.id.clone(), value: change.clone() };
+                st.amended.insert(key, c);
             }
             st.recheck(target_op_id, &e.front_id, &e.id, o.seq);
         }
@@ -915,7 +915,29 @@ fn resolve(st: &mut State, o: &Op) {
     if !wins((o.hlc, &o.id), st.regs.get(item).map(|r| (r.hlc, r.op_id.as_str()))) {
         return;
     }
-    let by = o.payload["by"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+    let by: Vec<String> =
+        o.payload["by"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+    if resolution == Resolution::Replaced && by.is_empty() {
+        // A restored register keeps its original decision even if its target now arrives later.
+        if st.pinned(&o.id) {
+            if !st.ever_won.contains(&o.id) {
+                return;
+            }
+        } else {
+            let Some(held) = st.items.get(item) else { return };
+            let Some(f) = st.fronts.iter().find(|f| f.id == target) else { return };
+            let (members, at) = st.read(f);
+            let prefix = st.lineage(None);
+            if held.detail.is_empty()
+                || !held
+                    .detail
+                    .iter()
+                    .all(|id| members.contains(id) && lineage::resolve(&prefix, id, at, at, Reading::Current).ended)
+            {
+                return;
+            }
+        }
+    }
     st.regs.insert(item.into(), Reg { hlc: o.hlc, op_id: o.id.clone(), resolution, by });
     if o.seq.is_none() {
         st.provisional.insert(o.id.clone());

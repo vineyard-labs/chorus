@@ -309,6 +309,44 @@ fn late_split_over_pre_cutover_switch_not_retroactively_held() {
 
 // ─── round 2 (Astra r2, Hydrogen r2) ─────────────────────────────────────────
 
+#[test]
+fn corrections_are_local_even_before_the_target_arrives() {
+    for late in [false, true] {
+        for amend in [false, true] {
+            let x = switch_to(2, if late { 5 } else { 2 }, "pc", &["kit"], 2000);
+            let correction = |n, here| {
+                let payload = if amend {
+                    json!({"action":"amend","target_op_id":x.id,"entries":[entry(if here {"moss"} else {"kit"})]})
+                } else {
+                    json!({"action":if here {"retract"} else {"unretract"},"target_op_id":x.id})
+                };
+                let mut op = front_control(n, n as i64, payload);
+                if !here {
+                    op.entity_id = Some(uid(99));
+                }
+                op
+            };
+            let ops = [holds(1, 1), x.clone(), correction(3, true), correction(4, false), split_kit(6, 6, "phone", 1)];
+            assert!(held::fold(ACCT, &ops, &Default::default()).items.is_empty(), "late={late}, amend={amend}");
+        }
+    }
+}
+
+#[test]
+fn empty_placement_requires_an_ended_prefix() {
+    for ended in [false, true] {
+        let mut remap = split_kit(2, 2, "pc", 1);
+        if ended {
+            remap.payload["entries"][0] = json!({"id":"e1","from":["kit"],"to":[],"mode":"ended","past":"keep"});
+        }
+        let x = switch_to(3, 3, "pc", &["kit"], 2000);
+        let mut drop = review(4, 4, &format!("held:{}#lineage", x.id), "replaced");
+        drop.payload["by"] = json!([]);
+        let ledger = held::fold(ACCT, &[holds(1, 1), remap, x, drop], &Default::default());
+        assert_eq!(ledger.items[0].resolution.is_some(), ended);
+    }
+}
+
 fn holds(n: u64, seq: i64) -> Op {
     acked(n, seq, "pc", "pref.set", 1, None, json!({"device": "", "key": "identity.holds_on", "value": true}))
 }
