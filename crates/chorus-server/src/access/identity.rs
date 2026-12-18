@@ -1514,11 +1514,28 @@ fn identity_pref(key: Option<&str>) -> bool {
         || matches!(key, "chat.hide_private" | "identity.fronting_layers" | "identity.limit")
 }
 
+/// Whether a stored op (kind and payload) changes identity config or chat lists: the answer a
+/// waiting identity release re-judges on. [`classify`] decides; front ops only move presence.
+pub fn changes_config(kind: &str, payload: &Value) -> bool {
+    let op: Op = match serde_json::from_value(serde_json::json!({
+        "id": "", "kind": kind, "scope": "", "hlc": chorus_core::hlc::Hlc::new(1, 0, 1),
+        "device_at": 0, "payload": payload,
+    })) {
+        Ok(op) => op,
+        // an op that cannot be classified parks the release: re-judging is the safe side
+        Err(_) => return true,
+    };
+    !matches!(classify(&op), Touch::Nothing | Touch::Presence)
+}
+
 /// [`classified`], with a `pref.set` narrowed on its key.
 pub fn classify(o: &Op) -> Touch {
     match classified(&o.kind) {
         Some(Touch::Config) if o.kind == "pref.set" => {
-            if identity_pref(o.payload.get("key").and_then(Value::as_str)) {
+            // the loader reads only the account-wide pref (device `''`)
+            if identity_pref(o.payload.get("key").and_then(Value::as_str))
+                && o.payload.get("device").and_then(Value::as_str).unwrap_or("").is_empty()
+            {
                 Touch::Config
             } else {
                 Touch::Nothing

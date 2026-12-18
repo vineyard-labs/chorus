@@ -5,6 +5,37 @@ area; add new findings to the right section (one or two lines, date + agent if u
 conclusion here and the investigation in the commit. The pre-2026-11-05 notes, with the full
 perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 
+## Identity release journal (R2f2a, 2026-12-18)
+
+- R2f2b should call `identity_release::stage` with the complete eligible `PlanInput` for
+  each source and audience in the transaction that read access. Keep cause and path ids
+  stable. Staging recovers prior schedules privately. Use `released_view` for reads.
+  Missing journal means empty. Seed a new conservative plan on first entitlement or restore.
+- The five-second job advances staged time boundaries across ordinary switches and
+  card renames. Access, relation and policy edits park a due revision with its schedules
+  intact. On the next worker tick R2f2b must drain `needs_restage` for viewers and spaces,
+  re-read access and call `stage` in the same transaction. Successful staging clears
+  the flag. Enqueue the next boundary after release. A switch that changes condition
+  output needs its own fact from the producer, as specified in IDENTITY §10.2.
+  Only the notices returned after commit may invalidate other caches.
+- A withheld fact keeps the complete revision staged. Facts can affect the same
+  front, selector, directory or count partition. The planner gives us complete
+  observables without a per-fact inverse. Dropping one action could still reveal
+  its change through another or remove the previous interpretation. R2f2b must
+  supply a complete eligible replacement when access changes. Preserve the prior
+  aggregate schedules until commit even when the replacement names new causes.
+- Check proofs against the stored JSON before applying schema defaults. A new planner
+  may change the due. Wait for the later of the stored and recomputed dues. A withheld
+  replacement carries its predecessor's due in the proof-covered `withheld_floor`.
+  Quarantine and access parking disable the timer while retaining the due as a floor.
+  To repair a quarantined audience, rebuild its complete plan from trusted source data
+  and current access and call `identity_release::stage` in the same write transaction.
+  It logs replacement, keeps authenticated schedules and the readable due, and clears
+  an invalid old view. Do not clear quarantine or edit the due by hand.
+- Core's `plan_with_schedules` captures per-reader draws inside the planner. A space's
+  combined due alone cannot reproduce them. Use `revision_due` for mixed edits so a
+  new fact cannot outrun a stricter pending reveal.
+
 ## Identity resolver bridge (R2r, 2026-12-18)
 
 - `identityResolve(cfg, moment)` in wasm/UniFFI is one shared `chorus_core::api::identity_resolve`.
