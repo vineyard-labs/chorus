@@ -165,9 +165,7 @@ fn preview_joint_presence_and_absence_scenarios() {
         assert_eq!(p["conditional_or_future"], usize::from(phrase != "Sol is away"), "{p}");
         let lines = p["conditional"].to_string();
         assert!(
-            lines.contains(phrase)
-                && lines.contains(": Ember will see Kai's private chats (1 chat).")
-                && !lines.contains("#quiet"),
+            lines.contains(phrase) && lines.contains(": Ember will see Kai's private chats (1 chat: #quiet)."),
             "{p}"
         );
     }
