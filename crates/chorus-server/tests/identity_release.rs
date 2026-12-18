@@ -117,16 +117,27 @@ fn restriction_with_a_new_fact_waits_for_the_stricter_due() {
 
 #[test]
 fn access_change_requires_restage_but_unrelated_traffic_does_not() {
-    for (scope, kind, visible) in [
-        ("account:source", "relationship.set", false),
-        ("account:v", "follow.end", false),
-        ("account:other", "member.set", true),
-        ("space:chat", "message.send", true),
+    for (scope, kind, payload, visible) in [
+        ("account:source", "relationship.set", "{}", false),
+        ("account:source", "front.change", "{}", true),
+        ("account:source", "front.switch", "{}", true),
+        ("account:source", "front.define", "{}", false),
+        ("account:source", "member.set", r#"{"name":"Ada"}"#, true),
+        ("account:source", "member.set", r#"{"visibility":null}"#, false),
+        ("account:v", "follow.end", "{}", false),
+        ("account:other", "member.set", "{}", true),
+        ("space:chat", "message.send", "{}", true),
     ] {
         let c = memory();
         journal::stage(&c, "source", V, case("time-only")).unwrap();
-        c.execute("INSERT INTO op(id,scope,kind,payload,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,received_at) VALUES('op',?1,?2,'{}','h','a','d',0,0,0,0)",[scope,kind]).unwrap();
-        assert_eq!(!journal::process_due(&c, 32475000).unwrap().is_empty(), visible, "{scope}");
+        c.execute("INSERT INTO op(id,scope,kind,payload,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,received_at) VALUES('op',?1,?2,?3,'h','a','d',0,0,0,0)",[scope,kind,payload]).unwrap();
+        assert_eq!(!journal::process_due(&c, 32475000).unwrap().is_empty(), visible, "{scope} {kind}");
+        if !visible {
+            assert_eq!(journal::needs_restage(&c, false).unwrap(), [("source".into(), "v".into())]);
+            journal::stage(&c, "source", V, case("time-only")).unwrap();
+            assert!(journal::needs_restage(&c, false).unwrap().is_empty());
+            assert_eq!(journal::process_due(&c, 32_475_000).unwrap().len(), 1);
+        }
     }
 }
 

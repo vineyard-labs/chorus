@@ -11,10 +11,23 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   each source and audience in the transaction that read access. Keep cause and path ids
   stable. Use `waiting_plan` privately for rejudgment and `released_view` for reads.
   Missing journal means empty. Seed a new conservative plan on first entitlement or restore.
-- The five-second job advances staged time boundaries without a switch. A relevant op
-  after staging parks the revision with its schedules intact until the access reader
-  restages it. Replan on access changes and enqueue the next boundary after release.
+- The five-second job advances staged time boundaries across ordinary switches and
+  card renames. Access, relation and policy edits park a due revision with its schedules
+  intact. On the next worker tick R2f2b must drain `needs_restage` for viewers and spaces,
+  re-read access and call `stage` in the same transaction. Successful staging clears
+  the flag. Enqueue the next boundary after release. A switch that changes condition
+  output needs its own fact from the producer, as specified in IDENTITY §10.2.
   Only the notices returned after commit may invalidate other caches.
+- A withheld fact keeps the complete revision staged. Facts can affect the same
+  front, selector, directory or count partition. The planner gives us complete
+  observables without a per-fact inverse. Dropping one action could still reveal
+  its change through another or remove the previous interpretation. R2f2b must
+  supply a complete eligible replacement when access changes. Preserve the prior
+  aggregate schedules until commit even when the replacement names new causes.
+- Check proofs against the stored JSON before applying schema defaults. The worker
+  quarantines damaged revisions in place and clears their timer. Backup verification
+  reports a count and preserves the bytes. Recovery requires repairing the row from
+  trusted data before clearing quarantine. Never reset a damaged floor to release now.
 - Core's `plan_with_schedules` captures per-reader draws inside the planner. A space's
   combined due alone cannot reproduce them. Use `revision_due` for mixed edits so a
   new fact cannot outrun a stricter pending reveal.

@@ -89,7 +89,16 @@ impl Candidate {
         }
         let mut st = c.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM op WHERE scope=?1 AND seq>?2
-            AND status='applied' AND kind NOT LIKE 'message.%')",
+            AND status='applied' AND (
+              kind GLOB 'relationship.*' OR kind GLOB 'reltype.*' OR kind GLOB 'remap.*'
+              OR kind GLOB 'group.*' OR kind GLOB 'follow.*' OR kind GLOB 'space.*'
+              OR kind GLOB 'identity.*' OR kind GLOB 'state.*' OR kind GLOB 'pref.*'
+              OR kind GLOB 'policy.*' OR kind GLOB 'time_rules.*' OR kind GLOB 'blend.*'
+              OR kind IN ('account.set','system.set','front.define','front.layer','admin.purge',
+                          'member.create','member.archive','member.unarchive','member.delete','member.restore')
+              OR (kind='member.set' AND EXISTS (SELECT 1 FROM json_each(op.payload)
+                    WHERE key IN ('visibility','field_visibility','notify_policy','is_locked')))
+            ))",
         )?;
         for scope in scopes {
             if st.query_row(params![scope, self.seq], |r| r.get::<_, bool>(0))? {
@@ -213,7 +222,7 @@ pub fn stage(c: &Connection, source: &str, a: Audience, mut input: PlanInput) ->
     c.execute(
         &format!(
             "INSERT INTO {table}(source_id,audience_id,staged,due_at) VALUES(?1,?2,?3,?4)
- ON CONFLICT(source_id,audience_id) DO UPDATE SET staged=excluded.staged,due_at=excluded.due_at"
+ ON CONFLICT(source_id,audience_id) DO UPDATE SET staged=excluded.staged,due_at=excluded.due_at,needs_restage=0"
         ),
         params![source, a.id(), serde_json::to_string(&candidate)?, due],
     )?;
@@ -257,6 +266,16 @@ fn check(source: &str, a: Audience, staged: Option<&str>, due: Option<i64>, rele
     Ok(Checked { candidate, previous, actions })
 }
 
+/// R2f2b drains this durable work list on the worker tick. Re-read access
+/// and call stage in the same transaction. Only a successful stage clears it.
+pub fn needs_restage(c: &Connection, space: bool) -> Result<Vec<(String, String)>> {
+    let table = if space { Audience::Space("") } else { Audience::Viewer("") }.table();
+    let mut st = c.prepare_cached(&format!(
+        "SELECT source_id,audience_id FROM {table} WHERE needs_restage=1 ORDER BY source_id,audience_id"
+    ))?;
+    Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
 /// A single commit covers the snapshot, all front/layer views, selector nulls,
 /// counts and validator. Return invalidations only after commit, never pings.
 pub fn process_due(c: &Connection, now: i64) -> Result<Vec<Notice>> {
@@ -288,7 +307,7 @@ pub fn process_due(c: &Connection, now: i64) -> Result<Vec<Notice>> {
             };
             if !candidate.current(&tx, &source, a)? {
                 tx.execute(
-                    &format!("UPDATE {table} SET due_at=NULL WHERE source_id=?1 AND audience_id=?2"),
+                    &format!("UPDATE {table} SET due_at=NULL,needs_restage=1 WHERE source_id=?1 AND audience_id=?2"),
                     params![source, id],
                 )?;
                 continue;
