@@ -40,6 +40,21 @@ fn backup_rebuild_keeps_waiting_provenance_and_committed_view() {
 const V: Audience = Audience::Viewer("v");
 
 #[test]
+fn replacement_fact_keeps_the_waiting_revision_floor() {
+    let c = memory();
+    for (id, due) in [("F1", 40_000_000), ("F2", 33_000_000)] {
+        let mut input = case("time-only");
+        input.facts[0].id = id.into();
+        input.settle_ms = due - 32_400_000 - 60_000;
+        assert_eq!(chorus_core::identity::release::plan(&input).revision_due(), Some(due));
+        journal::stage(&c, "s", V, input).unwrap();
+    }
+    assert!(journal::process_due(&c, 33_000_000).unwrap().is_empty());
+    assert!(journal::process_due(&c, 39_999_999).unwrap().is_empty());
+    assert_eq!(journal::process_due(&c, 40_000_000).unwrap().len(), 1);
+}
+
+#[test]
 fn restriction_with_a_new_fact_waits_for_the_stricter_due() {
     let c = memory();
     let mut input = case("time-only");

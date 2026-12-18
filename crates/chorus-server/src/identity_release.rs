@@ -146,7 +146,14 @@ fn evaluate(input: &PlanInput, a: Audience) -> Option<(i64, Vec<View>)> {
     {
         return None;
     }
-    let due = plan.revision_due()?;
+    // A complete replacement can include the effects of a waiting cause without
+    // repeating its id. Core retains each aggregate until this revision commits,
+    // even if an access change parks it and clears the timer.
+    let due = input
+        .stored
+        .iter()
+        .filter(|s| s.space.is_none() && s.reader.is_none() && s.path.is_none())
+        .fold(plan.revision_due()?, |due, s| due.max(s.due_at).max(s.floor));
     let mut views = Vec::new();
     for mut action in plan.releases {
         let observable = match a {
