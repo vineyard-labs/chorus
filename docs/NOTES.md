@@ -37,6 +37,12 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   an edited row. Conditional rows of other types stay in that baseline, so a change
   that needs one which holds now reads as current (for example an exclusion spreading
   through another type's inseparable row).
+- A fact two witnessed rows both grant in one witness survives each row's removal, so
+  no row claims it. Per witness, a fact no row claimed is reported under that witness's
+  summary when it disappears with every witnessed row inactive and stays with only the
+  witness's own rows active. A fact another row causes alone is left to that row's own
+  witness. These checks share a second budget of 32 comparisons; a witness that cannot
+  be checked marks its rows `incomplete`.
 
 ## Identity resolver bridge (R2r, 2026-12-18)
 

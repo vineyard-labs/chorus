@@ -158,6 +158,22 @@ fn without(cfg: &Config, gone: impl Fn(&Relation) -> bool) -> Config {
     cfg
 }
 
+fn split(facts: &[Facts; 2], keep: impl Fn(usize, &Fact) -> bool) -> [Facts; 2] {
+    [0, 1].map(|i| facts[i].iter().filter(|f| keep(i, f)).cloned().collect())
+}
+
+// One witness scenario. Several rows can share it when their witnesses coincide.
+struct Shared {
+    presence: crate::front_projection::Current,
+    at: i64,
+    prefix: String,
+    rows: Vec<String>,
+    resolved: [Resolution; 2],
+    // Lost and gained facts, and those some row's own counterfactual claimed.
+    facts: [Facts; 2],
+    claimed: [Facts; 2],
+}
+
 fn changes(pair: &mut [(Config, GraphCache); 2], moment: &Moment<'_>) -> [Facts; 2] {
     let [a, b] = pair.each_mut().map(|(cfg, cache)| {
         let r = resolve_reusing(cfg, moment, "without", cache);
@@ -266,19 +282,23 @@ struct Scenario<'a> {
     copy: &'a Copy<'a>,
     chats: &'a Chats,
     prefix: &'a str,
-    without: Option<&'a [Facts; 2]>,
+    // Rendering a scenario a second time adds lines, not another chat summary.
+    again: bool,
 }
 
 impl Scenario<'_> {
+    // `facts` is None when the graph was reused and only chat answers can differ.
     fn compare(
         &self,
         p: &mut ImpactPreview,
         lines: &mut Lines,
-        old: (&Config, &Counted, &GraphCache),
-        new: (&Config, &Counted, &GraphCache),
+        old: (&Config, &Counted),
+        new: (&Config, &Counted),
+        facts: Option<[&Facts; 2]>,
+        keep: &dyn Fn(bool, &Fact) -> bool,
     ) {
-        let (cfg, x, left) = old;
-        let (after, y, right) = new;
+        let (cfg, x) = old;
+        let (after, y) = new;
         let mut changed_chats = BTreeMap::<(Effect, bool, String, String), Vec<String>>::new();
         let mut exclusions = Vec::new();
         let mut chats = BTreeMap::new();
@@ -319,7 +339,7 @@ impl Scenario<'_> {
                 }
             }
         }
-        if !chats.is_empty() {
+        if !chats.is_empty() && !self.again {
             p.scenarios.push(Situation {
                 at: y.at,
                 here: y.here.iter().map(|e| e.member.clone()).collect(),
@@ -327,19 +347,13 @@ impl Scenario<'_> {
                 chats,
             });
         }
-        if left.reused() && right.reused() && self.prefix.is_empty() {
+        let Some([a, b]) = facts else {
             return;
-        }
-        let a = facts(cfg, x, left);
-        let b = facts(after, y, right);
-        for (gain, from, to) in [(true, &a, &b), (false, &b, &a)] {
+        };
+        for (gain, from, to) in [(true, a, b), (false, b, a)] {
             let will = if gain { "will" } else { "will no longer" };
             let prefix = self.prefix;
-            // Ordinary probes keep independent changes. A witness keeps only
-            // changes that disappear when its own row is forced inactive.
-            let belongs = |f: &Fact| {
-                self.without.is_none_or(|changes| changes[usize::from(gain)].contains(f) == prefix.is_empty())
-            };
+            let belongs = |f: &Fact| keep(gain, f);
             for fact @ (effect, u, v, key) in to.difference(from).filter(|f| belongs(f)) {
                 let a = self.copy.name(u);
                 let b = self.copy.name(v);
@@ -620,13 +634,6 @@ pub fn impact(
     }
     p.banner();
     let mut lines = Lines::default();
-    if !p.incomplete.is_empty() {
-        let n = p.incomplete.len();
-        let suffix = if n == 1 { "" } else { "s" };
-        p.incomplete_warning = Some(format!(
-            "Some conditional changes weren't fully checked ({n} relationship{suffix}). They may change access too."
-        ));
-    }
     // Only rows that receive witnesses leave the baseline: conditional or future
     // rows of the edited type and the old version of an edited row. Conditional
     // rows of other types stay, so changes that depend on them are current.
@@ -635,11 +642,18 @@ pub fn impact(
     };
     let independent = (!witnessed_ids.is_empty())
         .then(|| changes(&mut [cfg, &after].map(|c| (without(c, witnessed), GraphCache::default())), m));
-    Scenario { copy: &copy, chats, prefix: "", without: independent.as_ref() }.compare(
+    let ordinary_keep = |gain: bool, f: &Fact| independent.as_ref().is_none_or(|c| c[usize::from(gain)].contains(f));
+    let both = |l: &Config, x: &Resolution, left: &GraphCache, r: &Config, y: &Resolution, right: &GraphCache| {
+        [facts(l, x.counted.value(), left), facts(r, y.counted.value(), right)]
+    };
+    let ab = both(cfg, &x, &left, &after, &y, &right);
+    Scenario { copy: &copy, chats, prefix: "", again: false }.compare(
         &mut p,
         &mut lines,
-        (cfg, x.counted.value(), &left),
-        (&after, y.counted.value(), &right),
+        (cfg, x.counted.value()),
+        (&after, y.counted.value()),
+        Some([&ab[0], &ab[1]]),
+        &ordinary_keep,
     );
     let mut before = cfg.clone();
     before.time_rules = hypothetical.time_rules.clone();
@@ -660,6 +674,7 @@ pub fn impact(
         )
     });
     let mut inactive = None;
+    let mut shared: Vec<Shared> = Vec::new();
     for (system, at, prefix, id) in ordinary.chain(cases) {
         let presence = crate::front_projection::Current { resolved: system.resolve(), system };
         let moment = Moment { at, presence: &presence, reader: None };
@@ -667,21 +682,110 @@ pub fn impact(
             if prefix.is_empty() { (cfg, &after, "now") } else { (&before, &hypothetical, "example") };
         let x = resolve_reusing(l, &moment, revision, &mut left);
         let y = resolve_reusing(r, &moment, revision, &mut right);
-        let disabled = id.map(|id| {
-            // Consecutive alternatives for one row share its disabled configs.
-            if inactive.as_ref().is_some_and(|(last, _)| *last != id) {
-                inactive = None;
+        let scenario = Scenario { copy: &copy, chats, prefix: &prefix, again: false };
+        let Some(id) = id else {
+            let ab = (!(left.reused() && right.reused())).then(|| both(l, &x, &left, r, &y, &right));
+            let ab = ab.as_ref().map(|[a, b]| [a, b]);
+            scenario.compare(&mut p, &mut lines, (l, x.counted.value()), (r, y.counted.value()), ab, &ordinary_keep);
+            continue;
+        };
+        // Consecutive alternatives for one row share its disabled configs.
+        if inactive.as_ref().is_some_and(|(last, _)| *last != id) {
+            inactive = None;
+        }
+        let (_, pair) =
+            inactive.get_or_insert_with(|| (id, [l, r].map(|c| (without(c, |r| r.id == id), GraphCache::default()))));
+        let disabled = changes(pair, &moment);
+        let [a, b] = both(l, &x, &left, r, &y, &right);
+        // A witness keeps only changes that disappear when its own row is inactive.
+        let own = |gain: bool, f: &Fact| !disabled[usize::from(gain)].contains(f);
+        scenario.compare(&mut p, &mut lines, (l, x.counted.value()), (r, y.counted.value()), Some([&a, &b]), &own);
+        let changed = [a.difference(&b).cloned().collect(), b.difference(&a).cloned().collect()];
+        let claimed = split(&changed, |i, f| !disabled[i].contains(f));
+        match shared.iter_mut().find(|s| s.at == at && s.prefix == prefix && s.presence == presence) {
+            Some(s) => {
+                s.rows.push(id.into());
+                for (mine, more) in s.claimed.iter_mut().zip(claimed) {
+                    mine.extend(more);
+                }
             }
-            let (_, pair) = inactive
-                .get_or_insert_with(|| (id, [l, r].map(|c| (without(c, |r| r.id == id), GraphCache::default()))));
-            changes(pair, &moment)
+            None => shared.push(Shared {
+                presence,
+                at,
+                prefix,
+                rows: vec![id.into()],
+                resolved: [x, y],
+                facts: changed,
+                claimed,
+            }),
+        }
+    }
+    // Rows that grant the same fact in one witness each survive the other's
+    // removal, so no single row claims it. Report such a fact under that
+    // witness when the witnessed rows cause it (it disappears with all of them
+    // inactive) and the witness's own rows suffice (it stays with every other
+    // witnessed row inactive). A fact another row causes alone is left to
+    // that row's own witness. Without budget for the check, the rows are
+    // incomplete.
+    let mut joint = None;
+    // Witnesses with the same rows share their configs and graph caches.
+    let mut alone: Option<(&[String], _)> = None;
+    let mut spent = 0;
+    for s in &shared {
+        let residual = split(&s.facts, |i, f| !s.claimed[i].contains(f));
+        if residual.iter().all(BTreeSet::is_empty) {
+            continue;
+        }
+        let moment = Moment { at: s.at, presence: &s.presence, reader: None };
+        let unchecked = |p: &mut ImpactPreview| {
+            p.incomplete.extend(s.rows.iter().filter(|id| !p.incomplete.contains(id)).cloned().collect::<Vec<_>>());
+        };
+        if spent == MAX_CASES {
+            unchecked(&mut p);
+            continue;
+        }
+        spent += 1;
+        let pair = joint
+            .get_or_insert_with(|| [&before, &hypothetical].map(|c| (without(c, witnessed), GraphCache::default())));
+        let none = changes(pair, &moment);
+        let caused = split(&residual, |i, f| !none[i].contains(f));
+        if caused.iter().all(BTreeSet::is_empty) {
+            continue;
+        }
+        if spent == MAX_CASES {
+            unchecked(&mut p);
+            continue;
+        }
+        spent += 1;
+        if alone.as_ref().is_some_and(|(rows, _)| *rows != s.rows.as_slice()) {
+            alone = None;
+        }
+        let (_, pair) = alone.get_or_insert_with(|| {
+            let others = |r: &Relation| witnessed(r) && !s.rows.contains(&r.id);
+            (s.rows.as_slice(), [&before, &hypothetical].map(|c| (without(c, others), GraphCache::default())))
         });
-        Scenario { copy: &copy, chats, prefix: &prefix, without: disabled.as_ref().or(independent.as_ref()) }.compare(
+        let only = changes(pair, &moment);
+        let report = split(&caused, |i, f| only[i].contains(f));
+        if report.iter().all(BTreeSet::is_empty) {
+            continue;
+        }
+        // The lost and gained sets render exactly as the full before and after sets would.
+        let [x, y] = &s.resolved;
+        Scenario { copy: &copy, chats, prefix: &s.prefix, again: true }.compare(
             &mut p,
             &mut lines,
-            (l, x.counted.value(), &left),
-            (r, y.counted.value(), &right),
+            (&before, x.counted.value()),
+            (&hypothetical, y.counted.value()),
+            Some([&s.facts[0], &s.facts[1]]),
+            &|gain, f| report[usize::from(gain)].contains(f),
         );
+    }
+    if !p.incomplete.is_empty() {
+        let n = p.incomplete.len();
+        let suffix = if n == 1 { "" } else { "s" };
+        p.incomplete_warning = Some(format!(
+            "Some conditional changes weren't fully checked ({n} relationship{suffix}). They may change access too."
+        ));
     }
     let conditional_access = lines.finish(&mut p);
     if p.gains.is_empty() && p.losses.is_empty() && !conditional_access && p.incomplete.is_empty() {

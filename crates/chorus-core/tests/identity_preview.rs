@@ -46,9 +46,13 @@ fn preview_conditional_budget() {
     eprintln!("100 conditional rows, 20 chats: {:?}", start.elapsed());
     let p: Value = serde_json::from_str(&output).unwrap();
     // Sixteen witnesses plus their disabled counterparts exhaust the cap.
-    // The identical sibling supplies the same grant even without the first row.
+    // The identical sibling supplies the same grant even without the first row,
+    // so no row claims it alone and each witness reports it under its own summary.
     assert_eq!(p["scenarios"].as_array().unwrap().len(), 16);
-    assert_eq!(p["conditional"], json!([]));
+    let lines = p["conditional"].as_array().unwrap();
+    assert_eq!(lines.len(), 32, "{p}");
+    assert!(lines.contains(&json!("When m15 is here: a will see b's private chats (20 chats: d0, d1, +18 more).")));
+    assert!(lines.contains(&json!("When m0 is here: b will see a's private chats.")));
     assert_eq!(p["incomplete"].as_array().unwrap().len(), 99);
     assert_eq!(p["impossible_conditions"], json!([]));
     assert_eq!(p["no_access_change"], Value::Null);
