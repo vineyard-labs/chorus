@@ -37,7 +37,10 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
         if path.is_dir() && path.file_name().is_some_and(|n| n == "records" || n == "held") {
             continue;
         }
-        if path.ends_with("dual_groups.json") {
+        if path.ends_with("dual_groups.json")
+            || path.ends_with("release_plan.json")
+            || path.ends_with("one_shown_external.json")
+        {
             continue;
         }
         if path.is_dir() {

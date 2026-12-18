@@ -136,3 +136,53 @@ ops D-262 may erase. They are op-level cases with their own runner
 (`crates/chorus-core/tests/identity_held.rs`, which also replays each case reversed and rebuilt from
 its evidence); the resolver runner skips the directory, as it does `lineage/records/`. The ids and
 clocks are spelled out by a script; the expectations were written by hand from the rules.
+## External `one_shown` and the release planner (`effects/`)
+
+`effects/one_shown_external.json` pins `identity::expand::one_shown_external(r, surface)` (`IDENTITY.md`
+§1.3, §1.6 §3 `others`, §5.2-5.3, §5.4.1, §6.7, D-538; slice R2f1). Each case is a JSON `config`
+(`identity::Config`), `rows` (the released revision's viewer-eligible relation row ids), `at`,
+`front` (the released view per granted front, as `notify::Seen` values; a `someone` entry is
+anonymous presence), `surface` (`{"kind": "reveal","front":.,"candidates":[.]}` or
+`{"kind":"directory","open":[.]}`) and `expect` (the sorted hidden member ids). The released
+snapshot is viewer-scoped: the release builder normalizes an audience the viewer may see to a
+public mode (`{"mode":"server"}`; `all` is accepted too) and keeps hidden ends absent/private;
+every other audience value fails closed, so a raw friends/followers/buckets value is never treated
+as visible. Private relation rows and private remaps are excluded before claims, hidden
+member/group/state ends and hidden condition names are ineligible even under `not`, and a condition
+reads only `front` (with the `Reveal`'s own front reading its planned `candidates`). Anonymous
+`Someone` presence satisfies `present(anyone)` in its layer (including under negation) without a
+fake member id, and never a named member/group test. Reveal candidates are expanded through the
+released lineage (like the resolver's recorded front entries), preserving recorded entry order
+and primary rank across co-heir siblings. Viewer filtering precedes claims: the surviving rows then
+go through the canonical `live_rows` + `exclusivity` eligibility and `display_rules`, so exclusive
+set-aside, unreciprocated reciprocal units, degenerate rows, D-538 co-heir siblings and connected
+Dual components match the account's own resolver.
+
+`effects/release_plan.json` pins `identity::release::plan` (`IDENTITY.md` §10.2, D-197, D-531;
+slice R2f1). Each case is a `release::PlanInput` to `release::PlanOutput` JSON pair: caller-supplied
+acceptance times, switch `occurred_at`, explicit UTC boundary instants and offset schedule
+(`TimeRules`), persisted draws/stored schedules, follow/space paths, fact old/pending/current
+eligibility and full `Observable` revisions (`entries` in order, D-267 `LayeredView`, states,
+stuck, selector manifest, directory visibility, count partition) on follower and space paths, and
+D-531 waiting rows in typed `notify::Seen` / `LayeredView` / status form with per-planned-entry
+provenance (`planned_allowed` / `planned_layers_allowed`, including the layer). A `switch` fact's
+follow path uses the shared `notify::due_at` occurred-time/late-arrival rule, while identity facts
+and the space’s own path use acceptance + settle + delays. Each reader’s follow keeps its
+late-arrival draw when the space takes the latest due. `StoredSchedule` is keyed by
+`(id, space, reader, path)`; persisted draws are selected before dues, and persisted floors/dues
+are lower bounds across paths/spaces/readers and rebuilds. Shared-space withholding is explicit
+(`Withheld.space`); a skipped/ineligible space is never in `space_observables` even beside a
+permitted follow release. It pins last-row deletion/expiry/privatization cleanup, time-only
+boundaries, per-cause/per-front floors, latest-due joining across follow and space paths, persisted
+draws (including mismatched `Fact.draws` vs `StoredSchedule.draws`), stale pending/journal schedule
+floors never shortening a reveal, loss-only pending preservation with typed layer/Someone/status
+narrowing (statuses intersect named narrowed members; an unrelated `Someone` or wrong layer never
+anonymizes another planned entry), empty removal vs drop (`removes_released`), state-only,
+stuck-only, layered-only and same-members order-only releases, and that no due is shorter than
+its applicable schedule. A displayed state stays until its own change is due while the
+member remains named. A condition can only use layers shown on the front it tests.
+
+Both files are op/planner-level cases with their own runner
+(`crates/chorus-core/tests/identity_release.rs`); the resolver runner
+(`crates/chorus-core/src/identity/conformance.rs`) skips them, as it does `lineage/records/` and
+`held/`.

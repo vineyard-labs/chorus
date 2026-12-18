@@ -493,6 +493,85 @@ pub fn view_layers(front: &[crate::front_system::Presence], a: &Audience) -> Vec
     out
 }
 
+/// The shared D-531 one-entry predicate. `planned` is the exact waiting entry and `allowed` is
+/// the per-entry verdict for it (or `None` when the recheck drops it). Layer equality is part of
+/// the rule; a named subject keeps its planned order/primary flag, or becomes `Someone` in its
+/// own layer when the verdict is anonymous; a planned `Someone` never gets a name back. Both
+/// [`narrow`] and the pure release planner use this one predicate, so one unrelated `Someone`
+/// can never anonymize a different planned entry.
+pub fn narrow_entry(planned: &Seen, allowed: Option<&Seen>) -> Option<Seen> {
+    let allowed = allowed?;
+    match (planned, allowed) {
+        (
+            Seen::Subject { subject_type, subject_id, level, .. },
+            Seen::Subject { subject_type: at, subject_id: aid, level: al, .. },
+        ) if subject_type == at && subject_id == aid && level == al => Some(planned.clone()),
+        (Seen::Subject { subject_type, level, .. }, Seen::Someone { level: al })
+            if *subject_type == SubjectType::Member && level == al =>
+        {
+            Some(Seen::Someone { level: level.clone() })
+        }
+        (Seen::Someone { level }, Seen::Someone { level: al }) if level == al => Some(planned.clone()),
+        _ => None,
+    }
+}
+
+/// The layered (D-267) form of [`narrow_entry`]: same layer/identity guard, planned primary and
+/// stuck flags preserved, a named member subject may become `Someone`, and `Someone` never
+/// gets a name back.
+pub fn narrow_layered_entry(planned: &SeenEntry, allowed: Option<&SeenEntry>) -> Option<SeenEntry> {
+    let allowed = allowed?;
+    match (planned, allowed) {
+        (
+            SeenEntry::Subject { subject_type, subject_id, .. },
+            SeenEntry::Subject { subject_type: at, subject_id: aid, .. },
+        ) if subject_type == at && subject_id == aid => Some(planned.clone()),
+        (SeenEntry::Subject { subject_type, .. }, SeenEntry::Someone) if *subject_type == SubjectType::Member => {
+            Some(SeenEntry::Someone)
+        }
+        (SeenEntry::Someone, SeenEntry::Someone) => Some(planned.clone()),
+        _ => None,
+    }
+}
+
+/// NOTIFICATIONS §5 rule 10. Only named members carry state, never Someone.
+pub fn states_in(
+    all: &BTreeMap<String, crate::member_state::Shared>,
+    view: &[Seen],
+) -> BTreeMap<String, crate::member_state::Shared> {
+    view.iter()
+        .filter_map(|s| match s {
+            Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => {
+                all.get(subject_id).map(|state| (subject_id.clone(), state.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// D-531. A state already shown stays until its own change is due. A new state
+/// must still be allowed unchanged, except that deleted tags can fall away.
+pub fn narrow_states(
+    planned: &BTreeMap<String, crate::member_state::Shared>,
+    allowed: &BTreeMap<String, crate::member_state::Shared>,
+    before: &BTreeMap<String, crate::member_state::Shared>,
+    view: &[Seen],
+) -> BTreeMap<String, crate::member_state::Shared> {
+    let mut states = states_in(planned, view);
+    states.retain(|member, state| {
+        if before.get(member) == Some(state) {
+            return true;
+        }
+        let Some(now) = allowed.get(member) else { return false };
+        if now.note != state.note || !now.tags.iter().all(|tag| state.tags.contains(tag)) {
+            return false;
+        }
+        state.tags.clone_from(&now.tags);
+        true
+    });
+    states
+}
+
 /// D-531: a waiting view as the rules are now. It only takes away: an entry goes, or a name
 /// becomes "someone"; nobody comes in and no name comes back.
 pub fn narrow<'a>(planned: impl IntoIterator<Item = &'a Seen>, a: &Audience) -> Vec<Seen> {
@@ -507,10 +586,15 @@ pub fn narrow<'a>(planned: impl IntoIterator<Item = &'a Seen>, a: &Audience) -> 
             Seen::Subject { .. } => true,
             Seen::Someone { .. } => false,
         };
-        if named {
-            out.push(e.clone());
+        let allowed = if named {
+            Some(e.clone())
         } else if c.hidden_subjects == HiddenSubjects::Someone {
-            out.push(Seen::Someone { level: e.level().into() });
+            Some(Seen::Someone { level: e.level().into() })
+        } else {
+            None
+        };
+        if let Some(entry) = narrow_entry(e, allowed.as_ref()) {
+            out.push(entry);
         }
     }
     crate::sort::ord(&mut out);
@@ -720,15 +804,44 @@ pub struct ScheduleIn<'a> {
 pub const DEFAULT_SETTLE_MS: i64 = 15_000;
 const LATE_SPREAD_MS: u64 = 120_000;
 
+/// The pieces of one reveal's delay: base range, extra-delay range (only for `notify:
+/// extra_delay`) and the largest member extra range. Shared by [`due_at`] and the pure release
+/// planner so both draw from the same persisted draws in the same way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DelayParts {
+    pub delay: i64,
+    pub extra: i64,
+    pub member_extra: i64,
+}
+
+impl DelayParts {
+    pub fn total(self) -> i64 {
+        self.delay + self.extra + self.member_extra
+    }
+}
+
+/// Compute the delay pieces for one reveal. `allow_now` is the ceiling's (or path's) permission
+/// for `notify: now`; it only applies when `notify == Notify::Now`. Existing `due_at` semantics
+/// are preserved exactly.
+pub fn delay_parts(
+    notify: Notify,
+    allow_now: bool,
+    delay: DelayRange,
+    extra_delay: DelayRange,
+    member_extra: &[DelayRange],
+    draws: Draws,
+) -> DelayParts {
+    let delay_ms = if notify == Notify::Now && allow_now { 0 } else { delay.draw_ms(draws.delay) };
+    let extra_ms = if notify == Notify::ExtraDelay { extra_delay.draw_ms(draws.extra) } else { 0 };
+    let member_ms =
+        member_extra.iter().max_by_key(|r| (r.max_s, r.min_s)).map_or(0, |m| m.draw_ms(draws.extra.rotate_left(17)));
+    DelayParts { delay: delay_ms, extra: extra_ms, member_extra: member_ms }
+}
+
 /// `due_at`: when this switch is revealed to (and, if wanted, notifies) the follower.
 pub fn due_at(c: &Ceiling, s: &ScheduleIn) -> i64 {
-    let mut delay = if s.notify == Notify::Now && c.allow_now { 0 } else { c.delay.draw_ms(s.draws.delay) };
-    if s.notify == Notify::ExtraDelay {
-        delay += c.extra_delay.draw_ms(s.draws.extra);
-    }
-    if let Some(m) = s.member_extra.iter().max_by_key(|r| (r.max_s, r.min_s)) {
-        delay += m.draw_ms(s.draws.extra.rotate_left(17));
-    }
+    let parts = delay_parts(s.notify, c.allow_now, c.delay, c.extra_delay, s.member_extra, s.draws);
+    let delay = parts.total();
     let due = s.occurred_at + s.settle_ms + delay;
     let earliest = s.accepted_at + s.settle_ms;
     if due < s.accepted_at {

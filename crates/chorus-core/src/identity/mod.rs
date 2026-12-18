@@ -24,10 +24,11 @@ pub mod condition;
 pub mod expand;
 pub mod held;
 mod relations;
-pub use expand::GraphCache;
+pub use expand::{GraphCache, Released, Surface};
 pub use relations::*;
 pub mod lineage;
 pub mod presence;
+pub mod release;
 pub mod remap;
 
 /// §1.2: `pref identity.limit`, 1..=32 (owner, R01/R02/R05). It bounds layer following only

@@ -2090,6 +2090,376 @@ fn roles(row: &Row<'_>, expanded: &[(EndRole, Vec<String>)]) -> (Vec<String>, Ve
     (froms, tos, peers)
 }
 
+// ─── §1.6 §3 `others`: one viewer's released revision ────────────────────────
+
+use crate::notify::Seen;
+
+/// One viewer's last released identity revision (§10.2), as stage 3 reads it for `others`.
+#[derive(Clone, Copy)]
+pub struct Released<'a> {
+    /// The released structural snapshot for this viewer, not live config. Audience values in
+    /// this snapshot are viewer-scoped: the release builder normalizes an audience the viewer
+    /// may see to a public mode (`{"mode":"server"}`; `all` is accepted too), and keeps hidden
+    /// ends absent/private. Any other value fails closed here, so a raw unnormalized audience
+    /// can never leak.
+    pub cfg: &'a Config,
+    /// Relation row ids eligible for this viewer (§1.6); the caller excludes private rows and
+    /// private remaps before claims. This pass reads no other row of `cfg.relations`.
+    pub rows: &'a BTreeSet<String>,
+    /// Released view per front granted to this viewer, for row conditions (§1.6, lines 461-479).
+    pub front: &'a BTreeMap<String, Vec<Seen>>,
+    /// The revision's query time.
+    pub at: i64,
+}
+
+/// What external `one_shown` is computed for (§1.6).
+#[derive(Clone, Copy)]
+pub enum Surface<'a> {
+    /// The front being revealed and its planned view, after the ceiling.
+    Reveal { front: &'a str, candidates: &'a [Seen] },
+    /// A directory or profile: the members otherwise open to the viewer.
+    Directory { open: &'a [String] },
+}
+
+/// Whether a viewer-scoped audience value in a released snapshot reaches other accounts. Only
+/// public modes are visible; private, absent, malformed and raw follow/bucket modes fail closed.
+pub(crate) fn external_visible(v: &serde_json::Value) -> bool {
+    matches!(v.get("mode").and_then(serde_json::Value::as_str), Some("server") | Some("all"))
+}
+
+fn member_visible(cfg: &Config, id: &str) -> bool {
+    // A composite's effective audience (§6.4) is I5's `blend::visible`; until `Dated` carries
+    // parts, its own released audience is the only operand available and fails closed.
+    cfg.members.get(id).is_some_and(|m| m.active() && external_visible(&m.visibility))
+}
+
+fn group_expand_visible(cfg: &Config, group_id: &str, at: i64) -> Option<Vec<String>> {
+    let group = cfg.groups.get(group_id).filter(|g| !g.deleted)?;
+    if !external_visible(&group.visibility) {
+        return None;
+    }
+    let mut ids = Vec::new();
+    if cfg.lineage.remaps.is_empty() {
+        for member in &group.members {
+            match cfg.members.get(member) {
+                Some(m) if m.active() => {
+                    if !member_visible(cfg, member) {
+                        return None;
+                    }
+                    ids.push(member.to_string());
+                }
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    } else {
+        for member in &group.members {
+            let resolved = lineage::resolve(&cfg.lineage, member, 0, at, Reading::Current).ids;
+            for heir in resolved {
+                match cfg.members.get(&heir) {
+                    Some(m) if m.active() => {
+                        if !member_visible(cfg, &heir) {
+                            return None;
+                        }
+                        ids.push(heir);
+                    }
+                    Some(_) => {}
+                    None => return None,
+                }
+            }
+        }
+    }
+    sort::ord(&mut ids);
+    ids.dedup();
+    Some(ids)
+}
+
+/// Whether every member/group/state/front/layer a condition names is visible to this viewer.
+/// A hidden name makes the row ineligible even under `not` (§1.6); an unknown name fails closed.
+/// The condition walk itself is shared through `condition::visit_present`.
+fn condition_names_visible(
+    cfg: &Config,
+    at: i64,
+    expr: &serde_json::Value,
+    fronts: &BTreeMap<String, ShownEntries>,
+) -> bool {
+    let mut visible = true;
+    super::condition::visit_present(expr, &mut |r| {
+        if !visible {
+            return;
+        }
+        if r.unknown_who || r.bad_layers {
+            visible = false;
+            return;
+        }
+        if let Some(member) = r.who_member
+            && !member_visible(cfg, member)
+        {
+            visible = false;
+            return;
+        }
+        if let Some(group) = r.who_group
+            && group_expand_visible(cfg, group, at).is_none()
+        {
+            visible = false;
+            return;
+        }
+        let front = r.front.unwrap_or(cfg.account_id.as_str());
+        let Some(entries) = fronts.get(front) else {
+            visible = false;
+            return;
+        };
+        visible = r.layers.into_iter().all(|layer| {
+            entries.named.iter().any(|p| p.layer_id == layer) || entries.anonymous.iter().any(|id| id == layer)
+        });
+    });
+    visible
+}
+
+struct ShownEntries {
+    named: Vec<Presence>,
+    anonymous: Vec<String>,
+}
+
+/// Named subjects in the shown view plus the layers where an anonymous `Someone` is present
+/// (without inventing a fake member id; only `present(anyone)` reads the anonymous layers).
+fn seen_presence(seen: &[Seen]) -> ShownEntries {
+    let mut out = ShownEntries { named: Vec::new(), anonymous: Vec::new() };
+    for s in seen {
+        match s {
+            Seen::Subject { subject_type, subject_id, level, is_primary } => out.named.push(Presence {
+                subject_type: *subject_type,
+                subject_id: subject_id.to_string(),
+                layer_id: level.to_string(),
+                is_primary: *is_primary,
+            }),
+            Seen::Someone { level } => {
+                if !out.anonymous.contains(level) {
+                    out.anonymous.push(level.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A row's ends as this viewer may see them (§1.6): a member end by its visibility (through the
+/// viewer-scoped lineage), a group end only with the group and every expanded member visible, a
+/// state end never. Hidden/unknown ends exclude the row before priority or exclusivity claims.
+fn viewer_ends_visible(cfg: &Config, rel: &Relation, at: i64) -> bool {
+    for end in &rel.ends {
+        match end.kind {
+            EndKind::Member => {
+                let ids = if cfg.lineage.remaps.is_empty() {
+                    vec![end.id.clone()]
+                } else {
+                    lineage::resolve(&cfg.lineage, &end.id, 0, at, Reading::Current).ids
+                };
+                if ids.is_empty() || !ids.iter().all(|id| member_visible(cfg, id)) {
+                    return false;
+                }
+            }
+            EndKind::Group => {
+                if group_expand_visible(cfg, &end.id, at).is_none() {
+                    return false;
+                }
+            }
+            EndKind::State => return false,
+        }
+    }
+    true
+}
+
+/// Build the viewer-scoped structural snapshot: only `r.rows` rows whose ends are all visible,
+/// with private/reversed remaps removed and pref-only legacy links cleared so no row outside
+/// `r.rows` can enter canonical eligibility. The canonical `live_rows`/`exclusivity` and
+/// `display_rules` then do the rest, including reciprocal units, greedy exclusivity and Dual
+/// component folding.
+fn viewer_config(base: &Config, rows: &BTreeSet<String>, at: i64) -> Config {
+    let remaps: Vec<lineage::Remap> = base
+        .lineage
+        .remaps
+        .iter()
+        .filter(|rm| !rm.reversed && rm.visibility.as_ref().is_some_and(external_visible))
+        .cloned()
+        .collect();
+    let mut cfg = base.clone();
+    cfg.lineage = lineage::Lineage { remaps };
+    cfg.prefs.member_subsystem.clear();
+    cfg.relations.clear();
+    for id in rows.iter() {
+        // `Config.relations` is sorted by id (§1.2); only ids in `r.rows` are looked up.
+        let Ok(pos) = base.relations.binary_search_by(|rel| rel.id.as_str().cmp(id.as_str())) else {
+            continue;
+        };
+        let rel = &base.relations[pos];
+        if viewer_ends_visible(&cfg, rel, at) {
+            cfg.relations.push(rel.clone());
+        }
+    }
+    cfg
+}
+
+/// §1.6 `others`: one viewer's suppressed set for one surface, computed only from that viewer's
+/// released structural snapshot and released views. Pure: no live config, live presence, clock,
+/// randomness or database. Viewer filtering precedes claims; then the canonical resolver's
+/// `live_rows` + `exclusivity` eligibility and `display_rules` (including connected Dual
+/// components and D-538 co-heir siblings) answer all one_shown pairs.
+pub fn one_shown_external(r: &Released<'_>, surface: Surface<'_>) -> BTreeSet<String> {
+    use super::{OneShown, ShowScope};
+    let cfg = viewer_config(r.cfg, r.rows, r.at);
+
+    let mut candidate_set: BTreeSet<String> = BTreeSet::new();
+    let mut reveal_rank: BTreeMap<String, (u8, usize)> = BTreeMap::new();
+    match surface {
+        Surface::Reveal { candidates, .. } => {
+            for (entry_index, s) in candidates.iter().enumerate() {
+                let Seen::Subject { subject_type, subject_id, is_primary, .. } = s else { continue };
+                if *subject_type != SubjectType::Member {
+                    continue;
+                }
+                // Canonical released-lineage reading of each recorded front entry (same as
+                // `display_apply::present`): expand to active visible heirs, preserving the
+                // recorded entry's order and primary rank across all of its heirs.
+                let heirs = if cfg.lineage.remaps.is_empty() {
+                    vec![subject_id.clone()]
+                } else {
+                    lineage::resolve(&cfg.lineage, subject_id, 0, r.at, Reading::Current).ids
+                };
+                let mut seen_heirs: BTreeSet<String> = BTreeSet::new();
+                for heir in heirs {
+                    if !seen_heirs.insert(heir.clone()) || !member_visible(&cfg, &heir) {
+                        continue;
+                    }
+                    candidate_set.insert(heir.clone());
+                    let rank = (if *is_primary { 0u8 } else { 1u8 }, entry_index);
+                    reveal_rank
+                        .entry(heir)
+                        .and_modify(|current: &mut (u8, usize)| {
+                            if rank < *current {
+                                *current = rank;
+                            }
+                        })
+                        .or_insert(rank);
+                }
+            }
+        }
+        Surface::Directory { open } => {
+            for id in open {
+                if member_visible(&cfg, id) {
+                    candidate_set.insert(id.clone());
+                }
+            }
+        }
+    }
+    if candidate_set.len() < 2 {
+        return BTreeSet::new();
+    }
+
+    // Conditions read only the released views (and the Reveal's own front reads its planned
+    // candidates), never recorded or live presence. Hidden condition names are ineligible too;
+    // the condition reference walk and evaluation both live in `condition`, including anonymous
+    // presence for `present(anyone)` without a fake member id.
+    let mut front_entries: BTreeMap<String, ShownEntries> = BTreeMap::new();
+    for (front, seen) in r.front.iter() {
+        front_entries.insert(front.clone(), seen_presence(seen));
+    }
+    if let Surface::Reveal { front, candidates } = surface {
+        front_entries.insert(front.to_string(), seen_presence(candidates));
+    }
+    let shown: Vec<(&str, super::condition::ShownFront)> = front_entries
+        .iter()
+        .map(|(id, entries)| {
+            (
+                id.as_str(),
+                super::condition::ShownFront {
+                    named: entries.named.as_slice(),
+                    anonymous_layers: entries.anonymous.as_slice(),
+                },
+            )
+        })
+        .collect();
+    let conditions = super::condition::external_eligibility_shown(&cfg, shown.as_slice(), r.at, |expr| {
+        condition_names_visible(&cfg, r.at, expr, &front_entries)
+    });
+
+    // Canonical eligibility: live rows, reciprocal units and greedy exclusivity, after viewer
+    // filtering and before display/claims. Then canonical display rules, including Dual folding.
+    let (rows, _aside) = eligible::<false>(&cfg, r.at, &conditions);
+    let rules = display_rules(&cfg, r.at, &rows);
+
+    // Step 4's order: priority descending, type id ascending, row id ascending. `display_rules`
+    // already returns effective rules in that order (a Dual component carries its leader's
+    // effect, merged members and siblings). Null rows were skipped by `display_rules`.
+    let mut decided: BTreeMap<(String, String), (bool, usize)> = BTreeMap::new();
+    for (ri, rule) in rules.iter().enumerate() {
+        let on = matches!(&rule.effect, OneShown::In(scopes) if scopes.contains(&ShowScope::Others));
+        let members: Vec<&String> =
+            rule.group.members.iter().filter(|member| candidate_set.contains(*member)).collect();
+        if members.len() < 2 {
+            continue;
+        }
+        for (i, &x) in members.iter().enumerate() {
+            for &y in &members[i + 1..] {
+                // D-538: ids from one expanded member end (split/shared remap co-heirs) never
+                // suppress each other, on every one_shown type; distinct members of a group end
+                // compete normally.
+                if rule.siblings.iter().any(|end| end.contains(x) && end.contains(y)) {
+                    continue;
+                }
+                let key = if x < y { (x.to_string(), y.to_string()) } else { (y.to_string(), x.to_string()) };
+                decided.entry(key).or_insert((on, ri));
+            }
+        }
+    }
+
+    struct Visit {
+        rule_order: usize,
+        keep_rank: (u8, usize),
+        keep: String,
+        loser: String,
+        key: (String, String),
+    }
+    let mut visits: Vec<Visit> = Vec::new();
+    for ((x, y), (on, ri)) in decided {
+        if !on {
+            continue;
+        }
+        let rule = &rules[ri];
+        let (keep, loser, keep_rank) = match surface {
+            Surface::Reveal { .. } => {
+                let rx = reveal_rank.get(&x).copied().unwrap_or((2, usize::MAX));
+                let ry = reveal_rank.get(&y).copied().unwrap_or((2, usize::MAX));
+                if rx <= ry { (x.clone(), y.clone(), rx) } else { (y.clone(), x.clone(), ry) }
+            }
+            Surface::Directory { .. } => {
+                // Pick is the component's expanded end order alone (the lead half).
+                let pos = |m: &String| rule.group.members.iter().position(|g| g == m).unwrap_or(usize::MAX);
+                let rx = pos(&x);
+                let ry = pos(&y);
+                if rx <= ry { (x.clone(), y.clone(), (0, rx)) } else { (y.clone(), x.clone(), (0, ry)) }
+            }
+        };
+        visits.push(Visit { rule_order: ri, keep_rank, keep, loser, key: (x.clone(), y.clone()) });
+    }
+
+    // Winning on-pairs in rule order, then best-ranked pick, then canonical member-id pair.
+    visits.sort_by(|a, b| {
+        a.rule_order.cmp(&b.rule_order).then_with(|| a.keep_rank.cmp(&b.keep_rank)).then_with(|| a.key.cmp(&b.key))
+    });
+    let mut hidden: BTreeSet<String> = BTreeSet::new();
+    for visit in visits {
+        if candidate_set.contains(&visit.keep)
+            && candidate_set.contains(&visit.loser)
+            && !hidden.contains(&visit.keep)
+            && !hidden.contains(&visit.loser)
+        {
+            hidden.insert(visit.loser);
+        }
+    }
+    hidden
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

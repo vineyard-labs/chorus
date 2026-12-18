@@ -58,6 +58,19 @@ fn scan(path: &str, src: &str) -> Vec<String> {
     let code: String = parsed.code.iter().filter(|c| !c.is_whitespace()).collect();
     let allowed = allowed_reader(path);
     let mut out = Vec::new();
+    // D-531: a second copy of the waiting-state or delay calculation can make
+    // the server show a change before the planner releases it.
+    if path != "crates/chorus-core/src/notify.rs"
+        && (code.contains("fnnarrow_states(")
+            || code.contains("fnstates_in(")
+            || code.contains("fndelay_parts(")
+            || (code.contains(".tags.iter().all(") && code.contains(".tags.contains(")))
+    {
+        out.push(format!("waiting state or delay rule outside notify.rs: {path}"));
+    }
+    if path != "crates/chorus-core/src/identity/expand.rs" && code.contains("fnone_shown_external(") {
+        out.push(format!("external suppression outside expand.rs: {path}"));
+    }
     let direct =
         code.match_indices(".condition").any(|(i, _)| code[i + 10..].chars().next().is_none_or(|c| !is_ident(c)));
     if !allowed
@@ -245,5 +258,24 @@ fn guard_catches_planted_condition_and_timezone_bypasses() {
         "crates/chorus-core/src/identity/nested/condition.rs",
     ] {
         assert!(!scan(nested, "row.condition;").is_empty(), "nested lookalike {nested} must be scanned");
+    }
+}
+
+#[test]
+fn release_callers_share_the_notification_rules() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for caller in ["crates/chorus-core/src/identity/release.rs", "crates/chorus-server/src/notifier.rs"] {
+        let src = std::fs::read_to_string(root.join(caller)).unwrap();
+        let parsed = lex(&src);
+        let code: String = parsed.code.iter().filter(|c| !c.is_whitespace()).collect();
+        assert!(code.contains("notify::narrow_states("), "{caller} must use the shared state recheck");
+        for planted in [
+            "fn states_in() {}",
+            "fn delay_parts() {}",
+            "fn one_shown_external() {}",
+            "let same = now.tags.iter().all(|tag| old.tags.contains(tag));",
+        ] {
+            assert!(!scan(caller, planted).is_empty(), "{caller}: missed {planted}");
+        }
     }
 }

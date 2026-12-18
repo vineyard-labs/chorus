@@ -28,7 +28,12 @@ class IdentityConformanceTest {
     private fun fixtureFiles(dir: File = root): List<File> = dir.walkTopDown()
         .onEnter { it.name != "held" && it.name != "records" }
         .onFail { _, error -> throw error }
-        .filter { it.isFile && it.extension == "json" && it.name != "dual_groups.json" }
+        .filter {
+                    it.isFile && it.extension == "json" &&
+                        it.name != "dual_groups.json" &&
+                        it.name != "release_plan.json" &&
+                        it.name != "one_shown_external.json"
+                }
         .sortedBy { it.relativeTo(dir).invariantSeparatorsPath }
         .toList()
 

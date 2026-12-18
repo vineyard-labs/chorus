@@ -495,18 +495,6 @@ fn custom_state_name(conn: &Connection, account: &str, id: &str) -> anyhow::Resu
         .filter(|n| !n.trim().is_empty()))
 }
 
-/// The states of the members shown in `view`.
-fn states_in(all: &States, view: &[Seen]) -> States {
-    view.iter()
-        .filter_map(|s| match s {
-            Seen::Subject { subject_type: SubjectType::Member, subject_id, .. } => {
-                all.get(subject_id).map(|st| (subject_id.clone(), st.clone()))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 fn draws() -> Draws {
     Draws { delay: rand::random(), extra: rand::random(), late: rand::random(), jitter: rand::random() }
 }
@@ -595,17 +583,8 @@ impl Sharing {
     /// A state the follower already sees (`shown`) says nothing new: it goes when its own change
     /// is due, not sooner.
     fn seen_now(&self, q: &Queued, a: &Audience, live: &States, shown: &States) -> (Vec<Seen>, States) {
-        let mut states = q.states.clone();
-        states.retain(|member, s| {
-            if shown.get(member) == Some(s) {
-                return true;
-            }
-            // the same one still, less a tag that was deleted; a new one waits for its own delay
-            let same = |now: &&Shared| now.note == s.note && now.tags.iter().all(|t| s.tags.contains(t));
-            live.get(member).filter(same).map(|now| s.tags.clone_from(&now.tags)).is_some()
-        });
         let view = self.narrow(&q.front_id, &q.view, a);
-        let states = states_in(&states, &view);
+        let states = notify::narrow_states(&q.states, live, shown, &view);
         (view, states)
     }
 }
@@ -1125,7 +1104,7 @@ fn queue_for_front(
     // and return the follower is never shown). Someone's state going with them is no difference.
     match queued.last_mut() {
         None => {
-            let states = states_in(&ctx.states, &shown.view);
+            let states = notify::states_in(&ctx.states, &shown.view);
             if states != shown.states {
                 let q = plan(shown.view.clone(), &quiet);
                 queued.push(row(Queued { states, states_at: Some(now), state_only: true, ..q }));
@@ -1133,13 +1112,13 @@ fn queue_for_front(
         }
         Some(last) => {
             let seen = s.narrow(&ctx.id, &last.q.view, audience);
-            held = states_in(&held, &seen);
-            let changed = states_in(&ctx.states, &seen) != held;
+            held = notify::states_in(&held, &seen);
+            let changed = notify::states_in(&ctx.states, &seen) != held;
             if changed {
                 last.q.states_at = Some(now);
             }
             if changed || last.stored.is_none() {
-                last.q.states = states_in(&ctx.states, &last.q.view);
+                last.q.states = notify::states_in(&ctx.states, &last.q.view);
             }
         }
     }

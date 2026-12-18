@@ -1,0 +1,6648 @@
+{
+  "description": "R2f1 v3 hand-derived pure release planner cases (IDENTITY §10.2, §15.23-33, D-197, D-531, D-538; NOTIFICATIONS §2-3, §5 rules 10-11): last-row deletion/expiry/privatization cleanup, explicit UTC time-only boundaries, per-cause/per-front floors and persisted draws, latest-due feedback across follow/space paths, D-531 loss-only typed pending rows with per-planned-entry provenance and status/Someone intersection, state/stuck/layered/order observables, switch occurred/late due vs identity/space acceptance floors, explicit per-space withholding, and max persisted fact/path/space/reader dues/floors/draws across rebuilds.",
+  "cases": [
+    {
+      "name": "last-row deletion schedules cleanup",
+      "why": "§10.2 last-row cleanup: deleting the last shared row when old eligibility had r1 and current is empty still schedules cleanup at acceptance + settle + drawn ceiling delay (1000 + 15000 + 90000), never skipped because current is empty.",
+      "input": {
+        "paths": [
+          {
+            "id": "body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 120
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": true
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-del",
+            "cause": "cleanup",
+            "front": null,
+            "accepted_at": 1000,
+            "notify": "default",
+            "cleanup_reason": "last_row_deleted",
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "eligibility": {
+              "old": [
+                "r1"
+              ],
+              "pending": [],
+              "current": []
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-del",
+            "cause": "cleanup",
+            "cleanup_reason": "last_row_deleted",
+            "front": null,
+            "accepted_floor": 1000,
+            "due_at": 106000,
+            "floor": 106000,
+            "cleanup": true,
+            "eligible": [],
+            "observable": {
+              "entries": [],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 106000,
+                "delay_ms": 90000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "last-row expiry cleanup uses explicit UTC boundary",
+      "why": "§10.2: a future until_at boundary is an explicit UTC acceptance floor, not read-time or local time; the row was accepted at 1000 but expires at 5000000, so cleanup is due 5000000 + 15000 + 60000 = 5075000.",
+      "input": {
+        "paths": [
+          {
+            "id": "body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": false
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-exp",
+            "cause": "cleanup",
+            "front": null,
+            "accepted_at": 1000,
+            "notify": "silent",
+            "cleanup_reason": "last_row_expired",
+            "boundary_at": 5000000,
+            "eligibility": {
+              "old": [
+                "r1"
+              ],
+              "pending": [],
+              "current": []
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-exp",
+            "cause": "cleanup",
+            "cleanup_reason": "last_row_expired",
+            "front": null,
+            "accepted_floor": 5000000,
+            "due_at": 5075000,
+            "floor": 5075000,
+            "cleanup": true,
+            "eligible": [],
+            "observable": {
+              "entries": [],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 5075000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "last-row privatization cleanup tracks old and pending eligibility",
+      "why": "§10.2 H9/§1.6: privatizing the last shared row schedules cleanup even though pending still had r1; owner member extra delay 30000 counts on the silent cleanup (20000 + 15000 + 60000 + 30000 = 125000).",
+      "input": {
+        "paths": [
+          {
+            "id": "body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": true
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-priv",
+            "cause": "cleanup",
+            "front": null,
+            "accepted_at": 20000,
+            "notify": "silent",
+            "cleanup_reason": "last_row_privatized",
+            "member_extra": [
+              {
+                "min_s": 30,
+                "max_s": 30
+              }
+            ],
+            "eligibility": {
+              "old": [
+                "r1"
+              ],
+              "pending": [
+                "r1"
+              ],
+              "current": []
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-priv",
+            "cause": "cleanup",
+            "cleanup_reason": "last_row_privatized",
+            "front": null,
+            "accepted_floor": 20000,
+            "due_at": 125000,
+            "floor": 125000,
+            "cleanup": true,
+            "eligible": [],
+            "observable": {
+              "entries": [],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 125000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 30000
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "time-only local boundary uses explicit UTC instant as acceptance floor",
+      "why": "§10.2/D-200: a local 09:00-17:00 time condition under the caller's offset schedule next changes at 09:00 UTC = 32400000 ms; that explicit UTC instant is the acceptance floor, so due is 32400000 + 15000 + 60000 = 32475000, never read-time or OS local time.",
+      "input": {
+        "time_rules": {
+          "version": 1,
+          "tz": "Etc/UTC",
+          "transitions": [
+            [
+              0,
+              0
+            ]
+          ],
+          "covered_until": 100000000
+        },
+        "paths": [
+          {
+            "id": "body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": false
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-time",
+            "cause": "time_boundary",
+            "front": null,
+            "accepted_at": 0,
+            "notify": "silent",
+            "boundary_condition": {
+              "time": {
+                "from": "09:00",
+                "to": "17:00",
+                "zone": "system"
+              }
+            },
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "r1"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "r1",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-time",
+            "cause": "time_boundary",
+            "cleanup_reason": null,
+            "front": null,
+            "accepted_floor": 32400000,
+            "due_at": 32475000,
+            "floor": 32475000,
+            "cleanup": false,
+            "eligible": [
+              "r1"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "r1",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 32475000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "per-cause and per-front floors with persisted draws",
+      "why": "§10.2: a switch with notify now may skip the delay only where allow_now, while an identity fact with the same notify now still takes the full draw; per-front floors join at the latest permitted front and an unpermitted front contributes no due.",
+      "input": {
+        "paths": [
+          {
+            "id": "body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 120
+            },
+            "extra_delay": {
+              "min_s": 30,
+              "max_s": 60
+            },
+            "allow_now": true
+          },
+          {
+            "id": "work",
+            "front": "work",
+            "permitted": true,
+            "delay": {
+              "min_s": 300,
+              "max_s": 300
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": false
+          },
+          {
+            "id": "secret",
+            "front": "secret",
+            "permitted": false,
+            "delay": {
+              "min_s": 999,
+              "max_s": 999
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": true
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-now-switch",
+            "cause": "switch",
+            "front": "",
+            "accepted_at": 0,
+            "notify": "now",
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          },
+          {
+            "id": "f-now-fact",
+            "cause": "identity_fact",
+            "front": "",
+            "accepted_at": 0,
+            "notify": "now",
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "b"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "b",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          },
+          {
+            "id": "f-fronts",
+            "cause": "identity_fact",
+            "front": null,
+            "accepted_at": 1000,
+            "notify": "silent",
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "c"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "c",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-now-switch",
+            "cause": "switch",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 0,
+            "due_at": 15000,
+            "floor": 15000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 15000,
+                "delay_ms": 0,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          },
+          {
+            "id": "f-now-fact",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 0,
+            "due_at": 105000,
+            "floor": 105000,
+            "cleanup": false,
+            "eligible": [
+              "b"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 105000,
+                "delay_ms": 90000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          },
+          {
+            "id": "f-fronts",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": null,
+            "accepted_floor": 1000,
+            "due_at": 316000,
+            "floor": 316000,
+            "cleanup": false,
+            "eligible": [
+              "c"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "c",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 76000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              },
+              {
+                "path": "work",
+                "kind": "follow",
+                "front": "work",
+                "permitted": true,
+                "due_at": 316000,
+                "delay_ms": 300000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "latest-due join across follow and space paths",
+      "why": "§10.2 lines 2599-2625: space revision due is max(space own 615000, viewer 75000, slow reader 915000, no-path reader none) = 915000; the viewer's revision joins its follow 75000 and the space 915000 at the latest due 915000.",
+      "input": {
+        "paths": [
+          {
+            "id": "follow-body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": true
+          }
+        ],
+        "spaces": [
+          {
+            "id": "hive",
+            "permitted": true,
+            "delay": {
+              "min_s": 600,
+              "max_s": 600
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "readers": [
+              {
+                "id": "viewer",
+                "eligible": true,
+                "paths": [
+                  {
+                    "id": "viewer-follow",
+                    "front": "",
+                    "permitted": true,
+                    "delay": {
+                      "min_s": 60,
+                      "max_s": 60
+                    },
+                    "extra_delay": {
+                      "min_s": 0,
+                      "max_s": 0
+                    },
+                    "allow_now": false
+                  }
+                ]
+              },
+              {
+                "id": "slow",
+                "eligible": true,
+                "paths": [
+                  {
+                    "id": "slow-follow",
+                    "front": "",
+                    "permitted": true,
+                    "delay": {
+                      "min_s": 900,
+                      "max_s": 900
+                    },
+                    "extra_delay": {
+                      "min_s": 0,
+                      "max_s": 0
+                    },
+                    "allow_now": false
+                  }
+                ]
+              },
+              {
+                "id": "nopath",
+                "eligible": true,
+                "paths": []
+              }
+            ]
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-join",
+            "cause": "identity_fact",
+            "front": null,
+            "accepted_at": 0,
+            "notify": "silent",
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-join",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": null,
+            "accepted_floor": 0,
+            "due_at": 915000,
+            "floor": 915000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "follow-body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 75000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              },
+              {
+                "path": "hive",
+                "kind": "space",
+                "front": "",
+                "permitted": true,
+                "due_at": 915000,
+                "delay_ms": 600000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "D-531 loss-only pending row preserved and additions scheduled separately",
+      "why": "D-531: p1 keeps only planned∩allowed in typed Seen form (a, keeping its planned primary flag), never adds c, keeps original due/floor/constraints/draws; p2 drops when nothing is left; p3/p4 never accelerate and an edit only moves due later; p5 has before=[a] and narrowed=[] so it stays a Keep with removes_released=true at its original due instead of a no-op Drop; c is scheduled separately by f-add at 100000 + 15000 + 60000 = 175000.",
+      "input": {
+        "paths": [
+          {
+            "id": "follow-body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": true
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-add",
+            "cause": "switch",
+            "front": "",
+            "accepted_at": 100000,
+            "notify": "default",
+            "eligibility": {
+              "old": [
+                "a"
+              ],
+              "pending": [
+                "a"
+              ],
+              "current": [
+                "a",
+                "c"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  },
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "c",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          }
+        ],
+        "pending": [
+          {
+            "id": "p1",
+            "front": "",
+            "due_at": 500000,
+            "floor": 420000,
+            "constraints": {
+              "notify": "default",
+              "occurred_at": 450000,
+              "accepted_at": 400000,
+              "tz_offset_min": 60,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": true
+              },
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "b",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "draws": {
+              "delay": 12345,
+              "extra": 678,
+              "late": 9,
+              "jitter": 10
+            },
+            "schedule_floor": null,
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              },
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": null
+              }
+            ]
+          },
+          {
+            "id": "p2",
+            "front": "",
+            "due_at": 300000,
+            "floor": 200000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "schedule_floor": null,
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": null
+              }
+            ]
+          },
+          {
+            "id": "p3",
+            "front": "",
+            "due_at": 500000,
+            "floor": 420000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              },
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "b",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "schedule_floor": 400000,
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              },
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                }
+              }
+            ]
+          },
+          {
+            "id": "p4",
+            "front": "",
+            "due_at": 300000,
+            "floor": 250000,
+            "constraints": {
+              "notify": "extra_delay",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "schedule_floor": 700000,
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              }
+            ]
+          },
+          {
+            "id": "p5",
+            "front": "",
+            "due_at": 550000,
+            "floor": 510000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "before": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "schedule_floor": null,
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": null
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-add",
+            "cause": "switch",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 100000,
+            "due_at": 175000,
+            "floor": 175000,
+            "cleanup": false,
+            "eligible": [
+              "a",
+              "c"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "c",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "follow-body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 175000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [
+          {
+            "action": "keep",
+            "id": "p1",
+            "front": "",
+            "view": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": true
+              }
+            ],
+            "layers": {
+              "layers": []
+            },
+            "statuses": {},
+            "removes_released": false,
+            "due_at": 500000,
+            "floor": 420000,
+            "constraints": {
+              "notify": "default",
+              "occurred_at": 450000,
+              "accepted_at": 400000,
+              "tz_offset_min": 60,
+              "space": null
+            },
+            "draws": {
+              "delay": 12345,
+              "extra": 678,
+              "late": 9,
+              "jitter": 10
+            }
+          },
+          {
+            "action": "drop",
+            "id": "p2",
+            "reason": "nothing_left"
+          },
+          {
+            "action": "keep",
+            "id": "p3",
+            "front": "",
+            "view": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              },
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "b",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "layers": {
+              "layers": []
+            },
+            "statuses": {},
+            "removes_released": false,
+            "due_at": 500000,
+            "floor": 420000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "action": "keep",
+            "id": "p4",
+            "front": "",
+            "view": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "layers": {
+              "layers": []
+            },
+            "statuses": {},
+            "removes_released": false,
+            "due_at": 700000,
+            "floor": 250000,
+            "constraints": {
+              "notify": "extra_delay",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "action": "keep",
+            "id": "p5",
+            "front": "",
+            "view": [],
+            "layers": {
+              "layers": []
+            },
+            "statuses": {},
+            "removes_released": true,
+            "due_at": 550000,
+            "floor": 510000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          }
+        ],
+        "withheld": []
+      }
+    },
+    {
+      "name": "no due shorter than acceptance plus settle and applicable delays",
+      "why": "§10.2/D-159: notify extra_delay adds the ceiling extra range 60000, member extra adds 30000, allow_now false keeps the 120000 base delay; due is 10000 + 15000 + 120000 + 60000 + 30000 = 235000.",
+      "input": {
+        "paths": [
+          {
+            "id": "body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 120,
+              "max_s": 120
+            },
+            "extra_delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "allow_now": false
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-floor",
+            "cause": "switch",
+            "front": "",
+            "accepted_at": 10000,
+            "notify": "extra_delay",
+            "member_extra": [
+              {
+                "min_s": 30,
+                "max_s": 30
+              }
+            ],
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-floor",
+            "cause": "switch",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 10000,
+            "due_at": 235000,
+            "floor": 235000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 235000,
+                "delay_ms": 120000,
+                "extra_ms": 60000,
+                "member_extra_ms": 30000
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "stored schedule is never shortened and persisted draws decide",
+      "why": "§10.2/M1: the same ceiling range with persisted draw 30000 gives 105000 and draw 0 gives 75000; f-stored's Fact.draws says 0 but the stored journal draw 30000 is authoritative before any path due is computed, so its path due/delay are 105000/90000 while stored due_at 500000 is a lower bound (floor stays 105000).",
+      "input": {
+        "paths": [
+          {
+            "id": "body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 120
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": true
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-draw-a",
+            "cause": "identity_fact",
+            "front": "",
+            "accepted_at": 0,
+            "notify": "silent",
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          },
+          {
+            "id": "f-draw-b",
+            "cause": "identity_fact",
+            "front": "",
+            "accepted_at": 0,
+            "notify": "silent",
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "b"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "b",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          },
+          {
+            "id": "f-stored",
+            "cause": "identity_fact",
+            "front": "",
+            "accepted_at": 0,
+            "notify": "silent",
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "d"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "d",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          }
+        ],
+        "stored": [
+          {
+            "id": "f-stored",
+            "due_at": 500000,
+            "floor": 105000,
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-draw-b",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 0,
+            "due_at": 75000,
+            "floor": 75000,
+            "cleanup": false,
+            "eligible": [
+              "b"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 75000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          },
+          {
+            "id": "f-draw-a",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 0,
+            "due_at": 105000,
+            "floor": 105000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 105000,
+                "delay_ms": 90000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          },
+          {
+            "id": "f-stored",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 0,
+            "due_at": 500000,
+            "floor": 105000,
+            "cleanup": false,
+            "eligible": [
+              "d"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "d",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 105000,
+                "delay_ms": 90000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "follow with no permitted reveal withholds the fact",
+      "why": "§15.25/D-197: a follow whose ceiling shares no front contributes no due (not an infinite one); with no permitted path the fact is withheld, never live.",
+      "input": {
+        "paths": [
+          {
+            "id": "follow-body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": true
+          },
+          {
+            "id": "work-unpermitted",
+            "front": "work",
+            "permitted": false,
+            "delay": {
+              "min_s": 900,
+              "max_s": 900
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": true
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-withheld",
+            "cause": "identity_fact",
+            "front": "work",
+            "accepted_at": 0,
+            "notify": "silent",
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "a"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [],
+        "pending": [],
+        "withheld": [
+          {
+            "id": "f-withheld",
+            "reason": "no_permitted_path"
+          }
+        ]
+      }
+    },
+    {
+      "name": "space with an ineligible reader withholds the fact",
+      "why": "§10.2 line 2621: a fact enters a space revision only if eligible for every current member who may read the space's front status; an ineligible reader makes the space path unavailable, so with no follow path the fact is withheld.",
+      "input": {
+        "spaces": [
+          {
+            "id": "hive",
+            "permitted": true,
+            "delay": {
+              "min_s": 600,
+              "max_s": 600
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "readers": [
+              {
+                "id": "viewer",
+                "eligible": false,
+                "paths": []
+              },
+              {
+                "id": "other",
+                "eligible": true,
+                "paths": []
+              }
+            ]
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-space-ineligible",
+            "cause": "identity_fact",
+            "front": null,
+            "accepted_at": 0,
+            "notify": "silent",
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "a"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [],
+        "pending": [],
+        "withheld": [
+          {
+            "id": "f-space-ineligible",
+            "reason": "no_permitted_path"
+          }
+        ]
+      }
+    },
+    {
+      "name": "D-531 typed layers and Someone narrowing",
+      "why": "D-531/H1/H2: planned flat subjects a,b (front) and Someone (cocon) narrow with per-planned-entry provenance against an anonymized front and a gone cocon; only Someone(front) remains, never adding c; the layered view drops cocon and keeps one Someone in front; statuses attach only to shown named members and Someone carries none, so the statuses a/b are dropped before equality.",
+      "input": {
+        "pending": [
+          {
+            "id": "p-layers",
+            "front": "",
+            "due_at": 400000,
+            "floor": 300000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": true
+              },
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "b",
+                "level": "front",
+                "is_primary": false
+              },
+              {
+                "t": "someone",
+                "level": "cocon"
+              }
+            ],
+            "planned_layers": {
+              "layers": [
+                {
+                  "layer_id": "front",
+                  "entries": [
+                    {
+                      "subject": {
+                        "subject_type": "member",
+                        "subject_id": "a",
+                        "is_primary": true,
+                        "stuck": false
+                      }
+                    },
+                    {
+                      "subject": {
+                        "subject_type": "member",
+                        "subject_id": "b",
+                        "is_primary": false,
+                        "stuck": false
+                      }
+                    }
+                  ]
+                },
+                {
+                  "layer_id": "cocon",
+                  "entries": [
+                    "someone"
+                  ]
+                }
+              ]
+            },
+            "planned_statuses": {
+              "a": {
+                "note": "home",
+                "tags": [
+                  "x",
+                  "y"
+                ]
+              },
+              "b": {
+                "note": "away",
+                "tags": [
+                  "z"
+                ]
+              }
+            },
+            "allowed_statuses": {
+              "a": {
+                "note": "home",
+                "tags": [
+                  "x"
+                ]
+              },
+              "b": {
+                "note": "other",
+                "tags": [
+                  "z"
+                ]
+              }
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "schedule_floor": null,
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": true
+                },
+                "allowed": {
+                  "t": "someone",
+                  "level": "front"
+                }
+              },
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "someone",
+                  "level": "front"
+                }
+              },
+              {
+                "planned": {
+                  "t": "someone",
+                  "level": "cocon"
+                },
+                "allowed": null
+              }
+            ],
+            "planned_layers_allowed": [
+              {
+                "layer_id": "front",
+                "planned": {
+                  "subject": {
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "is_primary": true,
+                    "stuck": false
+                  }
+                },
+                "allowed": "someone"
+              },
+              {
+                "layer_id": "front",
+                "planned": {
+                  "subject": {
+                    "subject_type": "member",
+                    "subject_id": "b",
+                    "is_primary": false,
+                    "stuck": false
+                  }
+                },
+                "allowed": "someone"
+              },
+              {
+                "layer_id": "cocon",
+                "planned": "someone",
+                "allowed": null
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "releases": [],
+        "pending": [
+          {
+            "action": "keep",
+            "id": "p-layers",
+            "front": "",
+            "view": [
+              {
+                "t": "someone",
+                "level": "front"
+              }
+            ],
+            "layers": {
+              "layers": [
+                {
+                  "layer_id": "front",
+                  "entries": [
+                    "someone"
+                  ]
+                }
+              ]
+            },
+            "statuses": {},
+            "removes_released": false,
+            "due_at": 400000,
+            "floor": 300000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          }
+        ],
+        "withheld": []
+      }
+    },
+    {
+      "name": "D-531 empty narrowing distinguishes empty removal from drop",
+      "why": "D-531/H3: q-cancel narrows to empty against an empty already-released view -> Drop nothing_left; q-remove narrows to empty against before=[a] -> Keep with view=[], removes_released=true at its original due/floor/constraints/draws (a silent removal, not a no-op drop).",
+      "input": {
+        "pending": [
+          {
+            "id": "q-cancel",
+            "front": "",
+            "due_at": 200000,
+            "floor": 180000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "before": [],
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "schedule_floor": null,
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": null
+              }
+            ]
+          },
+          {
+            "id": "q-remove",
+            "front": "",
+            "due_at": 600000,
+            "floor": 480000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": 590000,
+              "accepted_at": 580000,
+              "tz_offset_min": 30,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "before": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "draws": {
+              "delay": 111,
+              "extra": 22,
+              "late": 3,
+              "jitter": 4
+            },
+            "schedule_floor": null,
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": null
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "releases": [],
+        "pending": [
+          {
+            "action": "drop",
+            "id": "q-cancel",
+            "reason": "nothing_left"
+          },
+          {
+            "action": "keep",
+            "id": "q-remove",
+            "front": "",
+            "view": [],
+            "layers": {
+              "layers": []
+            },
+            "statuses": {},
+            "removes_released": true,
+            "due_at": 600000,
+            "floor": 480000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": 590000,
+              "accepted_at": 580000,
+              "tz_offset_min": 30,
+              "space": null
+            },
+            "draws": {
+              "delay": 111,
+              "extra": 22,
+              "late": 3,
+              "jitter": 4
+            }
+          }
+        ],
+        "withheld": []
+      }
+    },
+    {
+      "name": "state-only change releases with unchanged subject ids",
+      "why": "§10.2 H4: old=pending=current ids are all [a] and flat entries are identical, but states changes to {front: present}; full observable equality emits a release and carries states in the action.",
+      "input": {
+        "paths": [
+          {
+            "id": "body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": false
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-state",
+            "cause": "state",
+            "front": "",
+            "accepted_at": 1000,
+            "notify": "silent",
+            "eligibility": {
+              "old": [
+                "a"
+              ],
+              "pending": [
+                "a"
+              ],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {
+                  "front": "present"
+                },
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-state",
+            "cause": "state",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 1000,
+            "due_at": 76000,
+            "floor": 76000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {
+                "front": "present"
+              },
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 76000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "stuck-only change releases on the follower path",
+      "why": "§10.2 H4: stuck transitions while ids, flat entries, layered view and states agree; a stuck-only change survives no-op detection on the follower path and carries stuck in the action.",
+      "input": {
+        "paths": [
+          {
+            "id": "body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": false
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-stuck",
+            "cause": "identity_fact",
+            "front": "",
+            "accepted_at": 0,
+            "notify": "silent",
+            "eligibility": {
+              "old": [
+                "a"
+              ],
+              "pending": [
+                "a"
+              ],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {
+                  "front": [
+                    "a"
+                  ]
+                },
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-stuck",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 0,
+            "due_at": 75000,
+            "floor": 75000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {
+                "front": [
+                  "a"
+                ]
+              },
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 75000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "stuck-only change releases on the space path",
+      "why": "§10.2 H4: follower observable and ids are unchanged, but the shared space's current observable has a stuck transition; no-op detection must consider space observables too and carry the space observable in the action.",
+      "input": {
+        "spaces": [
+          {
+            "id": "hive",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "readers": [
+              {
+                "id": "viewer",
+                "eligible": true,
+                "paths": [
+                  {
+                    "id": "viewer-follow",
+                    "front": "",
+                    "permitted": true,
+                    "delay": {
+                      "min_s": 60,
+                      "max_s": 60
+                    },
+                    "extra_delay": {
+                      "min_s": 0,
+                      "max_s": 0
+                    },
+                    "allow_now": false
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-space-stuck",
+            "cause": "identity_fact",
+            "front": null,
+            "accepted_at": 0,
+            "notify": "silent",
+            "eligibility": {
+              "old": [
+                "a"
+              ],
+              "pending": [
+                "a"
+              ],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            },
+            "spaces": {
+              "hive": {
+                "old": {
+                  "entries": [
+                    {
+                      "t": "subject",
+                      "subject_type": "member",
+                      "subject_id": "a",
+                      "level": "front",
+                      "is_primary": false
+                    }
+                  ],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                },
+                "pending": {
+                  "entries": [
+                    {
+                      "t": "subject",
+                      "subject_type": "member",
+                      "subject_id": "a",
+                      "level": "front",
+                      "is_primary": false
+                    }
+                  ],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                },
+                "current": {
+                  "entries": [
+                    {
+                      "t": "subject",
+                      "subject_type": "member",
+                      "subject_id": "a",
+                      "level": "front",
+                      "is_primary": false
+                    }
+                  ],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {
+                    "front": [
+                      "a"
+                    ]
+                  },
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-space-stuck",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": null,
+            "accepted_floor": 0,
+            "due_at": 75000,
+            "floor": 75000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {
+              "hive": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {
+                  "front": [
+                    "a"
+                  ]
+                },
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "hive",
+                "kind": "space",
+                "front": "",
+                "permitted": true,
+                "due_at": 75000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "layered-view-only change releases with the same flat entries",
+      "why": "§10.2 H4: flat entries (a, Someone front), states and stuck agree across old/pending/current, but the D-267 layered view reverses its entry order; the change is not dropped and the action carries the current layered view.",
+      "input": {
+        "paths": [
+          {
+            "id": "body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": false
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-layered",
+            "cause": "identity_fact",
+            "front": "",
+            "accepted_at": 0,
+            "notify": "silent",
+            "eligibility": {
+              "old": [
+                "a"
+              ],
+              "pending": [
+                "a"
+              ],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  },
+                  {
+                    "t": "someone",
+                    "level": "front"
+                  }
+                ],
+                "layered": {
+                  "layers": [
+                    {
+                      "layer_id": "front",
+                      "entries": [
+                        {
+                          "subject": {
+                            "subject_type": "member",
+                            "subject_id": "a",
+                            "is_primary": false,
+                            "stuck": false
+                          }
+                        },
+                        "someone"
+                      ]
+                    }
+                  ]
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  },
+                  {
+                    "t": "someone",
+                    "level": "front"
+                  }
+                ],
+                "layered": {
+                  "layers": [
+                    {
+                      "layer_id": "front",
+                      "entries": [
+                        {
+                          "subject": {
+                            "subject_type": "member",
+                            "subject_id": "a",
+                            "is_primary": false,
+                            "stuck": false
+                          }
+                        },
+                        "someone"
+                      ]
+                    }
+                  ]
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  },
+                  {
+                    "t": "someone",
+                    "level": "front"
+                  }
+                ],
+                "layered": {
+                  "layers": [
+                    {
+                      "layer_id": "front",
+                      "entries": [
+                        "someone",
+                        {
+                          "subject": {
+                            "subject_type": "member",
+                            "subject_id": "a",
+                            "is_primary": false,
+                            "stuck": false
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-layered",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 0,
+            "due_at": 75000,
+            "floor": 75000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                {
+                  "t": "someone",
+                  "level": "front"
+                }
+              ],
+              "layered": {
+                "layers": [
+                  {
+                    "layer_id": "front",
+                    "entries": [
+                      "someone",
+                      {
+                        "subject": {
+                          "subject_type": "member",
+                          "subject_id": "a",
+                          "is_primary": false,
+                          "stuck": false
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 75000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "same member ids with changed entry order releases",
+      "why": "§10.2 H4/one_shown ordering: old/pending/current ids are all [a,b], but entries order changes from [a,b] to [b,a]; Vec ordering is part of observable equality so the release survives with [b,a].",
+      "input": {
+        "paths": [
+          {
+            "id": "body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": false
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-order",
+            "cause": "state",
+            "front": "",
+            "accepted_at": 0,
+            "notify": "silent",
+            "eligibility": {
+              "old": [
+                "a",
+                "b"
+              ],
+              "pending": [
+                "a",
+                "b"
+              ],
+              "current": [
+                "a",
+                "b"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  },
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "b",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  },
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "b",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "b",
+                    "level": "front",
+                    "is_primary": false
+                  },
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-order",
+            "cause": "state",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 0,
+            "due_at": 75000,
+            "floor": 75000,
+            "cleanup": false,
+            "eligible": [
+              "a",
+              "b"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                },
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 75000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "persisted stored draws override mismatched fact draws before path dues",
+      "why": "§10.2/M1: Fact.draws.delay is 0 (would give path due 75000) while StoredSchedule.draws.delay is 30000; the surviving persisted draw is selected before computing the path due, so delay_ms=90000, path due=105000 and action draws are the stored 30000.",
+      "input": {
+        "paths": [
+          {
+            "id": "body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 120
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": false
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-mismatch",
+            "cause": "identity_fact",
+            "front": "",
+            "accepted_at": 0,
+            "notify": "silent",
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            }
+          }
+        ],
+        "stored": [
+          {
+            "id": "f-mismatch",
+            "due_at": 105000,
+            "floor": 105000,
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-mismatch",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 0,
+            "due_at": 105000,
+            "floor": 105000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 105000,
+                "delay_ms": 90000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "stale pending and journal schedules never pull a reveal forward",
+      "why": "D-531/parent timing: neither a stale pending.stored schedule nor a stale PlanInput.stored journal may shorten a waiting reveal or its floor; s-both maxes both schedules (due 610000/floor 610000), s-journal takes the journal alone (600000/500000), s-pending takes its stored schedule alone (550000/520000).",
+      "input": {
+        "pending": [
+          {
+            "id": "s-both",
+            "front": "",
+            "due_at": 300000,
+            "floor": 100000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "schedule_floor": null,
+            "stored": {
+              "id": "s-both",
+              "due_at": 450000,
+              "floor": 430000,
+              "draws": {
+                "delay": 0,
+                "extra": 0,
+                "late": 0,
+                "jitter": 0
+              },
+              "constraints": {
+                "notify": "silent",
+                "occurred_at": null,
+                "accepted_at": null,
+                "tz_offset_min": null,
+                "space": null
+              }
+            },
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              }
+            ]
+          },
+          {
+            "id": "s-journal",
+            "front": "",
+            "due_at": 400000,
+            "floor": 420000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "schedule_floor": null,
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              }
+            ]
+          },
+          {
+            "id": "s-pending",
+            "front": "",
+            "due_at": 400000,
+            "floor": 420000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "schedule_floor": null,
+            "stored": {
+              "id": "s-pending",
+              "due_at": 550000,
+              "floor": 520000,
+              "draws": {
+                "delay": 0,
+                "extra": 0,
+                "late": 0,
+                "jitter": 0
+              },
+              "constraints": {
+                "notify": "silent",
+                "occurred_at": null,
+                "accepted_at": null,
+                "tz_offset_min": null,
+                "space": null
+              }
+            },
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              }
+            ]
+          }
+        ],
+        "stored": [
+          {
+            "id": "s-both",
+            "due_at": 600000,
+            "floor": 610000,
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            }
+          },
+          {
+            "id": "s-journal",
+            "due_at": 600000,
+            "floor": 500000,
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [],
+        "pending": [
+          {
+            "action": "keep",
+            "id": "s-both",
+            "front": "",
+            "view": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "layers": {
+              "layers": []
+            },
+            "statuses": {},
+            "removes_released": false,
+            "due_at": 610000,
+            "floor": 610000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "action": "keep",
+            "id": "s-journal",
+            "front": "",
+            "view": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "layers": {
+              "layers": []
+            },
+            "statuses": {},
+            "removes_released": false,
+            "due_at": 600000,
+            "floor": 500000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "action": "keep",
+            "id": "s-pending",
+            "front": "",
+            "view": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "layers": {
+              "layers": []
+            },
+            "statuses": {},
+            "removes_released": false,
+            "due_at": 550000,
+            "floor": 520000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          }
+        ],
+        "withheld": []
+      }
+    },
+    {
+      "name": "H1 statuses intersect narrowed named members before equality and removal",
+      "why": "H1/NOTIFICATIONS §5 rule 10: p-empty-remove narrows [a] to empty, drops a's status even though allowed_statuses still names a, and because before=[a] it is a Keep removal (removes_released=true), not a Drop; p-mixed-view keeps b and only b's status (a is hidden/removed); p-only-someone narrows to Someone(front) and carries no status at all.",
+      "input": {
+        "pending": [
+          {
+            "id": "p-empty-remove",
+            "front": "",
+            "due_at": 610000,
+            "floor": 500000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": null
+              }
+            ],
+            "planned_statuses": {
+              "a": {
+                "note": "home",
+                "tags": [
+                  "x"
+                ]
+              }
+            },
+            "allowed_statuses": {
+              "a": {
+                "note": "home",
+                "tags": [
+                  "x"
+                ]
+              }
+            },
+            "before": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "before_statuses": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "id": "p-mixed-view",
+            "front": "",
+            "due_at": 700000,
+            "floor": 600000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              },
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "b",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": null
+              },
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                }
+              }
+            ],
+            "planned_statuses": {
+              "a": {
+                "note": "home",
+                "tags": [
+                  "x"
+                ]
+              },
+              "b": {
+                "note": "away",
+                "tags": [
+                  "z"
+                ]
+              }
+            },
+            "allowed_statuses": {
+              "a": {
+                "note": "home",
+                "tags": [
+                  "x"
+                ]
+              },
+              "b": {
+                "note": "away",
+                "tags": [
+                  "z"
+                ]
+              }
+            },
+            "before": [],
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "id": "p-only-someone",
+            "front": "",
+            "due_at": 800000,
+            "floor": 700000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              },
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "b",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "someone",
+                  "level": "front"
+                }
+              },
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "someone",
+                  "level": "front"
+                }
+              }
+            ],
+            "planned_statuses": {
+              "a": {
+                "note": "home",
+                "tags": [
+                  "x"
+                ]
+              }
+            },
+            "allowed_statuses": {
+              "a": {
+                "note": "home",
+                "tags": [
+                  "x"
+                ]
+              }
+            },
+            "before": [],
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [],
+        "pending": [
+          {
+            "action": "keep",
+            "id": "p-empty-remove",
+            "front": "",
+            "view": [],
+            "layers": {
+              "layers": []
+            },
+            "statuses": {},
+            "removes_released": true,
+            "due_at": 610000,
+            "floor": 500000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "action": "keep",
+            "id": "p-mixed-view",
+            "front": "",
+            "view": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "b",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "layers": {
+              "layers": []
+            },
+            "statuses": {
+              "b": {
+                "note": "away",
+                "tags": [
+                  "z"
+                ]
+              }
+            },
+            "removes_released": false,
+            "due_at": 700000,
+            "floor": 600000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "action": "keep",
+            "id": "p-only-someone",
+            "front": "",
+            "view": [
+              {
+                "t": "someone",
+                "level": "front"
+              }
+            ],
+            "layers": {
+              "layers": []
+            },
+            "statuses": {},
+            "removes_released": false,
+            "due_at": 800000,
+            "floor": 700000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          }
+        ],
+        "withheld": []
+      }
+    },
+    {
+      "name": "H2 per-planned provenance keeps unrelated Someone and wrong layers out",
+      "why": "H2: an unrelated Someone presence (here an extra provenance entry not naming any planned subject) never anonymizes a gone planned a; planned=[a,b] narrows to [b] in flat and layered forms. h2-wrong-layer also proves provenance includes the layer: a gone a's Someone(cocon) verdict cannot become Someone(front), so only b remains.",
+      "input": {
+        "pending": [
+          {
+            "id": "h2-flat",
+            "front": "",
+            "due_at": 310000,
+            "floor": 210000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              },
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "b",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": null
+              },
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                }
+              },
+              {
+                "planned": {
+                  "t": "someone",
+                  "level": "front"
+                },
+                "allowed": {
+                  "t": "someone",
+                  "level": "front"
+                }
+              }
+            ],
+            "before": [],
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "id": "h2-layered",
+            "front": "",
+            "due_at": 320000,
+            "floor": 220000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              },
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "b",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": null
+              },
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                }
+              }
+            ],
+            "planned_layers": {
+              "layers": [
+                {
+                  "layer_id": "front",
+                  "entries": [
+                    {
+                      "subject": {
+                        "subject_type": "member",
+                        "subject_id": "a",
+                        "is_primary": false,
+                        "stuck": false
+                      }
+                    },
+                    {
+                      "subject": {
+                        "subject_type": "member",
+                        "subject_id": "b",
+                        "is_primary": false,
+                        "stuck": false
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "planned_layers_allowed": [
+              {
+                "layer_id": "front",
+                "planned": {
+                  "subject": {
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "is_primary": false,
+                    "stuck": false
+                  }
+                },
+                "allowed": null
+              },
+              {
+                "layer_id": "front",
+                "planned": {
+                  "subject": {
+                    "subject_type": "member",
+                    "subject_id": "b",
+                    "is_primary": false,
+                    "stuck": false
+                  }
+                },
+                "allowed": {
+                  "subject": {
+                    "subject_type": "member",
+                    "subject_id": "b",
+                    "is_primary": false,
+                    "stuck": false
+                  }
+                }
+              },
+              {
+                "layer_id": "front",
+                "planned": "someone",
+                "allowed": "someone"
+              }
+            ],
+            "before": [],
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "id": "h2-wrong-layer",
+            "front": "",
+            "due_at": 330000,
+            "floor": 230000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              },
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "b",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "someone",
+                  "level": "cocon"
+                }
+              },
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                }
+              }
+            ],
+            "before": [],
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [],
+        "pending": [
+          {
+            "action": "keep",
+            "id": "h2-flat",
+            "front": "",
+            "view": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "b",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "layers": {
+              "layers": []
+            },
+            "statuses": {},
+            "removes_released": false,
+            "due_at": 310000,
+            "floor": 210000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "action": "keep",
+            "id": "h2-layered",
+            "front": "",
+            "view": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "b",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "layers": {
+              "layers": [
+                {
+                  "layer_id": "front",
+                  "entries": [
+                    {
+                      "subject": {
+                        "subject_type": "member",
+                        "subject_id": "b",
+                        "is_primary": false,
+                        "stuck": false
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "statuses": {},
+            "removes_released": false,
+            "due_at": 320000,
+            "floor": 220000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "action": "keep",
+            "id": "h2-wrong-layer",
+            "front": "",
+            "view": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "b",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "layers": {
+              "layers": []
+            },
+            "statuses": {},
+            "removes_released": false,
+            "due_at": 330000,
+            "floor": 230000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          }
+        ],
+        "withheld": []
+      }
+    },
+    {
+      "name": "H3 permitted follow beside an ineligible space withholds only that space",
+      "why": "H3: the permitted Body follow releases f-mixed for the follower, but Hive has an ineligible reader, so Hive is not admitted: no Hive path or space_observables entry is emitted; instead the Hive revision is explicitly withheld per space while the follower release still happens.",
+      "input": {
+        "paths": [
+          {
+            "id": "follow-body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": false
+          }
+        ],
+        "spaces": [
+          {
+            "id": "hive",
+            "permitted": true,
+            "delay": {
+              "min_s": 600,
+              "max_s": 600
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "readers": [
+              {
+                "id": "viewer",
+                "eligible": true,
+                "paths": [
+                  {
+                    "id": "viewer-follow",
+                    "front": "",
+                    "permitted": true,
+                    "delay": {
+                      "min_s": 60,
+                      "max_s": 60
+                    },
+                    "extra_delay": {
+                      "min_s": 0,
+                      "max_s": 0
+                    },
+                    "allow_now": false
+                  }
+                ]
+              },
+              {
+                "id": "other",
+                "eligible": false,
+                "paths": []
+              }
+            ]
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-mixed",
+            "cause": "identity_fact",
+            "front": null,
+            "accepted_at": 0,
+            "notify": "silent",
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            },
+            "spaces": {
+              "hive": {
+                "old": {
+                  "entries": [],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                },
+                "pending": {
+                  "entries": [],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                },
+                "current": {
+                  "entries": [
+                    {
+                      "t": "subject",
+                      "subject_type": "member",
+                      "subject_id": "a",
+                      "level": "front",
+                      "is_primary": false
+                    }
+                  ],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-mixed",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": null,
+            "accepted_floor": 0,
+            "due_at": 75000,
+            "floor": 75000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "follow-body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 75000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": [
+          {
+            "id": "f-mixed",
+            "space": "hive",
+            "reason": "ineligible_reader"
+          }
+        ]
+      }
+    },
+    {
+      "name": "H4 space readers keep distinct persisted dues and space draws through rebuild",
+      "why": "H4/§10.2: space own fresh due from its persisted draw is 75000 (60 s), viewer follow is 105000 (persisted fact draw 30 s -> 90 s), reader-b fresh path is 315000, but persisted space due/floor 700000/400000 and reader-b's persisted own due/floor 900000/850000 plus the viewer's fact-level persisted due/floor 200000/100000 join at the strictest reader: space path due 900000, release floor 850000 (max persisted floors) and due 900000. A rebuild therefore never lets reader-b see the fact early.",
+      "input": {
+        "settle_ms": 15000,
+        "paths": [
+          {
+            "id": "follow-body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 120
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": false
+          }
+        ],
+        "spaces": [
+          {
+            "id": "hive",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 120
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "draws": {
+              "delay": 90000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "readers": [
+              {
+                "id": "viewer",
+                "eligible": true,
+                "paths": [
+                  {
+                    "id": "viewer-follow",
+                    "front": "",
+                    "permitted": true,
+                    "delay": {
+                      "min_s": 60,
+                      "max_s": 120
+                    },
+                    "extra_delay": {
+                      "min_s": 0,
+                      "max_s": 0
+                    },
+                    "allow_now": false
+                  }
+                ]
+              },
+              {
+                "id": "reader-b",
+                "eligible": true,
+                "paths": [
+                  {
+                    "id": "b-follow",
+                    "front": "",
+                    "permitted": true,
+                    "delay": {
+                      "min_s": 300,
+                      "max_s": 300
+                    },
+                    "extra_delay": {
+                      "min_s": 0,
+                      "max_s": 0
+                    },
+                    "allow_now": false
+                  }
+                ]
+              },
+              {
+                "id": "nopath",
+                "eligible": true,
+                "paths": []
+              }
+            ]
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-join",
+            "cause": "identity_fact",
+            "front": null,
+            "accepted_at": 0,
+            "notify": "silent",
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "spaces": {
+              "hive": {
+                "old": {
+                  "entries": [],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                },
+                "pending": {
+                  "entries": [],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                },
+                "current": {
+                  "entries": [
+                    {
+                      "t": "subject",
+                      "subject_type": "member",
+                      "subject_id": "a",
+                      "level": "front",
+                      "is_primary": false
+                    }
+                  ],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                }
+              }
+            }
+          }
+        ],
+        "stored": [
+          {
+            "id": "f-join",
+            "due_at": 200000,
+            "floor": 100000,
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "id": "f-join",
+            "space": "hive",
+            "due_at": 700000,
+            "floor": 400000,
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "id": "f-join",
+            "space": "hive",
+            "reader": "reader-b",
+            "due_at": 900000,
+            "floor": 850000,
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-join",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": null,
+            "accepted_floor": 0,
+            "due_at": 900000,
+            "floor": 850000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {
+              "hive": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            },
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "follow-body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 105000,
+                "delay_ms": 90000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              },
+              {
+                "path": "hive",
+                "kind": "space",
+                "front": "",
+                "permitted": true,
+                "due_at": 900000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "H4 fact path and reader path schedules persist draws floors and dues on rebuild",
+      "why": "H4/M1: fact-path schedule gives follow-body its persisted draw 30 s (delay 90000) and due/floor 900000/850000; the space own persisted draw 0 gives delay_ms 60000 and due/floor 500000/450000; reader viewer path 650000/620000 and reader-b path 800000/760000 are strict per-reader/path; and a persisted schedule for a now-removed old-path (950000/900000) still raises the space and release floor/due on rebuild -> floor 900000, due 950000. The fact aggregate persisted draw 0 is the action's draws.",
+      "input": {
+        "settle_ms": 15000,
+        "paths": [
+          {
+            "id": "follow-body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 120
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": false
+          }
+        ],
+        "spaces": [
+          {
+            "id": "hive",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 120
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "draws": {
+              "delay": 90000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "readers": [
+              {
+                "id": "viewer",
+                "eligible": true,
+                "paths": [
+                  {
+                    "id": "viewer-follow",
+                    "front": "",
+                    "permitted": true,
+                    "delay": {
+                      "min_s": 60,
+                      "max_s": 120
+                    },
+                    "extra_delay": {
+                      "min_s": 0,
+                      "max_s": 0
+                    },
+                    "allow_now": false
+                  }
+                ]
+              },
+              {
+                "id": "reader-b",
+                "eligible": true,
+                "paths": [
+                  {
+                    "id": "b-follow",
+                    "front": "",
+                    "permitted": true,
+                    "delay": {
+                      "min_s": 60,
+                      "max_s": 120
+                    },
+                    "extra_delay": {
+                      "min_s": 0,
+                      "max_s": 0
+                    },
+                    "allow_now": false
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-paths",
+            "cause": "identity_fact",
+            "front": null,
+            "accepted_at": 0,
+            "notify": "silent",
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "spaces": {
+              "hive": {
+                "old": {
+                  "entries": [],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                },
+                "pending": {
+                  "entries": [],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                },
+                "current": {
+                  "entries": [
+                    {
+                      "t": "subject",
+                      "subject_type": "member",
+                      "subject_id": "a",
+                      "level": "front",
+                      "is_primary": false
+                    }
+                  ],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                }
+              }
+            }
+          }
+        ],
+        "stored": [
+          {
+            "id": "f-paths",
+            "due_at": 100000,
+            "floor": 50000,
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "id": "f-paths",
+            "path": "follow-body",
+            "due_at": 900000,
+            "floor": 850000,
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "id": "f-paths",
+            "space": "hive",
+            "due_at": 500000,
+            "floor": 450000,
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "id": "f-paths",
+            "space": "hive",
+            "reader": "viewer",
+            "path": "viewer-follow",
+            "due_at": 650000,
+            "floor": 620000,
+            "draws": {
+              "delay": 30000,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "id": "f-paths",
+            "space": "hive",
+            "reader": "reader-b",
+            "path": "b-follow",
+            "due_at": 800000,
+            "floor": 760000,
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          },
+          {
+            "id": "f-paths",
+            "path": "old-path",
+            "due_at": 950000,
+            "floor": 900000,
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-paths",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": null,
+            "accepted_floor": 0,
+            "due_at": 950000,
+            "floor": 900000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {
+              "hive": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "follow-body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 900000,
+                "delay_ms": 90000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              },
+              {
+                "path": "hive",
+                "kind": "space",
+                "front": "",
+                "permitted": true,
+                "due_at": 950000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "M1 switch due uses occurred time and late spread while identity keeps acceptance floor",
+      "why": "M1/NOTIFICATIONS §2: f-switch-late occurred at 0, was accepted at 10800000, settle 15000, delay 60000, late draw 50000: shared notify::due_at sees the occurred-time due as past on arrival and returns accepted + settle + late = 10865000. f-identity-now has the same accepted time, occurred_at and late draw with notify now and an allow_now path, but an identity fact never bypasses the delay or uses the switch late spread: acceptance + settle + delay = 10875000.",
+      "input": {
+        "paths": [
+          {
+            "id": "body",
+            "front": "",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "allow_now": true
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-switch-late",
+            "cause": "switch",
+            "front": "",
+            "accepted_at": 10800000,
+            "notify": "default",
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            },
+            "occurred_at": 0,
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 50000,
+              "jitter": 0
+            }
+          },
+          {
+            "id": "f-identity-now",
+            "cause": "identity_fact",
+            "front": "",
+            "accepted_at": 10800000,
+            "notify": "now",
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "b"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "b",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            },
+            "occurred_at": 0,
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 50000,
+              "jitter": 0
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-switch-late",
+            "cause": "switch",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 10800000,
+            "due_at": 10865000,
+            "floor": 10865000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 50000,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 10865000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          },
+          {
+            "id": "f-identity-now",
+            "cause": "identity_fact",
+            "cleanup_reason": null,
+            "front": "",
+            "accepted_floor": 10800000,
+            "due_at": 10875000,
+            "floor": 10875000,
+            "cleanup": false,
+            "eligible": [
+              "b"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "b",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {},
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 50000,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "body",
+                "kind": "follow",
+                "front": "",
+                "permitted": true,
+                "due_at": 10875000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "M1 space path keeps acceptance floor never switch occurred or notify now",
+      "why": "M1/NOTIFICATIONS §5 rule 11: a switch fact with occurred 0, accepted 10800000, notify now and late draw 50000 still schedules its space revision from acceptance: 10800000 + 15000 + 60000 = 10875000, never notify-now 0 and never the switch late spread 10865000.",
+      "input": {
+        "spaces": [
+          {
+            "id": "hive",
+            "permitted": true,
+            "delay": {
+              "min_s": 60,
+              "max_s": 60
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "readers": [
+              {
+                "id": "viewer",
+                "eligible": true,
+                "paths": []
+              }
+            ]
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-switch-space",
+            "cause": "switch",
+            "front": null,
+            "accepted_at": 10800000,
+            "notify": "now",
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            },
+            "occurred_at": 0,
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 50000,
+              "jitter": 0
+            },
+            "spaces": {
+              "hive": {
+                "old": {
+                  "entries": [],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                },
+                "pending": {
+                  "entries": [],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                },
+                "current": {
+                  "entries": [
+                    {
+                      "t": "subject",
+                      "subject_type": "member",
+                      "subject_id": "a",
+                      "level": "front",
+                      "is_primary": false
+                    }
+                  ],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-switch-space",
+            "cause": "switch",
+            "cleanup_reason": null,
+            "front": null,
+            "accepted_floor": 10800000,
+            "due_at": 10875000,
+            "floor": 10875000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {
+              "hive": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 50000,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "hive",
+                "kind": "space",
+                "front": "",
+                "permitted": true,
+                "due_at": 10875000,
+                "delay_ms": 60000,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "A shared switch waits for a reader's late follow",
+      "why": "With no stored schedule, 10800000 + 15000 + 119000 is later than the space floor alone.",
+      "input": {
+        "spaces": [
+          {
+            "id": "hive",
+            "permitted": true,
+            "delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "extra_delay": {
+              "min_s": 0,
+              "max_s": 0
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            },
+            "readers": [
+              {
+                "id": "viewer",
+                "eligible": true,
+                "paths": []
+              },
+              {
+                "id": "reader-b",
+                "eligible": true,
+                "paths": [
+                  {
+                    "id": "b-follow",
+                    "front": "",
+                    "permitted": true,
+                    "delay": {
+                      "min_s": 0,
+                      "max_s": 0
+                    },
+                    "extra_delay": {
+                      "min_s": 0,
+                      "max_s": 0
+                    },
+                    "allow_now": false
+                  }
+                ],
+                "draws": {
+                  "delay": 0,
+                  "extra": 0,
+                  "late": 119000,
+                  "jitter": 0
+                }
+              }
+            ]
+          }
+        ],
+        "facts": [
+          {
+            "id": "f-switch-space",
+            "cause": "switch",
+            "front": null,
+            "accepted_at": 10800000,
+            "notify": "silent",
+            "eligibility": {
+              "old": [],
+              "pending": [],
+              "current": [
+                "a"
+              ]
+            },
+            "follower": {
+              "old": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "pending": {
+                "entries": [],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              },
+              "current": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            },
+            "occurred_at": 0,
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 50000,
+              "jitter": 0
+            },
+            "spaces": {
+              "hive": {
+                "old": {
+                  "entries": [],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                },
+                "pending": {
+                  "entries": [],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                },
+                "current": {
+                  "entries": [
+                    {
+                      "t": "subject",
+                      "subject_type": "member",
+                      "subject_id": "a",
+                      "level": "front",
+                      "is_primary": false
+                    }
+                  ],
+                  "layered": {
+                    "layers": []
+                  },
+                  "states": {},
+                  "stuck": {},
+                  "selector_manifest": null,
+                  "directory_visible": [],
+                  "count_partition": null
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [
+          {
+            "id": "f-switch-space",
+            "cause": "switch",
+            "cleanup_reason": null,
+            "front": null,
+            "accepted_floor": 10800000,
+            "due_at": 10934000,
+            "floor": 10934000,
+            "cleanup": false,
+            "eligible": [
+              "a"
+            ],
+            "observable": {
+              "entries": [
+                {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              ],
+              "layered": {
+                "layers": []
+              },
+              "states": {},
+              "stuck": {},
+              "selector_manifest": null,
+              "directory_visible": [],
+              "count_partition": null
+            },
+            "space_observables": {
+              "hive": {
+                "entries": [
+                  {
+                    "t": "subject",
+                    "subject_type": "member",
+                    "subject_id": "a",
+                    "level": "front",
+                    "is_primary": false
+                  }
+                ],
+                "layered": {
+                  "layers": []
+                },
+                "states": {},
+                "stuck": {},
+                "selector_manifest": null,
+                "directory_visible": [],
+                "count_partition": null
+              }
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 50000,
+              "jitter": 0
+            },
+            "paths": [
+              {
+                "path": "hive",
+                "kind": "space",
+                "front": "",
+                "permitted": true,
+                "due_at": 10934000,
+                "delay_ms": 0,
+                "extra_ms": 0,
+                "member_extra_ms": 0
+              }
+            ]
+          }
+        ],
+        "pending": [],
+        "withheld": []
+      }
+    },
+    {
+      "name": "A displayed state has its own due",
+      "why": "A waiting switch cannot clear an unchanged visible state early.",
+      "input": {
+        "pending": [
+          {
+            "id": "shown",
+            "front": "",
+            "due_at": 610000,
+            "floor": 500000,
+            "constraints": {
+              "notify": "silent",
+              "occurred_at": null,
+              "accepted_at": null,
+              "tz_offset_min": null,
+              "space": null
+            },
+            "planned": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "planned_allowed": [
+              {
+                "planned": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                },
+                "allowed": {
+                  "t": "subject",
+                  "subject_type": "member",
+                  "subject_id": "a",
+                  "level": "front",
+                  "is_primary": false
+                }
+              }
+            ],
+            "planned_statuses": {
+              "a": {
+                "note": "home",
+                "tags": [
+                  "x"
+                ]
+              }
+            },
+            "allowed_statuses": {},
+            "before": [
+              {
+                "t": "subject",
+                "subject_type": "member",
+                "subject_id": "a",
+                "level": "front",
+                "is_primary": false
+              }
+            ],
+            "before_statuses": {
+              "a": {
+                "note": "home",
+                "tags": [
+                  "x"
+                ]
+              }
+            },
+            "draws": {
+              "delay": 0,
+              "extra": 0,
+              "late": 0,
+              "jitter": 0
+            }
+          }
+        ]
+      },
+      "expect": {
+        "releases": [],
+        "pending": [
+          {
+            "action": "drop",
+            "id": "shown",
+            "reason": "unchanged"
+          }
+        ],
+        "withheld": []
+      }
+    }
+  ]
+}

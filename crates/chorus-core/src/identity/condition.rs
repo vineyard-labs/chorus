@@ -11,6 +11,61 @@ use crate::{
 use serde_json::{Value, json};
 
 pub type Recorded<'a> = [(&'a str, &'a [Presence])];
+
+/// One `present` clause's named references, shared by [`references`] and the external
+/// `one_shown` visibility guard (§1.6). `front: None` means Body (the account id).
+pub struct PresentRef<'a> {
+    pub who_member: Option<&'a str>,
+    pub who_group: Option<&'a str>,
+    pub who_anyone: bool,
+    pub unknown_who: bool,
+    pub front: Option<&'a str>,
+    pub layers: Vec<&'a str>,
+    pub bad_layers: bool,
+}
+
+/// Visit every `present` clause of a condition. This is the one condition-reference walk: the
+/// ingest references and the external visibility guard both use it, never a second shape scan.
+pub fn visit_present<'a>(expr: &'a Value, f: &mut impl FnMut(PresentRef<'a>)) {
+    fn walk<'a>(e: &'a Value, f: &mut impl FnMut(PresentRef<'a>)) {
+        if let Some(p) = e.get("present") {
+            let who = &p["who"];
+            let who_member = who.get("member").and_then(Value::as_str);
+            let who_group = who.get("group").and_then(Value::as_str);
+            let who_anyone = who == "anyone";
+            let unknown_who = !who_anyone && who_member.is_none() && who_group.is_none();
+            let layers_value = p.get("layers");
+            let bad_layers =
+                layers_value.is_some_and(|ls| !ls.as_array().is_some_and(|xs| xs.iter().all(|l| l.as_str().is_some())));
+            let layers = layers_value
+                .and_then(Value::as_array)
+                .map(|xs| xs.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let front = p.get("front").and_then(Value::as_str);
+            f(PresentRef { who_member, who_group, who_anyone, unknown_who, front, layers, bad_layers });
+        }
+        for k in ["all", "any"] {
+            for x in e.get(k).and_then(Value::as_array).into_iter().flatten() {
+                walk(x, f);
+            }
+        }
+        if let Some(x) = e.get("not") {
+            walk(x, f);
+        }
+    }
+    walk(expr, f);
+}
+
+/// What an external viewer is shown for one front: named entries plus the layer ids where an
+/// anonymous `Someone` entry is present. Anonymous presence carries no member id; it satisfies
+/// only `present(anyone)` in its layer and never a named member/group test.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShownFront<'a> {
+    pub named: &'a [Presence],
+    pub anonymous_layers: &'a [String],
+}
+
+pub type Shown<'a> = [(&'a str, ShownFront<'a>)];
 const MINUTE: i128 = 60_000;
 const DAY: i128 = 86_400_000;
 
@@ -144,26 +199,64 @@ pub fn eval(cfg: &Config, fronts: &Recorded<'_>, at: i64, expr: &Value) -> bool 
     if !valid(expr) {
         return false;
     }
-    eval_valid(cfg, fronts, at, expr)
+    eval_valid_where(cfg, at, expr, &|front| {
+        fronts.iter().find(|(id, _)| *id == front).map(|(_, entries)| PresenceSet::Named(entries))
+    })
 }
 
-fn eval_valid(cfg: &Config, fronts: &Recorded<'_>, at: i64, e: &Value) -> bool {
+/// Evaluate a row condition from what an external viewer is shown (released views, or a
+/// `Reveal`'s planned candidates): named entries plus layers carrying an anonymous `Someone`.
+/// Anonymous presence satisfies only `present(anyone)` in its layer and never invents a member id
+/// for a named member/group test; negations see the same truth value.
+pub fn eval_shown(cfg: &Config, fronts: &Shown<'_>, at: i64, expr: &Value) -> bool {
+    if !valid(expr) {
+        return false;
+    }
+    eval_valid_where(cfg, at, expr, &|front| {
+        fronts.iter().find(|(id, _)| *id == front).map(|(_, shown)| PresenceSet::Shown(*shown))
+    })
+}
+
+#[derive(Clone, Copy)]
+enum PresenceSet<'a> {
+    Named(&'a [Presence]),
+    Shown(ShownFront<'a>),
+}
+
+impl PresenceSet<'_> {
+    fn named(&self) -> &[Presence] {
+        match self {
+            PresenceSet::Named(entries) => entries,
+            PresenceSet::Shown(shown) => shown.named,
+        }
+    }
+
+    fn anonymous_layers(&self) -> &[String] {
+        match self {
+            PresenceSet::Named(_) => &[],
+            PresenceSet::Shown(shown) => shown.anonymous_layers,
+        }
+    }
+}
+
+fn eval_valid_where<'a>(cfg: &Config, at: i64, e: &Value, find: &dyn Fn(&str) -> Option<PresenceSet<'a>>) -> bool {
     if let Some(b) = e.as_bool() {
         return b;
     }
     if let Some(xs) = e.get("all").and_then(Value::as_array) {
-        return xs.iter().all(|x| eval_valid(cfg, fronts, at, x));
+        return xs.iter().all(|x| eval_valid_where(cfg, at, x, find));
     }
     if let Some(xs) = e.get("any").and_then(Value::as_array) {
-        return xs.iter().any(|x| eval_valid(cfg, fronts, at, x));
+        return xs.iter().any(|x| eval_valid_where(cfg, at, x, find));
     }
     if let Some(x) = e.get("not") {
-        return !eval_valid(cfg, fronts, at, x);
+        return !eval_valid_where(cfg, at, x, find);
     }
     if let Some(p) = e.get("present") {
         let front = p["front"].as_str().unwrap_or(&cfg.account_id);
-        let Some((_, entries)) = fronts.iter().find(|(id, _)| *id == front) else { return false };
+        let Some(entries) = find(front) else { return false };
         let who = &p["who"];
+        let anyone = who == "anyone";
         let ids: Vec<String> = if let Some(m) = who["member"].as_str() {
             lineage::resolve_current(&cfg.lineage, &[m.to_string()], at)
         } else if let Some(g) = who["group"].as_str() {
@@ -175,20 +268,22 @@ fn eval_valid(cfg: &Config, fronts: &Recorded<'_>, at: i64, e: &Value) -> bool {
         } else {
             Vec::new()
         };
-        return entries.iter().any(|p| {
-            if p.subject_type != SubjectType::Member
-                || e["present"].get("layers").is_some_and(|ls| !ls.as_array().unwrap().iter().any(|l| l == &p.layer_id))
-            {
+        let layer_ok = |layer: &str| {
+            p.get("layers")
+                .is_none_or(|ls| ls.as_array().is_some_and(|xs| xs.iter().any(|l| l.as_str() == Some(layer))))
+        };
+        let named_any = entries.named().iter().any(|p| {
+            if p.subject_type != SubjectType::Member || !layer_ok(&p.layer_id) {
                 return false;
             }
-            let matches =
-                |id: &String| cfg.members.get(id).is_some_and(|m| m.active()) && (who == "anyone" || ids.contains(id));
+            let matches = |id: &String| cfg.members.get(id).is_some_and(|m| m.active()) && (anyone || ids.contains(id));
             if cfg.lineage.remaps.is_empty() {
                 matches(&p.subject_id)
             } else {
                 lineage::resolve_current(&cfg.lineage, std::slice::from_ref(&p.subject_id), at).iter().any(matches)
             }
         });
+        return named_any || (anyone && entries.anonymous_layers().iter().any(|layer| layer_ok(layer)));
     }
     let t = &e["time"];
     let Some(off) = offset(&cfg.time_rules, at) else { return false };
@@ -231,9 +326,50 @@ pub fn eligibility(cfg: &Config, fronts: &Recorded<'_>, at: i64) -> Vec<bool> {
     cfg.relations.iter().map(|r| r.condition.as_ref().is_none_or(|e| eval(cfg, fronts, at, e))).collect()
 }
 
-/// Nearest bounds for every condition's local-time boundaries. Offset changes
-/// and coverage are also bounds, including when `at` is outside coverage.
-pub fn next_time_bounds(cfg: &Config, at: i64) -> (i64, i64) {
+/// External `one_shown` eligibility (§1.6): a row condition must name nothing hidden from the
+/// viewer and be true against the viewer's released views. This is the only reader of
+/// `Relation.condition` for that pass; callers pass their shared `visit_present` visibility test.
+pub fn external_eligibility(
+    cfg: &Config,
+    fronts: &Recorded<'_>,
+    at: i64,
+    mut names_visible: impl FnMut(&Value) -> bool,
+) -> Vec<bool> {
+    cfg.relations
+        .iter()
+        .map(|r| match &r.condition {
+            None => true,
+            Some(e) => names_visible(e) && eval(cfg, fronts, at, e),
+        })
+        .collect()
+}
+
+/// The externally shown variant of [`external_eligibility`] (§1.6): conditions read released
+/// views (and a `Reveal`'s planned candidates), including anonymous `Someone` presence for
+/// `present(anyone)` without a fake id.
+pub fn external_eligibility_shown(
+    cfg: &Config,
+    fronts: &Shown<'_>,
+    at: i64,
+    mut names_visible: impl FnMut(&Value) -> bool,
+) -> Vec<bool> {
+    cfg.relations
+        .iter()
+        .map(|r| match &r.condition {
+            None => true,
+            Some(e) => names_visible(e) && eval_shown(cfg, fronts, at, e),
+        })
+        .collect()
+}
+
+/// Nearest bounds for the given conditions' local-time boundaries. Offset changes and coverage
+/// are also bounds, including when `at` is outside coverage. Shared by [`next_time_bounds`] and
+/// the external release planner (which has one condition expression and no `Config` row).
+pub fn next_time_bounds_for<'a>(
+    rules: &TimeRules,
+    conditions: impl IntoIterator<Item = &'a Value>,
+    at: i64,
+) -> (i64, i64) {
     let mut lo = i64::MIN;
     let mut hi = i64::MAX;
     let mut add = |b: i128| {
@@ -241,13 +377,13 @@ pub fn next_time_bounds(cfg: &Config, at: i64) -> (i64, i64) {
             if b <= at { lo = lo.max(b) } else { hi = hi.min(b) }
         }
     };
-    for &(t, _) in &cfg.time_rules.transitions {
+    for &(t, _) in &rules.transitions {
         add(t.into());
     }
-    if !cfg.time_rules.transitions.is_empty() {
-        add(cfg.time_rules.covered_until.into());
+    if !rules.transitions.is_empty() {
+        add(rules.covered_until.into());
     }
-    if let Some(off) = offset(&cfg.time_rules, at) {
+    if let Some(off) = offset(rules, at) {
         let off = i128::from(off) * MINUTE;
         let day = (i128::from(at) + off).div_euclid(DAY);
         fn visit(e: &Value, day: i128, off: i128, add: &mut impl FnMut(i128)) {
@@ -269,46 +405,46 @@ pub fn next_time_bounds(cfg: &Config, at: i64) -> (i64, i64) {
                 visit(x, day, off, add);
             }
         }
-        for r in &cfg.relations {
-            if let Some(e) = &r.condition {
-                visit(e, day, off, &mut add);
-            }
+        for e in conditions {
+            visit(e, day, off, &mut add);
         }
     }
     (lo, hi)
 }
 
+/// Nearest bounds for every condition's local-time boundaries. Offset changes
+/// and coverage are also bounds, including when `at` is outside coverage.
+pub fn next_time_bounds(cfg: &Config, at: i64) -> (i64, i64) {
+    next_time_bounds_for(&cfg.time_rules, cfg.relations.iter().filter_map(|r| r.condition.as_ref()), at)
+}
+
+/// The earliest explicit UTC instant strictly after `from` at which `condition` may change truth,
+/// using only the caller's explicit offset schedule (`TimeRules`), never an OS time zone.
+pub fn next_time_boundary(rules: &TimeRules, condition: &Value, from: i64) -> Option<i64> {
+    let (_, hi) = next_time_bounds_for(rules, std::iter::once(condition), from);
+    (hi != i64::MAX && hi > from).then_some(hi)
+}
+
 /// All explicit ids in a condition, shared by server ingest and access/reference.
 /// An unknown id is left to the caller's usual offline-ordering ownership rule.
 pub fn references(op: &Op) -> Vec<(&'static str, &str)> {
-    fn walk<'a>(e: &'a Value, out: &mut Vec<(&'static str, &'a str)>) {
-        if let Some(p) = e.get("present") {
-            for (key, table) in [("member", "member"), ("group", "member_group")] {
-                if let Some(id) = p["who"][key].as_str() {
+    let mut out = Vec::new();
+    if let Some(e) = op.payload.get("condition") {
+        visit_present(e, &mut |r| {
+            for (id, table) in [(r.who_member, "member"), (r.who_group, "member_group")] {
+                if let Some(id) = id {
                     out.push((table, id));
                 }
             }
-            if let Some(id) = p["front"].as_str() {
+            if let Some(id) = r.front {
                 out.push(("named_front", id));
             }
-            for l in p["layers"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            for l in r.layers {
                 if !matches!(l, "front" | "cocon" | "present") {
                     out.push(("front_layer", l));
                 }
             }
-        }
-        for k in ["all", "any"] {
-            for x in e.get(k).and_then(Value::as_array).into_iter().flatten() {
-                walk(x, out);
-            }
-        }
-        if let Some(x) = e.get("not") {
-            walk(x, out);
-        }
-    }
-    let mut out = Vec::new();
-    if let Some(e) = op.payload.get("condition") {
-        walk(e, &mut out);
+        });
     }
     out
 }

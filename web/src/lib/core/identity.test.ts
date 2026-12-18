@@ -48,7 +48,12 @@ function collect(dir: URL, prefix: string) {
     if (entry.isDirectory()) {
       if (entry.name === 'held' || entry.name === 'records') continue;
       collect(new URL(`${entry.name}/`, dir), `${prefix}${entry.name}/`);
-    } else if (entry.name.endsWith('.json') && entry.name !== 'dual_groups.json') {
+    } else if (
+      entry.name.endsWith('.json') &&
+      entry.name !== 'dual_groups.json' &&
+      entry.name !== 'release_plan.json' &&
+      entry.name !== 'one_shown_external.json'
+    ) {
       const file = `${prefix}${entry.name}`;
       const data = JSON.parse(readFileSync(new URL(entry.name, dir), 'utf8')) as {
         cases?: Record<string, unknown>[];

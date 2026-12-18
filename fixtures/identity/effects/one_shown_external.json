@@ -1,0 +1,2576 @@
+{
+  "description": "R2f1 v3 hand-derived external one_shown cases (IDENTITY §1.3, §1.6 Φ₃ others, §5.2-5.3, §5.4.1, §6.7, D-538): viewer-eligible released structure only, private rows/remaps and hidden ends/condition names excluded before claims, canonical eligibility/display rules and D-538 co-heir non-suppression, released-lineage expansion of Reveal candidates preserving order/primary, and anonymous Someone presence satisfying present(anyone) including under negation without a fake member id.",
+  "cases": [
+    {
+      "name": "coheir non-dual split never suppresses within one member end",
+      "why": "D-538: on a non-Dual one_shown type, x and y are co-heirs of one expanded member end (split remap); the pair x–y is skipped, so neither is hidden.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "x": {
+            "id": "x",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "y": {
+            "id": "y",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ]
+          }
+        ],
+        "lineage": {
+          "remaps": [
+            {
+              "id": "rm",
+              "effective_at": 1,
+              "scope": "partial",
+              "visibility": {
+                "mode": "server"
+              },
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "x",
+                    "y"
+                  ],
+                  "mode": "replaced",
+                  "past": "keep",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "x",
+          "y"
+        ]
+      },
+      "expect": []
+    },
+    {
+      "name": "coheir non-dual split with another member suppresses only that member",
+      "why": "D-538 applies to every one_shown type: x and y still compete against b, so the lead half x keeps and b hides; x and y both stay.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "x": {
+            "id": "x",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "y": {
+            "id": "y",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ]
+          }
+        ],
+        "lineage": {
+          "remaps": [
+            {
+              "id": "rm",
+              "effective_at": 1,
+              "scope": "partial",
+              "visibility": {
+                "mode": "server"
+              },
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "x",
+                    "y"
+                  ],
+                  "mode": "replaced",
+                  "past": "keep",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "x",
+          "y",
+          "b"
+        ]
+      },
+      "expect": [
+        "b"
+      ]
+    },
+    {
+      "name": "group-end members compete normally",
+      "why": "D-538: distinct members expanded from a group end are unrelated members and x-y suppresses y; the row also has a member end m so it is non-degenerate under §5.3 step 1 (a single group end is inactive).",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "x": {
+            "id": "x",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "y": {
+            "id": "y",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "m": {
+            "id": "m",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "groups": {
+          "g": {
+            "id": "g",
+            "visibility": {
+              "mode": "server"
+            },
+            "members": [
+              "x",
+              "y"
+            ]
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "m"
+              },
+              {
+                "role": "peer",
+                "kind": "group",
+                "id": "g"
+              }
+            ]
+          }
+        ]
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "x",
+          "y"
+        ]
+      },
+      "expect": [
+        "y"
+      ]
+    },
+    {
+      "name": "private row and private remap excluded before claims",
+      "why": "§1.6/§4.8: only r.rows rows are eligible; r_priv (higher-priority off) and the private remap x→z are ignored, so visible r_vis suppresses b.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "x": {
+            "id": "x",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "z": {
+            "id": "z",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_off": {
+            "id": "t_off",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 99,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": "off"
+            }
+          },
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r_priv",
+            "type_id": "t_off",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "x"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ]
+          },
+          {
+            "id": "r_vis",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "x"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ]
+          }
+        ],
+        "lineage": {
+          "remaps": [
+            {
+              "id": "rmp",
+              "effective_at": 0,
+              "scope": "partial",
+              "visibility": {
+                "mode": "private"
+              },
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "x"
+                  ],
+                  "to": [
+                    "z"
+                  ],
+                  "mode": "replaced",
+                  "past": "keep",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "rows": [
+        "r_vis"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "x",
+          "b"
+        ]
+      },
+      "expect": [
+        "b"
+      ]
+    },
+    {
+      "name": "hidden condition reads only released presence",
+      "why": "§1.6 E.1: a condition on front F reads r.front[F] (empty released view), never the planned candidates of another revealed front G; the row is inactive.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "condition": {
+              "present": {
+                "who": {
+                  "member": "a"
+                },
+                "front": "F"
+              }
+            }
+          }
+        ]
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {
+        "F": []
+      },
+      "surface": {
+        "kind": "reveal",
+        "front": "G",
+        "candidates": [
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "a",
+            "level": "front",
+            "is_primary": false
+          },
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "b",
+            "level": "front",
+            "is_primary": false
+          }
+        ]
+      },
+      "expect": []
+    },
+    {
+      "name": "reveal own front condition reads planned candidates",
+      "why": "§1.6: the Reveal's own front G reads its planned candidates (b is present), so the row is active and b keeps before c, hiding c.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "c": {
+            "id": "c",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "c"
+              }
+            ],
+            "condition": {
+              "present": {
+                "who": {
+                  "member": "b"
+                },
+                "front": "G"
+              }
+            }
+          }
+        ]
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {
+        "G": []
+      },
+      "surface": {
+        "kind": "reveal",
+        "front": "G",
+        "candidates": [
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "b",
+            "level": "front",
+            "is_primary": false
+          },
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "c",
+            "level": "front",
+            "is_primary": false
+          }
+        ]
+      },
+      "expect": [
+        "c"
+      ]
+    },
+    {
+      "name": "hidden condition names hidden member and unknown layer fail closed",
+      "why": "§1.6 E.1/AE.2: a condition naming hidden member h (even under not) or an ungranted/unknown layer is ineligible and suppresses nobody.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "h": {
+            "id": "h",
+            "visibility": {
+              "mode": "private"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r_bad_layer",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "condition": {
+              "not": {
+                "present": {
+                  "who": "anyone",
+                  "front": "G",
+                  "layers": [
+                    "secret"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "id": "r_hidden_member",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "condition": {
+              "present": {
+                "who": {
+                  "member": "h"
+                },
+                "front": "G"
+              }
+            }
+          },
+          {
+            "id": "r_not_hidden",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "condition": {
+              "not": {
+                "present": {
+                  "who": {
+                    "member": "h"
+                  },
+                  "front": "G"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "rows": [
+        "r_bad_layer",
+        "r_hidden_member",
+        "r_not_hidden"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "reveal",
+        "front": "G",
+        "candidates": [
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "a",
+            "level": "front",
+            "is_primary": false
+          },
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "b",
+            "level": "front",
+            "is_primary": false
+          }
+        ]
+      },
+      "expect": []
+    },
+    {
+      "name": "hidden ends exclude row before claims",
+      "why": "§1.6/§5.2: a hidden member end, a group end with a hidden member or hidden group visibility, and a state end exclude each row before priority; only the all-visible r_vis suppresses c.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "private"
+            }
+          },
+          "c": {
+            "id": "c",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "groups": {
+          "g_visible_members_hidden_one": {
+            "id": "g_visible_members_hidden_one",
+            "visibility": {
+              "mode": "server"
+            },
+            "members": [
+              "a",
+              "b",
+              "c"
+            ]
+          },
+          "g_priv": {
+            "id": "g_priv",
+            "visibility": {
+              "mode": "private"
+            },
+            "members": [
+              "a",
+              "c"
+            ]
+          }
+        },
+        "states": {
+          "s": {
+            "id": "s"
+          }
+        },
+        "types": {
+          "t_off": {
+            "id": "t_off",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 60,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": "off"
+            }
+          },
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r_group",
+            "type_id": "t_off",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "group",
+                "id": "g_visible_members_hidden_one"
+              }
+            ]
+          },
+          {
+            "id": "r_group_priv",
+            "type_id": "t_off",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "group",
+                "id": "g_priv"
+              }
+            ]
+          },
+          {
+            "id": "r_hidden",
+            "type_id": "t_off",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "c"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ]
+          },
+          {
+            "id": "r_state",
+            "type_id": "t_off",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "state",
+                "id": "s"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              }
+            ]
+          },
+          {
+            "id": "r_vis",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "c"
+              }
+            ]
+          }
+        ]
+      },
+      "rows": [
+        "r_group",
+        "r_group_priv",
+        "r_hidden",
+        "r_state",
+        "r_vis"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "a",
+          "b",
+          "c"
+        ]
+      },
+      "expect": [
+        "c"
+      ]
+    },
+    {
+      "name": "directory picks expanded end order lead half",
+      "why": "§1.6: Surface::Directory candidates are open and pick is the row's expanded end order alone; stored end order b then a keeps b and hides a.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              }
+            ]
+          }
+        ]
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "a",
+          "b"
+        ]
+      },
+      "expect": [
+        "a"
+      ]
+    },
+    {
+      "name": "reveal picks reveal order and primary",
+      "why": "§1.6: Surface::Reveal pick follows reveal order; the same b–a row with candidates a then b keeps a and hides b.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              }
+            ]
+          }
+        ]
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "reveal",
+        "front": "acct",
+        "candidates": [
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "a",
+            "level": "front",
+            "is_primary": false
+          },
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "b",
+            "level": "front",
+            "is_primary": false
+          }
+        ]
+      },
+      "expect": [
+        "b"
+      ]
+    },
+    {
+      "name": "reveal prefers the first primary",
+      "why": "§1.6: pick prefers the first primary in front order, then first present; b is primary after a, but primary wins over order, so a is hidden.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ]
+          }
+        ]
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "reveal",
+        "front": "acct",
+        "candidates": [
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "a",
+            "level": "front",
+            "is_primary": false
+          },
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "b",
+            "level": "front",
+            "is_primary": true
+          }
+        ]
+      },
+      "expect": [
+        "a"
+      ]
+    },
+    {
+      "name": "degenerate single group end claims nothing",
+      "why": "§5.3 step 1: a row with only one group end has one unexpanded key and is inactive; it suppresses nobody even though the group expands to x and y.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "x": {
+            "id": "x",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "y": {
+            "id": "y",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "groups": {
+          "g": {
+            "id": "g",
+            "visibility": {
+              "mode": "server"
+            },
+            "members": [
+              "x",
+              "y"
+            ]
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "group",
+                "id": "g"
+              }
+            ]
+          }
+        ]
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "x",
+          "y"
+        ]
+      },
+      "expect": []
+    },
+    {
+      "name": "exclusive type sets newer overlapping row aside",
+      "why": "§5.3 step 2: r1(A,B created_seq 1) keeps its exclusive endpoints and r2(A,C created_seq 2) is set aside; canonical eligibility therefore suppresses only B, never C. An independent per-row pass would hide both.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "c": {
+            "id": "c",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_ex": {
+            "id": "t_ex",
+            "is_symmetric": true,
+            "directional": false,
+            "exclusive": true,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "t_ex",
+            "created_seq": 1,
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ]
+          },
+          {
+            "id": "r2",
+            "type_id": "t_ex",
+            "created_seq": 2,
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "c"
+              }
+            ]
+          }
+        ]
+      },
+      "rows": [
+        "r1",
+        "r2"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "a",
+          "b",
+          "c"
+        ]
+      },
+      "expect": [
+        "b"
+      ]
+    },
+    {
+      "name": "unreciprocated reciprocal row claims nothing",
+      "why": "§5.3 step 2: a lone A -> B row of a reciprocal type forms an incomplete unit and is dropped before claims, so it suppresses nobody until the reverse row exists.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_rec": {
+            "id": "t_rec",
+            "is_symmetric": false,
+            "directional": true,
+            "reciprocal": true,
+            "priority": 25,
+            "ends": {
+              "from": [
+                "member"
+              ],
+              "to": [
+                "member"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_rec",
+            "created_seq": 1,
+            "ends": [
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "to",
+                "kind": "member",
+                "id": "b"
+              }
+            ]
+          }
+        ]
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "a",
+          "b"
+        ]
+      },
+      "expect": []
+    },
+    {
+      "name": "connected dual rows leading off keeps all visible",
+      "why": "§5.4.1/D-538: Dual rows sharing B combine into one component led by the higher-priority r_off row; its off effect applies to every pair in A,B,C, so no member is hidden even though r_on alone would hide C.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "c": {
+            "id": "c",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "85098849-e0b1-82f6-b36c-d29de2c3902b": {
+            "id": "85098849-e0b1-82f6-b36c-d29de2c3902b",
+            "arity": "group",
+            "template": "dual",
+            "is_symmetric": true,
+            "directional": false,
+            "reciprocal": false,
+            "transitive": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r_off",
+            "type_id": "85098849-e0b1-82f6-b36c-d29de2c3902b",
+            "priority": 30,
+            "created_seq": 1,
+            "effects": {
+              "one_shown": "off"
+            },
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ]
+          },
+          {
+            "id": "r_on",
+            "type_id": "85098849-e0b1-82f6-b36c-d29de2c3902b",
+            "priority": 25,
+            "created_seq": 2,
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "c"
+              }
+            ]
+          }
+        ]
+      },
+      "rows": [
+        "r_off",
+        "r_on"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "a",
+          "b",
+          "c"
+        ]
+      },
+      "expect": []
+    },
+    {
+      "name": "connected dual rows leading on form cross-row pair",
+      "why": "§5.4.1/D-538: the combined Dual component led by r_lead(A,B) has members A,B,C (late lower-priority bridge B-C). Its on effect decides the cross-row pair A-C too, so A keeps and both B and C hide; per-row handling would leave C visible.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "c": {
+            "id": "c",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "85098849-e0b1-82f6-b36c-d29de2c3902b": {
+            "id": "85098849-e0b1-82f6-b36c-d29de2c3902b",
+            "arity": "group",
+            "template": "dual",
+            "is_symmetric": true,
+            "directional": false,
+            "reciprocal": false,
+            "transitive": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r_bridge",
+            "type_id": "85098849-e0b1-82f6-b36c-d29de2c3902b",
+            "priority": 25,
+            "created_seq": 2,
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "c"
+              }
+            ]
+          },
+          {
+            "id": "r_lead",
+            "type_id": "85098849-e0b1-82f6-b36c-d29de2c3902b",
+            "priority": 30,
+            "created_seq": 1,
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ]
+          }
+        ]
+      },
+      "rows": [
+        "r_lead",
+        "r_bridge"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "a",
+          "b",
+          "c"
+        ]
+      },
+      "expect": [
+        "b",
+        "c"
+      ]
+    },
+    {
+      "name": "M2 anonymous presence satisfies present anyone",
+      "why": "M2/IDENTITY §1.6: r.front[G] shows Someone(front), so the viewer is shown that someone is present on G. A row condition present(anyone, front G) is true and its one_shown others rule hides b.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "h": {
+            "id": "h",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "x": {
+            "id": "x",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "y": {
+            "id": "y",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "condition": {
+              "present": {
+                "who": "anyone",
+                "front": "G"
+              }
+            }
+          }
+        ]
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {
+        "G": [
+          {
+            "t": "someone",
+            "level": "front"
+          }
+        ]
+      },
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "a",
+          "b"
+        ]
+      },
+      "expect": [
+        "b"
+      ]
+    },
+    {
+      "name": "M2 negated anyone present is false when only Someone is shown",
+      "why": "M2/IDENTITY §1.6: Someone(front) on G makes present(anyone) true and not present(anyone) false, so r is ineligible and suppresses nobody (not treating an anonymous presence as absent).",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "h": {
+            "id": "h",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "x": {
+            "id": "x",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "y": {
+            "id": "y",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "condition": {
+              "not": {
+                "present": {
+                  "who": "anyone",
+                  "front": "G"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {
+        "G": [
+          {
+            "t": "someone",
+            "level": "front"
+          }
+        ]
+      },
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "a",
+          "b"
+        ]
+      },
+      "expect": []
+    },
+    {
+      "name": "M3 reveal recorded id expands through released lineage before D-538 pairs",
+      "why": "M3/D-538: a shared released remap reads recorded a as co-heirs x,y. Reveal candidates [a,b] expand canonically to candidates x,y,b (preserving recorded order); x,y are one expanded member end so they never suppress each other, while each competes with b at the same recorded rank and the lead heir keeps, hiding b.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "h": {
+            "id": "h",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "x": {
+            "id": "x",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "y": {
+            "id": "y",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ]
+          }
+        ],
+        "lineage": {
+          "remaps": [
+            {
+              "id": "rm",
+              "effective_at": 1,
+              "scope": "partial",
+              "visibility": {
+                "mode": "server"
+              },
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "x",
+                    "y"
+                  ],
+                  "mode": "replaced",
+                  "past": "keep",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "reveal",
+        "front": "acct",
+        "candidates": [
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "a",
+            "level": "front",
+            "is_primary": false
+          },
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "b",
+            "level": "front",
+            "is_primary": false
+          }
+        ]
+      },
+      "expect": [
+        "b"
+      ]
+    },
+    {
+      "name": "M3 reveal recorded id preserves primary across co-heirs",
+      "why": "M3/D-538: reveal candidates [b(non-primary), a(primary)] expand a to co-heirs x,y with the recorded primary rank preserved; both co-heirs beat b and b is hidden. Without lineage expansion the rule would intersect only b and never form a pair.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "h": {
+            "id": "h",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "x": {
+            "id": "x",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "y": {
+            "id": "y",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ]
+          }
+        ],
+        "lineage": {
+          "remaps": [
+            {
+              "id": "rm",
+              "effective_at": 1,
+              "scope": "partial",
+              "visibility": {
+                "mode": "server"
+              },
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "x",
+                    "y"
+                  ],
+                  "mode": "replaced",
+                  "past": "keep",
+                  "counts": "merged",
+                  "handles": "keep"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {},
+      "surface": {
+        "kind": "reveal",
+        "front": "acct",
+        "candidates": [
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "b",
+            "level": "front",
+            "is_primary": false
+          },
+          {
+            "t": "subject",
+            "subject_type": "member",
+            "subject_id": "a",
+            "level": "front",
+            "is_primary": true
+          }
+        ]
+      },
+      "expect": [
+        "b"
+      ]
+    },
+    {
+      "name": "Layer on H only, testing not present on G",
+      "why": "A layer visible only on H cannot authorize a clause on G, even under negation.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "h": {
+            "id": "h",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "x": {
+            "id": "x",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "y": {
+            "id": "y",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "condition": {
+              "not": {
+                "present": {
+                  "who": "anyone",
+                  "front": "G",
+                  "layers": [
+                    "secret"
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {
+        "G": [
+          {
+            "t": "someone",
+            "level": "front"
+          }
+        ],
+        "H": [
+          {
+            "t": "someone",
+            "level": "secret"
+          }
+        ]
+      },
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "a",
+          "b"
+        ]
+      },
+      "expect": []
+    },
+    {
+      "name": "Layer on H only, testing present on G",
+      "why": "A layer visible only on H cannot authorize a clause on G, even under negation.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "h": {
+            "id": "h",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "x": {
+            "id": "x",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "y": {
+            "id": "y",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "condition": {
+              "present": {
+                "who": "anyone",
+                "front": "G",
+                "layers": [
+                  "secret"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {
+        "G": [
+          {
+            "t": "someone",
+            "level": "front"
+          }
+        ],
+        "H": [
+          {
+            "t": "someone",
+            "level": "secret"
+          }
+        ]
+      },
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "a",
+          "b"
+        ]
+      },
+      "expect": []
+    },
+    {
+      "name": "Layer on H only, testing present on H",
+      "why": "A layer visible only on H cannot authorize a clause on G, even under negation.",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "b": {
+            "id": "b",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "h": {
+            "id": "h",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "x": {
+            "id": "x",
+            "visibility": {
+              "mode": "server"
+            }
+          },
+          "y": {
+            "id": "y",
+            "visibility": {
+              "mode": "server"
+            }
+          }
+        },
+        "types": {
+          "t_on": {
+            "id": "t_on",
+            "is_symmetric": true,
+            "directional": false,
+            "priority": 25,
+            "ends": {
+              "peer": [
+                "member",
+                "group",
+                "state"
+              ]
+            },
+            "effects": {
+              "one_shown": {
+                "scopes": [
+                  "others"
+                ]
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r",
+            "type_id": "t_on",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "condition": {
+              "present": {
+                "who": "anyone",
+                "front": "H",
+                "layers": [
+                  "secret"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "rows": [
+        "r"
+      ],
+      "at": 10,
+      "front": {
+        "G": [
+          {
+            "t": "someone",
+            "level": "front"
+          }
+        ],
+        "H": [
+          {
+            "t": "someone",
+            "level": "secret"
+          }
+        ]
+      },
+      "surface": {
+        "kind": "directory",
+        "open": [
+          "a",
+          "b"
+        ]
+      },
+      "expect": [
+        "b"
+      ]
+    }
+  ]
+}
