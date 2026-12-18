@@ -1263,7 +1263,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         val frontLines = remember(switchLines, handover, messages.lastOrNull()?.occurredAt, replySpeakerId) { if (!handoverMode || handover == null) switchLines else
             (switchLines + Handover.ackLines(handover, model.handoverMessages, ::nameOf) +
                 listOfNotNull(Handover.sinceLine(handover.lastFronted, replySpeakerId?.let(::nameOf), messages.lastOrNull()?.occurredAt))).sortedBy { it.at } }
-        val everywhere = remember(model, viewingAs) {
+        val everywhere = remember(model, viewingAs, shownNow) {
             model.chatMessages.filterKeys { shownNow(it) }.values.flatten().associateBy { it.id }
         }
         LaunchedEffect(newest, readerId, currentPane, history.target, followNext) {
