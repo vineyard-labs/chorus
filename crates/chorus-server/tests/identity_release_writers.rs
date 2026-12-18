@@ -5,6 +5,15 @@ fn copied_policy(source: &str) -> bool {
         || source.contains("fn changes_policy(")
 }
 
+// Parking asks the notifier's policy_edit and access::identity's classifier, and keeps no pref list.
+fn routes_through_choke_points(source: &str) -> bool {
+    source.contains("notifier::policy_edit(")
+        && source.contains("identity::changes_config(")
+        && !["identity_pref", "pref.*", "'pref.", "follow_ceiling", "fronting_layers"]
+            .iter()
+            .any(|s| source.contains(s))
+}
+
 fn bypass(source: &str) -> bool {
     let sql = source.to_ascii_lowercase().replace(['"', '\u{60}', '[', ']', '\\'], "");
     // Ban references themselves, including consts used in formatted SQL.
@@ -25,7 +34,7 @@ fn journal_has_one_writer() {
                     assert!(!copied_policy(&source), "{}", path.display());
                 }
                 if path.ends_with("src/identity_release.rs") {
-                    assert!(source.contains("notifier::policy_edit("));
+                    assert!(routes_through_choke_points(&source));
                     continue;
                 }
                 for line in source.lines() {
@@ -43,6 +52,11 @@ fn journal_has_one_writer() {
 fn planted_bypass() {
     assert!(copied_policy(r#""bucket.unassign" => true"#));
     assert!(copied_policy("kind GLOB 'bucket.*'"));
+    let good = "notifier::policy_edit(a) identity::changes_config(b)";
+    assert!(routes_through_choke_points(good));
+    assert!(!routes_through_choke_points("notifier::policy_edit(a)"));
+    assert!(!routes_through_choke_points(&format!("{good} kind GLOB 'pref.*'")));
+    assert!(!routes_through_choke_points(&format!("{good} key == \"identity.fronting_layers\"")));
     for sql in [
         "UPDATE OR ABORT main.identity_release_viewer",
         "delete\nfrom identity_companion_stage",

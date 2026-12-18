@@ -120,11 +120,12 @@ impl Candidate {
         for scope in scopes {
             let mut rows = st.query(params![scope, self.seq])?;
             while let Some(row) = rows.next()? {
+                let (kind, payload) = (row.get::<_, String>(0)?, serde_json::from_str(&row.get::<_, String>(1)?)?);
                 if row.get::<_, bool>(2)?
-                    || crate::notifier::policy_edit(
-                        &row.get::<_, String>(0)?,
-                        &serde_json::from_str(&row.get::<_, String>(1)?)?,
-                    )
+                    || crate::notifier::policy_edit(&kind, &payload)
+                    // a rename is Config for the cache but changes no release: member.set is judged by
+                    // the SQL visibility keys above
+                    || (kind != "member.set" && crate::access::identity::changes_config(&kind, &payload))
                 {
                     return Ok(false);
                 }
