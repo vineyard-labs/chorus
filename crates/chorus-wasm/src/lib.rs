@@ -830,6 +830,16 @@ impl WebReplica {
 
 // ---- R2r device resolver bindings (IDENTITY_STEP2 row R2r) ----
 
+#[wasm_bindgen(js_name = "identityPreviewType")]
+pub fn identity_preview_type(cfg: &str, moment: &str, change: &str) -> Result<String, JsError> {
+    wrap(api::identity_preview_type(cfg, moment, change))
+}
+
+#[wasm_bindgen(js_name = "identityPreviewRelation")]
+pub fn identity_preview_relation(cfg: &str, moment: &str, change: &str) -> Result<String, JsError> {
+    wrap(api::identity_preview_relation(cfg, moment, change))
+}
+
 /// The device resolver DTO (`chorus_core::api::identity_resolve`): `cfg` is `{config}` or
 /// `{projection, account}`, `moment` is `{at, presence, reader?, chats?, query?}`.
 #[wasm_bindgen(js_name = "identityResolve")]
