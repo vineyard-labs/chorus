@@ -97,44 +97,6 @@ fn describe(cfg: &Config, clause: &Clause<'_>, copy: &Copy<'_>) -> String {
     parts.join(" and ")
 }
 
-/// Describe one satisfied clause in an already resolved probe without enumerating
-/// alternatives or spending another synthetic scenario.
-pub(in crate::identity) fn observed(
-    cfg: &Config,
-    fronts: &Recorded<'_>,
-    at: i64,
-    expr: &Value,
-    copy: &Copy<'_>,
-) -> Option<String> {
-    fn collect<'a>(e: &'a Value, on: bool, accepts: &impl Fn(&Value) -> bool, out: &mut Clause<'a>) {
-        if let Some(x) = e.get("not") {
-            return collect(x, !on, accepts, out);
-        }
-        for key in ["any", "all"] {
-            if let Some(xs) = e[key].as_array() {
-                let every = (key == "all") == on;
-                for x in xs {
-                    if every || accepts(x) == on {
-                        collect(x, on, accepts, out);
-                        if !every {
-                            break;
-                        }
-                    }
-                }
-                return;
-            }
-        }
-        out.push((e, on));
-    }
-    let accepts = |e: &Value| eval(cfg, fronts, at, e);
-    if !accepts(expr) {
-        return None;
-    }
-    let mut clause = vec![];
-    collect(expr, true, &accepts, &mut clause);
-    Some(describe(cfg, &clause, copy))
-}
-
 /// Shared across all expressions in one preview, including unsuccessful searches.
 pub(in crate::identity) struct Budget {
     trials: usize,

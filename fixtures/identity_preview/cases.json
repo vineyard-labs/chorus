@@ -589,25 +589,7 @@
           "m30": {"id": "m30"},
           "m31": {"id": "m31"},
           "p1": {"id": "p1"},
-          "q1": {"id": "q1"},
-          "m32": {"id": "m32"},
-          "m33": {"id": "m33"},
-          "m34": {"id": "m34"},
-          "m35": {"id": "m35"},
-          "m36": {"id": "m36"},
-          "m37": {"id": "m37"},
-          "m38": {"id": "m38"},
-          "m39": {"id": "m39"},
-          "m40": {"id": "m40"},
-          "m41": {"id": "m41"},
-          "m42": {"id": "m42"},
-          "m43": {"id": "m43"},
-          "m44": {"id": "m44"},
-          "m45": {"id": "m45"},
-          "m46": {"id": "m46"},
-          "m47": {"id": "m47"},
-          "p2": {"id": "p2"},
-          "q2": {"id": "q2"}
+          "q1": {"id": "q1"}
         },
         "types": {"t": {"id": "t", "directional": true}},
         "relations": [
@@ -664,32 +646,6 @@
             "effects": {"see": null}
           },
           {
-            "id": "f2",
-            "type_id": "t",
-            "ends": [{"role": "from", "kind": "member", "id": "p2"}, {"role": "to", "kind": "member", "id": "q2"}],
-            "condition": {
-              "any": [
-                {"present": {"who": {"member": "m32"}}},
-                {"present": {"who": {"member": "m33"}}},
-                {"present": {"who": {"member": "m34"}}},
-                {"present": {"who": {"member": "m35"}}},
-                {"present": {"who": {"member": "m36"}}},
-                {"present": {"who": {"member": "m37"}}},
-                {"present": {"who": {"member": "m38"}}},
-                {"present": {"who": {"member": "m39"}}},
-                {"present": {"who": {"member": "m40"}}},
-                {"present": {"who": {"member": "m41"}}},
-                {"present": {"who": {"member": "m42"}}},
-                {"present": {"who": {"member": "m43"}}},
-                {"present": {"who": {"member": "m44"}}},
-                {"present": {"who": {"member": "m45"}}},
-                {"present": {"who": {"member": "m46"}}},
-                {"present": {"who": {"member": "m47"}}}
-              ]
-            },
-            "effects": {"see": null}
-          },
-          {
             "id": "z",
             "type_id": "t",
             "ends": [{"role": "from", "kind": "member", "id": "a"}, {"role": "to", "kind": "member", "id": "b"}],
@@ -720,8 +676,8 @@
       "gains": [],
       "losses": [],
       "display": [],
-      "conditional": ["When Sol is here: Ember will see Kai's private chats (1 chat: B)."],
-      "incomplete": ["f2", "z"],
+      "conditional": [],
+      "incomplete": ["f1", "z"],
       "incomplete_warning": "Some conditional changes weren't fully checked (2 relationships). They may change access too."
     }
   },
@@ -751,25 +707,7 @@
           "m14": {"id": "m14"},
           "m15": {"id": "m15"},
           "p0": {"id": "p0"},
-          "q0": {"id": "q0"},
-          "m16": {"id": "m16"},
-          "m17": {"id": "m17"},
-          "m18": {"id": "m18"},
-          "m19": {"id": "m19"},
-          "m20": {"id": "m20"},
-          "m21": {"id": "m21"},
-          "m22": {"id": "m22"},
-          "m23": {"id": "m23"},
-          "m24": {"id": "m24"},
-          "m25": {"id": "m25"},
-          "m26": {"id": "m26"},
-          "m27": {"id": "m27"},
-          "m28": {"id": "m28"},
-          "m29": {"id": "m29"},
-          "m30": {"id": "m30"},
-          "m31": {"id": "m31"},
-          "p1": {"id": "p1"},
-          "q1": {"id": "q1"}
+          "q0": {"id": "q0"}
         },
         "types": {"t": {"id": "t", "directional": true, "effects": {"see": "forward"}}},
         "relations": [
@@ -795,32 +733,6 @@
                 {"present": {"who": {"member": "m13"}}},
                 {"present": {"who": {"member": "m14"}}},
                 {"present": {"who": {"member": "m15"}}}
-              ]
-            },
-            "effects": {"see": null}
-          },
-          {
-            "id": "f1",
-            "type_id": "t",
-            "ends": [{"role": "from", "kind": "member", "id": "p1"}, {"role": "to", "kind": "member", "id": "q1"}],
-            "condition": {
-              "any": [
-                {"present": {"who": {"member": "m16"}}},
-                {"present": {"who": {"member": "m17"}}},
-                {"present": {"who": {"member": "m18"}}},
-                {"present": {"who": {"member": "m19"}}},
-                {"present": {"who": {"member": "m20"}}},
-                {"present": {"who": {"member": "m21"}}},
-                {"present": {"who": {"member": "m22"}}},
-                {"present": {"who": {"member": "m23"}}},
-                {"present": {"who": {"member": "m24"}}},
-                {"present": {"who": {"member": "m25"}}},
-                {"present": {"who": {"member": "m26"}}},
-                {"present": {"who": {"member": "m27"}}},
-                {"present": {"who": {"member": "m28"}}},
-                {"present": {"who": {"member": "m29"}}},
-                {"present": {"who": {"member": "m30"}}},
-                {"present": {"who": {"member": "m31"}}}
               ]
             },
             "effects": {"see": null}
@@ -856,7 +768,7 @@
       "gains": [],
       "losses": [],
       "display": [],
-      "conditional": ["When Sol is here: Ember will no longer see Kai's private chats (1 chat)."],
+      "conditional": [],
       "incomplete": ["z"],
       "incomplete_warning": "Some conditional changes weren't fully checked (1 relationship). They may change access too."
     }
@@ -1085,6 +997,244 @@
       "display": ["Only one of Ember and Kai will show at a time on your front card and in your member lists."],
       "conditional": [],
       "no_access_change": "No member's chat or speaking access changes."
+    }
+  },
+  {
+    "kind": "type",
+    "cfg": {
+      "config": {
+        "account_id": "us",
+        "members": {"a": {"id": "a"}, "b": {"id": "b"}, "c": {"id": "c"}},
+        "types": {"t": {"id": "t", "directional": true, "effects": {"see": "forward"}}},
+        "relations": [
+          {
+            "id": "z",
+            "type_id": "t",
+            "ends": [{"role": "from", "kind": "member", "id": "a"}, {"role": "to", "kind": "member", "id": "b"}],
+            "condition": {"present": {"who": {"member": "c"}}}
+          }
+        ]
+      }
+    },
+    "moment": {
+      "at": 0,
+      "names": {"a": "Ember", "b": "Kai", "c": "Sol", "d_b": "B"},
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "us": {
+            "id": "us",
+            "name": "Body",
+            "own": [{"subject_type": "member", "subject_id": "c", "layer_id": "front"}],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {"d_b": {"id": "d_b", "kind": "member_dm", "space": "dm", "listed": ["b"]}}
+    },
+    "change": {"id": "t", "directional": true},
+    "expect": {
+      "gains": [],
+      "losses": [],
+      "display": [],
+      "conditional": ["When Sol is here: Ember will no longer see Kai's private chats (1 chat)."],
+      "incomplete": []
+    }
+  },
+  {
+    "kind": "type",
+    "cfg": {
+      "config": {
+        "account_id": "us",
+        "members": {"a": {"id": "a"}, "b": {"id": "b"}, "c": {"id": "c"}, "g": {"id": "g"}},
+        "types": {"t": {"id": "t", "directional": true}},
+        "relations": [
+          {
+            "id": "z",
+            "type_id": "t",
+            "ends": [{"role": "from", "kind": "member", "id": "a"}, {"role": "to", "kind": "member", "id": "b"}],
+            "condition": {"not": {"present": {"who": {"member": "g"}}}}
+          }
+        ]
+      }
+    },
+    "moment": {
+      "at": 0,
+      "names": {"a": "Ember", "b": "Kai", "c": "Sol", "d_b": "B", "g": "Gil"},
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "us": {
+            "id": "us",
+            "name": "Body",
+            "own": [{"subject_type": "member", "subject_id": "c", "layer_id": "front"}],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {"d_b": {"id": "d_b", "kind": "member_dm", "space": "dm", "listed": ["b"]}}
+    },
+    "change": {"id": "t", "directional": true, "effects": {"see": "forward"}},
+    "expect": {
+      "gains": [],
+      "losses": [],
+      "display": [],
+      "conditional": ["When Gil is away: Ember will see Kai's private chats (1 chat: B)."],
+      "incomplete": []
+    }
+  },
+  {
+    "kind": "type",
+    "cfg": {
+      "config": {
+        "account_id": "us",
+        "members": {
+          "a": {"id": "a"},
+          "b": {"id": "b"},
+          "c": {"id": "c"},
+          "g": {"id": "g"},
+          "d": {"id": "d"},
+          "e": {"id": "e"}
+        },
+        "types": {"t": {"id": "t", "directional": true}},
+        "relations": [
+          {
+            "id": "z",
+            "type_id": "t",
+            "ends": [{"role": "from", "kind": "member", "id": "a"}, {"role": "to", "kind": "member", "id": "b"}],
+            "condition": {"not": {"present": {"who": {"member": "g"}}}}
+          },
+          {
+            "id": "w",
+            "type_id": "t",
+            "ends": [{"role": "from", "kind": "member", "id": "d"}, {"role": "to", "kind": "member", "id": "e"}],
+            "condition": {"present": {"who": {"member": "c"}}}
+          }
+        ]
+      }
+    },
+    "moment": {
+      "at": 0,
+      "names": {"a": "Ember", "b": "Kai", "c": "Sol", "d_b": "B", "g": "Gil", "d": "Dawn", "e": "Eve"},
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "us": {
+            "id": "us",
+            "name": "Body",
+            "own": [{"subject_type": "member", "subject_id": "c", "layer_id": "front"}],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {"d_b": {"id": "d_b", "kind": "member_dm", "space": "dm", "listed": ["b"]}}
+    },
+    "change": {"id": "t", "directional": true, "effects": {"see": "forward"}},
+    "expect": {
+      "gains": [],
+      "losses": [],
+      "display": [],
+      "conditional": [
+        "When Gil is away: Ember will see Kai's private chats (1 chat: B).",
+        "When Sol is here: Dawn will see Eve's private chats."
+      ],
+      "incomplete": []
+    }
+  },
+  {
+    "kind": "type",
+    "cfg": {
+      "config": {
+        "account_id": "us",
+        "members": {
+          "a": {"id": "a"},
+          "b": {"id": "b"},
+          "c": {"id": "c"},
+          "m0": {"id": "m0"},
+          "m1": {"id": "m1"},
+          "m2": {"id": "m2"},
+          "m3": {"id": "m3"},
+          "m4": {"id": "m4"},
+          "m5": {"id": "m5"},
+          "m6": {"id": "m6"},
+          "m7": {"id": "m7"},
+          "m8": {"id": "m8"},
+          "m9": {"id": "m9"},
+          "m10": {"id": "m10"},
+          "m11": {"id": "m11"},
+          "m12": {"id": "m12"},
+          "m13": {"id": "m13"},
+          "m14": {"id": "m14"},
+          "m15": {"id": "m15"},
+          "p0": {"id": "p0"},
+          "q0": {"id": "q0"},
+          "g": {"id": "g"}
+        },
+        "types": {"t": {"id": "t", "directional": true}},
+        "relations": [
+          {
+            "id": "f0",
+            "type_id": "t",
+            "ends": [{"role": "from", "kind": "member", "id": "p0"}, {"role": "to", "kind": "member", "id": "q0"}],
+            "condition": {
+              "any": [
+                {"present": {"who": {"member": "m0"}}},
+                {"present": {"who": {"member": "m1"}}},
+                {"present": {"who": {"member": "m2"}}},
+                {"present": {"who": {"member": "m3"}}},
+                {"present": {"who": {"member": "m4"}}},
+                {"present": {"who": {"member": "m5"}}},
+                {"present": {"who": {"member": "m6"}}},
+                {"present": {"who": {"member": "m7"}}},
+                {"present": {"who": {"member": "m8"}}},
+                {"present": {"who": {"member": "m9"}}},
+                {"present": {"who": {"member": "m10"}}},
+                {"present": {"who": {"member": "m11"}}},
+                {"present": {"who": {"member": "m12"}}},
+                {"present": {"who": {"member": "m13"}}},
+                {"present": {"who": {"member": "m14"}}},
+                {"present": {"who": {"member": "m15"}}}
+              ]
+            },
+            "effects": {"see": null}
+          },
+          {
+            "id": "z",
+            "type_id": "t",
+            "ends": [{"role": "from", "kind": "member", "id": "a"}, {"role": "to", "kind": "member", "id": "b"}],
+            "condition": {"not": {"present": {"who": {"member": "g"}}}}
+          }
+        ]
+      }
+    },
+    "moment": {
+      "at": 0,
+      "names": {"a": "Ember", "b": "Kai", "c": "Sol", "d_b": "B", "g": "Gil"},
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "us": {
+            "id": "us",
+            "name": "Body",
+            "own": [{"subject_type": "member", "subject_id": "c", "layer_id": "front"}],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {"d_b": {"id": "d_b", "kind": "member_dm", "space": "dm", "listed": ["b"]}}
+    },
+    "change": {"id": "t", "directional": true, "effects": {"see": "forward"}},
+    "expect": {
+      "gains": [],
+      "losses": [],
+      "display": [],
+      "conditional": [],
+      "incomplete": ["z"],
+      "incomplete_warning": "Some conditional changes weren't fully checked (1 relationship). They may change access too."
     }
   }
 ]

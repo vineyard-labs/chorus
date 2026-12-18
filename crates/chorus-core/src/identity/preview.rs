@@ -150,45 +150,33 @@ impl ImpactPreview {
 type Fact = (Effect, String, String, String);
 type Facts = BTreeSet<Fact>;
 
-// Classify the sentences after all witnesses have been evaluated. A grant that is
-// already independent of conditions must not be attributed to every other row's
-// witness. Conversely a single-member probe can itself satisfy a condition.
+// A witness costs two scenarios: the edit and the same edit with this row
+// disabled on both sides. Checking the old state too preserves revocations.
+fn without(cfg: &Config, row: Option<&str>) -> Config {
+    let mut cfg = cfg.clone();
+    cfg.relations.retain(|r| match row {
+        Some(id) => r.id != id,
+        None => condition::row_is_unconditional(r),
+    });
+    cfg
+}
+
+fn changes(pair: &mut [(Config, GraphCache); 2], moment: &Moment<'_>) -> [Facts; 2] {
+    let [a, b] = pair.each_mut().map(|(cfg, cache)| {
+        let r = resolve_reusing(cfg, moment, "without", cache);
+        facts(cfg, r.counted.value(), cache)
+    });
+    [a.difference(&b).cloned().collect(), b.difference(&a).cloned().collect()]
+}
+
 #[derive(Default)]
 struct Lines {
-    independent: [Facts; 2],
     ordinary: BTreeMap<(bool, Fact), String>,
-    observed: BTreeMap<(bool, Fact), String>,
-    qualified: BTreeMap<(bool, Fact), BTreeSet<String>>,
+    conditional_access: bool,
 }
 
 impl Lines {
-    fn classify(&mut self, before: &Config, after: &Config, moment: &Moment<'_>) {
-        let unconditional = |cfg: &Config| {
-            let mut cfg = cfg.clone();
-            cfg.relations.retain(condition::row_is_unconditional);
-            let mut cache = GraphCache::default();
-            let r = resolve_reusing(&cfg, moment, "independent", &mut cache);
-            facts(&cfg, r.counted.value(), &cache)
-        };
-        let a = unconditional(before);
-        let b = unconditional(after);
-        self.independent = [a.difference(&b).cloned().collect(), b.difference(&a).cloned().collect()];
-    }
-    fn finish(mut self, p: &mut ImpactPreview) -> bool {
-        let mut conditional_access = false;
-        // A checked witness is more specific than a coincident capped row.
-        for (key, line) in self.observed {
-            self.qualified.entry(key).or_insert_with(|| BTreeSet::from([line]));
-        }
-        for ((gain, fact), lines) in self.qualified {
-            let key = (gain, fact);
-            if self.independent[usize::from(gain)].contains(&key.1) && self.ordinary.contains_key(&key) {
-                continue;
-            }
-            self.ordinary.remove(&key);
-            conditional_access |= !display(key.1.0);
-            p.conditional.extend(lines);
-        }
+    fn finish(self, p: &mut ImpactPreview) -> bool {
         for ((gain, (effect, _, _, _)), line) in self.ordinary {
             let dest = if display(effect) {
                 &mut p.display
@@ -199,7 +187,7 @@ impl Lines {
             };
             dest.insert(line);
         }
-        conditional_access
+        self.conditional_access
     }
 }
 fn display(effect: Effect) -> bool {
@@ -281,7 +269,7 @@ struct Scenario<'a> {
     copy: &'a Copy<'a>,
     chats: &'a Chats,
     prefix: &'a str,
-    observed: &'a [(BTreeSet<String>, String)],
+    without: Option<&'a [Facts; 2]>,
 }
 
 impl Scenario<'_> {
@@ -349,24 +337,13 @@ impl Scenario<'_> {
         let b = facts(after, y, right);
         for (gain, from, to) in [(true, &a, &b), (false, &b, &a)] {
             let will = if gain { "will" } else { "will no longer" };
-            for fact @ (effect, u, v, key) in to.difference(from) {
-                let independent = lines.independent[usize::from(gain)].contains(fact);
-                let combined;
-                let prefix = if self.prefix.is_empty() && !independent && !self.observed.is_empty() {
-                    // Prefer the row's own endpoints. A transitive change may span
-                    // several rows, so retain the observed situation in that case.
-                    let direct = self.observed.iter().any(|(ends, _)| ends.contains(u) && ends.contains(v));
-                    let parts = self
-                        .observed
-                        .iter()
-                        .filter(|(ends, _)| !direct || (ends.contains(u) && ends.contains(v)))
-                        .map(|(_, summary)| summary.as_str())
-                        .collect::<BTreeSet<_>>();
-                    combined = format!("When {}: ", parts.into_iter().collect::<Vec<_>>().join(" and "));
-                    &combined
-                } else {
-                    self.prefix
-                };
+            let prefix = self.prefix;
+            // Ordinary probes keep independent changes. A witness keeps only
+            // changes that disappear when its own row is forced inactive.
+            let belongs = |f: &Fact| {
+                self.without.is_none_or(|changes| changes[usize::from(gain)].contains(f) == prefix.is_empty())
+            };
+            for fact @ (effect, u, v, key) in to.difference(from).filter(|f| belongs(f)) {
                 let a = self.copy.name(u);
                 let b = self.copy.name(v);
                 let fronting = self.copy.term("fronting");
@@ -438,10 +415,7 @@ impl Scenario<'_> {
                             let mut changed = vec![];
                             for (k, scope) in [("fronts", ShowScope::Fronts), ("lists", ShowScope::Lists)] {
                                 let f = (*effect, u.clone(), v.clone(), k.into());
-                                if to.contains(&f)
-                                    && !from.contains(&f)
-                                    && lines.independent[usize::from(gain)].contains(&f) == independent
-                                {
+                                if to.contains(&f) && !from.contains(&f) && belongs(&f) {
                                     changed.push(scope);
                                 }
                             }
@@ -450,13 +424,11 @@ impl Scenario<'_> {
                         }
                     }
                 };
-                let key = (gain, fact.clone());
                 if prefix.is_empty() {
-                    lines.ordinary.entry(key).or_insert(line);
-                } else if self.prefix.is_empty() {
-                    lines.observed.entry(key).or_insert_with(|| format!("{prefix}{line}"));
+                    lines.ordinary.entry((gain, fact.clone())).or_insert(line);
                 } else {
-                    lines.qualified.entry(key).or_default().insert(format!("{prefix}{line}"));
+                    lines.conditional_access |= !display(*effect);
+                    p.conditional.insert(format!("{prefix}{line}"));
                 }
             }
         }
@@ -593,7 +565,6 @@ pub fn impact(
     const MAX_CASES: usize = 32;
     let mut budget = condition::scenarios::Budget::new();
     let mut checked = Vec::new();
-    let mut capped = Vec::new();
     for r in rows.iter().chain(prior) {
         let start = m.at.max(r.since_at.unwrap_or(m.at));
         let future = start > m.at;
@@ -606,55 +577,46 @@ pub fn impact(
             continue;
         }
         let key = (start, r.condition.as_ref());
-        // Equal expressions at the same instant reuse the entire search, including
-        // truncation or contradiction. Distinct expressions can share individual cases.
-        let (limited, impossible) = if let Some((_, status)) = checked.iter().find(|(k, _)| *k == key) {
-            *status
-        } else {
-            let (witnesses, mut limited) = if cases.len() == MAX_CASES && r.condition.is_some() {
-                (vec![], true)
-            } else if let Some(e) = &r.condition {
-                condition::scenarios::witnesses(&hypothetical, e, start, &copy, &mut budget)
-            } else {
-                (vec![(m.presence.system.clone(), start, String::new())], false)
-            };
-            let impossible = witnesses.is_empty() && !limited;
+        let mut limited = cases.len() * 2 == MAX_CASES;
+        if !limited {
+            // Reuse the search, never the attribution, across equal conditions.
+            if checked.len() == 256 {
+                checked.clear();
+            }
+            let index = checked.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
+                let result = if let Some(e) = &r.condition {
+                    condition::scenarios::witnesses(&hypothetical, e, start, &copy, &mut budget)
+                } else {
+                    (vec![(m.presence.system.clone(), start, String::new())], false)
+                };
+                checked.push((key, result));
+                checked.len() - 1
+            });
+            let (witnesses, truncated) = &checked[index].1;
+            limited = *truncated;
+            if witnesses.is_empty() && !limited && rows.contains(r) {
+                p.impossible_conditions.push(r.id.clone());
+            }
             for (system, at, summary) in witnesses {
                 let mut prefix = date.clone();
                 if !summary.is_empty() {
                     prefix.push_str(if future { ", when " } else { "When " });
-                    prefix.push_str(&summary);
+                    prefix.push_str(summary);
                 }
                 prefix.push_str(": ");
-                let case = (system, at, prefix);
+                let case = (system.clone(), *at, prefix, Some(r.id.as_str()));
                 if cases.contains(&case) {
                     continue;
                 }
-                if cases.len() == MAX_CASES {
+                if cases.len() * 2 == MAX_CASES {
                     limited = true;
                     break;
                 }
                 cases.push(case);
             }
-            let status = (limited, impossible);
-            if checked.len() < 256 {
-                checked.push((key, status));
-            }
-            status
-        };
-        if limited {
-            if !p.incomplete.contains(&r.id) {
-                p.incomplete.push(r.id.clone());
-            }
-            if !future && let Some(expr) = &r.condition {
-                let members = expand::expanded_ends(cfg, &r.ends, m.at)
-                    .into_iter()
-                    .flat_map(|(_, ids)| ids)
-                    .collect::<BTreeSet<_>>();
-                capped.push((members, expr));
-            }
-        } else if impossible && rows.contains(r) {
-            p.impossible_conditions.push(r.id.clone());
+        }
+        if limited && !p.incomplete.contains(&r.id) {
+            p.incomplete.push(r.id.clone());
         }
     }
     p.banner();
@@ -666,19 +628,9 @@ pub fn impact(
             "Some conditional changes weren't fully checked ({n} relationship{suffix}). They may change access too."
         ));
     }
-    if !cases.is_empty() || !capped.is_empty() {
-        lines.classify(cfg, &after, m);
-    }
-    let observed = |fronts: &condition::Recorded<'_>| {
-        capped
-            .iter()
-            .filter_map(|(ends, expr)| {
-                let summary = condition::scenarios::observed(&after, fronts, m.at, expr, &copy)?;
-                Some((ends.clone(), summary))
-            })
-            .collect::<Vec<_>>()
-    };
-    Scenario { copy: &copy, chats, prefix: "", observed: &observed(&recorded) }.compare(
+    let independent = (!checked.is_empty())
+        .then(|| changes(&mut [cfg, &after].map(|c| (without(c, None), GraphCache::default())), m));
+    Scenario { copy: &copy, chats, prefix: "", without: independent.as_ref() }.compare(
         &mut p,
         &mut lines,
         (cfg, x.counted.value(), &left),
@@ -699,21 +651,27 @@ pub fn impact(
             ),
             m.at,
             String::new(),
+            None,
         )
     });
-    for (system, at, prefix) in ordinary.chain(cases) {
+    let mut inactive = None;
+    for (system, at, prefix, id) in ordinary.chain(cases) {
         let presence = crate::front_projection::Current { resolved: system.resolve(), system };
         let moment = Moment { at, presence: &presence, reader: None };
         let (l, r, revision) =
             if prefix.is_empty() { (cfg, &after, "now") } else { (&before, &hypothetical, "example") };
         let x = resolve_reusing(l, &moment, revision, &mut left);
         let y = resolve_reusing(r, &moment, revision, &mut right);
-        let fallback = if prefix.is_empty() && !capped.is_empty() && !(left.reused() && right.reused()) {
-            observed(&condition::recorded(&y.presence.value().fronts))
-        } else {
-            vec![]
-        };
-        Scenario { copy: &copy, chats, prefix: &prefix, observed: &fallback }.compare(
+        let disabled = id.map(|id| {
+            // Consecutive alternatives for one row share its disabled configs.
+            if inactive.as_ref().is_some_and(|(last, _)| *last != id) {
+                inactive = None;
+            }
+            let (_, pair) =
+                inactive.get_or_insert_with(|| (id, [l, r].map(|c| (without(c, Some(id)), GraphCache::default()))));
+            changes(pair, &moment)
+        });
+        Scenario { copy: &copy, chats, prefix: &prefix, without: disabled.as_ref().or(independent.as_ref()) }.compare(
             &mut p,
             &mut lines,
             (l, x.counted.value(), &left),

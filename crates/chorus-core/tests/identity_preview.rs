@@ -45,8 +45,11 @@ fn preview_conditional_budget() {
     let output = api::identity_preview_type(&cfg, &moment.to_string(), &change().to_string()).unwrap();
     eprintln!("100 conditional rows, 20 chats: {:?}", start.elapsed());
     let p: Value = serde_json::from_str(&output).unwrap();
-    assert_eq!(p["scenarios"].as_array().unwrap().len(), 32);
-    assert_eq!(p["incomplete"].as_array().unwrap().len(), 96);
+    // Sixteen witnesses plus their disabled counterparts exhaust the cap.
+    // The identical sibling supplies the same grant even without the first row.
+    assert_eq!(p["scenarios"].as_array().unwrap().len(), 16);
+    assert_eq!(p["conditional"], json!([]));
+    assert_eq!(p["incomplete"].as_array().unwrap().len(), 99);
     assert_eq!(p["impossible_conditions"], json!([]));
     assert_eq!(p["no_access_change"], Value::Null);
 }

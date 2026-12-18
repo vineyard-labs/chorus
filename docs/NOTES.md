@@ -24,13 +24,14 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   presence candidates and advances 4,096 time boundaries (at most 1,024 per branch).
   Each candidate pool holds at most 256 fronts. A truncated search marks the row
   `incomplete`. Never describe it as proof a condition cannot match.
-- Resolve at most 32 distinct extra scenarios across conditional and future rows. Reuse
-  identical conditions at the same start and identical (front system, time, sentence
-  prefix) examples. Distinct members may share a display name. Mark rows whose examples
-  could not be checked in `incomplete`. Keep current and single-end probes separate.
-  Each example compares every loaded chat twice. With 100 rows, 16 alternatives per
-  row and 20 DMs, 32 examples kept a native debug tap near 250 ms (10.38 s uncapped).
-  This bounds the extra comparisons, not latency on every device or dataset.
+- The 32 extra scenarios allow 16 witness pairs across conditional and future rows.
+  Compare the edit in the witness with the same edit while its row is disabled.
+  Keep only changes that disappear without that row. Check both sides so removing
+  an effect can still produce a loss. Equal conditions can share a search, but each
+  row needs its own disabled comparison. Consecutive alternatives for the same row
+  reuse the disabled configs and graph caches. Keep current and single-end probes
+  separate. Only checked witnesses produce qualified lines. Mark rows with any
+  unchecked examples in `incomplete`, even if the row is currently active.
 
 ## Identity resolver bridge (R2r, 2026-12-18)
 
