@@ -340,6 +340,13 @@ enum GenStep {
         sp: u8,
         on: bool,
     },
+    /// R2c: a `chat_exclude:<channel>` pref in one of its shapes (all, partial with duplicates,
+    /// null reset, empty list), independent of the legacy generated step.
+    ChatExclusion {
+        actor: u8,
+        ch: u8,
+        mode: u8,
+    },
     SetSharing {
         actor: u8,
         member_names: Option<bool>,
@@ -2196,6 +2203,33 @@ impl WorldHarness {
                     &acct_scope,
                     Some(&acct_id),
                     json!({"device": "", "key": key, "value": val}),
+                );
+                Some((a, 0, op, false, None, None))
+            }
+            GenStep::ChatExclusion { actor, ch, mode } => {
+                let a = (*actor as usize) % self.accounts.len();
+                let acct_id = self.accounts[a].id.clone();
+                let acct_scope = format!("account:{acct_id}");
+                let (ch_id, _) = self.channels[(*ch as usize) % self.channels.len()].clone();
+                let members = &self.accounts[a].members;
+                let value = match mode % 5 {
+                    0 => json!(members),
+                    1 => {
+                        let first = &members[0];
+                        let second = members.get(1).unwrap_or(first);
+                        json!([first, second, first])
+                    }
+                    2 => Value::Null,
+                    3 => json!([]),
+                    _ => json!([members[0], self.accounts[(a + 1) % self.accounts.len()].members[0]]),
+                };
+                let op = self.next_op(
+                    a,
+                    0,
+                    "pref.set",
+                    &acct_scope,
+                    Some(&acct_id),
+                    json!({"device": "", "key": format!("chat_exclude:{ch_id}"), "value": value}),
                 );
                 Some((a, 0, op, false, None, None))
             }
@@ -5784,6 +5818,99 @@ fn reg_i3f_a_run_across_until_at_agrees_with_reference_on_both_sides() {
         Ok(())
     };
     run().expect("I3f crossing-until_at differential failed");
+}
+
+/// R2c: chat exclusions agree with the reference across a partial duplicated list, `null` and
+/// `[]` resets, a thread inheriting its parent channel, and an Equivalent `inseparable` class.
+#[test]
+fn reg_r2c_chat_exclusions_match_reference() {
+    let spec = TestCaseSpec {
+        init: InitConfig {
+            seed: 0x2c_0001,
+            d_is_admin: false,
+            has_guest_c: true,
+            follow_b_to_a: false,
+            open_restore_early: false,
+            build_deep_thread: false,
+            identity_level: false,
+        },
+        steps: vec![
+            // A known foreign member anywhere in the list refuses the entire pref.
+            GenStep::ChatExclusion { actor: 0, ch: 2, mode: 4 },
+            // Alpha fronts m_a1.
+            GenStep::FrontSwitch { actor: 0, member_sel: 0, clear: false },
+            // Equivalent m_a1 <-> m_a2: exclusions close over it (the second step writes the row).
+            GenStep::Relation { actor: 0, template: 2, from_idx: 0, to_idx: 1, effect: 0 },
+            GenStep::Relation { actor: 0, template: 2, from_idx: 0, to_idx: 1, effect: 0 },
+            // A partial, duplicated exclusion on shared #open (ch index 2).
+            GenStep::ChatExclusion { actor: 0, ch: 2, mode: 1 },
+            GenStep::SendMessage {
+                actor: 1,
+                dev: 0,
+                ch: 2,
+                vis: MsgVis::All,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: false,
+            },
+            // A thread under the seeded message inherits #open's exclusion; its own adds the same.
+            GenStep::CreateThread { actor: 0, msg: 0 },
+            GenStep::ChatExclusion { actor: 0, ch: 5, mode: 1 },
+            GenStep::SendMessage {
+                actor: 1,
+                dev: 0,
+                ch: 5,
+                vis: MsgVis::All,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: false,
+            },
+            // null clears #open only; the thread's own exclusion keeps it hidden until [] clears it.
+            GenStep::ChatExclusion { actor: 0, ch: 2, mode: 2 },
+            GenStep::SendMessage {
+                actor: 1,
+                dev: 0,
+                ch: 2,
+                vis: MsgVis::All,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: false,
+            },
+            GenStep::SendMessage {
+                actor: 1,
+                dev: 0,
+                ch: 5,
+                vis: MsgVis::All,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: false,
+            },
+            GenStep::ChatExclusion { actor: 0, ch: 5, mode: 3 },
+            GenStep::SendMessage {
+                actor: 1,
+                dev: 0,
+                ch: 5,
+                vis: MsgVis::All,
+                with_blob: false,
+                with_poll: false,
+                reply_to: None,
+                forward_of: None,
+                mention_member: false,
+            },
+            GenStep::DeliverAndAdvance { dt_ms: 5_000, deliver: true },
+        ],
+    };
+    let case_num = AtomicU64::new(0);
+    let steps = AtomicU64::new(0);
+    run_case(&spec, &case_num, &steps).expect("R2c chat exclusion differential regression failed");
 }
 
 impl WorldHarness {

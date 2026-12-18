@@ -2806,6 +2806,8 @@ struct IdentityCfgIn {
 
 #[derive(Deserialize, Default)]
 struct IdentityQueryIn {
+    #[serde(default, rename = "deviceView")]
+    device_view: bool,
     #[serde(default)]
     channel: Option<String>,
     #[serde(default)]
@@ -2915,7 +2917,13 @@ pub fn identity_resolve(cfg_json: &str, moment_json: &str) -> Result<String, Str
         &counted,
         &m.chats,
         m.reader.as_deref(),
-        crate::identity::access::Query { channel, member, speakers, listed },
+        crate::identity::access::Query {
+            channel,
+            member,
+            speakers,
+            listed,
+            device_view: m.query.as_ref().is_some_and(|q| q.device_view),
+        },
     );
     let (_, gt) = crate::identity::timed_bounds(&cfg, m.at);
     let out = IdentityResolutionOut {
@@ -4327,6 +4335,51 @@ mod tests {
                 "Counted JSON stays byte-compatible; dualGroups is skipped"
             );
             assert_eq!(dto["shown"], dto["counted"]["shown"]);
+        }
+
+        #[test]
+        fn device_chat_exclusions_only_narrow_lists_and_composers() {
+            let cfg = json!({"config": {"account_id":"acct",
+                "members":{"a":{"id":"a"},"b":{"id":"b"},"c":{"id":"c"}},
+                "prefs":{"chat_exclude":{"root":["b"],"thread":["c"]}}}});
+            let ask = |device: bool, channel: &str, member: &str, here: &str| {
+                ok(
+                    cfg.clone(),
+                    json!({"at":100,"reader":"a",
+                    "presence":{"layers":{},"fronts":{"acct":{"id":"acct","name":"Body",
+                        "own":[{"subject_type":"member","subject_id":here,"layer_id":"front"}],
+                        "authorship_layers":null,"notification_layers":null}}},
+                    "chats":{"root":{"id":"root","kind":"text","space":"internal"},
+                        "thread":{"id":"thread","kind":"thread","thread_parent_channel":"root"},
+                        "child":{"id":"child","kind":"thread","thread_parent_channel":"thread"}},
+                    "query":{"deviceView":device,"channel":channel,"member":member}}),
+                )
+            };
+            for (channel, excluded) in [("root", "b"), ("thread", "b"), ("child", "b"), ("child", "c")] {
+                let ordinary = ask(false, channel, excluded, excluded);
+                assert_eq!(ordinary["chatAccess"]["visible"], true);
+                assert_eq!(ordinary["maySpeak"], true);
+                let hidden = ask(true, channel, "a", excluded);
+                assert_eq!(hidden["chatAccess"]["visible"], false);
+                assert_eq!(hidden["maySpeak"], false);
+                let visible = ask(true, channel, excluded, "a");
+                assert_eq!(visible["chatAccess"]["visible"], true);
+                assert_eq!(visible["maySpeak"], false);
+            }
+            assert_eq!(ask(true, "root", "c", "c")["maySpeak"], true);
+            assert_eq!(ask(true, "missing", "c", "c")["maySpeak"], false);
+        }
+
+        #[test]
+        fn device_chat_vectors() {
+            let cases: Vec<Value> =
+                serde_json::from_str(include_str!("../../../fixtures/device_chat/cases.json")).unwrap();
+            assert!(cases.len() >= 18);
+            for case in cases {
+                let dto = ok(case["cfg"].clone(), case["moment"].clone());
+                assert_eq!(dto["chatAccess"]["visible"], case["visible"], "{}", case["name"]);
+                assert_eq!(dto["maySpeak"], case["speak"], "{}", case["name"]);
+            }
         }
 
         #[test]

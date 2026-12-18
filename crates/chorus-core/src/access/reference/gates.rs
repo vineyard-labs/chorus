@@ -2628,6 +2628,18 @@ fn check_foreign_space(w: &World, op: &Op, space: &str) -> Option<&'static str> 
 fn check_account_entity_refs(w: &World, author: &str, op: &Op) -> Option<String> {
     let p = |key: &str| op.payload.get(key).and_then(Value::as_str);
     match op.kind.as_str() {
+        "pref.set" => {
+            if let Some(key) = p("key")
+                && crate::identity::access::chat_exclude_channel(key).is_some()
+                && let Some(ids) = op.payload.get("value").and_then(Value::as_array)
+                && ids
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|m| w.members.get(m).is_some_and(|r| r.account_id != author))
+            {
+                return Some("that member belongs to another account".into());
+            }
+        }
         "field.set_value" => {
             if let Some(m) = p("member_id")
                 && w.members.get(m).is_some_and(|r| r.account_id != author)

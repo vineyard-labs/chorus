@@ -38,6 +38,19 @@ class IdentityConformanceTest {
         .toList()
 
     @Test
+    fun deviceChatVectors() {
+        val cases = JSONArray(File(root.parentFile, "device_chat/cases.json").readText())
+        assertTrue(cases.length() >= 18)
+        for (i in 0 until cases.length()) {
+            val c = cases.getJSONObject(i)
+            val name = c.getString("name")
+            val dto = JSONObject(identityResolve(c.getJSONObject("cfg").toString(), c.getJSONObject("moment").toString()))
+            assertEquals(name, c.getBoolean("visible"), dto.getJSONObject("chatAccess").getBoolean("visible"))
+            assertEquals(name, c.getBoolean("speak"), dto.getBoolean("maySpeak"))
+        }
+    }
+
+    @Test
     fun nestedResolverFixturesRunButDedicatedSuitesStaySeparate() {
         val temp = org.junit.rules.TemporaryFolder()
         temp.create()

@@ -1291,19 +1291,31 @@ impl World {
                 let val = o.payload.get("value").cloned().unwrap_or(Value::Null);
                 let rec_at = op_received_at(o, facts);
                 let map_key = (acct.to_string(), dev.clone(), key.to_string());
-                let cur = self.prefs.entry(map_key).or_default();
-                if cur.hlc == Hlc::default() || o.hlc > cur.hlc {
-                    *cur = PrefEntry {
-                        account_id: acct.to_string(),
-                        device_id: dev,
-                        key: key.to_string(),
-                        value: val,
-                        hlc: o.hlc,
-                        received_at: rec_at,
-                        op_id: o.id.clone(),
-                    };
+                // Canonical pref LWW (project.rs::lww_beats; model::dedupe + lww::Clocks::wins):
+                // the greatest HLC wins, and an equal HLC goes to the smaller op id whatever the
+                // arrival order.
+                let wins = self
+                    .prefs
+                    .get(&map_key)
+                    .is_none_or(|cur| o.hlc > cur.hlc || (o.hlc == cur.hlc && o.id < cur.op_id));
+                if wins {
+                    self.prefs.insert(
+                        map_key.clone(),
+                        PrefEntry {
+                            account_id: acct.to_string(),
+                            device_id: dev,
+                            key: key.to_string(),
+                            value: val,
+                            hlc: o.hlc,
+                            received_at: rec_at,
+                            op_id: o.id.clone(),
+                        },
+                    );
                 }
-                if key == "share_reads" && cur.device_id.is_empty() {
+                if key == "share_reads"
+                    && let Some(cur) = self.prefs.get(&map_key)
+                    && cur.device_id.is_empty()
+                {
                     if cur.value.as_bool() == Some(true) {
                         let slot = self.share_reads_since.entry(acct.to_string()).or_insert(Some(rec_at));
                         *slot = Some(slot.map_or(rec_at, |old| old.min(rec_at)));

@@ -919,3 +919,369 @@ fn every_lineage_consumer_agrees_across_replaced_and_ended_remaps() {
     );
     check_matrix(&mut w, "after ended", None, &ember);
 }
+
+/// D-443 caller matrix for R2c (IDENTITY §5.7, D-189, D-264): drives every server consumer over
+/// shared, DM and internal worlds: policy/speakers, write refusal (send, forward, edit segments,
+/// reactions, D-272 unattributed), CurrentView, REST messages, search, blobs, notification queue,
+/// thread inheritance (parent + own, hard as parent), inseparable closure, lineage, recorded-here
+/// only (inferred present[access] does not trigger), and other-account isolation; `null`/`[]`
+/// clearing resumes visibility and notifications. The depth-32 root-chain boundary is pinned by
+/// `fixtures/identity/access/depth.json`.
+#[test]
+fn chat_exclude_hard_space_and_thread_inheritance() {
+    use chorus_core::identity::access::Kept;
+    use chorus_server::access::identity;
+    use chorus_server::access::read::CurrentView;
+    use common::identity::{dm, internal};
+
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let bob_mem = w.member(&bob, "Birch");
+    let kai = w.member(&alice, "Kai");
+    let june = w.member(&alice, "June");
+    let lune = w.member(&alice, "Lune");
+    let muse = w.member(&alice, "Muse");
+    let wren = w.member(&alice, "Wren");
+    let alice_scope = format!("account:{alice}");
+    let peer = |m: &str| json!({"role": "peer", "kind": "member", "id": m});
+
+    // Equivalent makes kai and lune inseparable.
+    let (equiv, [ev1, ev2]) = chorus_core::identity::template_patches(&alice, "equivalent").unwrap();
+    w.push(&alice, "reltype.set", &alice_scope, &equiv, ev1).unwrap();
+    w.push(&alice, "reltype.set", &alice_scope, &equiv, ev2).unwrap();
+    let rel = w.id();
+    w.push(
+        &alice,
+        "relationship.set",
+        &alice_scope,
+        &rel,
+        json!({"form": "v2", "type_id": equiv, "ends": [peer(&kai), peer(&lune)]}),
+    )
+    .unwrap();
+
+    // A presence-only relation june <-> muse: muse is inferred in present[access], never recorded here.
+    let link = w.id();
+    w.push(&alice, "reltype.set", &alice_scope, &link, json!({"name": "Presence", "is_symmetric": true})).unwrap();
+    w.push(&alice, "reltype.set", &alice_scope, &link, json!({"present": {"access": "both"}})).unwrap();
+    let rel2 = w.id();
+    w.push(
+        &alice,
+        "relationship.set",
+        &alice_scope,
+        &rel2,
+        json!({"form": "v2", "type_id": link, "ends": [peer(&june), peer(&muse)]}),
+    )
+    .unwrap();
+
+    // Lineage: wren replaced by kai, so an exclusion naming wren excludes kai too.
+    let rm = w.id();
+    let t_rm = w.at();
+    w.op(
+        &alice,
+        "remap.create",
+        &alice_scope,
+        &rm,
+        json!({
+            "effective_at": t_rm,
+            "scope": "partial",
+            "entries": [{"id": "e1", "from": [wren], "to": [kai], "mode": "replaced", "past": "keep"}]
+        }),
+    );
+
+    let space = w.space(&alice, "shared", "Grove");
+    w.join(&alice, &space, &bob);
+    let room = w.channel(&alice, &space, "text", "room", json!({}));
+    let space_scope = format!("space:{space}");
+    w.pref(&alice, &format!("notify_channel:{room}"), json!("all"));
+    w.pref(&bob, &format!("notify_channel:{room}"), json!("all"));
+    let shown = w.say(&bob, &space, &room, &[&bob_mem], "r2c_shared_token");
+    let att = format!("att-{shown}");
+    let hash = format!("hash-{shown}");
+    w.c.execute(
+        "INSERT INTO attachment(id, account_id, blob_hash, created_at) VALUES (?1, ?2, ?3, 0)",
+        rusqlite::params![att, &bob, &hash],
+    )
+    .unwrap();
+    w.c.execute(
+        "INSERT INTO item_attachment(owner_type, owner_id, attachment_id, position) VALUES ('message', ?1, ?2, 0)",
+        rusqlite::params![&shown, &att],
+    )
+    .unwrap();
+
+    let pref_policy = |w: &World, viewer: &str, ch: &str, now: i64| identity::policy(&w.c, viewer, ch, now).unwrap();
+    let surfaces = |w: &World, viewer: &str, ch: &str, m: &str, now: i64| -> (bool, bool, bool) {
+        let p = Principal::owner(viewer);
+        let mut cv = CurrentView::new_at(&w.c, &p, now).unwrap();
+        (cv.channel_visible(ch).unwrap(), cv.kept_chat_visible(ch).unwrap(), cv.message(m).unwrap())
+    };
+    let hits = |w: &World, viewer: &str, q: &str| -> usize {
+        let p = Principal::owner(viewer);
+        search::messages(&w.c, &p, &search::MessageQuery { q: q.into(), ..Default::default() }).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let queued = |w: &World, recipient: &str, m: &str| -> i64 {
+        w.c.query_row(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND json_extract(payload, '$.message_id') = ?2",
+            rusqlite::params![recipient, m],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    // Shared space (D-264 hard): kai, lune and wren->kai are excluded; june is recorded here.
+    w.pref(&alice, &format!("chat_exclude:{room}"), json!([wren, kai, kai]));
+    w.legacy_switch(&alice, json!([World::entry("front", &june)]));
+    let now = w.at();
+    let pol = pref_policy(&w, &alice, &room, now);
+    assert!(matches!(pol.kept, Kept::Open), "excluded member away: open");
+    assert!(pol.speakers.allows(Some(&june)), "june may speak");
+    assert!(!pol.speakers.allows(Some(&kai)), "kai is excluded");
+    assert!(!pol.speakers.allows(Some(&lune)), "lune is inseparable from kai");
+    assert!(!pol.speakers.allows(None), "D-272 unattributed speech is refused in an excluded shared chat");
+    assert_eq!(surfaces(&w, &alice, &room, &shown, now), (true, true, true));
+    let pa = Principal::owner(&alice);
+    assert!(messages::one(&w.c, &pa, &shown).unwrap().is_some());
+    assert!(messages::list(&w.c, &pa, &room, &messages::Page::default()).unwrap().is_some());
+    assert_eq!(hits(&w, &alice, "r2c_shared_token"), 1);
+    assert!(search::message_by_id(&w.c, &pa, &shown).unwrap().is_some());
+    assert!(blob::can_read(&w.c, &alice, &hash, &bob).unwrap());
+    assert_eq!(queued(&w, &alice, &shown), 1, "excluded member away: the chat still notifies");
+
+    let june_msg = w.say(&alice, &space, &room, &[&june], "june allowed away");
+    let attempt = |w: &mut World, kind: &str, entity: &str, payload: serde_json::Value| -> String {
+        let code_msg = w.refusal(&alice, kind, &space_scope, entity, payload);
+        assert_eq!(code_msg.0, "forbidden", "{kind}: {code_msg:?}");
+        assert!(code_msg.1.contains("closed to some of your members"), "{kind}: {code_msg:?}");
+        code_msg.1
+    };
+    let id = w.id();
+    attempt(&mut w, "message.send", &id, json!({"channel_id": room, "authors": [kai], "text": "no", "entities": []}));
+    let id = w.id();
+    attempt(&mut w, "message.send", &id, json!({"channel_id": room, "authors": [wren], "text": "no", "entities": []}));
+    let id = w.id();
+    attempt(&mut w, "message.forward", &id, json!({"channel_id": room, "authors": [kai]}));
+    attempt(
+        &mut w,
+        "message.edit",
+        &june_msg,
+        json!({"message_id": june_msg, "text": "edited", "entities": [], "segments": [{"offset": 0, "length": 6, "authors": [kai]}]}),
+    );
+    attempt(
+        &mut w,
+        "reaction.add",
+        &shown,
+        json!({"target_type": "message", "target_id": shown, "emoji": "heart", "member_id": lune}),
+    );
+    attempt(
+        &mut w,
+        "reaction.remove",
+        &shown,
+        json!({"target_type": "message", "target_id": shown, "emoji": "heart", "member_id": kai}),
+    );
+    let id = w.id();
+    attempt(&mut w, "message.send", &id, json!({"channel_id": room, "authors": [lune], "text": "no", "entities": []}));
+    let id = w.id();
+    attempt(&mut w, "message.send", &id, json!({"channel_id": room, "authors": [], "text": "no", "entities": []}));
+
+    // The other account is untouched while the excluded member is away and while here.
+    let now = w.at();
+    let polb = pref_policy(&w, &bob, &room, now);
+    assert!(matches!(polb.kept, Kept::Open));
+    assert!(polb.speakers.allows(Some(&bob_mem)));
+    assert_eq!(surfaces(&w, &bob, &room, &shown, now), (true, true, true));
+    assert_eq!(hits(&w, &bob, "r2c_shared_token"), 1);
+    assert!(blob::can_read(&w.c, &bob, &hash, &bob).unwrap());
+
+    // Now the excluded member is recorded here: the shared chat is hidden and silent for Alice.
+    w.legacy_switch(&alice, json!([World::entry("front", &kai)]));
+    let now = w.at();
+    let pol = pref_policy(&w, &alice, &room, now);
+    assert!(matches!(pol.kept, Kept::Closed));
+    assert!(!pol.speakers.allows(Some(&kai)));
+    assert!(!pol.speakers.allows(Some(&lune)));
+    assert!(pol.speakers.allows(Some(&june)), "everyone else of ours may still speak");
+    assert_eq!(
+        surfaces(&w, &alice, &room, &shown, now),
+        (false, true, false),
+        "D-264 hides CurrentView channel/message; the separate D-098 kept-chat rule stays open in a shared space"
+    );
+    // D-264 hides the chat from CurrentView (Find); structural Fetch reads remain available to
+    // the owning account (the access model separates Find from Fetch).
+    assert!(messages::one(&w.c, &pa, &shown).unwrap().is_some());
+    assert!(messages::list(&w.c, &pa, &room, &messages::Page::default()).unwrap().is_some());
+    assert_eq!(hits(&w, &alice, "r2c_shared_token"), 0);
+    assert!(search::message_by_id(&w.c, &pa, &shown).unwrap().is_none());
+    assert!(!blob::can_read(&w.c, &alice, &hash, &bob).unwrap());
+    let hidden = w.say(&bob, &space, &room, &[&bob_mem], "r2c_hidden_token");
+    assert_eq!(queued(&w, &alice, &hidden), 0, "a hidden chat queued a notification");
+    let june_here = w.say(&alice, &space, &room, &[&june], "r2c_june_token");
+    assert_eq!(queued(&w, &bob, &june_here), 1, "the other account is still notified");
+    let now = w.at();
+    assert!(matches!(pref_policy(&w, &bob, &room, now).kept, Kept::Open));
+    assert_eq!(surfaces(&w, &bob, &room, &hidden, now), (true, true, true));
+    assert_eq!(hits(&w, &bob, "r2c_hidden_token"), 1);
+    assert!(blob::can_read(&w.c, &bob, &hash, &bob).unwrap());
+
+    // Threads inherit the parent channel's exclusion and stay hard as the parent's rule, whatever
+    // their own default space is.
+    let t1 = w.channel(&alice, &space, "thread", "t1", json!({"parent_message_id": shown}));
+    let t1_msg = w.say(&alice, &space, &t1, &[&june], "r2c_thread_token");
+    let t2 = w.channel(&alice, &space, "thread", "t2", json!({"parent_message_id": t1_msg}));
+    let t2_msg = w.say(&alice, &space, &t2, &[&june], "r2c_deep_thread_token");
+    let now = w.at();
+    for (ch, m) in [(&t1, &t1_msg), (&t2, &t2_msg)] {
+        let pol = pref_policy(&w, &alice, ch, now);
+        assert!(matches!(pol.kept, Kept::Closed), "thread {ch} inherits the parent exclusion");
+        assert!(!pol.speakers.allows(Some(&kai)));
+        assert!(pol.speakers.allows(Some(&june)), "thread {ch} is hard as its parent, not a DM list");
+        assert!(!surfaces(&w, &alice, ch, m, now).0, "thread {ch} is hidden");
+    }
+    assert_eq!(hits(&w, &alice, "r2c_deep_thread_token"), 0);
+    let id = w.id();
+    let code_msg = w.refusal(
+        &alice,
+        "message.send",
+        &space_scope,
+        &id,
+        json!({"channel_id": t2, "authors": [kai], "text": "no", "entities": []}),
+    );
+    assert_eq!(code_msg.0, "forbidden");
+    assert!(code_msg.1.contains("closed to some of your members"), "{code_msg:?}");
+
+    // The thread's own exclusion is added to the parent's and applies down the chain.
+    w.pref(&alice, &format!("chat_exclude:{t1}"), json!([june]));
+    w.legacy_switch(&alice, json!([World::entry("front", &june)]));
+    let now = w.at();
+    let pol = pref_policy(&w, &alice, &t2, now);
+    assert!(matches!(pol.kept, Kept::Closed), "the parent thread's own exclusion reaches its child");
+    assert!(!pol.speakers.allows(Some(&june)));
+    assert!(!pol.speakers.allows(Some(&kai)));
+    assert!(pol.speakers.allows(Some(&muse)), "an unexcluded member still speaks");
+    assert!(!surfaces(&w, &alice, &t2, &t2_msg, now).0);
+    let code_msg = w.refusal(
+        &alice,
+        "message.edit",
+        &space_scope,
+        &t2_msg,
+        json!({"message_id": t2_msg, "text": "edited", "entities": [], "segments": [{"offset": 0, "length": 6, "authors": [june]}]}),
+    );
+    assert_eq!(code_msg.0, "forbidden");
+    assert!(code_msg.1.contains("closed to some of your members"), "{code_msg:?}");
+
+    // Clearing the own exclusion (null) and the parent's ([]) with the excluded member away
+    // restores visibility and speech.
+    w.pref(&alice, &format!("chat_exclude:{t1}"), json!(null));
+    let now = w.at();
+    let pol = pref_policy(&w, &alice, &t2, now);
+    assert!(matches!(pol.kept, Kept::Open));
+    assert!(pol.speakers.allows(Some(&june)));
+    assert!(surfaces(&w, &alice, &t2, &t2_msg, now).0);
+    w.pref(&alice, &format!("chat_exclude:{room}"), json!([]));
+    let now = w.at();
+    assert!(matches!(pref_policy(&w, &alice, &room, now).kept, Kept::Open));
+    assert_eq!(surfaces(&w, &alice, &room, &shown, now), (true, true, true));
+
+    // Inferred presence (muse in present[access] via june) is not recorded here and must not hide
+    // or suppress the chat; recording muse here does, and null clears it.
+    w.pref(&alice, &format!("chat_exclude:{room}"), json!([muse]));
+    w.legacy_switch(&alice, json!([World::entry("front", &june)]));
+    let now = w.at();
+    let pol = pref_policy(&w, &alice, &room, now);
+    assert!(matches!(pol.kept, Kept::Open), "inferred present[access] muse is not recorded here");
+    assert!(!pol.speakers.allows(Some(&muse)), "an excluded member is still refused as a speaker");
+    assert!(pol.speakers.allows(Some(&june)));
+    assert_eq!(surfaces(&w, &alice, &room, &shown, now), (true, true, true));
+    assert_eq!(hits(&w, &alice, "r2c_shared_token"), 1);
+    let ping = w.say(&bob, &space, &room, &[&bob_mem], "r2c_inferred_token");
+    assert_eq!(queued(&w, &alice, &ping), 1, "inferred excluded presence must not suppress notifications");
+    w.legacy_switch(&alice, json!([World::entry("front", &muse)]));
+    let now = w.at();
+    assert!(!surfaces(&w, &alice, &room, &shown, now).0, "recording muse here hides the chat");
+    w.pref(&alice, &format!("chat_exclude:{room}"), json!(null));
+    let now = w.at();
+    assert!(surfaces(&w, &alice, &room, &shown, now).0, "null clears the exclusion");
+
+    // DM hard (D-098): excluded member refused with the DM text; ended member's exclusion drops;
+    // null clears.
+    let mut d = World::new();
+    let da = d.account("system", "alpha");
+    let db = d.account("person", "bravo");
+    let (dm_space, _general) = dm(&mut d, &da, &db);
+    let kai = d.member(&da, "Kai");
+    let june = d.member(&da, "June");
+    let gone = d.member(&da, "Gone");
+    let chat = d.private_channel(&da, &dm_space, "Kept", &[&kai, &june]);
+    d.pref(&da, &format!("chat_exclude:{chat}"), json!([kai]));
+    d.legacy_switch(&da, json!([World::entry("front", &kai)]));
+    let now = d.at();
+    let pol = identity::policy(&d.c, &da, &chat, now).unwrap();
+    assert!(matches!(pol.kept, Kept::Closed));
+    assert!(!pol.speakers.allows(Some(&kai)));
+    assert!(pol.speakers.allows(Some(&june)));
+    let dpa = Principal::owner(&da);
+    let mut cv = CurrentView::new_at(&d.c, &dpa, now).unwrap();
+    assert!(!cv.channel_visible(&chat).unwrap());
+    let id = d.id();
+    let (code, why) = d.refusal(
+        &da,
+        "message.send",
+        &format!("space:{dm_space}"),
+        &id,
+        json!({"channel_id": chat, "authors": [kai], "text": "no", "entities": []}),
+    );
+    assert_eq!(code, "forbidden");
+    assert!(why.contains("kept to some of your members"), "DM refusal text: {why}");
+    let rm = d.id();
+    let t_rm = d.at();
+    d.op(
+        &da,
+        "remap.create",
+        &format!("account:{da}"),
+        &rm,
+        json!({
+            "effective_at": t_rm,
+            "scope": "partial",
+            "entries": [{"id": "e1", "from": [gone], "to": [], "mode": "ended", "past": "keep"}]
+        }),
+    );
+    d.pref(&da, &format!("chat_exclude:{chat}"), json!([gone]));
+    d.legacy_switch(&da, json!([World::entry("front", &kai)]));
+    let now = d.at();
+    let mut cv = CurrentView::new_at(&d.c, &dpa, now).unwrap();
+    assert!(cv.channel_visible(&chat).unwrap(), "an ended member's exclusion drops");
+    let pol = identity::policy(&d.c, &da, &chat, now).unwrap();
+    assert!(!matches!(pol.kept, Kept::Closed));
+    assert!(pol.speakers.allows(Some(&kai)));
+    d.pref(&da, &format!("chat_exclude:{chat}"), json!(null));
+
+    // Internal chats stay soft (D-010/D-097): no server refusal, no hiding; the client list hiding
+    // and composer guard are separate.
+    let mut i = World::new();
+    let ia = i.account("system", "alpha");
+    let ikai = i.member(&ia, "Kai");
+    let ijune = i.member(&ia, "June");
+    let home = internal(&mut i, &ia);
+    let chat = i.channel(&ia, &home, "text", "notes", json!({}));
+    let msg = i.say(&ia, &home, &chat, &[&ijune], "r2c_internal_token");
+    i.pref(&ia, &format!("chat_exclude:{chat}"), json!([ikai]));
+    i.legacy_switch(&ia, json!([World::entry("front", &ikai)]));
+    let now = i.at();
+    let pol = identity::policy(&i.c, &ia, &chat, now).unwrap();
+    assert!(matches!(pol.kept, Kept::Open));
+    assert!(pol.speakers.allows(Some(&ikai)), "internal exclusion is soft: the server refuses nothing");
+    let ipa = Principal::owner(&ia);
+    let mut cv = CurrentView::new_at(&i.c, &ipa, now).unwrap();
+    assert!(cv.channel_visible(&chat).unwrap());
+    assert!(cv.message(&msg).unwrap());
+    let found = search::messages(
+        &i.c,
+        &Principal::owner(&ia),
+        &search::MessageQuery { q: "r2c_internal_token".into(), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(found["items"].as_array().unwrap().len(), 1);
+    i.say(&ia, &home, &chat, &[&ikai], "internal soft write accepted");
+}

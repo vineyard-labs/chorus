@@ -5,7 +5,7 @@
 //! | --- | --- |
 //! | `polls::recount` (after every `poll.vote`, a parent's delete/restore/visibility, or a close) | the counts-only tally of a poll, from the `poll_vote` rows whose **account can still read the parent now** (a vote by an account that left the space or lost the channel stops counting), each vote once, empty or invalid choices skipped. Nothing names a voter (D-086). An archived or deleted member's vote still counts (D-161). After a close the last tally is final: no later recount publishes (D-136). |
 //! | `polls::nudge_denied` | whether a live `poll.nudge` is refused: a poll the author's account cannot read, a closed poll, a member or `by_member_id` that is not one of the account's own live members, the same member nudged in the last 4 hours (`nudge_cooldown`, with the wait), or more than 30 nudged names in an hour (`rate_limited`). A member who has already voted is not refused: the nudge just does not ring for them (`activity.rs`). |
-//! | `ingest::foreign_reference` | which payload ids must be the author's own: a `field.set_value`'s member and field, a `relationship.set`'s `from_member_id` and type, a highlight's profile, a `group.add_member`'s member, a `member_status` pref's member, and the attachment ids a message, edit, forward or post carries. An id the server does not know yet passes (an early offline reference). |
+//! | `ingest::foreign_reference` | which payload ids must be the author's own: a `field.set_value`'s member and field, a `relationship.set`'s `from_member_id` and type, a highlight's profile, a `group.add_member`'s member, a `member_status` or `chat_exclude:` pref's member(s), and the attachment ids a message, edit, forward or post carries. An id the server does not know yet passes (an early offline reference). |
 
 mod common;
 
@@ -231,6 +231,33 @@ fn payload_ids_must_be_the_authors_own() {
     // An id the server has not seen yet passes (it may be an offline member on its way).
     let unknown = w.id();
     w.op(&a, "group.add_member", &scope_a, &group, json!({"member_id": unknown}));
+
+    // Chat exclusions (D-189/D-264) name only this account's own members; unknown ids pass, and
+    // the shape check runs before ownership (a malformed value is bad_request, not forbidden).
+    let chat = w.id();
+    let key = format!("chat_exclude:{chat}");
+    let excl = |w: &mut World, value: Value| {
+        let id = w.id();
+        w.refusal(&a, "pref.set", &scope_a, &id, json!({"device": "", "key": key, "value": value}))
+    };
+    let (code, why) = excl(&mut w, json!([robin]));
+    assert_eq!(code, "forbidden", "foreign chat_exclude member: {why}");
+    assert!(why.contains("member belongs to another account"), "{why}");
+    let (code, why) = excl(&mut w, json!([robin, 7]));
+    assert_eq!(code, "bad_request", "shape precedes ownership: {why}");
+    assert!(why.contains("chat_exclude"), "{why}");
+    assert!(!why.contains("another account"), "ownership detail leaked before shape: {why}");
+    let (code, why) = excl(&mut w, json!("not-a-list"));
+    assert_eq!(code, "bad_request", "{why}");
+    assert!(why.contains("chat_exclude"), "{why}");
+    let id = w.id();
+    let (code, why) =
+        w.refusal(&a, "pref.set", &scope_a, &id, json!({"device": "", "key": "chat_exclude:", "value": []}));
+    assert_eq!(code, "bad_request", "empty channel suffix: {why}");
+    // Own members, duplicates, the empty list and the null reset are accepted; unknown ids pass.
+    w.pref(&a, &key, json!([kai, kai, unknown]));
+    w.pref(&a, &key, json!([]));
+    w.pref(&a, &key, json!(null));
 
     // An attachment another account owns cannot be named by a message here.
     let attachment = w.id();

@@ -1222,6 +1222,15 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
                     if let Some(why) = crate::member_state::shape_problem(p.get("value").unwrap_or(&Value::Null)) {
                         return bad(why);
                     }
+                } else if let Some(channel) = key.strip_prefix(crate::identity::access::CHAT_EXCLUDE_PREFIX) {
+                    if channel.is_empty() {
+                        return bad("chat_exclude needs a channel id");
+                    }
+                    if let Some(why) =
+                        crate::identity::access::chat_exclude_shape_problem(p.get("value").unwrap_or(&Value::Null))
+                    {
+                        return bad(why);
+                    }
                 }
             }
         }
@@ -2069,6 +2078,46 @@ mod tests {
         assert!(pref(json!(many)).is_err(), "more than 16 ids is refused");
         let ok: Vec<String> = (0..16).map(|n| format!("l{n}")).collect();
         assert!(pref(json!(ok)).is_ok());
+    }
+
+    #[test]
+    fn chat_exclude_prefs_are_validated() {
+        // D-189/D-264, IDENTITY §3.2/§5.7: chat_exclude:<channel> is null (reset) or a list of
+        // non-empty member ids. The channel suffix is non-empty; [] is valid and duplicates are
+        // kept as written under the existing list semantics.
+        let pref = |key: &str, value: Value| {
+            validate_new(&op(
+                "pref.set",
+                "account:0192f8c2-0000-7000-8000-0000000000a1",
+                json!({"device": "", "key": key, "value": value}),
+            ))
+        };
+        assert!(pref("chat_exclude:c1", Value::Null).is_ok(), "null clears");
+        assert!(pref("chat_exclude:c1", json!([])).is_ok(), "an empty list is a valid control");
+        assert!(pref("chat_exclude:c1", json!(["m1", "m1"])).is_ok(), "duplicates are kept as written");
+        assert!(pref("chat_exclude:space:0192f8c2-0000-7000-8000-0000000000b2", json!(["m1", "m2"])).is_ok());
+        assert!(
+            validate_new(&op(
+                "pref.set",
+                "account:0192f8c2-0000-7000-8000-0000000000a1",
+                json!({"device": "", "key": "chat_exclude:c1"}),
+            ))
+            .is_ok(),
+            "an absent value is the null reset"
+        );
+        assert!(pref("chat_exclude:", json!([])).is_err(), "an empty channel suffix is refused");
+        for bad in [
+            json!("m1"),
+            json!(3),
+            json!(true),
+            json!({"m1": true}),
+            json!([3]),
+            json!([""]),
+            json!(["m1", null]),
+            json!(["m1", ""]),
+        ] {
+            assert!(pref("chat_exclude:c1", bad.clone()).is_err(), "bad value {bad}");
+        }
     }
 
     #[test]

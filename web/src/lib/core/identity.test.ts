@@ -75,6 +75,18 @@ beforeAll(async () => {
   await loadCore(readFileSync(fileURLToPath(new URL('./pkg/chorus_wasm_bg.wasm', import.meta.url))));
 });
 
+it('matches the device chat vectors through wasm', () => {
+  const cases = JSON.parse(readFileSync(new URL('../device_chat/cases.json', root), 'utf8')) as Array<{
+    name: string; cfg: IdentityCfg; moment: IdentityMoment; visible: boolean; speak: boolean;
+  }>;
+  expect(cases.length).toBeGreaterThanOrEqual(18);
+  for (const c of cases) {
+    const dto = core.identityResolve(c.cfg, c.moment);
+    expect(chatOf(dto)?.visible, c.name).toBe(c.visible);
+    expect(dto.maySpeak, c.name).toBe(c.speak);
+  }
+});
+
 describe('identity call cases through the actual wasm bridge', () => {
   it('finds the lineage and remap preview cases', () => {
     expect(callCases.filter(({ c }) => c.call.startsWith('lineage_')).length).toBeGreaterThan(0);

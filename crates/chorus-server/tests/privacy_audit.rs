@@ -1396,3 +1396,250 @@ fn a63_cross_account_see_messages_denied() {
         "Mallory's search finds Alice's kept message"
     );
 }
+
+/// IDENTITY §15 invariant 9 (a55, D-189/D-264/D-119, R2c): chat exclusions are valid only for
+/// the account's own members and never leak. Shape validation runs before ownership; foreign
+/// probes get the generic D-119 answer; other accounts' views, search, spaces, profiles,
+/// notifications, exports and sync scopes stay unchanged and carry no exclusion key or excluded
+/// member; Alice's own devices receive the pref and her account needs ident4; null clears.
+#[test]
+fn a55_chat_exclude_never_leaks() {
+    use chorus_server::access::read::CurrentView;
+    use chorus_server::api_data::Principal;
+    use chorus_server::search::{self, MessageQuery};
+    use chorus_server::{messages, notifier, oplog, spaces};
+
+    let w = World::new();
+    let kai = w.member(&w.alice, "Kai", json!({"mode": "private"}));
+    let june = w.member(&w.alice, "June", json!({"mode": "server"}));
+    let rin = w.member(&w.mallory, "Rin", json!({"mode": "server"}));
+    let birch = w.member(&w.bob, "Birch", json!({"mode": "server"}));
+    let space = w.space(&w.alice);
+    let scope = format!("space:{space}");
+    let alice_scope = format!("account:{}", w.alice);
+    let mallory_scope = format!("account:{}", w.mallory);
+    let bob_scope = format!("account:{}", w.bob);
+    chorus_server::access::scope::grant(&w.c, &w.mallory, &scope).unwrap();
+    chorus_server::access::scope::grant(&w.c, &w.bob, &scope).unwrap();
+    for who in [&w.alice, &w.mallory, &w.bob] {
+        assert_eq!(w.push_in(&w.alice, &scope, "space.join", &space, json!({"account_id": who})), None, "setup: join");
+    }
+    let ch = w.id();
+    assert_eq!(
+        w.push_in(&w.alice, &scope, "channel.create", &ch, json!({"space_id": space, "kind": "text", "name": "grove"})),
+        None,
+        "setup: channel"
+    );
+    let key = format!("chat_exclude:{ch}");
+    let pref = |key: &str, value: Value| json!({"device": "", "key": key, "value": value});
+
+    // Mallory's foreign-member reference is refused with D-119's generic answer and no account
+    // detail; a malformed payload naming the foreign member is refused by shape first.
+    let refused = w
+        .push_v(&w.mallory, &mallory_scope, "pref.set", &w.id(), pref(&key, json!([kai])))
+        .expect("Mallory named Alice's member");
+    assert!(refused.starts_with("forbidden"), "{refused}");
+    assert!(refused.contains("member belongs to another account"), "{refused}");
+    assert!(!refused.contains(&kai) && !refused.contains(&w.alice), "refusal leaked detail: {refused}");
+    let malformed = w
+        .push_v(&w.mallory, &mallory_scope, "pref.set", &w.id(), pref(&key, json!([kai, 7])))
+        .expect("malformed chat_exclude accepted");
+    assert!(malformed.starts_with("bad_request"), "{malformed}");
+    assert!(malformed.contains("chat_exclude"), "{malformed}");
+    assert!(!malformed.contains("another account"), "ownership leaked before shape check: {malformed}");
+    let empty_suffix = w.push_v(&w.alice, &alice_scope, "pref.set", &w.id(), pref("chat_exclude:", json!([])));
+    assert!(empty_suffix.as_deref().is_some_and(|e| e.starts_with("bad_request")), "{empty_suffix:?}");
+
+    // Unknown ids pass (offline reference); own members, duplicates, [] and null are accepted.
+    let unknown = w.id();
+    for value in [json!([unknown]), json!([rin]), json!([rin, rin, unknown]), json!([]), json!(null)] {
+        assert_eq!(
+            w.push_v(&w.mallory, &mallory_scope, "pref.set", &w.id(), pref(&key, value.clone())),
+            None,
+            "valid chat_exclude {value} refused"
+        );
+    }
+
+    for (who, who_scope) in [(&w.alice, &alice_scope), (&w.bob, &bob_scope), (&w.mallory, &mallory_scope)] {
+        let notify_key = format!("notify_channel:{ch}");
+        assert_eq!(
+            w.push_v(who, who_scope, "pref.set", &w.id(), pref(&notify_key, json!("all"))),
+            None,
+            "setup: notify_channel"
+        );
+    }
+    let msg = w.id();
+    assert_eq!(
+        w.push_in(
+            &w.bob,
+            &scope,
+            "message.send",
+            &msg,
+            json!({"channel_id": ch, "authors": [birch], "text": "r2c share token", "entities": []})
+        ),
+        None,
+        "setup: message"
+    );
+    let snap = |viewer: &str| -> Value {
+        let p = Principal::owner(viewer);
+        let mut cv = CurrentView::new(&w.c, &p).unwrap();
+        let hits =
+            search::messages(&w.c, &p, &MessageQuery { q: "r2c share token".into(), ..Default::default() }).unwrap();
+        json!({
+            "channel": cv.channel_visible(&ch).unwrap(),
+            "message": cv.message(&msg).unwrap(),
+            "one": messages::one(&w.c, &p, &msg).unwrap().is_some(),
+            "list": messages::list(&w.c, &p, &ch, &messages::Page::default()).unwrap().is_some(),
+            "search": hits["items"].as_array().into_iter().flatten().map(|i| i["id"].clone()).collect::<Vec<_>>(),
+            "spaces": spaces::list(&w.c, viewer).unwrap(),
+            "notifier": notifier::list(&w.c, viewer, 500).unwrap(),
+            "profile": profiles::members(&w.c, viewer, &w.alice).unwrap(),
+        })
+    };
+    let bob_before = snap(&w.bob);
+    let mallory_before = snap(&w.mallory);
+
+    // Alice sets the exclusion and fronts the excluded member.
+    let pref_op = w.id();
+    assert_eq!(
+        w.push_v(&w.alice, &alice_scope, "pref.set", &pref_op, pref(&key, json!([kai]))),
+        None,
+        "setup: Alice exclusion"
+    );
+    assert_eq!(
+        w.push_v(
+            &w.alice,
+            &alice_scope,
+            "front.switch",
+            &w.id(),
+            json!({"entries": [{"subject_type": "member", "subject_id": kai, "level": "front", "is_primary": true}]})
+        ),
+        None,
+        "setup: Kai fronts"
+    );
+    assert_eq!(snap(&w.bob), bob_before, "Alice's exclusion changed Bob's surfaces");
+    assert_eq!(snap(&w.mallory), mallory_before, "Alice's exclusion changed Mallory's surfaces");
+
+    let pa = Principal::owner(&w.alice);
+    let mut cv = CurrentView::new(&w.c, &pa).unwrap();
+    assert!(!cv.channel_visible(&ch).unwrap());
+    assert!(!cv.message(&msg).unwrap());
+    // D-264 hides the chat from CurrentView (Find: search, cards, blobs); structural Fetch reads
+    // stay available to the owning account as in the access model, and never reach another account.
+    assert!(messages::one(&w.c, &pa, &msg).unwrap().is_some());
+    assert!(messages::list(&w.c, &pa, &ch, &messages::Page::default()).unwrap().is_some());
+    let found =
+        search::messages(&w.c, &pa, &MessageQuery { q: "r2c share token".into(), ..Default::default() }).unwrap();
+    assert!(found["items"].as_array().unwrap().is_empty(), "Alice's search found a hidden chat message: {found}");
+
+    // While Kai is here Alice queues no notification for the chat; Bob/Mallory still do.
+    let hidden_msg = w.id();
+    assert_eq!(
+        w.push_in(
+            &w.bob,
+            &scope,
+            "message.send",
+            &hidden_msg,
+            json!({"channel_id": ch, "authors": [birch], "text": "r2c hidden token", "entities": []})
+        ),
+        None
+    );
+    let leaked: i64 = w
+        .c
+        .query_row(
+            "SELECT count(*) FROM notification WHERE recipient_account_id=?1 AND json_extract(payload,'$.message_id')=?2",
+            params![&w.alice, &hidden_msg],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaked, 0, "a hidden chat queued a notification for Alice");
+    let ring = w.id();
+    assert_eq!(
+        w.push_v(
+            &w.alice,
+            &scope,
+            "message.send",
+            &ring,
+            json!({"channel_id": ch, "authors": [june], "text": "r2c ring token", "entities": []})
+        ),
+        None,
+        "Alice's non-excluded member may still speak in the shared room"
+    );
+    for viewer in [&w.bob, &w.mallory] {
+        let payload: String = w
+            .c
+            .query_row(
+                "SELECT payload FROM notification WHERE recipient_account_id=?1 AND json_extract(payload,'$.message_id')=?2 LIMIT 1",
+                params![viewer, &ring],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("other account {viewer} was not notified: {e}"));
+        assert!(
+            !payload.contains(&kai) && !payload.contains("Kai") && !payload.contains("chat_exclude"),
+            "another account's notification leaked the exclusion: {payload}"
+        );
+    }
+
+    // The pref stays in Alice's account scope: her devices sync it, no other account's does.
+    let pref_id: String =
+        w.c.query_row("SELECT id FROM op WHERE entity_id=?1 AND kind='pref.set'", [&pref_op], |r| r.get(0)).unwrap();
+    let stored_scope: String = w.c.query_row("SELECT scope FROM op WHERE id=?1", [&pref_id], |r| r.get(0)).unwrap();
+    assert_eq!(stored_scope, alice_scope);
+    assert!(oplog::scope_after(&w.c, &alice_scope, 0, 100_000).unwrap().iter().any(|o| o.id == pref_id));
+    assert!(oplog::scope_after(&w.c, &scope, 0, 100_000).unwrap().iter().all(|o| o.id != pref_id));
+    assert!(oplog::scope_after(&w.c, &bob_scope, 0, 100_000).unwrap().iter().all(|o| o.id != pref_id));
+    assert!(!ingest::can_access(&w.c, &w.bob, &alice_scope).unwrap());
+    assert!(!ingest::can_access(&w.c, &w.mallory, &alice_scope).unwrap());
+    assert!(!chorus_server::access::export::op_ids(&w.c, &w.bob).unwrap().contains(&pref_id));
+    assert!(chorus_server::access::export::op_ids(&w.c, &w.alice).unwrap().contains(&pref_id));
+    let bob_pref: i64 =
+        w.c.query_row(
+            "SELECT count(*) FROM pref WHERE account_id=?1 AND device_id='' AND key=?2",
+            params![&w.bob, &key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(bob_pref, 0, "Bob has no pref row for Alice's exclusion");
+    for (name, text) in [
+        ("bob snapshot", snap(&w.bob).to_string()),
+        ("mallory snapshot", snap(&w.mallory).to_string()),
+        ("bob profile", profiles::members(&w.c, &w.bob, &w.alice).unwrap().to_string()),
+        ("bob message", messages::one(&w.c, &Principal::owner(&w.bob), &msg).unwrap().unwrap().to_string()),
+    ] {
+        assert!(
+            !text.contains("chat_exclude") && !text.contains(&key) && !text.contains(&kai) && !text.contains("Kai"),
+            "{name} leaked the exclusion: {text}"
+        );
+    }
+
+    // Only Alice's account needs ident4; Bob's needs do not change.
+    let alice_needs = chorus_server::accounts::needs(&w.c, &w.alice).unwrap();
+    assert!(alice_needs.iter().any(|c| c == chorus_core::sync::CAP_IDENT4), "{alice_needs:?}");
+    assert!(chorus_server::accounts::needs(&w.c, &w.bob).unwrap().is_empty());
+
+    // Clearing with null shows the chat and resumes Alice's notifications.
+    let clear_op = w.id();
+    assert_eq!(w.push_v(&w.alice, &alice_scope, "pref.set", &clear_op, pref(&key, Value::Null)), None, "null reset");
+    let mut cv = CurrentView::new(&w.c, &pa).unwrap();
+    assert!(cv.channel_visible(&ch).unwrap(), "null cleared the exclusion");
+    let next = w.id();
+    assert_eq!(
+        w.push_in(
+            &w.bob,
+            &scope,
+            "message.send",
+            &next,
+            json!({"channel_id": ch, "authors": [birch], "text": "r2c share token", "entities": []})
+        ),
+        None
+    );
+    let restored: i64 = w
+        .c
+        .query_row(
+            "SELECT count(*) FROM notification WHERE recipient_account_id=?1 AND json_extract(payload,'$.message_id')=?2",
+            params![&w.alice, &next],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(restored, 1, "clearing the exclusion resumes notifications");
+}

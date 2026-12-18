@@ -2800,8 +2800,15 @@ entry point each, both one-line wrappers over `chorus_core::api` (no logic in th
   carries `at` (ms, default 0), `presence` (the folded `front_system::System`; missing = empty
   `{layers:{}, fronts:{}}`, and a `front_projection::Current` or other invalid shape is an error),
   `reader` (string or null; devices only), `chats` (`identity::access::Chats`, default empty) and an
-  optional `query` object: `channel`, `member`, `speakers` and `listed`. A missing `query` or key
-  leaves those DTO results null; `listed: null` is `"any"`, `[]` is `{"only":[]}`, and an array is
+  optional `query` object with `channel`, `member`, `speakers`, `listed` and `deviceView`.
+  With `deviceView` omitted or false, the resolver returns the ordinary chat and speaking
+  decisions. Devices set it to true for their lists and composer (§5.7). An excluded member
+  recorded as here hides even an internal chat. Inferred presence alone cannot hide it.
+  An excluded member cannot compose even while absent, and a hidden chat closes the composer
+  for everyone. A thread inherits exclusions from its ancestors and keeps its own.
+  These extra device restrictions leave the server's write policy unchanged.
+  A missing `query` or missing result selector
+  leaves the corresponding results null; `listed: null` is `"any"`, `[]` is `{"only":[]}`, and an array is
   `{"only":[...]}`. Empty or unknown member ids never grant: `maySpeak` is `false` and
   `profilePosts` is `[]`; missing `channel`/`member` yields null rather than a decision. A chat's
   malformed `listed` fails closed. The answer has exactly the 13 keys `{counted, chatAccess,

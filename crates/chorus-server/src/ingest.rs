@@ -888,8 +888,19 @@ pub(crate) fn foreign_reference(
         }
         // taking another account's member out of one's own group stays possible
         "group.add_member" => named.extend(p("member_id").map(|m| ("member", m))),
-        // a member's state (D-138) is about one of the account's own members
-        "pref.set" => named.extend(p("key").and_then(chorus_core::member_state::member_of).map(|m| ("member", m))),
+        // a member's state (D-138) and chat exclusions (D-189, D-264) name the account's own members
+        "pref.set" => {
+            let key = p("key");
+            named.extend(key.and_then(chorus_core::member_state::member_of).map(|m| ("member", m)));
+            if let Some(key) = key
+                && chorus_core::identity::access::chat_exclude_channel(key).is_some()
+                && let Some(ids) = o.payload.get("value").and_then(serde_json::Value::as_array)
+            {
+                for id in ids.iter().filter_map(serde_json::Value::as_str).filter(|id| !id.is_empty()) {
+                    named.push(("member", id));
+                }
+            }
+        }
         "message.send" | "message.edit" | "message.forward" | "post.create" | "post.edit" => {
             for a in o.payload.get("attachments").and_then(serde_json::Value::as_array).into_iter().flatten() {
                 named.extend(a.as_str().map(|a| ("attachment", a)));

@@ -1,0 +1,1372 @@
+[
+  {
+    "name": "internal authority stays soft",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "b",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": []
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "b",
+        "deviceView": false
+      }
+    },
+    "visible": true,
+    "speak": true
+  },
+  {
+    "name": "internal arrival hides chat even reading as someone else",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "b",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": []
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": "a",
+      "query": {
+        "channel": "chat",
+        "member": "a",
+        "deviceView": true
+      }
+    },
+    "visible": false,
+    "speak": false
+  },
+  {
+    "name": "absent excluded author cannot compose",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": []
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "b",
+        "deviceView": true
+      }
+    },
+    "visible": true,
+    "speak": false
+  },
+  {
+    "name": "unexcluded author can compose",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": []
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "a",
+        "deviceView": true
+      }
+    },
+    "visible": true,
+    "speak": true
+  },
+  {
+    "name": "root restriction reaches nested thread",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "b",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": []
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "nested",
+        "member": "a",
+        "deviceView": true
+      }
+    },
+    "visible": false,
+    "speak": false
+  },
+  {
+    "name": "own restriction reaches nested thread",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "c",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": []
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "nested",
+        "member": "a",
+        "deviceView": true
+      }
+    },
+    "visible": false,
+    "speak": false
+  },
+  {
+    "name": "thread cannot restrict parent",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "c",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": []
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "a",
+        "deviceView": true
+      }
+    },
+    "visible": true,
+    "speak": true
+  },
+  {
+    "name": "missing chat fails closed",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "b",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": []
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "missing",
+        "member": "a",
+        "deviceView": true
+      }
+    },
+    "visible": false,
+    "speak": false
+  },
+  {
+    "name": "unknown member cannot compose",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": []
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "missing",
+        "deviceView": true
+      }
+    },
+    "visible": true,
+    "speak": false
+  },
+  {
+    "name": "DM hidden even for permitted author",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "b",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "a",
+        "deviceView": true
+      }
+    },
+    "visible": false,
+    "speak": false
+  },
+  {
+    "name": "shared hidden even for permitted author",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "b",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "shared",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "a",
+        "deviceView": true
+      }
+    },
+    "visible": false,
+    "speak": false
+  },
+  {
+    "name": "inferred presence does not hide chat",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "equivalent": {
+            "id": "equivalent",
+            "directional": false,
+            "transitive": true,
+            "priority": 30,
+            "effects": {
+              "present": {
+                "access": "both"
+              }
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "equivalent",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "created_seq": 1
+          }
+        ],
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "a"
+          ]
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "a",
+        "deviceView": true
+      }
+    },
+    "visible": true,
+    "speak": true
+  },
+  {
+    "name": "malformed listed null fails closed in default view",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": null
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "a",
+        "deviceView": false
+      }
+    },
+    "visible": false,
+    "speak": false
+  },
+  {
+    "name": "malformed listed scalar fails closed in default view",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": "a"
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "a",
+        "deviceView": false
+      }
+    },
+    "visible": false,
+    "speak": false
+  },
+  {
+    "name": "malformed listed mixed fails closed in default view",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": [
+            "a",
+            7
+          ]
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "a",
+        "deviceView": false
+      }
+    },
+    "visible": false,
+    "speak": false
+  },
+  {
+    "name": "malformed listed null fails closed in device view",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": null
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "a",
+        "deviceView": true
+      }
+    },
+    "visible": false,
+    "speak": false
+  },
+  {
+    "name": "malformed listed scalar fails closed in device view",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": "a"
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "a",
+        "deviceView": true
+      }
+    },
+    "visible": false,
+    "speak": false
+  },
+  {
+    "name": "malformed listed mixed fails closed in device view",
+    "cfg": {
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "chat": [
+              "b"
+            ],
+            "thread": [
+              "c"
+            ]
+          }
+        }
+      }
+    },
+    "moment": {
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "chat": {
+          "id": "chat",
+          "kind": "text",
+          "space": "internal",
+          "listed": [
+            "a",
+            7
+          ]
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "thread_parent_channel": "chat"
+        },
+        "nested": {
+          "id": "nested",
+          "kind": "thread",
+          "thread_parent_channel": "thread"
+        }
+      },
+      "reader": null,
+      "query": {
+        "channel": "chat",
+        "member": "a",
+        "deviceView": true
+      }
+    },
+    "visible": false,
+    "speak": false
+  }
+]

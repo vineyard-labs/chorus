@@ -7,8 +7,9 @@
 //! `member_ids` in their listed order, then everyone inside a subsystem listed there, discovered
 //! breadth-first — which is exactly `with_parts` s append order.
 //!
-//! I1 leaves out what §5.7 adds later: `chat_exclude` (`Excluded`), lineage (`closed_for_us`,
-//! I3) and exclusions through `inseparable`. Each is named where it belongs.
+//! §5.7 chat exclusions (`chat_exclude:<channel>`, D-189/D-264) are applied here through lineage
+//! (`Current`), thread parent chains and `inseparable` closure: hard outside our own space, soft
+//! in internal chats. `Excluded`, `closed_for_us` and lineage are named where they belong.
 
 use crate::map::{Map as BTreeMap, Set as BTreeSet};
 
@@ -23,6 +24,34 @@ use super::{Config, Effect, Reason};
 /// chain past it, so the device-side resolver below must answer the same way: this is the ONE
 /// definition (`crates/chorus-server/src/ancestry.rs` re-exports it rather than restating 32).
 pub const MAX_THREAD_DEPTH: usize = 32;
+
+/// IDENTITY §3.2/§5.7: the account pref key prefix for a channel's exclusions
+/// (`chat_exclude:<channel>`). One constant for validation and ownership; the loaders read the
+/// same key.
+pub const CHAT_EXCLUDE_PREFIX: &str = "chat_exclude:";
+
+/// The channel id a `chat_exclude:<channel>` pref key names, or `None` for another key or an
+/// empty channel id. The channel suffix is a non-empty string (IDENTITY §3.2, R2c).
+pub fn chat_exclude_channel(key: &str) -> Option<&str> {
+    key.strip_prefix(CHAT_EXCLUDE_PREFIX).filter(|channel| !channel.is_empty())
+}
+
+/// The shape a new `pref.set` of a `chat_exclude:<channel>` key must have (IDENTITY §3.2, §5.7):
+/// `null` (clear) or a list of non-empty member ids. `[]` is a valid empty list and duplicates are
+/// kept as written, matching the other member-id list fields.
+pub fn chat_exclude_shape_problem(value: &serde_json::Value) -> Option<&'static str> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::Array(ids) => {
+            if ids.iter().all(|id| id.as_str().is_some_and(|id| !id.is_empty())) {
+                None
+            } else {
+                Some("every chat_exclude entry must be a non-empty member id")
+            }
+        }
+        _ => Some("chat_exclude must be a list of member ids or null"),
+    }
+}
 
 /// §1.2: channels live in `space:` scopes, so they are passed beside `Config` (§1.7).
 pub type Chats = BTreeMap<String, Chat>;
@@ -804,6 +833,8 @@ pub struct QueryAnswers {
 /// (`Some(Some(list))`, where `[]` is restricted to nobody).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Query<'a> {
+    /// §5.7: account-local lists and composer also respect internal exclusions.
+    pub device_view: bool,
     pub channel: Option<&'a str>,
     pub member: Option<&'a str>,
     pub speakers: Option<&'a [String]>,
@@ -820,9 +851,26 @@ pub struct Query<'a> {
 /// from explicit `null` (`Some(None)` = `Any`) and an explicit list (`Some(Some(list))`, where
 /// `[]` is restricted to nobody).
 pub fn resolve_queries(cfg: &Config, c: &Counted, chats: &Chats, reader: Option<&str>, q: Query<'_>) -> QueryAnswers {
-    let chat_answer = q.channel.map(|ch| chat(cfg, c, chats, ch, reader));
+    let mut composer_open = true;
+    let chat_answer = q.channel.map(|ch| {
+        let mut answer = chat_at(cfg, c, chats, ch, reader, &mut Descent::default(), Membership::Strict);
+        if q.device_view {
+            // The root determines a thread's space. The descent has already collected
+            // ancestor and local exclusions, including lineage and inseparable members.
+            if answer.determined && answer.space == SpaceKind::Internal && !answer.excluded.is_empty() {
+                apply_exclusions(&mut answer, ch, &here_pool(cfg, c), false);
+            }
+            composer_open = answer.determined
+                && !answer.malformed
+                && answer.access.visible
+                && !q.member.is_some_and(|id| answer.excluded.iter().any(|m| m == id));
+        }
+        answer.access
+    });
     let speak_answer = match (q.channel, q.member) {
-        (Some(ch), Some(m)) if !m.is_empty() && cfg.members.contains_key(m) => Some(may_speak(cfg, c, chats, ch, m)),
+        (Some(ch), Some(m)) if composer_open && !m.is_empty() && cfg.members.contains_key(m) => {
+            Some(may_speak(cfg, c, chats, ch, m))
+        }
         (Some(_), Some(_)) => Some(false),
         _ => None,
     };

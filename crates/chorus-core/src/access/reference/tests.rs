@@ -1796,3 +1796,142 @@ fn key_records_at_or_below_the_admission_line_never_count() {
     assert!(sealed(&root, Some(2), Some(3)), "the seq from op_meta");
     assert!(!sealed(&root, Some(2), None), "no known seq under a line: not admitted");
 }
+
+#[test]
+fn pref_lww_ties_break_by_smallest_op_id_and_chat_exclusion_shapes_are_folded() {
+    let mut b = WorldBuilder::new();
+    let alice = b.add_account(1, "system", false);
+    let kai = id(20, 20);
+    let june = id(21, 21);
+    let sp = id(10, 10);
+    let sc = format!("space:{sp}");
+    let ch = id(11, 11);
+    let acct_scope = format!("account:{alice}");
+    b.push(1, &alice, &acct_scope, "member.create", Some(&kai), json!({"name": "Kai"}));
+    b.push(2, &alice, &acct_scope, "member.create", Some(&june), json!({"name": "June"}));
+    b.push(3, &alice, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Town"}));
+    b.push(4, &alice, &sc, "space.join", Some(&sp), json!({"account_id": alice}));
+    b.push(5, &alice, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "general"}));
+    let base = b.ops.clone();
+    let pref = |seq: i64, op_id: String, hlc_ms: u64, value: Value| {
+        let mut o = make_op(
+            seq,
+            80,
+            hlc_ms,
+            &alice,
+            &acct_scope,
+            "pref.set",
+            None,
+            json!({"device": "", "key": format!("chat_exclude:{ch}"), "value": value}),
+        );
+        o.id = op_id;
+        o.hlc = Hlc::new(hlc_ms, 0, 1);
+        o.seq = Some(seq);
+        o
+    };
+    let small = id(30, 30);
+    let large = id(31, 31);
+    assert!(small < large, "the test ids are ordered by their op id");
+    let key = (alice.clone(), String::new(), format!("chat_exclude:{ch}"));
+    // Equal HLC: the smaller op id wins whichever op arrives first (canonical (HLC, id) rule).
+    for small_first in [true, false] {
+        let mut ops = base.clone();
+        let first = if small_first {
+            pref(6, small.clone(), 80, json!([kai.clone(), kai.clone()]))
+        } else {
+            pref(6, large.clone(), 80, Value::Null)
+        };
+        let second = if small_first {
+            pref(7, large.clone(), 80, Value::Null)
+        } else {
+            pref(7, small.clone(), 80, json!([kai.clone(), kai.clone()]))
+        };
+        ops.push(first);
+        ops.push(second);
+        let w = World::from_log(&ops, &b.facts);
+        let entry = w.prefs.get(&key).expect("pref folded");
+        assert_eq!(entry.op_id, small, "canonical (HLC, id) tie-break");
+        assert_eq!(entry.value, json!([kai.clone(), kai.clone()]), "smaller id's value wins");
+        let cfg = w.identity_configs.get(&alice).expect("identity config");
+        assert_eq!(cfg.prefs.chat_exclude.get(&ch), Some(&vec![kai.clone(), kai.clone()]));
+    }
+    // A higher HLC beats the id tie-break: null clears the row, and [] is a valid empty list.
+    let mut ops = base.clone();
+    ops.push(pref(6, small.clone(), 80, json!([kai.clone()])));
+    ops.push(pref(7, large.clone(), 81, Value::Null));
+    let w = World::from_log(&ops, &b.facts);
+    let entry = w.prefs.get(&key).expect("pref folded");
+    assert_eq!(entry.value, Value::Null);
+    assert_eq!(entry.op_id, large);
+    assert_eq!(
+        w.identity_configs.get(&alice).unwrap().prefs.chat_exclude.get(&ch),
+        Some(&Vec::<String>::new()),
+        "null reset leaves the channel with no exclusions"
+    );
+    let empty_id = id(32, 32);
+    ops.push(pref(8, empty_id.clone(), 82, json!([])));
+    let w = World::from_log(&ops, &b.facts);
+    assert_eq!(w.prefs.get(&key).unwrap().value, json!([]));
+    assert_eq!(w.prefs.get(&key).unwrap().op_id, empty_id);
+    assert_eq!(
+        w.identity_configs.get(&alice).unwrap().prefs.chat_exclude.get(&ch),
+        Some(&Vec::<String>::new()),
+        "[] is a valid empty exclusion list"
+    );
+}
+
+/// R2c (D-119, D-189, D-264): `chat_exclude:<channel>` ownership in the reference matches
+/// `ingest::foreign_reference`: a known foreign member refuses the whole list in Live and restore
+/// Replay, own and unknown ids pass, and Live shape validation runs before ownership.
+#[test]
+fn chat_exclude_ownership_is_shape_first_in_live_and_checked_in_replay() {
+    let mut b = WorldBuilder::new();
+    let alice = b.add_account(1, "system", false);
+    let bob = b.add_account(2, "system", false);
+    let kai = id(20, 20);
+    let borrowed = id(21, 21);
+    let unknown = id(22, 22);
+    let ch = id(11, 11);
+    let alice_scope = format!("account:{alice}");
+    let bob_scope = format!("account:{bob}");
+    b.push(1, &alice, &alice_scope, "member.create", Some(&kai), json!({"name": "Kai"}));
+    b.push(2, &bob, &bob_scope, "member.create", Some(&borrowed), json!({"name": "Borrowed"}));
+    b.facts.restore_windows.push((0, 1_000));
+    let w = b.world();
+    let pref = |seq: i64, value: Value| {
+        make_op(
+            seq,
+            80,
+            80,
+            &alice,
+            &alice_scope,
+            "pref.set",
+            Some(&ch),
+            json!({"device": "", "key": format!("chat_exclude:{ch}"), "value": value}),
+        )
+    };
+    for mode in [Mode::Live, Mode::Replay] {
+        for (label, value) in [
+            ("own member", json!([kai])),
+            ("unknown id", json!([unknown])),
+            ("empty list", json!([])),
+            ("null reset", Value::Null),
+        ] {
+            let ans = judge_write(&w, &Subject::owner(&alice, false), &pref(10, value), mode, 40);
+            assert!(ans.is_allowed(), "{label} accepted in {mode:?}: {ans}");
+        }
+        for value in [json!([borrowed]), json!([kai, borrowed])] {
+            let ans = judge_write(&w, &Subject::owner(&alice, false), &pref(11, value), mode, 40);
+            assert_eq!(
+                (ans.code(), ans.text()),
+                (Some("forbidden"), Some("that member belongs to another account")),
+                "known foreign member refused in {mode:?}: {ans}"
+            );
+        }
+    }
+    let malformed = judge_write(&w, &Subject::owner(&alice, false), &pref(12, json!([borrowed, 7])), Mode::Live, 40);
+    assert_eq!(malformed.code(), Some("bad_request"), "shape runs before ownership: {malformed}");
+    let text = malformed.to_string();
+    assert!(text.contains("chat_exclude"), "{text}");
+    assert!(!text.contains("another account"), "ownership leaked before shape: {text}");
+}

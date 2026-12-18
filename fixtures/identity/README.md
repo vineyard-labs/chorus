@@ -106,8 +106,9 @@ entry is `{"member", "layers", "primary", "why"}`: recorded seeds first and then
 discovery (§1.3), each with the layer it is recorded in (none for an inferred entry) and whether it
 is primary (never, for an inferred one, §1.4). `layers` and `primary` are written only when set.
 
-`chat_exclude` is not applied in this slice, and a row's `condition` makes it inactive (§5.3 step 1;
-I4 evaluates conditions).
+`chat_exclude:<channel>` prefs are applied through lineage (`Current`), thread parent chains
+(up to D-442's 32 levels) and `inseparable` closure; the hard/soft split is §5.7/D-264. A row's
+`condition` is evaluated through `identity::condition` (§5.3 step 1).
 
 An edge is `{from, to, relation, reltype, kind, transitive}`; `transitive` is the deciding type's
 flag, because §5.3 step 5 lets a path use at most one edge whose flag is false.
