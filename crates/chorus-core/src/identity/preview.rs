@@ -41,6 +41,7 @@ pub struct ImpactPreview {
     pub fully_overridden: usize,
     pub impossible_conditions: Vec<String>,
     pub incomplete: Vec<String>,
+    pub incomplete_warning: Option<String>,
     pub future: Vec<String>,
     pub false_condition: Vec<String>,
     pub set_aside: Vec<String>,
@@ -156,6 +157,7 @@ type Facts = BTreeSet<Fact>;
 struct Lines {
     independent: [Facts; 2],
     ordinary: BTreeMap<(bool, Fact), String>,
+    observed: BTreeMap<(bool, Fact), String>,
     qualified: BTreeMap<(bool, Fact), BTreeSet<String>>,
 }
 
@@ -164,20 +166,26 @@ impl Lines {
         let unconditional = |cfg: &Config| {
             let mut cfg = cfg.clone();
             cfg.relations.retain(condition::row_is_unconditional);
-            facts(&cfg, resolve(&cfg, moment).counted.value())
+            let mut cache = GraphCache::default();
+            let r = resolve_reusing(&cfg, moment, "independent", &mut cache);
+            facts(&cfg, r.counted.value(), &cache)
         };
         let a = unconditional(before);
         let b = unconditional(after);
         self.independent = [a.difference(&b).cloned().collect(), b.difference(&a).cloned().collect()];
     }
     fn finish(mut self, p: &mut ImpactPreview) {
+        // A checked witness is more specific than a coincident capped row.
+        for (key, line) in self.observed {
+            self.qualified.entry(key).or_insert_with(|| BTreeSet::from([line]));
+        }
         for ((gain, fact), lines) in self.qualified {
             let key = (gain, fact);
             if self.independent[usize::from(gain)].contains(&key.1) && self.ordinary.contains_key(&key) {
                 continue;
             }
             self.ordinary.remove(&key);
-            if display(key.1.0) { p.display.extend(lines) } else { p.conditional.extend(lines) }
+            p.conditional.extend(lines);
         }
         for ((gain, (effect, _, _, _)), line) in self.ordinary {
             let dest = if display(effect) {
@@ -192,10 +200,20 @@ impl Lines {
     }
 }
 fn display(effect: Effect) -> bool {
-    matches!(effect, Effect::Listed | Effect::Shown | Effect::Side | Effect::Posts)
+    matches!(effect, Effect::Listed | Effect::Shown | Effect::Side | Effect::Posts | Effect::OneShown)
 }
-fn facts(cfg: &Config, c: &Counted) -> Facts {
+fn facts(cfg: &Config, c: &Counted, cache: &GraphCache) -> Facts {
     let mut result = Facts::new();
+    for ((a, b), scopes) in cache.preview_scopes() {
+        for scope in scopes {
+            let key = match scope {
+                ShowScope::Fronts => "fronts",
+                ShowScope::Lists => "lists",
+                ShowScope::Others => "others",
+            };
+            result.insert((Effect::OneShown, a.clone(), b.clone(), key.into()));
+        }
+    }
     for (effect, edges, purpose) in c
         .edges
         .iter()
@@ -260,6 +278,7 @@ struct Scenario<'a> {
     copy: &'a Copy<'a>,
     chats: &'a Chats,
     prefix: &'a str,
+    observed: &'a [(BTreeSet<String>, String)],
 }
 
 impl Scenario<'_> {
@@ -323,36 +342,28 @@ impl Scenario<'_> {
         if left.reused() && right.reused() && self.prefix.is_empty() {
             return;
         }
-        let a = facts(cfg, x);
-        let b = facts(after, y);
-        let before = left.preview_scopes();
-        let after = right.preview_scopes();
-        for (gain, from, to, scopes, other) in [(true, &a, &b, &after, &before), (false, &b, &a, &before, &after)] {
+        let a = facts(cfg, x, left);
+        let b = facts(after, y, right);
+        for (gain, from, to) in [(true, &a, &b), (false, &b, &a)] {
             let will = if gain { "will" } else { "will no longer" };
-            let prefix = self.prefix;
-            for ((u, v), list) in scopes {
-                let changed: Vec<_> = list
-                    .iter()
-                    .copied()
-                    .filter(|s| !other.get(&(u.clone(), v.clone())).is_some_and(|xs| xs.contains(s)))
-                    .collect();
-                let a = self.copy.name(u);
-                let b = self.copy.name(v);
-                let subject = if gain {
-                    format!("Only one of {a} and {b} will show")
-                } else {
-                    format!("{a} and {b} will be able to show together")
-                };
-                let own = self.copy.scopes(&changed);
-                if !own.is_empty() {
-                    let timing = if gain { " at a time" } else { "" };
-                    p.display.insert(format!("{prefix}{subject}{timing} {own}."));
-                }
-                if changed.contains(&ShowScope::Others) {
-                    p.display.insert(format!("{prefix}{subject} to friends (at your next normal reveal, if shared)."));
-                }
-            }
             for fact @ (effect, u, v, key) in to.difference(from) {
+                let independent = lines.independent[usize::from(gain)].contains(fact);
+                let combined;
+                let prefix = if self.prefix.is_empty() && !independent && !self.observed.is_empty() {
+                    // Prefer the row's own endpoints. A transitive change may span
+                    // several rows, so retain the observed situation in that case.
+                    let direct = self.observed.iter().any(|(ends, _)| ends.contains(u) && ends.contains(v));
+                    let parts = self
+                        .observed
+                        .iter()
+                        .filter(|(ends, _)| !direct || (ends.contains(u) && ends.contains(v)))
+                        .map(|(_, summary)| summary.as_str())
+                        .collect::<BTreeSet<_>>();
+                    combined = format!("When {}: ", parts.into_iter().collect::<Vec<_>>().join(" and "));
+                    &combined
+                } else {
+                    self.prefix
+                };
                 let a = self.copy.name(u);
                 let b = self.copy.name(v);
                 let fronting = self.copy.term("fronting");
@@ -412,11 +423,35 @@ impl Scenario<'_> {
                     Effect::Side => format!("{a}'s messages {will} sit on your side when {b} is speaking."),
                     Effect::Listed => format!("{a} {will} be listed as \"{}\" on {b}'s profile.", self.copy.name(key)),
                     Effect::Posts => format!("{a}'s profile {will} list {b}'s posts on your devices."),
-                    Effect::OneShown => continue,
+                    Effect::OneShown => {
+                        let subject = if gain {
+                            format!("Only one of {a} and {b} will show")
+                        } else {
+                            format!("{a} and {b} will be able to show together")
+                        };
+                        if key == "others" {
+                            format!("{subject} to friends (at your next normal reveal, if shared).")
+                        } else {
+                            let mut changed = vec![];
+                            for (k, scope) in [("fronts", ShowScope::Fronts), ("lists", ShowScope::Lists)] {
+                                let f = (*effect, u.clone(), v.clone(), k.into());
+                                if to.contains(&f)
+                                    && !from.contains(&f)
+                                    && lines.independent[usize::from(gain)].contains(&f) == independent
+                                {
+                                    changed.push(scope);
+                                }
+                            }
+                            let timing = if gain { " at a time" } else { "" };
+                            format!("{subject}{timing} {}.", self.copy.scopes(&changed))
+                        }
+                    }
                 };
                 let key = (gain, fact.clone());
                 if prefix.is_empty() {
                     lines.ordinary.entry(key).or_insert(line);
+                } else if self.prefix.is_empty() {
+                    lines.observed.entry(key).or_insert_with(|| format!("{prefix}{line}"));
                 } else {
                     lines.qualified.entry(key).or_default().insert(format!("{prefix}{line}"));
                 }
@@ -555,11 +590,12 @@ pub fn impact(
     const MAX_CASES: usize = 32;
     let mut budget = condition::scenarios::Budget::new();
     let mut checked = Vec::new();
+    let mut capped = Vec::new();
     for r in rows.iter().chain(prior) {
         let start = m.at.max(r.since_at.unwrap_or(m.at));
         let future = start > m.at;
         let date = if future {
-            format!("Starting {}, ", crate::front::civil_date(start.div_euclid(86400000)))
+            format!("Starting {}", crate::front::civil_date(start.div_euclid(86400000)))
         } else {
             String::new()
         };
@@ -583,10 +619,10 @@ pub fn impact(
             for (system, at, summary) in witnesses {
                 let mut prefix = date.clone();
                 if !summary.is_empty() {
-                    prefix.push_str(if future { "when " } else { "When " });
+                    prefix.push_str(if future { ", when " } else { "When " });
                     prefix.push_str(&summary);
-                    prefix.push_str(" holds, ");
                 }
+                prefix.push_str(": ");
                 let case = (system, at, prefix);
                 if cases.contains(&case) {
                     continue;
@@ -603,18 +639,43 @@ pub fn impact(
             }
             status
         };
-        if limited && !p.incomplete.contains(&r.id) {
-            p.incomplete.push(r.id.clone());
+        if limited {
+            if !p.incomplete.contains(&r.id) {
+                p.incomplete.push(r.id.clone());
+            }
+            if !future && let Some(expr) = &r.condition {
+                let members = expand::expanded_ends(cfg, &r.ends, m.at)
+                    .into_iter()
+                    .flat_map(|(_, ids)| ids)
+                    .collect::<BTreeSet<_>>();
+                capped.push((members, expr));
+            }
         } else if impossible && rows.contains(r) {
             p.impossible_conditions.push(r.id.clone());
         }
     }
     p.banner();
     let mut lines = Lines::default();
-    if !cases.is_empty() {
+    if !p.incomplete.is_empty() {
+        let n = p.incomplete.len();
+        let suffix = if n == 1 { "" } else { "s" };
+        p.incomplete_warning = Some(format!(
+            "Some conditional changes weren't fully checked ({n} relationship{suffix}). They may change access too."
+        ));
+    }
+    if !cases.is_empty() || !capped.is_empty() {
         lines.classify(cfg, &after, m);
     }
-    Scenario { copy: &copy, chats, prefix: "" }.compare(
+    let observed = |fronts: &condition::Recorded<'_>| {
+        capped
+            .iter()
+            .filter_map(|(ends, expr)| {
+                let summary = condition::scenarios::observed(&after, fronts, m.at, expr, &copy)?;
+                Some((ends.clone(), summary))
+            })
+            .collect::<Vec<_>>()
+    };
+    Scenario { copy: &copy, chats, prefix: "", observed: &observed(&recorded) }.compare(
         &mut p,
         &mut lines,
         (cfg, x.counted.value(), &left),
@@ -644,7 +705,12 @@ pub fn impact(
             if prefix.is_empty() { (cfg, &after, "now") } else { (&before, &hypothetical, "example") };
         let x = resolve_reusing(l, &moment, revision, &mut left);
         let y = resolve_reusing(r, &moment, revision, &mut right);
-        Scenario { copy: &copy, chats, prefix: &prefix }.compare(
+        let fallback = if prefix.is_empty() && !capped.is_empty() && !(left.reused() && right.reused()) {
+            observed(&condition::recorded(&y.presence.value().fronts))
+        } else {
+            vec![]
+        };
+        Scenario { copy: &copy, chats, prefix: &prefix, observed: &fallback }.compare(
             &mut p,
             &mut lines,
             (l, x.counted.value(), &left),

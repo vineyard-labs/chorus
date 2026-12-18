@@ -80,7 +80,7 @@ fn preview_future_and_actual_chat_deltas() {
     r["since_at"] = json!(86400000);
     let p = run(json!([r]), change());
     assert_eq!(p["future"], json!(["r"]));
-    assert!(p["conditional"].to_string().contains("Starting 1970-01-02, Ember will see Kai's private chats"));
+    assert!(p["conditional"].to_string().contains("Starting 1970-01-02: Ember will see Kai's private chats"));
     let p = run(json!([row("r")]), change());
     assert_eq!(p["scenarios"][0]["chats"]["d"]["kept_added"], json!(["a"]));
     assert!(
@@ -166,7 +166,7 @@ fn preview_joint_presence_and_absence_scenarios() {
         let lines = p["conditional"].to_string();
         assert!(
             lines.contains(phrase)
-                && lines.contains("holds, Ember will see Kai's private chats (1 chat).")
+                && lines.contains(": Ember will see Kai's private chats (1 chat).")
                 && !lines.contains("#quiet"),
             "{p}"
         );

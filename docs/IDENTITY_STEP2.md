@@ -274,8 +274,12 @@ urgency; terminology substitutions apply everywhere).
   - `"<Dawn> will no longer be able to speak in <1> private DM (<DM with @y>)."`
   - `"<Lune> and <Luna> will both be excluded from chats where either is excluded (<1> chat: <#general>)."`
 - **Conditional or future changes** (omitted if empty):
-  - `"When <condition summary> holds, <A> will see <B>'s private chats (<2> chats)."`
-  - `"Starting <date>, <A> will see <B>'s private chats (<2> chats)."`
+  - `"When <condition summary>: <base sentence>"`
+  - `"Starting <date>: <base sentence>"`
+  - `"Starting <date>, when <condition summary>: <base sentence>"`
+  - Use the unconditional gain, loss or display sentence with its original capital, omitting the leading `While <A> is here, ` clause.
+- **Immediately after conditional changes** (whenever `incomplete` is nonempty, even if the section is empty), show `incomplete_warning`:
+  - `Some conditional changes weren't fully checked (<N> relationships). They may change access too.` Use `(1 relationship)` for one.
 - **Display and lists** (omitted if empty):
   - `"Only one of <Sol> and <Luna> will show at a time on your front card and in your member lists."`
   - `"Only one of <Sol> and <Luna> will show to friends (at your next normal reveal, if shared)."`
