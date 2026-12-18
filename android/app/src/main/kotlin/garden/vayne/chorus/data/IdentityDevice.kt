@@ -5,6 +5,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
@@ -163,6 +164,7 @@ internal class DeviceIdentity(
     private val reader: String?,
     private val chats: JSONObject,
     private val resolver: IdentityResolveFn,
+    private val publish: (Long) -> Unit,
 ) {
     private data class Cached(val value: JSONObject, val expiresAt: Long)
     private val cache = ConcurrentHashMap<String, Cached>()
@@ -198,6 +200,7 @@ internal class DeviceIdentity(
         val expiry = value.opt("nextExpiryMs")
         val expiresAt = if (expiry is Number) expiry.toLong() else Long.MAX_VALUE
         cache[key] = Cached(value, expiresAt)
+        if (expiresAt != Long.MAX_VALUE) publish(expiresAt)
         return value
     }
 }
@@ -229,6 +232,19 @@ object DeviceChatRefresh {
         val active = "\u0000e${epoch()}"
         return model.identityCache.entries.asSequence().filter { it.key.endsWith(active) }
             .mapNotNull { it.value.nextExpiry(now) }.minOrNull()
+    }
+
+    // Keep a pending deadline even when composition outruns the clock. Only after consuming
+    // that wake may we ignore elapsed entries and arm the next still-live answer.
+    internal suspend fun watch(model: Model, nowMs: () -> Long = System::currentTimeMillis,
+        wait: suspend (Long) -> Unit = { delay(it) }) {
+        model.identityDeadline.collectLatest { at ->
+            if (at != null) awaitDeviceChatWake(nowMs, { at }, wait) {
+                synchronized(model.identityCache) {
+                    if (model.identityDeadline.compareAndSet(at, earliestExpiry(model, nowMs()))) expired()
+                }
+            }
+        }
     }
 
     /** Wake at the earliest pending expiry, in short steps (a delay stands still while asleep). */
@@ -269,6 +285,11 @@ internal fun deviceIdentity(
         reader = reader,
         chats = deviceChats(snapshot, ancestors),
         resolver = resolver,
+        publish = { at ->
+            synchronized(model.identityCache) {
+                model.identityDeadline.update { current -> minOf(current ?: Long.MAX_VALUE, at) }
+            }
+        },
     )
     return model.identityCache.putIfAbsent(key, created) ?: created
 }

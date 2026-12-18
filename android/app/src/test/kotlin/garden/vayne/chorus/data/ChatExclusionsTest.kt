@@ -2,6 +2,8 @@ package garden.vayne.chorus.data
 
 import java.io.File
 import java.time.Instant
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -526,6 +528,37 @@ class ChatExclusionsTest {
         checkTarget(false)
         rows.remove(original.id)
         checkTarget(false)
+    }
+
+    @Test fun firstDraftArmsAndAdvancesTheWakeEvenWhenAlreadyDue() = runBlocking {
+        val model = Model.parse(projection(prefs = emptyMap(), withInseparable = true), ACCOUNT, now = NOW)
+        var now = NOW
+        val revision = DeviceChatRefresh.revision.value
+        val waiting = kotlinx.coroutines.CompletableDeferred<Long>()
+        val watcher = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            DeviceChatRefresh.watch(model, { now }) { ms ->
+                waiting.complete(ms)
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+        try {
+            assertNull(model.identityDeadline.value)
+            val later: IdentityResolveFn = { _, _ -> JSONObject().put("nextExpiryMs", NOW + 100).toString() }
+            ChatExclusions.deviceInseparable(model, ACCOUNT, now, later)
+            assertEquals(100L, kotlinx.coroutines.withTimeout(3000) { waiting.await() })
+            var calls = 0
+            val earlier: IdentityResolveFn = { _, _ ->
+                calls++
+                if (calls == 1) """{"counted":{"inseparable":{"a":["c"]}},"nextExpiryMs":${NOW + 10}}""" else "{}"
+            }
+            assertEquals(listOf("c"), ChatExclusions.deviceInseparable(model, ACCOUNT, now, earlier)["a"])
+            now += 11 // the scheduler hasn't run since the draft was rendered
+            kotlinx.coroutines.withTimeout(3000) { DeviceChatRefresh.revision.first { it > revision } }
+            assertTrue(ChatExclusions.deviceInseparable(model, ACCOUNT, now, earlier).isEmpty())
+            assertEquals(NOW + 100, model.identityDeadline.value)
+        } finally {
+            watcher.cancel()
+        }
     }
 
     @Test fun editActionGateChecksEverySegmentAuthorAndCurrentVisibility() {

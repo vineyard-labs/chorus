@@ -234,6 +234,7 @@ class Model(
     val emojiById: Map<String, CustomEmoji> by lazy { customEmoji.associateBy { it.id } }
     /** Per-model identity answers shared by chat guards; a fresh Model invalidates it. */
     internal val identityCache = java.util.concurrent.ConcurrentHashMap<String, DeviceIdentity>()
+    internal val identityDeadline = kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
 
     /** The handle a member of ours is shown with (D-126). */
     fun handle(id: String): String? = memberHandles[id]?.shown

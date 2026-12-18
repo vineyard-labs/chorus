@@ -56,12 +56,7 @@ internal fun rememberDeviceChatRevision(model: Model): Long {
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(model, revision) {
-        DeviceChatRefresh.awaitDeviceChatWake(
-            nextExpiry = { DeviceChatRefresh.earliestExpiry(model, System.currentTimeMillis()) },
-            onWake = { DeviceChatRefresh.expired() },
-        )
-    }
+    LaunchedEffect(model) { DeviceChatRefresh.watch(model) }
     return revision
 }
 
