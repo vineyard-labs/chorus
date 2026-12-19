@@ -78,7 +78,20 @@ object ChatSpeaker {
         return lineage?.current(chosen)?.firstOrNull { it in writableIds }
     }
 
-    /** Shared chip/action/composer speaker pick for Chat (Astra H2). */
+    /**
+     * Every member this account may write as in a chat kept to [mine] (D-098; null or empty: not
+     * kept), exclusions aside. The composer resolves its speaker against these (R2c H1).
+     */
+    fun paneCandidates(model: Model, accountId: String, mine: List<String>?): List<Member> =
+        ChatCompose.members(model, accountId).filter { mine.isNullOrEmpty() || it.id in mine }
+
+    /**
+     * Shared chip/action/composer speaker pick for Chat (Astra H2). Only a composer with no explicit
+     * pick uses [defaultAuthorId]. An explicit pick that is no longer writable here (archived, off a
+     * kept side, remapped with no heir here) is never replaced (R2c H1 M1): the answer is null, so
+     * Send and every acting write stay off until the user picks again. A remap heir that is writable
+     * here takes the pick over (existing lineage behaviour, [resolvePick]).
+     */
     fun selectedSpeaker(
         chosen: String?,
         writableIds: Set<String>,
@@ -87,18 +100,18 @@ object ChatSpeaker {
         here: List<String>,
         closedForUs: Boolean,
         lineage: Lineage?,
-    ): String? = ChatManage.keptSpeaker(
-        keptMine,
-        resolvePick(chosen, writableIds, lineage) ?: defaultAuthorId,
-        here,
-        closedForUs = closedForUs,
-    )
+    ): String? {
+        if (chosen.isNullOrEmpty()) return ChatManage.keptSpeaker(keptMine, defaultAuthorId, here, closedForUs = closedForUs)
+        val resolved = resolvePick(chosen, writableIds, lineage) ?: return null
+        return ChatManage.keptSpeaker(keptMine, resolved, here, closedForUs = closedForUs)?.takeIf { it == resolved }
+    }
 
     /**
      * The pane composer's speaker (R2c H1). Resolved against every member this account may write as
      * ([candidateIds]), never against the exclusion-filtered list that refills in the background, so
-     * an explicit pick is never swapped for [defaultAuthorId] while that list loads. Whether the pick
-     * may speak in this chat is the guard's answer (`canSpeak`): when it may not, Send stays disabled.
+     * an explicit pick is never swapped for [defaultAuthorId] while that list loads, nor when it
+     * leaves [candidateIds] ([selectedSpeaker]). Whether the pick may speak in this chat is the
+     * guard's answer (`canSpeak`): when it may not, Send stays disabled.
      */
     fun composerSpeaker(
         chosen: String?,

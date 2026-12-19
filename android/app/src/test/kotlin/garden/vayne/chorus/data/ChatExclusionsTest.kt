@@ -646,6 +646,43 @@ class ChatExclusionsTest {
         assertFalse(chat.contains("selectedSpeaker(selectedAuthor, writableSenderIds"))
     }
 
+    /**
+     * R2c H1 M1: an explicit pick that leaves the composer's candidates for a reason other than an
+     * exclusion (archived mid-draft, off a D-098 kept side) is never replaced by the default; the
+     * composer has no author and the draft parses to nobody, so Send stays off until a new pick.
+     * Runs the pane's own path: paneCandidates -> pick (core default) -> composerSpeaker -> preview.
+     */
+    @Test fun explicitPickThatLeavesCandidatesNeverFallsBackToDefault() {
+        fun composer(model: Model, chosen: String?, mine: List<String>?): String? {
+            val candidateIds = ChatSpeaker.paneCandidates(model, ACCOUNT, mine).mapTo(LinkedHashSet()) { it.id }
+            val defaultId = ChatSpeaker.pick(model, "general")
+            return ChatSpeaker.composerSpeaker(chosen, candidateIds, mine, defaultId, listOf("a"), false, model.lineage)
+        }
+        fun sendsAs(model: Model, speaker: String?) = ChatCompose.preview(model, "hello", speaker, ACCOUNT).authors
+        val before = Model.parse(projection(), ACCOUNT, now = NOW)
+        assertEquals("a", ChatSpeaker.pick(before, "general"))
+        assertEquals("c", composer(before, "c", null))
+        assertEquals(listOf("c"), sendsAs(before, composer(before, "c", null)))
+        // Lune is archived on another device while the draft is open: the model rebuilds without her
+        val p = projection()
+        p.getJSONObject("rows").getJSONObject("member").put("c", memberRow("Lune", archived = true))
+        val archived = Model.parse(p, ACCOUNT, now = NOW)
+        assertFalse(ChatSpeaker.paneCandidates(archived, ACCOUNT, null).any { it.id == "c" })
+        assertNull(composer(archived, "c", null))
+        assertTrue(sendsAs(archived, composer(archived, "c", null)).isEmpty())
+        // the kept side of a private chat changes to Ash only: the pick doesn't become Ash
+        assertNull(composer(before, "c", listOf("a")))
+        assertTrue(sendsAs(before, composer(before, "c", listOf("a"))).isEmpty())
+        // with no explicit pick the default still applies, kept side included
+        assertEquals("a", composer(archived, "", null))
+        assertEquals("a", composer(before, null, listOf("a")))
+        // Chat.kt resolves both composers from these same candidates
+        val chat = sourceFiles().getValue("ui/Chat.kt")
+        assertTrue(chat.contains("ChatSpeaker.paneCandidates(model, senderAccount, paneSides?.mine)"))
+        assertTrue(chat.contains("ChatSpeaker.paneCandidates(model, chorus.device?.accountId.orEmpty(), keptTo)"))
+        assertFalse(Regex("""ChatCompose\.members\([^)]*\)\s*\.filter""").containsMatchIn(chat))
+    }
+
     @Test fun coreConfigOmitsGuardTablesAndResumeDropsOldEpochs() {
         val model = Model.parse(projection(), ACCOUNT, now = NOW)
         val resolver: IdentityResolveFn = { cfg, _ ->

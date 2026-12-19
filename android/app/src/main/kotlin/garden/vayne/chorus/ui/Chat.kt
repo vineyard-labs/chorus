@@ -377,9 +377,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val replyClosed = remember(model.lineage, keptRaw) { Lineage.closedFor(model.lineage, keptRaw) != null }
     val keptTo = remember(model.members, model.lineage, channel, space) { channel?.let { ChatManage.inheritedSides(it, model, model.knownMemberIds) }?.mine }
     val outerWritableIds = remember(model, chorus.device?.accountId, keptTo) {
-        ChatCompose.members(model, chorus.device?.accountId.orEmpty())
-            .filter { keptTo.isNullOrEmpty() || it.id in keptTo }
-            .mapTo(LinkedHashSet()) { it.id }
+        ChatSpeaker.paneCandidates(model, chorus.device?.accountId.orEmpty(), keptTo).mapTo(LinkedHashSet()) { it.id }
     }
     val defaultAuthorId = remember(model, channel?.id) { channel?.id?.let { ChatSpeaker.pick(model, it) } }
     val replySpeakerId = ChatSpeaker.selectedSpeaker(selectedAuthor, outerWritableIds, keptTo, defaultAuthorId, here, replyClosed, model.lineage)
@@ -1013,11 +1011,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val exclusionGuard = remember(model, senderAccount, viewingAs, chatRefresh, sendAncestors) {
         deviceChatGuard(model, senderAccount, viewingAs, ancestors = sendAncestors)
     }
-    val candidates = remember(model, senderAccount, paneSides) {
-        ChatCompose.members(model, senderAccount).filter {
-            paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine
-        }
-    }
+    val candidates = remember(model, senderAccount, paneSides) { ChatSpeaker.paneCandidates(model, senderAccount, paneSides?.mine) }
     // R2c H1: the background list feeds only the picker, chips and multi-react; on a rebuild the last
     // complete list for this chat stays until the new one is complete
     val ownSenders = if (channel == null || !exclusionGuard.hasExclusions) candidates else {
