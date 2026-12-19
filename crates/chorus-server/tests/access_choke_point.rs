@@ -1242,6 +1242,15 @@ fn contains_sql_phrase(hay: &str, words: &[&str]) -> bool {
     tokens.windows(words.len()).any(|win| win.iter().zip(words).all(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
 
+/// Whether the source between two string literals (from the first one's closing quote to the
+/// second one's opening quote) joins them into one string: nothing but quotes, whitespace, commas,
+/// `+`, `&`, parentheses and a raw-string prefix (`r#"`, `br"`, `cr"`).
+fn literals_adjacent(gap: &[char]) -> bool {
+    let rest: String =
+        gap.iter().filter(|c| !c.is_whitespace() && !matches!(c, '"' | '#' | ',' | '+' | '&' | '(' | ')')).collect();
+    rest.is_empty() || (gap.ends_with(&['"']) && matches!(rest.as_str(), "r" | "br" | "cr"))
+}
+
 fn path_positions(code: &[char], test_ranges: &[(usize, usize)], pat: &str) -> Vec<usize> {
     let mut out = Vec::new();
     let pw: Vec<char> = pat.chars().collect();
@@ -1296,6 +1305,31 @@ fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
             .map(|&(st, _)| st)
             .collect()
     };
+    // SQL phrases are also matched across literals that end up in one string (R2f2b review
+    // finding 3): each literal alone, and each run of literals separated only by quotes,
+    // whitespace, commas, `+`, `&`, parentheses and raw-string markers (`concat!` and `format!`
+    // arguments, `String + &str`), joined exactly as they concatenate.
+    let sql_hits = |pred: &dyn Fn(&str) -> bool| -> Vec<usize> {
+        let mut out = lit_hits(pred);
+        let live: Vec<(usize, usize)> =
+            src.lexed.strings.iter().copied().filter(|&(st, _)| !in_ranges(st, &src.test_ranges)).collect();
+        let mut i = 0;
+        while i < live.len() {
+            let mut joined: String = src.lexed.chars[live[i].0..live[i].1].iter().collect();
+            let mut j = i + 1;
+            while j < live.len() && literals_adjacent(&src.lexed.chars[live[j - 1].1..live[j].0]) {
+                joined.extend(&src.lexed.chars[live[j].0..live[j].1]);
+                j += 1;
+            }
+            if j > i + 1 && pred(&joined) {
+                out.push(live[i].0);
+            }
+            i = j;
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    };
     match kind {
         MatchKind::StringWord(w) => lit_hits(&|s| contains_word_ci(s, w, false)),
         MatchKind::StringSubstr(sub) => lit_hits(&|s| s.contains(sub)),
@@ -1303,9 +1337,9 @@ fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
             contains_word_ci(s, anchor, false)
                 && companions.iter().any(|c| s.contains(c) || contains_word_ci(s, c, true))
         }),
-        MatchKind::StringSqlPhrase(words) => lit_hits(&|s| contains_sql_phrase(s, words)),
+        MatchKind::StringSqlPhrase(words) => sql_hits(&|s| contains_sql_phrase(s, words)),
         MatchKind::StringWordsAll(words) => lit_hits(&|s| words.iter().all(|w| contains_word_ci(s, w, false))),
-        MatchKind::ScopeAccessWrite => lit_hits(&|s| {
+        MatchKind::ScopeAccessWrite => sql_hits(&|s| {
             contains_word_ci(s, "scope_access", false)
                 && (contains_sql_phrase(s, &["INTO", "scope_access"])
                     || contains_sql_phrase(s, &["DELETE", "FROM", "scope_access"])
@@ -1655,6 +1689,13 @@ fn external_relation_bypasses() {
             "fn stored_target() { query(\"SELECT to_kind,to_id FROM relationship WHERE id=?1\"); }",
             "fn read() { query(\"SELECT 1 FROM member m join\trelationship_type t ON t.id=m.id\"); }",
             "fn read() { query(\"SELECT * FROM relation_end e\"); }",
+            // R2f2b review finding 3: the phrase split across literals that end up in one string
+            "fn read() { query(concat!(\"SELECT r.id FROM \", \"relationship r\")); }",
+            "fn read() { query(concat!(\"SELECT * \", \"FROM\", \" \", \"relationship\")); }",
+            "fn read() { query(concat!(\"SELECT 1 FROM member m JOIN\",\n \" relationship_type t\")); }",
+            "fn read() { query(&format!(\"{}{}\", \"SELECT * FROM \", \"relation_end e\")); }",
+            "fn read() { query(&(String::from(\"SELECT id FROM \") + \"relationship\")); }",
+            "fn read() { query(concat!(\"SELECT id FR\", \"OM relationship\")); }",
         ] {
             let hits = audit_files(&[(&path, code)], false);
             assert!(hits.iter().any(|h| h.contains(strict)), "{path}: {code}: {hits:?}");
