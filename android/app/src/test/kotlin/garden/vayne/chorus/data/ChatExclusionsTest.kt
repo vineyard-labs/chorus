@@ -9,6 +9,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -596,6 +597,193 @@ class ChatExclusionsTest {
             println("saved=$saved parseMs=${(parsed-start)/1e6} sendMs=${(sent-parsed)/1e6} firstMs=${(first-sent)/1e6} speakersMs=${(done-sent)/1e6}")
             assertTrue(done - start < 30_000_000_000L)
         }
+    }
+
+    /** R2c H1: a pick outside the first batch of 16 survives a model rebuild while the speaker list
+     * refills; Send can only ever target that member (or nobody), never the default. */
+    @Test fun composerKeepsPickedSpeakerWhileSpeakerListReloads() {
+        val p = projection()
+        repeat(40) { p.getJSONObject("rows").getJSONObject("member").put("speaker$it", memberRow("Speaker $it")) }
+        val model = Model.parse(p, ACCOUNT, now = NOW)
+        val channel = model.channels.first { it.id == "quiet" }
+        val candidates = ChatCompose.members(model, ACCOUNT)
+        val candidateIds = candidates.mapTo(LinkedHashSet()) { it.id }
+        val picked = "speaker39"
+        assertTrue(candidates.indexOfFirst { it.id == picked } >= 16)
+        val defaultId = ChatSpeaker.pick(model, "quiet")
+        assertNotNull(defaultId)
+        assertNotEquals(picked, defaultId)
+        var shown: ChatSpeaker.ShownSpeakers? = null
+        fun speaker(choice: String) =
+            ChatSpeaker.composerSpeaker(choice, candidateIds, null, defaultId, listOf("a"), false, model.lineage)
+        val seen = mutableListOf<String?>()
+        runBlocking {
+            repeat(2) { round -> // the first load, then a rebuild with a fresh guard (incoming message, resume)
+                val guard = deviceChatGuard(model, ACCOUNT, now = NOW)
+                assertTrue(guard.hasExclusions)
+                seen += speaker(picked)
+                val done = guard.speakers(channel, candidates) { partial ->
+                    shown = ChatSpeaker.shownSpeakers(shown, "quiet", partial, complete = false)
+                    seen += speaker(picked)
+                    // the rebuilt list never empties or drops the pick while it refills
+                    if (round == 1) assertTrue(shown!!.members.any { it.id == picked })
+                }
+                shown = ChatSpeaker.shownSpeakers(shown, "quiet", done, complete = true)
+                seen += speaker(picked)
+                assertTrue(guard.canSpeak(channel, picked))
+            }
+        }
+        assertTrue(seen.size > 4)
+        assertEquals(listOf(picked), seen.distinct())
+        // a pick that really is excluded stays picked and the guard refuses it (Send disabled); no swap
+        assertEquals("b", speaker("b"))
+        assertFalse(deviceChatGuard(model, ACCOUNT, now = NOW).canSpeak(channel, "b"))
+        // a different chat starts from its own list, not this one's
+        assertEquals("other", ChatSpeaker.shownSpeakers(shown, "other", emptyList(), complete = false).channelId)
+        // the pane composer resolves its speaker from every candidate, not from the loading list
+        val chat = sourceFiles().getValue("ui/Chat.kt")
+        assertTrue(chat.contains("ChatSpeaker.composerSpeaker(selectedAuthor, candidateIds,"))
+        assertFalse(chat.contains("selectedSpeaker(selectedAuthor, writableSenderIds"))
+    }
+
+    /**
+     * R2c H1 M1: an explicit pick that leaves the composer's candidates for a reason other than an
+     * exclusion (archived mid-draft, off a D-098 kept side) is never replaced by the default; the
+     * composer has no author and the draft parses to nobody, so Send stays off until a new pick.
+     * Runs the pane's own path: paneCandidates -> pick (core default) -> composerSpeaker -> preview.
+     */
+    @Test fun explicitPickThatLeavesCandidatesNeverFallsBackToDefault() {
+        fun composer(model: Model, chosen: String?, mine: List<String>?): String? {
+            val candidateIds = ChatSpeaker.paneCandidates(model, ACCOUNT, mine).mapTo(LinkedHashSet()) { it.id }
+            val defaultId = ChatSpeaker.pick(model, "general")
+            return ChatSpeaker.composerSpeaker(chosen, candidateIds, mine, defaultId, listOf("a"), false, model.lineage)
+        }
+        fun sendsAs(model: Model, speaker: String?) = ChatCompose.preview(model, "hello", speaker, ACCOUNT).authors
+        val before = Model.parse(projection(), ACCOUNT, now = NOW)
+        assertEquals("a", ChatSpeaker.pick(before, "general"))
+        assertEquals("c", composer(before, "c", null))
+        assertEquals(listOf("c"), sendsAs(before, composer(before, "c", null)))
+        // Lune is archived on another device while the draft is open: the model rebuilds without her
+        val p = projection()
+        p.getJSONObject("rows").getJSONObject("member").put("c", memberRow("Lune", archived = true))
+        val archived = Model.parse(p, ACCOUNT, now = NOW)
+        assertFalse(ChatSpeaker.paneCandidates(archived, ACCOUNT, null).any { it.id == "c" })
+        assertNull(composer(archived, "c", null))
+        assertTrue(sendsAs(archived, composer(archived, "c", null)).isEmpty())
+        // the kept side of a private chat changes to Ash only: the pick doesn't become Ash
+        assertNull(composer(before, "c", listOf("a")))
+        assertTrue(sendsAs(before, composer(before, "c", listOf("a"))).isEmpty())
+        // with no explicit pick the default still applies, kept side included
+        assertEquals("a", composer(archived, "", null))
+        assertEquals("a", composer(before, null, listOf("a")))
+        // Chat.kt resolves both composers from these same candidates
+        val chat = sourceFiles().getValue("ui/Chat.kt")
+        assertTrue(chat.contains("ChatSpeaker.paneCandidates(model, senderAccount, paneSides?.mine)"))
+        assertTrue(chat.contains("ChatSpeaker.paneCandidates(model, chorus.device?.accountId.orEmpty(), keptTo)"))
+        assertFalse(Regex("""ChatCompose\.members\([^)]*\)\s*\.filter""").containsMatchIn(chat))
+    }
+
+    /** Writes in Chat.kt that act as the composer's speaker without going through ChatSpeaker.acting. */
+    private fun actingBypasses(chat: String): List<String> {
+        val out = ArrayList<String>()
+        // every op Chat.kt writes as a member carries the gate's `actor`, never the raw speaker
+        for (m in Regex("""memberId\s*=\s*([\w.?]+)""").findAll(chat)) if (m.groupValues[1] != "actor") out += m.value
+        for (raw in listOf("Polls.chatMember(model, actingMemberId)", "speakerId = replySpeakerId, onSpaceChanged",
+            "enabled = replySpeakerId != null", "&& author != null, items", "pin(message) }", "replyPrivately(message) }")) if (raw in chat) out += raw
+        for (need in listOf("fun pin(message: ChatMessage, acting: ChatSpeaker.Acting)",
+            "fun replyPrivately(message: ChatMessage, acting: ChatSpeaker.Acting)",
+            "ChatSpeaker.acting(selectedAuthor, replySpeakerId) { exclusionGuard.canSpeak(channel, it) }",
+            "enabled = actingId != null", "canAcknowledge = handover?.unread?.isNotEmpty() == true && actingId != null")) if (need !in chat) out += "missing: $need"
+        return out
+    }
+
+    /**
+     * R2c H1 M2: an excluded explicit pick stays picked (no swap), but nothing acts as it: the one
+     * gate (ChatSpeaker.acting, over the guard's canSpeak) refuses pin, checklist tick, handover ack,
+     * private reply and the default poll voter, as Send is refused. Real core guard and real pick path.
+     */
+    @Test fun excludedPickCannotPinTickOrAcknowledge() {
+        val model = Model.parse(projection(), ACCOUNT, now = NOW)
+        val quiet = model.channels.first { it.id == "quiet" }
+        val guard = deviceChatGuard(model, ACCOUNT, now = NOW)
+        val candidateIds = ChatSpeaker.paneCandidates(model, ACCOUNT, null).mapTo(LinkedHashSet()) { it.id }
+        val defaultId = ChatSpeaker.pick(model, "quiet")
+        fun acting(chosen: String?, mine: List<String>? = null, closed: Boolean = false): ChatSpeaker.Acting {
+            val speaker = ChatSpeaker.composerSpeaker(chosen, candidateIds, mine, defaultId, listOf("a"), closed, model.lineage)
+            return ChatSpeaker.acting(chosen, speaker) { guard.canSpeak(quiet, it) }
+        }
+        // Kai is excluded from quiet: picked, kept, refused for every acting write
+        assertEquals("b", ChatSpeaker.composerSpeaker("b", candidateIds, null, defaultId, listOf("a"), false, model.lineage))
+        assertEquals(ChatSpeaker.Acting.Refused("b"), acting("b"))
+        assertNull(ChatSpeaker.actingId(acting("b")))
+        assertEquals("Kai can't speak in this chat now. Choose who is speaking.", ChatSpeaker.refusedLine(acting("b"), model::memberName))
+        // the same pick may act in a chat it isn't excluded from
+        val general = model.channels.first { it.id == "general" }
+        assertEquals(ChatSpeaker.Acting.As("b"), ChatSpeaker.acting("b", "b") { guard.canSpeak(general, it) })
+        // allowed picks and the default act as themselves
+        assertEquals(ChatSpeaker.Acting.As("c"), acting("c"))
+        assertEquals(ChatSpeaker.Acting.As("a"), acting(""))
+        assertNull(ChatSpeaker.refusedLine(acting("c"), model::memberName))
+        // a pick that left the candidates (M1) is refused too, not acted as the default
+        assertEquals(ChatSpeaker.Acting.Refused("c"), acting("c", mine = listOf("a")))
+        // no pick and no speaker (closed chat): nobody, as before
+        assertEquals(ChatSpeaker.Acting.Nobody, acting(null, closed = true))
+        // Chat.kt routes every acting write through that gate; a planted bypass is caught
+        val chat = sourceFiles().getValue("ui/Chat.kt")
+        assertEquals(emptyList<String>(), actingBypasses(chat))
+        assertTrue(Regex("""memberId\s*=\s*actor""").findAll(chat).count() >= 3)
+        assertEquals(listOf("memberId = replySpeakerId"),
+            actingBypasses(chat.replaceFirst("memberId = actor", "memberId = replySpeakerId")))
+        assertTrue(actingBypasses(chat.replace("enabled = actingId != null", "enabled = replySpeakerId != null"))
+            .contains("enabled = replySpeakerId != null"))
+    }
+
+    /**
+     * R2c H1 L1: adding an exclusion to the open chat drops that member from the kept speaker list
+     * at once (picker, chips, reactors), not only when the rebuilt list completes; a rebuild with
+     * the same exclusions still keeps the list whole. Same calls, in order, as Chat.kt's effect.
+     */
+    @Test fun addedExclusionLeavesKeptSpeakerListAtOnce() {
+        fun load(model: Model, previous: ChatSpeaker.ShownSpeakers?, seen: MutableList<List<String>>): ChatSpeaker.ShownSpeakers {
+            val channel = model.channels.first { it.id == "quiet" }
+            val guard = deviceChatGuard(model, ACCOUNT, now = NOW)
+            val exclusions = model.accountPrefs.chatExclusions
+            val named = ChatExclusions.namedHere(model, "quiet")
+            var shown = ChatSpeaker.shownSpeakers(previous, "quiet", emptyList(), complete = false, exclusions, named)
+            seen += shown.members.map { it.id }
+            val done = runBlocking {
+                guard.speakers(channel, ChatSpeaker.paneCandidates(model, ACCOUNT, null)) {
+                    shown = ChatSpeaker.shownSpeakers(shown, "quiet", it, complete = false, exclusions, named)
+                    seen += shown.members.map { m -> m.id }
+                }
+            }
+            return ChatSpeaker.shownSpeakers(shown, "quiet", done, complete = true, exclusions).also { seen += it.members.map { m -> m.id } }
+        }
+        val p = projection()
+        repeat(20) { p.getJSONObject("rows").getJSONObject("member").put("speaker$it", memberRow("Speaker $it")) }
+        val first = Model.parse(p, ACCOUNT, now = NOW)
+        val loaded = load(first, null, mutableListOf())
+        assertTrue(loaded.complete)
+        assertTrue(loaded.members.any { it.id == "c" })
+        assertFalse(loaded.members.any { it.id == "b" })
+        // a rebuild with the same exclusions keeps the whole list while it refills
+        val same = mutableListOf<List<String>>()
+        load(Model.parse(p, ACCOUNT, now = NOW), loaded, same)
+        assertTrue(same.all { "c" in it && "speaker19" in it })
+        // Lune is excluded from quiet too: she leaves the kept list before the first batch resolves
+        p.getJSONObject("rows").getJSONObject("pref").put("$ACCOUNT||${ChatExclusions.KEY}quiet", prefRow(listOf("b", "c")))
+        val second = Model.parse(p, ACCOUNT, now = NOW)
+        assertEquals(setOf("b", "c"), ChatExclusions.namedHere(second, "quiet"))
+        val seen = mutableListOf<List<String>>()
+        val reloaded = load(second, loaded, seen)
+        assertTrue(seen.size > 2)
+        assertTrue(seen.none { "c" in it || "b" in it })
+        assertTrue("the kept list stays otherwise whole", "speaker19" in seen.first())
+        assertFalse(reloaded.members.any { it.id == "c" })
+        // Chat.kt's effect passes the exclusions and who this chat names
+        val chat = sourceFiles().getValue("ui/Chat.kt")
+        assertTrue(chat.contains("ChatExclusions.namedHere(model, id, sendAncestors)"))
+        assertTrue(chat.contains("ChatSpeaker.shownSpeakers(shown, id, emptyList(), complete = false, exclusions, named)"))
     }
 
     @Test fun coreConfigOmitsGuardTablesAndResumeDropsOldEpochs() {

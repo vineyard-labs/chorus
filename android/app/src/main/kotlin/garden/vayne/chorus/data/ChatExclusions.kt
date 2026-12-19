@@ -134,6 +134,23 @@ object ChatExclusions {
     }
 
     /**
+     * Who [channelId] and its thread parents name in their exclusion prefs, with Current lineage
+     * heirs: for trimming a kept speaker list at once (R2c H1 L1) only; access decisions stay in
+     * core's `identityResolve` (the guard).
+     */
+    fun namedHere(model: Model, channelId: String, ancestors: Map<String, ChatMessage> = emptyMap(),
+        lineage: Lineage? = model.lineage): Set<String> {
+        val prefs = model.accountPrefs.chatExclusions
+        val chain = threadChain(model, channelId, ancestors)?.map { it.id } ?: listOf(channelId)
+        val out = LinkedHashSet<String>()
+        for (id in chain.flatMap { prefs[it].orEmpty() }) {
+            out.add(id)
+            lineage?.current(id)?.let(out::addAll)
+        }
+        return out
+    }
+
+    /**
      * The parent chain's inherited exclusions for the display note only; access decisions stay in
      * core's `identityResolve`. Resolves ids through Current lineage and ignores non-own ids.
      */
