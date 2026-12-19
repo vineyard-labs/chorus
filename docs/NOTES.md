@@ -5269,25 +5269,46 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
 
 - Another account reads relations and directory `others` only through
   `identity_release::visible_relations` / `released_others`, from the `relations` part of its
-  released revision (`release::Observable::relations`, null for accounts without relations, so
-  older revisions and validators are unchanged). The owner reads its own live rows through
+  released revision (`release::Observable::relations`; null in every revision that never had a
+  relations part, so older revisions and validators are unchanged; a part trimmed to nothing
+  stays present, so the viewer does not fall back to the baseline). The owner reads its own live rows through
   `identity_release::own_relations` (its profile and the Journal profile), and nothing else may.
 - Staging: `identity_release::on_op` after live ingest of relationship, reltype, member, group,
   bucket, follow and remap ops, for every viewer with a permitted reveal path
   (`notifier::reveal_paths`: an active follow whose ceiling shares the current front or sends
   switch notifications). The worker's `identity_release::tick` restages parked rows, releases
   what is due, then restages each released source so its next time bound is scheduled.
-- Consequence to know (§15.25, the spec's conservative default): a viewer with no permitted
-  path, such as a non-follower looking at a public profile, is never released any relation, so
-  public relationships no longer show to non-followers. Accounts without relation rows see no
-  change and pay one `EXISTS` probe per relevant op.
+- Deploy baseline (round 2, orchestrator finding): what external viewers saw under the
+  pre-R2f2b profile rule is not a new fact (§15.25 withholds only new facts). At startup
+  `identity_release::activate` (called from `open_and_migrate`'s startup step) seeds, once per
+  database and atomically with `server_meta.identity_relations_baseline_at`, one baseline row per
+  account in `identity_release_viewer` under the reserved audience `*baseline` (a validated
+  `Released`, so backup verify, purge and the data-location registry already cover it). Each row
+  carries `gates`: the row's, its member's and its same-account end's audiences at activation
+  plus every different audience any of them has had since, and a viewer must be in all of them.
+  A viewer with no released relations part reads the baseline through its gates and the read-time
+  restrictions; the first release to a viewer replaces it for that viewer. Every staging pass
+  first refreshes the baseline: a deleted row, deleted type, gone member or member end, or an
+  edited note/target/type name drops the row (the old text is withdrawn at once; the new one is a
+  new fact), and a changed audience is appended to the gates, so a narrowing removes at once and
+  widening back never returns the row without a release. A viewer with no reveal path (a
+  non-follower) keeps the baseline minus restrictions forever and is never shown a new fact.
+  A restart or a restore of an activated database seeds nothing; a restore of an older database
+  is seeded from what it holds. Accounts activated with no relation rows have no baseline row:
+  every relation they add later is new. Accounts without relation rows see no change and pay one
+  `EXISTS` probe per relevant op.
+- Known gap: a cross-account end (an `account` target) is judged only by its current card, so an
+  end another account closes and reopens can bring a baseline row back to non-followers; the
+  same holds for a same-account end that was archived and unarchived (it leaves the members map,
+  so its audience is not a gate).
 - Restrictions remove at once, including from the released revision itself (`trim_released`):
   otherwise a row hidden by a privatization would come back, unreleased, the moment it was made
   public again (the property test found this). A row that only ran out of time stays until the
   release its time bound scheduled: a clock passing never changes an external read.
 - Only v2 (`ends`) rows carry `since_at`/`until_at`; a v1 row with them is refused as a form
   conflict, and a sparse edit of a v2 row must say `"form": "v2"`. The profile listing still
-  shows v1 (`from_member_id`) rows only; v2 rows reach other accounts through `others`.
+  shows v1 (`from_member_id`) rows only, as it did before R2f2b (7bb95faf listed only
+  `from_member_id` rows); v2 rows reach other accounts through `others`.
 - `one_shown` may come from the row, its type or its template: the config is loaded (for core's
   `one_shown_external`) only when some live row or its type has one, which keeps loads (and the
   identity-cache load counters) unchanged for every other account.
