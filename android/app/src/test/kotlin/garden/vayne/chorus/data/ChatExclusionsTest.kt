@@ -738,6 +738,54 @@ class ChatExclusionsTest {
             .contains("enabled = replySpeakerId != null"))
     }
 
+    /**
+     * R2c H1 L1: adding an exclusion to the open chat drops that member from the kept speaker list
+     * at once (picker, chips, reactors), not only when the rebuilt list completes; a rebuild with
+     * the same exclusions still keeps the list whole. Same calls, in order, as Chat.kt's effect.
+     */
+    @Test fun addedExclusionLeavesKeptSpeakerListAtOnce() {
+        fun load(model: Model, previous: ChatSpeaker.ShownSpeakers?, seen: MutableList<List<String>>): ChatSpeaker.ShownSpeakers {
+            val channel = model.channels.first { it.id == "quiet" }
+            val guard = deviceChatGuard(model, ACCOUNT, now = NOW)
+            val exclusions = model.accountPrefs.chatExclusions
+            val named = ChatExclusions.namedHere(model, "quiet")
+            var shown = ChatSpeaker.shownSpeakers(previous, "quiet", emptyList(), complete = false, exclusions, named)
+            seen += shown.members.map { it.id }
+            val done = runBlocking {
+                guard.speakers(channel, ChatSpeaker.paneCandidates(model, ACCOUNT, null)) {
+                    shown = ChatSpeaker.shownSpeakers(shown, "quiet", it, complete = false, exclusions, named)
+                    seen += shown.members.map { m -> m.id }
+                }
+            }
+            return ChatSpeaker.shownSpeakers(shown, "quiet", done, complete = true, exclusions).also { seen += it.members.map { m -> m.id } }
+        }
+        val p = projection()
+        repeat(20) { p.getJSONObject("rows").getJSONObject("member").put("speaker$it", memberRow("Speaker $it")) }
+        val first = Model.parse(p, ACCOUNT, now = NOW)
+        val loaded = load(first, null, mutableListOf())
+        assertTrue(loaded.complete)
+        assertTrue(loaded.members.any { it.id == "c" })
+        assertFalse(loaded.members.any { it.id == "b" })
+        // a rebuild with the same exclusions keeps the whole list while it refills
+        val same = mutableListOf<List<String>>()
+        load(Model.parse(p, ACCOUNT, now = NOW), loaded, same)
+        assertTrue(same.all { "c" in it && "speaker19" in it })
+        // Lune is excluded from quiet too: she leaves the kept list before the first batch resolves
+        p.getJSONObject("rows").getJSONObject("pref").put("$ACCOUNT||${ChatExclusions.KEY}quiet", prefRow(listOf("b", "c")))
+        val second = Model.parse(p, ACCOUNT, now = NOW)
+        assertEquals(setOf("b", "c"), ChatExclusions.namedHere(second, "quiet"))
+        val seen = mutableListOf<List<String>>()
+        val reloaded = load(second, loaded, seen)
+        assertTrue(seen.size > 2)
+        assertTrue(seen.none { "c" in it || "b" in it })
+        assertTrue("the kept list stays otherwise whole", "speaker19" in seen.first())
+        assertFalse(reloaded.members.any { it.id == "c" })
+        // Chat.kt's effect passes the exclusions and who this chat names
+        val chat = sourceFiles().getValue("ui/Chat.kt")
+        assertTrue(chat.contains("ChatExclusions.namedHere(model, id, sendAncestors)"))
+        assertTrue(chat.contains("ChatSpeaker.shownSpeakers(shown, id, emptyList(), complete = false, exclusions, named)"))
+    }
+
     @Test fun coreConfigOmitsGuardTablesAndResumeDropsOldEpochs() {
         val model = Model.parse(projection(), ACCOUNT, now = NOW)
         val resolver: IdentityResolveFn = { cfg, _ ->

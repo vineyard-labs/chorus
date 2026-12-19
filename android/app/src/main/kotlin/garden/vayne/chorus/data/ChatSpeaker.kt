@@ -152,13 +152,32 @@ object ChatSpeaker {
         lineage: Lineage?,
     ): String? = selectedSpeaker(chosen, candidateIds, keptMine, defaultAuthorId, here, closedForUs, lineage)
 
-    /** The picker/chips/multi-react speaker list for [channelId]; [complete] once every batch resolved. */
-    data class ShownSpeakers(val channelId: String, val members: List<Member>, val complete: Boolean)
+    /**
+     * The picker/chips/multi-react speaker list for [channelId]; [complete] once every batch resolved.
+     * [exclusions] is the account's exclusion prefs it was resolved under.
+     */
+    data class ShownSpeakers(val channelId: String, val members: List<Member>, val complete: Boolean,
+        val exclusions: Map<String, List<String>?> = emptyMap())
 
-    /** R2c H1: while a rebuilt guard re-resolves the list, keep the last complete one for the same chat. */
-    fun shownSpeakers(previous: ShownSpeakers?, channelId: String, members: List<Member>, complete: Boolean): ShownSpeakers =
-        if (!complete && previous != null && previous.complete && previous.channelId == channelId) previous
-        else ShownSpeakers(channelId, members, complete)
+    /**
+     * R2c H1: while a rebuilt guard re-resolves the list, keep the last complete one for the same chat.
+     * L1: when [exclusions] changed since, the kept list loses [namedHere] (who this chat now names in
+     * its exclusions, [ChatExclusions.namedHere]) at once; the complete list replaces it when done.
+     */
+    fun shownSpeakers(
+        previous: ShownSpeakers?,
+        channelId: String,
+        members: List<Member>,
+        complete: Boolean,
+        exclusions: Map<String, List<String>?> = emptyMap(),
+        namedHere: Set<String> = emptySet(),
+    ): ShownSpeakers {
+        if (complete || previous == null || !previous.complete || previous.channelId != channelId) {
+            return ShownSpeakers(channelId, members, complete, exclusions)
+        }
+        if (previous.exclusions == exclusions) return previous
+        return previous.copy(members = previous.members.filter { it.id !in namedHere }, exclusions = exclusions)
+    }
 
     private val MODES = setOf("off", "front", "latch", "member", "members")
 

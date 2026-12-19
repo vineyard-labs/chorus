@@ -1023,8 +1023,14 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         var shown by remember { mutableStateOf<ChatSpeaker.ShownSpeakers?>(null) }
         LaunchedEffect(exclusionGuard, channel.id, candidates) {
             val id = channel.id
-            val done = exclusionGuard.speakers(channel, candidates) { shown = ChatSpeaker.shownSpeakers(shown, id, it, complete = false) }
-            shown = ChatSpeaker.shownSpeakers(shown, id, done, complete = true)
+            // L1: an exclusion just added here leaves the kept list at once, not when the reload completes
+            val exclusions = model.accountPrefs.chatExclusions
+            val named = ChatExclusions.namedHere(model, id, sendAncestors)
+            shown = ChatSpeaker.shownSpeakers(shown, id, emptyList(), complete = false, exclusions, named)
+            val done = exclusionGuard.speakers(channel, candidates) {
+                shown = ChatSpeaker.shownSpeakers(shown, id, it, complete = false, exclusions, named)
+            }
+            shown = ChatSpeaker.shownSpeakers(shown, id, done, complete = true, exclusions)
         }
         shown?.takeIf { it.channelId == channel.id }?.members.orEmpty()
     }
