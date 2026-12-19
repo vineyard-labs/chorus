@@ -94,6 +94,30 @@ object ChatSpeaker {
         closedForUs = closedForUs,
     )
 
+    /**
+     * The pane composer's speaker (R2c H1). Resolved against every member this account may write as
+     * ([candidateIds]), never against the exclusion-filtered list that refills in the background, so
+     * an explicit pick is never swapped for [defaultAuthorId] while that list loads. Whether the pick
+     * may speak in this chat is the guard's answer (`canSpeak`): when it may not, Send stays disabled.
+     */
+    fun composerSpeaker(
+        chosen: String?,
+        candidateIds: Set<String>,
+        keptMine: List<String>?,
+        defaultAuthorId: String?,
+        here: List<String>,
+        closedForUs: Boolean,
+        lineage: Lineage?,
+    ): String? = selectedSpeaker(chosen, candidateIds, keptMine, defaultAuthorId, here, closedForUs, lineage)
+
+    /** The picker/chips/multi-react speaker list for [channelId]; [complete] once every batch resolved. */
+    data class ShownSpeakers(val channelId: String, val members: List<Member>, val complete: Boolean)
+
+    /** R2c H1: while a rebuilt guard re-resolves the list, keep the last complete one for the same chat. */
+    fun shownSpeakers(previous: ShownSpeakers?, channelId: String, members: List<Member>, complete: Boolean): ShownSpeakers =
+        if (!complete && previous != null && previous.complete && previous.channelId == channelId) previous
+        else ShownSpeakers(channelId, members, complete)
+
     private val MODES = setOf("off", "front", "latch", "member", "members")
 
     fun payload(channelId: String, mode: String, memberId: String? = null, members: List<String> = emptyList()): JSONObject {

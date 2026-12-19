@@ -9,6 +9,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -596,6 +597,53 @@ class ChatExclusionsTest {
             println("saved=$saved parseMs=${(parsed-start)/1e6} sendMs=${(sent-parsed)/1e6} firstMs=${(first-sent)/1e6} speakersMs=${(done-sent)/1e6}")
             assertTrue(done - start < 30_000_000_000L)
         }
+    }
+
+    /** R2c H1: a pick outside the first batch of 16 survives a model rebuild while the speaker list
+     * refills; Send can only ever target that member (or nobody), never the default. */
+    @Test fun composerKeepsPickedSpeakerWhileSpeakerListReloads() {
+        val p = projection()
+        repeat(40) { p.getJSONObject("rows").getJSONObject("member").put("speaker$it", memberRow("Speaker $it")) }
+        val model = Model.parse(p, ACCOUNT, now = NOW)
+        val channel = model.channels.first { it.id == "quiet" }
+        val candidates = ChatCompose.members(model, ACCOUNT)
+        val candidateIds = candidates.mapTo(LinkedHashSet()) { it.id }
+        val picked = "speaker39"
+        assertTrue(candidates.indexOfFirst { it.id == picked } >= 16)
+        val defaultId = ChatSpeaker.pick(model, "quiet")
+        assertNotNull(defaultId)
+        assertNotEquals(picked, defaultId)
+        var shown: ChatSpeaker.ShownSpeakers? = null
+        fun speaker(choice: String) =
+            ChatSpeaker.composerSpeaker(choice, candidateIds, null, defaultId, listOf("a"), false, model.lineage)
+        val seen = mutableListOf<String?>()
+        runBlocking {
+            repeat(2) { round -> // the first load, then a rebuild with a fresh guard (incoming message, resume)
+                val guard = deviceChatGuard(model, ACCOUNT, now = NOW)
+                assertTrue(guard.hasExclusions)
+                seen += speaker(picked)
+                val done = guard.speakers(channel, candidates) { partial ->
+                    shown = ChatSpeaker.shownSpeakers(shown, "quiet", partial, complete = false)
+                    seen += speaker(picked)
+                    // the rebuilt list never empties or drops the pick while it refills
+                    if (round == 1) assertTrue(shown!!.members.any { it.id == picked })
+                }
+                shown = ChatSpeaker.shownSpeakers(shown, "quiet", done, complete = true)
+                seen += speaker(picked)
+                assertTrue(guard.canSpeak(channel, picked))
+            }
+        }
+        assertTrue(seen.size > 4)
+        assertEquals(listOf(picked), seen.distinct())
+        // a pick that really is excluded stays picked and the guard refuses it (Send disabled); no swap
+        assertEquals("b", speaker("b"))
+        assertFalse(deviceChatGuard(model, ACCOUNT, now = NOW).canSpeak(channel, "b"))
+        // a different chat starts from its own list, not this one's
+        assertEquals("other", ChatSpeaker.shownSpeakers(shown, "other", emptyList(), complete = false).channelId)
+        // the pane composer resolves its speaker from every candidate, not from the loading list
+        val chat = sourceFiles().getValue("ui/Chat.kt")
+        assertTrue(chat.contains("ChatSpeaker.composerSpeaker(selectedAuthor, candidateIds,"))
+        assertFalse(chat.contains("selectedSpeaker(selectedAuthor, writableSenderIds"))
     }
 
     @Test fun coreConfigOmitsGuardTablesAndResumeDropsOldEpochs() {

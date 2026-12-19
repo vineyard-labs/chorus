@@ -1018,16 +1018,21 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
             paneSides?.mine.isNullOrEmpty() || it.id in paneSides!!.mine
         }
     }
+    // R2c H1: the background list feeds only the picker, chips and multi-react; on a rebuild the last
+    // complete list for this chat stays until the new one is complete
     val ownSenders = if (channel == null || !exclusionGuard.hasExclusions) candidates else {
-        var allowed by remember(exclusionGuard, channel.id, candidates) { mutableStateOf(emptyList<Member>()) }
+        var shown by remember { mutableStateOf<ChatSpeaker.ShownSpeakers?>(null) }
         LaunchedEffect(exclusionGuard, channel.id, candidates) {
-            allowed = exclusionGuard.speakers(channel, candidates) { allowed = it }
+            val id = channel.id
+            val done = exclusionGuard.speakers(channel, candidates) { shown = ChatSpeaker.shownSpeakers(shown, id, it, complete = false) }
+            shown = ChatSpeaker.shownSpeakers(shown, id, done, complete = true)
         }
-        allowed
+        shown?.takeIf { it.channelId == channel.id }?.members.orEmpty()
     }
-    val writableSenderIds = remember(ownSenders) { ownSenders.mapTo(LinkedHashSet()) { it.id } }
+    val candidateIds = remember(candidates) { candidates.mapTo(LinkedHashSet()) { it.id } }
     val defaultAuthorId = remember(model, channel?.id) { channel?.id?.let { ChatSpeaker.pick(model, it) } }
-    val replySpeakerId = ChatSpeaker.selectedSpeaker(selectedAuthor, writableSenderIds, paneSides?.mine, defaultAuthorId, here, closedForUs != null, model.lineage)
+    // never the loading list: a pick it doesn't hold yet must not fall back to the default (sendable asks the guard)
+    val replySpeakerId = ChatSpeaker.composerSpeaker(selectedAuthor, candidateIds, paneSides?.mine, defaultAuthorId, here, closedForUs != null, model.lineage)
     // Handover (D-132, F5.15): its composer chips, checklist draft and what core says of delivery and acks
     val handoverMode = channel?.special == Special.HANDOVER
     var handoverNext by rememberSaveable(channel?.id) { mutableStateOf(false) }
