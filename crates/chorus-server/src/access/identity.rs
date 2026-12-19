@@ -2025,6 +2025,13 @@ fn relation_rows(
 }
 
 /// Build the resolver's inputs for `account` at `at` from today's tables. Read-only.
+/// The account's identity config for `identity_release` to scope to one viewer before core's
+/// external `one_shown` pass (R2f2b). Live structure: never answer another account with it
+/// directly; only a released revision reaches them.
+pub(crate) fn release_config(conn: &Connection, account: &str) -> anyhow::Result<Config> {
+    load_config(conn, account)
+}
+
 pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded> {
     let config = load_config(conn, account)?;
     // ── chats ────────────────────────────────────────────────────────────────

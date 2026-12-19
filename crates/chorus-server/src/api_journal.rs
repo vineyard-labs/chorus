@@ -15,36 +15,25 @@ use crate::posts;
 pub fn profile(conn: &Connection, p: &Principal, member_id: &str) -> Result<Option<Value>, DataError> {
     need(p, "read:members")?;
     let Some(member) = crate::api_reads::member(conn, p, member_id)? else { return Ok(None) };
-    let mut st = conn.prepare(concat!(
-        "SELECT r.id, r.to_kind, r.to_id, r.to_label, r.note, r.type_id, t.name, t.inverse_name, t.is_symmetric, ",
-        crate::profiles::shown_name_sql!("m."),
-        "
-         FROM relationship r
-         LEFT JOIN relationship_type t ON t.id = r.type_id AND t.account_id = r.account_id AND t.deleted_at IS NULL
-         LEFT JOIN member m ON r.to_kind = 'member' AND m.id = r.to_id AND m.account_id = r.account_id
-         WHERE r.account_id = ?1 AND r.from_member_id = ?2 AND r.deleted_at IS NULL
-         ORDER BY t.name, r.created_at, r.id",
-    ))?;
-    let relationships = st
-        .query_map(params![p.account_id, member_id], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?,
-                "to_kind": r.get::<_, Option<String>>(1)?,
-                "to_id": r.get::<_, Option<String>>(2)?,
-                "to_label": r.get::<_, Option<String>>(3)?,
-                "to_name": r.get::<_, Option<String>>(9)?,
-                "note": r.get::<_, Option<String>>(4)?,
-                "type": {
-                    "id": r.get::<_, Option<String>>(5)?,
-                    "name": r.get::<_, Option<String>>(6)?,
-                    "inverse_name": r.get::<_, Option<String>>(7)?,
-                    "symmetric": r.get::<_, Option<bool>>(8)?.unwrap_or(false),
-                },
-            }))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    // The Journal is the account's own view of its own member: its live rows, through the one
+    // own-account read (`identity_release`, D-443).
+    let relationships = crate::identity_release::own_relations(conn, &p.account_id, member_id)?;
     let mut safe_relationships = Vec::new();
-    for mut link in relationships {
+    for r in relationships {
+        let mut link = json!({
+            "id": r.id,
+            "to_kind": r.to_kind,
+            "to_id": r.to_id,
+            "to_label": r.to_label,
+            "to_name": r.to_name,
+            "note": r.note,
+            "type": {
+                "id": r.type_id,
+                "name": r.type_name,
+                "inverse_name": r.inverse_name,
+                "symmetric": r.symmetric,
+            },
+        });
         if link["to_kind"] != "external" {
             let Some(mid) = crate::profiles::target_member(
                 conn,

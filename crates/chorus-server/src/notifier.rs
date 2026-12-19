@@ -499,6 +499,34 @@ fn draws() -> Draws {
     Draws { delay: rand::random(), extra: rand::random(), late: rand::random(), jitter: rand::random() }
 }
 
+/// Fresh server draws for an identity release (the journal persists them, §10.2).
+pub(crate) fn fresh_draws() -> Draws {
+    draws()
+}
+
+/// Each active follower's reveal path to `account`'s Body for identity releases (§10.2): the
+/// follow's effective ceiling decides whether it permits a reveal at all (it shares the current
+/// front or sends switch notifications) and with which delays. Identity facts never use `now`.
+pub(crate) fn reveal_paths(
+    conn: &Connection,
+    account: &str,
+) -> anyhow::Result<Vec<(String, chorus_core::identity::release::PathInput)>> {
+    let mut out = Vec::new();
+    for f in active_follows(conn, account)? {
+        let (ceiling, _) = ceiling_for(conn, account, &f)?;
+        let path = chorus_core::identity::release::PathInput {
+            id: f.id.clone(),
+            front: String::new(),
+            permitted: ceiling.share_current_front || ceiling.switch_notifications,
+            delay: ceiling.delay,
+            extra_delay: ceiling.extra_delay,
+            allow_now: false,
+        };
+        out.push((f.follower, path));
+    }
+    Ok(out)
+}
+
 fn cause_of(op_id: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(op_id))

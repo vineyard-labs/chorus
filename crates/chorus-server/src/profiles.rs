@@ -15,7 +15,7 @@
 //!
 //! Nothing here says anything about fronting, history or when things changed (NOTIFICATIONS §5).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -105,7 +105,7 @@ impl Viewer {
     }
 }
 
-fn json_of(s: Option<String>) -> Value {
+pub(crate) fn json_of(s: Option<String>) -> Value {
     s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
 }
 
@@ -150,6 +150,13 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
 impl Row {
     fn open(&self, v: &Viewer) -> bool {
         v.allows(&self.visibility)
+    }
+    /// Whether an owner's directory lists this member to the viewer: the one listing rule, which
+    /// [`members`] and [`targets`] both apply, so the two directories cannot diverge. Open to the
+    /// viewer, and not kept out by a `one_shown` pair's lead half as last released to the viewer
+    /// (`others`, a54: [`crate::identity_release::released_others`]).
+    fn listed(&self, v: &Viewer, others: &BTreeSet<String>) -> bool {
+        self.open(v) && !others.contains(&self.id)
     }
     /// A built-in part: its own audience if set, else the profile's (already checked by the caller).
     fn part(&self, v: &Viewer, key: &str) -> bool {
@@ -205,8 +212,10 @@ pub fn members(conn: &Connection, viewer: &str, owner: &str) -> anyhow::Result<V
     let (roles, pills) = role_field(conn, owner)?;
     let mut value = conn.prepare_cached("SELECT value FROM field_value WHERE member_id = ?1 AND field_id = ?2")?;
     let mut book = crate::handles::Book::default();
+    // a54: the lead half of a `one_shown` pair, as last released to this viewer
+    let others = crate::identity_release::released_others(conn, owner, viewer)?;
     let mut items = Vec::new();
-    for m in rows.iter().filter(|m| m.open(&v)) {
+    for m in rows.iter().filter(|m| m.listed(&v, &others)) {
         let mut card = m.card(&v);
         crate::handles::stamp(conn, &mut book, viewer, owner, &mut card)?;
         card["banner_blob"] = json!(m.shown(&v, "banner", &m.banner_blob));
@@ -405,51 +414,6 @@ pub fn visible_card(conn: &Connection, viewer: &str, member: &str) -> anyhow::Re
     Ok(Some(card))
 }
 
-/// One live v1 relationship row as the profile card lists it: id, `to_kind`, `to_id`, `to_label`,
-/// note, audience, and its type's name.
-type ListedRelationship = (String, String, Option<String>, Option<String>, Option<String>, Value, Option<String>);
-
-/// The profile card's v1 relationship listing (`from_member_id` rows of a live type), isolated
-/// here until R2f2b moves the profile's relations onto the resolver's ends (IDENTITY_STEP2 row 3):
-/// a display listing, never an access answer (`access::identity` owns those, D-443).
-fn listed_relationships(conn: &Connection, owner: &str, member: &str) -> anyhow::Result<Vec<ListedRelationship>> {
-    let mut st = conn.prepare_cached("SELECT r.id,r.to_kind,r.to_id,r.to_label,r.note,r.visibility,t.name
-        FROM relationship r JOIN relationship_type t ON t.id=r.type_id AND t.account_id=r.account_id AND t.deleted_at IS NULL
-        WHERE r.account_id=?1 AND r.from_member_id=?2 AND r.deleted_at IS NULL ORDER BY t.name,r.id")?;
-    let rows = st
-        .query_map(params![owner, member], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                json_of(r.get(5)?),
-                r.get::<_, Option<String>>(6)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
-/// The stored v1 target (`to_kind`, `to_id`) of `author`'s relationship row `id`, isolated with
-/// [`listed_relationships`] until R2f2b: what a sparse `relationship.set` keeps when it names no
-/// target of its own.
-fn stored_target(
-    conn: &Connection,
-    id: &str,
-    author: &str,
-) -> anyhow::Result<Option<(Option<String>, Option<String>)>> {
-    Ok(conn
-        .query_row(
-            "SELECT to_kind,to_id FROM relationship WHERE id=?1 AND account_id=?2",
-            params![id, author],
-            // a set without `to_kind` upserts the row with it empty
-            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
-        )
-        .optional()?)
-}
-
 pub(crate) fn target_member(conn: &Connection, kind: &str, id: &str) -> anyhow::Result<Option<String>> {
     Ok(match kind {
         "member" => Some(id.into()),
@@ -465,26 +429,14 @@ pub(crate) fn target_member(conn: &Connection, kind: &str, id: &str) -> anyhow::
     })
 }
 
-/// No raw foreign ids/labels/notes survive a hidden target. Both the relationship audience
-/// and the target's current profile visibility must allow this reader, on every request.
+/// No raw foreign ids/labels/notes survive a hidden target. Another account reads only what was
+/// last released to it, minus what current audiences take away (`identity_release`, D-197); the
+/// owner reads its own rows. Both through the one reader.
 pub fn relationships(conn: &Connection, viewer: &str, owner: &str, member: &str) -> anyhow::Result<Value> {
-    let v = Viewer::of(conn, viewer, owner)?;
-    let rows = listed_relationships(conn, owner, member)?;
-    let mut items = Vec::new();
-    for (id, kind, to, label, note, audience, name) in rows {
-        if !v.allows(&audience) {
-            continue;
-        }
-        let target = if kind == "external" {
-            let Some(label) = label.filter(|s| !s.trim().is_empty()) else { continue };
-            json!({"name":label})
-        } else {
-            let Some(mid) = target_member(conn, &kind, to.as_deref().unwrap_or_default())? else { continue };
-            let Some(card) = visible_card(conn, viewer, &mid)? else { continue };
-            card
-        };
-        items.push(json!({"id":id,"type":name,"target":target,"note":note}));
-    }
+    let items: Vec<Value> = crate::identity_release::visible_relations(conn, viewer, owner, member)?
+        .into_iter()
+        .map(|r| json!({"id": r.id, "type": r.type_name, "target": r.target, "note": r.note}))
+        .collect();
     Ok(json!(items))
 }
 
@@ -525,6 +477,10 @@ pub fn targets(conn: &Connection, viewer: &str) -> anyhow::Result<Value> {
         buckets.entry(owner).or_default().insert(id);
     }
     let roles = roles_for_all(conn, &owners)?;
+    // a54: each owner's `one_shown` lead half as last released to this viewer, in one probe
+    let released_others = crate::identity_release::released_others_by_source(conn, viewer)?;
+    let none = BTreeSet::new();
+    let mut others = &none;
     let mut book = crate::handles::Book::default();
     let mut value = conn.prepare_cached("SELECT value FROM field_value WHERE member_id = ?1 AND field_id = ?2")?;
     let mut items = Vec::new();
@@ -554,9 +510,10 @@ pub fn targets(conn: &Connection, viewer: &str) -> anyhow::Result<Value> {
             let (r, p) = roles.get(&owner).cloned().unwrap_or((None, "all".to_string()));
             role = r;
             pills = p;
+            others = if owner == viewer { &none } else { released_others.get(&owner).unwrap_or(&none) };
             current = owner;
         }
-        if !m.open(&v) {
+        if !m.listed(&v, others) {
             continue;
         }
         let mut card = m.card(&v);
@@ -672,7 +629,7 @@ pub fn relationship_write_allowed(conn: &Connection, author: &str, o: &chorus_co
     }
     // Audience-only edits and tombstones don't need a target that is still shared.
     let existing = match o.entity() {
-        Some(id) => stored_target(conn, id, author)?,
+        Some(id) => crate::ingest::stored_target(conn, id, author)?,
         None => None,
     };
     let kind =

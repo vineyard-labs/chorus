@@ -10,6 +10,22 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{db, oplog, project};
 
+/// Stored v1 target for sparse writes.
+pub(crate) fn stored_target(
+    conn: &Connection,
+    id: &str,
+    author: &str,
+) -> anyhow::Result<Option<(Option<String>, Option<String>)>> {
+    Ok(conn
+        .query_row(
+            "SELECT to_kind,to_id FROM relationship WHERE id=?1 AND account_id=?2",
+            params![id, author],
+            // a set without `to_kind` upserts the row with it empty
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?)
+}
+
 /// One accepted input and all server-derived operations stored in the same transaction.
 /// Fan out the whole bundle only after commit; the pushing device also needs derived ops.
 #[derive(Clone, Debug)]
@@ -591,6 +607,10 @@ fn store_and_project(
             crate::notifier::on_late_parent(conn, account, id, now)?;
             crate::space_fronts::on_change(conn, account, false, now)?;
         }
+    }
+    // what other accounts are shown of the relations waits for its own release (D-197, R2f2b)
+    if !preserved {
+        crate::identity_release::on_op(conn, o, now)?;
     }
     if !preserved {
         crate::activity::on_op(conn, o, now)?;

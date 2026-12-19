@@ -171,6 +171,9 @@ fn open_and_migrate(
         digests::ensure_rule_version(c)?;
         // D-536: a release that enables a capability backfills `account.needs` once, atomically
         accounts::ensure_release_needs(c)?;
+        // R2f2b: what external viewers saw of the relations before the release journal began is
+        // its baseline, seeded once and atomically, so deploying takes nothing away (§15.25)
+        identity_release::activate(c, now_ms())?;
         if db::meta(c, "instance_id")?.is_none() {
             let id = chorus_core::id::new_id(now_ms() as u64, rand::random());
             db::set_meta(c, "instance_id", &id)?;

@@ -8,7 +8,7 @@
 //! | `profiles::Viewer` | who a profile's audiences include: the account itself always; `server` everyone; `followers` an active follow viewer→owner; `following` owner→viewer; `friends` both; `buckets` an active follow **and** a present assignment in a live bucket of the owner's; `private`/malformed nobody. |
 //! | `profiles::members` | the owner's members that are live, unarchived and whose `visibility` allows the viewer, in sort order; each card's `name` is the display name unless the viewer may also see the `name` part, `pronouns` follow their own part, `banner_blob` too, and role pills follow the chosen role field's audience (none with `members.view.pills == "off"`). |
 //! | `profiles::profile` | the same for one member, plus `description`/`description_entities`/`birthday`/`banner_blob` under their own parts, custom fields under their own audience or `default_visibility` (empty values dropped), and `relationships`. |
-//! | `profiles::relationships` | only rows whose own audience allows the viewer and whose target the viewer may open: an `external` row shows its label, and a member or account row is omitted rather than shown without its card (D-107). |
+//! | `profiles::relationships` | for another account, only rows last released to it (D-197, R2f2b; a follow with a permitted reveal path is needed) whose own audience still allows the viewer and whose target the viewer may open: an `external` row shows its label, and a member or account row is omitted rather than shown without its card (D-107). The owner sees its own rows live. |
 //! | `profiles::names_for`, `pronouns_for`, `reaction_name_for` | a member met outside their profile: `names_for` always answers a name (the complete name only where its part reaches the viewer, else the display name); `pronouns_for` needs the profile open **and** the part; `reaction_name_for` needs the profile open, then gives the display name (else the complete name), otherwise nothing. |
 //! | `profiles::visible_card` | a small card for a live, unarchived member whose profile opens for the viewer, with `account_id`; nothing otherwise. |
 //! | `profiles::targets` | every account with a live member, each member the viewer may open, as a card with its `account_id`. |
@@ -164,6 +164,8 @@ fn a_relationship_needs_both_ends_visible() {
     let (a, b) = (p.a.clone(), p.b.clone());
     let kai = p.kai.clone();
     let rin = p.june.clone();
+    // Another account is shown relations only through a release, which needs a reveal path: a follow.
+    p.w.follow(&b, &a);
     p.w.visible(&a, &kai, json!({"mode": "server"}), json!({}));
     let scope = format!("account:{a}");
     let kind = p.w.id();
@@ -177,8 +179,12 @@ fn a_relationship_needs_both_ends_visible() {
         json!({"from_member_id": kai, "to_kind": "member", "to_id": rin, "type_id": kind,
                "visibility": {"mode": "server"}}),
     );
+    let release = |p: &Pair| chorus_server::identity_release::tick(&p.w.c, i64::MAX / 2).unwrap();
+    release(&p);
     assert_eq!(profiles::relationships(&p.w.c, &b, &a, &kai).unwrap(), json!([]), "the target is private");
     p.w.visible(&a, &rin, json!({"mode": "server"}), json!({}));
+    assert_eq!(profiles::relationships(&p.w.c, &b, &a, &kai).unwrap(), json!([]), "not released yet");
+    release(&p);
     let shown = profiles::relationships(&p.w.c, &b, &a, &kai).unwrap();
     assert_eq!(shown[0]["type"], "partner");
     assert_eq!(shown[0]["target"]["id"], json!(rin));
@@ -193,9 +199,10 @@ fn a_relationship_needs_both_ends_visible() {
         json!({"from_member_id": kai, "to_kind": "external", "to_label": "a friend",
                "type_id": kind, "visibility": {"mode": "server"}}),
     );
+    release(&p);
     let shown = profiles::relationships(&p.w.c, &b, &a, &kai).unwrap();
     assert!(shown.as_array().unwrap().iter().any(|r| r["target"] == json!({"name": "a friend"})));
-    // The relationship's own audience still applies.
+    // The relationship's own audience still applies, at once.
     p.w.op(&a, "relationship.set", &scope, &rel, json!({"visibility": {"mode": "private"}}));
     let shown = profiles::relationships(&p.w.c, &b, &a, &kai).unwrap();
     assert!(!shown.as_array().unwrap().iter().any(|r| r["target"]["id"] == json!(rin)));
