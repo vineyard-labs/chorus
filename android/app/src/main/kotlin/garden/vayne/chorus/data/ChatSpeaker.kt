@@ -106,6 +106,35 @@ object ChatSpeaker {
         return ChatManage.keptSpeaker(keptMine, resolved, here, closedForUs = closedForUs)?.takeIf { it == resolved }
     }
 
+    /** Whether the composer's speaker may act in this chat (R2c H1 M2); [acting] answers it. */
+    sealed interface Acting {
+        /** May act as [memberId]. */
+        data class As(val memberId: String) : Acting
+        /** No pick and no speaker (a closed chat, no members): writes that allow it carry no member, as before. */
+        data object Nobody : Acting
+        /** [memberId] is picked or speaking and may not act here: nothing is written as anyone. */
+        data class Refused(val memberId: String) : Acting
+    }
+
+    /**
+     * R2c H1 M2: the one gate for every write that acts as the composer's speaker besides a message
+     * (which `checkedMessageOp` re-checks on the store thread): pin, checklist tick, handover ack,
+     * private reply, the default poll voter. [chosen] is the explicit pick, [speaker] the resolved
+     * speaker ([selectedSpeaker]), [canSpeak] the same answer Send asks (`DeviceChatGuard.canSpeak`).
+     */
+    fun acting(chosen: String?, speaker: String?, canSpeak: (String) -> Boolean): Acting = when {
+        speaker != null -> if (canSpeak(speaker)) Acting.As(speaker) else Acting.Refused(speaker)
+        !chosen.isNullOrEmpty() -> Acting.Refused(chosen)
+        else -> Acting.Nobody
+    }
+
+    /** The member an [Acting] lets a write carry; null for Nobody and Refused. */
+    fun actingId(acting: Acting): String? = (acting as? Acting.As)?.memberId
+
+    /** The composer's line for a refused speaker; null when it may act. */
+    fun refusedLine(acting: Acting, nameOf: (String) -> String): String? =
+        (acting as? Acting.Refused)?.let { "${nameOf(it.memberId)} can't speak in this chat now. Choose who is speaking." }
+
     /**
      * The pane composer's speaker (R2c H1). Resolved against every member this account may write as
      * ([candidateIds]), never against the exclusion-filtered list that refills in the background, so

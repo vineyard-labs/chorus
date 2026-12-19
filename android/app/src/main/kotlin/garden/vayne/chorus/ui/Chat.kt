@@ -381,15 +381,18 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     }
     val defaultAuthorId = remember(model, channel?.id) { channel?.id?.let { ChatSpeaker.pick(model, it) } }
     val replySpeakerId = ChatSpeaker.selectedSpeaker(selectedAuthor, outerWritableIds, keptTo, defaultAuthorId, here, replyClosed, model.lineage)
-    fun replyPrivately(message: ChatMessage) {
+    // R2c H1 M2: as the pane composer's speaker, only when ChatSpeaker.acting lets it act here
+    fun replyPrivately(message: ChatMessage, acting: ChatSpeaker.Acting) {
         val source = space ?: return
         val dev = chorus.device ?: return
         if (busy) return
+        ChatSpeaker.refusedLine(acting, model::memberName)?.let { error = it; return }
+        val actor = ChatSpeaker.actingId(acting)
         busy = true; error = null
         actions.launch {
             try {
                 if (source.kind == "internal") {
-                    val speaker = replySpeakerId?.let(model::member)
+                    val speaker = actor?.let(model::member)
                         ?: throw IllegalArgumentException("Choose who is speaking first.")
                     val author = model.privateWith(message, speaker.id)?.let(model::member)
                         ?: throw IllegalArgumentException("This message has no available member to reply to.")
@@ -405,7 +408,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     val account = message.accountId?.takeIf { it != dev.accountId }
                         ?: throw IllegalArgumentException("This message is from your account.")
                     val targetSpace = Spaces.openDm(dev, account)
-                    pendingPrivateReply = PendingPrivateReply(message, spaceId = targetSpace, speakerId = replySpeakerId)
+                    pendingPrivateReply = PendingPrivateReply(message, spaceId = targetSpace, speakerId = actor)
                     selectedSpace = targetSpace
                     conversationOpen = true
                     selectedChannel = ""
@@ -819,13 +822,15 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         }
     }
     LaunchedEffect(undoDelete) { if (undoDelete != null) { delay(8_000); undoDelete = null } }
-    // pins carry who pinned (the acting speaker), like web
-    fun pin(message: ChatMessage) {
+    // pins carry who pinned (the acting speaker), like web; never a speaker ChatSpeaker.acting refuses (R2c H1 M2)
+    fun pin(message: ChatMessage, acting: ChatSpeaker.Acting) {
         val home = space ?: return
+        ChatSpeaker.refusedLine(acting, model::memberName)?.let { error = it; return }
+        val actor = ChatSpeaker.actingId(acting)
         actions.launch {
             try {
                 chorus.create(if (message.pinned) "message.unpin" else "message.pin", message.id, JSONObject(),
-                    scope = "space:${home.id}", memberId = replySpeakerId)
+                    scope = "space:${home.id}", memberId = actor)
             } catch (e: Exception) { error = e.message ?: "Could not change the pin." }
         }
     }
@@ -1027,6 +1032,9 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val defaultAuthorId = remember(model, channel?.id) { channel?.id?.let { ChatSpeaker.pick(model, it) } }
     // never the loading list: a pick it doesn't hold yet must not fall back to the default (sendable asks the guard)
     val replySpeakerId = ChatSpeaker.composerSpeaker(selectedAuthor, candidateIds, paneSides?.mine, defaultAuthorId, here, closedForUs != null, model.lineage)
+    // R2c H1 M2: the one answer every write acting as that speaker asks (pin, tick, ack, private reply, voter)
+    val acting = ChatSpeaker.acting(selectedAuthor, replySpeakerId) { exclusionGuard.canSpeak(channel, it) }
+    val actingId = ChatSpeaker.actingId(acting)
     // Handover (D-132, F5.15): its composer chips, checklist draft and what core says of delivery and acks
     val handoverMode = channel?.special == Special.HANDOVER
     var handoverNext by rememberSaveable(channel?.id) { mutableStateOf(false) }
@@ -1120,7 +1128,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 { infoOpen = false }, model.accountPrefs.channelNotify(channel.id, space.kind, channel.special), ::setNotify,
                 onShowMessage = { infoOpen = false; jumpTo = it }, modifier = Modifier.weight(1f), title = infoTitle(channel, space),
                 subtitle = infoSubtitle(channel, space), connections = connections, foreign = shownAuthors + privateCards,
-                speakerId = replySpeakerId, onSpaceChanged = { refresh++ }, onOpenChannel = { id -> selectedChannel = id; infoOpen = false; conversationOpen = true },
+                speakerId = actingId, onSpaceChanged = { refresh++ }, onOpenChannel = { id -> selectedChannel = id; infoOpen = false; conversationOpen = true },
                 onLeft = { selectedSpace = ""; selectedChannel = ""; infoOpen = false; conversationOpen = false; refresh++ },
                 onFolders = { saveFolders(it) }, onNewFolder = { infoOpen = false; conversationOpen = false; foldersAt = it },
                 closedForUs = closedForUs, lockedOut = paneLocked)
@@ -1333,10 +1341,10 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 val canPrivate = if (space.kind == "internal") model.privateWith(message, replySpeakerId)?.let(model::member) != null
                 else message.accountId != null && message.accountId != chorus.device?.accountId
                 ChatMessageCard(message, model, shownAuthors, chorus, unseenByMessage[message.id].orEmpty(),
-                    heldMessages[message.id], actingMemberId = replySpeakerId, aligned = alignedIds, tick = ticksByMessage[message.id],
+                    heldMessages[message.id], actingMemberId = replySpeakerId, voterId = actingId, aligned = alignedIds, tick = ticksByMessage[message.id],
                     reactions = model.messageReactions[message.id].orEmpty(),
                     onForward = if (heldMessages[message.id] == null) ({ forwarding = message }) else null,
-                    onPin = if (heldMessages[message.id] == null) ({ pin(message) }) else null,
+                    onPin = if (heldMessages[message.id] == null) ({ pin(message, acting) }) else null,
                     thread = threads[message.id],
                     onThread = if (channel.kind != "thread" && heldMessages[message.id] == null) ({ openThread(message) }) else null,
                     onDelete = if (chorus.device?.accountId?.let { it == message.accountId } == true &&
@@ -1353,18 +1361,18 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     selecting = selectedIds.isNotEmpty(), selected = message.id in selectedIds,
                     onSelect = if (heldMessages[message.id] == null) ({
                         selectedIds = if (message.id in selectedIds) selectedIds - message.id else selectedIds + message.id }) else null,
-                    onReplyPrivately = if (canPrivate) ({ replyPrivately(message) }) else null,
+                    onReplyPrivately = if (canPrivate) ({ replyPrivately(message, acting) }) else null,
                     onEdit = if (chorus.device?.accountId?.let { it == message.accountId } == true &&
                         heldMessages[message.id] == null && channel != null &&
                         exclusionGuard.canSpeak(channel, message.authors + message.segments.flatMap { it.authors }))
                         ({ editingMessageId = message.id }) else null,
                     extras = message.handover?.let { def -> {
-                        HandoverBubble(def, handover?.of(message.id), handover?.waiting(message.id) == true, enabled = replySpeakerId != null) { item ->
-                            val speaker = replySpeakerId ?: return@HandoverBubble
+                        HandoverBubble(def, handover?.of(message.id), handover?.waiting(message.id) == true, enabled = actingId != null) { item ->
+                            val actor = actingId ?: return@HandoverBubble
                             actions.launch {
                                 try {
-                                    chorus.create("checklist.set", message.id, Handover.tickPayload(message.id, item.id, !item.done, speaker),
-                                        scope = "space:${space.id}", memberId = speaker)
+                                    chorus.create("checklist.set", message.id, Handover.tickPayload(message.id, item.id, !item.done, actor),
+                                        scope = "space:${space.id}", memberId = actor)
                                 } catch (e: Exception) { error = e.message ?: "Could not save that." }
                             }
                         }
@@ -1380,7 +1388,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 Column(Modifier.padding(top = 8.dp)) {
                     val parent = threadParent
                     if (parent != null) ChatMessageCard(parent, model, shownAuthors, chorus, emptyList(), null,
-                        actingMemberId = replySpeakerId, onReply = {}, onReplyPrivately = null, onEdit = null,
+                        actingMemberId = replySpeakerId, voterId = actingId, onReply = {}, onReplyPrivately = null, onEdit = null,
                         reactions = model.messageReactions[parent.id].orEmpty(), interactive = false, onStage = {})
                     else Text("Original message unavailable in this view", color = p.ink3, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(16.dp))
                     Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
@@ -1469,6 +1477,8 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     else "As " + currentPreview.authors.joinToString(" & ") { model.member(it)?.shownName ?: "Someone" },
                     color = p.ink2, fontSize = 13.sp, lineHeight = 18.sp)
             }
+            // R2c H1: a pick that may not act here stays picked and says so; Send and acting writes stay off
+            ChatSpeaker.refusedLine(acting, ::nameOf)?.let { Text(it, color = p.ink2, fontSize = 13.sp, lineHeight = 18.sp) }
             // @ suggestions: the channel's front, our members and groups (core turns them into mentions)
             val mentionQuery = garden.vayne.chorus.data.ChatMentions.typing(draft)
             val mentionMatches = remember(model, mentionQuery) { mentionQuery?.let { garden.vayne.chorus.data.ChatMentions.matches(model, it) }.orEmpty() }
@@ -1805,12 +1815,12 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                     onHandoverCompose()
                 }
                 if (checklistOpen) ChecklistEditor(checklist) { checklist = it }
-                HandoverBar(canAcknowledge = handover?.unread?.isNotEmpty() == true && author != null, items = checklist.count { it.isNotBlank() },
+                HandoverBar(canAcknowledge = handover?.unread?.isNotEmpty() == true && actingId != null, items = checklist.count { it.isNotBlank() },
                     nextSwitch = handoverNext, checklistOpen = checklistOpen,
                     onAcknowledge = {
-                        val id = handover?.unread?.lastOrNull(); val speaker = author?.id
-                        if (id != null && speaker != null) actions.launch {
-                            try { chorus.create("handover.ack", id, Handover.ackPayload(id, speaker), scope = "space:${space.id}", memberId = speaker) }
+                        val id = handover?.unread?.lastOrNull(); val actor = actingId
+                        if (id != null && actor != null) actions.launch {
+                            try { chorus.create("handover.ack", id, Handover.ackPayload(id, actor), scope = "space:${space.id}", memberId = actor) }
                             catch (e: Exception) { error = e.message ?: "Could not acknowledge the handover." }
                         }
                     },
@@ -1871,7 +1881,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 notifyLevel = model.accountPrefs.channelNotify(channel.id, space.kind, channel.special), onNotify = ::setNotify,
                 onShowMessage = { jumpTo = it }, modifier = Modifier.width(wide.infoDp.dp), title = infoTitle(channel, space),
                 subtitle = infoSubtitle(channel, space), connections = connections, foreign = shownAuthors + privateCards,
-                speakerId = replySpeakerId, onSpaceChanged = { refresh++ }, onOpenChannel = { id -> selectedChannel = id },
+                speakerId = actingId, onSpaceChanged = { refresh++ }, onOpenChannel = { id -> selectedChannel = id },
                 onLeft = { selectedSpace = ""; selectedChannel = ""; refresh++ },
                 onFolders = { saveFolders(it) }, onNewFolder = { foldersAt = it },
                 closedForUs = closedForUs, lockedOut = paneLocked)
@@ -2060,6 +2070,8 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
     /** D-142: our members who may react here; with two or more, holding a reaction chooses who. */
     reactors: List<Member> = emptyList(), here: Set<String> = emptySet(),
     onReactAs: ((String, ManyMembers.Change) -> Unit)? = null,
+    /** The poll's default voter: the acting speaker only when it may act here (R2c H1 M2). */
+    voterId: String? = actingMemberId,
     onForward: (() -> Unit)? = null, onDelete: (() -> Unit)? = null, onPin: (() -> Unit)? = null,
     thread: ThreadSummary? = null, onThread: (() -> Unit)? = null, interactive: Boolean = true,
     showSender: Boolean = true, showAvatar: Boolean = true, quote: ChatMessage? = null, onStage: () -> Unit,
@@ -2260,8 +2272,8 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
             for (attachment in message.attachments) {
                 ChatAttachmentView(attachment, chorus, authors, message.occurredAt)
             }
-            // Same resolved acting speaker as the composer: explicit selection or channel default.
-            PollCard(chorus, model, message.id, garden.vayne.chorus.data.Polls.chatMember(model, actingMemberId),
+            // The composer's acting speaker when ChatSpeaker.acting lets it act here (R2c H1 M2).
+            PollCard(chorus, model, message.id, garden.vayne.chorus.data.Polls.chatMember(model, voterId),
                 definition=model.polls.polls[message.id] ?: message.poll, remoteTally=message.pollTally,
                 // our own poll closes early in its space (D-136)
                 onClose = model.channels.find { it.id == message.channelId }?.spaceId

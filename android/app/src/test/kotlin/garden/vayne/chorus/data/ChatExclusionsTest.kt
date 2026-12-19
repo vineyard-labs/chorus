@@ -683,6 +683,61 @@ class ChatExclusionsTest {
         assertFalse(Regex("""ChatCompose\.members\([^)]*\)\s*\.filter""").containsMatchIn(chat))
     }
 
+    /** Writes in Chat.kt that act as the composer's speaker without going through ChatSpeaker.acting. */
+    private fun actingBypasses(chat: String): List<String> {
+        val out = ArrayList<String>()
+        // every op Chat.kt writes as a member carries the gate's `actor`, never the raw speaker
+        for (m in Regex("""memberId\s*=\s*([\w.?]+)""").findAll(chat)) if (m.groupValues[1] != "actor") out += m.value
+        for (raw in listOf("Polls.chatMember(model, actingMemberId)", "speakerId = replySpeakerId, onSpaceChanged",
+            "enabled = replySpeakerId != null", "&& author != null, items", "pin(message) }", "replyPrivately(message) }")) if (raw in chat) out += raw
+        for (need in listOf("fun pin(message: ChatMessage, acting: ChatSpeaker.Acting)",
+            "fun replyPrivately(message: ChatMessage, acting: ChatSpeaker.Acting)",
+            "ChatSpeaker.acting(selectedAuthor, replySpeakerId) { exclusionGuard.canSpeak(channel, it) }",
+            "enabled = actingId != null", "canAcknowledge = handover?.unread?.isNotEmpty() == true && actingId != null")) if (need !in chat) out += "missing: $need"
+        return out
+    }
+
+    /**
+     * R2c H1 M2: an excluded explicit pick stays picked (no swap), but nothing acts as it: the one
+     * gate (ChatSpeaker.acting, over the guard's canSpeak) refuses pin, checklist tick, handover ack,
+     * private reply and the default poll voter, as Send is refused. Real core guard and real pick path.
+     */
+    @Test fun excludedPickCannotPinTickOrAcknowledge() {
+        val model = Model.parse(projection(), ACCOUNT, now = NOW)
+        val quiet = model.channels.first { it.id == "quiet" }
+        val guard = deviceChatGuard(model, ACCOUNT, now = NOW)
+        val candidateIds = ChatSpeaker.paneCandidates(model, ACCOUNT, null).mapTo(LinkedHashSet()) { it.id }
+        val defaultId = ChatSpeaker.pick(model, "quiet")
+        fun acting(chosen: String?, mine: List<String>? = null, closed: Boolean = false): ChatSpeaker.Acting {
+            val speaker = ChatSpeaker.composerSpeaker(chosen, candidateIds, mine, defaultId, listOf("a"), closed, model.lineage)
+            return ChatSpeaker.acting(chosen, speaker) { guard.canSpeak(quiet, it) }
+        }
+        // Kai is excluded from quiet: picked, kept, refused for every acting write
+        assertEquals("b", ChatSpeaker.composerSpeaker("b", candidateIds, null, defaultId, listOf("a"), false, model.lineage))
+        assertEquals(ChatSpeaker.Acting.Refused("b"), acting("b"))
+        assertNull(ChatSpeaker.actingId(acting("b")))
+        assertEquals("Kai can't speak in this chat now. Choose who is speaking.", ChatSpeaker.refusedLine(acting("b"), model::memberName))
+        // the same pick may act in a chat it isn't excluded from
+        val general = model.channels.first { it.id == "general" }
+        assertEquals(ChatSpeaker.Acting.As("b"), ChatSpeaker.acting("b", "b") { guard.canSpeak(general, it) })
+        // allowed picks and the default act as themselves
+        assertEquals(ChatSpeaker.Acting.As("c"), acting("c"))
+        assertEquals(ChatSpeaker.Acting.As("a"), acting(""))
+        assertNull(ChatSpeaker.refusedLine(acting("c"), model::memberName))
+        // a pick that left the candidates (M1) is refused too, not acted as the default
+        assertEquals(ChatSpeaker.Acting.Refused("c"), acting("c", mine = listOf("a")))
+        // no pick and no speaker (closed chat): nobody, as before
+        assertEquals(ChatSpeaker.Acting.Nobody, acting(null, closed = true))
+        // Chat.kt routes every acting write through that gate; a planted bypass is caught
+        val chat = sourceFiles().getValue("ui/Chat.kt")
+        assertEquals(emptyList<String>(), actingBypasses(chat))
+        assertTrue(Regex("""memberId\s*=\s*actor""").findAll(chat).count() >= 3)
+        assertEquals(listOf("memberId = replySpeakerId"),
+            actingBypasses(chat.replaceFirst("memberId = actor", "memberId = replySpeakerId")))
+        assertTrue(actingBypasses(chat.replace("enabled = actingId != null", "enabled = replySpeakerId != null"))
+            .contains("enabled = replySpeakerId != null"))
+    }
+
     @Test fun coreConfigOmitsGuardTablesAndResumeDropsOldEpochs() {
         val model = Model.parse(projection(), ACCOUNT, now = NOW)
         val resolver: IdentityResolveFn = { cfg, _ ->
