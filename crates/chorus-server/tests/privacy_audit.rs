@@ -1643,3 +1643,79 @@ fn a55_chat_exclude_never_leaks() {
         .unwrap();
     assert_eq!(restored, 1, "clearing the exclusion resumes notifications");
 }
+
+/// IDENTITY §10.1 rows 2, 8 and 10 against Mallory, a follower of Alice, through the real ingest
+/// path and the one external relation reader (R2f2b): a48, a hidden end hides the relation and
+/// grants nothing of it; a54, `one_shown` for others never moves at a switch (the directory keeps
+/// the lead half it was released); a56, a stricter change takes away at once while a wider one is
+/// a new fact released no sooner than acceptance + settle.
+#[test]
+fn privacy_audit_a48_a54_a56() {
+    let w = World::new();
+    w.follow(&w.mallory, &w.alice);
+    let kai = w.member(&w.alice, "Kai", json!({"mode": "server"}));
+    let june = w.member(&w.alice, "June", json!({"mode": "server"}));
+    let fox = w.member(&w.alice, "Foxglove", json!({"mode": "private"}));
+    let rt = w.id();
+    assert_eq!(w.push(&w.alice, "reltype.set", &rt, json!({"name": "partner"})), None);
+    let shown = || profiles::relationships(&w.c, &w.mallory, &w.alice, &kai).unwrap().to_string();
+    let release = || chorus_server::identity_release::tick(&w.c, i64::MAX / 4).unwrap();
+    let directory = || {
+        let v = profiles::members(&w.c, &w.mallory, &w.alice).unwrap();
+        v["items"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+
+    // a48
+    let rel = w.id();
+    let link = json!({"from_member_id": kai, "to_kind": "member", "to_id": fox, "type_id": rt,
+                      "note": "a48-secret", "visibility": {"mode": "server"}});
+    assert_eq!(w.push(&w.alice, "relationship.set", &rel, link), None);
+    release();
+    for text in [shown(), profiles::profile(&w.c, &w.mallory, &w.alice, &kai).unwrap().unwrap().to_string()] {
+        assert!(!text.contains("a48-secret") && !text.contains(&fox) && !text.contains("Foxglove"), "a48: {text}");
+    }
+
+    // a56, wider: the end opening is a new fact, released no sooner than acceptance + settle
+    assert_eq!(w.push(&w.alice, "member.set", &fox, json!({"visibility": {"mode": "server"}})), None);
+    assert!(!shown().contains("a48-secret"), "a56: a widening never shows at once");
+    let accepted: i64 =
+        w.c.query_row("SELECT received_at FROM op WHERE kind='member.set' ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+    let due: i64 =
+        w.c.query_row(
+            "SELECT due_at FROM identity_release_viewer WHERE source_id=?1 AND audience_id=?2",
+            [&w.alice, &w.mallory],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(due >= accepted + chorus_core::notify::DEFAULT_SETTLE_MS, "a56: {due} < {accepted} + settle");
+    assert!(chorus_server::identity_release::tick(&w.c, due - 1).unwrap().is_empty(), "a56: not before its due");
+    assert!(!shown().contains("a48-secret"));
+    chorus_server::identity_release::tick(&w.c, due).unwrap();
+    assert!(shown().contains("a48-secret"), "a56: shown at its release");
+
+    // a56, stricter: closing the end again takes it away at once
+    assert_eq!(w.push(&w.alice, "member.set", &fox, json!({"visibility": {"mode": "private"}})), None);
+    assert!(!shown().contains("a48-secret"), "a56: a restriction removes at once");
+
+    // a54: a `one_shown` pair; the directory keeps the released lead half through a switch
+    let dual = w.id();
+    let scope = format!("account:{}", w.alice);
+    assert_eq!(w.push(&w.alice, "reltype.set", &dual, json!({"name": "dual", "is_symmetric": true})), None);
+    let effects = json!({"directional": false, "ends": {"peer": ["member"]}, "one_shown": {"scopes": ["others"]}});
+    assert_eq!(w.push_v(&w.alice, &scope, "reltype.set", &dual, effects), None);
+    let ends = json!([{"role": "peer", "kind": "member", "id": june}, {"role": "peer", "kind": "member", "id": kai}]);
+    let pair = json!({"form": "v2", "type_id": dual, "ends": ends, "visibility": {"mode": "server"}});
+    assert_eq!(w.push_v(&w.alice, &scope, "relationship.set", &w.id(), pair), None);
+    assert!(directory().contains(&kai), "a54: nothing moves before the release");
+    release();
+    let released = directory();
+    assert!(!released.contains(&kai) && released.contains(&june), "a54: the lead half: {released:?}");
+    let entries = json!([{"subject_type": "member", "subject_id": kai, "level": "front"},
+                         {"subject_type": "member", "subject_id": june, "level": "front"}]);
+    let caps = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE;
+    assert_eq!(w.push_as(&w.alice, &scope, "front.switch", &w.id(), json!({"entries": entries}), 1, caps), None);
+    assert_eq!(directory(), released, "a54: a switch never moves `others`");
+    release();
+    assert_eq!(directory(), released, "a54: nor does the next tick");
+}
