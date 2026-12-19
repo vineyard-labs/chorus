@@ -5264,3 +5264,39 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   maxima over interval starts and ends avoid collecting and sorting the entire history
   on each switch. The legacy interval query uses disjoint open and later-ending ranges
   so the end of an interval remains exclusive.
+
+## The one external relation reader (R2f2b, 2026-12-19, Claude Opus 5.5)
+
+- Another account reads relations and directory `others` only through
+  `identity_release::visible_relations` / `released_others`, from the `relations` part of its
+  released revision (`release::Observable::relations`, null for accounts without relations, so
+  older revisions and validators are unchanged). The owner reads its own live rows through
+  `identity_release::own_relations` (its profile and the Journal profile), and nothing else may.
+- Staging: `identity_release::on_op` after live ingest of relationship, reltype, member, group,
+  bucket, follow and remap ops, for every viewer with a permitted reveal path
+  (`notifier::reveal_paths`: an active follow whose ceiling shares the current front or sends
+  switch notifications). The worker's `identity_release::tick` restages parked rows, releases
+  what is due, then restages each released source so its next time bound is scheduled.
+- Consequence to know (§15.25, the spec's conservative default): a viewer with no permitted
+  path, such as a non-follower looking at a public profile, is never released any relation, so
+  public relationships no longer show to non-followers. Accounts without relation rows see no
+  change and pay one `EXISTS` probe per relevant op.
+- Restrictions remove at once, including from the released revision itself (`trim_released`):
+  otherwise a row hidden by a privatization would come back, unreleased, the moment it was made
+  public again (the property test found this). A row that only ran out of time stays until the
+  release its time bound scheduled: a clock passing never changes an external read.
+- Only v2 (`ends`) rows carry `since_at`/`until_at`; a v1 row with them is refused as a form
+  conflict, and a sparse edit of a v2 row must say `"form": "v2"`. The profile listing still
+  shows v1 (`from_member_id`) rows only; v2 rows reach other accounts through `others`.
+- `one_shown` may come from the row, its type or its template: the config is loaded (for core's
+  `one_shown_external`) only when some live row or its type has one, which keeps loads (and the
+  identity-cache load counters) unchanged for every other account.
+- Test helpers: `common::identity::World::op` always sends v1; use `push` (it stamps
+  `op::patch_version`) for v2 relation writes.
+- Build trap found on the way (owner's machine): `~/.cargo/config.toml` sets
+  `rustc-wrapper = "kache"`, a content-addressed compile cache. Editing a source file while a
+  cargo build of that crate is running can store the *old* code under the *new* text's key; from
+  then on every build of exactly that text links stale code, even after a touch or a clean
+  fingerprint. Symptom: a test whose outcome flips when any unrelated line (a print) changes.
+  Never edit while a build runs; to confirm, rebuild with `$env:RUSTC_WRAPPER=''` after touching
+  the file. The poisoned R2f2b text was never committed.
