@@ -1664,6 +1664,18 @@ fn privacy_audit_a48_a54_a56() {
         let v = profiles::members(&w.c, &w.mallory, &w.alice).unwrap();
         v["items"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
     };
+    // the target directory (`GET /relationships/targets`): Alice's cards in it, which must be
+    // exactly her member list (one listing rule, never a second copy)
+    let targets = || {
+        let v = profiles::targets(&w.c, &w.mallory).unwrap();
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["account_id"] == json!(w.alice))
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
 
     // a48
     let rel = w.id();
@@ -1711,11 +1723,14 @@ fn privacy_audit_a48_a54_a56() {
     release();
     let released = directory();
     assert!(!released.contains(&kai) && released.contains(&june), "a54: the lead half: {released:?}");
+    assert_eq!(targets(), released, "a54: the target directory keeps the same lead half");
     let entries = json!([{"subject_type": "member", "subject_id": kai, "level": "front"},
                          {"subject_type": "member", "subject_id": june, "level": "front"}]);
     let caps = chorus_core::sync::ENABLED_CAPS_FOR_RELEASE;
     assert_eq!(w.push_as(&w.alice, &scope, "front.switch", &w.id(), json!({"entries": entries}), 1, caps), None);
     assert_eq!(directory(), released, "a54: a switch never moves `others`");
+    assert_eq!(targets(), released, "a54: nor in the target directory");
     release();
     assert_eq!(directory(), released, "a54: nor does the next tick");
+    assert_eq!(targets(), released, "a54: nor does it in the target directory");
 }

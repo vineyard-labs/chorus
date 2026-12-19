@@ -15,7 +15,7 @@
 //!
 //! Nothing here says anything about fronting, history or when things changed (NOTIFICATIONS §5).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -151,6 +151,13 @@ impl Row {
     fn open(&self, v: &Viewer) -> bool {
         v.allows(&self.visibility)
     }
+    /// Whether an owner's directory lists this member to the viewer: the one listing rule, which
+    /// [`members`] and [`targets`] both apply, so the two directories cannot diverge. Open to the
+    /// viewer, and not kept out by a `one_shown` pair's lead half as last released to the viewer
+    /// (`others`, a54: [`crate::identity_release::released_others`]).
+    fn listed(&self, v: &Viewer, others: &BTreeSet<String>) -> bool {
+        self.open(v) && !others.contains(&self.id)
+    }
     /// A built-in part: its own audience if set, else the profile's (already checked by the caller).
     fn part(&self, v: &Viewer, key: &str) -> bool {
         self.audience(key).is_none_or(|a| v.allows(&a))
@@ -208,7 +215,7 @@ pub fn members(conn: &Connection, viewer: &str, owner: &str) -> anyhow::Result<V
     // a54: the lead half of a `one_shown` pair, as last released to this viewer
     let others = crate::identity_release::released_others(conn, owner, viewer)?;
     let mut items = Vec::new();
-    for m in rows.iter().filter(|m| m.open(&v) && !others.contains(&m.id)) {
+    for m in rows.iter().filter(|m| m.listed(&v, &others)) {
         let mut card = m.card(&v);
         crate::handles::stamp(conn, &mut book, viewer, owner, &mut card)?;
         card["banner_blob"] = json!(m.shown(&v, "banner", &m.banner_blob));
@@ -470,6 +477,10 @@ pub fn targets(conn: &Connection, viewer: &str) -> anyhow::Result<Value> {
         buckets.entry(owner).or_default().insert(id);
     }
     let roles = roles_for_all(conn, &owners)?;
+    // a54: each owner's `one_shown` lead half as last released to this viewer, in one probe
+    let released_others = crate::identity_release::released_others_by_source(conn, viewer)?;
+    let none = BTreeSet::new();
+    let mut others = &none;
     let mut book = crate::handles::Book::default();
     let mut value = conn.prepare_cached("SELECT value FROM field_value WHERE member_id = ?1 AND field_id = ?2")?;
     let mut items = Vec::new();
@@ -499,9 +510,10 @@ pub fn targets(conn: &Connection, viewer: &str) -> anyhow::Result<Value> {
             let (r, p) = roles.get(&owner).cloned().unwrap_or((None, "all".to_string()));
             role = r;
             pills = p;
+            others = if owner == viewer { &none } else { released_others.get(&owner).unwrap_or(&none) };
             current = owner;
         }
-        if !m.open(&v) {
+        if !m.listed(&v, others) {
             continue;
         }
         let mut card = m.card(&v);

@@ -106,9 +106,22 @@ impl Fix {
             })
             .collect()
     }
+    /// Robin's view of the source's directory: its member list, which the target directory
+    /// (`GET /relationships/targets`) must list exactly as well (one listing rule for both).
     fn directory(&self) -> BTreeSet<String> {
         let v = profiles::members(&self.w.c, &self.b, &self.a).unwrap();
-        v["items"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect()
+        let members: BTreeSet<String> =
+            v["items"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
+        let v = profiles::targets(&self.w.c, &self.b).unwrap();
+        let targets: BTreeSet<String> = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["account_id"] == json!(self.a))
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(targets, members, "the target directory lists what the member list lists");
+        members
     }
     /// Every surface's answer to robin, by surface.
     fn surfaces(&self) -> Vec<(&'static str, String)> {

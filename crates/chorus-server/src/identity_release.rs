@@ -186,6 +186,27 @@ pub fn released_others(c: &Connection, owner: &str, viewer: &str) -> Result<BTre
     Ok(released_part(c, owner, viewer)?.map(|p| p.others).unwrap_or_default())
 }
 
+/// [`released_others`] for every account that has released anything to `viewer`, in one probe
+/// (the target directory lists every account at once, D9). An account missing from the map has
+/// released nothing to the viewer: its `others` is empty.
+pub fn released_others_by_source(
+    c: &Connection,
+    viewer: &str,
+) -> Result<std::collections::HashMap<String, BTreeSet<String>>> {
+    let mut st = c.prepare_cached(
+        "SELECT source_id FROM identity_release_viewer WHERE audience_id=?1 AND released IS NOT NULL AND source_id<>?1",
+    )?;
+    let sources: Vec<String> = st.query_map([viewer], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut out = std::collections::HashMap::new();
+    for source in sources {
+        let others = released_others(c, &source, viewer)?;
+        if !others.is_empty() {
+            out.insert(source, others);
+        }
+    }
+    Ok(out)
+}
+
 /// The relations part of the viewer's last released revision, or `None` when it has none yet (the
 /// viewer then reads the account's baseline). A damaged revision reads as an empty part (fail
 /// closed, never the baseline) and is restaged from trusted input by the worker.
