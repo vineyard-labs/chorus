@@ -1096,14 +1096,19 @@ const RULES: &[Rule] = &[
                 reason: "the sole caller of `exclusion_on_chain` (the exact 4b/4c fan-out shortcut)",
             },
             FnAllow {
-                file: "crates/chorus-server/src/profiles.rs",
-                func: "listed_relationships",
-                reason: "the profile card's v1 listing (display), isolated until R2f2b",
+                file: "crates/chorus-server/src/identity_release.rs",
+                func: "live_rows",
+                reason: "stage relation releases and take away what current audiences no longer allow (R2f2b)",
             },
             FnAllow {
-                file: "crates/chorus-server/src/profiles.rs",
+                file: "crates/chorus-server/src/identity_release.rs",
+                func: "has_relations",
+                reason: "the probe that keeps staging free for accounts without relations (R2f2b)",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/ingest.rs",
                 func: "stored_target",
-                reason: "a sparse write's stored v1 target, isolated until R2f2b",
+                reason: "a sparse write's stored v1 target",
             },
             FnAllow {
                 file: "crates/chorus-server/src/project.rs",
@@ -1116,9 +1121,9 @@ const RULES: &[Rule] = &[
                 reason: "validate sparse relationship writes against the stored row and type",
             },
             FnAllow {
-                file: "crates/chorus-server/src/api_journal.rs",
-                func: "profile",
-                reason: "list relationships for display on a member profile",
+                file: "crates/chorus-server/src/identity_release.rs",
+                func: "own_relations",
+                reason: "the owner's own live rows, for its own profile and Journal views only (R2f2b)",
             },
             FnAllow {
                 file: "crates/chorus-server/src/remap.rs",
@@ -1166,6 +1171,43 @@ const RULES: &[Rule] = &[
         ],
         allow: &[],
     },
+    Rule {
+        name: "R2f2b: raw relation rows only in access/identity, identity_release, ingest and project (zero profiles.rs exemption)",
+        patterns: &[
+            MatchKind::StringSqlPhrase(&["FROM", "relationship"]),
+            MatchKind::StringSqlPhrase(&["JOIN", "relationship"]),
+            MatchKind::StringSqlPhrase(&["FROM", "relationship_type"]),
+            MatchKind::StringSqlPhrase(&["JOIN", "relationship_type"]),
+            MatchKind::StringSqlPhrase(&["FROM", "relation_end"]),
+            MatchKind::StringSqlPhrase(&["JOIN", "relation_end"]),
+        ],
+        // IDENTITY_STEP2 §4 also permits exports.rs and data_locations.rs; neither reads these
+        // tables with SQL today, and an entry that matches nothing fails as stale.
+        allow: &[
+            AllowEntry { file: "crates/chorus-server/src/access/identity.rs", reason: "the identity loader" },
+            AllowEntry {
+                file: "crates/chorus-server/src/identity_release.rs",
+                reason: "the one external relation reader and its staging",
+            },
+            AllowEntry { file: "crates/chorus-server/src/ingest.rs", reason: "write validation" },
+            AllowEntry { file: "crates/chorus-server/src/project.rs", reason: "the projection" },
+        ],
+        fn_allow: &[],
+    },
+];
+
+/// The six external surfaces (IDENTITY_STEP2 §4, R2f2b): they read relations and `others` only
+/// through `identity_release::visible_relations` / `released_others`, never `one_shown`, a
+/// config's `relations` or the owner's own live rows.
+const EXTERNAL_SURFACES: &[&str] =
+    &["profiles.rs", "posts.rs", "spaces.rs", "blobs.rs", "notifier.rs", "space_fronts.rs"];
+const SURFACE_RULE: &str = "R2f2b: an external surface reads raw relations";
+const SURFACE_PATTERNS: &[MatchKind] = &[
+    MatchKind::CodeWord("one_shown"),
+    MatchKind::StringWord("one_shown"),
+    MatchKind::CodeWord("relations"),
+    MatchKind::CodeWord("one_shown_external"),
+    MatchKind::CodeWord("own_relations"),
 ];
 
 fn in_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
@@ -1471,6 +1513,20 @@ fn audit_files(files: &[(&str, &str)], check_stale: bool) -> Vec<String> {
         })
         .collect();
 
+    for src in &parsed {
+        let surface =
+            src.rel.strip_prefix("crates/chorus-server/src/").is_some_and(|file| EXTERNAL_SURFACES.contains(&file));
+        if !surface {
+            continue;
+        }
+        for pos in SURFACE_PATTERNS.iter().flat_map(|&kind| kind_hits(src, kind)).collect::<BTreeSet<_>>() {
+            violations.push(format!(
+                "[{SURFACE_RULE}] in `{}` (fn `{}`)",
+                src.rel,
+                enclosing_fn(&src.fns, pos).unwrap_or("<none>")
+            ));
+        }
+    }
     for rule in RULES {
         let allow_set: BTreeSet<&str> = rule.allow.iter().map(|e| e.file).collect();
         assert_eq!(allow_set.len(), rule.allow.len(), "duplicate allow entry in rule `{}`", rule.name);
@@ -1580,6 +1636,44 @@ fn loader_and_projector_cannot_hide_other_reads_in_allowed_functions() {
         let hits = audit_files(&[(path, code)], false);
         assert_eq!(hits.iter().filter(|hit| hit.contains(rule)).count(), 1, "{path}: {hits:?}");
     }
+}
+
+#[test]
+fn external_relation_bypasses() {
+    let strict = "R2f2b: raw relation rows only in";
+    for module in ["profiles", "posts", "spaces", "blobs", "notifier", "space_fronts"] {
+        let path = format!("crates/chorus-server/src/{module}.rs");
+        // the helpers R2a2 isolated in profiles.rs, under their old names, an aliased and
+        // whitespace-varied FROM, a JOIN and the relation_end table
+        for code in [
+            "fn listed_relationships() { query(\"SELECT r.id FrOm  \n relationship AS r\"); }",
+            "fn stored_target() { query(\"SELECT to_kind,to_id FROM relationship WHERE id=?1\"); }",
+            "fn read() { query(\"SELECT 1 FROM member m join\trelationship_type t ON t.id=m.id\"); }",
+            "fn read() { query(\"SELECT * FROM relation_end e\"); }",
+        ] {
+            let hits = audit_files(&[(&path, code)], false);
+            assert!(hits.iter().any(|h| h.contains(strict)), "{path}: {code}: {hits:?}");
+        }
+        for code in [
+            "fn read() { cfg.relations.iter(); }",
+            "fn read() { row.one_shown; }",
+            "fn read() { q(\"SELECT one_shown FROM x\"); }",
+            "fn read() { expand::one_shown_external(&r, s); }",
+            "fn read() { crate::identity_release::own_relations(c, o, m); }",
+        ] {
+            let hits = audit_files(&[(&path, code)], false);
+            assert!(hits.iter().any(|h| h.contains(SURFACE_RULE)), "{path}: {code}: {hits:?}");
+        }
+        // the one reader is the way in
+        let ok = "fn read() { crate::identity_release::visible_relations(c, v, o, m); identity_release::released_others(c, o, v); }";
+        assert!(audit_files(&[(&path, ok)], false).is_empty(), "{path}");
+    }
+    // A raw read moved to a module that is not on the list is caught too.
+    let hits = audit_files(
+        &[("crates/chorus-server/src/api_journal.rs", "fn profile() { q(\"SELECT id FROM relationship\"); }")],
+        false,
+    );
+    assert!(hits.iter().any(|h| h.contains(strict)), "{hits:?}");
 }
 
 #[test]

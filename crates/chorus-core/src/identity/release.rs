@@ -133,6 +133,11 @@ pub struct Observable {
     pub directory_visible: BTreeSet<String>,
     #[serde(default)]
     pub count_partition: Value,
+    /// The viewer's released relation listing and directory `others` (R2f2b), already filtered
+    /// to rows whose audience and every end reach this viewer. Null when the source has none, so
+    /// revisions without relations serialize (and validate) exactly as before.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub relations: Value,
 }
 
 /// Old, staged and current full observable revisions, mirroring [`Eligibility`]'s three states.
