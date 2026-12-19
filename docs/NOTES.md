@@ -5297,10 +5297,15 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   is seeded from what it holds. Accounts activated with no relation rows have no baseline row:
   every relation they add later is new. Accounts without relation rows see no change and pay one
   `EXISTS` probe per relevant op.
-- Known gap: a cross-account end (an `account` target) is judged only by its current card, so an
-  end another account closes and reopens can bring a baseline row back to non-followers; the
-  same holds for a same-account end that was archived and unarchived (it leaves the members map,
-  so its audience is not a gate).
+- An end that is another account's member (a `member` target there, or an `account` target's
+  self member) is judged by that account, so its audience is no gate here: the baseline row
+  records the end's audience at activation (`end`), is never seeded when the end is closed, and
+  is dropped for good when that member closes (archive, delete) or its audience changes in any
+  way, widening included (fail closed). A `member.*` op also restages every other account with a
+  relation ending at that member or its account (`relations_ending_at`), so the drop happens in
+  the op's transaction and followers get the end's return as a new fact at a reveal. A
+  same-account member end that is archived counts the same: the row leaves the baseline (round 3,
+  review finding 2; `a_baseline_relation_to_another_accounts_hidden_end_waits_to_return`).
 - Restrictions remove at once, including from the released revision itself (`trim_released`):
   otherwise a row hidden by a privatization would come back, unreleased, the moment it was made
   public again (the property test found this). A row that only ran out of time stays until the

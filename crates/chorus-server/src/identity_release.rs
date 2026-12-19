@@ -244,6 +244,12 @@ struct BaselineRow {
     /// narrowing takes the row away at once and widening back never returns it: that is a new
     /// fact, released only to viewers with a reveal path (§15.25).
     gates: Vec<Value>,
+    /// When the end is another account's member: its audience at activation. Its account judges
+    /// it, so it is no gate of this account; instead any change to it, or that member closing,
+    /// drops the row from the baseline for good (the baseline only ever loses rows, so the end
+    /// opening again never returns it: that is a new fact, released only with a reveal path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end: Option<Value>,
 }
 
 /// The account's baseline (§15.25: what external viewers saw before the journal began is not a
@@ -321,8 +327,14 @@ pub fn activate(c: &Connection, now: i64) -> Result<bool> {
         // its member's and its end's are judged per viewer, now by the gates
         let mut rows = Vec::new();
         for r in src.rows.iter().filter(|r| !r.deleted && r.type_live) {
+            // an end of another account that is closed now was not shown: never seeded
+            let end = match src.foreign_end(c, r)? {
+                Some(None) => continue,
+                Some(Some(audience)) => Some(audience),
+                None => None,
+            };
             if let (Some(rel), Some(gates)) = (src.released(r), src.gates(c, r)?) {
-                rows.push(BaselineRow { rel, gates });
+                rows.push(BaselineRow { rel, gates, end });
             }
         }
         write_baseline(c, &source, &rows)?;
@@ -336,8 +348,9 @@ pub fn activate(c: &Connection, now: i64) -> Result<bool> {
 }
 
 /// Keep the baseline to what current restrictions leave, at once: a row deleted, its type deleted,
-/// its member or same-account end gone, or its content edited leaves it (the old text is never
-/// shown again; the new one is a new fact); a changed audience is added to its gates.
+/// its member or same-account end gone, its content edited (the old text is never shown again; the
+/// new one is a new fact), or its other account's end closed or given another audience leaves it;
+/// a changed audience of this account is added to its gates.
 fn refresh_baseline(c: &Connection, source: &str, src: &Source) -> Result<()> {
     let old = baseline(c, source)?;
     if old.is_empty() {
@@ -347,6 +360,10 @@ fn refresh_baseline(c: &Connection, source: &str, src: &Source) -> Result<()> {
     for mut b in old.iter().cloned() {
         let Some(r) = src.rows.iter().find(|r| r.id == b.rel.id) else { continue };
         if r.deleted || !r.type_live || src.released(r).as_ref() != Some(&b.rel) {
+            continue;
+        }
+        // another account's end must still be open with the audience it had at activation
+        if src.foreign_end(c, r)? != b.end.clone().map(Some) {
             continue;
         }
         let Some(gates) = src.gates(c, r)? else { continue };
@@ -438,6 +455,17 @@ fn live_rows(c: &Connection, owner: &str, member: Option<&str>) -> Result<Vec<Li
     Ok(rows)
 }
 
+/// The other accounts with a relationship row ending at `member` of `account`, or at `account`
+/// itself: whose baselines and views a change to that member must be judged against again.
+fn relations_ending_at(c: &Connection, account: &str, member: &str) -> Result<Vec<String>> {
+    let mut st = c.prepare_cached(
+        "SELECT DISTINCT account_id FROM relationship WHERE account_id<>?1
+           AND ((to_kind='member' AND to_id=?2) OR (to_kind='account' AND to_id=?1))",
+    )?;
+    let sources = st.query_map(params![account, member], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(sources)
+}
+
 /// Whether `source` has any relationship row or relation journal row: the one probe that keeps
 /// staging free for accounts without relations.
 fn has_relations(c: &Connection, source: &str) -> Result<bool> {
@@ -504,6 +532,25 @@ impl Source {
             }
         }
         Ok(Some(gates))
+    }
+
+    /// `r`'s end when it is another account's member, as it is now: `Some(Some(audience))` while
+    /// that member is live and unarchived, `Some(None)` when it is gone or archived (a member end
+    /// of this account that is archived counts the same). `None` for an external end or a live
+    /// member of this account, which [`Source::gates`] judges.
+    fn foreign_end(&self, c: &Connection, r: &LiveRow) -> Result<Option<Option<Value>>> {
+        let Some(kind) = r.to_kind.as_deref().filter(|k| *k != "external") else { return Ok(None) };
+        let Some(end) = crate::profiles::target_member(c, kind, r.to_id.as_deref().unwrap_or_default())? else {
+            return Ok(Some(None));
+        };
+        if self.members.contains_key(&end) {
+            return Ok(None);
+        }
+        let audience = c
+            .prepare_cached("SELECT visibility FROM member WHERE id=?1 AND deleted_at IS NULL AND archived_at IS NULL")?
+            .query_row([&end], |r| Ok(crate::profiles::json_of(r.get(0)?)))
+            .optional()?;
+        Ok(Some(audience))
     }
 
     /// What `viewer` may be shown at `at` (live): rows whose audience, type, time bounds and every
@@ -636,7 +683,8 @@ fn touches_relations(kind: &str) -> bool {
 }
 
 /// After live ingest of `o` (never a rebuild or restore): stage the relation revision of every
-/// account it changes, in the same transaction.
+/// account it changes, in the same transaction. A member op also changes every other account
+/// with a relation ending at that member (or at its account): their baselines and views judge it.
 pub fn on_op(c: &Connection, o: &chorus_core::op::Op, now: i64) -> Result<()> {
     if !touches_relations(&o.kind) {
         return Ok(());
@@ -654,6 +702,11 @@ pub fn on_op(c: &Connection, o: &chorus_core::op::Op, now: i64) -> Result<()> {
             .optional()?
     {
         sources.extend([follower, target]);
+    }
+    if o.kind.starts_with("member.")
+        && let (Some(account), Some(member)) = (o.scope.strip_prefix("account:"), o.entity())
+    {
+        sources.extend(relations_ending_at(c, account, member)?);
     }
     for source in sources {
         stage_relations(c, &source, now)?;

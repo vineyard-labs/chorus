@@ -513,6 +513,48 @@ fn a_restricted_baseline_relation_goes_at_once_and_waits_to_return() {
     }
 }
 
+/// (d) A baseline relation whose end is another account's member: when that account hides the
+/// member (privatizes or archives it) and shows it again, the row does not come back from the
+/// baseline. Its return is a new fact: a non-follower never gets it, a follower only at a reveal.
+#[test]
+fn a_baseline_relation_to_another_accounts_hidden_end_waits_to_return() {
+    for how in ["privatize", "archive"] {
+        let mut f = fix();
+        let wren = f.w.account("person", "wren");
+        let zed = f.w.account("system", "zed");
+        let sol = f.w.member(&zed, "Sol");
+        f.w.visible(&zed, &sol, json!({"mode": "server"}), json!({}));
+        let rel = f.relate(&sol, "note-foreign", json!({"mode": "server"}), json!({}));
+        f.deploy();
+        assert_eq!(f.ids_to(&wren), vec![rel.clone()], "{how}: baseline for a non-follower");
+        assert_eq!(f.ids_to(&f.b), vec![rel.clone()], "{how}: baseline for a follower");
+        let scope = format!("account:{zed}");
+        match how {
+            "privatize" => f.w.visible(&zed, &sol, json!({"mode": "private"}), json!({})),
+            _ => f.w.archive(&zed, &sol),
+        }
+        assert!(f.ids_to(&wren).is_empty(), "{how}: hidden at once for a non-follower");
+        assert!(f.ids_to(&f.b).is_empty(), "{how}: hidden at once for a follower");
+        match how {
+            "privatize" => f.w.visible(&zed, &sol, json!({"mode": "server"}), json!({})),
+            _ => {
+                f.w.op(&zed, "member.unarchive", &scope, &sol, json!({}));
+            }
+        }
+        assert!(f.ids_to(&wren).is_empty(), "{how}: showing the end again returns nothing at once");
+        assert!(f.ids_to(&f.b).is_empty(), "{how}: not to a follower either");
+        let due = f.due().expect("the returned relation waits for a reveal");
+        f.release(due - 1);
+        assert!(f.ids_to(&f.b).is_empty(), "{how}: not before its due");
+        f.release(due);
+        assert_eq!(f.ids_to(&f.b), vec![rel.clone()], "{how}: back for a follower at its reveal");
+        f.release(LATER);
+        assert!(f.ids_to(&wren).is_empty(), "{how}: never back without a reveal path");
+        let text = profiles::profile(&f.w.c, &wren, &f.a, &f.kai).unwrap().unwrap_or_default().to_string();
+        assert!(!text.contains("note-foreign"), "{how}: {text}");
+    }
+}
+
 /// The owner sees its own rows live, private ones and hidden ends included, with no release.
 #[test]
 fn the_owner_reads_its_own_rows_live() {

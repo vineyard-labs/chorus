@@ -1106,6 +1106,11 @@ const RULES: &[Rule] = &[
                 reason: "the probe that keeps staging free for accounts without relations (R2f2b)",
             },
             FnAllow {
+                file: "crates/chorus-server/src/identity_release.rs",
+                func: "relations_ending_at",
+                reason: "the accounts a member op must restage: relations ending at that member (R2f2b)",
+            },
+            FnAllow {
                 file: "crates/chorus-server/src/ingest.rs",
                 func: "stored_target",
                 reason: "a sparse write's stored v1 target",
