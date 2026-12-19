@@ -77,9 +77,26 @@ impl Fix {
     fn release(&self, now: i64) -> usize {
         identity_release::tick(&self.w.c, now).unwrap().len()
     }
+    /// Deploy R2f2b over what is stored now: before it the release journal had not begun (no
+    /// relation staged or released, no activation), then the server starts and activates.
+    fn deploy(&mut self) -> bool {
+        self.w.c.execute("DELETE FROM identity_release_viewer", []).unwrap();
+        self.w.c.execute("DELETE FROM server_meta WHERE key=?1", [identity_release::BASELINE_KEY]).unwrap();
+        let at = self.w.at();
+        identity_release::activate(&self.w.c, at).unwrap()
+    }
+    /// The relation ids `viewer`'s profile view lists for Kai, sorted.
+    fn ids_to(&self, viewer: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self.shown_to(viewer).into_iter().map(|(id, _, _)| id).collect();
+        ids.sort();
+        ids
+    }
     /// What robin's profile view lists for Kai: (relation id, target id or label, note).
     fn shown(&self) -> Vec<(String, String, String)> {
-        let v = profiles::relationships(&self.w.c, &self.b, &self.a, &self.kai).unwrap();
+        self.shown_to(&self.b)
+    }
+    fn shown_to(&self, viewer: &str) -> Vec<(String, String, String)> {
+        let v = profiles::relationships(&self.w.c, viewer, &self.a, &self.kai).unwrap();
         v.as_array()
             .unwrap()
             .iter()
@@ -232,7 +249,10 @@ fn external_release_reader_matrix() {
         assert!(f.shown().is_empty(), "(4) {how}: a restriction removes at once");
         let released =
             identity_release::released_view(&f.w.c, &f.a, identity_release::Audience::Viewer(&f.b)).unwrap().unwrap();
-        assert!(released.actions.iter().all(|v| v.observable.relations.is_null()), "(4) {how}: revision emptied");
+        assert!(
+            released.actions.iter().all(|v| v.observable.relations.get("rows").is_none_or(|r| r == &json!([]))),
+            "(4) {how}: revision emptied"
+        );
         assert!(f.staged().is_none(), "(4) {how}: nothing left to release");
         if how == "privatize" {
             f.edit(&rel, json!({"visibility": {"mode": "server"}}));
@@ -285,6 +305,21 @@ fn external_release_reader_matrix() {
     let ids: Vec<String> = f.shown().into_iter().map(|(id, _, _)| id).collect();
     assert_eq!(ids, vec![keep], "(6) the kept row is released, the lost one is not");
     f.no_leak(&["note-lose"], "(6)");
+
+    // (7) A pre-activation baseline: what the profile showed before the journal began is shown at
+    // once after activation, with no release; a private or hidden-end baseline row reaches no
+    // surface, and a tick changes nothing.
+    let mut f = fix();
+    let (june, fox) = (f.june.clone(), f.fox.clone());
+    let public = f.relate(&june, "note-base-public", json!({"mode": "server"}), json!({}));
+    f.relate(&june, "note-base-private", json!({"mode": "private"}), json!({}));
+    f.relate(&fox, "note-base-fox", json!({"mode": "server"}), json!({}));
+    assert!(f.deploy());
+    assert_eq!(f.ids_to(&f.b), vec![public.clone()], "(7) kept at once");
+    f.no_leak(&["note-base-private", "note-base-fox", fox.as_str()], "(7)");
+    f.release(LATER);
+    assert_eq!(f.ids_to(&f.b), vec![public], "(7) a tick changes nothing");
+    f.no_leak(&["note-base-private", "note-base-fox", fox.as_str()], "(7) after a tick");
 }
 
 /// An account with no relation rows: nothing is staged, nothing is released, and every surface
@@ -299,6 +334,170 @@ fn accounts_without_relations_see_no_change() {
     assert_eq!(f.surfaces(), before);
     assert_eq!(f.directory(), BTreeSet::from([f.kai.clone(), f.june.clone()]));
     assert!(f.shown().is_empty());
+}
+
+fn sorted(mut ids: Vec<String>) -> Vec<String> {
+    ids.sort();
+    ids
+}
+
+/// (a) Deploying takes no relation away (§15.25: only new facts wait): right after activation a
+/// non-follower and a follower see exactly what the pre-R2f2b profile rule showed them, and a
+/// restart, a backup check or a worker tick changes none of it.
+#[test]
+fn deploy_takes_no_relation_away() {
+    let mut f = fix();
+    let wren = f.w.account("person", "wren");
+    let june = f.june.clone();
+    let public = f.relate(&june, "note-public", json!({"mode": "server"}), json!({}));
+    let followers = f.relate(&june, "note-followers", json!({"mode": "followers"}), json!({}));
+    f.relate(&june, "note-private", json!({"mode": "private"}), json!({}));
+    f.relate(&f.fox.clone(), "note-fox", json!({"mode": "server"}), json!({}));
+    assert!(f.deploy(), "activation seeds the baseline");
+    let check = |f: &Fix, step: &str| {
+        assert_eq!(f.ids_to(&wren), vec![public.clone()], "{step}: a non-follower keeps the public relation");
+        assert_eq!(f.ids_to(&f.b), sorted(vec![public.clone(), followers.clone()]), "{step}: a follower keeps both");
+        assert_eq!(f.directory(), BTreeSet::from([f.kai.clone(), f.june.clone()]), "{step}");
+        f.no_leak(&["note-private", "note-fox", f.fox.as_str()], step);
+    };
+    check(&f, "after activation");
+    let at = f.w.at();
+    assert!(!identity_release::activate(&f.w.c, at).unwrap(), "a restart does not seed again");
+    check(&f, "after a restart");
+    assert_eq!(identity_release::verify(&f.w.c).unwrap(), 0, "the baseline passes the backup check");
+    f.release(LATER);
+    check(&f, "after a tick");
+    let own = profiles::relationships(&f.w.c, &f.a, &f.a, &f.kai).unwrap();
+    assert_eq!(own.as_array().unwrap().len(), 4, "the owner still reads its rows live");
+}
+
+/// The server's start seeds the baseline (deploying over a database from before R2f2b), and only
+/// once: a restart after relations were added changes nothing, so they stay new facts.
+#[test]
+fn server_start_activates_the_baseline_once() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("release-baseline-{}-{nonce:x}", std::process::id()));
+    let mut cfg = chorus_server::config::Config::default();
+    cfg.server.data_dir = dir.clone();
+    let start = || {
+        let lock = chorus_server::server_lock::ServerLock::hold(&cfg).unwrap();
+        let c = chorus_server::open_for_server(&cfg, &lock).unwrap();
+        drop(lock);
+        c
+    };
+    let baselines = |c: &rusqlite::Connection| -> i64 {
+        c.query_row("SELECT count(*) FROM identity_release_viewer WHERE audience_id='*baseline'", [], |r| r.get(0))
+            .unwrap()
+    };
+    let relate = |c: &rusqlite::Connection, id: &str| {
+        c.execute(
+            "INSERT INTO relationship(id,account_id,from_member_id,to_kind,to_id,type_id,note,visibility,created_at)
+             VALUES (?1,'acct','m1','member','m2','t','n','{\"mode\":\"server\"}',0)",
+            [id],
+        )
+        .unwrap();
+    };
+    {
+        let c = start();
+        // a database from before R2f2b: relations, and no activation yet
+        c.execute("DELETE FROM server_meta WHERE key=?1", [identity_release::BASELINE_KEY]).unwrap();
+        c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('acct','system','acct',0)", []).unwrap();
+        for m in ["m1", "m2"] {
+            c.execute(
+                "INSERT INTO member(id,account_id,name,visibility,created_at) VALUES (?1,'acct',?1,'{\"mode\":\"server\"}',0)",
+                [m],
+            )
+            .unwrap();
+        }
+        c.execute("INSERT INTO relationship_type(id,account_id,name) VALUES ('t','acct','partner')", []).unwrap();
+        relate(&c, "r1");
+    }
+    let c = start();
+    assert!(chorus_server::db::meta(&c, identity_release::BASELINE_KEY).unwrap().is_some(), "activated at start");
+    assert_eq!(baselines(&c), 1, "the existing relation is in the baseline");
+    let seeded: String = c
+        .query_row("SELECT released FROM identity_release_viewer WHERE audience_id='*baseline'", [], |r| r.get(0))
+        .unwrap();
+    relate(&c, "r2");
+    drop(c);
+    let c = start();
+    let after: String = c
+        .query_row("SELECT released FROM identity_release_viewer WHERE audience_id='*baseline'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(after, seeded, "a restart seeds nothing new");
+    assert!(!after.contains("\"r2\""));
+    drop(c);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// (b) A relation added after activation is a new fact: a follower sees it only at its reveal, a
+/// viewer with no reveal path never does; the baseline stays as it was for both.
+#[test]
+fn a_relation_added_after_deploy_waits_for_a_reveal() {
+    let mut f = fix();
+    let wren = f.w.account("person", "wren");
+    let june = f.june.clone();
+    let base = f.relate(&june, "note-base", json!({"mode": "server"}), json!({}));
+    f.deploy();
+    let new = f.relate(&june, "note-new", json!({"mode": "server"}), json!({}));
+    assert_eq!(f.ids_to(&wren), vec![base.clone()]);
+    assert_eq!(f.ids_to(&f.b), vec![base.clone()], "not before its reveal");
+    let due = f.due().expect("the new relation waits for a reveal");
+    f.release(due - 1);
+    assert_eq!(f.ids_to(&f.b), vec![base.clone()], "not before its due");
+    f.release(due);
+    assert_eq!(f.ids_to(&f.b), sorted(vec![base.clone(), new.clone()]), "at its reveal");
+    f.release(LATER);
+    assert_eq!(f.ids_to(&wren), vec![base], "never to a viewer without a reveal path");
+    let text = profiles::profile(&f.w.c, &wren, &f.a, &f.kai).unwrap().unwrap_or_default().to_string();
+    assert!(!text.contains("note-new"), "{text}");
+}
+
+/// (c) A restriction on a baseline relation removes it at once for everyone; giving it back is a
+/// new fact. The same for an edited note (the old text is withdrawn, the new one waits) and for a
+/// narrowed member audience (a gate: widening it back returns nothing to a non-follower).
+#[test]
+fn a_restricted_baseline_relation_goes_at_once_and_waits_to_return() {
+    for how in ["privatize", "note", "member"] {
+        let mut f = fix();
+        let wren = f.w.account("person", "wren");
+        let june = f.june.clone();
+        let rel = f.relate(&june, "note-base", json!({"mode": "server"}), json!({}));
+        f.deploy();
+        assert_eq!(f.ids_to(&wren), vec![rel.clone()], "{how}: baseline");
+        let (a, kai) = (f.a.clone(), f.kai.clone());
+        match how {
+            "privatize" => f.edit(&rel, json!({"visibility": {"mode": "private"}})),
+            "note" => f.edit(&rel, json!({"note": "note-edited"})),
+            _ => f.w.visible(&a, &kai, json!({"mode": "followers"}), json!({})),
+        }
+        assert!(f.ids_to(&wren).is_empty(), "{how}: gone at once for a non-follower");
+        if how != "member" {
+            assert!(f.ids_to(&f.b).is_empty(), "{how}: gone at once for a follower");
+        }
+        match how {
+            "privatize" => f.edit(&rel, json!({"visibility": {"mode": "server"}})),
+            "member" => f.w.visible(&a, &kai, json!({"mode": "server"}), json!({})),
+            _ => {}
+        }
+        assert!(f.ids_to(&wren).is_empty(), "{how}: giving it back adds nothing at once");
+        if how != "member" {
+            assert!(f.ids_to(&f.b).is_empty(), "{how}: not to a follower either");
+            let due = f.due().expect("the returned relation waits for a reveal");
+            f.release(due - 1);
+            assert!(f.ids_to(&f.b).is_empty(), "{how}: not before its due");
+            f.release(due);
+            assert_eq!(f.ids_to(&f.b), vec![rel.clone()], "{how}: back at its reveal");
+        }
+        f.release(LATER);
+        assert!(f.ids_to(&wren).is_empty(), "{how}: never back without a reveal path");
+        let text = profiles::profile(&f.w.c, &wren, &f.a, &f.kai).unwrap().unwrap_or_default().to_string();
+        assert!(!text.contains("note-base") && !text.contains("note-edited"), "{how}: {text}");
+        if how == "note" {
+            assert_eq!(f.shown()[0].2, "note-edited", "the follower has the new note at its reveal");
+        }
+    }
 }
 
 /// The owner sees its own rows live, private ones and hidden ends included, with no release.
@@ -359,20 +558,45 @@ impl Rng {
     }
 }
 
-/// Over random timelines of edits and worker ticks: what robin is shown only ever grows at a tick
-/// that released something; an edit can only take away (a restriction), and a tick that released
-/// nothing changes nothing.
+/// Over random timelines of edits and worker ticks, starting from a random pre-activation
+/// baseline: right after activation robin and wren see every baseline row the old rule showed
+/// them; what robin is shown only ever grows at a tick that released something; an edit can only
+/// take away (a restriction), and a tick that released nothing changes nothing. Wren, who has no
+/// reveal path, only ever loses rows and never sees one created after activation.
 #[test]
 fn follower_surfaces_only_change_at_reveal_times() {
     for seed in 1..=12u64 {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
         let mut f = fix();
+        let wren = f.w.account("person", "wren");
         let mut rels: Vec<String> = Vec::new();
+        let mut legacy = Vec::new();
+        for i in 0..rng.below(4) {
+            let hidden_end = rng.below(4) == 0;
+            let to = if hidden_end { f.fox.clone() } else { f.june.clone() };
+            let public = rng.below(3) != 0;
+            let vis = if public { json!({"mode": "server"}) } else { json!({"mode": "private"}) };
+            let rel = f.relate(&to, &format!("b{i}"), vis, json!({}));
+            if public && !hidden_end {
+                legacy.push(rel.clone());
+            }
+            rels.push(rel);
+        }
+        f.deploy();
+        let legacy = sorted(legacy);
+        assert_eq!(f.ids_to(&f.b), legacy, "seed {seed}: the follower keeps the baseline");
+        assert_eq!(f.ids_to(&wren), legacy, "seed {seed}: the non-follower keeps the baseline");
         let mut seen = f.shown();
         let mut dir = f.directory();
+        let mut wren_seen = f.ids_to(&wren);
         let mut clock = common::identity::NOW;
         for step in 0..40 {
             let ctx = format!("seed {seed} step {step}");
+            let wren_now = f.ids_to(&wren);
+            for id in &wren_now {
+                assert!(wren_seen.contains(id), "{ctx}: wren was shown {id}, not in the baseline left");
+            }
+            wren_seen = wren_now;
             match rng.below(7) {
                 0 | 1 => {
                     let to = if rng.below(4) == 0 { f.fox.clone() } else { f.june.clone() };

@@ -44,11 +44,11 @@ pub struct RelationView {
 }
 
 impl RelationView {
-    /// Null when empty, so an account without relations stages and validates exactly as before.
+    /// Never null, even when empty: a relations part present in a viewer's released revision
+    /// replaces the account's baseline for that viewer, so a revision trimmed to nothing must stay
+    /// distinguishable from one that never had a relations part. An account without relations
+    /// never stages one (its view and its baseline are both empty), so it validates as before.
     fn value(&self) -> Value {
-        if self.rows.is_empty() && self.others.is_empty() && self.others_from.is_empty() {
-            return Value::Null;
-        }
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
     /// A malformed part reads as empty: fail closed.
@@ -146,12 +146,15 @@ pub fn visible_relations(c: &Connection, viewer: &str, owner: &str, member: &str
         rows.sort_by(|a, b| (&a.type_name, &a.id).cmp(&(&b.type_name, &b.id)));
         rows
     } else {
-        let mut rows = released_part(c, owner, viewer)?.rows;
+        let v = crate::profiles::Viewer::of(c, viewer, owner)?;
+        let mut rows = match released_part(c, owner, viewer)? {
+            Some(part) => part.rows,
+            None => baseline_rows(c, owner, &v)?,
+        };
         rows.retain(|r| r.from_member_id == member);
         if rows.is_empty() || crate::profiles::visible_card(c, viewer, member)?.is_none() {
             return Ok(Vec::new());
         }
-        let v = crate::profiles::Viewer::of(c, viewer, owner)?;
         let live = live_rows(c, owner, Some(member))?;
         rows.retain(|r| live.iter().any(|l| l.id == r.id && !l.deleted && l.type_live && v.allows(&l.visibility)));
         rows
@@ -179,23 +182,164 @@ pub fn released_others(c: &Connection, owner: &str, viewer: &str) -> Result<BTre
     if viewer == owner {
         return Ok(BTreeSet::new());
     }
-    Ok(released_part(c, owner, viewer)?.others)
+    // the baseline has no `others`: before R2f2b the directory hid no member for a relation
+    Ok(released_part(c, owner, viewer)?.map(|p| p.others).unwrap_or_default())
 }
 
-/// The relations part of the viewer's last released revision. A damaged revision reads as empty
-/// (fail closed) and is restaged from trusted input by the worker.
-fn released_part(c: &Connection, source: &str, viewer: &str) -> Result<RelationView> {
+/// The relations part of the viewer's last released revision, or `None` when it has none yet (the
+/// viewer then reads the account's baseline). A damaged revision reads as an empty part (fail
+/// closed, never the baseline) and is restaged from trusted input by the worker.
+fn released_part(c: &Connection, source: &str, viewer: &str) -> Result<Option<RelationView>> {
     let released = match released_view(c, source, Audience::Viewer(viewer)) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, "unreadable released identity revision");
-            None
+            return Ok(Some(RelationView::default()));
         }
     };
     Ok(released
         .and_then(|r| r.actions.into_iter().rev().find(|v| !v.observable.relations.is_null()))
-        .map(|v| RelationView::of(&v.observable.relations))
+        .map(|v| RelationView::of(&v.observable.relations)))
+}
+
+// ─── the deploy baseline ────────────────────────────────────────────────────────────────────
+
+/// The `audience_id` of an account's baseline row in `identity_release_viewer`: never an account
+/// id, so no viewer reads, stages or is released through it.
+const BASELINE: &str = "*baseline";
+
+/// The `server_meta` key written, in the same transaction, when [`activate`] seeded every
+/// account's baseline: from then on an account without a baseline row has an empty one.
+pub const BASELINE_KEY: &str = "identity_relations_baseline_at";
+
+/// One relation as every external viewer could see it when the release journal began (the
+/// pre-R2f2b profile rule), with the audiences that must all still reach a viewer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct BaselineRow {
+    #[serde(flatten)]
+    rel: ReleasedRelation,
+    /// The row's, its member's and its same-account end's audiences at activation, plus every
+    /// different audience any of them has had since. A viewer must be in all of them, so a
+    /// narrowing takes the row away at once and widening back never returns it: that is a new
+    /// fact, released only to viewers with a reveal path (§15.25).
+    gates: Vec<Value>,
+}
+
+/// The account's baseline (§15.25: what external viewers saw before the journal began is not a
+/// new fact). Empty when absent or damaged (fail closed).
+fn baseline(c: &Connection, source: &str) -> Result<Vec<BaselineRow>> {
+    let released = match released_view(c, source, Audience::Viewer(BASELINE)) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "unreadable identity relation baseline");
+            None
+        }
+    };
+    Ok(released
+        .and_then(|r| r.actions.into_iter().next())
+        .and_then(|v| serde_json::from_value(v.observable.relations).ok())
         .unwrap_or_default())
+}
+
+/// The baseline rows whose every gate reaches `v`: what a viewer with no released relations part
+/// is shown, before the current restrictions every read applies.
+fn baseline_rows(c: &Connection, source: &str, v: &crate::profiles::Viewer) -> Result<Vec<ReleasedRelation>> {
+    Ok(baseline(c, source)?.into_iter().filter(|b| b.gates.iter().all(|g| v.allows(g))).map(|b| b.rel).collect())
+}
+
+fn write_baseline(c: &Connection, source: &str, rows: &[BaselineRow]) -> Result<()> {
+    let a = Audience::Viewer(BASELINE);
+    if rows.is_empty() {
+        c.execute(
+            "DELETE FROM identity_release_viewer WHERE source_id=?1 AND audience_id=?2",
+            params![source, BASELINE],
+        )?;
+        return Ok(());
+    }
+    let actions = vec![View {
+        front: None,
+        eligible: rows.iter().map(|b| b.rel.id.clone()).collect(),
+        observable: Observable { relations: serde_json::to_value(rows)?, ..Observable::default() },
+    }];
+    let released = Released { validator: validator(source, a, &actions)?, actions };
+    c.execute(
+        "INSERT INTO identity_release_viewer(source_id,audience_id,released) VALUES(?1,?2,?3)
+         ON CONFLICT(source_id,audience_id) DO UPDATE SET released=excluded.released",
+        params![source, BASELINE, serde_json::to_string(&released)?],
+    )?;
+    Ok(())
+}
+
+/// Seed every account's baseline from the relations external viewers could see under the
+/// pre-R2f2b rules, once per database, atomically with [`BASELINE_KEY`]; then stage each seeded
+/// account against it. Run at startup before anything is served, so deploying R2f2b takes no
+/// relation away from anyone; a restart or a restore of a database already activated changes
+/// nothing, and a restore of an older one is seeded from what it holds. True when it seeded.
+pub fn activate(c: &Connection, now: i64) -> Result<bool> {
+    if c.is_autocommit() {
+        let tx = c.unchecked_transaction()?;
+        let seeded = activate(&tx, now)?;
+        tx.commit()?;
+        return Ok(seeded);
+    }
+    if crate::db::meta(c, BASELINE_KEY)?.is_some() {
+        return Ok(false);
+    }
+    let all: Vec<String> = c
+        .prepare("SELECT id FROM account ORDER BY id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut accounts = Vec::new();
+    for source in all {
+        // the relation rows through the one staging reader (no second relation query, D-443)
+        let src = Source::load(c, &source)?;
+        if src.rows.is_empty() {
+            continue;
+        }
+        // the pre-R2f2b profile rule: a live `from_member_id` row of a live type; its audience,
+        // its member's and its end's are judged per viewer, now by the gates
+        let mut rows = Vec::new();
+        for r in src.rows.iter().filter(|r| !r.deleted && r.type_live) {
+            if let (Some(rel), Some(gates)) = (src.released(r), src.gates(c, r)?) {
+                rows.push(BaselineRow { rel, gates });
+            }
+        }
+        write_baseline(c, &source, &rows)?;
+        accounts.push(source);
+    }
+    crate::db::set_meta(c, BASELINE_KEY, &now.to_string())?;
+    for source in &accounts {
+        stage_relations(c, source, now)?;
+    }
+    Ok(true)
+}
+
+/// Keep the baseline to what current restrictions leave, at once: a row deleted, its type deleted,
+/// its member or same-account end gone, or its content edited leaves it (the old text is never
+/// shown again; the new one is a new fact); a changed audience is added to its gates.
+fn refresh_baseline(c: &Connection, source: &str, src: &Source) -> Result<()> {
+    let old = baseline(c, source)?;
+    if old.is_empty() {
+        return Ok(());
+    }
+    let mut rows = Vec::new();
+    for mut b in old.iter().cloned() {
+        let Some(r) = src.rows.iter().find(|r| r.id == b.rel.id) else { continue };
+        if r.deleted || !r.type_live || src.released(r).as_ref() != Some(&b.rel) {
+            continue;
+        }
+        let Some(gates) = src.gates(c, r)? else { continue };
+        for g in gates {
+            if !b.gates.contains(&g) {
+                b.gates.push(g);
+            }
+        }
+        rows.push(b);
+    }
+    if rows != old {
+        write_baseline(c, source, &rows)?;
+    }
+    Ok(())
 }
 
 /// The relations part of the waiting candidate, and whether access parked it.
@@ -308,6 +452,37 @@ impl Source {
             None
         };
         Ok(Source { rows, members, cfg })
+    }
+
+    /// A v1 row as a relation list shows it, with nothing about who may see it.
+    fn released(&self, r: &LiveRow) -> Option<ReleasedRelation> {
+        Some(ReleasedRelation {
+            id: r.id.clone(),
+            from_member_id: r.from.clone()?,
+            to_kind: r.to_kind.clone()?,
+            to_id: r.to_id.clone(),
+            to_label: r.to_label.clone(),
+            note: r.note.clone(),
+            type_name: r.type_name.clone(),
+        })
+    }
+
+    /// The audiences that must all reach a viewer for `r` to be shown, as they are now: the row's,
+    /// its member's and its end's when the end is a live member of this account. `None` when the
+    /// member or a member end is gone. Another account's end is judged by its current card.
+    fn gates(&self, c: &Connection, r: &LiveRow) -> Result<Option<Vec<Value>>> {
+        let (Some(from), Some(kind)) = (r.from.as_deref(), r.to_kind.as_deref()) else { return Ok(None) };
+        let Some(from_vis) = self.members.get(from) else { return Ok(None) };
+        let mut gates = vec![r.visibility.clone(), from_vis.clone()];
+        if kind != "external" {
+            let Some(end) = crate::profiles::target_member(c, kind, r.to_id.as_deref().unwrap_or_default())? else {
+                return Ok(None);
+            };
+            if let Some(vis) = self.members.get(&end) {
+                gates.push(vis.clone());
+            }
+        }
+        Ok(Some(gates))
     }
 
     /// What `viewer` may be shown at `at` (live): rows whose audience, type, time bounds and every
@@ -480,6 +655,9 @@ pub fn stage_relations(c: &Connection, source: &str, now: i64) -> Result<()> {
         return Ok(tx.commit()?);
     }
     let src = Source::load(c, source)?;
+    // the baseline first: a viewer who has had no release reads it, as every staging pass below
+    // takes it for that viewer's old view
+    refresh_baseline(c, source, &src)?;
     let mut staged_for = BTreeSet::new();
     for (viewer, path) in crate::notifier::reveal_paths(c, source)? {
         if !path.permitted {
@@ -488,14 +666,22 @@ pub fn stage_relations(c: &Connection, source: &str, now: i64) -> Result<()> {
         staged_for.insert(viewer.clone());
         let a = Audience::Viewer(&viewer);
         let v = crate::profiles::Viewer::of(c, &viewer, source)?;
-        let mut old = released_part(c, source, &viewer)?;
         // A removal of access cancels at once (§10.2): what was released and is no longer allowed
         // leaves the released revision now, so giving it back is a new fact with its own release.
         let allowed = src.allowed(c, &viewer, &v)?;
-        if old.rows.iter().any(|r| !allowed.contains(&r.id)) {
-            trim_released(c, source, a, &allowed)?;
-            old = released_part(c, source, &viewer)?;
-        }
+        let old = match released_part(c, source, &viewer)? {
+            Some(old) if old.rows.iter().any(|r| !allowed.contains(&r.id)) => {
+                trim_released(c, source, a, &allowed)?;
+                released_part(c, source, &viewer)?.unwrap_or_default()
+            }
+            Some(old) => old,
+            // no release yet: the baseline as this viewer reads it
+            None => {
+                let mut rows = baseline_rows(c, source, &v)?;
+                rows.retain(|r| allowed.contains(&r.id));
+                RelationView { rows, ..RelationView::default() }
+            }
+        };
         let (pending, parked) = staged_part(c, source, a)?;
         let mut waiting = pending.clone().unwrap_or_else(|| old.clone());
         let now_view = src.snapshot(c, &viewer, &v, now)?;
@@ -567,11 +753,11 @@ pub fn stage_relations(c: &Connection, source: &str, now: i64) -> Result<()> {
     // nothing new: restrictions still take away, and anything waiting is dropped.
     let mut st = c.prepare_cached("SELECT audience_id FROM identity_release_viewer WHERE source_id=?1")?;
     let journal: Vec<String> = st.query_map([source], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    for viewer in journal.iter().filter(|v| !staged_for.contains(*v)) {
+    for viewer in journal.iter().filter(|v| *v != BASELINE && !staged_for.contains(*v)) {
         let a = Audience::Viewer(viewer);
         let v = crate::profiles::Viewer::of(c, viewer, source)?;
         let allowed = src.allowed(c, viewer, &v)?;
-        let lost = released_part(c, source, viewer)?.rows.iter().any(|r| !allowed.contains(&r.id));
+        let lost = released_part(c, source, viewer)?.is_some_and(|p| p.rows.iter().any(|r| !allowed.contains(&r.id)));
         if lost {
             trim_released(c, source, a, &allowed)?;
         }
