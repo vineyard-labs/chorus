@@ -79,7 +79,13 @@ export function homeHandoverVisible(p: Projection, accountId: string, channel: C
   return !!channel && chatShown(p, accountId, viewingAs)(channel);
 }
 
-/** The action-time gate for `handover.ack` from Home: checks visibility and speaker permission
+/** Refusal message when `queueHandoverAckNow` rejects the reader (matches Android `ChatSpeaker.refusedLine`). */
+export function handoverAckRefusedLine(name: string | undefined): string {
+  const who = name?.trim() || 'This member';
+  return `${who} can't speak in this chat now. Choose who is speaking.`;
+}
+
+/** The action-time gate for `handover.ack` (Home and Chat): checks visibility and speaker permission
  *  through `chatShown` and `canSpeakInChat` before writing. */
 export function queueHandoverAckNow(
   create: OpCreate,

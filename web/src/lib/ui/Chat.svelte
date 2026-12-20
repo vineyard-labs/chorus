@@ -42,7 +42,7 @@
   import ForwardSheet, { type Target } from './ForwardSheet.svelte';
   import { snapshotsFor, warning as forwardCard, withSaveToNotes } from '../chat-forward';
   import { defaultLevel, FROM_CHATS, isPersonHome, noteMatches, SPECIAL_LOOK, specialChannels, specialSubtitle } from '../special';
-  import { ackLines, ackPayload, bodyIntervals, handoverMessages, handoverView, sendDef, tickPayload } from '../handover';
+  import { ackLines, bodyIntervals, handoverMessages, handoverView, queueHandoverAckNow, sendDef, tickPayload } from '../handover';
   import HandoverBar from './HandoverBar.svelte';
   import HandoverList from './HandoverList.svelte';
   import NoteChips from './NoteChips.svelte';
@@ -289,7 +289,9 @@
   const hoReady = $derived(hoItems.some((t) => t.trim()));
   function ackNewest() {
     const id = hoView?.unread.at(-1);
-    if (id && speaker) sync.create('handover.ack', scope, id, ackPayload(id, speaker));
+    if (!id) return;
+    queueHandoverAckNow((kind, opScope, entity, payload) => sync.create(kind, opScope, entity, payload),
+      projection, sync.accountId, current, id, speaker ?? undefined, { viewingAs });
   }
   function tickItem(id: string, item: string, done: boolean) {
     if (speaker) sync.create('checklist.set', scope, id, tickPayload(id, item, done, speaker));

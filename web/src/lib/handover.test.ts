@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadCore } from './core';
-import { ackLines, ackPayload, firstLine, handoverMessages, handoverView, homeCard, homeHandoverVisible, queueHandoverAckNow, sendDef, tickPayload, waiting, type FrontInterval } from './handover';
+import { ackLines, ackPayload, firstLine, handoverAckRefusedLine, handoverMessages, handoverView, homeCard, homeHandoverVisible, queueHandoverAckNow, sendDef, tickPayload, waiting, type FrontInterval } from './handover';
 import { channels, messages } from './data';
 import { chatShown } from './chat-visible';
 import { build, ID, ME, send, systemSpecs, T0, u } from './testing/d132-ops';
@@ -121,5 +121,25 @@ describe('handover from ops through the real projection and core', () => {
     expect(homeHandoverVisible(shown, ME, shownChannel)).toBe(true);
     expect(queueHandoverAckNow(create, shown, ME, shownChannel, H2, kai)).toBe(true);
     expect(create).toHaveBeenCalledWith('handover.ack', home, H2, ackPayload(H2, kai));
+  });
+
+  it('refuses ack with Android wording when nobody fronts and the default reader is excluded', () => {
+    const excluded = build([
+      ...systemSpecs(),
+      send(ID.handover, H2, 'Feed the cat', [ID.fox], { handover: { deliver: 'now' } }, T0 + 1000),
+      {
+        kind: 'pref.set', scope: `account:${ME}`, entity: null, at: T0 + 2000,
+        payload: { device: '', key: `chat_exclude:${ID.handover}`, value: [ID.amy] },
+      },
+    ]);
+    const hoChannel = channels(excluded).find((c) => c.id === ID.handover)!;
+    // Nobody is fronting, so the card remains visible, but the excluded default reader cannot ack.
+    expect(chatShown(excluded, ME)(hoChannel)).toBe(true);
+    expect(homeHandoverVisible(excluded, ME, hoChannel)).toBe(true);
+    const create = vi.fn();
+    expect(queueHandoverAckNow(create, excluded, ME, hoChannel, H2, ID.amy)).toBe(false);
+    expect(create).not.toHaveBeenCalled();
+    expect(handoverAckRefusedLine('Amarynthe')).toBe("Amarynthe can't speak in this chat now. Choose who is speaking.");
+    expect(handoverAckRefusedLine(undefined)).toBe("This member can't speak in this chat now. Choose who is speaking.");
   });
 });

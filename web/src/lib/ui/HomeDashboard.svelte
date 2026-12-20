@@ -40,7 +40,7 @@
   import { core } from '../core';
   import { openComposer } from '../journal-compose.svelte';
   import { specialChannels } from '../special';
-  import { bodyIntervals, handoverMessages, handoverView, homeCard, homeHandoverVisible, queueHandoverAckNow } from '../handover';
+  import { bodyIntervals, handoverAckRefusedLine, handoverMessages, handoverView, homeCard, homeHandoverVisible, queueHandoverAckNow } from '../handover';
 
   let { projection, dark, onswitch }: { projection: Projection; dark: boolean; onswitch: (front?: string, addTo?: string) => void } = $props();
   const accountId = $derived(sync.accountId);
@@ -157,8 +157,9 @@
     return homeCard(view, list, (id) => who.get(whoKey('member', id))?.name ?? '', lineage);
   });
   function readHandover(id: string) {
-    queueHandoverAckNow((kind, scope, entity, payload) => sync.create(kind, scope, entity, payload),
+    const ok = queueHandoverAckNow((kind, scope, entity, payload) => sync.create(kind, scope, entity, payload),
       projection, accountId, hoChannel, id, reader);
+    error = ok ? '' : handoverAckRefusedLine(reader ? who.get(whoKey('member', reader))?.name : undefined);
   }
 
   // ---- friends right now and new from friends
