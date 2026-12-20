@@ -100,6 +100,26 @@ export interface IdentityQuery {
   speakers?: string[] | null;
   listed?: string[] | null;
 }
+/** R2p: what a change to one relationship row does (core `preview::ImpactPreview`), in core's own
+ *  sentences. `incomplete_warning` is shown as it comes whenever it is set (D-545). */
+export interface ImpactPreview {
+  blocking_rows: string[];
+  impossible_conditions: string[];
+  incomplete: string[];
+  incomplete_warning: string | null;
+  title: string;
+  banner: string[];
+  sentences: string[];
+  footer: string;
+  gains: string[];
+  losses: string[];
+  conditional: string[];
+  display: string[];
+  no_access_change: string | null;
+  uncertain_warning: string | null;
+}
+/** `names` (id to name) and `terminology` (word to the account's own) go into the sentences. */
+export interface PreviewMoment extends IdentityMoment { names: Record<string, string>; terminology: Record<string, string> }
 /** R2r moment: `presence` is a folded `front_system::System`, not a `front_projection::Current`. */
 export interface IdentityMoment {
   at?: number;
@@ -188,6 +208,9 @@ export const core = {
   } => JSON.parse(wasm.maybeRenewTimeRules(JSON.stringify(input))),
   identityResolve: (cfg: IdentityCfg, moment: IdentityMoment): IdentityResolution =>
     JSON.parse(wasm.identityResolve(JSON.stringify(cfg), JSON.stringify(moment))),
+  /** R2p: `change` is the whole proposed row, never a patch. Only `lib/identity-device.ts` asks (D-443). */
+  identityPreviewRelation: (cfg: IdentityCfg, moment: PreviewMoment, change: Json): ImpactPreview =>
+    JSON.parse(wasm.identityPreviewRelation(JSON.stringify(cfg), JSON.stringify(moment), JSON.stringify(change))),
   /** R2r: all four D-540 starter templates, keyed `contains`, `dual`, `equivalent`, `overseer`;
    *  each value is the existing `dualTemplate` shape `{id, patches: [v1, v2]}`. */
   relationTemplates: (accountId: string): RelationTemplates => JSON.parse(wasm.relationTemplates(accountId)),

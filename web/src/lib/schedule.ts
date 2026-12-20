@@ -36,7 +36,9 @@ function transitions(tz: string, start: number, end: number) {
   return result;
 }
 
-export function maybeRenewTimeRules(client: Writer, p: Projection, now: number): number {
+/** `asked`: somebody is saving a time condition and no schedule is stored, so a failed background
+ *  try earlier today doesn't put it off. */
+export function maybeRenewTimeRules(client: Writer, p: Projection, now: number, asked = false): number {
   if (!client.accountCaughtUp || !client.mayWriteCapability('ident4')) return DAY;
   const fields = p.rows.system?.[client.accountId]?.fields;
   const input = { now, timezone: fields?.timezone, time_rules: fields?.time_rules };
@@ -53,7 +55,7 @@ export function maybeRenewTimeRules(client: Writer, p: Projection, now: number):
     try { localStorage.removeItem(key); } catch { /* storage blocked */ }
     last = undefined;
   }
-  if (last?.zone === zone && last.clock === old?.tz_clock && last.retry > now) return Math.min(DAY, last.retry - now);
+  if (!(asked && !old) && last?.zone === zone && last.clock === old?.tz_clock && last.retry > now) return Math.min(DAY, last.retry - now);
   function remember(until?: number) {
     const attempt = { zone, clock: old?.tz_clock, until, retry: now + DAY };
     attempts.set(client, attempt);
