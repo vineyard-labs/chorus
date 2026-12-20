@@ -242,9 +242,18 @@ fn held_grammar(file: &str, source: &str) -> Vec<String> {
     let mut found = Vec::new();
     for (number, line) in production_lines(source) {
         let code = line.split("//").next().unwrap_or_default();
-        if ["\"held:", "held:{", "\"#lineage", "\"#unsettled", "#lineage\"", "#unsettled\""]
-            .iter()
-            .any(|p| code.contains(p))
+        if [
+            "\"held:",
+            "held:{",
+            "\"#lineage",
+            "\"#unsettled",
+            "\"#restored",
+            "#lineage\"",
+            "#unsettled\"",
+            "#restored\"",
+        ]
+        .iter()
+        .any(|p| code.contains(p))
         {
             found.push(format!("{}: {}", number + 1, line.trim()));
         }
@@ -324,6 +333,7 @@ fn the_held_grammar_scan_catches_each_way_the_rule_is_broken() {
         "let item = format!(\"held:{op}\");",
         "let lineage = format!(\"{item}#lineage\");",
         "if part == \"#unsettled\" { }",
+        "if part == \"#restored\" { }",
         // production code after a test helper or module is still production code (Astra r2 L8)
         "#[cfg(test)]\nfn helper() -> &'static str { \"held:op_1\" }\nfn f(id: &str) -> bool { id.starts_with(\"held:\") }",
         "#[cfg(test)]\nmod tests {\n    fn g() {\n        let _ = \"held:op_1\";\n    }\n}\n\nfn f(id: &str) -> bool { id.starts_with(\"held:\") }",

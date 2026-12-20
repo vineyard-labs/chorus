@@ -504,6 +504,26 @@ pub fn reverse_problem(payload: &Value) -> Option<String> {
     (!ok).then(|| "a reversal is {reversed: true or false}".to_string())
 }
 
+/// Choose the winning `remap.reverse` for one remap entity by canonical `(HLC, op_id)` LWW
+/// (greater HLC wins; smaller op_id breaks ties), skipping every op id in `excluded` (D-443,
+/// D-544). Shared by core `held::fold`, server `remap.rs`, and `access/reference/world.rs`.
+pub fn winning_reversal<'a, I>(reversals: I, excluded: &BTreeSet<String>) -> Option<(Hlc, String, bool)>
+where
+    I: IntoIterator<Item = (Hlc, &'a str, bool)>,
+{
+    let mut best: Option<(Hlc, String, bool)> = None;
+    for (hlc, op_id, reversed) in reversals {
+        if excluded.contains(op_id) {
+            continue;
+        }
+        let wins = best.as_ref().is_none_or(|(bh, bid, _)| hlc > *bh || (hlc == *bh && op_id < bid.as_str()));
+        if wins {
+            best = Some((hlc, op_id.to_string(), reversed));
+        }
+    }
+    best
+}
+
 // ─── Projected rows -> `Lineage` (§3.3, §4.2; D-443) ─────────────────────────────────────────
 
 /// One `remap` row (§3.3) as a device's projection or the server's table holds it. A row a

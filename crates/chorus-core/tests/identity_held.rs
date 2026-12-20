@@ -629,3 +629,453 @@ fn an_amended_switch_is_read_with_its_amendment() {
     assert_eq!(items, [(x.id.as_str(), held::Reason::Lineage, fix.id.as_str())]);
     assert!(ledger.mask.out.contains(&x.id));
 }
+
+// ─── I2a2a Step 1 (D-544, v4 FINAL) ─────────────────────────────────────────
+
+fn remap_reverse_op(n: u64, seq: i64, entity: &str, reversed: bool) -> Op {
+    acked(n, seq, "pc", "remap.reverse", 1, Some(entity), json!({"reversed": reversed}))
+}
+
+fn pub_members(account: &str, ops: &[Op], ledger: &held::Ledger) -> Vec<String> {
+    held::publication_fold(account, ops, ledger)
+        .get(account)
+        .map(|f| f.notifications.iter().map(|p| p.subject_id.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn own_members(account: &str, ops: &[Op], ledger: &held::Ledger) -> Vec<String> {
+    front_history::fold_masked(account, ops, &ledger.mask)
+        .resolved
+        .get(account)
+        .map(|f| f.notifications.iter().map(|p| p.subject_id.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn unproven_set<'a>(ids: impl IntoIterator<Item = &'a str>) -> chorus_core::map::Set<String> {
+    ids.into_iter().map(String::from).collect()
+}
+
+#[test]
+fn holds_on_after_old_restore_or_import_keeps_existing_remaps_and_reversals() {
+    let split = split_kit(1, 1, "pc", 0);
+    let entity = split.entity().unwrap().to_string();
+    let rev = remap_reverse_op(2, 2, &entity, true);
+    let sw = switch_to(3, 3, "pc", &["moss"], 1500);
+    let on = holds(4, 4);
+    let ops = vec![split.clone(), rev.clone(), sw.clone(), on.clone()];
+    let unproven = unproven_set([split.id.as_str(), rev.id.as_str(), sw.id.as_str()]);
+
+    let ledger = held::restore_evidence(ACCT, &ops, &held::Evidence::default(), &unproven).unwrap();
+    assert_eq!(ledger.t_held, Some(4));
+    assert!(!ledger.evidence.t_held_unproven);
+    assert!(ledger.items.is_empty(), "pre-holds unproven remaps/reversals/switches are not quarantined");
+    assert!(ledger.remap_out.is_empty());
+    assert!(ledger.excluded_reversals.is_empty());
+    assert!(ledger.never_applied.is_empty());
+    assert_eq!(pub_members(ACCT, &ops, &ledger), vec!["moss"]);
+    assert_eq!(own_members(ACCT, &ops, &ledger), vec!["moss"]);
+}
+
+#[test]
+fn held_restored_resolution_grammar_and_apply_discard_hold_across_rebuild() {
+    let op_id = uid(701);
+    let restored_item = held::item_id(&op_id, &held::Part::Restored);
+    assert_eq!(restored_item, format!("held:{op_id}#restored"));
+    assert_eq!(held::parse_item(&restored_item), Some(held::ItemRef { op_id: &op_id, part: held::Part::Restored }));
+
+    // Closed action set: allow only apply, discard, hold; reject erase, replaced, by, companion_action.
+    for ok_res in ["apply", "discard", "hold"] {
+        assert!(
+            held::resolution_problem(&json!({"review_id": restored_item, "resolution": ok_res})).is_none(),
+            "{ok_res} must be allowed on #restored"
+        );
+    }
+    for bad in [
+        json!({"review_id": restored_item, "resolution": "erase"}),
+        json!({"review_id": restored_item, "resolution": "replaced", "by": [uid(702)]}),
+        json!({"review_id": restored_item, "resolution": "replaced", "by": []}),
+        json!({"review_id": restored_item, "resolution": "apply", "by": [uid(702)]}),
+        json!({"review_id": restored_item, "resolution": "discard", "companion_action": "release"}),
+    ] {
+        assert!(held::resolution_problem(&bad).is_some(), "must reject {bad}");
+    }
+    assert!(held::replaces_problem(&json!([restored_item])).is_some(), "replaces must reject #restored");
+
+    // Apply -> Discard -> Hold LWW over unproven remap.create survives rebuild, never erasable.
+    let on = holds(1, 1);
+    let post_sw = switch_to(2, 2, "pc", &["kit"], 2000);
+    let remap = split_kit(3, 3, "phone", 1);
+    let entity = remap.entity().unwrap().to_string();
+    let item = held::item_id(&remap.id, &held::Part::Restored);
+    let unproven = unproven_set([remap.id.as_str()]);
+
+    let waiting =
+        held::restore_evidence(ACCT, &[on.clone(), post_sw.clone(), remap.clone()], &Default::default(), &unproven)
+            .unwrap();
+    assert_eq!(waiting.items.len(), 1);
+    assert_eq!(waiting.items[0].item_id, item);
+    assert_eq!(waiting.items[0].reason, held::Reason::Restored);
+    assert!(!waiting.items[0].at_ingest);
+    assert!(waiting.remap_out.contains(&entity));
+    assert!(!waiting.never_applied.contains(&remap.id));
+
+    let apply = review(4, 4, &item, "apply");
+    let ops_apply = vec![on.clone(), post_sw.clone(), remap.clone(), apply.clone()];
+    let applied = held::restore_evidence(ACCT, &ops_apply, &Default::default(), &unproven).unwrap();
+    assert_eq!(applied.outcomes[&remap.id], held::Outcome::Applied);
+    assert!(!applied.remap_out.contains(&entity));
+    // Applying the restored split runs full §4.10 lineage reconciliation on post_sw!
+    assert!(applied.items.iter().any(|i| i.op_id == post_sw.id && i.reason == held::Reason::Lineage));
+    assert!(!applied.never_applied.contains(&remap.id));
+
+    let discard = review(5, 5, &item, "discard");
+    let mut ops_discard = ops_apply.clone();
+    ops_discard.push(discard.clone());
+    let discarded = held::restore_evidence(ACCT, &ops_discard, &Default::default(), &unproven).unwrap();
+    assert_eq!(discarded.outcomes[&remap.id], held::Outcome::Trash);
+    assert!(discarded.remap_out.contains(&entity));
+    assert!(!discarded.never_applied.contains(&remap.id));
+
+    let hold = review(6, 6, &item, "hold");
+    let mut ops_hold = ops_discard.clone();
+    ops_hold.push(hold.clone());
+    let held_again = held::restore_evidence(ACCT, &ops_hold, &Default::default(), &unproven).unwrap();
+    assert_eq!(held_again.outcomes[&remap.id], held::Outcome::Waiting);
+    assert!(held_again.remap_out.contains(&entity));
+    assert!(!held_again.never_applied.contains(&remap.id));
+
+    // Rebuilding from compact through_seq evidence produces identical results.
+    let mut compact_ev = held_again.evidence.clone();
+    compact_ev.judged.clear();
+    compact_ev.before.clear();
+    compact_ev.through_seq = held_again.through;
+    let rebuilt = held::restore_evidence(ACCT, &ops_hold, &compact_ev, &unproven).unwrap();
+    assert_eq!(rebuilt.outcomes, held_again.outcomes);
+    assert_eq!(rebuilt.remap_out, held_again.remap_out);
+    assert_eq!(rebuilt.items, held_again.items);
+    assert_eq!(rebuilt.never_applied, held_again.never_applied);
+}
+
+#[test]
+fn held_proven_discard_erase_and_never_winning_by_succeed() {
+    let on = holds(1, 1);
+    let sw = switch_to(2, 2, "pc", &["kit"], 2000);
+    let late = split_kit(3, 3, "phone", 1);
+    let other_late = split_kit(4, 4, "phone", 1);
+    let item_late = held::item_id(&late.id, &held::Part::Whole);
+    let item_other = held::item_id(&other_late.id, &held::Part::Whole);
+
+    // Proven own-resolution (discard) + proven never-winning `by` mentioning `late.id`:
+    // both exemptions keep `late` eligible for D-262 erase.
+    let discard_late = review(5, 5, &item_late, "discard");
+    let win_other = review(7, 6, &item_other, "discard"); // HLC 7000 wins
+    let mut lose_other = review(6, 7, &item_other, "replaced"); // HLC 6000 loses
+    lose_other.payload["by"] = json!([late.id]);
+    let ops = vec![on, sw, late.clone(), other_late.clone(), discard_late, win_other, lose_other];
+
+    let ledger = held::fold(ACCT, &ops, &Default::default());
+    assert!(ledger.never_applied.contains(&late.id), "proven own discard + never-winning by keep erase eligibility");
+    assert!(ledger.never_applied.contains(&other_late.id));
+}
+
+#[test]
+fn held_unproven_reference_blocks_only_named_item_not_unrelated_candidate() {
+    let on = holds(1, 1);
+    let sw = switch_to(2, 2, "pc", &["kit"], 2000);
+    let cand_a = split_kit(3, 3, "phone", 1);
+    let cand_b = split_kit(4, 4, "phone", 1);
+    let item_a = held::item_id(&cand_a.id, &held::Part::Whole);
+    // An unproven resolution names cand_a's item; later a live discard supersedes it.
+    let unproven_res = review(5, 5, &item_a, "apply");
+    let live_discard = review(6, 6, &item_a, "discard");
+    let ops = vec![on, sw, cand_a.clone(), cand_b.clone(), unproven_res.clone(), live_discard];
+    let unproven = unproven_set([unproven_res.id.as_str()]);
+
+    let ledger = held::restore_evidence(ACCT, &ops, &Default::default(), &unproven).unwrap();
+    assert!(!ledger.never_applied.contains(&cand_a.id), "unproven ref vetoes cand_a even after supersession");
+    assert!(ledger.never_applied.contains(&cand_b.id), "unrelated candidate cand_b stays erasable");
+    // Display/active outcome still reflects the live discard (unproven apply did not apply cand_a).
+    assert_eq!(ledger.outcomes[&cand_a.id], held::Outcome::Trash);
+}
+
+#[test]
+fn held_purged_t_held_and_decided_by_kind_bound() {
+    let on = holds(1, 1);
+    let sw1 = switch_to(2, 2, "pc", &["kit"], 2000);
+    let split = split_kit(3, 3, "phone", 0);
+    let apply = review(4, 4, &held::item_id(&split.id, &held::Part::Whole), "apply");
+    let sw2 = switch_to(5, 5, "pc", &["kit"], 3000);
+    let mut ops = vec![on.clone(), sw1.clone(), split.clone(), apply.clone(), sw2.clone()];
+
+    let original = held::fold(ACCT, &ops, &Default::default());
+    assert_eq!(original.t_held, Some(1));
+    assert!(original.items.iter().any(|i| i.op_id == sw1.id && i.decided_by == apply.id));
+
+    // Purge both t_held_op and the deciding resolution (apply), plus sw2 (pinned op_id).
+    ops[0].payload = json!({"purged": true});
+    ops[3].payload = json!({"purged": true});
+    ops[4].payload = json!({"purged": true});
+    let rebuilt = held::restore_evidence(ACCT, &ops, &original.evidence, &Default::default()).unwrap();
+    assert_eq!(rebuilt.t_held, Some(1), "purged t_held_op keeps t_held pinned");
+    assert!(rebuilt.items.iter().any(|i| i.op_id == sw1.id && i.decided_by == apply.id));
+    assert!(!rebuilt.items.iter().any(|i| i.op_id == sw2.id), "purged pin op_id dropped cleanly");
+
+    // A purged decided_by with an invalid non-deciding kind (e.g. message.post) must be rejected.
+    let bad_decider = acked(99, 99, "pc", "message.post", 1, None, json!({"purged": true}));
+    let mut ops_bad = ops.clone();
+    ops_bad.push(bad_decider.clone());
+    let mut bad_ev = original.evidence.clone();
+    for pin in bad_ev.items.values_mut() {
+        if pin.op_id == sw1.id {
+            pin.decided_by = bad_decider.id.clone();
+        }
+    }
+    assert!(held::restore_evidence(ACCT, &ops_bad, &bad_ev, &Default::default()).is_err());
+
+    // A purged decided_by from another account must also be rejected.
+    let mut foreign = acked(98, 98, "pc", "front.review_resolve", 2, None, json!({"purged": true}));
+    foreign.scope = "account:0192f8c2-0000-7000-8000-0000000000ff".into();
+    let mut ops_foreign = ops.clone();
+    ops_foreign.push(foreign.clone());
+    let mut foreign_ev = original.evidence.clone();
+    for pin in foreign_ev.items.values_mut() {
+        if pin.op_id == sw1.id {
+            pin.decided_by = foreign.id.clone();
+        }
+    }
+    assert!(held::restore_evidence(ACCT, &ops_foreign, &foreign_ev, &Default::default()).is_err());
+}
+
+#[test]
+fn held_erase_fence_blocks_pre_restore_not_post_restore() {
+    let on = holds(1, 1);
+    let sw = switch_to(2, 2, "pc", &["kit"], 2000);
+    let pre_cand = split_kit(3, 3, "phone", 1);
+    let post_cand = split_kit(4, 10, "phone", 1);
+    let ops = vec![on, sw, pre_cand.clone(), post_cand.clone()];
+
+    let ev = held::Evidence { erase_fence_seq: 5, ..Default::default() };
+    let ledger = held::fold(ACCT, &ops, &ev);
+    assert!(!ledger.never_applied.contains(&pre_cand.id), "seq 3 <= fence 5 is blocked from erase");
+    assert!(ledger.never_applied.contains(&post_cand.id), "seq 10 > fence 5 stays erasable");
+}
+
+#[test]
+fn held_unproven_remap_reverse_preserves_proven_winner() {
+    let on = holds(1, 1);
+    let split = split_kit(2, 2, "pc", 1);
+    let entity = split.entity().unwrap().to_string();
+    let proven_rev = remap_reverse_op(3, 3, &entity, true); // HLC 3000: reversed = true
+    let unproven_unrev = remap_reverse_op(4, 4, &entity, false); // HLC 4000: reversed = false (unproven!)
+    let unproven = unproven_set([unproven_unrev.id.as_str()]);
+
+    let ops = vec![on.clone(), split.clone(), proven_rev.clone(), unproven_unrev.clone()];
+    let ledger = held::restore_evidence(ACCT, &ops, &Default::default(), &unproven).unwrap();
+    assert!(!ledger.remap_out.contains(&entity), "remap.reverse is never added to remap_out");
+    assert!(ledger.excluded_reversals.contains(&unproven_unrev.id));
+    assert!(
+        ledger.items.iter().any(|i| i.op_id == unproven_unrev.id && i.reason == held::Reason::Restored && !i.at_ingest)
+    );
+    // Lineage filter restores the proven winner (reversed = true) even if raw projection had reversed = false.
+    let raw_proj = chorus_core::model::project(&ops);
+    let raw_lineage = chorus_core::identity::lineage::from_projection(&raw_proj, ACCT);
+    assert!(!raw_lineage.remaps[0].reversed, "raw projection picked the higher-HLC unproven un-reverse");
+    let filtered = ledger.filter_lineage(raw_lineage.clone());
+    assert!(filtered.remaps[0].reversed, "filter_lineage preserves the proven reversed=true winner");
+
+    // Entering apply activates the unproven un-reversal -> reversed = false.
+    let rev_item = held::item_id(&unproven_unrev.id, &held::Part::Restored);
+    let apply = review(5, 5, &rev_item, "apply");
+    let mut ops_apply = ops.clone();
+    ops_apply.push(apply);
+    let applied = held::restore_evidence(ACCT, &ops_apply, &Default::default(), &unproven).unwrap();
+    assert!(!applied.excluded_reversals.contains(&unproven_unrev.id));
+    assert!(!applied.filter_lineage(raw_lineage.clone()).remaps[0].reversed);
+
+    // Leaving apply (discard) reverts back to proven winner (reversed = true).
+    let discard = review(6, 6, &rev_item, "discard");
+    let mut ops_discard = ops_apply;
+    ops_discard.push(discard);
+    let discarded = held::restore_evidence(ACCT, &ops_discard, &Default::default(), &unproven).unwrap();
+    assert!(discarded.excluded_reversals.contains(&unproven_unrev.id));
+    assert!(discarded.filter_lineage(raw_lineage).remaps[0].reversed);
+}
+
+#[test]
+fn held_restored_holds_on_stays_active() {
+    let on = holds(1, 1);
+    let sw = switch_to(2, 2, "pc", &["kit"], 2000);
+    let live_late = split_kit(3, 3, "phone", 1);
+    let ops = vec![on.clone(), sw, live_late.clone()];
+    let unproven = unproven_set([on.id.as_str()]);
+
+    let ledger = held::restore_evidence(ACCT, &ops, &Default::default(), &unproven).unwrap();
+    assert_eq!(ledger.t_held, Some(1));
+    assert!(ledger.evidence.t_held_unproven);
+    assert!(
+        ledger.items.iter().any(|i| i.op_id == live_late.id && i.reason == held::Reason::Late),
+        "holds stay active for later live writes after restored holds_on"
+    );
+    assert!(ledger.never_applied.contains(&live_late.id), "live op seq 3 > t_held 1 is still erasable");
+}
+
+#[test]
+fn held_no_quarantine_without_t_held() {
+    let split = split_kit(1, 1, "pc", 0);
+    let entity = split.entity().unwrap().to_string();
+    let rev = remap_reverse_op(2, 2, &entity, true);
+    let sw = switch_to(3, 3, "pc", &["moss"], 2000);
+    let ops = vec![split.clone(), rev.clone(), sw.clone()];
+    let unproven = unproven_set([split.id.as_str(), rev.id.as_str(), sw.id.as_str()]);
+
+    let ledger = held::restore_evidence(ACCT, &ops, &Default::default(), &unproven).unwrap();
+    assert_eq!(ledger.t_held, None);
+    assert!(ledger.items.is_empty());
+    assert!(ledger.mask.out.is_empty());
+    assert!(ledger.remap_out.is_empty());
+    assert!(ledger.excluded_reversals.is_empty());
+    assert_eq!(pub_members(ACCT, &ops, &ledger), vec!["moss"]);
+    assert_eq!(own_members(ACCT, &ops, &ledger), vec!["moss"]);
+}
+
+#[test]
+fn restored_discarded_or_placed_switch_waits_regardless_of_arrival_order_even_under_through_seq() {
+    for res_kind in ["discard", "replaced"] {
+        let on = holds(1, 1);
+        let sw = switch_to(2, 5, "phone", &["rin"], 2000);
+        let mut res = review(3, 10, &held::item_id(&sw.id, &held::Part::Whole), res_kind);
+        if res_kind == "replaced" {
+            res.payload["by"] = json!([uid(888)]);
+        }
+
+        // Order A: switch arrives first, advances through_seq to 5; then restricting res arrives at seq 10.
+        let unproven_a = unproven_set([sw.id.as_str()]);
+        let step1 = held::restore_evidence(ACCT, &[on.clone(), sw.clone()], &Default::default(), &unproven_a).unwrap();
+        assert!(step1.items.is_empty(), "D-544: recovered switch returns to own timeline first");
+        assert_eq!(own_members(ACCT, &[on.clone(), sw.clone()], &step1), vec!["rin"]);
+        assert!(pub_members(ACCT, &[on.clone(), sw.clone()], &step1).is_empty(), "never published");
+
+        let mut compact_ev = step1.evidence.clone();
+        compact_ev.judged.clear();
+        compact_ev.before.clear();
+        compact_ev.through_seq = Some(5);
+        let unproven_both = unproven_set([sw.id.as_str(), res.id.as_str()]);
+        let ops_a = vec![on.clone(), sw.clone(), res.clone()];
+        let step2 = held::restore_evidence(ACCT, &ops_a, &compact_ev, &unproven_both).unwrap();
+        assert!(
+            step2.items.iter().any(|i| i.op_id == sw.id && i.reason == held::Reason::Restored && !i.at_ingest),
+            "{res_kind}: late-arriving restricting res must move switch under through_seq back to waiting"
+        );
+        assert_eq!(step2.outcomes[&sw.id], held::Outcome::Waiting);
+        assert!(own_members(ACCT, &ops_a, &step2).is_empty());
+        assert!(pub_members(ACCT, &ops_a, &step2).is_empty());
+
+        // Order B: restricting res arrives first at seq 5; switch arrives later at seq 10.
+        let mut res_first = res.clone();
+        res_first.seq = Some(5);
+        let mut sw_second = sw.clone();
+        sw_second.seq = Some(10);
+        let ops_b = vec![on, res_first, sw_second.clone()];
+        let ledger_b = held::restore_evidence(ACCT, &ops_b, &Default::default(), &unproven_both).unwrap();
+        assert!(
+            ledger_b
+                .items
+                .iter()
+                .any(|i| i.op_id == sw_second.id && i.reason == held::Reason::Restored && !i.at_ingest),
+            "{res_kind}: switch arriving after restricting res must also wait"
+        );
+        assert_eq!(ledger_b.outcomes[&sw_second.id], held::Outcome::Waiting);
+        assert!(own_members(ACCT, &ops_b, &ledger_b).is_empty());
+    }
+}
+
+#[test]
+fn unselected_replacements_hidden_in_own_and_publication_views() {
+    let on = holds(1, 1);
+    let sw = switch_to(2, 2, "pc", &["kit"], 1000);
+    let rep = acked(
+        3,
+        3,
+        "phone",
+        "front.change",
+        2,
+        Some(ACCT),
+        json!({
+            "action": "switch",
+            "history_only": true,
+            "effective_at": 2000,
+            "entries": [entry("rin")],
+            "replaces": [held::item_id(&sw.id, &held::Part::Lineage)],
+        }),
+    );
+    let ops = vec![on, sw, rep.clone()];
+    let unproven = unproven_set([rep.id.as_str()]);
+
+    let ledger = held::restore_evidence(ACCT, &ops, &Default::default(), &unproven).unwrap();
+    assert!(!ledger.items.iter().any(|i| i.op_id == rep.id), "unselected replacements never emit #restored cards");
+    assert!(!ledger.mask.selected.contains(&rep.id));
+    assert_eq!(own_members(ACCT, &ops, &ledger), vec!["kit"]);
+    assert_eq!(pub_members(ACCT, &ops, &ledger), vec!["kit"]);
+}
+
+#[test]
+fn restored_retract_or_end_never_republishes_the_old_front() {
+    let on = holds(1, 1);
+    let s1 = switch_to(2, 2, "pc", &["kit"], 1000);
+    let s2 = switch_to(3, 3, "pc", &["moss"], 2000);
+
+    // Case 1: unproven retract of s2 — fold (a) has [moss], fold (b) has [kit]; intersection is empty.
+    let retract = front_control(4, 4, json!({"action": "retract", "target_op_id": s2.id}));
+    let ops_ret = vec![on.clone(), s1.clone(), s2.clone(), retract.clone()];
+    let ledger_ret =
+        held::restore_evidence(ACCT, &ops_ret, &Default::default(), &unproven_set([retract.id.as_str()])).unwrap();
+    assert_eq!(own_members(ACCT, &ops_ret, &ledger_ret), vec!["kit"], "own view sees the retracted timeline");
+    assert!(pub_members(ACCT, &ops_ret, &ledger_ret).is_empty(), "followers must see neither moss nor old kit");
+
+    // Case 2: unproven empty switch (end front) — fold (a) has [moss], fold (b) has []; intersection is empty.
+    let end = switch_to(5, 4, "phone", &[], 3000);
+    let ops_end = vec![on, s1, s2, end.clone()];
+    let ledger_end =
+        held::restore_evidence(ACCT, &ops_end, &Default::default(), &unproven_set([end.id.as_str()])).unwrap();
+    assert!(own_members(ACCT, &ops_end, &ledger_end).is_empty());
+    assert!(pub_members(ACCT, &ops_end, &ledger_end).is_empty());
+}
+
+#[test]
+fn restored_discard_of_a_proven_applied_switch_is_withheld_from_followers() {
+    let on = holds(1, 1);
+    let s1 = switch_to(2, 2, "pc", &["kit"], 1000);
+    let s2 = switch_to(3, 3, "pc", &["moss"], 2000);
+    // Post-backup unproven discard naming proven applied s2.
+    let discard = review(4, 4, &held::item_id(&s2.id, &held::Part::Whole), "discard");
+    let ops = vec![on, s1, s2, discard.clone()];
+    let unproven = unproven_set([discard.id.as_str()]);
+
+    let ledger = held::restore_evidence(ACCT, &ops, &Default::default(), &unproven).unwrap();
+    assert_eq!(own_members(ACCT, &ops, &ledger), vec!["moss"], "unproven resolve excluded from own LWW");
+    assert!(
+        pub_members(ACCT, &ops, &ledger).is_empty(),
+        "proven applied switch discarded post-backup must be withheld from followers without republishing kit"
+    );
+}
+
+#[test]
+fn live_switch_naming_a_restored_member_publishes_it() {
+    let on = holds(1, 1);
+    let s1 = switch_to(2, 2, "pc", &["kit"], 1000);
+    let restored_sw = switch_to(3, 3, "phone", &["rin"], 2000);
+    let unproven = unproven_set([restored_sw.id.as_str()]);
+
+    // Before live switch: rin is private only, followers see nothing (neither kit nor rin).
+    let ops_before = vec![on.clone(), s1.clone(), restored_sw.clone()];
+    let before = held::restore_evidence(ACCT, &ops_before, &Default::default(), &unproven).unwrap();
+    assert_eq!(own_members(ACCT, &ops_before, &before), vec!["rin"]);
+    assert!(pub_members(ACCT, &ops_before, &before).is_empty());
+
+    // Later live switch naming rin publishes rin on its own authority.
+    let live_sw = switch_to(4, 4, "pc", &["rin"], 3000);
+    let ops_after = vec![on, s1, restored_sw, live_sw];
+    let after = held::restore_evidence(ACCT, &ops_after, &Default::default(), &unproven).unwrap();
+    assert_eq!(own_members(ACCT, &ops_after, &after), vec!["rin"]);
+    assert_eq!(pub_members(ACCT, &ops_after, &after), vec!["rin"]);
+}
