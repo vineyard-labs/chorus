@@ -602,15 +602,29 @@ class DualsTest {
 
 /** Fold both inline and separately named Kotlin string fragments for the two D-443 scans. */
 internal fun foldKeys(source: String): String {
-    if ('+' !in source) return source
-    val bindings = Regex("""\bval\s+(\w+)\s*(?::\s*String\s*)?=\s*"(\w+)"""")
-        .findAll(source).associate { it.groupValues[1] to it.groupValues[2] }
+    if ('+' !in source && '$' !in source) return source
+    val bindings = mutableMapOf<String, String>()
+    val template = Regex("""\x24(?:\{(\w+)}|(\w+))""")
+    val literal = Regex(""""\w*(?:\x24(?:\{\w+}|\w+)\w*)+"""")
     val parts = Regex("""(?:"\w*"|\b\w+)(?:\s*\+\s*(?:"\w*"|\w+))+""")
-    return parts.replace(source) { match ->
-        val values = match.value.split('+').map { token ->
-            val word = token.trim()
-            if (word.startsWith('"')) word.trim('"') else bindings[word] ?: return@replace match.value
+    val declaration = Regex("""\b(?:val|var)\s+(\w+)\s*(?::\s*String\s*)?=\s*"(\w+)"""")
+    // Process declarations in order so a fragment can itself depend on an earlier one.
+    return source.lineSequence().joinToString("\n") { line ->
+        line.split(';').joinToString(";") { statement ->
+            val expanded = literal.replace(statement) { quoted ->
+                template.replace(quoted.value) { slot ->
+                    bindings[slot.groupValues[1].ifEmpty { slot.groupValues[2] }] ?: slot.value
+                }
+            }
+            val folded = parts.replace(expanded) { match ->
+                val values = match.value.split('+').map { token ->
+                    val word = token.trim()
+                    if (word.startsWith('"')) word.trim('"') else bindings[word] ?: return@replace match.value
+                }
+                "\"" + values.joinToString("") + "\""
+            }
+            declaration.find(folded)?.let { bindings[it.groupValues[1]] = it.groupValues[2] }
+            folded
         }
-        "\"" + values.joinToString("") + "\""
     }
 }

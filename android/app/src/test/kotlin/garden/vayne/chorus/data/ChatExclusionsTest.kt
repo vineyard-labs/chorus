@@ -458,6 +458,12 @@ class ChatExclusionsTest {
         val model = Model.parse(p, ACCOUNT)
         val thread = model.channels.first { it.id == "thread" }
         assertFalse("a" in ChatManage.inheritedSides(thread, model, model.knownMemberIds)!!.mine)
+        val before = model.identityCache.size
+        val asB = ChatManage.inheritedSides(thread, model, model.knownMemberIds, viewingAs = "b")!!
+        assertFalse("a" in asB.mine)
+        assertEquals(before + 1, model.identityCache.size)
+        assertEquals(deviceIdentity(model, ACCOUNT, reader = "b")!!.privateSpeakers(thread.id), asB.mine)
+        assertEquals(before + 1, model.identityCache.size)
     }
 
     @Test fun listedLabelsAndCaptionsMatchWeb() {
@@ -487,7 +493,9 @@ class ChatExclusionsTest {
         val warm = List(30) { i -> kotlin.system.measureNanoTime { rebuild(i) } / 1e6 }.sorted()
         val cold = List(30) { kotlin.system.measureNanoTime { Model.parse(p, ACCOUNT) } / 1e6 }.sorted()
         println("500-member JVM warm rebuild + readers p95=${warm[28]} ms, fresh parse p95=${cold[28]} ms")
-        assertTrue(warm[28] <= 50)
+        // The desktop JVM runs roughly twice as fast as the phone. Reserve that margin
+        // against the 50 ms send budget for this model rebuild and its readers.
+        assertTrue("warm p95 ${warm[28]} ms", warm[28] <= 25)
         assertTrue(cold[28] <= 150)
     }
 
@@ -495,10 +503,15 @@ class ChatExclusionsTest {
         val model = Model.parse(actingProjection(NOW + 100), ACCOUNT, now = NOW)
         val channel = model.channels.first { it.id == "quiet" }
         var now = NOW
+        var calls = 0
+        val resolve: IdentityResolveFn = { cfg, moment ->
+            calls++
+            defaultIdentityResolver(cfg, moment)
+        }
         val rendered = kotlinx.coroutines.channels.Channel<Boolean>(kotlinx.coroutines.channels.Channel.UNLIMITED)
         val observer = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             DeviceChatRefresh.refreshRendered({ model }) { current ->
-                val guard = deviceChatGuard(current, ACCOUNT, now = now)
+                val guard = deviceChatGuard(current, ACCOUNT, now = now, resolver = resolve)
                 rendered.trySend("c" in guard.readers(channel, listOf("a", "c"))).getOrThrow()
             }
         }
@@ -507,9 +520,12 @@ class ChatExclusionsTest {
             kotlinx.coroutines.withTimeout(5000) {
                 assertTrue(rendered.receive())
                 assertFalse(rendered.receive())
-                now = NOW
+                // The expired relation stays expired. At the same instant only invalidation
+                // can force another resolver call for the still-valid second answer.
+                val before = calls
                 DeviceChatRefresh.resume()
-                assertTrue(rendered.receive())
+                assertFalse(rendered.receive())
+                assertEquals(before + 1, calls)
             }
         } finally {
             watcher.cancel()
@@ -1170,7 +1186,7 @@ class ChatExclusionsTest {
 
     @Test fun relationshipEffectsStayInIdentityBridge() {
         val effect = """(?:see|act|present|see_messages|seeMessages|inseparable|side|shown|listed|posts|one_shown|oneShown)"""
-        val access = Regex("""(?:\.\s*|\w\s*::\s*)\x60?$effect\b(?!\s*\()|["'](?:see|act|see_messages|seeMessages|inseparable|one_shown|oneShown)["']|(?:\[|(?:get|opt)\w*\(|=\s*|listOf\()\s*"$effect"|\b(?:val|var)\s*\([^)]*\b$effect\b|\{[ \t]*\([^)]*\b$effect\b""")
+        val access = Regex("""(?:\.\s*|\w\s*::\s*)\x60?$effect\b(?!\s*\()|["'](?:see|act|see_messages|seeMessages|inseparable|one_shown|oneShown)["']|(?:\[|(?:get\w*|opt\w*|has|listOf|mapOf|setOf|arrayOf)\s*\(|=\s*)\s*"$effect"|\b(?:val|var)\s*\([^)]*\b$effect\b|\{[ \t]*\([^)]*\b$effect\b""")
         fun reads(source: String): Boolean = access.containsMatchIn(foldKeys(source))
         for (bad in listOf("row.see", "row?.act", "row.present", "row::seeMessages",
             "row[\"inseparable\"]", "row.optString(\"see_messages\")", "val key = \"act\"",
@@ -1179,10 +1195,16 @@ class ChatExclusionsTest {
         for (bad in listOf("row.side", "row.shown", "row.listed", "row.posts", "row.one_shown",
             "listOf(\"present\")", "val k = \"present\";", "val a = \"se\"; row[a + \"e\"]"))
             assertTrue(bad, reads(bad))
-        val offenders = sourceFiles().filter { (path, source) ->
+        for (bad in listOf("row.has(\"side\")", "mapOf(\"shown\" to true)", "setOf(\"listed\")",
+            "arrayOf(\"posts\")", "var a = \"se\"; row[a + \"e\"]",
+            "val a = \"sh\"; val b = a + \"ow\"; row[b + \"n\"]",
+            "val a = \"si\"; row[\"\${a}de\"]", "val b = \"sts\"; row[\"po\$b\"]"))
+            assertTrue(bad, reads(bad))
+        fun violation(path: String, source: String): Boolean {
             // Exclude unrelated journal, handle, remap and layer fields, not whole files.
-            val code = source.replace(Regex("""\b(?:model|page|s|counts)\.posts\b|import garden\.vayne\.chorus\.data\.listed"""), "")
-            path != "data/IdentityDevice.kt" && reads(when (path) {
+            val code = source.replace(Regex("""\b(?:model|page|counts)\.posts\b|import garden\.vayne\.chorus\.data\.listed"""), "")
+            return path != "data/IdentityDevice.kt" && reads(when (path) {
+                "data/FriendsFeed.kt" -> code.replace("sources.flatMap { s -> s.posts.map", "")
                 "ui/AudienceChip.kt" -> code.replace("val (shown, folded) = garden.vayne.chorus.data.BucketControls.listed", "")
                 "ui/ChorusMotion.kt" -> code.replace("}) { (shown, _) ->", "")
                 "ui/HomeScreen.kt" -> code.replace("friends.pages.map { (id, posts) ->", "")
@@ -1198,6 +1220,8 @@ class ChatExclusionsTest {
                 else -> code
             })
         }
+        assertTrue(violation("data/Other.kt", "s.posts"))
+        val offenders = sourceFiles().filter { (path, source) -> violation(path, source) }
         assertTrue(offenders.keys.toString(), offenders.isEmpty())
     }
 
