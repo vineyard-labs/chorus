@@ -2,7 +2,7 @@
 // The client caches per identity input set and reader; core owns every rule. Never use this
 // device view as a server authorization decision (IDENTITY §11.5, D-536).
 import { createSubscriber } from 'svelte/reactivity';
-import { core, type IdentityCfg, type IdentityMoment, type IdentityQuery, type IdentityResolution, type Json } from './core';
+import { core, type IdentityCfg, type IdentityMoment, type IdentityQuery, type IdentityResolution, type Json, type TypePreview } from './core';
 import { channels } from './data';
 import { remapRows, wakeAt } from './lineage';
 import { bodyPresence } from './front-view';
@@ -294,4 +294,22 @@ export function audienceInfo(p: Projection, account: string, listed: string[], r
   return (counted.edges?.see_messages ?? []).filter(edge =>
     readers.includes(edge.from) && !listed.includes(edge.from) && allowed.includes(edge.from) && allowed.includes(edge.to)
   ).map(edge => ({ reader: edge.from, target: edge.to, name: typeName(p, edge) }));
+}
+
+/** IDENTITY_STEP2 §5 (D-534, D-535, D-545): what saving `change`, a whole relation type snapshot,
+ *  would do, over this device's own rows, presence and chats. Core words every line; the editor
+ *  shows them as returned. */
+export function previewType(
+  p: Projection,
+  account: string,
+  change: Json,
+  names: Record<string, string>,
+  terminology: Record<string, string>,
+  at: number = Date.now(),
+): TypePreview {
+  return core.identityPreviewType(
+    { projection: identityProjection(p), account },
+    { at, presence: devicePresence(p, account), chats: deviceChats(p), names, terminology },
+    change,
+  );
 }

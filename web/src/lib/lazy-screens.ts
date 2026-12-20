@@ -18,6 +18,8 @@ export const screens = {
   dual: () => import('./ui/DualSheet.svelte'),
   dualEnded: () => import('./ui/DualEnded.svelte'),
   remap: () => import('./ui/RemapList.svelte'),
+  relationshipTypes: () => import('./ui/RelationshipTypes.svelte'),
+  typeEditor: () => import('./ui/RelationshipTypeEditor.svelte'),
 };
 
 /**

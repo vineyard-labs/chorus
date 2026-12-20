@@ -1,9 +1,6 @@
 <script lang="ts">
   import Pill from './kit/Pill.svelte';
   import Button from './kit/Button.svelte';
-  import FormCard from './kit/FormCard.svelte';
-  import Switch from './kit/Switch.svelte';
-  import TextField from './kit/TextField.svelte';
   import { buckets, members, relationshipTypes, relationships } from '../data';
   import AudienceChip from './AudienceChip.svelte';
   import { audienceOf, type Audience } from '../profile-audience';
@@ -73,9 +70,8 @@
   let menu = $state(false);
   let dualOpen = $state<{ dual: Dual | null } | null>(null);
   let past = $state<Past | null>(null);
-  let typeName = $state('');
-  let inverseName = $state('');
-  let symmetric = $state(false);
+  /** the Basic type editor (IDENTITY_STEP2 §6.1): a type's id, or null for a new one */
+  let typeEdit = $state<{ id: string | null } | null>(null);
   let selectedType = $state('');
   let targetKind = $state<'member' | 'external'>('member');
   let targetMember = $state('');
@@ -83,17 +79,6 @@
   let note = $state('');
   let error = $state('');
   let audience = $state<Audience>({ mode: 'private' });
-
-  function createType(e: SubmitEvent) {
-    e.preventDefault();
-    const name = typeName.trim();
-    if (!own || !name) return;
-    sync.create('reltype.set', sync.accountScope, sync.newId(), {
-      name, inverse_name: symmetric ? name : inverseName.trim() || null, is_symmetric: symmetric,
-    });
-    typeName = inverseName = '';
-    symmetric = false;
-  }
 
   function createLink(e: SubmitEvent) {
     e.preventDefault();
@@ -159,15 +144,6 @@
   {#if own && (links.length || mine.length)}<button type="button" class="add" aria-haspopup="menu" onclick={() => (menu = true)}><Icon name="plus" size={20} />Add relationship</button>{/if}
 </section>
 
-{#snippet typeForm()}
-  <form class="editor" onsubmit={createType}>
-    <TextField bind:value={typeName} required maxlength={60} placeholder="New type, e.g. Friend" aria-label="New type" />
-    <FormCard><Switch label="Same in both directions" bind:checked={symmetric} /></FormCard>
-    {#if !symmetric}<TextField bind:value={inverseName} maxlength={60} placeholder="Reverse name, e.g. Friend of" aria-label="Reverse name" />{/if}
-    <Button variant="primary" block class="primary">Add type</Button>
-  </form>
-{/snippet}
-
 {#if menu}
   <MenuSheet title="Add" onclose={() => (menu = false)}>
     <MenuRow icon="swap" label="Dual" sub="Alternates of each other: one shows at a time" onclick={() => { menu = false; dualOpen = { dual: mine[0]?.d ?? null }; }} />
@@ -176,7 +152,9 @@
 {/if}
 {#if dualOpen}<Lazy load={screens.dual} {projection} {id} dual={dualOpen.dual} {dark} onclose={() => (dualOpen = null)} />{/if}
 {#if past}<Lazy load={screens.dualEnded} {projection} {past} title="Dual with {whoText(past.who)}" name={nameOf} onclose={() => (past = null)} />{/if}
-{#if adding}
+{#if adding && !types.length}
+  <Lazy load={screens.typeEditor} {projection} onclose={() => (adding = false)} />
+{:else if adding}
   <Sheet title="Add relationship" onclose={() => (adding = false)}>
     {#if types.length}
       <form class="editor" onsubmit={(e) => { createLink(e); adding = false; }}>
@@ -191,18 +169,17 @@
         <Button variant="primary" block class="primary" disabled={!(selectedType || types.length === 1)}>Add relationship</Button>
         <Button variant="quiet" block type="button" onclick={() => { adding = false; typesOpen = true; }}>Types</Button>
       </form>
-    {:else}
-      {@render typeForm()}
     {/if}
   </Sheet>
 {/if}
 {#if typesOpen}
   <Sheet title="Types" onclose={() => (typesOpen = false)}>
-    {@render typeForm()}
     {#each types as type (type.id)}<div class="type">{type.name}{#if !type.is_symmetric && type.inverse_name} / {type.inverse_name}{/if}
-      <button type="button" disabled={all.some((l) => l.type_id === type.id)} onclick={() => sync.create('reltype.delete', sync.accountScope, type.id, {})}>Delete</button></div>{/each}
+      <button type="button" onclick={() => (typeEdit = { id: type.id })}>Edit</button></div>{/each}
+    <Button variant="primary" block class="primary" type="button" onclick={() => (typeEdit = { id: null })}>New relationship type</Button>
   </Sheet>
 {/if}
+{#if typeEdit}<Lazy load={screens.typeEditor} {projection} typeId={typeEdit.id} onclose={() => (typeEdit = null)} />{/if}
 {#if editLink}
   {@const link = links.find((l) => l.id === editLink)}
   {#if link}

@@ -128,6 +128,23 @@ export interface IdentityResolution {
   closedCycles: string[][];
   nextExpiryMs: number | null;
 }
+/** IDENTITY_STEP2 §5: core's `ImpactPreview`, every owner-facing line already worded (§6.3).
+ *  Clients show these strings as they are and never derive a line of their own (D-545). */
+export interface TypePreview {
+  title: string;
+  banner: string[];
+  sentences: string[];
+  footer: string;
+  gains: string[];
+  losses: string[];
+  conditional: string[];
+  display: string[];
+  incomplete: string[];
+  incomplete_warning: string | null;
+  no_access_change: string | null;
+  blocking_rows: string[];
+  total_rows: number;
+}
 export interface RelationTemplate { id: string; patches: Record<string, unknown>[] }
 /** R2r: the four D-540 starter templates keyed by lowercase name (no duality). */
 export type RelationTemplates = Record<'contains' | 'dual' | 'equivalent' | 'overseer', RelationTemplate>;
@@ -191,6 +208,11 @@ export const core = {
   /** R2r: all four D-540 starter templates, keyed `contains`, `dual`, `equivalent`, `overseer`;
    *  each value is the existing `dualTemplate` shape `{id, patches: [v1, v2]}`. */
   relationTemplates: (accountId: string): RelationTemplates => JSON.parse(wasm.relationTemplates(accountId)),
+  /** IDENTITY_STEP2 §5: what saving this whole type snapshot would change (D-534, D-535, D-545).
+   *  `moment` carries `names` and `terminology` beside the resolver moment. Only the identity
+   *  bridge asks (D-443). */
+  identityPreviewType: (cfg: IdentityCfg, moment: IdentityMoment & { names: Record<string, string>; terminology: Record<string, string> }, change: Json): TypePreview =>
+    JSON.parse(wasm.identityPreviewType(JSON.stringify(cfg), JSON.stringify(moment), JSON.stringify(change))),
   /** R2r: capability names needed by prefix + ops, filtered to the exact names the server's
    *  welcome acknowledged (`[]` on an older server enables nothing; D-536). */
   needsForOps: (prefix: Json[], ops: Json[], enabledCaps: readonly string[]): string[] =>
