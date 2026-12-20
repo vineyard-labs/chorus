@@ -315,6 +315,10 @@ def main():
                 run_perf_warmup(profile, selected[0], env=env)
             for name in selected:
                 run(cargo_test(profile, perf_args(name)), env=env)
+            web = os.path.join(ROOT, 'web')
+            if os.path.isdir(os.path.join(web, 'node_modules')):
+                run(['node', 'web/build-core.mjs'])
+                run(['npm', 'test', '--', 'acting-perf.test.ts'], cwd=web, env={'PERF': '1'})
         else:
             # both lists are skipped: they fail for another checkout's compile, not the commit
             skip = [a for name in timing_tests(profile) for a in ('--skip', name)]
