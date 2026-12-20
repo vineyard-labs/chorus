@@ -1054,4 +1054,76 @@ class ChatExclusionsTest {
             assertTrue(path, files.getValue(path).contains("rememberDeviceChatRevision(model)"))
         assertFalse(files.getValue("ui/RemapReview.kt").contains("lazy { ChatOrganize.shown(model) }"))
     }
+
+    /** M2 (r2c-android-v3-opus): Home handover card and ack must obey chat exclusions. */
+    @Test fun homeHandoverCardAndAckObeyExclusions() {
+        // Real D-132 Handover channel projected through core; exclude Kai from Handover.
+        val kai = D132Ops.NAI
+        val h1 = D132Ops.u(0x601)
+        val specs = D132Ops.system() + listOf(
+            D132Ops.Spec("member.create", "account:${D132Ops.ME}", kai,
+                JSONObject().put("name", "Kai").put("color", "#7FA8F0")),
+            D132Ops.send(D132Ops.HANDOVER, h1, "Feed the cat", listOf(D132Ops.AMY),
+                JSONObject().put("handover", JSONObject().put("deliver", "now")), D132Ops.T0 + 1000),
+            D132Ops.Spec("front.switch", "account:${D132Ops.ME}", D132Ops.u(0x602),
+                JSONObject().put("entries", JSONArray().put(
+                    JSONObject().put("subject_type", "member").put("subject_id", kai)
+                        .put("level", "front").put("is_primary", true)
+                )), D132Ops.T0 + 2000),
+            D132Ops.Spec("pref.set", "account:${D132Ops.ME}", null,
+                ChatExclusions.exclusionPayload(D132Ops.HANDOVER, listOf(kai)), D132Ops.T0 + 3000),
+        )
+        val model = D132Ops.model(specs)
+        val handoverChat = Special.channel(model, Special.HANDOVER)!!
+        val acknowledger = Handover.reader(model, D132Ops.ME)
+        assertEquals(kai, acknowledger?.id)
+        // Excluded Kai fronting hides Handover from the chat lists.
+        assertFalse(ChatOrganize.shown(model, accountId = D132Ops.ME)(handoverChat.id))
+        // The Home handover card helper hides it too, and ackActing refuses to ack as Kai.
+        assertFalse(Handover.homeVisible(model, D132Ops.ME, handoverChat))
+        val refused = Handover.ackActing(model, D132Ops.ME, handoverChat, acknowledger)
+        assertEquals(ChatSpeaker.Acting.Refused(kai), refused)
+        assertNull(ChatSpeaker.actingId(refused))
+
+        // Without Kai excluded (or when an allowed member fronts), card shows and ack succeeds.
+        val unexcludedSpecs = specs.filterNot { it.kind == "pref.set" }
+        val shownModel = D132Ops.model(unexcludedSpecs)
+        val shownChat = Special.channel(shownModel, Special.HANDOVER)!!
+        assertTrue(Handover.homeVisible(shownModel, D132Ops.ME, shownChat))
+        assertEquals(ChatSpeaker.Acting.As(kai), Handover.ackActing(shownModel, D132Ops.ME, shownChat, acknowledger))
+
+        // Source scan: HomeScreen.kt gates the handover card on homeVisible (keyed on chatRefresh)
+        // and routes handover.ack through Handover.ackActing + ChatSpeaker.actingId (`memberId = actor`).
+        val files = sourceFiles()
+        val homeScreen = files.getValue("ui/HomeScreen.kt")
+        assertTrue(homeScreen.contains("Handover.homeVisible(model, accountId, handoverChat)"))
+        assertTrue(homeScreen.contains("remember(model, accountId, handoverChat, chatRefresh)"))
+        assertTrue(homeScreen.contains("Handover.ackActing(model, accountId, chat, acknowledger)"))
+        assertTrue(homeScreen.contains("ChatSpeaker.actingId(acting)"))
+        assertFalse(Regex("""memberId\s*=\s*speaker\.id""").containsMatchIn(homeScreen))
+        val ackLiteral = Regex(""""handover\.ack"""")
+        val ackMember = Regex(""""handover\.ack"[\s\S]{0,300}?memberId\s*=\s*([\w.?]+)""")
+        fun handoverAckIssues(srcFiles: Map<String, String>): List<String> = buildList {
+            for ((path, src) in srcFiles) {
+                val hits = ackLiteral.findAll(src).count()
+                if (hits == 0) continue
+                if (path != "ui/Chat.kt" && path != "ui/HomeScreen.kt") add("$path: unlisted handover.ack writer")
+                val matched = ackMember.findAll(src).toList()
+                if (matched.size != hits) add("$path: handover.ack without memberId (${matched.size}/$hits)")
+                for (m in matched) if (m.groupValues[1] != "actor") add("$path: ${m.value}")
+            }
+        }
+        assertEquals(listOf("ui/Chat.kt", "ui/HomeScreen.kt"),
+            files.filterValues { ackLiteral.containsMatchIn(it) }.keys.sorted())
+        assertEquals(emptyList<String>(), handoverAckIssues(files))
+        assertEquals(2, files.values.sumOf { ackMember.findAll(it).count() })
+        val plantedHome = files + ("ui/HomeScreen.kt" to homeScreen.replaceFirst("memberId = actor", "memberId = acknowledger.id"))
+        assertTrue(handoverAckIssues(plantedHome).any { it.contains("ui/HomeScreen.kt") && it.contains("acknowledger.id") })
+        val plantedSecond = files + ("ui/HomeScreen.kt" to "$homeScreen\nchorus.create(\"handover.ack\", id, Handover.ackPayload(id, m.id), scope = s, memberId = m.id)")
+        assertTrue(handoverAckIssues(plantedSecond).any { it.contains("ui/HomeScreen.kt") && it.contains("m.id") })
+        val plantedNoMember = files + ("ui/HomeScreen.kt" to homeScreen.replaceFirst(", memberId = actor", ""))
+        assertTrue(handoverAckIssues(plantedNoMember).any { it.contains("without memberId") })
+        val plantedFile = files + ("ui/X.kt" to """chorus.create("handover.ack", id, Handover.ackPayload(id, m.id), scope = s, memberId = m.id)""")
+        assertTrue(handoverAckIssues(plantedFile).any { it.contains("ui/X.kt") && it.contains("unlisted") })
+    }
 }

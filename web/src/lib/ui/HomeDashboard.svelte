@@ -40,7 +40,7 @@
   import { core } from '../core';
   import { openComposer } from '../journal-compose.svelte';
   import { specialChannels } from '../special';
-  import { ackPayload, bodyIntervals, handoverMessages, handoverView, homeCard } from '../handover';
+  import { bodyIntervals, handoverAckRefusedLine, handoverMessages, handoverView, homeCard, homeHandoverVisible, queueHandoverAckNow } from '../handover';
 
   let { projection, dark, onswitch }: { projection: Projection; dark: boolean; onswitch: (front?: string, addTo?: string) => void } = $props();
   const accountId = $derived(sync.accountId);
@@ -150,14 +150,16 @@
   const hoChannel = $derived(person || !shown.includes('handover') ? undefined : specialChannels(projection, accountId).handover);
   const hoCard = $derived.by(() => {
     void projection.front_systems;
-    if (!hoChannel) return null;
+    if (!hoChannel || !homeHandoverVisible(projection, accountId, hoChannel)) return null;
     const list = handoverMessages(projection, hoChannel.id);
     if (!list.length) return null;
     const view = handoverView(projection, accountId, hoChannel.id, bodyIntervals(projection, accountId), reader ?? null);
     return homeCard(view, list, (id) => who.get(whoKey('member', id))?.name ?? '', lineage);
   });
   function readHandover(id: string) {
-    if (hoChannel && reader) sync.create('handover.ack', `space:${hoChannel.space_id}`, id, ackPayload(id, reader));
+    const ok = queueHandoverAckNow((kind, scope, entity, payload) => sync.create(kind, scope, entity, payload),
+      projection, accountId, hoChannel, id, reader);
+    error = ok ? '' : handoverAckRefusedLine(reader ? who.get(whoKey('member', reader))?.name : undefined);
   }
 
   // ---- friends right now and new from friends

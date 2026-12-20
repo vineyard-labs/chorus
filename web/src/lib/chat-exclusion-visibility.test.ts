@@ -539,4 +539,48 @@ describe('D-443 device adapter and action choke points', () => {
     expect("sync.create('message.delete', scope, m.id, {})").not.toMatch(rawWrite);
     expect(src).toContain('canSpeakInChat(projection, sync.accountId, current.id, m.id');
   });
+
+  it('routes all web handover.ack writers through queueHandoverAckNow and Home visibility/refusal', () => {
+    const root = fileURLToPath(new URL('./', import.meta.url));
+    const files: string[] = [];
+    const walk = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        const path = join(dir, name);
+        if (statSync(path).isDirectory()) {
+          if (!['testing', 'node_modules'].includes(name) && !path.replaceAll('\\', '/').endsWith('/core/pkg')) walk(path);
+        } else if (/\.(ts|svelte)$/.test(name) && !/\.test(\.kit)?\.ts$/.test(name)) files.push(path);
+      }
+    };
+    walk(root);
+    const rel = (f: string) => f.slice(root.length).replaceAll('\\', '/');
+    const ackLiteral = /['"\x60]handover\.ack['"\x60]/;
+    const rawAck = /\bsync\s*\.\s*create\s*\([^,;]*?['"\x60]handover\.ack['"\x60]/;
+    const writers = (srcByFile: Map<string, string>) =>
+      [...srcByFile.entries()].filter(([, src]) => ackLiteral.test(src)).map(([path]) => path).sort();
+    const srcByFile = new Map(files.map((f) => [rel(f), readFileSync(f, 'utf8')]));
+    expect(writers(srcByFile)).toEqual(['handover.ts']);
+
+    const homeSrc = srcByFile.get('ui/HomeDashboard.svelte')!;
+    expect(homeSrc).toContain('homeHandoverVisible(projection, accountId, hoChannel)');
+    expect(homeSrc).toContain('queueHandoverAckNow(');
+    expect(homeSrc).toContain('handoverAckRefusedLine(');
+    expect(homeSrc).not.toMatch(rawAck);
+
+    const chatSrc = srcByFile.get('ui/Chat.svelte')!;
+    expect(chatSrc).toContain('queueHandoverAckNow(');
+    expect(chatSrc).toContain('{ viewingAs }');
+    expect(chatSrc).not.toMatch(rawAck);
+
+    // Planted bypasses must be caught by both the literal allow-list and the raw create scan.
+    const plantedFiles = new Map(srcByFile);
+    plantedFiles.set('ui/Other.svelte', "sync.create('handover.ack', scope, id, ackPayload(id, reader))");
+    expect(writers(plantedFiles)).toEqual(['handover.ts', 'ui/Other.svelte']);
+    for (const planted of [
+      "sync.create('handover.ack', `space:${hoChannel.space_id}`, id, ackPayload(id, reader))",
+      'sync . create (\n  "handover.ack", scope, id, payload)',
+    ]) {
+      expect(planted).toMatch(rawAck);
+      expect(planted).toMatch(ackLiteral);
+    }
+  });
 });

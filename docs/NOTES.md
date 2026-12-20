@@ -5198,6 +5198,7 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   4fb74b47 (2026-11-29) has this gap; writers' own bench runs (with `--ignored`) were the only check.
 - Fixed: `verify.perf_args` adds `--include-ignored` (scripts/test_verify.py guards it). Each list
   entry already matches exactly one test (`listed_tests`), so nothing else ignored is swept in.
+- Warm-up (2026-12-20): `--perf` runs the first selected timing test once untimed and discards its result before the timed loop so binaries, page cache and CPU frequency are warm.
 - Reading a gate log: a budget test that says `ignored` in the perf section is a gate bug, not a pass.
 
 ## Identity R2a2: reference/server refusal order for foreign-scope relation writes (2026-12-17)
