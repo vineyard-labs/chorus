@@ -12,8 +12,28 @@ beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.w
 it('shares the renewal contract with core', () => {
   for (const c of cases) expect(core.maybeRenewTimeRules(c.input)).toEqual(c.expected);
   expect(() => core.maybeRenewTimeRules({ now: NOW,
-    time_rules: { tz: 'Etc/UTC', covered_until: 0, transitions: [[-1, 0]] },
+    time_rules: { tz: 'Etc/UTC', covered_until: -1, transitions: [[-2, 0]] },
   })).toThrow(/cutoff/);
+});
+
+it.each(['plan', 'sampling', 'validation'])('backs off after %s failure', phase => {
+  const client = { accountCaughtUp: true, accountId: phase, accountScope: 'account:' + phase, mayWriteCapability: () => true, create: vi.fn() };
+  const p = { rows: {} } as Projection;
+  const call = vi.spyOn(core, 'maybeRenewTimeRules');
+  try {
+    if (phase === 'sampling') call.mockReturnValueOnce({ tz: 'Invalid/Zone', start: 0, end: 1, delay: 1 });
+    else {
+      if (phase === 'validation') call.mockReturnValueOnce({ tz: 'Etc/UTC', start: 0, end: 1, delay: 1 });
+      call.mockImplementationOnce(() => { throw new Error('rejected'); });
+    }
+    expect(() => maybeRenewTimeRules(client, p, NOW)).toThrow();
+    call.mockClear();
+    maybeRenewTimeRules(client, p, NOW + 1);
+    expect(call).not.toHaveBeenCalled();
+    expect(client.create).not.toHaveBeenCalled();
+    maybeRenewTimeRules(client, p, NOW + 86400000);
+    expect(client.create).toHaveBeenCalledOnce();
+  } finally { call.mockRestore(); }
 });
 
 it('projects the written schedule through core', () => {

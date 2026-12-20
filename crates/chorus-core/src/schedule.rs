@@ -14,14 +14,13 @@ pub fn maybe_renew_time_rules(input: &Value) -> Result<Value, String> {
     if same && left >= 90 * DAY {
         return Ok(json!({"delay": left - 90 * DAY + 1}));
     }
-    // Never sample an unbounded gap. A nonempty schedule needs an accurate
-    // offset at its cutoff for merge_time_rules, so don't invent missing history.
+    // merge_time_rules needs the actual offset at the cutoff, even after years offline.
+    // Empty histories have no boundary to preserve.
     let history = now.saturating_sub(366 * DAY);
-    let start = if left < -10 * 366 * DAY {
-        if old["transitions"].as_array().is_some_and(|a| !a.is_empty()) {
-            return Err("time_rules cutoff over ten years old".into());
-        }
+    let start = if left < -10 * 366 * DAY && old["transitions"].as_array().is_none_or(Vec::is_empty) {
         history
+    } else if until < 0 {
+        return Err("time_rules cutoff before 1970".into());
     } else {
         history.min(until)
     };
