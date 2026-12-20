@@ -136,7 +136,7 @@ function bypass(source: string, file = '') {
   const key = 'see_messages|see|act|present|inseparable|shown|listed|side|posts|one_shown';
   if (!new RegExp('\\b(' + key + ')\\b').test(text)) return false;
   if (new RegExp(String.raw`(?:(?<!\.)\.\s*|[\w\])?]\s*(?:\?\.)?\[\s*['"\x60])(?:${key})\b`).test(text)) return true;
-  const script = file.endsWith('.svelte') ? text.match(/<script[^>]*>([\s\S]*?)<\/script>/)?.[1] ?? '' : text;
+  const script = file.endsWith('.svelte') ? Array.from(text.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g), m => m[1]).join('\n') : text;
   const tree = ts.createSourceFile('scan.ts', script, ts.ScriptTarget.Latest, true);
   const effect = new RegExp('^(' + key + ')$');
   function reads(node: ts.Node): boolean {
@@ -153,6 +153,7 @@ it('D-443 catches planted relationship reads outside the bridge', () => {
       `const { fields: { ${key} } } = row`, `function f({ ${key} }) {}`, `({ ${key} }) => true`]) expect(bypass(read), read).toBe(true);
   }
   const root = new URL('../', import.meta.url);
+  expect(bypass('<script module></script><script>function f({ see }) {}</script>', 'two.svelte')).toBe(true);
   const files = readdirSync(root, { recursive: true }).map(f => String(f).replaceAll('\\', '/'))
     .filter(f => /\.(ts|svelte)$/.test(f) && !/\.test\.|\/testing\/|\/pkg\/|^lib\/identity-device\.ts$/.test(f));
   expect(files.filter(f => bypass(readFileSync(new URL(f, root), 'utf8'), f))).toEqual([]);

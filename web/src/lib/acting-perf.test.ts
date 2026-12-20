@@ -23,6 +23,8 @@ it('resolves a changed Dual account chat list in one wasm call', async () => {
     const p = JSON.parse(replica.projection()) as Projection;
     const row = (fields: Record<string, unknown>) => ({ exists: true, fields });
     p.rows.member = Object.fromEntries(members.map(id => [id, row({ name: id, account_id: ME })]));
+    // Search forces private membership even when the list preference is off.
+    p.rows.pref = { '||chat.hide_private': row({ value: false }) };
     p.rows.space = { s: row({ kind: 'internal', owner_account_id: ME }) };
     const channels = members.slice(0, 200).map(id => ({
       id: 'c' + id, name: id, archived: false, kind: 'text' as const, space_id: 's', member_ids: [],

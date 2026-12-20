@@ -2894,7 +2894,8 @@ pub fn maybe_renew_time_rules(input: &str) -> Result<String, String> {
 /// `member`, `speakers` and `listed`. A missing `query` or key leaves those results null; an
 /// explicit `listed: null` is `"any"`, `[]` is `{"only":[]}`, and only a present key is answered.
 ///
-/// Returns the 13-key DTO `{counted, chatAccess, maySpeak, side, profilePosts, audience, listed,
+/// Optional query results include `deviceSpeakers`, `authorship`, `deviceExcluded` and `deviceList`.
+/// The base fields are `{counted, chatAccess, maySpeak, side, profilePosts, audience, listed,
 /// shown, hiddenLists, hiddenFronts, dualGroups, closedCycles, nextExpiryMs}`. `listed` is the
 /// ordered direct `Counted.edges[listed]` array (empty if absent); `dualGroups` is from the same
 /// `display_rules` pass as `hiddenLists`/`hiddenFronts`; `nextExpiryMs` is
