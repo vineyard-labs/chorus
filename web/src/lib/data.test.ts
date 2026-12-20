@@ -31,7 +31,7 @@ describe('data helpers', () => {
     }, sets: {}, fronts: {}, opaque: 0 } as unknown as Projection;
     expect(relationshipTypes(p)).toEqual([{ id: 'friend', name: 'Friend', inverse_name: 'Friend of', is_symmetric: true, color: undefined }]);
     expect(relationships(p)).toEqual([{ id: 'link', from_member_id: 'm1', to_kind: 'external', to_id: undefined, to_label: 'Sam',
-      type_id: 'friend', note: undefined, visibility: { mode: 'private' } }]);
+      type_id: 'friend', note: undefined, visibility: { mode: 'private' }, since_at: null, until_at: null, certain: true }]);
   });
   it('reads live buckets and only present follower assignments', () => {
     const p = { rows: { bucket: {
