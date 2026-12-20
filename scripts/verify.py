@@ -330,7 +330,9 @@ def main():
 
     if build_web:
         run(['npm', 'run', 'check'], cwd=web)
-        run(['npm', 'test'], cwd=web)
+        # The isolated perf run above already exercised the acting reader assertions.
+        exclude = ['--', '--exclude', 'src/lib/acting-perf.test.ts'] if perf else []
+        run(['npm', 'test', *exclude], cwd=web)
         run(['npm', 'run', 'build'], cwd=web)
         bundle_budgets(os.path.join(web, 'dist'))
     elif 'web' in stages:
@@ -340,7 +342,7 @@ def main():
     if android and os.path.exists(gradlew):
         # JVM unit tests load the host debug build of chorus-ffi (core-bridge/build.gradle.kts)
         run(['cargo', 'build', '-p', 'chorus-ffi'])
-        env = {}
+        env = {'PERF': '1'} if perf else {}
         jbr = r'C:\Program Files\Android\Android Studio\jbr'
         if os.name == 'nt' and os.path.isdir(jbr):
             env['JAVA_HOME'] = jbr
