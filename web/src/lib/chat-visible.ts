@@ -117,9 +117,15 @@ export function deviceChatGuard(p: Projection, accountId: string, viewingAs: str
     maySpeak(channel, memberId) {
       if (!knownChannel(channel) || !isOwnMember(memberId)) return false;
       if (!mayBeAffected(channel)) return true;
+      if (acting) return identity.composer(channel.id, at()).deviceSpeakers?.includes(memberId) === true;
       return identity.resolution(channel.id, memberId, at()).maySpeak === true;
     },
   };
+}
+
+/** Reuse the same own-member index and batched permission answer for the picker. */
+export function chatSpeakerCheck(p: Projection, account: string, viewingAs: string | null) {
+  return deviceChatGuard(p, account, viewingAs).maySpeak;
 }
 
 export function privateSpeakers(p: Projection, account: string, channel: string, reader: string | null) {

@@ -70,7 +70,7 @@ export function channelReaders(
   const named = p.front_systems?.[account];
   if (hasRelationRows(p)) {
     const pool = purposePool(p, account, channelFrontId(p, account, channel), 'reading');
-    const excluded = new Set(deviceIdentity(p, account).resolution(channel).deviceExcluded);
+    const excluded = new Set(deviceIdentity(p, account).composer(channel).deviceExcluded);
     return core.readReadersForFront(perMember, pool.map(e => ({
       subject_type: 'member', subject_id: e.member, layer_id: e.layers?.[0] ?? '', is_primary: !!e.primary,
     })), ownMembers.filter(id => !excluded.has(id)));

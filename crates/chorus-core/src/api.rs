@@ -2806,6 +2806,8 @@ struct IdentityCfgIn {
 
 #[derive(Deserialize, Default)]
 struct IdentityQueryIn {
+    #[serde(default, rename = "deviceSpeakers")]
+    device_speakers: bool,
     #[serde(default, rename = "deviceList")]
     device_list: bool,
     #[serde(default, rename = "deviceView")]
@@ -2842,6 +2844,8 @@ struct IdentityMomentIn {
 
 #[derive(serde::Serialize)]
 struct IdentityResolutionOut<'a> {
+    #[serde(rename = "deviceSpeakers", skip_serializing_if = "Option::is_none")]
+    device_speakers: Option<Vec<String>>,
     #[serde(rename = "deviceExcluded", skip_serializing_if = "Vec::is_empty")]
     device_excluded: Vec<String>,
     #[serde(rename = "deviceList", skip_serializing_if = "Option::is_none")]
@@ -2929,6 +2933,7 @@ pub fn identity_resolve(cfg_json: &str, moment_json: &str) -> Result<String, Str
         &m.chats,
         m.reader.as_deref(),
         crate::identity::access::Query {
+            device_speakers: m.query.as_ref().is_some_and(|q| q.device_speakers),
             channel,
             member,
             speakers,
@@ -2938,7 +2943,8 @@ pub fn identity_resolve(cfg_json: &str, moment_json: &str) -> Result<String, Str
     );
     let (_, gt) = crate::identity::timed_bounds(&cfg, m.at);
     let out = IdentityResolutionOut {
-        device_excluded: answers.device_excluded,
+        device_excluded: if answers.device_speakers.is_some() { answers.device_excluded } else { Vec::new() },
+        device_speakers: answers.device_speakers,
         device_list: m.query.as_ref().filter(|q| q.device_list).map(|_| {
             use crate::identity::access::{Query, resolve_queries};
             m.chats

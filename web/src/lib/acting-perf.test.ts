@@ -4,7 +4,9 @@ import { core, loadCore } from './core';
 import { WebReplica } from './core/pkg/chorus_wasm.js';
 import { dualOps, dualRow, front, rowId, typeOps } from './testing/dual-fixture';
 import { ME, NOW, who } from './testing/lineage-fixture';
-import { chatShown } from './chat-visible';
+import { chatShown, deviceChatGuard } from './chat-visible';
+import { searchView } from './search-view';
+import type { MessageRow } from './data';
 import type { Projection } from './sync/client';
 
 it('resolves a changed Dual account chat list in one wasm call', async () => {
@@ -30,5 +32,14 @@ it('resolves a changed Dual account chat list in one wasm call', async () => {
     console.log('Dual list pass (ms)', performance.now() - start);
     expect(visible).toHaveLength(200);
     expect(spy).toHaveBeenCalledTimes(1);
+    const search = searchView(p, ME);
+    const results = channels.filter(c => search({ id: c.id, account_id: ME, channel_id: c.id,
+      visibility: { mode: 'all' } } as MessageRow));
+    const guard = deviceChatGuard(p, ME);
+    const speakers = members.filter(id => guard.maySpeak(channels[0], id));
+    console.log('List, search and active composer pass (ms)', performance.now() - start);
+    expect(results).toHaveLength(200);
+    expect(speakers).toHaveLength(500);
+    expect(spy.mock.calls.length).toBeLessThanOrEqual(3);
   } finally { replica.free(); vi.restoreAllMocks(); }
 }, 60000);

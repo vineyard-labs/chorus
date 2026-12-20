@@ -93,6 +93,7 @@ interface CachedResolution {
 }
 
 export interface DeviceIdentity {
+  composer(channel: string, now?: number): IdentityResolution;
   /** Ask the §5.7 device view for one channel (and optionally one member's composer). */
   resolution(channel: string | null, member?: string | null, now?: number): IdentityResolution;
   /** Additional stage-4 questions (audience, side and profile posts). */
@@ -196,6 +197,9 @@ export function deviceIdentity(
   };
 
   resolver = {
+    composer(channel, now = Date.now()) {
+      return this.query({ channel, deviceView: true, deviceSpeakers: true }, now);
+    },
     resolution(channel, member = null, now = Date.now()) {
       resumeSub();
       const value = ask(now, `${channel ?? ''}\u0000${member ?? ''}`, channel == null ? undefined : { deviceView: true, channel, member });

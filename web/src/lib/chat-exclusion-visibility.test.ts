@@ -537,6 +537,7 @@ describe('D-443 device adapter and action choke points', () => {
       "sync.create(\n  on ? 'reaction.add' : 'reaction.remove', scope, m.id, payload)",
     ]) expect(planted).toMatch(rawWrite);
     expect("sync.create('message.delete', scope, m.id, {})").not.toMatch(rawWrite);
-    expect(src).toContain('canSpeakInChat(projection, sync.accountId, current.id, m.id');
+    expect(src).toContain('speakerAllowed = $derived(chatSpeakerCheck(projection, sync.accountId, viewingAs))');
+    expect(src).toContain('speakerAllowed(current, m.id)');
   });
 });

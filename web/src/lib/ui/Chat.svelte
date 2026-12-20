@@ -52,7 +52,7 @@
   import { startFrom } from '../new-chat';
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
-  import { canSendNow, canSpeakAllInChat, canSpeakInChat, privateSpeakers, chatShown, latestEditableMessage, privacyChannel, queueEditNow, queueReactionNow } from '../chat-visible';
+  import { canSendNow, canSpeakAllInChat, canSpeakInChat, chatSpeakerCheck, privateSpeakers, chatShown, latestEditableMessage, privacyChannel, queueEditNow, queueReactionNow } from '../chat-visible';
   import { executeStagedSend, type SendSnapshot } from '../chat-send';
   import { andNames, asRead, authorIds, authorText, closedFor, closedLine, COMPOSER_CLOSED, lineageOf, nextClosedAnnouncement, privateWith, readMarks, resolveMemberPool, subjectLine, type ClosedAnnouncementState } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
@@ -214,10 +214,11 @@
   // the speaker chip before anyone picks: one rule in core (SPEC §5.2)
   // in a private chat only its members of ours speak (D-098; the server refuses anyone else)
   const liveTargets = $derived(lineage ? new Set(lineage.currentIds(members(projection).map((m) => m.id))) : null);
+  const speakerAllowed = $derived(chatSpeakerCheck(projection, sync.accountId, viewingAs));
   const ownSenders = $derived(closedForUs ? [] : members(projection).filter((m) =>
     canWriteAs(projection, m.id, sync.accountId) &&
     (sides?.mine.length ? allowedMine.includes(m.id) : !liveTargets || liveTargets.has(m.id)) &&
-    (!current || canSpeakInChat(projection, sync.accountId, current.id, m.id, { viewingAs }))));
+    (!current || speakerAllowed(current, m.id))));
   const lastOwnAuthors = $derived(msgs.findLast((m) => m.account_id === sync.accountId && !m.deleted)?.authors ?? []);
   const liveFronting = $derived(resolveMemberPool(lineage, frontingMembers));
   // the room's speakers (D-103): the composer offers each with a tap; their messages sit on our side

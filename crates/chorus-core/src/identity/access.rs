@@ -684,9 +684,11 @@ pub fn server_chat_policy(cfg: &Config, c: &Counted, chats: &Chats, channel: &st
 
 /// §1.3 stage 4: whether a member can speak under the strict, cross-language chat rules.
 pub fn may_speak(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, member: &str) -> bool {
-    chat_at(cfg, c, chats, channel, None, &mut Descent::default(), Membership::Strict)
-        .into_speakers()
-        .allows(Some(member))
+    speaker_policy(cfg, c, chats, channel).allows(Some(member))
+}
+
+fn speaker_policy(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> Speakers {
+    chat_at(cfg, c, chats, channel, None, &mut Descent::default(), Membership::Strict).into_speakers()
 }
 
 /// §1.3 stage 4 / D-102, D-103: the members whose messages sit on our side when `speakers` speak.
@@ -821,6 +823,7 @@ pub fn profile_posts(cfg: &Config, c: &Counted, member: &str) -> Vec<String> {
 
 /// R2r device resolver's optional stage-4 query answers, one DTO field each.
 pub struct QueryAnswers {
+    pub device_speakers: Option<Vec<String>>,
     pub device_excluded: Vec<String>,
     pub chat: Option<ChatAccess>,
     pub speak: Option<bool>,
@@ -834,6 +837,7 @@ pub struct QueryAnswers {
 /// (`Some(Some(list))`, where `[]` is restricted to nobody).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Query<'a> {
+    pub device_speakers: bool,
     /// §5.7: account-local lists and composer also respect internal exclusions.
     pub device_view: bool,
     pub channel: Option<&'a str>,
@@ -862,27 +866,29 @@ pub fn resolve_queries(cfg: &Config, c: &Counted, chats: &Chats, reader: Option<
             if answer.determined && answer.space == SpaceKind::Internal && !answer.excluded.is_empty() {
                 apply_exclusions(&mut answer, ch, &here_pool(cfg, c), false);
             }
-            composer_open = answer.determined
-                && !answer.malformed
-                && answer.access.visible
-                && !q.member.is_some_and(|id| answer.excluded.iter().any(|m| m == id));
+            composer_open = answer.determined && !answer.malformed && answer.access.visible;
             device_excluded = answer.excluded;
         }
         answer.access
     });
-    let speak_answer = match (q.channel, q.member) {
-        (Some(ch), Some(m)) if composer_open && !m.is_empty() && cfg.members.contains_key(m) => {
-            Some(may_speak(cfg, c, chats, ch, m))
-        }
-        (Some(_), Some(_)) => Some(false),
-        _ => None,
+    let batch = q.device_view && q.device_speakers;
+    let policy = q.channel.filter(|_| batch || q.member.is_some()).map(|ch| speaker_policy(cfg, c, chats, ch));
+    let allows = |m: &str| {
+        composer_open
+            && !m.is_empty()
+            && cfg.members.contains_key(m)
+            && !device_excluded.iter().any(|id| id == m)
+            && policy.as_ref().is_some_and(|p| p.allows(Some(m)))
     };
+    let speak_answer = q.channel.and(q.member).map(allows);
+    let device_speakers = batch.then(|| cfg.members.keys().filter(|m| allows(m)).cloned().collect());
     let side_answer = q.speakers.map(|speakers| side(cfg, c, speakers));
     let posts_answer = q
         .member
         .map(|m| if m.is_empty() || !cfg.members.contains_key(m) { Vec::new() } else { profile_posts(cfg, c, m) });
     let audience_answer = q.listed.map(|listed| audience(cfg, c, listed));
     QueryAnswers {
+        device_speakers,
         device_excluded,
         chat: chat_answer,
         speak: speak_answer,
