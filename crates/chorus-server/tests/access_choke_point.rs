@@ -960,6 +960,10 @@ const RULES: &[Rule] = &[
             AllowEntry { file: "crates/chorus-core/src/identity/expand.rs", reason: "core stage 3 lineage resolution" },
             AllowEntry { file: "crates/chorus-core/src/identity/remap.rs", reason: "core remap preview" },
             AllowEntry {
+                file: "crates/chorus-core/src/identity/preview.rs",
+                reason: "core effect-change preview (R2p, D-545): replays stages 3-4 per atom assignment, so it resolves lineage as they do",
+            },
+            AllowEntry {
                 file: "crates/chorus-core/src/identity/held.rs",
                 reason: "core held-changes ledger (I2a1, IDENTITY §8): which fronts a remap makes ambiguous",
             },
@@ -981,6 +985,11 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-server/src/access/identity.rs",
                 func: "front_and_audience_front",
                 reason: "`ChatReader`: which stored member audiences reach the front, from core's `audience`",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/identity/preview.rs",
+                func: "facts",
+                reason: "core effect-change preview (R2p, D-545): before/after chat facts from core's own stage-4 kept set",
             },
             FnAllow {
                 file: "crates/chorus-core/src/access/reference/gates.rs",
