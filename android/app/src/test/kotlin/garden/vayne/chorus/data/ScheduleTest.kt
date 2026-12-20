@@ -35,6 +35,59 @@ class ScheduleTest {
         assertEquals("Asia/Manila", writes.last().getJSONObject("time_rules").getString("tz"))
     }
 
+    @Test fun renewalRequiresThisSocketAccountCatchUpAndWritableWelcome() {
+        val ack = CapabilityAck()
+        val gate = ScheduleGate()
+        val saved = mutableMapOf<String, String>()
+        val writer = Schedule(saved::get, { k, v -> saved[k] = v }, { saved.remove(it) })
+        var writes = 0
+        fun check(socket: Long) {
+            writer.check("a", gate.ready(socket, ack.mayWrite("ident4", "base", "a")), null, 1728000000000L) { writes++ }
+        }
+        fun welcome(cap: String) {
+            gate.reset()
+            ack.welcome(JSONObject().put("account_id", "a").put("enabled_caps", org.json.JSONArray().put(cap)), "base", "a")
+        }
+        welcome("ident2")
+        gate.caught(1, "account:a", "account:a")
+        check(1)
+        welcome("ident4")
+        check(1)
+        gate.caught(1, "space:a", "account:a")
+        check(1)
+        gate.caught(1, "account:a", "account:a")
+        check(2)
+        assertEquals(0, writes)
+        assertTrue(saved.isEmpty())
+        gate.caught(2, "account:a", "account:a")
+        check(2)
+        assertEquals(1, writes)
+    }
+
+    @Test fun newTimezoneClockBypassesRetryAndBindsPatch() {
+        val saved = mutableMapOf<String, String>()
+        val writer = Schedule(saved::get, { k, v -> saved[k] = v }, { saved.remove(it) })
+        val now = 1728000000000L
+        val clock = "000000000005-0001-00000002"
+        writer.check("a", true, null, now) { error("write failed") }
+        val fields = JSONObject().put("time_rules", JSONObject().put("tz", "Etc/UTC")
+            .put("tz_clock", clock).put("covered_until", now))
+        var landed: String? = null
+        writer.check("a", true, fields, now + 1) { landed = it.getJSONObject("time_rules").getString("tz_clock") }
+        assertEquals(clock, landed)
+    }
+
+    @Test fun landedRenewalClearsAttempt() {
+        val saved = mutableMapOf<String, String>()
+        val writer = Schedule(saved::get, { k, v -> saved[k] = v }, { saved.remove(it) })
+        val now = 1728000000000L
+        var fields: JSONObject? = null
+        writer.check("a", true, null, now) { fields = it }
+        assertTrue(saved.isNotEmpty())
+        writer.check("a", true, fields, now + 1) { fail() }
+        assertTrue(saved.isEmpty())
+    }
+
     @Test fun failedWriteBacksOffAcrossRestart() {
         val saved = mutableMapOf<String, String>()
         fun restart() = Schedule(saved::get, { k, v -> saved[k] = v })

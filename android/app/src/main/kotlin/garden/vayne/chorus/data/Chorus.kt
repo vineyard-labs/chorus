@@ -80,6 +80,9 @@ class Chorus private constructor(private val ctx: Context) {
     private val _status = MutableStateFlow(Status.Loading)
     val status: StateFlow<Status> = _status
     private val capabilityAck = CapabilityAck()
+    private val scheduleGate = ScheduleGate()
+    private val schedule = Schedule({ store.get(it) }, { key, value -> store.put(key, value) }, { store.remove(it) })
+    private var scheduleTimer: Job? = null
     private val _capabilities = MutableStateFlow(CapabilityAck.Snapshot())
     /** Reactive capability snapshot (D-536): exact server ack, writable state, stated caps. */
     val capabilities: StateFlow<CapabilityAck.Snapshot> = _capabilities
@@ -178,9 +181,7 @@ class Chorus private constructor(private val ctx: Context) {
             _model.collectLatest { model -> if (model.acting) DeviceChatRefresh.watch(model) }
         }
         scope.launch {
-            DeviceChatRefresh.revision.collect {
-                if (_model.value.acting) rebuild()
-            }
+            DeviceChatRefresh.refreshRendered({ _model.value }) { rebuild() }
         }
         scope.launch {
             try { start() } catch (e: Exception) { storageFailed(e) }
@@ -666,18 +667,14 @@ class Chorus private constructor(private val ctx: Context) {
         frontHistories.lastLeaves(account, _frontHistoryRevision.value) { r.lastLeaves(account) }
     }
 
-    private val schedule = Schedule({ store.get(it) }, { key, value -> store.put(key, value) })
-    private var scheduleTimer: Job? = null
-    @Volatile private var caughtSocket: Long? = null
-
     private fun maintainSchedule() {
         scheduleTimer?.cancel()
-        val socket = caughtSocket ?: return
+        val socket = scheduleGate.socket ?: return
         val dev = device ?: return
         val p = projectionCache ?: return
         if (rebuildPending.get()) return
         val fields = p.optJSONObject("rows")?.optJSONObject("system")?.optJSONObject(dev.accountId)?.optJSONObject("fields")
-        fun writable() = current(socket) && caughtSocket == socket && mayWriteCapability("ident4")
+        fun writable() = current(socket) && scheduleGate.ready(socket, mayWriteCapability("ident4"))
         val wait = schedule.check("${dev.base}|${dev.accountId}", writable(), fields, System.currentTimeMillis()) {
             check(writable())
             createOnDispatcher("system.set", dev.accountId, it, accountScope, null, null, null)
@@ -1102,7 +1099,7 @@ class Chorus private constructor(private val ctx: Context) {
                     var welcomeLive = false
                     val out = try {
                         if (kind == "welcome") {
-                            caughtSocket = null
+                            scheduleGate.reset()
                             // Current socket welcome (D-536, SYNC §6.2): invalidate the previous grant
                             // before core validates it, install only after core accepts and it is live,
                             // and always publish (the UI/reactive snapshot sees the change either way).
@@ -1159,8 +1156,8 @@ class Chorus private constructor(private val ctx: Context) {
                     }
                     if (kind == "scope") refreshTypingNames()
                     for (i in 0 until out.length()) webSocket.send(out.getString(i))
-                    if (kind == "caught" && frame?.optString("scope") == accountScope && current(n)) {
-                        caughtSocket = n
+                    if (kind == "caught" && current(n)) {
+                        scheduleGate.caught(n, frame?.optString("scope"), accountScope)
                         maintainSchedule()
                     }
                     if (kind == "caught") recheckWatch?.invoke(frame?.optString("scope").orEmpty())
@@ -1232,7 +1229,7 @@ class Chorus private constructor(private val ctx: Context) {
 
     /** Drop the grant on sign-out, erase, account/server change, storage loss or a fresh local start. */
     private fun clearCapabilities() {
-        caughtSocket = null
+        scheduleGate.reset()
         capabilityAck.clear()
         publishCapabilities()
     }

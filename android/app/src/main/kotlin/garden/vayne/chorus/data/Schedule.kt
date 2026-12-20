@@ -7,7 +7,8 @@ import org.json.JSONObject
 import uniffi.chorus_ffi.maybeRenewTimeRules
 
 /** Called on the replica dispatcher. Core chooses coverage, validates and binds the patch. */
-internal class Schedule(private val read: (String) -> String?, private val save: (String, String) -> Unit) {
+internal class Schedule(private val read: (String) -> String?, private val save: (String, String) -> Unit,
+    private val clear: (String) -> Unit = {}) {
     private val attempts = mutableMapOf<String, JSONObject>()
     private val day = 86_400_000L
 
@@ -20,8 +21,10 @@ internal class Schedule(private val read: (String) -> String?, private val save:
         val last = attempts[key] ?: runCatching { read(key)?.let { JSONObject(it) } }.getOrNull()
         if (last != null && last.optString("zone") == zone && last.opt("clock") == clock) {
             val retry = last.optLong("retry") - now
-            if (retry > 0 && !(old?.optString("tz") == zone && old.optLong("covered_until") >= last.optLong("until", Long.MAX_VALUE)))
-                return minOf(day, retry)
+            if (last.has("until") && old?.optString("tz") == zone && old.optLong("covered_until") >= last.getLong("until")) {
+                attempts.remove(key)
+                runCatching { clear(key) }
+            } else if (retry > 0) return minOf(day, retry)
         }
         fun remember(until: Long? = null) {
             val attempt = JSONObject().put("zone", zone).put("clock", clock).put("retry", now + day).put("until", until)
@@ -50,4 +53,15 @@ internal class Schedule(private val read: (String) -> String?, private val save:
             day
         }
     }
+}
+
+internal class ScheduleGate {
+    @Volatile var socket: Long? = null
+        private set
+
+    fun reset() { socket = null }
+    fun caught(current: Long, scope: String?, accountScope: String) {
+        if (scope == accountScope) socket = current
+    }
+    fun ready(current: Long, writable: Boolean) = current == socket && writable
 }
