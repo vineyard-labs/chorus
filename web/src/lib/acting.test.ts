@@ -50,6 +50,8 @@ it('web_acting_effects_and_expiry_refresh', () => {
       expect(purposePool(p, ME, ME, 'mentions').some(e => e.member === ember)).toBe(live);
       expect(channelReaders(p, ME, 'c', true, [], [wren, ember]).includes(ember)).toBe(live);
       expect(channelSpeaker(p, ME, 'c', { mode: 'front', members: [ember] }).includes(ember)).toBe(live);
+      const pool = deviceIdentity(p, ME).query({ authorshipFront: ME }).authorship;
+      expect(pool?.fronting?.some(f => f.member_id === ember && f.level === '')).toBe(live);
       vi.advanceTimersByTime(50);
     }
   } finally { replica.free(); vi.useRealTimers(); }

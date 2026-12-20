@@ -287,30 +287,6 @@ fn member_id(conn: &Connection, account: &str, who: &str) -> Result<String, Data
     }
 }
 
-/// Stage 3's authorship pool (off the legacy fast path, R2a2) as default-speaker fronters: a
-/// configured front orders by its own pool, an unconfigured account speaks from its `front` level
-/// only, as its legacy table read does. Public only so the fast-path equivalence test can compare
-/// it with the legacy pool; production uses it through [`default_authors`].
-#[doc(hidden)]
-pub fn authorship_fronters(
-    pool: &[chorus_core::identity::expand::Entry],
-    configured: bool,
-) -> Vec<chorus_core::speaker::Fronter> {
-    use chorus_core::speaker::Fronter;
-    pool.iter()
-        .filter(|e| configured || e.layers.iter().any(|l| l == "front"))
-        .map(|e| Fronter {
-            member_id: e.member.clone(),
-            is_primary: e.primary,
-            level: if e.layers.iter().any(|l| l == "front") {
-                "front".into()
-            } else {
-                e.layers.first().cloned().unwrap_or_default()
-            },
-        })
-        .collect()
-}
-
 /// The legacy fast path's authorship pool (before lineage) and whether the account is configured:
 /// a configured account's channel front's owned `authorship` entries, else the open
 /// `front_interval` rows at `front`. Public only so the fast-path equivalence test can compare it
@@ -365,32 +341,21 @@ fn legacy_authorship_fronters_with(
 /// of the legacy Body tables. An unconfigured account nobody fronts for, with one live member,
 /// speaks as that member.
 fn default_authors(conn: &Connection, account: &str, channel: &str, now: i64) -> Result<Vec<String>, DataError> {
-    use crate::access::identity::PurposePool;
-    use chorus_core::speaker::SpeakerContext;
+    use chorus_core::speaker::{FrontPool, SpeakerContext};
     let current = crate::fronts::current(conn, account)?;
     let configured = current.is_some();
-    let mut c = SpeakerContext::default();
-    let mut pool_kind = chorus_core::speaker::FrontPool::Recorded;
-    match crate::access::identity::present_pool(conn, account, channel, "authorship", now)? {
-        PurposePool::Current(pool) => {
-            // off the legacy fast path: stage 3's authorship pool, current ids (R2a2)
-            let fronters = authorship_fronters(&pool, configured);
-            if configured {
-                c.eligible_fronting = Some(fronters);
-            } else {
-                c.fronting = fronters;
-            }
-            pool_kind = chorus_core::speaker::FrontPool::Current;
+    let (mut c, pool_kind) = if crate::access::identity::uses_legacy_fast_path(conn, account, now)? {
+        let fronters = legacy_authorship_fronters_with(conn, account, channel, current.as_ref())?;
+        let mut c = SpeakerContext::default();
+        if configured {
+            c.eligible_fronting = Some(fronters);
+        } else {
+            c.fronting = fronters;
         }
-        PurposePool::Legacy => {
-            let fronters = legacy_authorship_fronters_with(conn, account, channel, current.as_ref())?;
-            if configured {
-                c.eligible_fronting = Some(fronters);
-            } else {
-                c.fronting = fronters;
-            }
-        }
-    }
+        (c, FrontPool::Recorded)
+    } else {
+        (crate::access::identity::current_authorship(conn, account, channel, now)?, FrontPool::Current)
+    };
     c.members = conn
         .prepare_cached("SELECT id FROM member WHERE account_id=?1 AND deleted_at IS NULL ORDER BY id")?
         .query_map([account], |r| r.get(0))?

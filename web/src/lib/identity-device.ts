@@ -228,7 +228,6 @@ interface Entry { member: string; primary?: boolean; layers?: string[]; why: { e
 interface Counted {
   present: Record<string, Record<string, Entry[]>>;
   edges?: { see_messages?: Edge[] };
-  authorship_layers_unset?: string[];
 }
 
 export function purposePool(p: Projection, account: string, front: string, purpose: 'reading' | 'mentions' | 'authorship') {
@@ -237,12 +236,8 @@ export function purposePool(p: Projection, account: string, front: string, purpo
 }
 
 export function authorshipPool(p: Projection, account: string, front: string) {
-  const pool = purposePool(p, account, front, 'authorship').map(e => ({
-    member_id: e.member, is_primary: !!e.primary, level: e.layers?.[0] ?? '',
-  }));
-  const counted = deviceIdentity(p, account).counted().counted as Counted;
-  return counted.authorship_layers_unset?.includes(front)
-    ? { fronting: pool, eligible_fronting: null } : { fronting: pool, eligible_fronting: pool };
+  const { fronting, eligible_fronting } = deviceIdentity(p, account).query({ authorshipFront: front }).authorship!;
+  return { fronting, eligible_fronting };
 }
 
 export function shownBody(p: Projection, account: string) {

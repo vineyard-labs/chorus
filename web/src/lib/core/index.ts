@@ -91,6 +91,7 @@ export interface IdentityCfg { config?: Json; projection?: Json; account?: strin
  *  `listed: null` is an unrestricted audience, `[]` is restricted to nobody. */
 export interface IdentityQuery {
   deviceSpeakers?: boolean;
+  authorshipFront?: string;
   deviceList?: boolean;
   /** Apply the device-only internal chat list and composer restrictions (§5.7). */
   deviceView?: boolean;
@@ -110,6 +111,7 @@ export interface IdentityMoment {
 /** R2r device resolver DTO: all 13 keys always present; unrequested query results are null. */
 export interface IdentityResolution {
   deviceSpeakers?: string[];
+  authorship?: SpeakerContext;
   deviceExcluded?: string[];
   deviceList?: Record<string, boolean>;
   counted: Json;

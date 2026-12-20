@@ -22,6 +22,42 @@ fn entries(level: &str, member: &str) -> Value {
     json!({"subject_type": "member", "subject_id": member, "level": level})
 }
 
+#[test]
+fn acting_default_author_uses_the_composers_whole_pool() {
+    let mut w = World::new();
+    w.enable_release_caps();
+    let a = w.account("system", "acting");
+    let scope = format!("account:{a}");
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let home = common::identity::internal(&mut w, &a);
+    let room = w.channel(&a, &home, "text", "general", json!({}));
+    let (ty, patches) = chorus_core::identity::template_patches(&a, "dual").unwrap();
+    for patch in patches {
+        w.push(&a, "reltype.set", &scope, &ty, patch).unwrap();
+    }
+    let row = w.id();
+    let ends = [&kai, &june].map(|id| json!({"role":"peer","kind":"member","id":id}));
+    w.push(
+        &a,
+        "relationship.set",
+        &scope,
+        &row,
+        json!({"form":"v2","type_id":ty,"ends":ends,"present":{"authorship":"both"}}),
+    )
+    .unwrap();
+    w.legacy_switch(&a, json!([entries("cocon", &kai)]));
+    let at = w.at();
+    let pool = chorus_server::access::identity::present_pool_current(&w.c, &a, &room, "authorship", at).unwrap();
+    assert!(pool.iter().any(|e| e.member == june && e.layers.is_empty()));
+    let mut composer = chorus_server::access::identity::current_authorship(&w.c, &a, &room, at).unwrap();
+    composer.members = vec![june.clone()];
+    assert_eq!(chorus_core::speaker::default_speaker(&composer), [june]);
+    composer.members.push(kai.clone());
+    let sent = messages::send(&w.c, &Principal::owner(&a), &room, &default_input(), at).unwrap().unwrap();
+    assert_eq!(sent.payload["authors"], json!(chorus_core::speaker::default_speaker(&composer)));
+}
+
 fn default_input() -> messages::MessageIn {
     messages::MessageIn { text: "hi".into(), ..Default::default() }
 }
