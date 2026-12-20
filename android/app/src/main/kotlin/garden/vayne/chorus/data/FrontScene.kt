@@ -39,8 +39,9 @@ data class FrontScene(
         fun shown(model: Model, frontId: String, entries: List<Entry>, accountId: String?): FrontScene {
             if (model.acting) {
                 val scene = build(model, frontId, model.onFront(frontId, entries), accountId)
-                val here = entries.map { it.subjectId }.toSet()
-                return scene.copy(away = model.listed(scene.away.filterNot { it.id in here }))
+                val away = model.duals?.away(scene.away, entries) { it.id }
+                    ?: scene.away.filterNot { m -> entries.any { it.subjectId == m.id } }
+                return scene.copy(away = model.listed(away))
             }
             val duals = model.duals ?: return build(model, frontId, entries, accountId)
             val scene = build(model, frontId, duals.front(frontId, entries), accountId)

@@ -435,6 +435,108 @@ class ChatExclusionsTest {
         return p
     }
 
+    @Test fun clearedExclusionsKeepMemberMarks() {
+        val p = projection(mapOf("quiet" to null))
+        assertEquals(listOf("", "a"), ReadTracking.readersFor(Model.parse(p, ACCOUNT), "quiet", true))
+    }
+
+    @Test fun relationTablesMatchWebEvenWhenEmpty() {
+        val p = projection(emptyMap())
+        val rows = p.getJSONObject("rows")
+        rows.put("relationship", JSONObject().put("x", row(fields())))
+        assertFalse(Model.parse(p, ACCOUNT).acting)
+        rows.put("relationship", JSONObject()).put("relationship_type", JSONObject())
+        assertTrue(Model.parse(p, ACCOUNT).acting)
+    }
+
+    @Test fun threadExclusionChangesTheInheritedSpeakerList() {
+        val p = actingProjection(System.currentTimeMillis() + 60000)
+        val rows = p.getJSONObject("rows")
+        rows.getJSONObject("message").getJSONObject("mroot").getJSONObject("fields").put("channel_id", "quiet")
+        rows.getJSONObject("channel").getJSONObject("thread").getJSONObject("fields").put("space_id", "direct")
+        rows.getJSONObject("pref").put("$ACCOUNT||${ChatExclusions.KEY}thread", prefRow(listOf("a")))
+        val model = Model.parse(p, ACCOUNT)
+        val thread = model.channels.first { it.id == "thread" }
+        assertFalse("a" in ChatManage.inheritedSides(thread, model, model.knownMemberIds)!!.mine)
+    }
+
+    @Test fun listedLabelsAndCaptionsMatchWeb() {
+        val model = Model.parse(actingProjection(System.currentTimeMillis() + 60000), ACCOUNT)
+        assertTrue("Equivalent: Lune" in model.listedBeside("a"))
+        val files = sourceFiles()
+        assertTrue(files.getValue("ui/MemberProfile.kt").contains("listedBeside("))
+        assertTrue(files.getValue("ui/Chat.kt").contains("Currently "))
+        assertTrue(files.getValue("ui/ChatStage.kt").contains("remember(model, chatRefresh)"))
+    }
+
+    @Test fun messageRebuildBudget500() {
+        if (System.getenv("PERF") != "1") return
+        val p = actingProjection(System.currentTimeMillis() + 600000)
+        repeat(497) { p.getJSONObject("rows").getJSONObject("member").put("speaker$it", memberRow("Speaker $it")) }
+        var previous = Model.parse(p, ACCOUNT)
+        val initial = previous.identityProjection
+        fun rebuild(i: Int) {
+            Model.applyDelta(p, fields("rows" to fields("message" to fields("new" to row(fields(
+                "channel_id" to "quiet", "text" to "hello $i", "authors" to array("a"), "occurred_at" to NOW))))))
+            previous = Model.parse(p, ACCOUNT, previous = previous, duals = previous.duals, lineage = previous.lineage)
+            assertTrue(initial === previous.identityProjection)
+            ChatOrganize.shown(previous)("quiet")
+            ChatSpeaker.pick(previous, "quiet")
+        }
+        repeat(10, ::rebuild)
+        val warm = List(30) { i -> kotlin.system.measureNanoTime { rebuild(i) } / 1e6 }.sorted()
+        val cold = List(30) { kotlin.system.measureNanoTime { Model.parse(p, ACCOUNT) } / 1e6 }.sorted()
+        println("500-member JVM warm rebuild + readers p95=${warm[28]} ms, fresh parse p95=${cold[28]} ms")
+        assertTrue(warm[28] <= 50)
+        assertTrue(cold[28] <= 150)
+    }
+
+    @Test fun expiryAndResumeRenderDifferentReaders() = runBlocking {
+        val model = Model.parse(actingProjection(NOW + 100), ACCOUNT, now = NOW)
+        val channel = model.channels.first { it.id == "quiet" }
+        var now = NOW
+        val rendered = kotlinx.coroutines.channels.Channel<Boolean>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val observer = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            DeviceChatRefresh.refreshRendered({ model }) { current ->
+                val guard = deviceChatGuard(current, ACCOUNT, now = now)
+                rendered.trySend("c" in guard.readers(channel, listOf("a", "c"))).getOrThrow()
+            }
+        }
+        val watcher = launch { DeviceChatRefresh.watch(model, { now }) { now += it } }
+        try {
+            kotlinx.coroutines.withTimeout(5000) {
+                assertTrue(rendered.receive())
+                assertFalse(rendered.receive())
+                now = NOW
+                DeviceChatRefresh.resume()
+                assertTrue(rendered.receive())
+            }
+        } finally {
+            watcher.cancel()
+            observer.cancel()
+        }
+    }
+
+    @Test fun identityEditsReplaceTablesWithoutChangingThePreviousView() {
+        val p = actingProjection(System.currentTimeMillis() + 60000)
+        val old = Model.parse(p, ACCOUNT)
+        Model.applyDelta(p, fields("rows" to fields("relationship" to fields("r1" to JSONObject.NULL))))
+        val updated = Model.parse(p, ACCOUNT, previous = old)
+        assertFalse(old.answers === updated.answers)
+        assertTrue("c" in ProfilePresentation.postAuthorIds(old, "a"))
+        assertFalse("c" in ProfilePresentation.postAuthorIds(updated, "a"))
+    }
+
+    @Test fun messageOnlyRebuildSharesSnapshot() {
+        val p = actingProjection(NOW + 100)
+        val model = Model.parse(p, ACCOUNT)
+        Model.applyDelta(p, fields("rows" to fields("message" to fields("mquiet" to JSONObject.NULL))))
+        val updated = Model.parse(p, ACCOUNT, previous = model)
+        assertTrue(updated.identityProjection === model.identityProjection)
+        Model.applyDelta(p, fields("rows" to fields("message" to fields("mroot" to JSONObject.NULL))))
+        assertFalse(Model.parse(p, ACCOUNT, previous = updated).answers === updated.answers)
+    }
+
     @Test fun android_acting_effects_and_expiry_refresh() {
         val until = System.currentTimeMillis() + 60000
         val model = Model.parse(actingProjection(until), ACCOUNT)
@@ -447,6 +549,7 @@ class ChatExclusionsTest {
         assertTrue(model.shownCurrent.any { it.subjectId == "c" })
         assertEquals(until, DeviceChatRefresh.earliestExpiry(model, until - 1))
         assertFalse("c" in id.query(fields("member" to "a"), until).ids("profilePosts"))
+        assertTrue("c" in id.query(fields("member" to "a"), until - 1).ids("profilePosts"))
         assertFalse("c" in deviceChatGuard(model, ACCOUNT, now = until).readers(quiet, listOf("a","c")))
         DeviceChatRefresh.resume()
         assertTrue("c" in ProfilePresentation.postAuthorIds(model, "a"))
@@ -518,11 +621,11 @@ class ChatExclusionsTest {
         assertTrue(atBoundary.visible(quiet))
         assertEquals(2, calls)
         assertTrue(guard.visible(quiet))
-        assertEquals(2, calls)
+        assertEquals(3, calls)
         val fresh = Model.parse(projection(prefs = mapOf("quiet" to listOf("b")), fronts = listOf("b")), ACCOUNT, now = NOW)
         val freshGuard = deviceChatGuard(fresh, ACCOUNT, now = NOW, resolver = resolver)
         assertTrue(freshGuard.visible(quiet))
-        assertEquals(3, calls)
+        assertEquals(4, calls)
 
         var failed = 0
         val failing: IdentityResolveFn = { _, _ -> failed++; error("core failed") }
@@ -1066,19 +1169,33 @@ class ChatExclusionsTest {
     }
 
     @Test fun relationshipEffectsStayInIdentityBridge() {
-        val effect = """(?:see|act|present|see_messages|seeMessages|inseparable)"""
-        val access = Regex("""(?:\.\s*|\w\s*::\s*)\x60?$effect\b(?!\s*\()|["'](?:see|act|see_messages|seeMessages|inseparable)["']|(?:\[|(?:get|opt)\w*\(|=\s*)\s*"present"\s*(?:\]|\)|$)|\b(?:val|var)\s*\([^)]*\b$effect\b|\{[ \t]*\([^)]*\b$effect\b""", RegexOption.MULTILINE)
-        fun reads(source: String): Boolean = access.containsMatchIn(
-            source.replace(Regex(""""\s*\+\s*""""), ""))
+        val effect = """(?:see|act|present|see_messages|seeMessages|inseparable|side|shown|listed|posts|one_shown|oneShown)"""
+        val access = Regex("""(?:\.\s*|\w\s*::\s*)\x60?$effect\b(?!\s*\()|["'](?:see|act|see_messages|seeMessages|inseparable|one_shown|oneShown)["']|(?:\[|(?:get|opt)\w*\(|=\s*|listOf\()\s*"$effect"|\b(?:val|var)\s*\([^)]*\b$effect\b|\{[ \t]*\([^)]*\b$effect\b""")
+        fun reads(source: String): Boolean = access.containsMatchIn(foldKeys(source))
         for (bad in listOf("row.see", "row?.act", "row.present", "row::seeMessages",
             "row[\"inseparable\"]", "row.optString(\"see_messages\")", "val key = \"act\"",
             "row[\"se\" + \"e\"]", "val (id, see) = row", "rows.map { (_, present) -> present }"))
             assertTrue(bad, reads(bad))
+        for (bad in listOf("row.side", "row.shown", "row.listed", "row.posts", "row.one_shown",
+            "listOf(\"present\")", "val k = \"present\";", "val a = \"se\"; row[a + \"e\"]"))
+            assertTrue(bad, reads(bad))
         val offenders = sourceFiles().filter { (path, source) ->
+            // Exclude unrelated journal, handle, remap and layer fields, not whole files.
+            val code = source.replace(Regex("""\b(?:model|page|s|counts)\.posts\b|import garden\.vayne\.chorus\.data\.listed"""), "")
             path != "data/IdentityDevice.kt" && reads(when (path) {
+                "ui/AudienceChip.kt" -> code.replace("val (shown, folded) = garden.vayne.chorus.data.BucketControls.listed", "")
+                "ui/ChorusMotion.kt" -> code.replace("}) { (shown, _) ->", "")
+                "ui/HomeScreen.kt" -> code.replace("friends.pages.map { (id, posts) ->", "")
+                "ui/Journal.kt" -> code.replace("(if (listed === quotes)", "")
+                "data/Handles.kt" -> code.replace("h.getString(\"shown\")", "")
+                "data/Profile.kt" -> code.replace("stats.getInt(\"posts\")", "")
+                "data/Lineage.kt" -> code.replace("it.optString(\"side\")", "")
+                "data/Model.kt" -> code.replace("memberHandles[id]?.shown", "")
+                "data/Push.kt" -> code.replace("CHANNEL_POSTS = \"posts\"", "")
+                "data/ChatPresentation.kt" -> code.replace("g.level == \"present\"", "")
                 "data/Duals.kt" -> source.replace(Regex("""private val KEPT = listOf\([^)]*\)"""), "")
                 "data/Front.kt" -> source.replace("m.layerId, m.present, frontId, m.primary", "")
-                else -> source
+                else -> code
             })
         }
         assertTrue(offenders.keys.toString(), offenders.isEmpty())

@@ -45,7 +45,7 @@ object ReadTracking {
         legacy: (Boolean, String) -> String = ::readReaders,
         forFront: (Boolean, String, String) -> String = ::readReadersForFront,
     ): List<String> {
-        if (perMember && (model.acting || model.accountPrefs.chatExclusions.isNotEmpty())) {
+        if (perMember && model.acting) {
             val account = model.viewerAccountId ?: return listOf("")
             val channel = model.channels.firstOrNull { it.id == channelId } ?: return listOf("")
             val own = deviceChatGuard(model, account).readers(channel, model.members.map { it.id })

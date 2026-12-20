@@ -378,11 +378,14 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val here = Lineage.resolveEntries(model.lineage, model.current).filter { it.subjectType == "member" }.map { it.subjectId }
     val keptRaw = remember(model, channel, space) { channel?.let { ChatManage.keptMembers(it, model, model.knownMemberIds) }.orEmpty() }
     val replyClosed = remember(model.lineage, keptRaw) { Lineage.closedFor(model.lineage, keptRaw) != null }
-    val keptTo = remember(model, channel, space, chatRefresh) { channel?.let { ChatManage.inheritedSides(it, model, model.knownMemberIds) }?.mine }
+    val keptTo = remember(model, channel, viewingAs, threadParent, threadParentChannel, chatRefresh) {
+        channel?.let { ChatManage.inheritedSides(it, model, model.knownMemberIds, threadParent, threadParentChannel,
+            viewingAs, threadParent?.let { parent -> mapOf(parent.id to parent) }.orEmpty()) }?.mine
+    }
     val outerWritableIds = remember(model, chorus.device?.accountId, keptTo) {
         ChatSpeaker.paneCandidates(model, chorus.device?.accountId.orEmpty(), keptTo).mapTo(LinkedHashSet()) { it.id }
     }
-    val defaultAuthorId = remember(model, channel?.id) { channel?.id?.let { ChatSpeaker.pick(model, it) } }
+    val defaultAuthorId = remember(model, chatRefresh, channel?.id) { channel?.id?.let { ChatSpeaker.pick(model, it) } }
     val replySpeakerId = ChatSpeaker.selectedSpeaker(selectedAuthor, outerWritableIds, keptTo, defaultAuthorId, here, replyClosed, model.lineage)
     // R2c H1 M2: as the pane composer's speaker, only when ChatSpeaker.acting lets it act here
     fun replyPrivately(message: ChatMessage, acting: ChatSpeaker.Acting) {
@@ -998,7 +1001,8 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val pollOptions = paneComposer.options
     val attachments = paneComposer.files
     // a private chat in a DM (D-098): whose it is on each side; someone else's, not here now, is locked
-    val paneSides = channel?.let { ChatManage.inheritedSides(it, model, ownIds, threadParent, threadParentChannel) }
+    val paneSides = channel?.let { ChatManage.inheritedSides(it, model, ownIds, threadParent, threadParentChannel,
+        viewingAs, exclusionAncestors) }
     val closedForUs = channel?.let { ChatManage.closedUi(it, model, ownIds, threadParent, threadParentChannel) }
     val view = LocalView.current
     val closedKey = closedForUs?.let { it.remapId ?: channel?.let { c -> ChatManage.keptMembers(c, model, ownIds, threadParent, threadParentChannel).joinToString(",") } }
@@ -1038,7 +1042,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         shown?.takeIf { it.channelId == channel.id }?.members.orEmpty()
     }
     val candidateIds = remember(candidates) { candidates.mapTo(LinkedHashSet()) { it.id } }
-    val defaultAuthorId = remember(model, channel?.id) { channel?.id?.let { ChatSpeaker.pick(model, it) } }
+    val defaultAuthorId = remember(model, chatRefresh, channel?.id) { channel?.id?.let { ChatSpeaker.pick(model, it) } }
     // never the loading list: a pick it doesn't hold yet must not fall back to the default (sendable asks the guard)
     val replySpeakerId = ChatSpeaker.composerSpeaker(selectedAuthor, candidateIds, paneSides?.mine, defaultAuthorId, here, closedForUs != null, model.lineage)
     // R2c H1 M2: the one answer every write acting as that speaker asks (pin, tick, ack, private reply, voter)
@@ -1059,7 +1063,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     fun nameOf(id: String) = model.member(id)?.shownName ?: shownAuthors[id]?.name ?: privateCards[id]?.name ?: model.memberName(id)
     // which bubbles sit on our side (D-103): the room's speakers and whoever speaks now, and everyone
     // inside any of them that is a subsystem (D-102: the only place they count as fronting with it)
-    val alignedIds = remember(model, channel?.id, replySpeakerId, paneSides) {
+    val alignedIds = remember(model, channel?.id, replySpeakerId, paneSides, chatRefresh) {
         val writable = ChatCompose.members(model, chorus.device?.accountId.orEmpty()).map { it.id }
             .filter { paneSides?.mine.isNullOrEmpty() || it in paneSides!!.mine }.toSet()
         ChatPresentation.aligned(model, channel?.id?.let { ChatSpeaker.speakers(model, it, writable) }.orEmpty() + listOfNotNull(replySpeakerId))
@@ -1398,6 +1402,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 Column(Modifier.padding(top = 8.dp)) {
                     val parent = threadParent
                     if (parent != null) ChatMessageCard(parent, model, shownAuthors, chorus, emptyList(), null,
+                        audienceReader = viewingAs,
                         actingMemberId = replySpeakerId, voterId = actingId, onReply = {}, onReplyPrivately = null, onEdit = null,
                         reactions = model.messageReactions[parent.id].orEmpty(), interactive = false, onStage = {})
                     else Text("Original message unavailable in this view", color = p.ink3, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(16.dp))
@@ -1521,8 +1526,9 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                             "member" -> choice.id?.let(mentionLayers::get) ?: choice.handle?.let { "@$it" }
                             "front" -> {
                                 val frontId = channel?.let { ChatSpeaker.frontOf(model, it.id) } ?: senderAccount
-                                val names = model.pool(frontId, "mentions").mapNotNull { model.member(it.optString("member"))?.shownName }
-                                if (names.isEmpty()) "whoever fronts when it arrives" else "Now · " + names.joinToString(", ")
+                                val names = if (model.acting) model.pool(frontId, "mentions")
+                                    .mapNotNull { model.member(it.optString("member"))?.shownName } else emptyList()
+                                if (names.isEmpty()) "whoever fronts when it arrives" else "Currently " + names.joinToString(", ")
                             }
                             else -> null
                         }
@@ -1805,7 +1811,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 }
             }
             // the room's speakers (D-103): one tap picks who is speaking
-            val roomSpeakers = remember(model, channel.id, ownSenders) { ChatSpeaker.speakers(model, channel.id, ownSenders.mapTo(HashSet()) { it.id }) }
+            val roomSpeakers = remember(model, chatRefresh, channel.id, ownSenders) { ChatSpeaker.speakers(model, channel.id, ownSenders.mapTo(HashSet()) { it.id }) }
             if (roomSpeakers.size > 1) LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(roomSpeakers, key = { it }) { id ->
                     val m = model.member(id) ?: return@items
@@ -2336,7 +2342,8 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
         }
     }
     if (menuOpen) Drawer({ menuOpen = false }) {
-        if (message.visibilityMode == "members") {
+        val home = model.channels.firstOrNull { it.id == message.channelId }?.spaceId
+        if (message.visibilityMode == "members" && model.spaces.any { it.id == home && it.kind == "internal" }) {
             val reasons = model.messageReasons(message.visibleMemberIds, audienceReader)
             if (reasons.isNotEmpty()) {
                 Text("Message info", color = p.ink, fontWeight = FontWeight.SemiBold)

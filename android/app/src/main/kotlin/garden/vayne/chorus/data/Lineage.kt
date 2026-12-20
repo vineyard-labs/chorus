@@ -227,10 +227,12 @@ class Lineage private constructor(private val rows: String, val me: String, val 
             return byKey.values.toList()
         }
 
+        internal val remapTables = listOf("remap", "remap_entry", "remap_member")
+
         /** Puts the remap rows as they stand beside [into]'s, for a caller that hands them to core with
          * others ([Duals]): no other file names them (access_choke_point.rs). */
         internal fun remapRows(p: JSONObject, into: JSONObject): JSONObject = into.also {
-            for (t in listOf("remap", "remap_entry", "remap_member"))
+            for (t in remapTables)
                 it.getJSONObject("rows").put(t, p.optJSONObject("rows")?.optJSONObject(t) ?: JSONObject())
         }
 

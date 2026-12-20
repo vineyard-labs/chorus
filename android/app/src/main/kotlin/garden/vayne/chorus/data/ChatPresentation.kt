@@ -144,8 +144,7 @@ object ChatPresentation {
 
     /** [ids] and the members inside any of them that is a subsystem, recursively (D-092 links). */
     fun aligned(model: Model, ids: Collection<String>): Set<String> =
-        if (model.acting) model.identity()?.query(org.json.JSONObject().put("speakers", org.json.JSONArray(ids.distinct())))
-            ?.ids("side").orEmpty()
+        if (model.acting) model.identity()?.aligned(ids).orEmpty()
         else Subsystems.expand(model, ids.distinct().map { Entry("member", it, "front", false) }).entries
             .filter { it.subjectType == "member" }.mapTo(HashSet()) { it.subjectId }
 
