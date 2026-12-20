@@ -15,6 +15,7 @@
   import { savedPosts, socialIndex } from '../journal-social';
   import { router } from '../router.svelte';
   import ProfileRelationships from './ProfileRelationships.svelte';
+  import { listedBeside, shownBody } from '../identity-device';
   import ProfileHeader from './ProfileHeader.svelte';
   import UnderlineTabs from './kit/UnderlineTabs.svelte';
   import { openMemberDm } from '../member-dm';
@@ -98,6 +99,13 @@
       {#if member.description}<p class="bio">{member.description}</p>{/if}
       {#if custom.length}<dl class="fields">{#each custom as field (field.name)}<div><dt>{field.name}</dt><dd>{shownValue(field.value)}</dd></div>{/each}</dl>{/if}
     </ProfileHeader>
+    {#if own}
+      {@const via = shownBody(projection, sync.accountId).via.get(id)}
+      {#if via}<p>Fronting with {memberName(via)}</p>{/if}
+      {#each listedBeside(projection, sync.accountId, id) as link}
+        <p>{link.name}: {memberName(link.member)}</p>
+      {/each}
+    {/if}
     <div class="stats" aria-label="Member stats">
       <span>Front: {weekHours} h this week · {monthHours} h in 28 days</span>
       <span>{lastFront ? `Last fronted ${new Date(lastFront).toLocaleDateString()}` : 'No front recorded'}</span>

@@ -33,6 +33,7 @@ pub mod reading;
 pub mod replica;
 pub mod restore;
 pub mod revisions;
+pub mod schedule;
 pub mod seal;
 pub mod search;
 pub mod server_auth;

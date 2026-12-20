@@ -318,7 +318,7 @@ export class SyncClient {
   }
 
   /** Editor-facing writer gate (D-536): acknowledged name, writable current welcome, stated by this
-   * build, active server/account and not signed out. False for ident4 until the writer-complete build. */
+   * build, active server/account and not signed out. */
   mayWriteCapability(cap: string): boolean {
     return this.capabilityState.mayWrite(cap);
   }
@@ -1228,6 +1228,11 @@ export class SyncClient {
     return this.device?.account_id ?? '';
   }
 
+  private caughtAccount = false;
+  get accountCaughtUp(): boolean {
+    return this.caughtAccount;
+  }
+
   get accountScope(): string {
     return `account:${this.accountId}`;
   }
@@ -1592,8 +1597,6 @@ export class SyncClient {
       this.replica!.setWindow(this.keepAll ? undefined : Date.now() - WINDOW_DAYS * 86_400_000);
       // the server keeps the newest generation it has seen for this device (D-481)
       this.replica!.setFence(this.fence && 'gen' in this.fence ? this.fence.gen : undefined);
-      // This build's screens can show the remap sheet only; ident4 stays unstated until the
-      // writer-complete R2d1/R2e1 integration (IDENTITY §11.2, D-536).
       this.replica!.setCaps(JSON.stringify(STATED_CAPS));
       // like every frame: after the save of what connecting changed (what the window dropped leaves
       // storage too), through the fenced send
@@ -1670,6 +1673,7 @@ export class SyncClient {
         this.acceptWelcomeCaps(frame);
         if (frame.reconcile) void this.reuploadAfterRestore();
       }
+      if (frame.t === 'caught' && frame.scope === this.accountScope) this.caughtAccount = true;
       this.changed(out);
       if (frame.t === 'caught') this.caughtWatch?.(frame.scope);
     };
@@ -1738,6 +1742,7 @@ export class SyncClient {
    * fresh start, sign-out/erase, account/server adoption, a lock handoff, a new syncing generation,
    * and before the core validates a welcome from the current socket (D-536). */
   private clearCaps(): void {
+    this.caughtAccount = false;
     const changed = this.capGrant !== null;
     this.capGrant = null;
     this.postCaps(null);

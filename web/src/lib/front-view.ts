@@ -67,7 +67,7 @@ export function frontList(p: Projection | null, account: string, includeDeleted 
     .sort((a, b) => Number(b.body) - Number(a.body) || a.name.localeCompare(b.name));
 }
 
-export interface BodyEntry { subject_type: string; subject_id: string; level: string; is_primary: boolean }
+export interface BodyEntry { subject_type: FrontPresence['subject_type']; subject_id: string; level: string; is_primary: boolean }
 
 /** Body's current presence in the legacy entry shape (`level` holds the layer ID). Configured
  * accounts read canonical Body state, so `front.change` writes are never missed; custom layers

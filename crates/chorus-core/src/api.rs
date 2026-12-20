@@ -2806,6 +2806,12 @@ struct IdentityCfgIn {
 
 #[derive(Deserialize, Default)]
 struct IdentityQueryIn {
+    #[serde(default, rename = "deviceSpeakers")]
+    device_speakers: bool,
+    #[serde(default, rename = "authorshipFront")]
+    authorship_front: Option<String>,
+    #[serde(default, rename = "deviceList")]
+    device_list: bool,
     #[serde(default, rename = "deviceView")]
     device_view: bool,
     #[serde(default)]
@@ -2840,6 +2846,14 @@ struct IdentityMomentIn {
 
 #[derive(serde::Serialize)]
 struct IdentityResolutionOut<'a> {
+    #[serde(rename = "deviceSpeakers", skip_serializing_if = "Option::is_none")]
+    device_speakers: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authorship: Option<crate::speaker::SpeakerContext>,
+    #[serde(rename = "deviceExcluded", skip_serializing_if = "Vec::is_empty")]
+    device_excluded: Vec<String>,
+    #[serde(rename = "deviceList", skip_serializing_if = "Option::is_none")]
+    device_list: Option<std::collections::BTreeMap<&'a str, bool>>,
     counted: &'a crate::identity::expand::Counted,
     #[serde(rename = "chatAccess")]
     chat_access: Option<crate::identity::access::ChatAccess>,
@@ -2863,6 +2877,11 @@ struct IdentityResolutionOut<'a> {
     next_expiry_ms: Option<i64>,
 }
 
+/// See [crate::schedule] for the two-pass platform sampling contract.
+pub fn maybe_renew_time_rules(input: &str) -> Result<String, String> {
+    crate::schedule::maybe_renew_time_rules(&parse("schedule", input)?).map(|v| js(&v))
+}
+
 /// R2r: device resolver bridge (`identityResolve(cfg, moment)` in wasm and UniFFI).
 ///
 /// `cfg_json` carries `{config}` (a full `identity::Config`, as fixtures use) or
@@ -2875,7 +2894,8 @@ struct IdentityResolutionOut<'a> {
 /// `member`, `speakers` and `listed`. A missing `query` or key leaves those results null; an
 /// explicit `listed: null` is `"any"`, `[]` is `{"only":[]}`, and only a present key is answered.
 ///
-/// Returns the 13-key DTO `{counted, chatAccess, maySpeak, side, profilePosts, audience, listed,
+/// Optional query results include `deviceSpeakers`, `authorship`, `deviceExcluded` and `deviceList`.
+/// The base fields are `{counted, chatAccess, maySpeak, side, profilePosts, audience, listed,
 /// shown, hiddenLists, hiddenFronts, dualGroups, closedCycles, nextExpiryMs}`. `listed` is the
 /// ordered direct `Counted.edges[listed]` array (empty if absent); `dualGroups` is from the same
 /// `display_rules` pass as `hiddenLists`/`hiddenFronts`; `nextExpiryMs` is
@@ -2918,6 +2938,7 @@ pub fn identity_resolve(cfg_json: &str, moment_json: &str) -> Result<String, Str
         &m.chats,
         m.reader.as_deref(),
         crate::identity::access::Query {
+            device_speakers: m.query.as_ref().is_some_and(|q| q.device_speakers),
             channel,
             member,
             speakers,
@@ -2927,6 +2948,24 @@ pub fn identity_resolve(cfg_json: &str, moment_json: &str) -> Result<String, Str
     );
     let (_, gt) = crate::identity::timed_bounds(&cfg, m.at);
     let out = IdentityResolutionOut {
+        device_excluded: if answers.device_speakers.is_some() { answers.device_excluded } else { Vec::new() },
+        device_speakers: answers.device_speakers,
+        authorship: m
+            .query
+            .as_ref()
+            .and_then(|q| q.authorship_front.as_deref())
+            .map(|front| crate::speaker::counted_authorship(&counted, front)),
+        device_list: m.query.as_ref().filter(|q| q.device_list).map(|_| {
+            use crate::identity::access::{Query, resolve_queries};
+            m.chats
+                .keys()
+                .map(|id| {
+                    let q = Query { channel: Some(id), device_view: true, ..Default::default() };
+                    let answer = resolve_queries(&cfg, &counted, &m.chats, m.reader.as_deref(), q);
+                    (id.as_str(), answer.chat.is_some_and(|a| a.visible))
+                })
+                .collect()
+        }),
         counted: &counted,
         chat_access: answers.chat,
         speak: answers.speak,

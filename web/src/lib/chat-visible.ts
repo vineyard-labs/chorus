@@ -5,6 +5,7 @@ import { chatMembers } from './subsystems';
 import { channels, members, messageById, spaces, type ChannelRow } from './data';
 import { canWriteAs } from './posts';
 import { chatExclusions, chatPrefs, privateVisible } from './chat-list';
+import { hasRelationRows } from './duals';
 import { deviceIdentity } from './identity-device';
 import { privateSides } from './chat-manage';
 import { bodyPresence } from './front-view';
@@ -49,12 +50,13 @@ export function privacyChannel(p: Projection, channel: ChannelRow | undefined, b
 }
 
 export interface DeviceChatGuard {
+  readonly acting: boolean;
   readonly hasExclusions: boolean;
   visible(channel: ChannelRow | undefined): boolean;
   maySpeak(channel: ChannelRow | undefined, memberId: string): boolean;
 }
 
-/** The one client adapter for §5.7 list/composer visibility. Without any active exclusion
+/** The one client adapter for §5.7 list/composer visibility. Without acting rows or an active exclusion
  *  pref it does not ask core at all, preserving today's behavior; otherwise core's `identityResolve`
  *  with the opt-in device view flag answers for this projection snapshot and reader (cached there).
  *  Malformed membership, unknown channels and non-own or unknown members fail closed everywhere,
@@ -84,7 +86,9 @@ export function deviceChatGuard(p: Projection, accountId: string, viewingAs: str
   const exclusions = chatExclusions(p.rows.pref ?? {}, accountId);
   const affected = new Set<string>();
   for (const [channel, ids] of exclusions) if (ids && ids.length) affected.add(channel);
-  if (!affected.size) return {
+  const acting = hasRelationRows(p);
+  if (!affected.size && !acting) return {
+    acting,
     hasExclusions: false,
     visible: (channel) => knownChannel(channel),
     maySpeak: (channel, memberId) => knownChannel(channel) && isOwnMember(memberId),
@@ -95,26 +99,47 @@ export function deviceChatGuard(p: Projection, accountId: string, viewingAs: str
   // Threads may inherit an exclusion from any parent; a complete chain with no affected ancestor
   // needs no core query, while an incomplete chain fails closed through core like `threadChain`.
   const mayBeAffected = (channel: ChannelRow) => {
-    if (affected.has(channel.id)) return true;
+    if (acting || affected.has(channel.id)) return true;
     if (channel.kind !== 'thread') return false;
     byId ??= new Map(channels(p, undefined, true).map((c) => [c.id, c]));
     const chain = threadChain(p, channel, byId, ancestors);
     return !chain || chain.some((c) => affected.has(c.id));
   };
   return {
-    hasExclusions: true,
+    acting, hasExclusions: affected.size > 0,
     visible(channel) {
       if (!knownChannel(channel)) return false;
       if (!mayBeAffected(channel)) return true;
+      if (acting) return identity.query({ deviceList: true }, at()).deviceList?.[channel.id] === true;
       const access = identity.resolution(channel.id, null, at()).chatAccess as { visible?: boolean } | null;
       return access?.visible === true;
     },
     maySpeak(channel, memberId) {
       if (!knownChannel(channel) || !isOwnMember(memberId)) return false;
       if (!mayBeAffected(channel)) return true;
+      if (acting) return identity.composer(channel.id, at()).deviceSpeakers?.includes(memberId) === true;
       return identity.resolution(channel.id, memberId, at()).maySpeak === true;
     },
   };
+}
+
+/** Reuse the same own-member index and batched permission answer for the picker. */
+export function chatSpeakerCheck(p: Projection, account: string, viewingAs: string | null) {
+  return deviceChatGuard(p, account, viewingAs).maySpeak;
+}
+
+export function visibleReaders(p: Projection, account: string, channel: string, ownMembers: string[]) {
+  const answer = deviceIdentity(p, account).composer(channel);
+  const access = answer.chatAccess as { visible: boolean; kept: string[] } | null;
+  if (!access?.visible) return [];
+  const excluded = new Set(answer.deviceExcluded);
+  const kept = new Set(access.kept);
+  return ownMembers.filter(id => (!kept.size || kept.has(id)) && !excluded.has(id));
+}
+
+export function privateSpeakers(p: Projection, account: string, channel: string, reader: string | null) {
+  const access = deviceIdentity(p, account, { reader }).resolution(channel).chatAccess as { speakers: string[] } | null;
+  return access?.speakers ?? [];
 }
 
 function chatShownFrom(
@@ -134,7 +159,7 @@ function chatShownFrom(
   return (channel) => {
     const c = privacyChannel(p, channel, index.byId);
     if (!c || !index.bySpace.has(c.space_id)) return false;
-    return privateVisible(c, index.bySpace.get(c.space_id), front, viewingAs, hidePrivate, (m) => index.ownIds.has(m), switched, inside, lineage)
+    return (guard.acting || privateVisible(c, index.bySpace.get(c.space_id), front, viewingAs, hidePrivate, (m) => index.ownIds.has(m), switched, inside, lineage))
       && guard.visible(channel);
   };
 }
@@ -189,7 +214,7 @@ export function canSendNow(
     return { ok: false, reason: 'The message you are replying to is no longer available.', authors: [] };
   }
   const liveTargets = lineage ? new Set(lineage.currentIds(index.ownMembers.map((m) => m.id))) : null;
-  const allowedMine = sides?.mine.length ? inside(sides.mine) : null;
+  const allowedMine = !guard.acting && sides?.mine.length ? inside(sides.mine) : null;
   const writable = new Set(
     index.ownMembers
       .filter((m) => canWriteAs(p, m.id, accountId) && (allowedMine ? allowedMine.includes(m.id) : !liveTargets || liveTargets.has(m.id)))
@@ -205,7 +230,7 @@ export function canSendNow(
 }
 
 /** Whether every listed own member may speak in this chat under the same device view as the
- *  composer and send guard; without exclusions this preserves today's behavior. */
+ *  composer and send guard; acting rows and exclusions use the same core query. */
 export function canSpeakAllInChat(
   p: Projection,
   accountId: string,
@@ -222,7 +247,7 @@ export function canSpeakAllInChat(
 }
 
 /** Whether one own member may speak in this chat under the same device view as the composer and
- *  send guard; without exclusions this preserves today's behavior. Used by the Chat composer UI. */
+ *  send guard; acting rows and exclusions use the same core query. Used by the Chat composer UI. */
 export function canSpeakInChat(
   p: Projection,
   accountId: string,

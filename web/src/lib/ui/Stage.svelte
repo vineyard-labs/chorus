@@ -59,7 +59,7 @@
   const activeMembers = $derived(activeViewers(bodyPresence(projection, sync.accountId), lineage));
   // a private chat that isn't ours to see now stages nothing (D-097, D-098)
   const open = $derived(chatShown(projection, sync.accountId)(channel));
-  const list = $derived(open ? messages(projection, channelId).filter((m) => !m.deleted && memberVisible(m, space?.kind, activeMembers, viewingAs, lineage, (id) => ownIds.has(id))) : []);
+  const list = $derived(open ? messages(projection, channelId).filter((m) => !m.deleted && memberVisible(m, space?.kind, activeMembers, viewingAs, lineage, (id) => ownIds.has(id), projection, sync.accountId)) : []);
   const byId = $derived(new Map(list.map((m) => [m.id, m])));
   const people = $derived(new Map(members(projection).map((m) => [m.id, m])));
   const authors = $derived([...new Set(list.flatMap((m) => m.authors))].map((id) => stageAuthor(id, people.get(id))));

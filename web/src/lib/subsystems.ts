@@ -1,3 +1,5 @@
+import { deviceIdentity } from './identity-device';
+import { hasRelationRows } from './duals';
 // Members who are subsystems (D-092): an account pref `member_subsystem:<member id>` = subsystem
 // group id links a member to the group whose members are inside them. Display only: while a
 // subsystem member (or a subsystem group fronting as a unit) is in a front, everyone inside reads
@@ -124,6 +126,7 @@ export function directParts(p: Projection, accountId: string, memberId: string):
 /** Author ids whose posts appear on [memberId]'s Posts and Replies tabs (D-441): [memberId] plus
  * active direct members when [memberId] is a subsystem (one level down only). */
 export function profilePostAuthors(p: Projection, accountId: string, memberId: string): Set<string> {
+  if (hasRelationRows(p)) return new Set(deviceIdentity(p, accountId).query({ member: memberId }).profilePosts ?? []);
   return new Set([memberId, ...directParts(p, accountId, memberId)]);
 }
 

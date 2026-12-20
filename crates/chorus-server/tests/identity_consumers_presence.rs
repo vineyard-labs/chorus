@@ -3,7 +3,7 @@
 //! | call site | what it decides today, and from which inputs |
 //! | --- | --- |
 //! | `fronts::purpose_members` | one purpose pool of one channel's selected front (`pref authorship_front:<channel>`, Body when unset): `None` for an account with no named fronts; for a configured one, the presence on the purpose's layers — its legacy default (Fronting and Co-conscious) when the purpose is unnamed, nobody when it is explicitly empty, the named custom layers otherwise. Groups and states are never members; a missing or deleted front reaches nobody. Asking for a past time replays only the ops up to it. |
-//! | `messages::default_authors` (reached through `messages::send` with no `authors`) | who speaks by default, by core's `default_speaker` rule through `access::identity::default_speaker` (D-074, D-103, I3f r2): a person account's own member; else the room's sticky member (`members` mode: the first chosen), `latch`'s latest authors, nobody for `off`; else from a configured account's authorship pool of the channel's front (the primary first, else the first member; groups, states and deleted members are not speakers), or an unconfigured one's primary member at level `front`, else the first such member, else its only live member. An explicit empty authorship selection, `off`, or nobody fronting and no single live member, is an error ("nobody is fronting; say who writes it with authors"). |
+//! | `messages::default_authors` (through `messages::send` without authors) | Core picks the speaker through `access::identity::default_speaker` (D-074, D-103). A person speaks as their self member. Sticky and latched choices precede counted authorship. On an unconfigured account this includes co-conscious members and falls back to a sole live member. `off` or an explicitly empty selection supplies no fallback. |
 //! | `api_data::current_front` | the owner's current front: for an unconfigured account the live `front_interval` rows with their `level` and `since`; for a configured one the Body front's effective presence with `layer_id` and `level` only for the original three ids, plus `front_system`. A deleted or unavailable Body front gives an empty front. |
 //! | `api_fronts::switches` / `intervals` / `daily` / `reviews` | the owner's own history and stats: unconfigured accounts get the legacy shapes unchanged; a configured one gets its own log (`history: "own"`, `editable: true`, the switch op ids) or the effective one (`"effective"`, `editable: false`, causes), `intervals` defaulting to effective and `switches` to own. A front id from another account is an error, not that account's data. |
 //! | `feeds::Fronts::any` | a `fronting:` feed filter: the reader's own posts by members on the exact `front` layer at the post's time (a `cocon` or custom layer never counts); another account's only through what that follow revealed to this reader, and nothing when nothing was revealed. |
@@ -20,6 +20,42 @@ use serde_json::{Value, json};
 
 fn entries(level: &str, member: &str) -> Value {
     json!({"subject_type": "member", "subject_id": member, "level": level})
+}
+
+#[test]
+fn acting_default_author_uses_the_composers_whole_pool() {
+    let mut w = World::new();
+    w.enable_release_caps();
+    let a = w.account("system", "acting");
+    let scope = format!("account:{a}");
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let home = common::identity::internal(&mut w, &a);
+    let room = w.channel(&a, &home, "text", "general", json!({}));
+    let (ty, patches) = chorus_core::identity::template_patches(&a, "dual").unwrap();
+    for patch in patches {
+        w.push(&a, "reltype.set", &scope, &ty, patch).unwrap();
+    }
+    let row = w.id();
+    let ends = [&kai, &june].map(|id| json!({"role":"peer","kind":"member","id":id}));
+    w.push(
+        &a,
+        "relationship.set",
+        &scope,
+        &row,
+        json!({"form":"v2","type_id":ty,"ends":ends,"present":{"authorship":"both"}}),
+    )
+    .unwrap();
+    w.legacy_switch(&a, json!([entries("cocon", &kai)]));
+    let at = w.at();
+    let pool = chorus_server::access::identity::present_pool_current(&w.c, &a, &room, "authorship", at).unwrap();
+    assert!(pool.iter().any(|e| e.member == june && e.layers.is_empty()));
+    let mut composer = chorus_server::access::identity::current_authorship(&w.c, &a, &room, at).unwrap();
+    composer.members = vec![june.clone()];
+    assert_eq!(chorus_core::speaker::default_speaker(&composer), [june]);
+    composer.members.push(kai.clone());
+    let sent = messages::send(&w.c, &Principal::owner(&a), &room, &default_input(), at).unwrap().unwrap();
+    assert_eq!(sent.payload["authors"], json!(chorus_core::speaker::default_speaker(&composer)));
 }
 
 fn default_input() -> messages::MessageIn {
@@ -123,7 +159,7 @@ fn the_default_author_is_the_fronts_primary_else_the_first_member() {
     };
     assert!(authors(&mut w, &general).is_err(), "two live members and nobody fronting: no default");
     w.legacy_switch(&a, json!([entries("cocon", &june)]));
-    assert!(authors(&mut w, &general).is_err(), "co-conscious never supplies the default author");
+    assert_eq!(authors(&mut w, &general).unwrap(), june, "co-conscious alone supplies the default");
     w.legacy_switch(&a, json!([entries("front", &june), entries("front", &kai)]));
     assert_eq!(authors(&mut w, &general).unwrap(), june, "the first at level front");
     w.legacy_switch(

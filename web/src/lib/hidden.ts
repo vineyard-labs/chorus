@@ -1,3 +1,6 @@
+import { hasRelationRows } from './duals';
+import { audienceReaders } from './identity-device';
+import type { Projection } from './sync/client';
 import type { MessageRow } from './data';
 import type { Lineage } from './lineage';
 
@@ -11,11 +14,12 @@ export function memberVisible(
   viewingAs: string | null,
   lineage: Lineage | null = null,
   own?: (id: string) => boolean,
+  p?: Projection, account?: string,
 ): boolean {
   if (message.visibility?.mode !== 'members' || spaceKind !== 'internal') return true;
   const raw = message.visibility.member_ids ?? [];
   const listed = own ? raw.filter(own) : raw;
-  const allowed = lineage ? lineage.currentIds(listed) : listed;
+  const allowed = p && account && hasRelationRows(p) ? audienceReaders(p, account, listed) : lineage ? lineage.currentIds(listed) : listed;
   if (!allowed.length) return false;
   return (viewingAs !== null && allowed.includes(viewingAs)) || [...active].some((id) => allowed.includes(id));
 }

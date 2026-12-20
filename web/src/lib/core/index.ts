@@ -90,6 +90,9 @@ export interface IdentityCfg { config?: Json; projection?: Json; account?: strin
 /** Optional stage-4 query inputs; an absent key is not asked and stays null in the DTO.
  *  `listed: null` is an unrestricted audience, `[]` is restricted to nobody. */
 export interface IdentityQuery {
+  deviceSpeakers?: boolean;
+  authorshipFront?: string;
+  deviceList?: boolean;
   /** Apply the device-only internal chat list and composer restrictions (§5.7). */
   deviceView?: boolean;
   channel?: string | null;
@@ -107,6 +110,10 @@ export interface IdentityMoment {
 }
 /** R2r device resolver DTO: all 13 keys always present; unrequested query results are null. */
 export interface IdentityResolution {
+  deviceSpeakers?: string[];
+  authorship?: SpeakerContext;
+  deviceExcluded?: string[];
+  deviceList?: Record<string, boolean>;
   counted: Json;
   chatAccess: Json;
   maySpeak: boolean | null;
@@ -175,6 +182,10 @@ export const core = {
    *  §5.4.1). Only `lib/duals.ts` asks (D-443). */
   identityShown: (projection: Json, accountId: string, at: number): Shown => JSON.parse(wasm.identityShown(JSON.stringify(projection), accountId, at)),
   /** R2r: the device resolver DTO through core's one JSON entry point (IDENTITY_STEP2 row R2r). */
+  maybeRenewTimeRules: (input: object): {
+    delay: number; tz?: string; start?: number; end?: number;
+    payload?: { time_rules: { tz: string; tz_clock?: string; covered_until: number } };
+  } => JSON.parse(wasm.maybeRenewTimeRules(JSON.stringify(input))),
   identityResolve: (cfg: IdentityCfg, moment: IdentityMoment): IdentityResolution =>
     JSON.parse(wasm.identityResolve(JSON.stringify(cfg), JSON.stringify(moment))),
   /** R2r: all four D-540 starter templates, keyed `contains`, `dual`, `equivalent`, `overseer`;

@@ -27,11 +27,11 @@ const named = (ids: string[]) => ids.map(nameOf);
 const entry = (id: string) => ({ subject_type: 'member', subject_id: id });
 
 describe('who a list and a front show', () => {
-  it('no duals: nothing to read, and core is never asked', () => {
-    const ask = vi.spyOn(core, 'identityShown');
+  it('no dual groups: the display resolver can still check custom types', () => {
+    const ask = vi.spyOn(core, 'identityResolve');
     const pair: Op[] = [[DAY0, 'reltype.set', rowId(500), { name: 'Friend', is_symmetric: true }], [DAY0 + 1, 'relationship.set', rowId(501), { from_member_id: wren, to_kind: 'member', to_id: kai, type_id: rowId(500) }]];
     for (const p of [projected([]), projected(pair), projected(typeOps()), projected([...typeOps(), dualRow(1, [wren, ember]), [NOW, 'relationship.delete', rowId(1), {}]])]) expect(dualsOf(p, ME, NOW)).toBeNull();
-    expect(ask).not.toHaveBeenCalled();
+    expect(ask).toHaveBeenCalledTimes(2);
     ask.mockRestore();
   });
 
@@ -108,7 +108,7 @@ describe('who a list and a front show', () => {
 
   it('the answer is bound once, and changes by itself when a dual starts or ends', () => {
     const p = projected([...typeOps(), dualRow(1, [wren, ember], { since_at: NOW + 50 }), dualRow(2, [kai, moss], { until_at: NOW + 90 })]);
-    const ask = vi.spyOn(core, 'identityShown');
+    const ask = vi.spyOn(core, 'identityResolve');
     const one = dualsOf(p, ME, NOW)!;
     expect(dualsOf({ ...p }, ME, NOW + 1)).toBe(one);
     expect(ask).toHaveBeenCalledTimes(1);

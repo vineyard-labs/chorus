@@ -385,9 +385,30 @@ pub enum PurposePool {
     Current(Vec<chorus_core::identity::expand::Entry>),
 }
 
+/// The channel's selected front for every current purpose pool.
+fn selected_front(conn: &Connection, account: &str, channel: &str) -> anyhow::Result<String> {
+    Ok(if crate::fronts::current_readonly(conn, account)?.is_some() {
+        crate::fronts::channel_front(conn, account, channel)?
+    } else {
+        account.to_string()
+    })
+}
+
+/// Current ids, using the same counted pool and layer preference as the composer.
+pub fn current_authorship(
+    conn: &Connection,
+    account: &str,
+    channel: &str,
+    at: i64,
+) -> anyhow::Result<chorus_core::speaker::SpeakerContext> {
+    let (_, resolution) = identity(conn, account, at)?;
+    let front = selected_front(conn, account, channel)?;
+    Ok(chorus_core::speaker::counted_authorship(resolution.counted.value(), &front))
+}
+
 /// THE server answer to "who is in `account`'s `purpose` pool for `channel` at `at`" (D-085,
-/// IDENTITY §2 and §5.8, R2a2, D-443): `@front` mentions, chat alerts and the REST default author all
-/// ask it. On the legacy fast path ([`uses_legacy_fast_path`]) the caller keeps its legacy reading;
+/// IDENTITY §2 and §5.8, R2a2, D-443): `@front` mentions and chat alerts ask it. REST authors use
+/// [`current_authorship`]. On the legacy fast path ([`uses_legacy_fast_path`]) the caller keeps its legacy reading;
 /// otherwise the pool of the channel's selected front (`authorship_front:<channel>`, Body when
 /// unset; Body for an unconfigured account) from the resolution at `at`. A front that is missing or
 /// deleted reaches nobody.
@@ -421,11 +442,7 @@ pub fn present_pool_current(
     let (_, resolution) = identity(conn, account, at)?;
     // an unconfigured account has Body alone (`System::legacy`), whatever a stray channel front says,
     // exactly as its legacy readers ignore it
-    let front = if crate::fronts::current_readonly(conn, account)?.is_some() {
-        crate::fronts::channel_front(conn, account, channel)?
-    } else {
-        account.to_string()
-    };
+    let front = selected_front(conn, account, channel)?;
     let counted = resolution.counted.value();
     let deleted = resolution.presence.value().fronts.get(&front).is_some_and(|f| f.deleted);
     Ok(if deleted {
