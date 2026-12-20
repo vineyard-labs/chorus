@@ -833,7 +833,7 @@ fn membership_round_trip(case: &str) {
     f.w.visible(&foreign, &sol, end, json!({}));
     f.deploy();
     if mode == "buckets" {
-        assert_eq!(f.ids_to(&stranger), [rel.clone()]);
+        assert_eq!(f.ids_to(&stranger), std::slice::from_ref(&rel));
         f.w.op(
             &owner,
             "bucket.unassign",
@@ -845,8 +845,8 @@ fn membership_round_trip(case: &str) {
         f.w.bucket_assign(&owner, &bucket, &stranger);
         assert!(f.ids_to(&stranger).is_empty());
     }
-    assert_eq!(f.ids_to(&viewer), [rel.clone()]);
-    assert_eq!(f.ids_to(&peer), [rel.clone()]);
+    assert_eq!(f.ids_to(&viewer), std::slice::from_ref(&rel));
+    assert_eq!(f.ids_to(&peer), std::slice::from_ref(&rel));
     let (follower, target) =
         if matches!(mode, "friends" | "following") { (&owner, &viewer) } else { (&viewer, &owner) };
     if case == "reopen" {
@@ -872,14 +872,14 @@ fn membership_round_trip(case: &str) {
     }
     assert!(f.ids_to(&viewer).is_empty(), "membership alone cannot restore the baseline");
     if case != "reopen" {
-        assert_eq!(f.ids_to(&peer), [rel.clone()]);
+        assert_eq!(f.ids_to(&peer), std::slice::from_ref(&rel));
     }
     let due = f.due().expect("A stages the return");
     f.release(due - 1);
     assert!(f.ids_to(&viewer).is_empty());
     f.release(due);
     assert_eq!(identity_release::verify(&f.w.c).unwrap(), 0);
-    assert_eq!(f.ids_to(&viewer), [rel.clone()]);
+    assert_eq!(f.ids_to(&viewer), std::slice::from_ref(&rel));
     if mode == "buckets" {
         assert!(f.ids_to(&stranger).is_empty());
         f.w.follow(&stranger, &f.a);
