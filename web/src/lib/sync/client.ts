@@ -1228,6 +1228,11 @@ export class SyncClient {
     return this.device?.account_id ?? '';
   }
 
+  private caughtAccount = false;
+  get accountCaughtUp(): boolean {
+    return this.caughtAccount;
+  }
+
   get accountScope(): string {
     return `account:${this.accountId}`;
   }
@@ -1668,6 +1673,7 @@ export class SyncClient {
         this.acceptWelcomeCaps(frame);
         if (frame.reconcile) void this.reuploadAfterRestore();
       }
+      if (frame.t === 'caught' && frame.scope === this.accountScope) this.caughtAccount = true;
       this.changed(out);
       if (frame.t === 'caught') this.caughtWatch?.(frame.scope);
     };
@@ -1736,6 +1742,7 @@ export class SyncClient {
    * fresh start, sign-out/erase, account/server adoption, a lock handoff, a new syncing generation,
    * and before the core validates a welcome from the current socket (D-536). */
   private clearCaps(): void {
+    this.caughtAccount = false;
     const changed = this.capGrant !== null;
     this.capGrant = null;
     this.postCaps(null);

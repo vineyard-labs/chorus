@@ -17,7 +17,7 @@ it('projects the written schedule through core', () => {
   const replica = new WebReplica('fixture', 1);
   try {
     const create = vi.fn();
-    maybeRenewTimeRules({ accountId: ME, accountScope: 'account:' + ME, mayWriteCapability: () => true, create },
+    maybeRenewTimeRules({ accountCaughtUp: true, accountId: ME, accountScope: 'account:' + ME, mayWriteCapability: () => true, create },
       { rows: {} } as Projection, NOW);
     const payload = create.mock.calls[0][3];
     const ops = JSON.parse(accountOps([], [[NOW, 'system.set', ME, payload]]));
@@ -32,7 +32,7 @@ it('time_rules_offline_dst_and_expiry_resume', () => {
   const fields: Record<string, unknown> = { timezone: 'America/New_York' };
   const p = { rows: { system: { a: { fields, exists: true } } } } as unknown as Projection;
   const create = vi.fn();
-  const client = { accountId: 'a', accountScope: 'account:a', mayWriteCapability: vi.fn(() => false), create };
+  const client = { accountCaughtUp: true, accountId: 'a', accountScope: 'account:a', mayWriteCapability: vi.fn(() => false), create };
   maybeRenewTimeRules(client, p, now);
   expect(create).not.toHaveBeenCalled();
   expect(client.mayWriteCapability).toHaveBeenCalledWith('ident4');
@@ -64,7 +64,7 @@ it('checks expired coverage on pageshow without a projection change or network',
   const p = { rows: { system: { a: { fields, exists: true } } } } as unknown as Projection;
   const create = vi.fn();
   const stop = maintainSchedule({
-    accountId: 'a', accountScope: 'account:a', create, projection: () => p,
+    accountCaughtUp: true, accountId: 'a', accountScope: 'account:a', create, projection: () => p,
     mayWriteCapability: () => true, subscribe: () => () => {},
   });
   try {
@@ -76,4 +76,22 @@ it('checks expired coverage on pageshow without a projection change or network',
     expect(create).toHaveBeenCalledTimes(1);
     expect(create.mock.calls[0][3].time_rules.transitions[0][0]).toBeLessThanOrEqual(fields.time_rules.covered_until);
   } finally { stop(); vi.useRealTimers(); vi.unstubAllGlobals(); }
+});
+
+it('waits for account catch-up and remembers rejected writes across reloads', () => {
+  const data = new Map<string, string>();
+  vi.stubGlobal('localStorage', { getItem: (k: string) => data.get(k), setItem: (k: string, v: string) => data.set(k,v),
+    removeItem: (k: string) => data.delete(k) });
+  try {
+    const create = vi.fn();
+    const client = { accountCaughtUp: false, accountId: 'b', accountScope: 'account:b', mayWriteCapability: () => true, create };
+    const p = { rows: {} } as Projection;
+    maybeRenewTimeRules(client, p, NOW);
+    expect(create).not.toHaveBeenCalled();
+    client.accountCaughtUp = true;
+    for (let i = 0; i < 4; i++) maybeRenewTimeRules({ ...client }, p, NOW + i);
+    expect(create).toHaveBeenCalledTimes(1);
+    maybeRenewTimeRules(client, p, NOW + 86400000);
+    expect(create).toHaveBeenCalledTimes(2);
+  } finally { vi.unstubAllGlobals(); }
 });
