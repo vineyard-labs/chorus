@@ -2844,6 +2844,45 @@ struct IdentityMomentIn {
     query: Option<IdentityQueryIn>,
 }
 
+fn identity_config(input: &str) -> Result<crate::identity::Config, String> {
+    let c: IdentityCfgIn = parse("identity cfg", input)?;
+    match (c.config, c.projection) {
+        (Some(cfg), None) => Ok(cfg),
+        (None, Some(projection)) => {
+            let account = c
+                .account
+                .filter(|a| !a.is_empty())
+                .ok_or("bad identity cfg JSON: projection requires a non-empty account")?;
+            Ok(crate::identity::device_config(&projection, &account))
+        }
+        _ => Err("bad identity cfg JSON: give exactly one of config or projection".into()),
+    }
+}
+
+fn preview_change(cfg: &str, moment: &str, change: crate::identity::preview::Change) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Vocabulary {
+        #[serde(default)]
+        names: crate::identity::explain::Words,
+        #[serde(default)]
+        terminology: crate::identity::explain::Words,
+    }
+    let words: Vocabulary = parse("preview vocabulary", moment)?;
+    let cfg = identity_config(cfg)?;
+    let m: IdentityMomentIn = parse("identity moment", moment)?;
+    let presence = crate::front_projection::Current { resolved: m.presence.resolve(), system: m.presence };
+    let moment = crate::identity::Moment { at: m.at, presence: &presence, reader: m.reader.as_deref() };
+    Ok(js(&crate::identity::preview::impact(&cfg, &moment, &m.chats, change, &words.names, &words.terminology)))
+}
+
+pub fn identity_preview_type(cfg: &str, moment: &str, change: &str) -> Result<String, String> {
+    preview_change(cfg, moment, crate::identity::preview::Change::Type(parse("type", change)?))
+}
+
+pub fn identity_preview_relation(cfg: &str, moment: &str, change: &str) -> Result<String, String> {
+    preview_change(cfg, moment, crate::identity::preview::Change::Relation(parse("relation", change)?))
+}
+
 #[derive(serde::Serialize)]
 struct IdentityResolutionOut<'a> {
     #[serde(rename = "deviceSpeakers", skip_serializing_if = "Option::is_none")]
@@ -2902,19 +2941,8 @@ pub fn maybe_renew_time_rules(input: &str) -> Result<String, String> {
 /// `identity::timed_bounds(&cfg, at).1`, null when it is `i64::MAX` (no finite boundary strictly
 /// after `at`). Malformed or missing required input is an `Err`, never a grant.
 pub fn identity_resolve(cfg_json: &str, moment_json: &str) -> Result<String, String> {
-    let c: IdentityCfgIn = parse("identity cfg", cfg_json)?;
+    let cfg = identity_config(cfg_json)?;
     let m: IdentityMomentIn = parse("identity moment", moment_json)?;
-    let cfg = match (c.config, c.projection) {
-        (Some(cfg), None) => cfg,
-        (None, Some(projection)) => {
-            let account = c
-                .account
-                .filter(|a| !a.is_empty())
-                .ok_or("bad identity cfg JSON: projection requires a non-empty account")?;
-            crate::identity::device_config(&projection, &account)
-        }
-        _ => return Err("bad identity cfg JSON: give exactly one of config or projection".into()),
-    };
     let resolved = m.presence.resolve();
     let presence = crate::front_projection::Current { system: m.presence, resolved };
     let moment = crate::identity::Moment { at: m.at, presence: &presence, reader: m.reader.as_deref() };

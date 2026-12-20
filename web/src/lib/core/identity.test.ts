@@ -71,6 +71,14 @@ const byName = (a: { file: string; c: { name: string } }, b: { file: string; c: 
 callCases.sort(byName);
 resolverCases.sort(byName);
 
+it('preview bridge matrix', () => {
+  const cases = JSON.parse(readFileSync(new URL('../../../../fixtures/identity_preview/cases.json', import.meta.url), 'utf8'));
+  for (const c of cases) {
+    const call = c.kind === 'type' ? wasm.identityPreviewType : wasm.identityPreviewRelation;
+    expect(JSON.parse(call(JSON.stringify(c.cfg), JSON.stringify(c.moment), JSON.stringify(c.change)))).toMatchObject(c.expect);
+  }
+});
+
 beforeAll(async () => {
   await loadCore(readFileSync(fileURLToPath(new URL('./pkg/chorus_wasm_bg.wasm', import.meta.url))));
 });

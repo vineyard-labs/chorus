@@ -162,15 +162,40 @@ wasm and UniFFI):
    Incompatible edits (e.g. changing a symmetric type with `peer` ends to directional, or changing a
    group type with >2-end rows to `pair`) return a structured incompatibility error listing the
    blocking rows rather than mis-previewing stranded ends.
-2. **Situational decision procedure (D-535):** Diffs before vs. after across:
+2. **Exhaustive-or-warn decision procedure (D-535, D-545):** Diffs before vs. after across:
    - stage-3 resolved edges and reachability graphs (`see`, `act`, `see_messages`, `inseparable`,
      `side`, `shown`, `listed`, `posts`, all five `present` purposes, `one_shown` scopes),
-   - **per-member synthetic presence scenarios**: evaluates `kept`, `speakers`, and `audience` under
-     (a) `"while A is here"` for each affected end, (b) explicit synthetic scenarios satisfying each
-     conditional/timed row's presence/time clauses (including joint multi-member presence such as
-     `"while A and C are both here"` and absence clauses `"while A is away"`), and (c) currently
-     active pools at `moment`. Unsatisfiable/contradictory conditions (e.g. `present(A) && !present(A)`)
-     are flagged separately as `impossible_conditions` rather than silently dropped.
+   - **exhaustive enumeration over a scoped supported-input gate, restricted sub-config, and
+     deterministic work budget (`ATOM_CAP = 8`, 256 assignments, unified row/edge/front/chat/fact/stage-4
+     budgets)**: collects all non-expired effective rows (any type, via `expand::preview_rows`,
+     skipping non-edited effectless non-exclusive non-reciprocal rows) in the connected component
+     of the edited rows (including loaded chat membership/exclusions/parent chains and
+     non-reversed remaps), and restricts resolution to only that component's rows (plus any
+     legacy stable Contains bridge rows competing with kept `member_subsystem` entries),
+     members, groups, remaps, and chats.
+     A scoped supported-input gate verifies every relevant row and member uses only constructs
+     the atoms represent faithfully (Body-front `present(member)` resolving to at most one active
+     member — including finished 1-to-1 / many-to-1 remaps — with no explicit layers, an active
+     non-following Body front with no multi-target past-remap entry hitting an atom, valid
+     conditions with no recurring `time` windows, and no future or expiring non-reversed remaps
+     touching the component or relevant condition members); any unsupported construct or budget
+     hit (including single-assignment edits and transitive fact explosions) marks all relevant
+     rows `incomplete` without sampling (warning on, `no_access_change` withheld). Within the
+     gate and budget (where `ATOM_CAP = 8` counts both presence atoms and future
+     `since_at`/`until_at` boundaries), preview diffs before vs. after on every assignment while
+     keeping non-atom members at their real state `"now"` and clearing all Body entries (any
+     layer, including old past-remapped ids) resolving to an off atom. Every changed fact's exact
+     change-set — and exact per-line affected chat annotation — is summarized as a sound union of
+     §6.3 forms (`unconditional`, `When <summary>`, `Starting <date>`, `Starting <date>, when
+     <summary>`), rendering `"Starting <date>"` only for the first exact local midnight of a
+     later civil day covered by `cfg.time_rules` (rejecting mid-day boundaries, repeated DST
+     fall-back midnights, and missing timezone coverage). Any fact or chat split without an exact
+     §6.3 cover marks its causing rows `incomplete`. Within the gate and budget, edited rows
+     whose condition never holds in any assignment are flagged as `impossible_conditions`. Actual
+     chat-visibility deltas are also recorded for `"now"` and work-budgeted `"while A is here"`
+     probes (up to 32) without suppressing exact lines when cut. (The debug invariant checks both
+     fact-level and chat-level soundness and completeness over all enumerated assignments; the
+     gate guarantees those assignments cover the supported space.)
    - **Virtual pref-only Contains links:** when previewing Contains before `S1a` materializes
      `member_subsystem:` prefs, effective pref-backed links are counted **once** alongside stored
      rows (never double-counted with migrated `contains:<m>` rows).
@@ -274,14 +299,22 @@ urgency; terminology substitutions apply everywhere).
   - `"<Dawn> will no longer be able to speak in <1> private DM (<DM with @y>)."`
   - `"<Lune> and <Luna> will both be excluded from chats where either is excluded (<1> chat: <#general>)."`
 - **Conditional or future changes** (omitted if empty):
-  - `"When <condition summary> holds, <A> will see <B>'s private chats (<2> chats)."`
-  - `"Starting <date>, <A> will see <B>'s private chats (<2> chats)."`
+  - `"When <condition summary>: <base sentence>"`
+  - `"Starting <date>: <base sentence>"`
+  - `"Starting <date>, when <condition summary>: <base sentence>"`
+  - Use the unconditional gain, loss or display sentence with its original capital, omitting the leading `While <A> is here, ` clause.
+- **Immediately after conditional changes** (whenever `incomplete` is nonempty, even if the section is empty), show `incomplete_warning`:
+  - Partial result (some lines shown, uncovered conditional/timed facts): `Some conditional changes weren't fully checked (<N> relationships). They may change access too.`
+  - Full gate or work-budget bailout (all lines withheld): `Some changes weren't fully checked (<N> relationships). They may change access.`
+  - Use `(1 relationship)` for one.
 - **Display and lists** (omitted if empty):
   - `"Only one of <Sol> and <Luna> will show at a time on your front card and in your member lists."`
   - `"Only one of <Sol> and <Luna> will show to friends (at your next normal reveal, if shared)."`
   - `"<Dawn> will be listed as \"<Overseer>\" on <Luna>'s profile."`
-- **No access change line** (only when gains, losses and conditional changes are all empty):
+- **No access change line** (only when there are no access gains or losses):
+  - Ignore display-only changes, whether unconditional, conditional or future.
   - `No member's chat or speaking access changes.`
+  - Omit this line when `incomplete` is nonempty because an unchecked scenario could change access.
 - **Below-`ident4` device warning** (only when `sync::needs_for` with prefix reports `ident4` newly added and devices lack it):
   - `<Phone> will be read-only until it updates Chorus.`
 - **Buttons:** `Apply to <N> relationships` (or `Save changes`) · `Back`

@@ -8,6 +8,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.chorus_ffi.identityResolve
+import uniffi.chorus_ffi.identityPreviewType
+import uniffi.chorus_ffi.identityPreviewRelation
 import uniffi.chorus_ffi.lineageResolve
 import uniffi.chorus_ffi.lineageResolveMany
 import uniffi.chorus_ffi.remapPreview
@@ -25,6 +27,18 @@ class IdentityConformanceTest {
             val c = cases.getJSONObject(i)
             val actual = uniffi.chorus_ffi.maybeRenewTimeRules(c.getJSONObject("input").toString())
             assertEquals(normalized(c.getJSONObject("expected")), normalized(JSONObject(actual)))
+        }
+    }
+
+    @Test
+    fun previewBridgeMatrix() {
+        val cases = JSONArray(File(root.parentFile, "identity_preview/cases.json").readText())
+        for (i in 0 until cases.length()) {
+            val c = cases.getJSONObject(i)
+            val call = if (c.getString("kind") == "type") ::identityPreviewType else ::identityPreviewRelation
+            val result = JSONObject(call(c.get("cfg").toString(), c.get("moment").toString(), c.get("change").toString()))
+            val expected = c.getJSONObject("expect")
+            for (key in expected.keys()) assertEquals(key, expected.get(key).toString(), result.get(key).toString())
         }
     }
 

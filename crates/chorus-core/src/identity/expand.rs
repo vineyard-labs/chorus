@@ -267,6 +267,28 @@ struct GraphEntry {
 }
 
 impl GraphCache {
+    /// Priority-ordered display pairs for a hypothetical joint presence.
+    /// Do not assume a friend can see either end.
+    pub(super) fn preview_scopes(&self) -> BTreeMap<(String, String), Vec<super::ShowScope>> {
+        let mut pairs = BTreeMap::new();
+        if let Some(entry) = &self.entry {
+            for r in &entry.derived.rules {
+                for (i, a) in r.group.members.iter().enumerate() {
+                    for b in &r.group.members[i + 1..] {
+                        if r.compete(a, b) {
+                            pairs.entry((a.min(b).clone(), a.max(b).clone())).or_insert_with(|| match &r.effect {
+                                super::OneShown::In(s) => s.clone(),
+                                super::OneShown::Off => vec![],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        pairs
+    }
+}
+impl GraphCache {
     /// Whether the last resolve through this cache reused its graph.
     pub fn reused(&self) -> bool {
         self.reused
@@ -874,6 +896,11 @@ struct DisplayRule {
     group: DualGroup,
     siblings: Vec<Vec<String>>,
 }
+impl DisplayRule {
+    fn compete(&self, a: &String, b: &String) -> bool {
+        !self.siblings.iter().any(|end| end.contains(a) && end.contains(b))
+    }
+}
 
 /// Φ₃'s rules. Fold each connected Dual component once. A second walk in priority
 /// order keeps end order stable even when the connecting row comes last.
@@ -1006,7 +1033,7 @@ fn display_apply(cfg: &Config, fronts: &Resolved, at: i64, rules: &[DisplayRule]
             for (i, &a) in candidates.iter().enumerate() {
                 for &b in &candidates[i + 1..] {
                     // D-532. Only pairs across different ends compete.
-                    if r.siblings.iter().any(|end| end.contains(a) && end.contains(b)) {
+                    if !r.compete(a, b) {
                         continue;
                     }
                     if claimed.insert((a.min(b), a.max(b))) && on && !hidden.contains(a) {
@@ -1486,7 +1513,7 @@ fn resolve_effect_claims<'a>(
     edges
 }
 
-const DIRECT_EFFECTS: [Effect; 7] =
+pub(super) const DIRECT_EFFECTS: [Effect; 7] =
     [Effect::See, Effect::SeeMessages, Effect::Act, Effect::Side, Effect::Shown, Effect::Listed, Effect::Posts];
 
 /// One ordered pair a row gives, with both members' [`Names`] indices.
@@ -1743,10 +1770,7 @@ fn live_rows<'a, const FULL_GRAPH: bool>(cfg: &'a Config, at: i64, conditions: &
                 out.push(Row {
                     id: std::borrow::Cow::Owned(link.relation.clone()),
                     type_id: std::borrow::Cow::Owned(contains.id.clone()),
-                    ends: std::borrow::Cow::Owned(vec![
-                        End { role: EndRole::From, kind: EndKind::Member, id: link.member.clone() },
-                        End { role: EndRole::To, kind: EndKind::Group, id: group.clone() },
-                    ]),
+                    ends: std::borrow::Cow::Owned(link.ends(group)),
                     effects: std::borrow::Cow::Owned(contains.effects.clone()),
                     priority: contains.priority,
                     exclusive: contains.exclusive,
@@ -1799,6 +1823,18 @@ pub fn row_views_with_presence(
     (views, aside)
 }
 
+/// Effective `(id, type_id)` pairs that survive §5.3 steps 1–2 (pref bridge, time, shape,
+/// conditions, lineage, exclusivity) at `at` with recorded presence `fronts`.
+pub(super) fn active_row_ids(
+    cfg: &Config,
+    at: i64,
+    fronts: &super::condition::Recorded<'_>,
+) -> BTreeSet<(String, String)> {
+    let conditions = super::condition::eligibility(cfg, fronts, at);
+    let (rows, _) = eligible::<false>(cfg, at, &conditions);
+    rows.into_iter().map(|r| (r.id.into_owned(), r.type_id.into_owned())).collect()
+}
+
 /// The member a row's `from` end names, when it has one.
 fn member_of(r: &Relation) -> Option<&str> {
     r.ends.iter().find(|e| e.role == EndRole::From && e.kind == EndKind::Member).map(|e| e.id.as_str())
@@ -1816,6 +1852,39 @@ fn in_force(r: &Relation, at: i64) -> bool {
     r.since_at.is_none_or(|s| s <= at) && r.until_at.is_none_or(|u| at < u)
 }
 
+impl Link {
+    fn ends(&self, group: &str) -> Vec<End> {
+        vec![
+            End { role: EndRole::From, kind: EndKind::Member, id: self.member.clone() },
+            End { role: EndRole::To, kind: EndKind::Group, id: group.into() },
+        ]
+    }
+}
+
+/// All rows before temporal/condition/exclusivity filtering, including §3.6 winners.
+pub(super) fn preview_rows(cfg: &Config) -> Vec<Relation> {
+    let contains_type = super::contains_type_id(&cfg.account_id);
+    let mut rows = cfg.relations.clone();
+    for link in containment_links(cfg) {
+        if link.from_pref_only {
+            if let Some(g) = &link.group {
+                rows.push(Relation {
+                    id: link.relation.clone(),
+                    type_id: contains_type.clone(),
+                    ends: link.ends(g),
+                    ..Default::default()
+                });
+            }
+        } else if let Some(r) = rows.iter_mut().find(|r| Some(&r.id) == link.replaces.as_ref()) {
+            r.deleted = link.group.is_none();
+            if let Some(g) = link.group {
+                replace_group(r, &g);
+            }
+        }
+    }
+    rows.retain(|r| !r.deleted);
+    rows
+}
 /// §3.6's link order: the greatest clock wins, and an equal clock is decided by the **smaller** op
 /// id, a control without one losing to a control that has one.
 fn link_after(a: (Hlc, Option<&str>), b: (Hlc, Option<&str>)) -> bool {
@@ -2007,14 +2076,18 @@ fn exclusivity<'a>(cfg: &'a Config, at: i64, rows: Vec<Row<'a>>) -> (Vec<Row<'a>
 /// because blend-state presence is I6, so a row that only has one is inactive.
 /// §5.3: "Empty expanded ends make the row inactive but do not restart exclusivity selection."
 /// The one answer, after exclusivity, for both the effect graph (`edges`) and display (`display`).
-fn inactive_after_expansion(expanded: &[(EndRole, Vec<String>)]) -> bool {
+pub(super) fn inactive_after_expansion(expanded: &[(EndRole, Vec<String>)]) -> bool {
     expanded.iter().any(|(_, ids)| ids.is_empty())
 }
 
 fn expand_ends(cfg: &Config, row: &Row<'_>, at: i64) -> Vec<(EndRole, Vec<String>)> {
+    expanded_ends(cfg, &row.ends, at)
+}
+
+pub(super) fn expanded_ends(cfg: &Config, ends: &[End], at: i64) -> Vec<(EndRole, Vec<String>)> {
     let no_remaps = cfg.lineage.remaps.is_empty();
-    let mut out: Vec<(EndRole, Vec<String>)> = Vec::with_capacity(row.ends.len());
-    for end in row.ends.iter() {
+    let mut out: Vec<(EndRole, Vec<String>)> = Vec::with_capacity(ends.len());
+    for end in ends {
         let mut ids: Vec<String> = Vec::new();
         match end.kind {
             EndKind::Member => {

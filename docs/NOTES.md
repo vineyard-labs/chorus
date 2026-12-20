@@ -36,6 +36,77 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   combined due alone cannot reproduce them. Use `revision_due` for mixed edits so a
   new fact cannot outrun a stricter pending reveal.
 
+## Identity effect previews (R2p, 2026-12-18)
+
+- `identityPreviewType(cfg, moment, change)` and `identityPreviewRelation(cfg, moment, change)`
+  take three JSON strings and return JSON. Use the resolver bridge inputs below, adding
+  `moment.names` (id to display name, including chats, types and groups) and
+  `moment.terminology` (word to preferred word). Pass a complete proposed `RelType` or
+  `Relation`, including ids and unchanged fields. A sparse op patch could silently clear fields.
+  The editor supplies device warnings from `needsForOps` and its device list.
+- A nonempty `blocking_rows` stops preview. The five row counts overlap. `future`,
+  `false_condition`, `set_aside`, `impossible_conditions` and `incomplete` contain row ids.
+  `scenarios` lists changed chat answers only. A stored membership change and a visibility
+  change can differ when nobody is here. Remap previews include `speaker_changes` for private
+  DMs where changed speakers differ from readers, keyed by chat id with [before, after] ids.
+- Exhaustive-or-warn enumeration over a scoped supported-input gate and sub-config (D-545):
+  preview collects every non-expired effective row (`expand::preview_rows`, any type, skipping
+  non-edited rows whose merged effects are all `None` and whose type is neither exclusive nor
+  reciprocal) in the connected component of the edited rows (including loaded chat
+  membership/exclusions/parent chains and non-reversed remaps). Both `"now"` (deferred to
+  Stage 4 when chats are loaded) and every enumerated assignment resolve only the restricted
+  sub-config (`sub_before`, `sub_after`, `relevant_chats`, keeping any stable legacy Contains
+  bridge row competing with a kept `member_subsystem` entry in any state including expired),
+  so unrelated rows/chats elsewhere in the account do not affect cost or trigger the gate.
+  Before enumerating, the supported-input gate verifies every relevant row/member uses only
+  constructs the atoms represent 100% faithfully: no future or expiring non-reversed remaps
+  touching the component or relevant condition members (`effective_at > at` or `until_at > at`),
+  an active non-following Body front with no multi-target (shared/split) past-remap entry
+  hitting an atom, valid conditions with no recurring `time` windows, and `present` leaves
+  naming a member resolving to at most one active member on Body (including finished 1-to-1 /
+  many-to-1 remaps) with no explicit presence layers (`group`, `anyone`, named fronts, and
+  explicit layers stay outside the gate). Turning an atom off clears every Body entry (any
+  layer, including old past-remapped ids) that resolves to that member. Any full-gate or
+  budget bailout withholds all rendered lines, marks all relevant rows `incomplete`, withholds
+  `no_access_change`, and uses `"Some changes weren't fully checked (<N> relationship[s]). They
+  may change access."` (partial results with uncovered conditional/timed facts keep `"Some
+  conditional changes ... They may change access too."`).
+- Combined atom and deterministic work budget (`ATOM_CAP = 8` counting presence atoms plus
+  future `since_at`/`until_at` boundaries, `MAX_ASSIGNMENTS = 256`, `MAX_ROW_EVALS = 4_000` on
+  `assignments * rel_rows`, unified pre-enumeration `MAX_WORK_BUDGET = 30_000` over
+  `assignments * (edge_work + chat_weight + rel_rows * chat_weight / 8 + chats * rel_rows^2 / 256
+  + trans_work * (6 + 2 * chats))` where `edge_work = 4*edges + edges^2/128 + 5*front_entries`,
+  `edges` sums expanded end-size products weighted by live effects per side, and `trans_work`
+  sums `rows * targets` per connected transitive/inseparable component — checked before any
+  stage-3 graph resolution and applied to single-assignment edits too — plus
+  `MAX_CHANGED_FACTS = 2_000` runtime cap and `MAX_STAGE4_WORK = 4_000` / `MAX_SCENARIOS = 32`
+  for stage-4 probes): if any cap is exceeded, preview does NOT sample — it marks all relevant
+  rows `incomplete` (cutting supplementary stage-4 probes never suppresses exact lines). Never
+  describe a cap hit as proof a condition cannot match. Within the gate and caps, an edited
+  row whose condition never holds in any enumerated assignment is reported in
+  `impossible_conditions`.
+- For very large type edits, the row cap alone can be conclusive before building the
+  adjacency map. If every acting row directly touches an edited end or is itself edited,
+  the set of warning ids is already complete. In that case `over_row_cap` keeps only the
+  edited type for the banner counts (reciprocal units and exclusive claims are per type).
+  It defers to the ordinary component walk for remaps, subsystem preferences, edited group
+  ends or edited conditions, and whenever any acting row might be outside the component.
+- Exact §6.3 guarantee, first local midnight dates, and per-line chat annotations (D-545,
+  asserted in debug builds over all enumerated assignments; the gate guarantees those
+  assignments cover the supported input space): for every enumerated assignment (cached by
+  `(interval_idx, eligibility_before, eligibility_after)`), preview diffs before and after facts
+  and exact affected chat sets per `(assignment, fact)`. Future boundaries render
+  `"Starting <date>"` only when `cfg.time_rules` covers both sides of the boundary, the
+  boundary falls on exact local midnight of a later civil day, and `boundary - 1 ms` lies on an
+  earlier local day (rejecting repeated 00:00 midnights on DST fall-back); mid-day boundaries,
+  repeated midnights, or missing timezone coverage mark causing/gating rows `incomplete` rather
+  than guessing UTC. Each changed fact's exact change-set `S` is covered by up to `ATOM_CAP`
+  sound §6.3 cubes whose union equals `S`; a cube carries `(N chats: ...)` only for chats
+  affected in every assignment of that cube (splitting off subsets with extra affected chats as
+  exact conditional lines, or marking rows `incomplete` if no exact cover exists). Thus every
+  changed fact and chat annotation in every assignment is exact, or else `incomplete_warning` is
+  shown — never silent and never false.
+
 ## Identity resolver bridge (R2r, 2026-12-18)
 
 - `identityResolve(cfg, moment)` in wasm/UniFFI is one shared `chorus_core::api::identity_resolve`.
