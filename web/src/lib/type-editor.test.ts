@@ -1,0 +1,203 @@
+// The custom relationship type editor (IDENTITY_STEP2 row 20, §6.1–§6.3; D-534, D-535, D-540),
+// against the real core: what Basic and Advanced write, what they refuse, and the preview core
+// returns before a change to a type that is in use.
+import { readFileSync } from 'node:fs';
+import { render } from 'svelte/server';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { core, loadCore } from './core';
+import { WebReplica } from './core/pkg/chorus_wasm.js';
+import { sync, type Projection } from './sync/client';
+import { accountOps, ME, NOW, who, type Op } from './testing/lineage-fixture';
+import {
+  ADVANCED, BUILT_IN_NOTE, deleteBlock, directionalOf, EFFECT_GROUPS, effectsSummary, formOf, inUse, newForm, opsFor, previewFor,
+  SEE_MESSAGES_WARNING, shapeConflict, starters, withDirectional, withSame, type TypeForm,
+} from './type-editor';
+import RelationshipTypeEditor from './ui/RelationshipTypeEditor.svelte';
+import TypeChangeReview from './ui/TypeChangeReview.svelte';
+import RelationshipTypes from './ui/RelationshipTypes.svelte';
+
+vi.hoisted(() => Object.assign(globalThis, { location: { hash: '' }, addEventListener: () => {} }));
+beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
+let ident4 = true;
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(NOW);
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} });
+  ident4 = true;
+  Object.assign(sync, { opening: false, device: { account_id: ME }, mayWriteCapability: (cap: string) => cap === 'ident4' && ident4 });
+});
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); Object.assign(sync, { replica: null, cached: null, device: null }); });
+
+const GUIDE = '0192f8c2-0000-7000-9000-00000000a001';
+const ROW = (n: number) => `0192f8c2-0000-7000-9000-00000000b${n.toString(16).padStart(3, '0')}`;
+const CHAT = '0192f8c2-0000-7000-9000-00000000c001';
+const SPACE = '0192f8c2-0000-7000-9000-00000000c002';
+const V1 = new Set(['name', 'inverse_name', 'is_symmetric', 'color', 'icon']);
+/** Ops as a device writes them: a reltype patch with any v2 key is v2, a v2 row too. */
+function projected(more: Op[]): Projection {
+  const ops = (JSON.parse(accountOps([], more)) as { kind: string; payload: Record<string, unknown>; v: number }[]).map((o) =>
+    (o.kind === 'reltype.set' && Object.keys(o.payload).some((k) => !V1.has(k))) || (o.kind === 'relationship.set' && 'form' in o.payload) ? { ...o, v: 2 } : o);
+  const r = new WebReplica('fixture', 1);
+  try { r.absorb(JSON.stringify(ops), '[]'); return JSON.parse(r.projection()) as Projection; } finally { r.free(); }
+}
+const guide = (patch: object = {}): Op[] => [
+  [NOW - 5000, 'reltype.set', GUIDE, { name: 'Guide', inverse_name: 'Guided by', is_symmetric: false }],
+  ...(Object.keys(patch).length ? [[NOW - 4999, 'reltype.set', GUIDE, patch] as Op] : []),
+];
+const row = (n: number, from: string, to: string): Op => [NOW - 4000 + n, 'relationship.set', ROW(n), {
+  form: 'v2', type_id: GUIDE, visibility: { mode: 'private' },
+  ends: [{ role: 'from', kind: 'member', id: from }, { role: 'to', kind: 'member', id: to }],
+}];
+/** Our DM kept to Kai, so the preview has a chat to name. */
+const dm = (): Op[] => [
+  [NOW - 3000, 'space.create', SPACE, { kind: 'internal', name: 'Us' }],
+  [NOW - 2999, 'channel.create', CHAT, { space_id: SPACE, name: 'quiet', kind: 'member_dm', member_ids: [who.kai] }],
+];
+/** Every op the editor writes, applied through the real core: back as the form it came from. */
+function applied(p0: Op[], ops: { kind: string; entity_id: string | null; payload: Record<string, unknown> }[]): Projection {
+  return projected([...p0, ...ops.map((o, i): Op => [NOW - 100 + i, o.kind, o.entity_id ?? '', o.payload])]);
+}
+const html = (c: unknown, props: Record<string, unknown>) => render(c as never, { props: { onclose: () => {}, ...props } } as never).body;
+const words = (body: string) => body.replace(/<!--.*?-->/gs, '').replace(/<[^>]+>/g, '\u0001').replace(/\s*\u0001[\s\u0001]*/g, ' ').replace(/\s+/g, ' ').trim();
+const named = (f: TypeForm, name: string) => ({ ...f, name });
+/** What `ops` need the server to support, by core's one rule (D-536). */
+const needs = (ops: { kind: string; scope: string; entity_id: string; payload: Record<string, unknown> }[]) => core.needsForOps([], ops.map((o, i) => ({
+  ...o, id: ROW(900 + i), v: Object.keys(o.payload).some((k) => !V1.has(k)) ? 2 : 1, device_at: NOW, tz_offset_min: 0,
+  hlc: `${(NOW + i).toString(16).padStart(12, '0')}-0000-00000001`,
+})), ['ident4']);
+
+it('web_type_editor_basic_advanced_and_d535_preview', () => {
+  // ── Basic (§6.1, D-534): a name-only type is one v1 patch and sets no capability.
+  const basic = withSame(named(newForm(), 'Sibling'), true);
+  const created = opsFor(ME, GUIDE, null, basic, null);
+  expect(created.map((o) => [o.kind, o.payload])).toEqual([['reltype.set', { name: 'Sibling', inverse_name: 'Sibling', is_symmetric: true }]]);
+  expect(needs(created)).toEqual([]);
+  const asym = opsFor(ME, GUIDE, null, { ...named(newForm(), 'Mentor'), inverse: 'Apprentice', color: '#C0694E', icon: '🌱' }, null);
+  expect(asym.map((o) => o.payload)).toEqual([{ name: 'Mentor', inverse_name: 'Apprentice', is_symmetric: false, color: '#C0694E', icon: '🌱' }]);
+  expect(effectsSummary(newForm())).toBe('Off');
+
+  // Delete stays disabled while any non-deleted row uses the type; Dual and Contains are built in.
+  const used = projected([...guide(), row(1, who.ember, who.kai), row(2, who.wren, who.kai)]);
+  expect(inUse(used, GUIDE)).toBe(2);
+  expect(deleteBlock(used, ME, GUIDE)).toBe('In use by 2 relationships. Remove or change those relationships before deleting this type.');
+  expect(deleteBlock(projected(guide()), ME, GUIDE)).toBeNull();
+  const t = core.relationTemplates(ME);
+  expect(deleteBlock(projected(guide()), ME, t.dual.id)).toBe(BUILT_IN_NOTE);
+  expect(deleteBlock(projected(guide()), ME, t.contains.id)).toBe(BUILT_IN_NOTE);
+  expect(deleteBlock(projected(guide()), ME, t.overseer.id)).toBeNull();
+  expect(BUILT_IN_NOTE).toBe("Built-in template. You can change how it works, but it can't be deleted.");
+
+  // ── Advanced (§6.2): the four D-540 starter templates, no Duality.
+  const s = starters(projected([]), ME);
+  expect(s.map((x) => [x.key, x.name, x.description])).toEqual([
+    ['dual', 'Dual', 'Alternates of one another. Only one shows at a time; they share chats, speaking, @front, reads and alerts.'],
+    ['contains', 'Contains', "A subsystem and the members inside it. Parts see and speak in the subsystem's chats."],
+    ['equivalent', 'Equivalent', 'Treated as the same member everywhere, including chats, @front, reads, alerts and exclusions.'],
+    ['overseer', 'Overseer', 'Looks over another member or group. Sees their chats and is listed beside them, without speaking for them.'],
+  ]);
+  // An untouched template is written as core ships it (no capability); a changed one adds its own patch.
+  const overseer = s.find((x) => x.key === 'overseer')!;
+  const unchanged = opsFor(ME, overseer.id, null, overseer.form, overseer.template);
+  expect(unchanged.map((o) => o.payload)).toEqual(t.overseer.patches);
+  expect(needs(opsFor(ME, t.contains.id, null, s.find((x) => x.key === 'contains')!.form, t.contains))).toEqual([]);
+  const changedOverseer = opsFor(ME, overseer.id, null, { ...overseer.form, priority: 12 }, overseer.template);
+  expect(changedOverseer.map((o) => o.payload)).toEqual([...t.overseer.patches, { priority: 12 }]);
+  // The form reads a stored template back exactly as the editor would write it.
+  const storedOverseer = applied([], unchanged);
+  expect(formOf(storedOverseer, overseer.id)).toEqual(overseer.form);
+
+  // Effects: see_messages carries its warning; the summary names what is on.
+  const fx = formOf(projected(guide()), GUIDE)!;
+  expect(directionalOf(fx)).toBe(true);
+  const on: TypeForm = { ...fx, dirs: { ...fx.dirs, see: 'forward', see_messages: 'forward', act: 'forward' }, priority: 20 };
+  expect(SEE_MESSAGES_WARNING).toBe('Opens messages restricted to specific members. Only applies inside your system.');
+  expect(effectsSummary(on)).toBe('Sees chats · Speaks · Reads kept messages · Priority 20');
+  const fxOps = opsFor(ME, GUIDE, projected(guide()), on, null);
+  expect(fxOps.map((o) => o.payload)).toEqual([{ see: 'forward', act: 'forward', see_messages: 'forward', priority: 20 }]);
+  expect(needs(fxOps)).toEqual(['ident4']);
+  expect(formOf(applied(guide(), fxOps), GUIDE)).toEqual(on);
+  // Every effect of §1.4 is offered once, grouped as §6.2 lists them.
+  expect(EFFECT_GROUPS.map((g) => [g.title, g.rows.map((r) => r.key)])).toEqual([
+    ['Chats & speaking', ['see', 'act', 'see_messages', 'inseparable']],
+    ['Fronting & presence', ['present', 'one_shown', 'shown']],
+    ['Display', ['side', 'listed', 'posts']],
+  ]);
+
+  // Shape validation: a role-only exclusive or reciprocal needs a direction; ends travel with it.
+  const shaped = withDirectional({ ...fx, exclusive: 'from', reciprocal: true, ends: { ...fx.ends, to: ['group'] } }, false);
+  expect([shaped.exclusive, shaped.reciprocal, shaped.ends.peer]).toEqual(['all', false, ['member', 'group']]);
+  const shapeOps = opsFor(ME, GUIDE, projected(guide()), { ...fx, exclusive: 'from', ends: { ...fx.ends, to: ['group'] }, arity: 'group' }, null);
+  expect(shapeOps.map((o) => o.payload)).toEqual([{ arity: 'group', directional: true, ends: { from: ['member', 'group'], to: ['group'] }, exclusive: 'from' }]);
+  expect(formOf(applied(guide(), shapeOps), GUIDE)?.exclusive).toBe('from');
+  // A shape the type's existing rows don't fit is refused by core's preflight, with its rows named.
+  const inUseP = projected([...guide(), ...dm(), row(1, who.ember, who.kai)]);
+  const used1 = formOf(inUseP, GUIDE)!;
+  const groupsOnly = previewFor(inUseP, ME, GUIDE, { ...used1, ends: { ...used1.ends, to: ['group'] } });
+  expect(groupsOnly.blocking_rows).toEqual([ROW(1)]);
+  expect(shapeConflict(groupsOnly)).toBe("1 relationship doesn't fit this shape. Change or remove it first.");
+  expect(shapeConflict(previewFor(inUseP, ME, GUIDE, withDirectional(used1, false)))).toBeNull();
+
+  // ── Preview (§6.3, D-534/D-535): a new type gets core's card, an in-use type core's review.
+  const fresh = previewFor(projected([]), ME, GUIDE, named(newForm(), 'Guide'));
+  expect(fresh.title).toBe('What this type will do');
+  expect(fresh.sentences).toEqual(["Name only. Adding this relationship won't change who sees, speaks or fronts."]);
+  expect(fresh.footer).toBe('Effects apply inside your system only. Friends never see private relationships or hidden members.');
+  const others = previewFor(projected([]), ME, GUIDE, { ...named(newForm(), 'Guide'), oneShown: ['fronts', 'lists', 'others'] });
+  expect(others.footer).toBe('Access and presence effects apply inside your system only. Shared relationships may hide one end from friends at your next normal reveal.');
+  const review = previewFor(inUseP, ME, GUIDE, { ...formOf(inUseP, GUIDE)!, dirs: { ...formOf(inUseP, GUIDE)!.dirs, see: 'forward' } });
+  expect(review.title).toBe('Review changes to "Guide"');
+  expect(review.banner).toEqual(['Applies to 1 relationship.']);
+  expect([...review.gains].join('\n')).toContain("Ember will see Kai's private chats");
+  expect(review.blocking_rows).toEqual([]);
+  expect(ADVANCED).toBe('Effects and rules');
+});
+
+describe('the editor on screen', () => {
+  it('Basic hides "Effects and rules"; Advanced shows it with its summary', () => {
+    const p = projected(guide({ see: 'forward', priority: 20 }));
+    const basic = words(html(RelationshipTypeEditor, { projection: p, typeId: GUIDE, advanced: false }));
+    expect(basic).toContain('Edit relationship type');
+    expect(basic).not.toContain('Effects and rules');
+    const adv = words(html(RelationshipTypeEditor, { projection: p, typeId: GUIDE, advanced: true }));
+    expect(adv).toContain('Effects and rules');
+    expect(adv).toContain('Sees chats · Priority 20');
+    const fresh = words(html(RelationshipTypeEditor, { projection: projected([]), typeId: null, advanced: false }));
+    expect(fresh).toContain('New relationship type');
+    expect(fresh).toContain("Name-only by default. Everyone's chats and fronting stay as they are.");
+    expect(fresh).toContain('Create type');
+    expect(fresh).toContain('Use different names each way, like Mentor and Apprentice.');
+  });
+
+  it('Delete is disabled while rows use the type, with the reason', () => {
+    const body = html(RelationshipTypeEditor, { projection: projected([...guide(), row(1, who.ember, who.kai)]), typeId: GUIDE, advanced: false });
+    expect(words(body)).toContain('In use by 1 relationship. Remove or change those relationships before deleting this type.');
+    expect(body).toMatch(/<button[^>]*disabled[^>]*>\s*(<!---->)?Delete/);
+  });
+
+  it('the review sheet shows what core returned, warning included, never a re-derived line', () => {
+    const preview = {
+      title: 'Review changes to "Guide"', banner: ['Applies to 3 relationships.'], gains: ['While Ember is here, Ember will see Kai\'s private chats.'],
+      losses: [], conditional: [], display: [], incomplete: ['r1', 'r2'],
+      incomplete_warning: "Some changes weren't fully checked (2 relationships). They may change access.",
+      no_access_change: null, footer: 'Effects apply inside your system only. Friends never see private relationships or hidden members.',
+      total_rows: 3, blocking_rows: [], sentences: [],
+    };
+    const text = words(html(TypeChangeReview, { preview, onapply: () => {}, onback: () => {} }));
+    expect(text).toContain('Review changes to "Guide"');
+    expect(text).toContain("Some changes weren't fully checked (2 relationships). They may change access.");
+    expect(text).toContain('Apply to 3 relationships');
+    expect(text).toContain('Back');
+    expect(text).not.toContain("No member's chat or speaking access changes.");
+  });
+
+  it('Members › Advanced › Relationships lists the four starter templates', () => {
+    const text = words(html(RelationshipTypes, { projection: projected(guide()) }));
+    for (const name of ['Dual', 'Contains', 'Equivalent', 'Overseer', 'Guide']) expect(text).toContain(name);
+    expect(text).not.toContain('Duality');
+  });
+
+  it('effect editing waits for the server to acknowledge ident4', () => {
+    ident4 = false;
+    const body = html(RelationshipTypeEditor, { projection: projected(guide()), typeId: GUIDE, advanced: true, open: true });
+    expect(body).toMatch(/<fieldset[^>]*disabled/);
+  });
+});

@@ -183,6 +183,8 @@
   <MemberReorder {projection} {dark} />
 {:else if tab === 'remap'}
   <Lazy load={screens.remap} {projection} {dark} at={remapAt} />
+{:else if tab === 'relationships'}
+  <Lazy load={screens.relationshipTypes} {projection} />
 {:else}
 <section class="page">
   <header class="title">
@@ -328,6 +330,7 @@
 {#if advanced}
   <MenuSheet title="Advanced" onclose={() => (advanced = false)}>
     <MenuRow label="Remap" icon="swap" sub="When members change, or become someone else" href="#/members/remap" onclick={() => (advanced = false)} />
+    <MenuRow label="Relationships" icon="members" sub="Types, effects and rules" href="#/members/relationships" onclick={() => (advanced = false)} />
   </MenuSheet>
 {/if}
 {#if customizing}<MembersViewSheet {projection} onclose={() => (customizing = false)} />{/if}

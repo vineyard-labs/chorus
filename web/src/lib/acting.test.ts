@@ -111,7 +111,8 @@ it('uses custom one_shown list decisions without inventing a Dual', () => {
   } finally { replica.free(); }
 });
 
-// D-443. Only the thin bridge reads resolved effect keys. Match optional access,
+// D-443. Only the thin bridge, and the type editor's form state (lib/type-editor.ts,
+// IDENTITY_STEP2 §4), read resolved effect keys. Match optional access,
 // bracket literals and destructuring too. The narrow exceptions are unrelated UI state.
 function bypass(source: string, file = '') {
   const code = source.replace(/<style[^>]*>[\s\S]*?<\/style>/g, '')
@@ -155,6 +156,6 @@ it('D-443 catches planted relationship reads outside the bridge', () => {
   const root = new URL('../', import.meta.url);
   expect(bypass('<script module></script><script>function f({ see }) {}</script>', 'two.svelte')).toBe(true);
   const files = readdirSync(root, { recursive: true }).map(f => String(f).replaceAll('\\', '/'))
-    .filter(f => /\.(ts|svelte)$/.test(f) && !/\.test\.|\/testing\/|\/pkg\/|^lib\/identity-device\.ts$/.test(f));
+    .filter(f => /\.(ts|svelte)$/.test(f) && !/\.test\.|\/testing\/|\/pkg\/|^lib\/(?:identity-device|type-editor)\.ts$/.test(f));
   expect(files.filter(f => bypass(readFileSync(new URL(f, root), 'utf8'), f))).toEqual([]);
 });
