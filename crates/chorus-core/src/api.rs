@@ -2853,7 +2853,7 @@ struct IdentityResolutionOut<'a> {
     #[serde(rename = "deviceExcluded", skip_serializing_if = "Vec::is_empty")]
     device_excluded: Vec<String>,
     #[serde(rename = "deviceList", skip_serializing_if = "Option::is_none")]
-    device_list: Option<std::collections::BTreeMap<&'a str, bool>>,
+    device_list: Option<crate::map::Map<&'a str, bool>>,
     counted: &'a crate::identity::expand::Counted,
     #[serde(rename = "chatAccess")]
     chat_access: Option<crate::identity::access::ChatAccess>,
