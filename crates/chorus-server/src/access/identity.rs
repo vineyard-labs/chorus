@@ -407,8 +407,8 @@ pub fn current_authorship(
 }
 
 /// THE server answer to "who is in `account`'s `purpose` pool for `channel` at `at`" (D-085,
-/// IDENTITY §2 and §5.8, R2a2, D-443): `@front` mentions, chat alerts and the REST default author all
-/// ask it. On the legacy fast path ([`uses_legacy_fast_path`]) the caller keeps its legacy reading;
+/// IDENTITY §2 and §5.8, R2a2, D-443): `@front` mentions and chat alerts ask it. REST authors use
+/// [`current_authorship`]. On the legacy fast path ([`uses_legacy_fast_path`]) the caller keeps its legacy reading;
 /// otherwise the pool of the channel's selected front (`authorship_front:<channel>`, Body when
 /// unset; Body for an unconfigured account) from the resolution at `at`. A front that is missing or
 /// deleted reaches nobody.

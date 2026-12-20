@@ -8,7 +8,6 @@
 //! everything their account can read. Writes become ordinary `message.send` ops made on the
 //! server for the account, attributed to the token's pseudo-device (like `POST /front/switch`).
 
-use chorus_core::front::SubjectType;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -287,52 +286,6 @@ fn member_id(conn: &Connection, account: &str, who: &str) -> Result<String, Data
     }
 }
 
-/// The legacy fast path's authorship pool (before lineage) and whether the account is configured:
-/// a configured account's channel front's owned `authorship` entries, else the open
-/// `front_interval` rows at `front`. Public only so the fast-path equivalence test can compare it
-/// with stage 3's pool; production uses it through [`default_authors`].
-#[doc(hidden)]
-pub fn legacy_authorship_fronters(
-    conn: &Connection,
-    account: &str,
-    channel: &str,
-) -> Result<(Vec<chorus_core::speaker::Fronter>, bool), DataError> {
-    let current = crate::fronts::current(conn, account)?;
-    let configured = current.is_some();
-    Ok((legacy_authorship_fronters_with(conn, account, channel, current.as_ref())?, configured))
-}
-
-fn legacy_authorship_fronters_with(
-    conn: &Connection,
-    account: &str,
-    channel: &str,
-    current: Option<&chorus_core::front_projection::Current>,
-) -> Result<Vec<chorus_core::speaker::Fronter>, DataError> {
-    use chorus_core::speaker::Fronter;
-    if let Some(current) = current {
-        let front = crate::fronts::channel_front(conn, account, channel)?;
-        let pool = match current.resolved.get(&front).filter(|f| !f.deleted) {
-            Some(f) => crate::fronts::owned_presence(conn, account, &f.authorship)?,
-            None => Vec::new(),
-        };
-        Ok(pool
-            .iter()
-            .filter(|p| p.subject_type == SubjectType::Member)
-            .map(|p| Fronter { member_id: p.subject_id.clone(), is_primary: p.is_primary, level: p.layer_id.clone() })
-            .collect())
-    } else {
-        Ok(conn
-            .prepare_cached(
-                "SELECT subject_id, is_primary FROM front_interval WHERE account_id=?1 AND subject_type='member'
-                   AND end_at IS NULL AND level='front' ORDER BY is_primary DESC, position",
-            )?
-            .query_map([account], |r| {
-                Ok(Fronter { member_id: r.get(0)?, is_primary: r.get(1)?, level: "front".into() })
-            })?
-            .collect::<Result<_, _>>()?)
-    }
-}
-
 /// Who speaks by default (D-074, D-103, API.md): the channel's speaker setting through core's one
 /// rule (`access::identity::default_speaker`, lineage read at `now`): a person account's own
 /// member; else the sticky member (the first chosen one in `members` mode), `latch`'s latest
@@ -341,21 +294,9 @@ fn legacy_authorship_fronters_with(
 /// of the legacy Body tables. An unconfigured account nobody fronts for, with one live member,
 /// speaks as that member.
 fn default_authors(conn: &Connection, account: &str, channel: &str, now: i64) -> Result<Vec<String>, DataError> {
-    use chorus_core::speaker::{FrontPool, SpeakerContext};
-    let current = crate::fronts::current(conn, account)?;
-    let configured = current.is_some();
-    let (mut c, pool_kind) = if crate::access::identity::uses_legacy_fast_path(conn, account, now)? {
-        let fronters = legacy_authorship_fronters_with(conn, account, channel, current.as_ref())?;
-        let mut c = SpeakerContext::default();
-        if configured {
-            c.eligible_fronting = Some(fronters);
-        } else {
-            c.fronting = fronters;
-        }
-        (c, FrontPool::Recorded)
-    } else {
-        (crate::access::identity::current_authorship(conn, account, channel, now)?, FrontPool::Current)
-    };
+    use chorus_core::speaker::FrontPool;
+    let configured = crate::fronts::current_readonly(conn, account)?.is_some();
+    let mut c = crate::access::identity::current_authorship(conn, account, channel, now)?;
     c.members = conn
         .prepare_cached("SELECT id FROM member WHERE account_id=?1 AND deleted_at IS NULL ORDER BY id")?
         .query_map([account], |r| r.get(0))?
@@ -376,7 +317,7 @@ fn default_authors(conn: &Connection, account: &str, channel: &str, now: i64) ->
         )?
         .query_map(params![channel, account], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    let fallback = match crate::access::identity::default_speaker(conn, account, channel, c, pool_kind, now)? {
+    let fallback = match crate::access::identity::default_speaker(conn, account, channel, c, FrontPool::Current, now)? {
         Some(chosen) if !chosen.is_empty() => return Ok(chosen),
         Some(_) => !configured,
         // `off` names nobody (D-074)
@@ -511,10 +452,13 @@ mod tests {
         .unwrap();
         o.seq = Some(crate::oplog::insert(conn, &o, false, false).unwrap());
         crate::fronts::after_op(conn, &o).unwrap();
+        // This fixture bypasses project.rs. Advance the resolver's presence revision too.
+        crate::access::identity::after_project(conn, &o).unwrap();
     }
 
     fn default_author(conn: &Connection, account: &str, channel: &str) -> Result<String, DataError> {
-        default_authors(conn, account, channel, T as i64).map(|mut v| v.remove(0))
+        // Read after both front ops. The resolver honors historical query times.
+        default_authors(conn, account, channel, T as i64 + 3000).map(|mut v| v.remove(0))
     }
 
     #[test]

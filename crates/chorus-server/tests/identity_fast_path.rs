@@ -102,13 +102,7 @@ fn worlds() -> Vec<(&'static str, bool, Box<dyn Fn(&mut Base)>)> {
             "a legacy co-conscious member",
             true,
             Box::new(|b| {
-                b.w.legacy_switch(
-                    &b.a,
-                    json!([
-                        common::identity::World::entry("front", &b.kai),
-                        common::identity::World::entry("cocon", &b.june)
-                    ]),
-                );
+                b.w.legacy_switch(&b.a, json!([common::identity::World::entry("cocon", &b.june)]));
             }),
         ),
         (
@@ -301,7 +295,7 @@ fn legacy_fast_path_matches_rust_before_limit_on_counterexamples() {
         // R2a2 review M1: on every fast world every consumer's two arms agree, and the reader's
         // shortcut agrees with full stage 4 in both directions.
         for channel in &channel_ids {
-            for purpose in ["mentions", "chat_alerts", "authorship"] {
+            for purpose in ["mentions", "chat_alerts"] {
                 assert_eq!(
                     chorus_server::access::identity::present_pool(&w.c, a, channel, purpose, at).unwrap(),
                     chorus_server::access::identity::PurposePool::Legacy,
@@ -326,46 +320,18 @@ fn legacy_fast_path_matches_rust_before_limit_on_counterexamples() {
             let raw = chorus_server::activity::legacy_chat_alerts_raw(&w.c, a, channel, at).unwrap();
             let legacy = chorus_server::access::identity::resolve_current(&w.c, a, &raw, at).unwrap();
             assert_eq!(current, legacy, "{name}: {channel} chat_alerts pool");
-            // Compare the actual default. The counted fallback also retains non-front layers
-            // on unconfigured accounts, so its candidate list can be longer.
-            let (legacy_fronters, configured) =
-                chorus_server::messages::legacy_authorship_fronters(&w.c, a, channel).unwrap();
-            let legacy: Vec<(String, bool, String)> = legacy_fronters
-                .iter()
-                .map(|f| {
-                    let ids = chorus_server::access::identity::resolve_current(
-                        &w.c,
-                        a,
-                        std::slice::from_ref(&f.member_id),
-                        at,
-                    )
-                    .unwrap();
-                    assert_eq!(ids.len(), 1, "{name}: {channel} one current heir on a fast world");
-                    (ids[0].clone(), f.is_primary, f.level.clone())
-                })
-                .collect();
-            use chorus_core::speaker::{Fronter, SpeakerContext, default_speaker};
-            let mut pool = chorus_server::access::identity::current_authorship(&w.c, a, channel, at).unwrap();
-            let mut before = SpeakerContext::default();
-            let recorded: Vec<_> = legacy
+            // Even on a fast world, REST uses every entry in the composer's stage-3 pool.
+            let expected = chorus_server::access::identity::present_pool_current(&w.c, a, channel, "authorship", at)
+                .unwrap()
                 .into_iter()
-                .map(|(member_id, is_primary, level)| Fronter { member_id, is_primary, level })
-                .collect();
-            pool.members = pool
-                .eligible_fronting
-                .as_ref()
-                .unwrap_or(&pool.fronting)
-                .iter()
-                .chain(&recorded)
-                .map(|f| f.member_id.clone())
-                .collect();
-            before.members = pool.members.clone();
-            if configured {
-                before.eligible_fronting = Some(recorded);
-            } else {
-                before.fronting = recorded;
-            }
-            assert_eq!(default_speaker(&pool), default_speaker(&before), "{name}: {channel} default author");
+                .map(|e| chorus_core::speaker::Fronter {
+                    member_id: e.member,
+                    is_primary: e.primary,
+                    level: e.layers.first().cloned().unwrap_or_default(),
+                })
+                .collect::<Vec<_>>();
+            let pool = chorus_server::access::identity::current_authorship(&w.c, a, channel, at).unwrap();
+            assert_eq!(pool.eligible_fronting.unwrap_or(pool.fronting), expected, "{name}: {channel} authorship");
             // ChatReader::visible returns None on the fast path; forced off, full stage 4 equals the
             // effective visibility the shortcut stands for, in both directions.
             let space: String =

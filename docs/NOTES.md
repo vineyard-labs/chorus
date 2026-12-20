@@ -3731,6 +3731,10 @@ codegen units and is about twice as slow on the same shapes — the core bench
 machine. `tests/identity_cost.rs` says so in its header; run it with
 `cargo test --release -p chorus-server --test identity_cost -- --ignored --nocapture`.
 
+**Default authors (R2d1, 2026-12-20).** REST posts without authors and the web composer both use
+the counted authorship pool, even with no configured fronts or only display relationships. A
+co-conscious member can now supply the REST default when nobody is on the front layer.
+
 **A primary cannot sit below the `front` layer.** `front::normalize` keeps at most one primary and
 only on the `front` level; a `co-conscious` primary is cleared. So "today's legacy `default_author`
 reads only `front`, the resolver's pool also holds a `co-conscious` primary" is not a difference

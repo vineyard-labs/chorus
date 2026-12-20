@@ -5,10 +5,18 @@ import { Lineage } from './lineage';
 import { channelFrontChoices, channelFrontId, channelReaders, channelSpeaker } from './channel-front';
 import type { Projection } from './sync/client';
 
-const load = () => JSON.parse(readFileSync(new URL('../../../fixtures/front_runtime/channel_pools.json', import.meta.url), 'utf8')).expect as Projection;
+const fixture = () => JSON.parse(readFileSync(new URL('../../../fixtures/front_runtime/channel_pools.json', import.meta.url), 'utf8')).expect as Projection;
 const account = '0192f8c2-0000-7000-8000-0000000000a1';
 const other = '0192f8c2-0000-7000-8000-0000000000a2';
 const quiet = '0192f8c2-0000-7000-8000-0000000000b1';
+function load() {
+  const p = fixture();
+  p.rows.member = { [quiet]: { exists: true, fields: { account_id: account } } };
+  return p;
+}
+function recorded(id: string, level: 'front' | 'cocon' = 'front'): Projection['fronts'] {
+  return { [account]: { current: [{ subject_type: 'member', subject_id: id, level, is_primary: level === 'front' }], switches: [], intervals: [] } };
+}
 const pref = (value: unknown) => ({ exists: true, fields: { value }, clocks: {} });
 
 beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
@@ -36,8 +44,16 @@ it('uses the channel front pools for the default speaker and per-member reads', 
   expect(channelReaders(p, account, 'c', true, [], [])).toEqual(['']); // Only own members acquire read marks.
 });
 
+it('uses counted co-conscious authorship even without relationships or a supplied fronting list', () => {
+  const p = { ...load(), front_systems: undefined };
+  p.fronts = recorded(quiet, 'cocon');
+  expect(channelSpeaker(p, account, 'c', { mode: 'front', members: [quiet, other] })).toEqual([quiet]);
+});
+
 it('keeps legacy defaults for an unconfigured account', () => {
   const p = { ...load(), front_systems: undefined };
+  p.fronts = recorded('kai');
+  p.rows.member = { kai: { exists: true, fields: { account_id: account } } };
   const fronting = [{ member_id: 'kai', is_primary: false, level: 'front' }];
   expect(channelSpeaker(p, account, 'c', { mode: 'front', fronting, members: ['kai'] })).toEqual(['kai']);
   expect(channelReaders(p, account, 'c', true, fronting, ['kai'])).toEqual(['', 'kai']);
@@ -59,7 +75,8 @@ it('resolves Current lineage for channelSpeaker across configured fronts, splits
     ...base,
     rows: {
       ...base.rows,
-      remap: { r1: row({ id: 'r1', account_id: account, effective_at: 100, until_at: null, scope: 'partial', root_id: null, maintainer_id: null, reversed_at: null, hlc: '000000000001-0000-00000001' }) },
+      member: Object.fromEntries([...live, wren, moss, gone].map(id => [id, row({ account_id: account })])),
+      remap: { r1: row({ id: 'r1', account_id: account, companion_ids: [], effective_at: 100, until_at: null, scope: 'partial', root_id: null, maintainer_id: null, reversed_at: null, hlc: '000000000001-0000-00000001' }) },
       remap_entry: {
         'r1|e1': row({ remap_id: 'r1', entry_id: 'e1', position: 0, mode: 'replaced', past: 'keep', counts: 'merged', handles: 'keep' }),
         'r1|e2': row({ remap_id: 'r1', entry_id: 'e2', position: 1, mode: 'replaced', past: 'keep', counts: 'merged', handles: 'keep' }),
@@ -91,7 +108,7 @@ it('resolves Current lineage for channelSpeaker across configured fronts, splits
   // Ended sticky falls back to front (`ember`)
   expect(channelSpeaker(p, account, 'c', { mode: 'member', member: gone, members: live }, lineage)).toEqual([ember]);
   // Swap on legacy account resolves once (`swapA -> swapB`)
-  const legacy = { ...p, front_systems: undefined };
+  const legacy = { ...p, front_systems: undefined, fronts: recorded(swapA) };
   expect(channelSpeaker(legacy, account, 'c', { mode: 'front', fronting: [{ member_id: swapA, is_primary: true, level: 'front' }], members: live }, lineage)).toEqual([swapB]);
 
   // Missing channel front on configured account still picks choices / self / sticky member (Fox M1)
