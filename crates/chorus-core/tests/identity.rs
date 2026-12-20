@@ -270,8 +270,16 @@ fn scan_acting_source(file_name: &str, src: &str) -> Result<usize, String> {
         // outside relations.rs / expand.rs (D-443, IDENTITY_STEP2 §4).
         let compact: String = line.split_whitespace().collect();
         if file_name != "tests.rs" && file_name != "relations.rs" {
+            let preview_type_select = file_name == "preview.rs"
+                && matches!(
+                    compact.as_str(),
+                    ".filter(|row|row.type_id==ty.id&&(ty.deleted||!ends_fit_type(ty,&row.ends)))"
+                        | ".filter(|r|r.type_id==ty.id&&row_id.as_ref().is_none_or(|id|*id==r.id))"
+                        | ".any(|v|v.id==r.id&&v.type_id==r.type_id&&!expand::inactive_after_expansion(&v.expanded))"
+                        | "letis_edited=|r:&Relation|row_id.as_ref().map_or(r.type_id==ty.id,|id|r.id==*id);"
+                );
             if (compact.contains(".type_id==") || compact.contains(".type_id!="))
-                && file_name != "preview.rs"
+                && !preview_type_select
                 && compact != "ifa.type_id!=b.type_id{"
             {
                 return Err(format!("type_id policy outside acting in {file_name}: {line}"));
@@ -332,6 +340,14 @@ fn acting_is_decided_only_at_live_rows() {
     assert!(
         scan_acting_source("access.rs", "let _ = acting(ty, acct);").is_err(),
         "scanner must catch acting() outside expand.rs"
+    );
+    assert!(
+        scan_acting_source("preview.rs", r#"if row.type_id == "reltype:contains" {}"#).is_err(),
+        "scanner must catch template type_id checks in preview.rs"
+    );
+    assert!(
+        scan_acting_source("preview.rs", "if row.type_id == other_id {}").is_err(),
+        "scanner must catch arbitrary .type_id == outside preview.rs allow-listed lines"
     );
 }
 

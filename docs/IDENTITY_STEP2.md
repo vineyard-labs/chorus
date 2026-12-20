@@ -165,20 +165,27 @@ wasm and UniFFI):
 2. **Exhaustive-or-warn decision procedure (D-535, D-545):** Diffs before vs. after across:
    - stage-3 resolved edges and reachability graphs (`see`, `act`, `see_messages`, `inseparable`,
      `side`, `shown`, `listed`, `posts`, all five `present` purposes, `one_shown` scopes),
-   - **exhaustive atom enumeration up to cap (`ATOM_CAP = 8`, 256 assignments)**: collects all
-     non-expired effective rows (any type, via `expand::preview_rows`) in the connected component
-     of the edited rows (including loaded chat membership/exclusions), extracts their distinct
-     presence atoms and future time boundaries (`since_at`, `until_at`, `time`-window slices, and
-     future remaps; exclusivity winners follow from the resolver), and diffs before vs. after on
+   - **exhaustive enumeration over a supported-input gate and caps (`ATOM_CAP = 8`, 256 assignments,
+     plus row/work/chat caps)**: collects all non-expired effective rows (any type, via
+     `expand::preview_rows`) in the connected component of the edited rows (including loaded chat
+     membership/exclusions). A supported-input gate verifies every relevant row and member uses
+     only constructs the atoms represent faithfully (single non-remapped/non-split member presence
+     on an active non-following Body front with no explicit layers, valid conditions with no
+     recurring `time` windows, and no future or expiring non-reversed remaps); any unsupported
+     construct or cap hit marks all relevant rows `incomplete` without sampling (warning on,
+     `no_access_change` withheld). Within the gate and caps (where `ATOM_CAP = 8` counts both
+     presence atoms and future `since_at`/`until_at` boundaries), preview diffs before vs. after on
      every assignment while keeping non-atom members at their real state `"now"`. Every changed
-     fact's exact change-set is summarized as a sound union of §6.3 forms (`unconditional`,
-     `When <summary>`, `Starting <date>`, `Starting <date>, when <summary>`); any fact whose
-     change-set has no exact §6.3 cover (e.g. upper-bounded by `until_at`) marks its causing rows
-     `incomplete`. If atoms or guards exceed the cap, preview does not sample: it marks all
-     relevant rows `incomplete` (warning on, `no_access_change` withheld). Within the cap, edited
-     rows whose condition never holds in any assignment are flagged as `impossible_conditions`.
-     Actual chat-visibility deltas are also recorded for `"now"` and `"while A is here"` per
-     affected end.
+     fact's exact change-set — and exact per-line affected chat annotation — is summarized as a
+     sound union of §6.3 forms (`unconditional`, `When <summary>`, `Starting <date>`,
+     `Starting <date>, when <summary>`), rendering `"Starting <date>"` only for exact local
+     midnight boundaries covered by `cfg.time_rules`. Any fact or chat split without an exact §6.3
+     cover (e.g. upper-bounded by `until_at`, mid-day `since_at`, or missing timezone coverage)
+     marks its causing rows `incomplete`. Within the gate and caps, edited rows whose condition
+     never holds in any assignment are flagged as `impossible_conditions`. Actual chat-visibility
+     deltas are also recorded for `"now"` and up to 32 `"while A is here"` probes per affected end.
+     (The debug invariant checks both fact-level and chat-level soundness and completeness over
+     all enumerated assignments; the gate guarantees those assignments cover the supported space.)
    - **Virtual pref-only Contains links:** when previewing Contains before `S1a` materializes
      `member_subsystem:` prefs, effective pref-backed links are counted **once** alongside stored
      rows (never double-counted with migrated `contains:<m>` rows).

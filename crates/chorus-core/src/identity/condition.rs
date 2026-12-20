@@ -74,32 +74,9 @@ pub(super) fn visit_time<'a>(expr: &'a Value, f: &mut impl FnMut(&'a Value)) {
     walk(expr, f);
 }
 
-/// Format one `{"time": {...}}` leaf for §6.3 preview summaries.
-pub(super) fn describe_time(leaf: &Value, on: bool, system_term: &str) -> String {
-    let t = &leaf["time"];
-    let days = t["days"]
-        .as_array()
-        .map(|ds| {
-            ds.iter()
-                .filter_map(|d| {
-                    ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].get(d.as_u64()? as usize).copied()
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default();
-    format!(
-        "{}{}–{} {}({system_term} time)",
-        if on { "" } else { "outside " },
-        t["from"].as_str().unwrap_or_default(),
-        t["to"].as_str().unwrap_or_default(),
-        if days.is_empty() { days } else { days + " " },
-    )
-}
-
-/// Whether `rules` covers `at`.
-pub(super) fn has_offset(rules: &TimeRules, at: i64) -> bool {
-    offset(rules, at).is_some()
+/// Timezone offset in minutes from `rules` at `at`, or `None` when uncovered.
+pub(super) fn offset_at(rules: &TimeRules, at: i64) -> Option<i32> {
+    offset(rules, at)
 }
 
 /// Active member ids referenced by a `present` clause at `at` (sorted, deduplicated).
@@ -240,14 +217,6 @@ pub fn valid(expr: &Value) -> bool {
 
 pub fn valid_patch(op: &Op) -> bool {
     op.payload.get("condition").is_none_or(|e| e.is_null() || valid(e))
-}
-
-/// Illustrative local week for an editor without recorded coverage. Never used for "now".
-pub(super) fn preview_rules(rules: &TimeRules, at: i64) -> TimeRules {
-    if offset(rules, at).is_some() {
-        return rules.clone();
-    }
-    TimeRules { version: 1, transitions: vec![(i64::MIN, 0)], covered_until: i64::MAX, ..Default::default() }
 }
 
 /// A time test is false outside explicit coverage; no timezone database is consulted.

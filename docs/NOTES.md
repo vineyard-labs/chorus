@@ -18,33 +18,37 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `scenarios` lists changed chat answers only. A stored membership change and a visibility
   change can differ when nobody is here. Remap previews include `speaker_changes` for private
   DMs where changed speakers differ from readers, keyed by chat id with [before, after] ids.
-- Exhaustive-or-warn enumeration (D-545): preview collects every non-expired effective row
-  (any type, via `expand::preview_rows`, so pref-restored tombstoned stable Contains bridges
-  and pref-only virtual links match the resolver) in the connected component of the edited
-  rows (including loaded chat membership/exclusions). From those relevant rows it extracts
-  deduplicated condition atoms — member/group/anyone presence (with layer/front splits where
-  named), linear timeline boundaries (`since_at`, `until_at`, and future non-reversed remaps
-  strictly after `now`), and reachable `time`-window bitmasks per interval (without current
-  timezone coverage, an illustrative offset-zero local week supplies examples only; current
-  counts always use recorded rules). Exclusivity winners are not atoms; the resolver decides
-  them from each assignment. Members not named by any atom stay at their real state `"now"`.
-- Cap (`ATOM_CAP = 8`, `MAX_ASSIGNMENTS = 256` total `(time_slice, presence)` assignments,
-  at most 16 distinct time windows and 1,024 time-stepper steps per interval): if the cap or
-  any guard is exceeded, preview does NOT sample — it marks all relevant rows `incomplete`
-  (setting `incomplete_warning` and withholding `no_access_change`). Never describe a cap hit
-  as proof a condition cannot match. Within the cap, a row of the edited set whose condition
-  never holds in any enumerated assignment is reported in `impossible_conditions`.
-- Exact §6.3 guarantee (D-545, asserted in debug builds): for every enumerated assignment
-  (cached by `(interval_idx, eligibility_before, eligibility_after)`), preview diffs before
-  and after facts. Each changed fact's exact change-set `S` is covered by up to `ATOM_CAP`
-  sound §6.3 cubes (`unconditional`, `When <summary>`, `Starting <date>`, or
-  `Starting <date>, when <summary>`) whose union equals `S` (no cube over-claims an
-  assignment where the fact does not change). Any fact whose change-set has no exact §6.3
-  cover (for example a loss upper-bounded by `until_at`, a non-renderable boundary/layer
-  split, or > 8 disjunctive cubes) puts its causing/gating relevant rows into `incomplete`
-  (turning on `incomplete_warning` and withholding `no_access_change`). Thus every changed
-  fact in every assignment is covered by a rendered line true in that assignment, or else
-  the incomplete warning is shown — never silent.
+- Exhaustive-or-warn enumeration over a supported-input gate (D-545): preview collects every
+  non-expired effective row (any type, via `expand::preview_rows`, so pref-restored tombstoned
+  stable Contains bridges and pref-only virtual links match the resolver) in the connected
+  component of the edited rows (including loaded chat membership/exclusions). Before enumerating,
+  the supported-input gate checks that every relevant row and member uses constructs the preview
+  atoms represent 100% faithfully: no future or expiring non-reversed remaps (`effective_at > at`
+  or `until_at > at`), an active non-following Body front, valid conditions with no recurring
+  `time` windows, and `present` leaves that name a single non-remapped/non-split member on Body
+  with no explicit presence layers (`group`, `anyone`, named fronts, and explicit layers are
+  outside the gate). Anything outside the gate immediately marks all relevant rows `incomplete`
+  (setting `incomplete_warning` and withholding `no_access_change`, with no rendered lines).
+- Combined atom and work caps (`ATOM_CAP = 8` counting presence atoms plus future `since_at`/
+  `until_at` boundaries, `MAX_ASSIGNMENTS = 256`, `MAX_ENUM_ROWS = 64`, `MAX_WORK = 2048` for
+  `assignments * relevant_rows`, `MAX_CHAT_WORK = 8192` for `assignments * chats` when
+  `assignments > 1`, `MAX_SCENARIOS = 32` for stage-4 probes): if any cap is exceeded, preview
+  does NOT sample — it marks all relevant rows `incomplete`. Never describe a cap hit as proof
+  a condition cannot match. Within the gate and caps, an edited row whose condition never holds
+  in any enumerated assignment is reported in `impossible_conditions`.
+- Exact §6.3 guarantee, local midnight dates, and per-line chat annotations (D-545, asserted
+  in debug builds over all enumerated assignments; the gate guarantees those assignments cover
+  the supported input space): for every enumerated assignment (cached by `(interval_idx,
+  eligibility_before, eligibility_after)`), preview diffs before and after facts and exact
+  affected chat sets per `(assignment, fact)`. Future boundaries render `"Starting <date>"`
+  only when `cfg.time_rules` covers both sides of the boundary and the boundary falls on exact
+  local midnight on a later civil day; mid-day boundaries or missing timezone coverage cannot
+  render a date and mark causing/gating rows `incomplete` rather than guessing UTC. Each changed
+  fact's exact change-set `S` is covered by up to `ATOM_CAP` sound §6.3 cubes whose union equals
+  `S`; a cube carries `(N chats: ...)` only for chats affected in every assignment of that cube
+  (splitting off subsets with extra affected chats as exact conditional lines, or marking rows
+  `incomplete` if no exact cover exists). Thus every changed fact and chat annotation in every
+  assignment is exact, or else `incomplete_warning` is shown — never silent and never false.
 
 ## Identity resolver bridge (R2r, 2026-12-18)
 
