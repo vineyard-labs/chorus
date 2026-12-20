@@ -44,6 +44,13 @@ pub(crate) fn shown_name(display: Option<String>, name: Option<String>) -> Optio
 /// The built-in profile parts that carry their own audience.
 pub const PARTS: &[&str] = &["name", "pronouns", "description", "birthday", "banner"];
 
+/// Include assignments even while the bucket itself is closed.
+pub(crate) fn bucket_assignees(c: &Connection, bucket: &str) -> rusqlite::Result<Vec<String>> {
+    c.prepare_cached("SELECT follower_account_id FROM bucket_assignment WHERE bucket_id=?1 AND is_present")?
+        .query_map([bucket], |r| r.get(0))?
+        .collect()
+}
+
 /// What the owner's audiences need to know about one viewer.
 pub struct Viewer {
     own: bool,

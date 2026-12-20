@@ -537,6 +537,9 @@ fn store_and_project(
     let seq = oplog::insert(conn, o, suspect, preserved)?;
     o.seq = Some(seq);
     project::take_emoji_renames();
+    if !preserved {
+        crate::identity_release::before_membership_change(conn, o)?;
+    }
     project::after_insert(conn, o)?;
     // what an accepted root does beyond its projection: the account's pending Links (E2a)
     crate::keys::applied(conn, o)?;

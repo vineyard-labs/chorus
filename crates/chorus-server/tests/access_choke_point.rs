@@ -582,7 +582,7 @@ const RULES: &[Rule] = &[
             },
             AllowEntry {
                 file: "crates/chorus-server/src/profiles.rs",
-                reason: "reads `bucket_assignment` in `Viewer::for_account` / exports until Slice 4 `access/journal.rs`",
+                reason: "reads `bucket_assignment` in `Viewer::of`, `bucket_assignees` / exports until Slice 4 `access/journal.rs`",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/notifier.rs",
@@ -1108,7 +1108,7 @@ const RULES: &[Rule] = &[
             FnAllow {
                 file: "crates/chorus-server/src/identity_release.rs",
                 func: "relations_ending_at",
-                reason: "the accounts a member op must restage: relations ending at that member (R2f2b)",
+                reason: "accounts to restage for member or membership changes at a relation end (R2f2b)",
             },
             FnAllow {
                 file: "crates/chorus-server/src/ingest.rs",

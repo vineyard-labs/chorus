@@ -758,3 +758,130 @@ fn reader_cost_500_members_300_rows() {
     );
     assert_eq!(shown, 6);
 }
+
+#[test]
+fn baseline_membership_foreign_bucket() {
+    membership_round_trip("buckets");
+}
+
+#[test]
+fn baseline_membership_foreign_followers() {
+    membership_round_trip("followers");
+}
+
+#[test]
+fn baseline_membership_owner_following() {
+    membership_round_trip("following");
+}
+
+#[test]
+fn baseline_membership_foreign_friends() {
+    membership_round_trip("friends");
+}
+
+fn membership_round_trip(mode: &str) {
+    let mut f = fix();
+    let viewer = f.b.clone();
+    let peer = f.w.account("person", "wren");
+    let foreign = f.w.account("system", "zed");
+    let sol = f.w.member(&foreign, "Sol");
+    let owner = if mode == "following" { &f.a } else { &foreign };
+    let bucket = f.w.bucket(owner, "close", json!({}));
+    let stranger = f.w.account("person", "finch");
+    if mode == "buckets" {
+        f.w.follow(&stranger, owner);
+        f.w.bucket_assign(owner, &bucket, &stranger);
+    }
+    let mut follow = String::new();
+    for v in [&peer, &viewer] {
+        if mode != "following" {
+            follow = f.w.follow(v, owner);
+        }
+        if matches!(mode, "friends" | "following") {
+            follow = f.w.follow(owner, v);
+        }
+        if mode == "buckets" {
+            f.w.bucket_assign(owner, &bucket, v);
+        }
+    }
+    let server = json!({"mode":"server"});
+    let gate = if mode == "buckets" { json!({"mode":mode,"bucket_ids":[bucket]}) } else { json!({"mode":mode}) };
+    let owner = owner.clone();
+    let (row, end) = if mode == "following" { (gate, server) } else { (server, gate) };
+    f.w.visible(&foreign, &sol, json!({"mode":"server"}), json!({}));
+    let rel = f.relate(&sol, "foreign", row, json!({}));
+    f.w.visible(&foreign, &sol, end, json!({}));
+    f.deploy();
+    if mode == "buckets" {
+        assert_eq!(f.ids_to(&stranger), [rel.clone()]);
+        f.w.op(
+            &owner,
+            "bucket.unassign",
+            &format!("account:{owner}"),
+            &bucket,
+            json!({"follower_account_id":stranger}),
+        );
+        // No intermediate read and no reveal path from A.
+        f.w.bucket_assign(&owner, &bucket, &stranger);
+        assert!(f.ids_to(&stranger).is_empty());
+    }
+    assert_eq!(f.ids_to(&viewer), [rel.clone()]);
+    assert_eq!(f.ids_to(&peer), [rel.clone()]);
+    let (follower, target) =
+        if matches!(mode, "friends" | "following") { (&owner, &viewer) } else { (&viewer, &owner) };
+    if mode == "buckets" {
+        f.w.op(&owner, "bucket.unassign", &format!("account:{owner}"), &bucket, json!({"follower_account_id":viewer}));
+    } else {
+        f.w.op(target, "follow.end", &format!("account:{target}"), &follow, json!({}));
+    }
+    assert!(f.ids_to(&viewer).is_empty(), "lost access");
+    if mode == "buckets" {
+        f.w.bucket_assign(&owner, &bucket, &viewer);
+    } else {
+        f.w.follow(follower, target);
+    }
+    assert!(f.ids_to(&viewer).is_empty(), "membership alone cannot restore the baseline");
+    assert_eq!(f.ids_to(&peer), [rel.clone()]);
+    let due = f.due().expect("A stages the return");
+    f.release(due - 1);
+    assert!(f.ids_to(&viewer).is_empty());
+    f.release(due);
+    assert_eq!(identity_release::verify(&f.w.c).unwrap(), 0);
+    assert_eq!(f.ids_to(&viewer), [rel.clone()]);
+    if mode == "buckets" {
+        assert!(f.ids_to(&stranger).is_empty());
+        f.w.follow(&stranger, &f.a);
+        assert!(f.ids_to(&stranger).is_empty());
+        f.release(LATER);
+        assert_eq!(f.ids_to(&stranger), [rel]);
+    }
+}
+
+#[test]
+fn baseline_membership_pending_follow_at_deploy() {
+    let mut f = fix();
+    let viewer = f.w.account("person", "wren");
+    let foreign = f.w.account("system", "zed");
+    let sol = f.w.member(&foreign, "Sol");
+    f.w.visible(&foreign, &sol, json!({"mode":"server"}), json!({}));
+    let rel = f.relate(&sol, "foreign", json!({"mode":"server"}), json!({}));
+    f.w.visible(&foreign, &sol, json!({"mode":"followers"}), json!({}));
+    let request = f.w.id();
+    let scope = format!("account:{foreign}");
+    f.w.server_op(
+        &foreign,
+        "follow.request",
+        &scope,
+        &request,
+        json!({"follower_account_id":viewer, "target_account_id":foreign}),
+    );
+    f.deploy();
+    assert!(f.ids_to(&viewer).is_empty());
+    f.w.server_op(&foreign, "follow.accept", &scope, &request, json!({}));
+    assert!(f.ids_to(&viewer).is_empty(), "accepting a pending request cannot widen the baseline");
+    f.release(LATER);
+    assert!(f.ids_to(&viewer).is_empty(), "no reveal path from the source");
+    f.w.follow(&viewer, &f.a);
+    f.release(LATER);
+    assert_eq!(f.ids_to(&viewer), [rel]);
+}

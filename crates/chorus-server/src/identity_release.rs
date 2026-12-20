@@ -149,7 +149,7 @@ pub fn visible_relations(c: &Connection, viewer: &str, owner: &str, member: &str
         let v = crate::profiles::Viewer::of(c, viewer, owner)?;
         let mut rows = match released_part(c, owner, viewer)? {
             Some(part) => part.rows,
-            None => baseline_rows(c, owner, &v)?,
+            None => baseline_rows(c, owner, viewer, &v)?,
         };
         rows.retain(|r| r.from_member_id == member);
         if rows.is_empty() || crate::profiles::visible_card(c, viewer, member)?.is_none() {
@@ -260,6 +260,9 @@ struct BaselineRow {
     /// opening again never returns it: that is a new fact, released only with a reveal path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     end: Option<Value>,
+    /// Membership can narrow without changing any audience JSON. Only a release can supersede a drop.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    hidden_for: BTreeSet<String>,
 }
 
 /// The account's baseline (§15.25: what external viewers saw before the journal began is not a
@@ -280,8 +283,17 @@ fn baseline(c: &Connection, source: &str) -> Result<Vec<BaselineRow>> {
 
 /// The baseline rows whose every gate reaches `v`: what a viewer with no released relations part
 /// is shown, before the current restrictions every read applies.
-fn baseline_rows(c: &Connection, source: &str, v: &crate::profiles::Viewer) -> Result<Vec<ReleasedRelation>> {
-    Ok(baseline(c, source)?.into_iter().filter(|b| b.gates.iter().all(|g| v.allows(g))).map(|b| b.rel).collect())
+fn baseline_rows(
+    c: &Connection,
+    source: &str,
+    viewer: &str,
+    v: &crate::profiles::Viewer,
+) -> Result<Vec<ReleasedRelation>> {
+    Ok(baseline(c, source)?
+        .into_iter()
+        .filter(|b| !b.hidden_for.contains(viewer) && b.gates.iter().all(|g| v.allows(g)))
+        .map(|b| b.rel)
+        .collect())
 }
 
 fn write_baseline(c: &Connection, source: &str, rows: &[BaselineRow]) -> Result<()> {
@@ -344,7 +356,7 @@ pub fn activate(c: &Connection, now: i64) -> Result<bool> {
                 None => None,
             };
             if let (Some(rel), Some(gates)) = (src.released(r), src.gates(c, r)?) {
-                rows.push(BaselineRow { rel, gates, end });
+                rows.push(BaselineRow { rel, gates, end, hidden_for: BTreeSet::new() });
             }
         }
         write_baseline(c, &source, &rows)?;
@@ -467,14 +479,19 @@ fn live_rows(c: &Connection, owner: &str, member: Option<&str>) -> Result<Vec<Li
 
 /// The other accounts with a relationship row ending at `member` of `account`, or at `account`
 /// itself when this is its self member: whose baselines and views a change to that member must be judged against again.
-fn relations_ending_at(c: &Connection, account: &str, member: &str) -> Result<Vec<String>> {
+/// With no particular member, a membership change affects every end in the account.
+fn relations_ending_at(c: &Connection, account: &str, member: Option<&str>) -> Result<Vec<String>> {
     let mut st = c.prepare_cached(
         "SELECT account_id FROM relationship
          WHERE to_kind='member' AND to_id=?2 AND account_id<>?1 AND deleted_at IS NULL
          UNION
          SELECT account_id FROM relationship
+         WHERE ?2 IS NULL AND to_kind='member' AND to_id IN (SELECT id FROM member WHERE account_id=?1)
+           AND account_id<>?1 AND deleted_at IS NULL
+         UNION
+         SELECT account_id FROM relationship
          WHERE to_kind='account' AND to_id=?1 AND account_id<>?1 AND deleted_at IS NULL
-           AND EXISTS (SELECT 1 FROM member WHERE id=?2 AND account_id=?1 AND is_self)",
+           AND (?2 IS NULL OR EXISTS (SELECT 1 FROM member WHERE id=?2 AND account_id=?1 AND is_self))",
     )?;
     let sources = st.query_map(params![account, member], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     Ok(sources)
@@ -696,6 +713,101 @@ fn touches_relations(kind: &str) -> bool {
     )
 }
 
+/// Rejudge the changed account's gates, including historical ones, and its ends on other
+/// accounts' rows. Restage those sources too, so even a viewer already released gets the new floor.
+fn membership_changed(c: &Connection, owner: &str, viewers: &[String], sources: &mut BTreeSet<String>) -> Result<()> {
+    let mut affected = relations_ending_at(c, owner, None)?;
+    affected.push(owner.to_owned());
+    for source in affected {
+        let mut rows = baseline(c, &source)?;
+        let mut changed = false;
+        for viewer in viewers {
+            if viewer == &source || rows.is_empty() {
+                continue;
+            }
+            let v = crate::profiles::Viewer::of(c, viewer, owner)?;
+            for row in &mut rows {
+                if row.hidden_for.contains(viewer) {
+                    continue;
+                }
+                let denied = |g: &Value| {
+                    matches!(g["mode"].as_str(), Some("followers" | "following" | "friends" | "buckets"))
+                        && !v.allows(g)
+                };
+                let drop = if source == owner {
+                    row.gates.iter().any(denied)
+                } else if row.end.as_ref().is_some_and(denied) {
+                    let id = row.rel.to_id.as_deref().unwrap_or_default();
+                    match row.rel.to_kind.as_str() {
+                        "account" => id == owner,
+                        "member" => c
+                            .prepare_cached("SELECT EXISTS(SELECT 1 FROM member WHERE id=?1 AND account_id=?2)")?
+                            .query_row(params![id, owner], |r| r.get(0))?,
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if drop {
+                    row.hidden_for.insert(viewer.clone());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            write_baseline(c, &source, &rows)?;
+        }
+        sources.insert(source);
+    }
+    Ok(())
+}
+
+fn rejudge_bucket(c: &Connection, o: &chorus_core::op::Op, sources: &mut BTreeSet<String>) -> Result<()> {
+    let (Some(owner), Some(id)) = (o.scope.strip_prefix("account:"), o.entity()) else { return Ok(()) };
+    let viewers = match o.kind.as_str() {
+        "bucket.assign" | "bucket.unassign" => {
+            o.payload["follower_account_id"].as_str().map(String::from).into_iter().collect()
+        }
+        "bucket.set" | "bucket.delete" => crate::profiles::bucket_assignees(c, id)?,
+        _ => return Ok(()),
+    };
+    if !viewers.is_empty() {
+        membership_changed(c, owner, &viewers, sources)?;
+    }
+    Ok(())
+}
+
+fn rejudge_membership(c: &Connection, o: &chorus_core::op::Op, sources: &mut BTreeSet<String>) -> Result<()> {
+    if o.kind.starts_with("follow.")
+        && let Some(id) = o.entity()
+        && let Some((follower, target)) = c
+            .query_row("SELECT follower_account_id,target_account_id FROM follow WHERE id=?1", [id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?
+    {
+        if matches!(o.kind.as_str(), "follow.request" | "follow.accept" | "follow.end") {
+            membership_changed(c, &target, std::slice::from_ref(&follower), sources)?;
+            membership_changed(c, &follower, std::slice::from_ref(&target), sources)?;
+        }
+        sources.extend([follower, target]);
+    }
+    if o.kind.starts_with("bucket.") {
+        rejudge_bucket(c, o, sources)?;
+    }
+    Ok(())
+}
+
+/// A first assignment, reopened bucket or request pending at deploy can widen access without
+/// an earlier removal op. Record the old restriction before projection. The post-projection
+/// pass stages the return.
+pub(crate) fn before_membership_change(c: &Connection, o: &chorus_core::op::Op) -> Result<()> {
+    if matches!(o.kind.as_str(), "bucket.assign" | "bucket.set" | "follow.accept") {
+        rejudge_membership(c, o, &mut BTreeSet::new())?;
+    }
+    Ok(())
+}
+
 /// After live ingest of `o` (never a rebuild or restore): stage the relation revision of every
 /// account it changes, in the same transaction. A member op also changes every other account
 /// with a relation ending at that member (or at its account): their baselines and views judge it.
@@ -707,20 +819,11 @@ pub fn on_op(c: &Connection, o: &chorus_core::op::Op, now: i64) -> Result<()> {
     if let Some(account) = o.scope.strip_prefix("account:") {
         sources.insert(account.to_string());
     }
-    if o.kind.starts_with("follow.")
-        && let Some(id) = o.entity()
-        && let Some((follower, target)) = c
-            .query_row("SELECT follower_account_id,target_account_id FROM follow WHERE id=?1", [id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .optional()?
-    {
-        sources.extend([follower, target]);
-    }
+    rejudge_membership(c, o, &mut sources)?;
     if o.kind.starts_with("member.")
         && let (Some(account), Some(member)) = (o.scope.strip_prefix("account:"), o.entity())
     {
-        sources.extend(relations_ending_at(c, account, member)?);
+        sources.extend(relations_ending_at(c, account, Some(member))?);
     }
     for source in sources {
         stage_relations(c, &source, now)?;
@@ -765,7 +868,7 @@ pub fn stage_relations(c: &Connection, source: &str, now: i64) -> Result<()> {
             Some(old) => old,
             // no release yet: the baseline as this viewer reads it
             None => {
-                let mut rows = baseline_rows(c, source, &v)?;
+                let mut rows = baseline_rows(c, source, &viewer, &v)?;
                 rows.retain(|r| allowed.contains(&r.id));
                 RelationView { rows, ..RelationView::default() }
             }
