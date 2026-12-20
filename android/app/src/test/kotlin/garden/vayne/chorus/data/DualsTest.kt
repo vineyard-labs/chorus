@@ -186,6 +186,33 @@ class DualsTest {
     }
     private fun kinds(ops: List<DualOp>) = ops.map { it.kind to it.payload.keys().asSequence().sorted().joinToString(",") }
 
+    @Test fun dualSummaryAndRowMoreUseCoreBeforeAndAfterAnOverrideReset() {
+        val pair = listOf(wren, ember)
+        val draft = JSONObject().put("type_id", template.id).put("ends", ends(pair))
+        val first = Model.parse(projected(emptyList()), ME, now = NOW)
+        val defaults = RelationMore.preview(first, ME, "draft", draft, NOW, dual = true)
+        assertTrue(defaults.toString(), defaults.any { "private chats" in it })
+        val r = replica(typeOps() + dualRow(1, pair) { put("see", "off") })
+        val model = Model.parse(JSONObject(r.projection()), ME, now = NOW)
+        val fields = RelationMore.fields(model.identityProjection, rowId(1))!!
+        val patch = JSONObject().put("see", "inherit").put("certain", false)
+            .put("condition", RelationMore.time("08:00", "09:30", listOf(1, 2)))
+        val preview = RelationMore.preview(model, ME, rowId(1), RelationMore.merged(fields, patch), NOW)
+        assertTrue(preview.toString(), preview.any { it.startsWith("Marked uncertain") })
+        assertTrue(preview.toString(), preview.any { "weren't fully checked" in it })
+        var n = 800
+        apply(r, RelationMore.plan(rowId(1), fields, patch, false, NOW, null) { rowId(n++) })
+        val changed = RelationMore.fields(JSONObject(r.projection()), rowId(1))!!
+        assertEquals("inherit", changed.getString("see"))
+        val note = PostCompose.payload(model, ME, "note", wren, "Changed.", "", "", "private", "", "")
+        val ops = RelationMore.plan(rowId(1), changed, JSONObject(), true, NOW + 1, note) { rowId(n++) }
+        apply(r, ops, NOW + 1)
+        val saved = JSONObject(r.projection())
+        assertEquals(NOW + 1, RelationMore.fields(saved, rowId(1))!!.getLong("until_at"))
+        assertEquals(rowId(1), RelationMore.fields(saved, ops[1].entity!!)!!.getString("supersedes"))
+        assertEquals("private", ops.last().payload.getJSONObject("visibility").getString("mode"))
+    }
+
     @Test fun aNewDualTheTypeTheFirstTimeOneV2RowEvenForTwoAndTheSharedSubsystemTogether() {
         val g = rowId(800)
         val r = replica(listOf(Op(day0, "group.create", g, JSONObject().put("name", "Garden").put("kind", "subsystem")),
@@ -364,8 +391,6 @@ class DualsTest {
     @Test fun saysItPlainly() {
         assertEquals("San Tiago shares Foxglove's subsystem", DualEdit.sharesText(listOf("San Tiago"), "Foxglove"))
         assertEquals("San Tiago and Kai share Foxglove's subsystem", DualEdit.sharesText(listOf("San Tiago", "Kai"), "Foxglove"))
-        assertEquals("Foxglove and San Tiago share chats, speak in each other's chats, and count as each other for @front, reads and alerts.",
-            DualEdit.laterText(listOf("Foxglove", "San Tiago")))
         assertEquals("The dual as it was ends now, and one with A, B and C starts. The old one stays in their records.", DualEdit.replaceText(listOf("A", "B", "C"), null))
         assertEquals("San Tiago already has a dual with Kai. All three become alternates of each other.", DualEdit.alreadyText(listOf("San Tiago"), listOf("Kai"), 3))
     }
@@ -579,6 +604,7 @@ class DualsTest {
     // D-443: "who is whose alternate" and "which one shows" are answered in Duals.kt; nothing else asks
     // core or reads relationship rows for it.
     private val readers = mapOf(
+        "garden/vayne/chorus/data/RelationMore.kt" to "row editor and core preview inputs",
         "garden/vayne/chorus/data/IdentityDevice.kt" to "device projection inputs",
         "garden/vayne/chorus/data/Duals.kt" to "the choke point",
         "garden/vayne/chorus/data/LocalRelationships.kt" to "the plain links of a profile (a v2 row is nobody's plain link)",

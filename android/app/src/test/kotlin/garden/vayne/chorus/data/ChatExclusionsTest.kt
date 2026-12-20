@@ -1203,7 +1203,7 @@ class ChatExclusionsTest {
         fun violation(path: String, source: String): Boolean {
             // Exclude unrelated journal, handle, remap and layer fields, not whole files.
             val code = source.replace(Regex("""\b(?:model|page|counts)\.posts\b|import garden\.vayne\.chorus\.data\.listed"""), "")
-            return path != "data/IdentityDevice.kt" && reads(when (path) {
+            return path !in setOf("data/IdentityDevice.kt", "data/RelationMore.kt", "ui/RelationMoreSheet.kt") && reads(when (path) {
                 "data/FriendsFeed.kt" -> code.replace("sources.flatMap { s -> s.posts.map", "")
                 "ui/AudienceChip.kt" -> code.replace("val (shown, folded) = garden.vayne.chorus.data.BucketControls.listed", "")
                 "ui/ChorusMotion.kt" -> code.replace("}) { (shown, _) ->", "")
@@ -1228,6 +1228,9 @@ class ChatExclusionsTest {
     @Test fun onlyTheDeviceBridgeReadsCoreIdentityAndTheOwnerKey() {
         val files = sourceFiles()
         val resolve = Regex("""\bidentityResolve\s*\(""")
+        val preview = Regex("""\bidentityPreviewRelation\s*\(""")
+        assertTrue(preview.containsMatchIn("other.identityPreviewRelation(cfg, moment, row)"))
+        assertEquals(listOf("data/RelationMore.kt"), files.filterValues { preview.containsMatchIn(it) }.keys.toList())
         val deviceView = Regex("""\bdeviceView\b""")
         val rawAccess = Regex("""["']chatAccess["']|["']maySpeak["']""")
         val excludeKey = Regex("""["']chat_exclude:""")

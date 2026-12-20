@@ -173,8 +173,6 @@ object DualEdit {
 
     /** "San Tiago shares Foxglove's subsystem". */
     fun sharesText(who: List<String>, owner: String): String = "${Lineage.andNames(who)} ${if (who.size == 1) "shares" else "share"} $owner's subsystem"
-    /** IDENTITY §13.1's fixed sentence. */
-    fun laterText(who: List<String>): String = "${Lineage.andNames(who)} share chats, speak in each other's chats, and count as each other for @front, reads and alerts."
     /** Said before saving a change that ends something. */
     fun replaceText(who: List<String>, at: Long?): String = (if (at == null) "The dual as it was ends now, and one with ${Lineage.andNames(who)} starts."
         else "The dual as it was ends on ${Lineage.date(at)}, and one with ${Lineage.andNames(who)} starts then.") + " The old one stays in their records."

@@ -101,7 +101,6 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
     var share by remember { mutableStateOf(true) }
     var given by remember { mutableStateOf<Long?>(null) }
     var more by remember { mutableStateOf(false) }
-    var later by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
     var ending by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf(false) }
@@ -234,8 +233,7 @@ internal fun DualSheet(chorus: Chorus, model: Model, id: String, dual: Dual?, on
                     if (given != null) MenuRow("Clear", R.drawable.ic_close) { given = null }
                 }
             }
-            DrawerButton("Coming in a later update", { later = !later }, ButtonKind.Neutral)
-            if (later) Text(DualEdit.laterText(everyone), color = p.ink3, fontSize = 13.sp, lineHeight = 18.sp)
+            DualSummary(chorus, model, start?.id.takeUnless { change == DualEdit.Change.REPLACE }, ordered.map { it.id }, given)
             if (start != null) {
                 FormDivider()
                 MenuRow("End this dual", R.drawable.ic_clock) { error = null; ending = true }
