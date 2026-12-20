@@ -1664,29 +1664,17 @@ fn accept_unit(
     now: i64,
     held: &mut Held,
 ) -> anyhow::Result<(Vec<chorus_core::sync::AckResult>, Vec<ingest::Accepted>)> {
-    use chorus_core::sync::AckResult;
-    let refuse = |run: Vec<Op>, code: &str, message: &str| {
-        run.into_iter().map(|o| AckResult::err(o.id, code, message.to_string(), false)).collect::<Vec<_>>()
-    };
-    // the shape first, before anything is looked up (Helium r2 M5): 2..=MAX_UNIT different ids,
-    // each op's own among them
-    if let Some(e) = run.iter().find_map(|o| chorus_core::op::unit_shape(o).err()) {
-        return Ok((refuse(run, "bad_unit", &e.to_string()), Vec::new()));
-    }
-    let unit = run[0].unit.clone();
-    let here: BTreeSet<&str> = run.iter().map(|o| o.id.as_str()).collect();
-    let mut missing = false;
-    for id in unit.iter().filter(|id| !here.contains(id.as_str())) {
-        // only this account's own ops complete its unit: another account's op id is never looked
-        // at, so the answer tells nothing about it (Helium r2 H1)
-        missing |= !t.query_row(
+    // the shape, then whether it arrived whole: the one check, the reference server's too (D-443);
+    // only this account's own ops complete its unit (Helium r2 M5, H1)
+    let stored = |id: &str| {
+        t.query_row(
             "SELECT EXISTS(SELECT 1 FROM op WHERE id = ?1 AND account_id = ?2)",
-            [id, &sess.account_id],
+            [id, sess.account_id.as_str()],
             |r| r.get::<_, bool>(0),
-        )?;
-    }
-    if missing {
-        return Ok((refuse(run, "incomplete_unit", "the rest of this change did not arrive with it"), Vec::new()));
+        )
+    };
+    if let Some(refused) = chorus_core::sync::unit_refusal(&run, stored)? {
+        return Ok((refused, Vec::new()));
     }
     let creates: Vec<(&'static str, String)> = run.iter().filter_map(held_entity).collect();
     let held_before = held.len();
@@ -1701,6 +1689,8 @@ fn accept_unit(
             }
             Err(e) => {
                 let _ = t.execute_batch("ROLLBACK TO push_unit; RELEASE push_unit");
+                // nothing of it was kept: neither is what ingest counted (Helium r3 #3)
+                untake(&fresh, held, held_before);
                 return Err(e);
             }
         }
@@ -1715,8 +1705,7 @@ fn accept_unit(
     };
     t.execute_batch("ROLLBACK TO push_unit; RELEASE push_unit")?;
     // what ingest counted as taken was not kept (Helium r2 L7)
-    crate::metrics::get().ops_accepted.fetch_sub(fresh.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    held.truncate(held_before);
+    untake(&fresh, held, held_before);
     if let Some(e) = answers.iter().filter_map(|r| r.error.as_ref()).find(|e| e.retry) {
         // nothing of it is stored: what it would create is held, for the ops after it in the batch
         let wait = e.retry_after_ms.unwrap_or(30_000);
@@ -1727,6 +1716,13 @@ fn accept_unit(
         }
     }
     Ok((answers, Vec::new()))
+}
+
+/// Undo what a unit's rolled-back savepoint had counted and held: the ops ingest counted as taken,
+/// and the holds its ops added (every way out of [`accept_unit`] after a rollback comes here).
+fn untake(fresh: &[ingest::Accepted], held: &mut Held, held_before: usize) {
+    crate::metrics::get().ops_accepted.fetch_sub(fresh.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    held.truncate(held_before);
 }
 
 /// The `(table, entity)` a creating op would make, for holding later dependents in the same batch

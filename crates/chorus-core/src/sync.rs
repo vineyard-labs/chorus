@@ -1227,12 +1227,16 @@ pub const MAX_UNIT: usize = 64;
 /// refused for good on its own, keeps its own answer. Every other op is refused `unit_refused`, or
 /// held `unit_waiting` for the same wait: never the trigger's own code, since a device judges some
 /// codes per op (an `unknown_parent` hold expires by the op's own parents) and would refuse a
-/// companion apart from its unit.
+/// companion apart from its unit. The one exception is [`UPGRADE_REQUIRED`], which every op of the
+/// unit is refused with, so the upgrade's recovery (D-528) brings the whole unit back; any other
+/// refusal for good decides before it, since the unit can never go then (Helium r3 #1).
 pub fn unit_answers(results: Vec<AckResult>) -> Result<Vec<AckResult>, Vec<AckResult>> {
-    let deciding = results
-        .iter()
-        .find_map(|r| r.error.as_ref().filter(|e| !e.retry).map(|e| (r.id.clone(), e.clone())))
-        .or_else(|| results.iter().find_map(|r| r.error.as_ref().map(|e| (r.id.clone(), e.clone()))));
+    let first = |pick: &dyn Fn(&AckError) -> bool| {
+        results.iter().find_map(|r| r.error.as_ref().filter(|e| pick(e)).map(|e| (r.id.clone(), e.clone())))
+    };
+    let deciding = first(&|e| !e.retry && e.code != UPGRADE_REQUIRED)
+        .or_else(|| first(&|e| !e.retry))
+        .or_else(|| first(&|_| true));
     let Some((by, error)) = deciding else {
         return Ok(results);
     };
@@ -1253,13 +1257,41 @@ pub fn unit_answers(results: Vec<AckResult>) -> Result<Vec<AckResult>, Vec<AckRe
             } else {
                 AckResult::err(
                     r.id,
-                    "unit_refused",
+                    if error.code == UPGRADE_REQUIRED { UPGRADE_REQUIRED } else { "unit_refused" },
                     format!("A change it goes with was refused: {}", error.message),
                     false,
                 )
             }
         })
         .collect())
+}
+
+/// Why a unit that arrived (`run`: its ops in this push, all naming the same unit) is refused before
+/// any op of it is tried (D-547), or `None`: the one check for the server and [`MemServer`] (D-443).
+/// Its shape first, before anything is looked up (Helium r2 M5): 2..=[`MAX_UNIT`] different ids,
+/// each op's own among them (`bad_unit`). Then each op it names that is not in `run` must be stored
+/// already, as `stored` says: only the pushing account's own ops count, so naming another account's
+/// op is answered as naming none (Helium r2 H1) (`incomplete_unit`).
+pub fn unit_refusal<E>(
+    run: &[Op],
+    mut stored: impl FnMut(&str) -> Result<bool, E>,
+) -> Result<Option<Vec<AckResult>>, E> {
+    let refuse = |code: &str, message: String| {
+        run.iter().map(|o| AckResult::err(o.id.clone(), code, message.clone(), false)).collect::<Vec<_>>()
+    };
+    if let Some(e) = run.iter().find_map(|o| op::unit_shape(o).err()) {
+        return Ok(Some(refuse("bad_unit", e.to_string())));
+    }
+    let Some(unit) = run.first().map(|o| &o.unit) else {
+        return Ok(None);
+    };
+    let here: BTreeSet<&str> = run.iter().map(|o| o.id.as_str()).collect();
+    for id in unit.iter().filter(|id| !here.contains(id.as_str())) {
+        if !stored(id)? {
+            return Ok(Some(refuse("incomplete_unit", "the rest of this change did not arrive with it".into())));
+        }
+    }
+    Ok(None)
 }
 
 /// What the pump may do with a unit it met in the outbox ([`ClientEngine::fill_batch`]).
@@ -1745,7 +1777,6 @@ impl ClientEngine {
         egress: Egress,
     ) -> Option<Record> {
         let mut ops: BTreeMap<String, (usize, Record)> = BTreeMap::new();
-        let mut first: Option<String> = None;
         let mut next: BTreeMap<String, String> = BTreeMap::new();
         let mut skip = taken.clone();
         loop {
@@ -1763,7 +1794,6 @@ impl ClientEngine {
                         next.insert(op.id.clone(), holder);
                     }
                 }
-                first.get_or_insert_with(|| op.id.clone());
                 let at = ops.len();
                 ops.insert(op.id.clone(), (at, op));
             }
@@ -1772,27 +1802,53 @@ impl ClientEngine {
             }
         }
         // follow the links from the first op until one repeats: that op is on a cycle
-        let mut at = first?;
+        // a cycle whose op to send is of a unit with an op held cannot be broken now (its unit
+        // waits); another cycle of the queue may, so the walk goes on from the next op it has not
+        // been through (Helium r3 #5)
+        let unit_held = |op: &Record| !restore && op.unit.iter().any(|id| taken.contains(id));
+        let mut order: Vec<(usize, String)> = ops.iter().map(|(id, (at, _))| (*at, id.clone())).collect();
+        order.sort();
         let mut seen: BTreeSet<String> = BTreeSet::new();
-        while seen.insert(at.clone()) {
-            at = next.get(&at)?.clone();
-            if !ops.contains_key(&at) {
-                return None; // a creator this queue does not list: leave the queue as it is
+        for (_, start) in order {
+            if seen.contains(&start) {
+                continue;
             }
+            let mut at = start;
+            let mut path: BTreeSet<String> = BTreeSet::new();
+            let mut left = false;
+            while path.insert(at.clone()) {
+                if !seen.insert(at.clone()) {
+                    // joined a walk already made: nothing new on it
+                    left = true;
+                    break;
+                }
+                at = next.get(&at)?.clone();
+                if !ops.contains_key(&at) {
+                    left = true; // a creator this queue does not list: no cycle from here
+                    break;
+                }
+            }
+            if left {
+                continue;
+            }
+            // `at` is on the cycle: walk it once and take its earliest member
+            let mut member = at.clone();
+            let mut best = at.clone();
+            loop {
+                member = next.get(&member)?.clone();
+                if member == at {
+                    break;
+                }
+                if ops[&member].0 < ops[&best].0 {
+                    best = member.clone();
+                }
+            }
+            if unit_held(&ops[&best].1) {
+                continue;
+            }
+            return ops.remove(&best).map(|(_, op)| op);
         }
-        // `at` is on the cycle: walk it once and take its earliest member
-        let mut member = at.clone();
-        let mut best = at.clone();
-        loop {
-            member = next.get(&member)?.clone();
-            if member == at {
-                break;
-            }
-            if ops[&member].0 < ops[&best].0 {
-                best = member.clone();
-            }
-        }
-        ops.remove(&best).map(|(_, op)| op)
+        None
     }
 
     /// "Sync everything now" (CLIENTS.md §4.3): ask for every scope from where this device is.
@@ -3042,6 +3098,11 @@ impl ClientStore for MemStore {
         for (_, id) in ids {
             if let Some(o) = self.ops.get_mut(&id) {
                 o.set_local_seq(None);
+                // a restore copy goes alone: one saved with its unit (an older build) loses it; a copy
+                // with a receipt is the server's own, which never carries one
+                if let Record::Unsigned(op) = o {
+                    op.unit.clear();
+                }
             }
             // an awaiting copy of the last epoch is a restore copy of this one: same body, same
             // receipt, the restore queue's ceiling instead of the awaiting one
@@ -3339,6 +3400,9 @@ impl MemServer {
     /// `restore` marks a reconcile re-push (SYNC.md §7.3): the op was already accepted in an
     /// earlier epoch, so its original author and times are kept and only `seq` is new.
     fn accept(&mut self, device: &str, mut o: Op, now: i64, restore: bool) -> (AckResult, Option<Op>) {
+        // what is stored and sent on carries no unit, a restore copy's included (the server's
+        // `accept_held`; a unit was checked whole before its ops come here)
+        o.unit.clear();
         let conn = self.conns.get(device).cloned();
         let Some(conn) = conn else {
             return (AckResult::err(o.id, "unauthenticated", "no session".into(), true), None);
@@ -3461,11 +3525,21 @@ impl MemServer {
                     while let Some(next) = ops.next_if(|n| n.unit == run[0].unit) {
                         run.push(next);
                     }
+                    let account = self.conns[device].account.clone();
+                    let mine = |id: &str| {
+                        Ok::<_, std::convert::Infallible>(
+                            self.by_id.get(id).is_some_and(|&i| self.log[i].account_id.as_deref() == Some(&account)),
+                        )
+                    };
+                    let Ok(refused) = unit_refusal(&run, mine);
+                    if let Some(rs) = refused {
+                        results.extend(rs);
+                        continue;
+                    }
                     let before = self.clone();
                     let mut rs = Vec::new();
                     let mut news = Vec::new();
-                    for mut o in run {
-                        o.unit.clear();
+                    for o in run {
                         let (r, new) = self.accept(device, o, now, false);
                         rs.push(r);
                         news.extend(new);
@@ -3971,6 +4045,143 @@ mod tests {
         };
         assert!(results.iter().all(|r| r.error.as_ref().is_some_and(|e| !e.retry)), "{results:?}");
         assert!(server.log.is_empty(), "nothing of the unit was kept");
+    }
+
+    /// Helium r3 #1: a unit refused only because the device is below its account's gate is refused
+    /// `upgrade_required` whole, so D-528's recovery brings every op of it back after the upgrade and
+    /// they go again together. Another refusal for good ends the unit, and decides.
+    #[test]
+    fn an_upgrade_brings_back_the_whole_unit() {
+        let up = |id: &str| AckResult::err(id.into(), UPGRADE_REQUIRED, UPGRADE_LEVEL_TEXT.into(), false);
+        let code = |r: &AckResult| r.error.as_ref().map(|e| e.code.clone());
+        let rs = unit_answers(vec![answered("a"), up("b"), answered("c")]).unwrap_err();
+        assert_eq!(rs.iter().map(code).collect::<Vec<_>>(), vec![Some(UPGRADE_REQUIRED.to_string()); 3]);
+        let rs =
+            unit_answers(vec![up("a"), AckResult::err("b".into(), "forbidden", "no".into(), false), answered("c")])
+                .unwrap_err();
+        assert_eq!(
+            rs.iter().map(code).collect::<Vec<_>>(),
+            vec![Some(UPGRADE_REQUIRED.into()), Some("forbidden".into()), Some("unit_refused".into())]
+        );
+        // on the device: refused whole, then the upgraded build's welcome sends it again whole
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut a = local(1, "account:a", "relationship.set", "old", serde_json::json!({"until_at": 9}));
+        let mut b = local(2, "account:a", "relationship.set", "new", serde_json::json!({"since_at": 9}));
+        unit(&mut [&mut a, &mut b]);
+        let ids = vec![a.id.clone(), b.id.clone()];
+        store.add_local(a.clone());
+        store.add_local(b.clone());
+        let first = batches(&engine.pump(&store));
+        let results = unit_answers(vec![answered(&a.id), up(&b.id)]).unwrap_err();
+        engine.on_frame(&mut store, Frame::Ack { batch: first[0].0.clone(), results });
+        assert_eq!(store.rejected.len(), 2);
+        // the welcome sends what it brought back
+        let upgraded = live(&mut store);
+        assert!(store.rejected.is_empty(), "{:?}", store.rejected);
+        let again: Vec<Vec<String>> =
+            upgraded.in_flight.values().map(|f| f.ids.iter().map(|(id, _)| id.clone()).collect()).collect();
+        assert_eq!(again, vec![ids]);
+    }
+
+    /// Helium r3 #2: a copy demoted for a restore carries no unit (one saved by an older build may).
+    #[test]
+    fn a_copy_demoted_for_a_restore_carries_no_unit() {
+        let mut store = MemStore::default();
+        let mut o = confirmed(1, "space:s");
+        o.unit = vec![o.id.clone(), crate::id::new_id(9, [9; 10])];
+        let id = o.id.clone();
+        store.put_remote(o);
+        store.demote_for_restore("space:s");
+        assert!(store.ops[&id].seq.is_none() && store.ops[&id].unit.is_empty());
+    }
+
+    /// Helium r3 #2: the reference server refuses a unit of the wrong shape, or one not whole
+    /// (another account's op never completes it), and strips a unit from a restore copy, as the
+    /// server does.
+    #[test]
+    fn the_reference_server_checks_a_unit_as_the_server_does() {
+        let acct = "0192f8c2-0000-7000-8000-0000000000a1";
+        let other = "0192f8c2-0000-7000-8000-0000000000b2";
+        let mut server = MemServer::new("sim");
+        for (d, a) in [("d", acct), ("e", other)] {
+            server.devices.insert(d.into(), a.into());
+            server.grant(a, &format!("account:{a}"));
+            let clock = ClockReading { wall: 0, mono: None, boot_id: None };
+            let hello = ClientEngine::new(d).on_connect(&mut MemStore::default(), clock, "t");
+            server.on_frame(d, hello, 0);
+        }
+        let member = |n: u8, a: &str| {
+            let mut o = local(
+                n as i64,
+                &format!("account:{a}"),
+                "member.create",
+                &crate::id::new_id(n as u64, [n; 10]),
+                serde_json::json!({"name": "x"}),
+            );
+            o.id = crate::id::new_id(100 + n as u64, [n; 10]);
+            o
+        };
+        let push = |server: &mut MemServer, d: &str, ops: Vec<Op>, restore: bool| {
+            let out = server.on_frame(d, Frame::Push { batch: "b".into(), ops, restore }, 1);
+            out.into_iter()
+                .find_map(|(_, f)| match f {
+                    Frame::Ack { results, .. } => Some(results),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let codes = |rs: &[AckResult]| rs.iter().map(|r| r.error.as_ref().map(|e| e.code.clone())).collect::<Vec<_>>();
+        // another account's op, stored
+        let theirs = member(1, other);
+        assert_eq!(codes(&push(&mut server, "e", vec![theirs.clone()], false)), vec![None]);
+        // a unit of one op: the wrong shape
+        let mut lone = member(2, acct);
+        lone.unit = vec![lone.id.clone()];
+        assert_eq!(codes(&push(&mut server, "d", vec![lone], false)), vec![Some("bad_unit".into())]);
+        // a unit naming another account's op: not whole
+        let mut mine = member(3, acct);
+        mine.unit = vec![mine.id.clone(), theirs.id.clone()];
+        assert_eq!(codes(&push(&mut server, "d", vec![mine], false)), vec![Some("incomplete_unit".into())]);
+        assert_eq!(server.log.len(), 1);
+        // a restore copy is stored without its unit
+        server.restore_open = true;
+        let mut copy = member(4, acct);
+        copy.account_id = Some(acct.into());
+        copy.unit = vec![copy.id.clone(), crate::id::new_id(9, [9; 10])];
+        assert_eq!(codes(&push(&mut server, "d", vec![copy.clone()], true)), vec![None]);
+        assert!(server.log.iter().all(|o| o.unit.is_empty()));
+    }
+
+    /// Helium r3 #5: a cycle whose op to send waits on a held op of its unit does not keep another,
+    /// unrelated cycle of the queue from being broken.
+    #[test]
+    fn a_held_unit_does_not_block_an_unrelated_cycle() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let cycle = |n: i64, t: &str, m: &str| {
+            (
+                local(
+                    n,
+                    scope,
+                    "channel.create",
+                    t,
+                    serde_json::json!({"space_id": "s", "kind": "thread", "parent_message_id": m}),
+                ),
+                local(n + 2, scope, "message.send", m, serde_json::json!({"channel_id": t, "text": "hi"})),
+            )
+        };
+        let (mut thread, msg) = cycle(10, "t1", "m1");
+        let mut other = local(11, "account:a", "relationship.set", "r", serde_json::json!({"until_at": 9}));
+        unit(&mut [&mut thread, &mut other]);
+        let (thread2, msg2) = cycle(20, "t2", "m2");
+        for o in [&thread, &other, &msg, &thread2, &msg2] {
+            store.add_local(o.clone());
+        }
+        engine.held.insert(other.id.clone(), 60_000);
+        let sent = pushed(&engine.pump(&store));
+        assert_eq!(sent, vec![thread2.id.clone()]);
     }
 
     fn pushed_of(batches: &[(String, Vec<String>)]) -> Vec<String> {

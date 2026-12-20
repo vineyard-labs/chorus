@@ -532,26 +532,33 @@ the saved rows, a reload, another tab's handoff (`adopt_local`).
   waits on an op outside the unit that is not accepted yet (the dependency rule below, with the
   unit's own creations not counted: inside a unit a dependent rides with its parent). Restore
   copies carry no unit (the server never stores it, and a device clears it when a copy is stamped
-  as accepted, `Stamp::apply`). A cycle is never broken through a unit while an op of it is in
-  flight or held. `cancel_held` gives up every op of the unit still in the outbox, held or not, and
-  refuses while one of them is in flight.
+  as accepted, `Stamp::apply`, or demoted for a restore, `demote_for_restore`). A cycle is never
+  broken through a unit while an op of it is in flight or held; another cycle of the queue still
+  is. `cancel_held` gives up every op of the unit still in the outbox, held or not (and any sync
+  issue an older server left for one), and refuses while one of them is in flight.
   Tests: `a_unit_never_splits_across_batches` (one, two and three places left in a batch),
   `a_unit_waits_whole_and_carries_its_own_dependents`, `a_held_unit_goes_again_whole`,
   `a_unit_is_stamped_sent_together_and_cancelled_whole`.
-- **The server** (`app/sync.rs`, `accept_unit`) first checks each op's unit shape (`op::unit_shape`;
-  else `bad_unit`, before any lookup), then judges a run of ops naming the same unit in one
+- **The server** (`app/sync.rs`, `accept_unit`) first asks `sync::unit_refusal` (the one check,
+  shared with `MemServer`): each op's unit shape (`op::unit_shape`; else `bad_unit`, before any
+  lookup), then whether it arrived whole (below). Then it judges a run of ops naming the same unit in one
   savepoint, in order. Any op refused or held rolls the whole unit back, and `sync::unit_answers`
-  (the one place, shared with `MemServer`) answers it: the deciding op (the first refused for good,
-  else the first held) keeps its answer, the others are refused `unit_refused` (`A change it goes
-  with was refused: …`) or held `unit_waiting` for the same wait, so the device sends them again
-  together. Companions never get the trigger's code: a device judges `unknown_parent` expiry per op
+  (the one place, shared with `MemServer`) answers it: the deciding op (the first refused for good
+  other than `upgrade_required`, else the first refused for good, else the first held) keeps its
+  answer, the others are refused `unit_refused` (`A change it goes with was refused: …`) or held
+  `unit_waiting` for the same wait, so the device sends them again together. A unit refused only
+  `upgrade_required` is refused so whole, so the upgrade's recovery (D-528, `relist_upgraded`)
+  sends every op of it again together. Companions never get the trigger's code: a device judges `unknown_parent` expiry per op
   and would refuse a companion apart from its unit. A unit that did not arrive whole (an op of it
   neither in the run nor stored before **by the same account**: another account's op id is never
-  looked at) is refused `incomplete_unit`. Accepted counts are taken back when a unit rolls back. The stored op and what is sent
-  on carry no `unit`, a restore re-push included. Tests: `a_unit_is_taken_whole_or_not_at_all`,
+  looked at) is refused `incomplete_unit`. Accepted counts are taken back whenever a unit rolls
+  back, on a storage error too. The stored op and what is sent on carry no `unit`, a restore
+  re-push included. Tests: `a_unit_is_taken_whole_or_not_at_all`,
   `a_unit_is_answered_whole_and_companions_wait_on_their_own_code`,
   `the_reference_server_takes_a_unit_whole_or_not_at_all`, `a_stamped_copy_carries_no_unit`,
-  `a_broken_cycle_never_sends_a_held_unit_member`, `cancelling_a_held_op_gives_up_its_unheld_companions`.
+  `a_broken_cycle_never_sends_a_held_unit_member`, `cancelling_a_held_op_gives_up_its_unheld_companions`,
+  `an_upgrade_brings_back_the_whole_unit`, `a_copy_demoted_for_a_restore_carries_no_unit`,
+  `the_reference_server_checks_a_unit_as_the_server_does`, `a_held_unit_does_not_block_an_unrelated_cycle`.
   A server from before units ignores the field and judges the ops one by one; they still arrive in
   one batch. The web journal (`journal.ts`) keeps one key per row by design: a tab lost mid-write can
   leave part of a unit, which a server with units refuses `incomplete_unit` (nothing applied).

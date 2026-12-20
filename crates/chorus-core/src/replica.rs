@@ -628,6 +628,8 @@ impl Replica {
         // the outbox, so a tab that missed this removal cannot send its copy after taking over
         self.store.local_order.retain(|x| x != id);
         self.store.restoring.remove(id);
+        // nor a sync issue for it (a companion an older server refused alone: Helium r3 #4)
+        self.store.rejected.remove(id);
         self.store.dropped.insert(id.into());
         self.store.dirty.remove(id);
         self.store.touched.insert(id.into());
@@ -1218,7 +1220,7 @@ mod tests {
         };
         let mut r = Replica::new("dev", 7);
         r.engine.state = ClientState::Live;
-        let (ids, out) = r.create_unit_with(vec![send(10), send(11)], &now(1_000), Egress::Unsigned).unwrap();
+        let (ids, out) = r.create_unit_with(vec![send(10), send(11), send(12)], &now(1_000), Egress::Unsigned).unwrap();
         let batch = crate::sync::legacy(out)
             .into_iter()
             .find_map(|f| match f {
@@ -1229,11 +1231,15 @@ mod tests {
         let results = vec![
             crate::sync::AckResult::later(ids[0].clone(), "slow_mode", "wait".into(), 30_000),
             crate::sync::AckResult::err(ids[1].clone(), "busy", "again".into(), true),
+            // an older server answers one by one: this one is refused already (Helium r3 #4)
+            crate::sync::AckResult::err(ids[2].clone(), "forbidden", "no".into(), false),
         ];
         r.on_frame(Frame::Ack { batch, results }, 2_000);
         assert!(r.held().iter().any(|h| h.id == ids[0]) && r.held().iter().all(|h| h.id != ids[1]));
+        assert!(r.store.rejected.contains_key(&ids[2]));
         assert!(r.cancel_held(&ids[0]));
         assert_eq!(r.pending_count(), 0, "the unheld companion went with it");
+        assert!(r.store.rejected.is_empty(), "no sync issue is left for an op that is gone");
     }
 
     /// Slow mode (D-076): an op the server wants later is held, not rejected or re-sent at once;
