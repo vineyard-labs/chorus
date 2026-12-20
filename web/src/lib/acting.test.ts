@@ -83,13 +83,13 @@ it('marks read-only inferred readers but respects chat exclusions', () => {
   try {
     replica.absorb(dualOps([...typeOps(), dualRow(1, [wren, ember], {
       see: 'both', act: 'off', inseparable: false, present: { reading: 'both' },
-    }), front(wren)]), '[]');
+    }), front(wren, who.moss)]), '[]');
     const p = JSON.parse(replica.projection()) as Projection;
     const row = (fields: Record<string, unknown>) => ({ fields, exists: true });
     p.rows.space = { s: row({ kind: 'dm', owner_account_id: ME }) };
     p.rows.channel = { c: row({ space_id: 's', kind: 'member_dm', member_ids: [wren] }) };
     expect(canSendNow(p, ME, 'c', [ember]).ok).toBe(false);
-    expect(channelReaders(p, ME, 'c', true, [], [wren, ember])).toEqual(['', wren, ember]);
+    expect(channelReaders(p, ME, 'c', true, [], [wren, ember, who.moss])).toEqual(['', wren, ember]);
     const blocked = { ...p, rows: { ...p.rows, pref: { [`${ME}||chat_exclude:c`]: row({ value: [ember] }) } } };
     expect(channelReaders(blocked, ME, 'c', true, [], [wren, ember])).toEqual(['', wren]);
     expect(readFileSync(new URL('./ui/Chat.svelte', import.meta.url), 'utf8')).toMatch(/channelReaders\([^)]*ownIds/);

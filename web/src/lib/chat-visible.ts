@@ -128,6 +128,15 @@ export function chatSpeakerCheck(p: Projection, account: string, viewingAs: stri
   return deviceChatGuard(p, account, viewingAs).maySpeak;
 }
 
+export function visibleReaders(p: Projection, account: string, channel: string, ownMembers: string[]) {
+  const answer = deviceIdentity(p, account).composer(channel);
+  const access = answer.chatAccess as { visible: boolean; kept: string[] } | null;
+  if (!access?.visible) return [];
+  const excluded = new Set(answer.deviceExcluded);
+  const kept = new Set(access.kept);
+  return ownMembers.filter(id => (!kept.size || kept.has(id)) && !excluded.has(id));
+}
+
 export function privateSpeakers(p: Projection, account: string, channel: string, reader: string | null) {
   const access = deviceIdentity(p, account, { reader }).resolution(channel).chatAccess as { speakers: string[] } | null;
   return access?.speakers ?? [];
