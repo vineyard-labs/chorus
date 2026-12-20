@@ -5,6 +5,8 @@ import { WebReplica } from './core/pkg/chorus_wasm.js';
 import { dualOps, dualRow, front, rowId, typeOps } from './testing/dual-fixture';
 import { ME, NOW, who } from './testing/lineage-fixture';
 import { chatShown, deviceChatGuard } from './chat-visible';
+import { applyDelta } from './sync/delta';
+import { deviceIdentity } from './identity-device';
 import { searchView } from './search-view';
 import type { MessageRow } from './data';
 import type { Projection } from './sync/client';
@@ -41,5 +43,26 @@ it('resolves a changed Dual account chat list in one wasm call', async () => {
     expect(results).toHaveLength(200);
     expect(speakers).toHaveLength(500);
     expect(spy.mock.calls.length).toBeLessThanOrEqual(3);
+    spy.mockClear();
+    const sent = performance.now();
+    const next = applyDelta(p, { rows: { message: { sent: row({ channel_id: channels[0].id, body: 'hi' }) } },
+      sets: {}, fronts: {}, reviews: {}, opaque: 0, full: false });
+    const list = channels.filter(chatShown(next, ME));
+    const find = searchView(next, ME);
+    const hits = channels.filter(c => find({ id: c.id, account_id: ME, channel_id: c.id,
+      visibility: { mode: 'all' } } as MessageRow));
+    const active = deviceChatGuard(next, ME);
+    const allowed = members.filter(id => active.maySpeak(channels[0], id));
+    const elapsed = performance.now() - sent;
+    console.log('Message delta and warm readers (ms)', elapsed);
+    expect([list.length, hits.length, allowed.length]).toEqual([200, 200, 500]);
+    expect(spy).not.toHaveBeenCalled();
+    expect(elapsed).toBeLessThan(50);
+    const threaded = { ...next, rows: { ...next.rows, channel: { ...next.rows.channel,
+      t: row({ kind: 'thread', space_id: 's', parent_message_id: 'sent' }) } } };
+    const before = deviceIdentity(threaded, ME);
+    const removed = applyDelta(threaded, { rows: { message: { sent: null } },
+      sets: {}, fronts: {}, reviews: {}, opaque: 0, full: false });
+    expect(deviceIdentity(removed, ME)).not.toBe(before);
   } finally { replica.free(); vi.restoreAllMocks(); }
 }, 60000);

@@ -9,6 +9,17 @@ import type { Poll, PollTally } from './polls';
 import type { MemberRow } from './data';
 import type { Projection } from './sync/client';
 
+const strictPrefs = new WeakMap<object, NonNullable<Projection['rows']['pref']>>();
+function privatePrefs(p: Projection) {
+  const key = p.rows.pref ?? p.fronts;
+  let pref = strictPrefs.get(key);
+  if (!pref) {
+    pref = { ...p.rows.pref, [`||${HIDE_PRIVATE}`]: { exists: true, fields: { value: true } } };
+    strictPrefs.set(key, pref);
+  }
+  return pref;
+}
+
 /** Local view guard, used again for every result, neighbor and jump. Server owns delivery. */
 export function searchView(p: Projection, account: string, ancestors: ReadonlyMap<string, MessageRow> = new Map()): (m: MessageRow | undefined) => boolean {
   const cs = new Map(channels(p).map(c => [c.id, c]));
@@ -20,9 +31,7 @@ export function searchView(p: Projection, account: string, ancestors: ReadonlyMa
   const inside = chatMembers(p, account, lineage);
   const prefs = chatPrefs(p.rows.pref ?? {}, account);
   // Search always applies private membership, even if the list preference is off.
-  const strict = prefs.hidePrivate ? p : { ...p, rows: { ...p.rows, pref: {
-    ...p.rows.pref, [`||${HIDE_PRIVATE}`]: { exists: true, fields: { value: true } },
-  } } };
+  const strict = prefs.hidePrivate ? p : { ...p, rows: { ...p.rows, pref: privatePrefs(p) } };
   const exclusions = deviceChatGuard(strict, account, null, undefined, ancestors);
   // who is in each space, `space|account`: joins and leaves are the projection's `space_member` set,
   // keyed `space|{"account_id":…}`; its `space_member` rows only carry `space.set_role`

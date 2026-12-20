@@ -47,7 +47,7 @@ export const endNote = (e: End, name: (id: string) => string, archived: (id: str
   e.twin ? `Reads as ${andNames(e.now.map(name))}` : !e.now.length ? (archived(e.id) ? 'Archived' : null) : e.now.includes(e.id) ? null : `recorded as ${name(e.id)}`;
 
 /** The rows `identityResolve` reads beside the remaps, and nothing more (no messages). */
-const TABLES = ['member', 'member_group', 'relationship_type', 'relationship', 'pref'] as const;
+export const TABLES = ['member', 'member_group', 'relationship_type', 'relationship', 'pref'] as const;
 export function identityRows(p: Projection) {
   return { ...Object.fromEntries(TABLES.map((t) => [t, p.rows[t] ?? {}])), ...remapRows(p) };
 }

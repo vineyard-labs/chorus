@@ -1,12 +1,12 @@
 // The thin client bridge to core's R2r resolver (`identityResolve`) for this device's own data.
-// The client caches per projection snapshot and reader; core owns every rule. Never use this
+// The client caches per identity input set and reader; core owns every rule. Never use this
 // device view as a server authorization decision (IDENTITY §11.5, D-536).
 import { createSubscriber } from 'svelte/reactivity';
 import { core, type IdentityCfg, type IdentityMoment, type IdentityQuery, type IdentityResolution, type Json } from './core';
 import { channels } from './data';
-import { wakeAt } from './lineage';
+import { remapRows, wakeAt } from './lineage';
 import { bodyPresence } from './front-view';
-import { hasRelationRows, identityRows } from './duals';
+import { hasRelationRows, identityRows, TABLES } from './duals';
 import type { Projection } from './sync/client';
 
 type Row = { exists?: boolean; fields: Record<string, unknown> };
@@ -102,8 +102,28 @@ export interface DeviceIdentity {
   counted(now?: number): IdentityResolution;
 }
 
-/** Per projection snapshot, account, reader and ancestor set; a new projection invalidates it. */
-const resolvers = new WeakMap<Projection, Map<string, DeviceIdentity>>();
+// Copy-on-write tables survive unrelated deltas. Messages are patched in place, so
+// snapshot only thread parent rows (including tombstones that shadow remote ancestors).
+type Answers = Map<string, DeviceIdentity>;
+const snapshots = new WeakMap<Projection, Answers>();
+const latest = new WeakMap<object, { inputs: unknown[]; answers: Answers }>();
+function resolverMap(p: Projection): Answers {
+  const hit = snapshots.get(p);
+  if (hit) return hit;
+  const inputs: unknown[] = [...TABLES.map(t => p.rows[t]), ...Object.values(remapRows(p)),
+    p.rows.system, p.rows.space, p.rows.channel, p.sets.group_membership, p.fronts, p.front_systems];
+  for (const c of Object.values(p.rows.channel ?? {})) {
+    const parent = c.fields.parent_message_id;
+    if (typeof parent === 'string') inputs.push(p.rows.message?.[parent]);
+  }
+  const key = p.rows.pref ?? p.fronts;
+  const prior = latest.get(key);
+  const answers = prior && inputs.length === prior.inputs.length && inputs.every((v, i) => v === prior.inputs[i])
+    ? prior.answers : new Map<string, DeviceIdentity>();
+  latest.set(key, { inputs, answers });
+  snapshots.set(p, answers);
+  return answers;
+}
 const ancestorIds = new WeakMap<object, number>();
 let ancestorSeq = 0;
 function ancestorKey(ancestors?: Ancestors): string {
@@ -146,11 +166,7 @@ export function deviceIdentity(
   const reader = opts.reader ?? null;
   const ancestors = opts.ancestors;
   const key = `${accountId}\u0000${reader}\u0000${ancestorKey(ancestors)}`;
-  let byKey = resolvers.get(p);
-  if (!byKey) {
-    byKey = new Map();
-    resolvers.set(p, byKey);
-  }
+  const byKey = resolverMap(p);
   let resolver = byKey.get(key);
   if (resolver) return resolver;
 
