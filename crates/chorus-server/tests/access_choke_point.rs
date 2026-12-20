@@ -1155,6 +1155,11 @@ const RULES: &[Rule] = &[
                 func: "refusal",
                 reason: "reject an already applied remap id",
             },
+            FnAllow {
+                file: "crates/chorus-server/src/remap.rs",
+                func: "recompute_reversals",
+                reason: "recompute projected remap.reversed_* winners via lineage::winning_reversal under held exclusions (I2a2a, D-544)",
+            },
         ],
         patterns: &[
             MatchKind::CodeWord("legacy_fast_path"),
@@ -2091,4 +2096,125 @@ fn clients_never_read_the_remap_rows_themselves() {
     }
     let hits: Vec<&String> = readers.iter().map(|(name, _)| name).filter(|n| !LOADERS.contains(&n.as_str())).collect();
     assert!(hits.is_empty(), "read a remap through core's lineage, not its rows: {hits:?}");
+}
+
+/// I2a2a (D-443, D-544): one choke point each for held-lineage filtering (`remap::load` ->
+/// `filter_lineage`), dual publication-safe folding (`notifier::front_presence` -> `publication_fold`),
+/// evidence validation/writes (`held.rs`), and banning `Event::from_op` on `"front.review_resolve"` in
+/// `ingest.rs` — each verified against the live source AND against planted bypass snippets.
+#[test]
+fn held_lineage_filter_and_publication_caller_bypass_scan() {
+    let root = workspace_root();
+
+    // 1. `remap::load` must filter lineage through `filter_lineage`.
+    let remap_src = std::fs::read_to_string(root.join("crates/chorus-server/src/remap.rs")).unwrap();
+    assert!(
+        remap_src.contains("filter_lineage"),
+        "remap.rs must filter loaded lineage through held::Ledger::filter_lineage"
+    );
+
+    // 2. `notifier::front_presence` must route through `publication_fold` (the dual publication-safe choke point).
+    let notifier_src = std::fs::read_to_string(root.join("crates/chorus-server/src/notifier.rs")).unwrap();
+    assert!(
+        notifier_src.contains("publication_fold"),
+        "notifier::front_presence must route through held::publication_fold"
+    );
+
+    // 3. Scan every server production file for:
+    //    (a) `FROM front_held` / `identity_ledger_checkpoint` / `identity_ledger_win` reads/writes outside
+    //        allowed owner modules (`held.rs`, `project.rs`, `exports.rs`, `data_locations.rs`);
+    //    (b) follower/space surfaces (`space_fronts.rs`, `feeds.rs`, `access/blob.rs`) bypassing
+    //        `notifier::front_presence` to call `front_history::fold` or `front::fold` directly;
+    //    (c) `ingest.rs` calling `Event::from_op` on `"front.review_resolve"`.
+    fn scan_held_rules(rel: &str, src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let lexed = lex(src);
+        let test_ranges = test_module_ranges(&lexed.code);
+        let in_test = |pos: usize| test_ranges.iter().any(|(a, b)| pos >= *a && pos < *b);
+        let held_table_allowed = matches!(
+            rel,
+            "crates/chorus-server/src/held.rs"
+                | "crates/chorus-server/src/project.rs"
+                | "crates/chorus-server/src/exports.rs"
+                | "crates/chorus-server/src/data_locations.rs"
+        );
+        let pub_surface = matches!(
+            rel,
+            "crates/chorus-server/src/space_fronts.rs"
+                | "crates/chorus-server/src/feeds.rs"
+                | "crates/chorus-server/src/access/blob.rs"
+        );
+        let mut offset = 0usize;
+        for (idx, line) in src.lines().enumerate() {
+            let line_start = offset;
+            offset += line.chars().count() + 1;
+            if in_test(line_start) {
+                continue;
+            }
+            let code = line.split("//").next().unwrap_or_default();
+            if !held_table_allowed
+                && (code.contains("FROM front_held")
+                    || code.contains("INTO front_held")
+                    || code.contains("UPDATE front_held")
+                    || code.contains("identity_ledger_checkpoint")
+                    || code.contains("identity_ledger_win"))
+            {
+                out.push(format!("{rel}:{}: direct held-table access outside held.rs", idx + 1));
+            }
+            if pub_surface && (code.contains("front_history::fold") || code.contains("front::fold(")) {
+                out.push(format!("{rel}:{}: publication surface bypassed notifier::front_presence", idx + 1));
+            }
+            if rel == "crates/chorus-server/src/ingest.rs"
+                && code.contains("Event::from_op")
+                && code.contains("front.review_resolve")
+            {
+                out.push(format!("{rel}:{}: Event::from_op called on front.review_resolve", idx + 1));
+            }
+        }
+        out
+    }
+
+    let mut violations = Vec::new();
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/chorus-server/src"), &mut files);
+    for path in files {
+        let rel = path.strip_prefix(&root).unwrap().display().to_string().replace('\\', "/");
+        let src = std::fs::read_to_string(&path).unwrap();
+        violations.extend(scan_held_rules(&rel, &src));
+    }
+    assert!(violations.is_empty(), "held D-443 choke-point violations:\n{}", violations.join("\n"));
+
+    // Planted bypass verification: prove every rule catches a bypass!
+    assert!(
+        !scan_held_rules(
+            "crates/chorus-server/src/api_fronts.rs",
+            "fn bad(c: &Connection) { c.prepare(\"SELECT * FROM front_held\"); }"
+        )
+        .is_empty(),
+        "planted FROM front_held bypass not caught"
+    );
+    assert!(
+        !scan_held_rules(
+            "crates/chorus-server/src/space_fronts.rs",
+            "fn bad() { let _ = chorus_core::front_history::fold(a, &ops); }"
+        )
+        .is_empty(),
+        "planted publication bypass in space_fronts.rs not caught"
+    );
+    assert!(
+        !scan_held_rules(
+            "crates/chorus-server/src/ingest.rs",
+            "fn bad(o: &Op) { if o.kind == \"front.review_resolve\" { let _ = Event::from_op(a, o); } }"
+        )
+        .is_empty(),
+        "planted Event::from_op on front.review_resolve bypass not caught"
+    );
+    assert!(
+        !scan_held_rules(
+            "crates/chorus-server/src/backup.rs",
+            "fn bad(c: &Connection) { c.execute(\"UPDATE identity_ledger_checkpoint SET quarantined = 0\", []); }"
+        )
+        .is_empty(),
+        "planted evidence validation bypass not caught"
+    );
 }

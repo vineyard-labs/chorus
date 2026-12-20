@@ -415,11 +415,28 @@ pub struct World {
     /// projection rule, plus the registered devices of [`Facts::devices`]; read by the shared
     /// `keys::records` checks and the `seal1` gate.
     pub keys: crate::keys::records::KeyBook,
+    /// Per-account held ledgers when `ident3` held evidence is active (`from_log_with_evidence`).
+    pub held_ledgers: BTreeMap<String, identity::held::Ledger>,
+}
+
+/// Optional held-evidence inputs for [`World::from_log_with_evidence`] (I2a2a, D-544).
+#[derive(Clone, Debug, Default)]
+pub struct HeldInputs {
+    pub ident3_enabled: bool,
+    pub evidence: BTreeMap<String, identity::held::Evidence>,
+    pub unproven: BTreeSet<String>,
+    pub erase_fence_seq: i64,
 }
 
 impl World {
     /// Reconstruct the complete access world strictly from accepted ops (server order) and `facts`.
     pub fn from_log(ops: &[Op], facts: &Facts) -> Self {
+        Self::from_log_with_evidence(ops, facts, &HeldInputs::default())
+    }
+
+    /// Reconstruct the complete access world with held-evidence inputs (`Evidence`, `unproven`,
+    /// `erase_fence_seq`) so differential tests evaluate identical held lineage and masked fronts.
+    pub fn from_log_with_evidence(ops: &[Op], facts: &Facts, held: &HeldInputs) -> Self {
         let mut w = Self { ops: ops.to_vec(), facts: facts.clone(), ..Self::default() };
         // Seed initial account records from facts (before account.set ops merge).
         for (id, acc) in &facts.accounts {
@@ -439,8 +456,45 @@ impl World {
         w.load_social_and_posts(&proj, &valid_ops);
         w.load_prefs_and_reads(&valid_ops, facts);
         w.load_front_ops(&valid_ops);
+        if held.ident3_enabled {
+            w.load_held_ledgers(&ordered, held);
+        }
         w.build_identity_configs(&proj);
         w
+    }
+
+    fn load_held_ledgers(&mut self, ordered: &[&Op], held: &HeldInputs) {
+        let mut by_account: BTreeMap<String, Vec<Op>> = BTreeMap::new();
+        for &o in ordered {
+            if let Some(acct) = o.scope.strip_prefix("account:") {
+                by_account.entry(acct.to_string()).or_default().push(o.clone());
+            }
+        }
+        let mut acct_ids: BTreeSet<String> = self.accounts.keys().cloned().collect();
+        acct_ids.extend(by_account.keys().cloned());
+        acct_ids.extend(held.evidence.keys().cloned());
+        for acct in acct_ids {
+            if acct.is_empty() {
+                continue;
+            }
+            let acct_ops = by_account.get(&acct).map(Vec::as_slice).unwrap_or(&[]);
+            let mut ev = held.evidence.get(&acct).cloned().unwrap_or_default();
+            ev.erase_fence_seq = ev.erase_fence_seq.max(held.erase_fence_seq);
+            let ledger = match identity::held::restore_evidence(&acct, acct_ops, &ev, &held.unproven) {
+                Ok(l) => l,
+                Err(_) => {
+                    let q = identity::held::Evidence {
+                        erase_fence_seq: ev.erase_fence_seq,
+                        quarantined: true,
+                        ..Default::default()
+                    };
+                    identity::held::fold_with_unproven(&acct, acct_ops, &q, &held.unproven)
+                }
+            };
+            if ledger.t_held.is_some() || ledger.quarantined {
+                self.held_ledgers.insert(acct, ledger);
+            }
+        }
     }
 
     pub fn received_at(&self, op: &Op) -> i64 {
@@ -450,6 +504,7 @@ impl World {
     /// Reconstruct recorded front system at committed server time `now` (§3.2, matching
     /// `identity_load::presence`).
     pub fn front_current_at(&self, account: &str, now: i64) -> Current {
+        let ledger = self.held_ledgers.get(account);
         let ops: Vec<&Op> = self
             .front_ops_by_account
             .get(account)
@@ -461,9 +516,16 @@ impl World {
         if has_named {
             let later = ops.iter().any(|o| o.time() > now);
             let chosen: Vec<&Op> = if later { ops.into_iter().filter(|o| o.time() <= now).collect() } else { ops };
-            return Index::from_ops(account, chosen).current;
+            return match ledger {
+                Some(l) => Index::from_ops_masked(account, chosen, &l.mask, l.through).current,
+                None => Index::from_ops(account, chosen).current,
+            };
         }
-        let front_ops: Vec<FrontOp> = model::dedupe(ops).into_iter().filter_map(|o| FrontOp::from_op(o).ok()).collect();
+        let front_ops: Vec<FrontOp> = model::dedupe(ops)
+            .into_iter()
+            .filter(|o| ledger.is_none_or(|l| !l.mask.out.contains(&o.id)))
+            .filter_map(|o| FrontOp::from_op(o).ok())
+            .collect();
         let folded = front::fold(&front_ops);
         let entries: Vec<Presence> = folded
             .intervals
@@ -1462,7 +1524,11 @@ impl World {
                 .into_iter()
                 .filter(|r| self.relationships.get(&r.id).is_some_and(|row| row.account_id == acct))
                 .collect();
-            let lineage = identity::lineage::from_projection(proj, &acct);
+            let raw_lineage = identity::lineage::from_projection(proj, &acct);
+            let lineage = match self.held_ledgers.get(&acct) {
+                Some(l) => l.filter_lineage(raw_lineage),
+                None => raw_lineage,
+            };
             self.identity_configs.insert(
                 acct.clone(),
                 Config {

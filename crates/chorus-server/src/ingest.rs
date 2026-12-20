@@ -541,9 +541,17 @@ fn store_and_project(
     } else {
         None
     };
+    let before_ledger = if !skip_presence_hooks
+        && ((o.kind == "front.review_resolve" && o.v == 2) || (o.kind == "front.change" && o.v == 2))
+        && let Some(account) = o.scope.strip_prefix("account:")
+    {
+        crate::held::load_ledger(conn, account)?
+    } else {
+        None
+    };
     let seq = oplog::insert_with_unproven(conn, o, suspect, preserved, unproven)?;
     o.seq = Some(seq);
-    crate::held::after_op(conn, o, unproven)?;
+    let after_ledger = crate::held::after_op(conn, o, unproven)?;
     project::take_emoji_renames();
     if !preserved {
         crate::identity_release::before_membership_change(conn, o)?;
@@ -557,12 +565,39 @@ fn store_and_project(
     for (id, name) in project::take_emoji_renames() {
         derived.push(emoji_renamed(conn, o, &id, &name, now)?);
     }
-    // follower notifications are queued from live ingest only (never from a rebuild or a restore)
+    let is_held_resolution = o.kind == "front.review_resolve" && o.v == 2;
+    let is_replacement = o.kind == "front.change" && o.v == 2;
+    let held_or_unselected = crate::held::is_op_held_or_unselected(after_ledger.as_ref(), o);
+    // IDENTITY §8.5: released-cause list for `front.review_resolve` v2 and completing v2
+    // replacements (never calling `Event::from_op` on `front.review_resolve`, and never firing
+    // hooks for unselected replacements or ops held at ingest).
     if !skip_presence_hooks
+        && (is_held_resolution || (is_replacement && !held_or_unselected))
+        && let Some(account) = o.scope.strip_prefix("account:")
+        && let Some(before) = &before
+    {
+        let causes = crate::held::released_causes(conn, account, &o.id, before_ledger.as_ref(), after_ledger.as_ref())?;
+        if !causes.is_empty() {
+            crate::notifier::on_released_causes(conn, account, &causes, before, now)?;
+            let extra = causes.iter().any(|c| c.notify == chorus_core::front::Notify::ExtraDelay);
+            crate::space_fronts::on_change(conn, account, extra, now)?;
+            for cause in &causes {
+                if (cause.front_id == account || cause.front_id.is_empty())
+                    && let Some(target_op) = oplog::by_id(conn, &cause.target_op_id)?
+                {
+                    crate::activity::handovers_after_front(conn, account, &target_op, now)?;
+                    crate::activity::on_op(conn, &target_op, now)?;
+                }
+            }
+        }
+    } else if !skip_presence_hooks
+        && !is_replacement
+        && !held_or_unselected
         && o.kind.starts_with("front.")
         && let Some(account) = o.scope.strip_prefix("account:")
         && let Some(before) = &before
     {
+        // follower notifications are queued from live ingest only (never from a rebuild or a restore)
         crate::notifier::on_front_op(conn, account, o, before, now)?;
         // handovers waiting for the next switch that this one delivers ring now (D-132)
         crate::activity::handovers_after_front(conn, account, o, now)?;
@@ -575,7 +610,7 @@ fn store_and_project(
         crate::notifier::on_policy_change(conn, account, now)?;
     }
     // the fronting status shared with spaces (D-133): its own reveals, like the follower view's
-    if !skip_presence_hooks {
+    if !skip_presence_hooks && !is_held_resolution && !is_replacement && !held_or_unselected {
         if o.kind.starts_with("front.")
             && let Some(account) = o.scope.strip_prefix("account:")
         {
@@ -624,7 +659,8 @@ fn store_and_project(
         crate::identity_release::on_op(conn, o, now)?;
     }
     if !preserved {
-        if !(unproven && o.kind.starts_with("front.")) {
+        if !(unproven && o.kind.starts_with("front.")) && !is_held_resolution && !is_replacement && !held_or_unselected
+        {
             crate::activity::on_op(conn, o, now)?;
         }
         derived.extend(crate::polls::after_op(conn, o, now)?);

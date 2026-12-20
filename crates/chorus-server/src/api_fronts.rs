@@ -66,6 +66,7 @@ pub struct ReviewQuery {
 struct Log {
     front: String,
     ops: Vec<Op>,
+    mask: front_history::Mask,
 }
 
 fn load(conn: &Connection, p: &Principal, selection: &Selection) -> Result<Option<Log>, DataError> {
@@ -81,7 +82,8 @@ fn load(conn: &Connection, p: &Principal, selection: &Selection) -> Result<Optio
     if !exists {
         return Err(DataError::Bad("no such front in this account".into()));
     }
-    Ok(Some(Log { front: front.into(), ops: fronts::account_ops(conn, &p.account_id)? }))
+    let mask = crate::held::load_ledger(conn, &p.account_id)?.map(|l| l.mask).unwrap_or_default();
+    Ok(Some(Log { front: front.into(), ops: fronts::account_ops(conn, &p.account_id)?, mask }))
 }
 
 fn layer<'a>(layer_id: Option<&'a str>, level: Option<&'a str>) -> Result<Option<&'a str>, DataError> {
@@ -116,7 +118,7 @@ pub fn switches(conn: &Connection, p: &Principal, q: &SwitchQuery) -> Result<Val
     };
     let history = q.selection.history.unwrap_or(HistoryView::Own);
     let mut items: Vec<Value> = match history {
-        HistoryView::Own => front_history::fold(&p.account_id, &log.ops)
+        HistoryView::Own => front_history::fold_masked(&p.account_id, &log.ops, &log.mask)
             .histories
             .remove(&log.front)
             .unwrap_or_default()
@@ -129,17 +131,27 @@ pub fn switches(conn: &Connection, p: &Principal, q: &SwitchQuery) -> Result<Val
                 row
             })
             .collect(),
-        HistoryView::Effective => front_effective::fold(&p.account_id, &log.front, &log.ops)
-            .changes
-            .into_iter()
-            .map(|row| {
-                let mut row = value(row);
-                row["kind"] = json!("effective");
-                row["resulting_front"] = row["entries"].clone();
-                row["editable"] = json!(false);
-                row
-            })
-            .collect(),
+        HistoryView::Effective => {
+            let masked_ops: Vec<&Op> = log
+                .ops
+                .iter()
+                .filter(|o| {
+                    !log.mask.out.contains(&o.id)
+                        && (o.kind != "front.change" || o.v != 2 || log.mask.selected.contains(&o.id))
+                })
+                .collect();
+            front_effective::fold(&p.account_id, &log.front, masked_ops)
+                .changes
+                .into_iter()
+                .map(|row| {
+                    let mut row = value(row);
+                    row["kind"] = json!("effective");
+                    row["resulting_front"] = row["entries"].clone();
+                    row["editable"] = json!(false);
+                    row
+                })
+                .collect()
+        }
     };
     items.retain(|row| {
         row["occurred_at"].as_i64().is_some_and(|at| at >= q.from.unwrap_or(i64::MIN) && at < q.to.unwrap_or(i64::MAX))
@@ -156,12 +168,23 @@ pub fn switches(conn: &Connection, p: &Principal, q: &SwitchQuery) -> Result<Val
 fn history_intervals(account: &str, log: &Log, view: HistoryView) -> (Vec<front_history::Interval>, i32) {
     match view {
         HistoryView::Own => {
-            let own = front_history::fold(account, &log.ops).histories.remove(&log.front).unwrap_or_default();
+            let own = front_history::fold_masked(account, &log.ops, &log.mask)
+                .histories
+                .remove(&log.front)
+                .unwrap_or_default();
             let tz = own.switches.iter().rev().find(|s| !s.retracted).map_or(0, |s| s.tz_offset_min);
             (own.intervals, tz)
         }
         HistoryView::Effective => {
-            let effective = front_effective::fold(account, &log.front, &log.ops);
+            let masked_ops: Vec<&Op> = log
+                .ops
+                .iter()
+                .filter(|o| {
+                    !log.mask.out.contains(&o.id)
+                        && (o.kind != "front.change" || o.v != 2 || log.mask.selected.contains(&o.id))
+                })
+                .collect();
+            let effective = front_effective::fold(account, &log.front, masked_ops);
             let tz = effective.changes.last().map_or(0, |s| s.tz_offset_min);
             (effective.intervals, tz)
         }
@@ -240,7 +263,7 @@ pub fn reviews(conn: &Connection, p: &Principal, q: &ReviewQuery) -> Result<Valu
     let Some(log) = load(conn, p, &selection)? else {
         return crate::api_reads::legacy_reviews(conn, p, q.open.unwrap_or(0) != 0);
     };
-    let folded = front_history::fold(&p.account_id, &log.ops);
+    let folded = front_history::fold_masked(&p.account_id, &log.ops, &log.mask);
     let by_id: std::collections::HashMap<_, _> = log.ops.iter().map(|o| (o.id.as_str(), o)).collect();
     let resolutions = front::review_resolutions(&p.account_id, &log.ops);
     let mut items = Vec::new();

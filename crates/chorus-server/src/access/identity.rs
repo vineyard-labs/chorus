@@ -52,7 +52,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use chorus_core::front::SubjectType;
-use chorus_core::front_projection::{Current, Index};
+use chorus_core::front_projection::Current;
 use chorus_core::front_system::{Presence, System};
 use chorus_core::hlc::Hlc;
 use chorus_core::identity::access::{self, ChannelKind, Chat, Malformed, SpaceKind};
@@ -2151,7 +2151,7 @@ fn presence_at(
         if next_front != i64::MAX {
             let ops: Vec<chorus_core::op::Op> =
                 crate::fronts::account_ops(conn, account)?.into_iter().filter(|o| o.time() <= at).collect();
-            current = Index::from_ops(account, &ops).current;
+            current = crate::fronts::index_from_ops(conn, account, &ops)?.current;
         }
         return Ok(current);
     }

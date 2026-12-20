@@ -147,12 +147,21 @@ fn json_col<T: for<'de> Deserialize<'de> + Default>(s: Option<String>) -> T {
 /// only); `front` '' is Body. The ceiling then decides which original/custom layers pass
 /// (`notify::view_layers`). Unconfigured accounts keep the legacy Body timeline and have no
 /// additional fronts. A deleted or unknown front reveals nothing.
-pub(crate) fn front_presence(
+pub fn front_presence(
     conn: &Connection,
     account: &str,
     current: Option<&Current>,
     front: &str,
 ) -> anyhow::Result<Vec<Presence>> {
+    // I2a2a (D-443, D-544): when held review is active for this account, route every follower and
+    // space publication surface through the one dual publication-safe fold choke point.
+    if let Some(ledger) = crate::held::load_ledger(conn, account)? {
+        let ops = crate::fronts::account_ops(conn, account)?;
+        let published = chorus_core::identity::held::publication_fold(account, &ops, &ledger);
+        let id = if front.is_empty() { account } else { front };
+        let Some(f) = published.get(id) else { return Ok(Vec::new()) };
+        return crate::fronts::owned_presence(conn, account, &f.notifications);
+    }
     if let Some(current) = current {
         let id = if front.is_empty() { account } else { front };
         let Some(f) = current.resolved.get(id).filter(|f| !f.deleted) else { return Ok(Vec::new()) };
@@ -619,6 +628,7 @@ impl Sharing {
 
 enum Trigger<'a> {
     Front(&'a chorus_core::op::Op, &'a Before),
+    Released(&'a crate::held::ReleasedCause, &'a Before),
     LateParent(&'a str),
     Policy,
     /// `set`: a state was written; otherwise only who may see one changed.
@@ -668,6 +678,32 @@ fn how(
             let placed = is.iter().filter(|e| e.subject_id == *id).cloned().collect();
             let at = Latest { id: None, occurred_at: now, tz_offset_min: 0, notify: Notify::Default };
             return Ok(How::Placed(placed, at));
+        }
+        Trigger::Released(cause, before) => {
+            let was = before.pool(conn, account, front)?;
+            let changed = was != is;
+            let direct = cause.front_id == if front.is_empty() { account } else { front };
+            if !changed && !direct {
+                return Ok(How::Same);
+            }
+            if !changed {
+                return Ok(How::Same);
+            }
+            if edited.is_none() {
+                *edited = Some(cause.occurred_at < now && edited_since(conn, account, cause.occurred_at)?);
+            }
+            let late = *edited == Some(true);
+            let at = Latest {
+                id: None,
+                occurred_at: if late { now } else { cause.occurred_at },
+                tz_offset_min: cause.tz_offset_min,
+                notify: cause.notify,
+            };
+            return Ok(if direct {
+                How::Switch(at)
+            } else {
+                How::Placed(is.iter().filter(|e| !in_place(&was, e)).cloned().collect(), at)
+            });
         }
         Trigger::Front(op, before) => (*op, before.pool(conn, account, front)?),
     };
@@ -857,6 +893,22 @@ pub fn on_front_op(
     queue_front_change(conn, account, Trigger::Front(op, before), now)
 }
 
+/// Queue follower notifications for the explicit IDENTITY §8.5 released-cause list, keyed by
+/// `(item_id, resolution_op_id)` so replay/retries cannot double-deliver and preserving each
+/// target's original `occurred_at`, `tz_offset_min`, and `notify` (`silent`/`extra_delay`).
+pub fn on_released_causes(
+    conn: &Connection,
+    account: &str,
+    causes: &[crate::held::ReleasedCause],
+    before: &Before,
+    now: i64,
+) -> anyhow::Result<()> {
+    for cause in causes {
+        queue_front_change(conn, account, Trigger::Released(cause, before), now)?;
+    }
+    Ok(())
+}
+
 /// `subject` was created after the switch that named it (an offline device): it comes in now.
 pub fn on_late_parent(conn: &Connection, account: &str, subject: &str, now: i64) -> anyhow::Result<()> {
     queue_front_change(conn, account, Trigger::LateParent(subject), now)
@@ -912,6 +964,11 @@ fn queue_front_change(conn: &Connection, account: &str, trigger: Trigger<'_>, no
     let sharing = Sharing::load(conn, account)?;
     let cause = match trigger {
         Trigger::Front(op, _) => Some(cause_of(&op.id)),
+        Trigger::Released(c, _) => Some(cause_of(&format!("released:{}:{}", c.item_id, c.resolution_op_id))),
+        _ => None,
+    };
+    let released_key = match trigger {
+        Trigger::Released(c, _) => Some(format!("released:{}:{}", c.item_id, c.resolution_op_id)),
         _ => None,
     };
     // only these can take a front away from a follower
@@ -928,6 +985,11 @@ fn queue_front_change(conn: &Connection, account: &str, trigger: Trigger<'_>, no
         }
         let viewer = crate::profiles::Viewer::of(conn, &f.follower, account)?;
         for (front_id, front_name) in granted {
+            if let Some(ref key) = released_key
+                && told(conn, &f, &front_id, key, false)?.is_some()
+            {
+                continue;
+            }
             if !presence.contains_key(&front_id) {
                 presence.insert(front_id.clone(), sharing.presence(conn, &front_id)?);
             }

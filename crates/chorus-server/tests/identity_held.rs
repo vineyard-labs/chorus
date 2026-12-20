@@ -885,3 +885,418 @@ fn fresh_client_without_epoch_and_zero_cursor_does_not_reconcile_while_positive_
     let past_cursors = std::collections::BTreeMap::from([(scope, 51)]);
     assert!(chorus_server::app::should_reconcile(Some("2-abcd"), "2-abcd", &scopes, &past_cursors, &max_seqs));
 }
+
+// ─── Step 3 named tests ──────────────────────────────────────────────────────
+
+fn add_follow(conn: &Connection, follow_id: &str, follower: &str, target: &str) {
+    conn.execute(
+        "INSERT INTO follow(id,follower_account_id,target_account_id,status,ceiling,prefs,created_at)
+         VALUES (?1,?2,?3,'active','{\"share_current_front\":true,\"switch_notifications\":true,\"delay\":{\"min_s\":0,\"max_s\":0},\"allow_now\":true,\"levels\":[\"front\",\"cocon\",\"present\"]}','{}',1000)",
+        params![follow_id, follower, target],
+    )
+    .unwrap();
+}
+
+fn setup_shared_space(conn: &Connection, space_id: &str, owner: &str, other: &str) {
+    conn.execute(
+        "INSERT INTO space(id,kind,owner_account_id,name,created_at) VALUES (?1,'shared',?2,'S',1000)",
+        params![space_id, owner],
+    )
+    .unwrap();
+    for a in [owner, other] {
+        conn.execute(
+            "INSERT INTO space_member(space_id,account_id,role,joined_hlc) VALUES (?1,?2,'member','0000000001000-0000-dev')",
+            params![space_id, a],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO space_sharing(space_id,account_id,fronts,fronts_delay_min) VALUES (?1,?2,1,0)",
+        params![space_id, owner],
+    )
+    .unwrap();
+}
+
+fn published_body_ids(conn: &Connection, acct: &str) -> Vec<String> {
+    let cur = chorus_server::fronts::current(conn, acct).unwrap();
+    chorus_server::notifier::front_presence(conn, acct, cur.as_ref(), "")
+        .unwrap()
+        .into_iter()
+        .map(|p| p.subject_id)
+        .collect()
+}
+
+#[test]
+fn publication_safe_fold_excludes_unconfirmed_adds_corrections_sharing_change_and_release() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("pub-safe-adds-corr");
+    let (lock, conn) = env.open_server();
+    let acct = uid(1);
+    let follower = uid(2);
+    let (s1, s2) = make_account(&conn, &acct, "alice");
+    let _ = make_account(&conn, &follower, "bob");
+    add_follow(&conn, &uid(3), &follower, &acct);
+    let (kit, rin, moss) = (uid(10), uid(11), uid(12));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&rin, "Rin"), (&moss, "Moss")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now + 1000, false);
+    push(&conn, &s1, switch_op(&s1, 31, &kit, now + 2000), now + 2000, false);
+    assert_eq!(published_body_ids(&conn, &acct), vec![kit.clone()]);
+
+    // Unproven add of Rin -> own view shows [Kit, Rin], publication view keeps ONLY [Kit]!
+    let add_rin = mk_op(
+        &s2,
+        32,
+        "front.change",
+        1,
+        Some(&acct),
+        0,
+        json!({
+            "action": "add",
+            "effective_at": now + 3000,
+            "entry": {"subject_type": "member", "subject_id": rin, "layer_id": "front"},
+        }),
+    );
+    push(&conn, &s2, add_rin, now + 3000, true);
+    assert_eq!(published_body_ids(&conn, &acct), vec![kit.clone()], "unproven add must not publish Rin");
+
+    // Sharing policy refresh must NOT leak unproven Rin into follower_front_view!
+    chorus_server::notifier::on_policy_change(&conn, &acct, now + 4000).unwrap();
+    chorus_server::notifier::process_due(&conn, now + 100_000).unwrap();
+    let view = chorus_server::notifier::follower_view(&conn, &follower, &acct)
+        .unwrap()
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    assert!(!view.contains(&rin), "policy refresh must not leak unproven Rin: {view}");
+
+    // Unproven amend changing Kit -> Moss: fold (a) has [Kit], fold (b) has [Moss]; intersection empty!
+    let target_id: String = conn
+        .query_row("SELECT id FROM op WHERE kind = 'front.change' ORDER BY seq ASC LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let amend = mk_op(
+        &s2,
+        33,
+        "front.change",
+        1,
+        Some(&acct),
+        0,
+        json!({
+            "action": "amend",
+            "target_op_id": target_id,
+            "entries": [{"subject_type": "member", "subject_id": moss, "layer_id": "front"}],
+        }),
+    );
+    push(&conn, &s2, amend, now + 5000, true);
+    assert!(published_body_ids(&conn, &acct).is_empty(), "unproven amend hides disagreement without revealing Moss");
+    drop((conn, lock));
+}
+
+#[test]
+fn restored_retract_or_end_never_republishes_the_old_front_server() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("pub-retract-end");
+    let (lock, conn) = env.open_server();
+    let acct = uid(1);
+    let (s1, s2) = make_account(&conn, &acct, "alice");
+    let (kit, moss) = (uid(10), uid(11));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&moss, "Moss")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now + 1000, false);
+    push(&conn, &s1, switch_op(&s1, 31, &kit, now + 2000), now + 2000, false);
+    let s2_op = push(&conn, &s1, switch_op(&s1, 32, &moss, now + 3000), now + 3000, false);
+    assert_eq!(published_body_ids(&conn, &acct), vec![moss.clone()]);
+
+    // Unproven retract of s2_op -> fold (a) = [moss], fold (b) = [kit]; published = []!
+    let retract =
+        mk_op(&s2, 33, "front.change", 1, Some(&acct), 0, json!({"action": "retract", "target_op_id": s2_op.id}));
+    push(&conn, &s2, retract, now + 4000, true);
+    assert!(published_body_ids(&conn, &acct).is_empty(), "restored retract must never republish old front Kit");
+    drop((conn, lock));
+}
+
+#[test]
+fn restored_discard_of_a_proven_applied_switch_is_withheld_from_followers_server() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("pub-discard-proven");
+    let (lock, conn) = env.open_server();
+    let acct = uid(1);
+    let (s1, s2) = make_account(&conn, &acct, "alice");
+    let (kit, moss) = (uid(10), uid(11));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&moss, "Moss")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now + 1000, false);
+    push(&conn, &s1, switch_op(&s1, 31, &kit, now + 2000), now + 2000, false);
+    let s2_op = push(&conn, &s1, switch_op(&s1, 32, &moss, now + 3000), now + 3000, false);
+    assert_eq!(published_body_ids(&conn, &acct), vec![moss.clone()]);
+
+    // Post-backup unproven discard naming proven applied s2_op.
+    let disc = resolve_op(&s2, 33, &core_held::item_id(&s2_op.id, &core_held::Part::Whole), "discard");
+    push(&conn, &s2, disc, now + 4000, true);
+    assert!(
+        published_body_ids(&conn, &acct).is_empty(),
+        "unproven discard of proven applied switch must withhold it without republishing Kit"
+    );
+    drop((conn, lock));
+}
+
+#[test]
+fn live_switch_naming_a_restored_member_publishes_it_server() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("pub-live-switch-restored");
+    let (lock, conn) = env.open_server();
+    let acct = uid(1);
+    let (s1, s2) = make_account(&conn, &acct, "alice");
+    let (kit, rin) = (uid(10), uid(11));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&rin, "Rin")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now + 1000, false);
+    push(&conn, &s1, switch_op(&s1, 31, &kit, now + 2000), now + 2000, false);
+    // Unproven switch to Rin: own view shows Rin, publication view is empty!
+    push(&conn, &s2, switch_op(&s2, 32, &rin, now + 3000), now + 3000, true);
+    assert!(published_body_ids(&conn, &acct).is_empty());
+    let own_cur = chorus_server::fronts::current(&conn, &acct).unwrap().unwrap();
+    assert_eq!(own_cur.resolved[&acct].notifications[0].subject_id, rin);
+
+    // Later LIVE switch naming Rin publishes Rin on its own authority!
+    push(&conn, &s1, switch_op(&s1, 33, &rin, now + 4000), now + 4000, false);
+    assert_eq!(published_body_ids(&conn, &acct), vec![rin]);
+    drop((conn, lock));
+}
+
+#[test]
+fn section_8_4_follower_surfaces_table_matrix() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("sec84-matrix");
+    let (lock, conn) = env.open_server();
+    let acct = uid(1);
+    let follower = uid(2);
+    let space_id = uid(3);
+    let (s1, s2) = make_account(&conn, &acct, "alice");
+    let _ = make_account(&conn, &follower, "bob");
+    add_follow(&conn, &uid(4), &follower, &acct);
+    setup_shared_space(&conn, &space_id, &acct, &follower);
+
+    let (kit, kb, kc, rin) = (uid(10), uid(11), uid(12), uid(13));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc"), (&rin, "Rin")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now + 1000, false);
+    // Proven split of Kit -> Kb, Kc
+    push(&conn, &s1, split_op(&s1, 31, &uid(31), &kit, &kb, &kc, 0), now + 2000, false);
+    // Held lineage switch naming Kit (must be hidden from ALL surfaces!)
+    let held_sw = push(&conn, &s1, switch_op(&s1, 32, &kit, now + 3000), now + 3000, false);
+    // Unproven restored switch naming Rin (must be hidden from follower/space surfaces!)
+    let _restored_sw = push(&conn, &s2, switch_op(&s2, 33, &rin, now + 4000), now + 4000, true);
+
+    chorus_server::notifier::on_policy_change(&conn, &acct, now + 5000).unwrap();
+    chorus_server::space_fronts::on_change(&conn, &acct, false, now + 5000).unwrap();
+    chorus_server::notifier::process_due(&conn, now + 200_000).unwrap();
+    chorus_server::space_fronts::process_due(&conn, now + 200_000).unwrap();
+
+    // 1. notifier::front_presence (publication choke point)
+    assert!(published_body_ids(&conn, &acct).is_empty());
+    // 2. follower_front_view via notifier::follower_view
+    let fv = chorus_server::notifier::follower_view(&conn, &follower, &acct)
+        .unwrap()
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    assert!(!fv.contains(&kit) && !fv.contains(&rin), "follower_front_view leaked: {fv}");
+    // 3. shared feeds via notifier::revealed_fronts
+    let rev = chorus_server::notifier::revealed_fronts(&conn, &follower, &acct).unwrap();
+    assert!(rev.is_empty(), "revealed_fronts leaked: {rev:?}");
+    // 4. space_front_view via space_fronts::list
+    let sf = chorus_server::space_fronts::list(&conn, &follower, &space_id).unwrap().to_string();
+    assert!(!sf.contains(&kit) && !sf.contains(&rin), "space_front_view leaked: {sf}");
+    // 5. fronts::purpose_members leaves out held_sw (Kit), keeps own Rin
+    let pm = chorus_server::fronts::purpose_members(&conn, &acct, &space_id, "mentions", now + 5000).unwrap().unwrap();
+    assert!(!pm.contains(&kit), "purpose_members leaked held Kit: {pm:?}");
+    // 6. handover::body_intervals leaves out held_sw (Kit)
+    let hi = chorus_server::handover::body_intervals(&conn, &acct, 0).unwrap();
+    assert!(!hi.iter().any(|i| i.subject_id == kit), "handover::body_intervals leaked held Kit: {hi:?}");
+    // 7. access::identity::present_pool leaves out held_sw (Kit)
+    let pp = chorus_server::access::identity::present_pool(&conn, &acct, &space_id, "mentions", now + 5000).unwrap();
+    if let chorus_server::access::identity::PurposePool::Current(entries) = pp {
+        assert!(!entries.iter().any(|e| e.member == kit), "present_pool leaked held Kit");
+    }
+    let _ = held_sw;
+    drop((conn, lock));
+}
+
+#[test]
+fn unproven_remap_reverse_sql_and_reference_preserve_proven_winner() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("unproven-reverse-sql-ref");
+    let (lock, conn) = env.open_server();
+    let acct = uid(1);
+    let (s1, s2) = make_account(&conn, &acct, "alice");
+    let (kit, kb, kc) = (uid(10), uid(11), uid(12));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now + 1000, false);
+    let rm_id = uid(31);
+    push(&conn, &s1, split_op(&s1, 31, &rm_id, &kit, &kb, &kc, 0), now + 2000, false);
+    // Proven reversal: reversed = true (HLC n=32)
+    let prov_rev = push(
+        &conn,
+        &s1,
+        mk_op(&s1, 32, "remap.reverse", 1, Some(&rm_id), 0, json!({"reversed": true})),
+        now + 3000,
+        false,
+    );
+    // Unproven un-reversal: reversed = false (higher HLC n=33!)
+    let unp_unrev = push(
+        &conn,
+        &s2,
+        mk_op(&s2, 33, "remap.reverse", 1, Some(&rm_id), 0, json!({"reversed": false})),
+        now + 4000,
+        true,
+    );
+
+    // SQL `remap.reversed_op` AND `remap::load` BOTH keep the proven winner (reversed = true)!
+    let sql_rev_op: Option<String> =
+        conn.query_row("SELECT reversed_op FROM remap WHERE id = ?1", [&rm_id], |r| r.get(0)).unwrap();
+    assert_eq!(sql_rev_op.as_deref(), Some(prov_rev.id.as_str()), "SQL remap.reversed_op must keep proven winner");
+    let loaded = chorus_server::remap::load(&conn, &acct).unwrap();
+    assert!(loaded.remaps[0].reversed, "remap::load must keep proven reversed=true");
+
+    // Reference `World::from_log_with_evidence` agrees!
+    let all_ops = chorus_server::oplog::scope_after(&conn, &format!("account:{acct}"), 0, 10_000).unwrap();
+    let mut facts = chorus_core::access::reference::Facts::default();
+    facts.accounts.insert(
+        acct.clone(),
+        chorus_core::access::reference::AccountRecord {
+            id: acct.clone(),
+            kind: "person".into(),
+            exists: true,
+            ..Default::default()
+        },
+    );
+    let held_in = chorus_core::access::reference::HeldInputs {
+        ident3_enabled: true,
+        unproven: [unp_unrev.id.clone()].into_iter().collect(),
+        ..Default::default()
+    };
+    let world = chorus_core::access::reference::World::from_log_with_evidence(&all_ops, &facts, &held_in);
+    assert!(
+        world.identity_configs[&acct].lineage.remaps[0].reversed,
+        "World::from_log_with_evidence must preserve proven reversed=true winner"
+    );
+
+    // Entering `apply` activates unp_unrev -> SQL and remap::load flip to reversed = false!
+    let item = core_held::item_id(&unp_unrev.id, &core_held::Part::Restored);
+    push(&conn, &s1, resolve_op(&s1, 34, &item, "apply"), now + 5000, false);
+    assert!(!chorus_server::remap::load(&conn, &acct).unwrap().remaps[0].reversed);
+    let sql_rev_at_apply: Option<i64> =
+        conn.query_row("SELECT reversed_at FROM remap WHERE id = ?1", [&rm_id], |r| r.get(0)).unwrap();
+    assert!(sql_rev_at_apply.is_none(), "entering apply clears reversed_at");
+
+    // Leaving `apply` (discard) reverts SQL and remap::load back to proven winner (reversed = true)!
+    push(&conn, &s1, resolve_op(&s1, 35, &item, "discard"), now + 6000, false);
+    assert!(chorus_server::remap::load(&conn, &acct).unwrap().remaps[0].reversed);
+    let sql_rev_op_after: Option<String> =
+        conn.query_row("SELECT reversed_op FROM remap WHERE id = ?1", [&rm_id], |r| r.get(0)).unwrap();
+    assert_eq!(sql_rev_op_after.as_deref(), Some(prov_rev.id.as_str()), "leaving apply restores proven winner in SQL");
+    drop((conn, lock));
+}
+
+#[test]
+fn released_cause_timing_noop_space_status_idempotence() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("released-cause-hooks");
+    let (lock, conn) = env.open_server();
+    let acct = uid(1);
+    let follower = uid(2);
+    let space_id = uid(3);
+    let (s1, _s2) = make_account(&conn, &acct, "alice");
+    let _ = make_account(&conn, &follower, "bob");
+    add_follow(&conn, &uid(4), &follower, &acct);
+    setup_shared_space(&conn, &space_id, &acct, &follower);
+    let (kit, kb, kc) = (uid(10), uid(11), uid(12));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now + 1000, false);
+    push(&conn, &s1, split_op(&s1, 31, &uid(31), &kit, &kb, &kc, 0), now + 2000, false);
+
+    // Silent switch naming Kit -> held #lineage at ingest -> fires ZERO follower/space/own notifications!
+    let silent_sw = mk_op(
+        &s1,
+        32,
+        "front.change",
+        1,
+        Some(&acct),
+        0,
+        json!({
+            "action": "switch",
+            "effective_at": now + 3000,
+            "notify": "silent",
+            "entries": [{"subject_type": "member", "subject_id": kit, "layer_id": "front"}],
+        }),
+    );
+    let held_sw = push(&conn, &s1, silent_sw, now + 3000, false);
+    let lineage_item = core_held::item_id(&held_sw.id, &core_held::Part::Lineage);
+    let notif_count =
+        |c: &Connection| -> i64 { c.query_row("SELECT count(*) FROM notification", [], |r| r.get(0)).unwrap() };
+    assert_eq!(notif_count(&conn), 0, "held switch must queue no notifications");
+
+    // Unselected replacement carrying `replaces`: must fire ZERO hooks on its own!
+    let rep = mk_op(
+        &s1,
+        33,
+        "front.change",
+        2,
+        Some(&acct),
+        0,
+        json!({
+            "action": "switch",
+            "history_only": true,
+            "effective_at": now + 3000,
+            "entries": [{"subject_type": "member", "subject_id": kb, "layer_id": "front"}],
+            "replaces": [lineage_item],
+        }),
+    );
+    let rep_op = push(&conn, &s1, rep, now + 4000, false);
+    assert_eq!(notif_count(&conn), 0, "unselected replacement must fire no hooks");
+    let sf_before: Option<String> = conn
+        .query_row(
+            "SELECT pending FROM space_front_view WHERE space_id = ?1 AND account_id = ?2",
+            params![space_id, acct],
+            |r| r.get(0),
+        )
+        .unwrap_or(None);
+    assert!(sf_before.is_none(), "unselected replacement must not queue space_front_view");
+
+    // No-op / hold resolution fires ZERO hooks!
+    push(&conn, &s1, resolve_op(&s1, 34, &lineage_item, "hold"), now + 5000, false);
+    assert_eq!(notif_count(&conn), 0, "hold resolution is a no-op and fires no hooks");
+
+    // Placing via `replaced` releases the silent switch at acceptance_time = now + 60_000:
+    // - space status is scheduled from resolution acceptance (now + 60_000 + settle), NOT target's old time (now + 3000)!
+    // - follower notification retains target's `silent` constraint (no push/ping notification)!
+    let accept_at = now + 60_000;
+    let mut place = resolve_op(&s1, 35, &lineage_item, "replaced");
+    place.payload["by"] = json!([rep_op.id]);
+    let place_op = push(&conn, &s1, place.clone(), accept_at, false);
+
+    let space_due: i64 = conn
+        .query_row(
+            "SELECT due_at FROM space_front_view WHERE space_id = ?1 AND account_id = ?2",
+            params![space_id, acct],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        space_due >= accept_at + chorus_core::notify::DEFAULT_SETTLE_MS,
+        "space status must schedule from resolution acceptance ({accept_at}), got {space_due}"
+    );
+    // Duplicate retry of the resolution is idempotent (no duplicate notifications or space due reset).
+    let (ack_dup, new_dup) = ingest::accept(&conn, &s1, place_op, accept_at + 5000, false).unwrap();
+    assert!(ack_dup.error.is_none() && new_dup.is_none());
+    let space_due_after: i64 = conn
+        .query_row(
+            "SELECT due_at FROM space_front_view WHERE space_id = ?1 AND account_id = ?2",
+            params![space_id, acct],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(space_due_after, space_due, "duplicate resolution retry must be idempotent");
+    drop((conn, lock));
+}

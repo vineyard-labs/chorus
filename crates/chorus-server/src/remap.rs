@@ -28,6 +28,11 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let Some(id) = o.entity() else { return Ok(()) };
     let Some(account) = o.scope.strip_prefix("account:") else { return Ok(()) };
     if o.kind == "remap.reverse" {
+        if let Some(ledger) = crate::held::load_ledger(conn, account)?
+            && ledger.excluded_reversals.contains(&o.id)
+        {
+            return crate::accounts::sync_needs(conn, account, std::iter::once(o));
+        }
         let reversed = o.payload.get("reversed").and_then(Value::as_bool).unwrap_or(false);
         conn.prepare_cached(
             "INSERT INTO remap (id, account_id, reversed_at, reversed_hlc, reversed_op) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -124,9 +129,71 @@ pub fn statements() -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Recompute `remap.reversed_at / reversed_hlc / reversed_op` for `account` from the op log,
+/// skipping every `remap.reverse` op id in `excluded` (I2a2a, D-544). Called on both entering and
+/// leaving `apply` for a held reversal and at the end of rebuild.
+pub fn recompute_reversals(
+    conn: &Connection,
+    account: &str,
+    excluded: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<()> {
+    let scope = format!("account:{account}");
+    let mut st = conn.prepare_cached(
+        "SELECT id, entity_id, payload, hlc, occurred_at, device_at FROM op
+         WHERE scope = ?1 AND status = 'applied' AND kind = 'remap.reverse' AND entity_id IS NOT NULL",
+    )?;
+    let mut by_entity: std::collections::BTreeMap<String, Vec<(chorus_core::hlc::Hlc, String, bool, i64)>> =
+        std::collections::BTreeMap::new();
+    let mut rows = st.query([scope])?;
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        let entity: String = r.get(1)?;
+        let payload_str: String = r.get(2)?;
+        let payload = crate::oplog::parse_payload(&payload_str);
+        if chorus_core::op::is_purged(&payload) || lineage::reverse_problem(&payload).is_some() {
+            continue;
+        }
+        let hlc: chorus_core::hlc::Hlc = r.get::<_, String>(3)?.parse().unwrap_or_default();
+        let occurred: Option<i64> = r.get(4)?;
+        let device_at: i64 = r.get(5)?;
+        let reversed = payload.get("reversed").and_then(Value::as_bool).unwrap_or(false);
+        by_entity.entry(entity).or_default().push((hlc, id, reversed, occurred.unwrap_or(device_at)));
+    }
+    let existing: Vec<String> = conn
+        .prepare_cached("SELECT id FROM remap WHERE account_id = ?1")?
+        .query_map([account], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut entities: std::collections::BTreeSet<String> = existing.into_iter().collect();
+    entities.extend(by_entity.keys().cloned());
+    let mut upd = conn.prepare_cached(
+        "UPDATE remap SET reversed_at = ?2, reversed_hlc = ?3, reversed_op = ?4 WHERE id = ?1 AND account_id = ?5",
+    )?;
+    for entity in entities {
+        let list = by_entity.get(&entity).map(Vec::as_slice).unwrap_or(&[]);
+        let winner =
+            lineage::winning_reversal(list.iter().map(|(hlc, id, rev, _)| (*hlc, id.as_str(), *rev)), excluded);
+        match winner {
+            Some((hlc, op_id, reversed)) => {
+                let time = list.iter().find(|(_, id, _, _)| id == &op_id).map(|(_, _, _, t)| *t).unwrap_or(0);
+                upd.execute(params![entity, reversed.then_some(time), hlc.to_string(), op_id, account])?;
+            }
+            None => {
+                upd.execute(params![
+                    entity,
+                    Option::<i64>::None,
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    account
+                ])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The account's lineage from its remap rows: the server's one SQL read of `remap_entry` and
-/// `remap_member`, handed to `lineage::from_rows` (D-443). A row whose create has not arrived is
-/// left out.
+/// `remap_member`, handed to `lineage::from_rows` and filtered through `held::Ledger::filter_lineage`
+/// (D-443, D-544). A row whose create has not arrived is left out.
 pub fn load(conn: &Connection, account: &str) -> anyhow::Result<Lineage> {
     let remaps: Vec<RemapRow> = conn
         .prepare_cached(REMAPS)?
@@ -172,7 +239,11 @@ pub fn load(conn: &Connection, account: &str) -> anyhow::Result<Lineage> {
             })
         })?
         .collect::<Result<_, _>>()?;
-    Ok(lineage::from_rows(&remaps, &entries, &members))
+    let lineage = lineage::from_rows(&remaps, &entries, &members);
+    match crate::held::load_ledger(conn, account)? {
+        Some(ledger) => Ok(ledger.filter_lineage(lineage)),
+        None => Ok(lineage),
+    }
 }
 
 /// What ingest refuses in a `remap.create` beyond `op::validate_new` (§3.2; D-119), in this order:

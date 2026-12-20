@@ -105,6 +105,17 @@ pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     }
     project_insert(conn, o)?;
     if !rebuilding {
+        if o.kind == "front.review_resolve"
+            && o.v == 2
+            && let Some(account) = account_of(&o.scope)
+            && let Some(ledger) = crate::held::load_ledger(conn, account)?
+        {
+            crate::remap::recompute_reversals(conn, account, &ledger.excluded_reversals)?;
+            account_front(conn, &o.scope)?;
+            if crate::fronts::configured(conn, account)? {
+                crate::fronts::rebuild_account(conn, account)?;
+            }
+        }
         record_roots(conn, o, structure)?;
         // ACCESS-0 (D-448): bump the identity cache's invalidation counters for this op, in its own
         // transaction, right after its rows land. A rebuild replays the counters from the log
@@ -1363,6 +1374,9 @@ fn write_daily(conn: &Connection, account: &str, tz: i32, from_day_start: Option
 fn append_front(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
     const DAY: i64 = 86_400_000;
     let Some(account) = account_of(&o.scope) else { return Ok(false) };
+    if crate::held::has_checkpoint(conn, account)? {
+        return Ok(false);
+    }
     let Ok(fo) = FrontOp::from_op(o) else { return Ok(false) };
     // the last row in fold order: time, then HLC, then id
     let last: Option<(i64, i32, String)> = conn
@@ -1470,9 +1484,10 @@ fn rebuild_daily(conn: &Connection) -> anyhow::Result<()> {
 pub fn account_front(conn: &Connection, scope: &str) -> anyhow::Result<()> {
     let Some(account) = account_of(scope) else { return Ok(()) };
     let upto = REPLAYED_UPTO.with(std::cell::Cell::get);
+    let mask = crate::held::load_ledger(conn, account)?.map(|l| l.mask).unwrap_or_default();
     let ops: Vec<FrontOp> = oplog::for_scope_kinds(conn, scope, "front.")?
         .iter()
-        .filter(|o| o.seq.is_none_or(|seq| seq <= upto))
+        .filter(|o| o.seq.is_none_or(|seq| seq <= upto) && !mask.out.contains(&o.id))
         .filter_map(|o| FrontOp::from_op(o).ok())
         .collect();
     let folded = front::fold(&ops);
@@ -2854,6 +2869,11 @@ fn rebuild_on(
     rebuild_daily(tx)?;
     time("(daily totals)", t.elapsed());
     let t = std::time::Instant::now();
+    for account in crate::held::checkpoint_accounts(tx)? {
+        if let Some(ledger) = crate::held::load_ledger(tx, &account)? {
+            crate::remap::recompute_reversals(tx, &account, &ledger.excluded_reversals)?;
+        }
+    }
     crate::fronts::backfill(tx)?;
     time("(named front current state)", t.elapsed());
     let t = std::time::Instant::now();

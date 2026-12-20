@@ -149,12 +149,28 @@ pub fn account_ops(conn: &Connection, account: &str) -> anyhow::Result<Vec<Op>> 
     oplog::for_scope_kinds(conn, &format!("account:{account}"), "front.")
 }
 
+/// Fold an account's front ops into an [`Index`], applying the held ledger's mask when active
+/// (IDENTITY §8.3, D-544). Uses a constant sentinel ledger watermark (`Some(0)`) so `Index::append`
+/// still fails closed while `front_system_cache.append_guard` stays invariant across unrelated
+/// non-front ops (`remap.*`, `member.*`, etc.) between live ingest and full rebuild.
+pub(crate) fn index_from_ops(conn: &Connection, account: &str, ops: &[Op]) -> anyhow::Result<Index> {
+    match crate::held::load_ledger(conn, account)? {
+        Some(ledger) => Ok(Index::from_ops_masked(account, ops, &ledger.mask, Some(0))),
+        None => Ok(Index::from_ops(account, ops)),
+    }
+}
+
 /// Called only after insertion of a new op identity inside the ingest transaction. Legacy
 /// switches keep their existing path for unconfigured accounts, without scanning their log.
 pub fn after_op(conn: &Connection, op: &Op) -> anyhow::Result<()> {
     let Some(account) = op.scope.strip_prefix("account:") else { return Ok(()) };
     let row = cached(conn, account)?;
+    let has_held = crate::held::has_checkpoint(conn, account)?;
     if !matches!(Event::from_op(account, op), Ok(Some(_))) {
+        if has_held && (row.is_some() || has_named_ops(conn, account)?) {
+            rebuild_account(conn, account)?;
+            return Ok(());
+        }
         // The watermark covers every applied front op, including opaque/malformed history
         // and reviews. Advance it only after establishing that the preceding prefix is
         // complete; otherwise an ignored event could conceal earlier unprojected valid ops.
@@ -174,7 +190,9 @@ pub fn after_op(conn: &Connection, op: &Op) -> anyhow::Result<()> {
     if row.is_none() && !chorus_core::front_history::is_named_kind(&op.kind) {
         return Ok(());
     }
-    if let (Some(row), Some(seq)) = (&row, op.seq)
+    // IDENTITY §8.3: accounts with held ledger active bypass `Index::append` and use masked fold.
+    if !has_held
+        && let (Some(row), Some(seq)) = (&row, op.seq)
         && row.1 == front_seq(conn, account, Some(seq))?
         && let Some(mut index) = decode(account, row)
     {
@@ -227,7 +245,7 @@ pub fn current_readonly(conn: &Connection, account: &str) -> anyhow::Result<Opti
     if !any_named(account, &ops) {
         return Ok(None);
     }
-    Ok(Some(Index::from_ops(account, &ops).current))
+    Ok(Some(index_from_ops(conn, account, &ops)?.current))
 }
 
 /// The cache row's `Current` when it is at the log's front seq and its projection decodes: the hit
@@ -285,7 +303,7 @@ pub fn purpose_members(
         .query_row([format!("account:{account}")], |r| r.get(0))?;
     if latest.is_some_and(|l| l > at) {
         let ops: Vec<Op> = account_ops(conn, account)?.into_iter().filter(|o| o.time() <= at).collect();
-        current = Index::from_ops(account, &ops).current;
+        current = index_from_ops(conn, account, &ops)?.current;
     }
     let front = channel_front(conn, account, channel)?;
     Ok(Some(chorus_core::front_system::purpose_members(&current.resolved, &front, purpose)))
@@ -319,7 +337,7 @@ fn rebuild_account_in(conn: &Connection, account: &str) -> anyhow::Result<Option
         clear_account(conn, account)?;
         return Ok(None);
     }
-    let index = Index::from_ops(account, &ops);
+    let index = index_from_ops(conn, account, &ops)?;
     clear_account(conn, account)?;
     write(conn, account, &index, None)?;
     Ok(Some(index.current))

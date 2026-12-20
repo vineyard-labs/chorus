@@ -1734,3 +1734,167 @@ fn privacy_audit_a48_a54_a56() {
     assert_eq!(directory(), released, "a54: nor does the next tick");
     assert_eq!(targets(), released, "a54: nor does it in the target directory");
 }
+
+/// IDENTITY §8.4, §10.1 a50 (I2a2a, D-544): held ops (lineage-held switches, held remaps,
+/// unselected replacements, unproven restored switches/adds, and no-op/discard/hold resolutions)
+/// never leak to any follower surface (follower view, follower log, shared feeds, inbox).
+#[test]
+fn a50_held_ops_hidden_from_followers_incl_restore_and_resolve() {
+    let _g = chorus_server::held::enable_ident3_for_test();
+    let w = World::new();
+    let scope = format!("account:{}", w.alice);
+    let caps = [chorus_core::sync::CAP_IDENT2, chorus_core::sync::CAP_IDENT3, chorus_core::sync::CAP_IDENT4];
+
+    // Mallory actively follows Alice with immediate sharing enabled.
+    let follow_id = w.id();
+    w.c.execute(
+        "INSERT INTO follow(id,follower_account_id,target_account_id,status,ceiling,prefs,created_at)
+         VALUES (?1,?2,?3,'active','{\"share_current_front\":true,\"switch_notifications\":true,\"delay\":{\"min_s\":0,\"max_s\":0},\"allow_now\":true,\"levels\":[\"front\",\"cocon\",\"present\"]}','{}',1000)",
+        params![follow_id, w.mallory, w.alice],
+    )
+    .unwrap();
+
+    let (kit, kb, kc, rin) = (w.id(), w.id(), w.id(), w.id());
+    for (id, name) in [(&kit, "KitA50"), (&kb, "KbA50"), (&kc, "KcA50"), (&rin, "RinA50")] {
+        assert_eq!(w.push_as(&w.alice, &scope, "member.create", id, json!({"name": name}), 1, &caps), None);
+    }
+    // Activate holds_on and split Kit -> Kb, Kc.
+    assert_eq!(
+        w.push_as(
+            &w.alice,
+            &scope,
+            "pref.set",
+            &w.id(),
+            json!({"device": "", "key": chorus_core::identity::held::HOLDS_ON, "value": true}),
+            1,
+            &caps,
+        ),
+        None
+    );
+    let rm_id = w.id();
+    assert_eq!(
+        w.push_as(
+            &w.alice,
+            &scope,
+            "remap.create",
+            &rm_id,
+            json!({
+                "effective_at": 1000,
+                "scope": "partial",
+                "entries": [{"id": "e1", "from": [kit], "to": [kb, kc], "mode": "recreated", "past": "heirs"}]
+            }),
+            1,
+            &caps,
+        ),
+        None
+    );
+
+    // 1. Live lineage-held switch naming Kit -> must NEVER reach Mallory!
+    let held_sw_id = w.id();
+    assert_eq!(
+        w.push_as(
+            &w.alice,
+            &scope,
+            "front.change",
+            &w.alice,
+            json!({
+                "action": "switch",
+                "effective_at": 2000,
+                "entries": [{"subject_type": "member", "subject_id": kit, "layer_id": "front"}]
+            }),
+            1,
+            &caps,
+        ),
+        None
+    );
+    let _ = held_sw_id;
+    let sw_op_id: String =
+        w.c.query_row(
+            "SELECT id FROM op WHERE scope=?1 AND kind='front.change' ORDER BY seq DESC LIMIT 1",
+            [&scope],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // 2. Unselected replacement naming Kb -> must NEVER reach Mallory!
+    let lineage_item = chorus_core::identity::held::item_id(&sw_op_id, &chorus_core::identity::held::Part::Lineage);
+    assert_eq!(
+        w.push_as(
+            &w.alice,
+            &scope,
+            "front.change",
+            &w.alice,
+            json!({
+                "action": "switch",
+                "history_only": true,
+                "effective_at": 2000,
+                "entries": [{"subject_type": "member", "subject_id": kb, "layer_id": "front"}],
+                "replaces": [lineage_item],
+            }),
+            2,
+            &caps,
+        ),
+        None
+    );
+
+    // 3. Unproven restored switch naming Rin -> must NEVER reach Mallory!
+    let mut restored_op: chorus_core::op::Op = serde_json::from_value(json!({
+        "id": w.id(),
+        "kind": "front.change",
+        "v": 1,
+        "scope": scope,
+        "entity_id": w.alice,
+        "hlc": chorus_core::hlc::Hlc::new(50_000, 0, 1),
+        "device_at": 50_000,
+        "seen_seq": 0,
+        "device_id": "dev-restore",
+        "account_id": w.alice,
+        "occurred_at": 50_000,
+        "payload": {
+            "action": "switch",
+            "effective_at": 50_000,
+            "entries": [{"subject_type": "member", "subject_id": rin, "layer_id": "front"}]
+        }
+    }))
+    .unwrap();
+    let sess = chorus_server::ingest::Session {
+        account_id: w.alice.clone(),
+        device_id: "dev-restore".into(),
+        sample: chorus_core::time::ClockSample { server_time: 60_000, mono: None, boot_id: None, offset_ms: 0 },
+        caps: caps.iter().map(|s| s.to_string()).collect(),
+    };
+    let (ack, _) = chorus_server::ingest::accept(&w.c, &sess, restored_op.clone(), 60_000, true).unwrap();
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    let _ = &mut restored_op;
+
+    // 4. Hold/discard resolution on the held item -> must NEVER leak to Mallory!
+    assert_eq!(
+        w.push_as(
+            &w.alice,
+            &scope,
+            "front.review_resolve",
+            &w.id(),
+            json!({"review_id": lineage_item, "resolution": "discard"}),
+            2,
+            &caps,
+        ),
+        None
+    );
+
+    chorus_server::notifier::on_policy_change(&w.c, &w.alice, 100_000).unwrap();
+    chorus_server::notifier::process_due(&w.c, 500_000).unwrap();
+
+    let fv = chorus_server::notifier::follower_view(&w.c, &w.mallory, &w.alice)
+        .unwrap()
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let rev = chorus_server::notifier::revealed_fronts(&w.c, &w.mallory, &w.alice).unwrap();
+    let inbox_count: i64 =
+        w.c.query_row("SELECT count(*) FROM notification WHERE recipient_account_id = ?1", [&w.mallory], |r| r.get(0))
+            .unwrap();
+    for secret in ["KitA50", "KbA50", "RinA50", &kit, &kb, &rin] {
+        assert!(!fv.contains(secret), "a50 follower_view leaked {secret}: {fv}");
+    }
+    assert!(rev.is_empty(), "a50 revealed_fronts leaked: {rev:?}");
+    assert_eq!(inbox_count, 0, "a50 inbox leaked switch notifications");
+}

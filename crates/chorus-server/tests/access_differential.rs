@@ -6147,3 +6147,135 @@ fn access_differential_condition_ids_and_time_rules() {
         assert_eq!(expected.tz, "Etc/UTC");
     });
 }
+
+/// I2a2a (D-544): differential test using `World::from_log_with_evidence` — server and reference
+/// agree on held remaps (not granting access while held), applied resolutions (granting heir
+/// access once applied), and cross-account isolation.
+#[test]
+fn access_differential_held_evidence_matches_reference() {
+    let _g = chorus_server::held::enable_ident3_for_test();
+    let init = InitConfig {
+        seed: 0x0012_a2a0,
+        d_is_admin: false,
+        has_guest_c: false,
+        follow_b_to_a: false,
+        open_restore_early: false,
+        build_deep_thread: false,
+        identity_level: true,
+    };
+    let mut h = WorldHarness::new(&init);
+    let a = h.accounts[0].id.clone();
+    let b = h.accounts[1].id.clone();
+    let scope_a = format!("account:{a}");
+    let kit = h.accounts[0].members[0].clone();
+    let heir = h.accounts[0].members[1].clone();
+
+    let mut on = h.next_op(
+        0,
+        0,
+        "pref.set",
+        &scope_a,
+        None,
+        json!({"device": "", "key": chorus_core::identity::held::HOLDS_ON, "value": true}),
+    );
+    on.v = 1;
+    let mut s0 = h.session(&a, &h.accounts[0].devices[0].0, h.now);
+    for c in [chorus_core::sync::CAP_IDENT2, chorus_core::sync::CAP_IDENT3, chorus_core::sync::CAP_IDENT4] {
+        if !s0.caps.iter().any(|x| x == c) {
+            s0.caps.push(c.to_string());
+        }
+    }
+    let (ack, acc) = db_op(&h.env, |conn| ingest::accept(conn, &s0, on, h.now, false).unwrap());
+    assert!(ack.error.is_none(), "{ack:?}");
+    h.record_accepted(&acc.unwrap());
+
+    let sw = h.next_op(
+        0,
+        0,
+        "front.switch",
+        &scope_a,
+        Some(&a),
+        json!({"entries": [{"subject_type": "member", "subject_id": kit, "level": "front"}]}),
+    );
+    let (ack, acc) = db_op(&h.env, |conn| ingest::accept(conn, &s0, sw, h.now, false).unwrap());
+    assert!(ack.error.is_none(), "{ack:?}");
+    h.record_accepted(&acc.unwrap());
+
+    // Device 1 pushes a late offline remap Kit -> heir (seen_seq = 0 -> held `late`!).
+    let rm_id = h.next_id(91);
+    let mut rm = h.next_op(
+        0,
+        1,
+        "remap.create",
+        &scope_a,
+        Some(&rm_id),
+        json!({
+            "effective_at": h.now - 10_000,
+            "scope": "partial",
+            "entries": [{"id": "e1", "from": [kit], "to": [heir], "mode": "replaced", "past": "heirs"}]
+        }),
+    );
+    rm.seen_seq = 0;
+    let mut s1 = h.session(&a, &h.accounts[0].devices[1].0, h.now);
+    for c in [chorus_core::sync::CAP_IDENT2, chorus_core::sync::CAP_IDENT3, chorus_core::sync::CAP_IDENT4] {
+        if !s1.caps.iter().any(|x| x == c) {
+            s1.caps.push(c.to_string());
+        }
+    }
+    let (ack, acc) = db_op(&h.env, |conn| ingest::accept(conn, &s1, rm, h.now, false).unwrap());
+    assert!(ack.error.is_none(), "{ack:?}");
+    let rm_acc = acc.unwrap();
+    h.record_accepted(&rm_acc);
+
+    let check_agree = |h: &WorldHarness, label: &str, expect_mapped: bool| {
+        let srv_lineage = db_op(&h.env, |conn| chorus_server::remap::load(conn, &a).unwrap());
+        let held_in = chorus_core::access::reference::HeldInputs { ident3_enabled: true, ..Default::default() };
+        let world =
+            chorus_core::access::reference::World::from_log_with_evidence(&h.reflog.ops, &h.reflog.facts(), &held_in);
+        let ref_lineage = &world.identity_configs[&a].lineage;
+        let srv_heirs = chorus_core::identity::lineage::resolve(
+            &srv_lineage,
+            &kit,
+            h.now,
+            h.now,
+            chorus_core::identity::lineage::Reading::Current,
+        )
+        .ids;
+        let ref_heirs = chorus_core::identity::lineage::resolve(
+            ref_lineage,
+            &kit,
+            h.now,
+            h.now,
+            chorus_core::identity::lineage::Reading::Current,
+        )
+        .ids;
+        assert_eq!(srv_heirs, ref_heirs, "{label}: server vs reference lineage mismatch");
+        if expect_mapped {
+            assert_eq!(srv_heirs, vec![heir.clone()], "{label}: heir should resolve once applied");
+        } else {
+            assert_eq!(srv_heirs, vec![kit.clone()], "{label}: held remap must not map Kit -> heir");
+        }
+        let srv_b = db_op(&h.env, |conn| chorus_server::remap::load(conn, &b).unwrap());
+        let ref_b = &world.identity_configs[&b].lineage;
+        assert_eq!(srv_b.remaps.len(), ref_b.remaps.len(), "{label}: unrelated account B unaffected");
+    };
+
+    check_agree(&h, "while held", false);
+
+    let mut apply = h.next_op(
+        0,
+        0,
+        "front.review_resolve",
+        &scope_a,
+        None,
+        json!({
+            "review_id": chorus_core::identity::held::item_id(&rm_acc.op.id, &chorus_core::identity::held::Part::Whole),
+            "resolution": "apply"
+        }),
+    );
+    apply.v = 2;
+    let (ack, acc) = db_op(&h.env, |conn| ingest::accept(conn, &s0, apply, h.now, false).unwrap());
+    assert!(ack.error.is_none(), "{ack:?}");
+    h.record_accepted(&acc.unwrap());
+    check_agree(&h, "after apply", true);
+}

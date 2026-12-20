@@ -103,35 +103,70 @@ pub fn insert_with_unproven(
     restored: bool,
     unproven: bool,
 ) -> anyhow::Result<i64> {
-    conn.prepare_cached(
-        "INSERT INTO op (id, scope, kind, entity_id, payload, v, hlc, account_id, device_id, member_id,
-            occurred_at, device_at, tz_offset_min, mono, boot_id, time_source, time_suspect, seen_seq,
-            received_at, restored, unproven)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
-    )?
-    .execute(params![
-        o.id,
-        o.scope,
-        o.kind,
-        o.entity_id,
-        serde_json::to_string(&o.payload)?,
-        o.v,
-        o.hlc.to_string(),
-        o.account_id,
-        o.device_id,
-        o.member_id,
-        o.occurred_at,
-        o.device_at,
-        o.tz_offset_min,
-        o.mono,
-        o.boot_id,
-        if o.time_source == TimeSource::User { "user" } else { "auto" },
-        time_suspect,
-        o.seen_seq,
-        o.received_at,
-        restored,
-        unproven,
-    ])?;
+    let payload = serde_json::to_string(&o.payload)?;
+    let hlc = o.hlc.to_string();
+    let ts = if o.time_source == TimeSource::User { "user" } else { "auto" };
+    if unproven {
+        conn.prepare_cached(
+            "INSERT INTO op (id, scope, kind, entity_id, payload, v, hlc, account_id, device_id, member_id,
+                occurred_at, device_at, tz_offset_min, mono, boot_id, time_source, time_suspect, seen_seq,
+                received_at, restored, unproven)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, 1)",
+        )?
+        .execute(params![
+            o.id,
+            o.scope,
+            o.kind,
+            o.entity_id,
+            payload,
+            o.v,
+            hlc,
+            o.account_id,
+            o.device_id,
+            o.member_id,
+            o.occurred_at,
+            o.device_at,
+            o.tz_offset_min,
+            o.mono,
+            o.boot_id,
+            ts,
+            time_suspect,
+            o.seen_seq,
+            o.received_at,
+            restored,
+        ])?;
+    } else {
+        // `op.unproven` defaults to 0 on 0049+; omitting it when false also keeps pre-0049
+        // schema migration upgrade tests inserting into `op` working unchanged.
+        conn.prepare_cached(
+            "INSERT INTO op (id, scope, kind, entity_id, payload, v, hlc, account_id, device_id, member_id,
+                occurred_at, device_at, tz_offset_min, mono, boot_id, time_source, time_suspect, seen_seq,
+                received_at, restored)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+        )?
+        .execute(params![
+            o.id,
+            o.scope,
+            o.kind,
+            o.entity_id,
+            payload,
+            o.v,
+            hlc,
+            o.account_id,
+            o.device_id,
+            o.member_id,
+            o.occurred_at,
+            o.device_at,
+            o.tz_offset_min,
+            o.mono,
+            o.boot_id,
+            ts,
+            time_suspect,
+            o.seen_seq,
+            o.received_at,
+            restored,
+        ])?;
+    }
     let seq = conn.last_insert_rowid();
     // A `status` of 'applied' is the column's default; the maintained count moves with the row, in
     // the same transaction.

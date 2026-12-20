@@ -67,6 +67,123 @@ pub fn advance_erase_fence(conn: &Connection, max_seq: i64) -> anyhow::Result<i6
     Ok(next)
 }
 
+/// Whether `account` currently has a row in `identity_ledger_checkpoint`.
+pub fn has_checkpoint(conn: &Connection, account: &str) -> anyhow::Result<bool> {
+    if !is_enabled() {
+        return Ok(false);
+    }
+    Ok(conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM identity_ledger_checkpoint WHERE account_id = ?1)")?
+        .query_row([account], |r| r.get(0))?)
+}
+
+/// Every account with a row in `identity_ledger_checkpoint`.
+pub fn checkpoint_accounts(conn: &Connection) -> anyhow::Result<Vec<String>> {
+    if !is_enabled() {
+        return Ok(Vec::new());
+    }
+    let mut st = conn.prepare("SELECT account_id FROM identity_ledger_checkpoint ORDER BY account_id")?;
+    let rows = st.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// One newly released front transition (IDENTITY §8.5 released-cause list), keyed by
+/// `(item_id, resolution_op_id)` and carrying the target op's original time and `notify` policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleasedCause {
+    pub item_id: String,
+    pub resolution_op_id: String,
+    pub target_op_id: String,
+    pub front_id: String,
+    pub occurred_at: i64,
+    pub tz_offset_min: i32,
+    pub notify: chorus_core::front::Notify,
+}
+
+fn outcome_folds(ledger: &Ledger, op_id: &str) -> bool {
+    match ledger.outcomes.get(op_id) {
+        None => true,
+        Some(core_held::Outcome::Applied) => true,
+        Some(core_held::Outcome::Replaced { by }) => by.iter().all(|id| ledger.mask.selected.contains(id)),
+        _ => false,
+    }
+}
+
+/// Whether `o` is held out of the fold or is an unselected replacement (`replaces` non-empty, not
+/// in `mask.selected`): such ops fire no follower, space, own-switch, or handover hooks (§8.5).
+pub fn is_op_held_or_unselected(ledger: Option<&Ledger>, o: &Op) -> bool {
+    if o.kind == "front.change" && o.v == 2 {
+        return !ledger.is_some_and(|l| l.mask.selected.contains(&o.id));
+    }
+    ledger.is_some_and(|l| l.mask.out.contains(&o.id))
+}
+
+/// Compute the explicit released-cause list (IDENTITY §8.5) for a live `front.review_resolve` v2
+/// or completing replacement op `trigger_op_id`, comparing `before` vs `after` ledgers.
+pub fn released_causes(
+    conn: &Connection,
+    account: &str,
+    trigger_op_id: &str,
+    before: Option<&Ledger>,
+    after: Option<&Ledger>,
+) -> anyhow::Result<Vec<ReleasedCause>> {
+    let Some(after) = after else { return Ok(Vec::new()) };
+    if after.quarantined {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (op_id, outcome) in &after.outcomes {
+        if !outcome_folds(after, op_id) {
+            continue;
+        }
+        if let Some(prev) = before
+            && outcome_folds(prev, op_id)
+        {
+            continue;
+        }
+        let Some(target_op) = crate::oplog::by_id(conn, op_id)? else { continue };
+        if !target_op.kind.starts_with("front.") || target_op.kind == "front.review_resolve" {
+            continue;
+        }
+        let Ok(Some(ev)) = chorus_core::front_history::Event::from_op(account, &target_op) else { continue };
+        let notify = match &ev.action {
+            chorus_core::front_history::Action::Change(
+                chorus_core::front_history::Change::Switch { notify, .. }
+                | chorus_core::front_history::Change::Add { notify, .. }
+                | chorus_core::front_history::Change::Remove { notify, .. },
+            ) => *notify,
+            _ => chorus_core::front::Notify::Default,
+        };
+        // Identify the item and resolution op responsible for this transition.
+        let (item_id, resolution_op_id) = after
+            .items
+            .iter()
+            .find(|i| i.op_id == *op_id && i.resolution_op.as_deref() == Some(trigger_op_id))
+            .or_else(|| {
+                after.items.iter().find(|i| {
+                    i.op_id == *op_id
+                        && matches!(
+                            (outcome, i.resolution),
+                            (core_held::Outcome::Applied, Some(Resolution::Apply))
+                                | (core_held::Outcome::Replaced { .. }, Some(Resolution::Replaced))
+                        )
+                })
+            })
+            .map(|i| (i.item_id.clone(), i.resolution_op.clone().unwrap_or_else(|| trigger_op_id.to_string())))
+            .unwrap_or_else(|| (op_id.clone(), trigger_op_id.to_string()));
+        out.push(ReleasedCause {
+            item_id,
+            resolution_op_id,
+            target_op_id: op_id.clone(),
+            front_id: ev.front_id,
+            occurred_at: ev.occurred_at,
+            tz_offset_min: ev.tz_offset_min,
+            notify,
+        });
+    }
+    Ok(out)
+}
+
 /// Whether an op kind/payload can affect an account's held ledger.
 pub fn is_held_relevant_op(o: &Op) -> bool {
     if !o.scope.starts_with("account:") {
@@ -553,10 +670,18 @@ fn validate_bindings(
     }))
 }
 
+fn refresh_quarantined_projections(conn: &Connection, account: &str) {
+    if let Ok(Some(ledger)) = load_ledger(conn, account) {
+        let _ = crate::remap::recompute_reversals(conn, account, &ledger.excluded_reversals);
+    }
+    let _ = crate::project::account_front(conn, &format!("account:{account}"));
+    let _ = crate::fronts::rebuild_account(conn, account);
+}
+
 fn mark_quarantined_existing(conn: &Connection, account: &str, reason: &str) -> anyhow::Result<()> {
     tracing::error!(account, reason, "held-evidence integrity check failed; quarantining account (sticky)");
     conn.execute("UPDATE identity_ledger_checkpoint SET quarantined = 1 WHERE account_id = ?1", [account])?;
-    let _ = conn.execute("DELETE FROM front_system_cache WHERE account_id = ?1", [account]);
+    refresh_quarantined_projections(conn, account);
     Ok(())
 }
 
@@ -573,7 +698,7 @@ fn insert_quarantined_shell(conn: &Connection, account: &str, reason: &str) -> a
          ON CONFLICT(account_id) DO UPDATE SET quarantined = 1",
         params![account, HELD_RULES_VERSION],
     )?;
-    let _ = conn.execute("DELETE FROM front_system_cache WHERE account_id = ?1", [account]);
+    refresh_quarantined_projections(conn, account);
     Ok(())
 }
 
