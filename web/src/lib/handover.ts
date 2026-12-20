@@ -2,7 +2,8 @@
 // Delivery, who took it and the checklist ticks are core's `handoverView`; this builds its input from the
 // projection and turns its answer into what the chat and Home draw. Pure: the front's history comes in.
 import { core } from './core';
-import { messages, type MessageRow } from './data';
+import { messages, type ChannelRow, type MessageRow } from './data';
+import { canSpeakInChat, chatShown, type OpCreate } from './chat-visible';
 import { authorText, type Lineage } from './lineage';
 import { sync, type Projection } from './sync/client';
 
@@ -71,6 +72,29 @@ export function homeCard(view: HandoverView | null, list: MessageRow[], nameOf: 
   if (!view || !m) return null;
   const who = lineage?.byline(m) ? authorText(lineage, m, nameOf) : m.authors.map(nameOf).filter(Boolean).join(' & ');
   return { id: m.id, channelId: m.channel_id, title: who ? `Handover from ${who}` : 'Handover', line: firstLine(m), more: view.unread.length - 1 };
+}
+
+/** Whether Home may show the handover card for `channel` right now (same visibility rule as chat lists). */
+export function homeHandoverVisible(p: Projection, accountId: string, channel: ChannelRow | undefined, viewingAs: string | null = null): boolean {
+  return !!channel && chatShown(p, accountId, viewingAs)(channel);
+}
+
+/** The action-time gate for `handover.ack` from Home: checks visibility and speaker permission
+ *  through `chatShown` and `canSpeakInChat` before writing. */
+export function queueHandoverAckNow(
+  create: OpCreate,
+  p: Projection,
+  accountId: string,
+  channel: ChannelRow | undefined,
+  messageId: string,
+  memberId: string | undefined,
+  opts: { viewingAs?: string | null; now?: number } = {},
+): boolean {
+  if (!channel || !messageId || !memberId) return false;
+  if (!chatShown(p, accountId, opts.viewingAs ?? null)(channel)) return false;
+  if (!canSpeakInChat(p, accountId, channel.id, memberId, opts)) return false;
+  create('handover.ack', `space:${channel.space_id}`, messageId, ackPayload(messageId, memberId));
+  return true;
 }
 
 /** The ops a send, an ack and a tick write. */

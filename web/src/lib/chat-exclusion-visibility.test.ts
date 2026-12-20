@@ -539,4 +539,16 @@ describe('D-443 device adapter and action choke points', () => {
     expect("sync.create('message.delete', scope, m.id, {})").not.toMatch(rawWrite);
     expect(src).toContain('canSpeakInChat(projection, sync.accountId, current.id, m.id');
   });
+
+  it('routes Home handover card visibility and ack through the shared guards', () => {
+    const src = readFileSync(new URL('./ui/HomeDashboard.svelte', import.meta.url), 'utf8');
+    expect(src).toContain('homeHandoverVisible(projection, accountId, hoChannel)');
+    expect(src).toContain('queueHandoverAckNow(');
+    const rawAck = /\bsync\s*\.\s*create\s*\([^,;]*?['"\x60]handover\.ack['"\x60]/;
+    expect(src).not.toMatch(rawAck);
+    for (const planted of [
+      "sync.create('handover.ack', `space:${hoChannel.space_id}`, id, ackPayload(id, reader))",
+      'sync . create (\n  "handover.ack", scope, id, payload)',
+    ]) expect(planted).toMatch(rawAck);
+  });
 });

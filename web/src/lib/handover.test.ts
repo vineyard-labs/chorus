@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadCore } from './core';
-import { ackLines, ackPayload, firstLine, handoverMessages, handoverView, homeCard, sendDef, tickPayload, waiting, type FrontInterval } from './handover';
-import { messages } from './data';
+import { ackLines, ackPayload, firstLine, handoverMessages, handoverView, homeCard, homeHandoverVisible, queueHandoverAckNow, sendDef, tickPayload, waiting, type FrontInterval } from './handover';
+import { channels, messages } from './data';
+import { chatShown } from './chat-visible';
 import { build, ID, ME, send, systemSpecs, T0, u } from './testing/d132-ops';
 
 beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
@@ -88,5 +89,37 @@ describe('handover from ops through the real projection and core', () => {
     expect(sendDef(false, [])).toEqual({ deliver: 'now' });
     expect(sendDef(true, [' Keys ', '', 'Lunch'])).toEqual({ deliver: 'next_switch', checklist: [{ id: 'c1', text: 'Keys' }, { id: 'c2', text: 'Lunch' }] });
     expect(sendDef(false, Array.from({ length: 40 }, (_, i) => `i${i}`)).checklist).toHaveLength(30);
+  });
+
+  it('hides the Home handover card and refuses ack when an excluded member fronts', () => {
+    const kai = ID.nai;
+    const baseSpecs = [
+      ...systemSpecs(),
+      { kind: 'member.create', scope: `account:${ME}`, entity: kai, payload: { name: 'Kai', color: '#7FA8F0' } },
+      send(ID.handover, H2, 'Feed the cat', [ID.amy], { handover: { deliver: 'now' } }, T0 + 1000),
+      { kind: 'front.switch', scope: `account:${ME}`, entity: u(0x602), at: T0 + 2000, payload: {
+        entries: [{ subject_type: 'member', subject_id: kai, level: 'front', is_primary: true }],
+      } },
+    ];
+    const excluded = build([...baseSpecs, {
+      kind: 'pref.set', scope: `account:${ME}`, entity: null, at: T0 + 3000,
+      payload: { device: '', key: `chat_exclude:${ID.handover}`, value: [kai] },
+    }]);
+    const hoChannel = channels(excluded).find((c) => c.id === ID.handover)!;
+    // Excluded Kai fronting hides Handover from the chat lists, the Home card, and refuses ack.
+    expect(chatShown(excluded, ME)(hoChannel)).toBe(false);
+    expect(homeHandoverVisible(excluded, ME, hoChannel)).toBe(false);
+    const create = vi.fn();
+    expect(queueHandoverAckNow(create, excluded, ME, hoChannel, H2, kai)).toBe(false);
+    expect(queueHandoverAckNow(create, excluded, ME, hoChannel, H2, ID.amy)).toBe(false);
+    expect(create).not.toHaveBeenCalled();
+
+    // Without the exclusion, the Home card shows and ack writes handover.ack.
+    const shown = build(baseSpecs);
+    const shownChannel = channels(shown).find((c) => c.id === ID.handover)!;
+    expect(chatShown(shown, ME)(shownChannel)).toBe(true);
+    expect(homeHandoverVisible(shown, ME, shownChannel)).toBe(true);
+    expect(queueHandoverAckNow(create, shown, ME, shownChannel, H2, kai)).toBe(true);
+    expect(create).toHaveBeenCalledWith('handover.ack', home, H2, ackPayload(H2, kai));
   });
 });
