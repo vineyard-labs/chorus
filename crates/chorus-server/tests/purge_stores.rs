@@ -105,6 +105,8 @@ impl Kind {
             "identity_release_viewer",
             "identity_release_space",
             "identity_companion_stage",
+            "front_held",
+            "identity_ledger_win",
         ];
         match self {
             Kind::Post => fronts.contains(&table),
@@ -435,6 +437,19 @@ fn world() -> World {
     identity_release::stage(&w.c, A, Audience::Viewer(B), candidate.clone()).unwrap();
     identity_release::stage(&w.c, A, Audience::Space(SHARED), candidate).unwrap();
     identity_release::stage_manifest(&w.c, A, "header", &[&w.member_op, "zqxomember"]).unwrap();
+    exec(
+        &w.c,
+        "INSERT INTO identity_ledger_checkpoint(account_id,t_held_op,t_held,t_held_unproven,through_seq,rules,integrity_hash,quarantined)
+         VALUES (?1,NULL,NULL,0,1,1,'seed',0)",
+        params![A],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO front_held(account_id,item_id,op_id,kind,front_id,reason,detail,decided_by,at_ingest,applied,resolution,resolution_op,by,resolved_hlc)
+         VALUES (?1,?2,?3,'front.change',NULL,'late','[]',?3,1,0,NULL,NULL,'[]',NULL)",
+        params![A, format!("held:{}", w.member_op), w.member_op],
+    );
+    exec(&w.c, "INSERT INTO identity_ledger_win(account_id,op_id) VALUES (?1,?2)", params![A, w.member_op]);
     exec(
         &w.c,
         "INSERT INTO follower_front_view(follower_account_id,target_account_id,front_id,front_name,entries,displayed_since,revealed_at)

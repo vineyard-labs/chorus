@@ -1101,6 +1101,14 @@ fn compare_rebuild(verify: &Path, database: &Path) -> anyhow::Result<()> {
             "rebuild copy introduced identity release journal damage"
         );
     }
+    // I2a2a (D-544): verify held-evidence integrity, missing checkpoints, and full replay on
+    // unmarked accounts; already-quarantined accounts stay quarantined with a health warning.
+    {
+        let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if let Err(why) = crate::held::verify_for_backup(&source, &rebuilt) {
+            return Err(ProjectionMismatch(why).into());
+        }
+    }
     // read-only but not immutable, so the staged copy's WAL stays visible
     let source_uri = sqlite_uri(database, "mode=ro").context("the staged database has no SQLite name")?;
     rebuilt.execute("ATTACH DATABASE ?1 AS source", [source_uri])?;

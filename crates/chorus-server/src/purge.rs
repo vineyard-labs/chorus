@@ -323,6 +323,9 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
             }
         }
         data_locations::select(&tx, &ids, account)?;
+        // I2a2a (Astra A, P4): validate held-evidence integrity against the untouched snapshot
+        // BEFORE erase_rows deletes any rows, carrying valid/quarantined status into rebuild_within.
+        let held_pre = crate::held::pre_purge_validate(&tx, target.kind(), account)?;
         crate::digests::clear(&tx)?;
         data_locations::erase_rows(&tx, target.kind(), account, PURGED)?;
         data_locations::clear_statistics(&tx)?;
@@ -366,7 +369,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         // projections rebuild (round 6, Opus 3). They still wait on the transaction's write lock.
         drop(purge_guard);
         let set: std::collections::HashSet<String> = ids.iter().cloned().collect();
-        project::rebuild_within(&tx, &set, PURGED)?;
+        project::rebuild_within_with_held(&tx, &set, PURGED, Some(&held_pre))?;
         tx.commit()?;
         (ids, pending)
     };

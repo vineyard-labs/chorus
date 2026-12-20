@@ -27,6 +27,7 @@ pub mod fronts;
 pub mod handles;
 pub mod handover;
 pub mod health;
+pub mod held;
 pub mod home;
 pub mod home_install;
 pub mod identity_release;
@@ -167,6 +168,9 @@ fn open_and_migrate(
         // file (D-457, D-462). A failure is logged and left for the next attempt: it never stops the
         // server from starting.
         purge::finish_if_pending(cfg, c);
+        // I2a2a (D-544): validate held-evidence integrity and detect missing checkpoints on every
+        // serving open before reads or writes, even when PROJECTION_VERSION matches and no rebuild runs.
+        held::validate_all(c)?;
         fronts::backfill(c)?;
         digests::ensure_rule_version(c)?;
         // D-536: a release that enables a capability backfills `account.needs` once, atomically

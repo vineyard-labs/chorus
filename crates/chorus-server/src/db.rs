@@ -70,6 +70,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0046_member_scope", include_str!("../migrations/0046_member_scope.sql")),
     ("0047_front_time", include_str!("../migrations/0047_front_time.sql")),
     ("0048_identity_release", include_str!("../migrations/0048_identity_release.sql")),
+    ("0049_identity_held", include_str!("../migrations/0049_identity_held.sql")),
 ];
 
 /// The migration whose `device`/`account` columns [`key_root_columns`] adds.
@@ -94,6 +95,14 @@ fn apply(tx: &Connection, name: &str, sql: &str) -> anyhow::Result<()> {
     // 0044 is atomic. A rewound snapshot may already have its columns.
     if name == "0044_rel_prov"
         && tx.query_row("SELECT count(*) > 0 FROM pragma_table_info('pref') WHERE name = 'op_id'", [], |r| {
+            r.get::<_, bool>(0)
+        })?
+    {
+        return Ok(());
+    }
+    // 0049 is atomic. A rewound snapshot may already have its column and tables.
+    if name == "0049_identity_held"
+        && tx.query_row("SELECT count(*) > 0 FROM pragma_table_info('op') WHERE name = 'unproven'", [], |r| {
             r.get::<_, bool>(0)
         })?
     {

@@ -347,6 +347,16 @@ every pending Link `expired`**: since the snapshot one may have been used or rot
 server can't tell. Someone holding an unused, still good link sees it refused as expired and the person
 makes a new one; someone holding an old one gets no root. (A rebuild is no restore: Links stay.)
 
+**Held-evidence quarantine repair (I2a2a, D-544).** If an account's `identity_ledger_checkpoint`
+or `front_held`/`identity_ledger_win`/provenance integrity check fails (or a checkpoint row is
+missing), the server logs an error, preserves the raw rows without re-signing them, and marks that
+account `quarantined = 1` (sticky across restarts, live writes, rebuilds, purges, and backups).
+The quarantined account fails closed (no D-262 erase, no follower/space publication, uncertain
+contributions masked); unrelated accounts keep working and nightly backups continue verifying them
+with a health warning for the quarantined account. To clear quarantine, either restore an earlier
+verified backup taken before the corruption, or run explicit operator repair after inspecting the
+affected account's op log and held tables.
+
 ### Offsite backups are parked (D-466)
 
 Offsite backups are parked (D-466); copy the local backup directory off the machine yourself until

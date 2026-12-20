@@ -536,6 +536,7 @@ fn store_and_project(
     };
     let seq = oplog::insert(conn, o, suspect, preserved)?;
     o.seq = Some(seq);
+    crate::held::after_op(conn, o, preserved)?;
     project::take_emoji_renames();
     if !preserved {
         crate::identity_release::before_membership_change(conn, o)?;

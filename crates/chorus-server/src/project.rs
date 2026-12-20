@@ -42,7 +42,9 @@ use crate::oplog;
 /// - `4`: projects system.set v2 schedules and recognizes relationship conditions (R2b, 0045).
 /// - `5`: stores every present relationship `condition` value as type-preserving JSON text, so
 ///   v4 databases whose booleans were stored as numeric text `'1'`/`'0'` rebuild on startup (R2b).
-pub const PROJECTION_VERSION: u32 = 5;
+/// - `6`: adds durable held-evidence ledger tables (`0049_identity_held`, I2a2a, D-544; inactive
+///   while `CAP_IDENT3` is off in `ENABLED_CAPS_FOR_RELEASE`).
+pub const PROJECTION_VERSION: u32 = 6;
 pub const PROJECTION_VERSION_KEY: &str = "projection_version";
 pub const NEEDS_REBUILD_MESSAGE: &str =
     "this database needs a one-time rebuild: start the server once, or stop it and run `chorus-server rebuild`";
@@ -79,8 +81,10 @@ pub const NEEDS_REBUILD_MESSAGE: &str =
 /// Version 4 projects system.set v2 schedules and recognizes relationship conditions (R2b, 0045).
 /// Version 5 JSON-encodes every present relationship condition value (v4 stored booleans as
 /// numeric text `'1'`/`'0'` and malformed strings as raw text); it also pins a boolean-conditioned row.
+/// Version 6 adds `identity_ledger_checkpoint`, `front_held`, and `identity_ledger_win` to
+/// `DERIVED`/`RETAINED` (0049, I2a2a, D-544; empty while `CAP_IDENT3` stays off).
 #[cfg(test)]
-const PROJECTION_GOLDEN_PIN: (u32, &str) = (5, "2cccb4a79a7c00fa9b3125e387d500684f65de76e037f9da0a69f3b23f26d826");
+const PROJECTION_GOLDEN_PIN: (u32, &str) = (6, "7d2e43b8d5916419a3783490614efcf6e7acdd447a0c0ef72b0a5b1df646be0d");
 
 /// Read the stored projection-rules version from `server_meta` (`0` when absent).
 pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -2008,7 +2012,8 @@ fn read_state_scan(
 /// Derived tables that may also hold rows no op can rebuild (legacy post history whose source
 /// ops are gone, D-107): a rebuild keeps them, and `post_history::write` drops them only once a
 /// complete reconstruction from the log replaces them.
-pub(crate) const RETAINED: &[&str] = &["post_revision"];
+pub(crate) const RETAINED: &[&str] =
+    &["post_revision", "identity_ledger_checkpoint", "front_held", "identity_ledger_win"];
 
 pub(crate) const DERIVED: &[&str] = &[
     "scope_digest",
@@ -2082,6 +2087,10 @@ pub(crate) const DERIVED: &[&str] = &[
     "remap",
     "remap_entry",
     "remap_member",
+    // IDENTITY §8 (I2a2a, D-544): durable held-evidence ledger (also in RETAINED)
+    "identity_ledger_checkpoint",
+    "front_held",
+    "identity_ledger_win",
 ];
 
 /// Secondary indexes on derived tables that projecting never reads through (only the read APIs
@@ -2570,7 +2579,7 @@ pub fn rebuild_timed(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time
 
 fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Duration)) -> anyhow::Result<u64> {
     let tx = conn.transaction()?;
-    let n = rebuild_on(&tx, time, None)?;
+    let n = rebuild_on(&tx, time, None, None)?;
     let t = std::time::Instant::now();
     tx.commit()?;
     time("(commit)", t.elapsed());
@@ -2587,10 +2596,21 @@ pub fn rebuild_within(
     purged: &std::collections::HashSet<String>,
     purged_payload: &str,
 ) -> anyhow::Result<u64> {
+    rebuild_within_with_held(tx, purged, purged_payload, None)
+}
+
+/// Like [`rebuild_within`], carrying pre-purge held-evidence validation status taken before
+/// `data_locations::erase_rows` against the untouched transaction snapshot (I2a2a, Astra A, P4).
+pub fn rebuild_within_with_held(
+    tx: &rusqlite::Transaction<'_>,
+    purged: &std::collections::HashSet<String>,
+    purged_payload: &str,
+    pre_purge_held: Option<&crate::held::PrePurgeStates>,
+) -> anyhow::Result<u64> {
     let cache: i64 = tx.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
     tx.execute_batch("PRAGMA cache_size = -262144")?;
     let overrides = Some((std::sync::Arc::new(purged.clone()), purged_payload.to_string()));
-    let result = rebuild_on(tx, &mut |_, _| {}, overrides);
+    let result = rebuild_on(tx, &mut |_, _| {}, overrides, pre_purge_held);
     tx.execute_batch(&format!("PRAGMA cache_size = {cache}"))?;
     result
 }
@@ -2602,6 +2622,7 @@ fn rebuild_on(
     tx: &rusqlite::Transaction<'_>,
     time: &mut dyn FnMut(&str, std::time::Duration),
     overrides: Overrides,
+    pre_purge_held: Option<&crate::held::PrePurgeStates>,
 ) -> anyhow::Result<u64> {
     // before anything is cleared: a post whose ops are all gone would vanish, stranding the
     // legacy history only this database still holds; refuse and change nothing
@@ -2612,6 +2633,11 @@ fn rebuild_on(
         stranded.len(),
         stranded.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
     );
+    // I2a2a (D-544): validate and rebuild retained held-evidence tables before replaying ops so
+    // remap/front projections see the rebuilt held masks and excluded reversals.
+    let t_held = std::time::Instant::now();
+    crate::held::rebuild_all(tx, overrides.as_ref(), pre_purge_held)?;
+    time("(held ledger)", t_held.elapsed());
     let t = std::time::Instant::now();
     for t in DERIVED {
         // Incomplete/imported logs may not contain the source of retained legacy history.

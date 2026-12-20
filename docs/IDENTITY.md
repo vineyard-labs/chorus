@@ -2425,8 +2425,9 @@ whole batch is refused `forbidden` ("already part of history", or "erase every p
 change"), and nothing changes. If eligible, the server runs a **scoped never-applied erase rule**
 (`purge::erase_never_applied_held_op` / `data_locations::PurgeTarget::NeverAppliedHeldOp`) in the
 same transaction that accepts the resolutions: it rewrites **only** O's payload to `{"purged":true}`
-(keeping its id), clears only held-ledger/derived caches (`front_held`,
-`identity_ledger_checkpoint`, `scope_digest`), and advances the tombstone watermark (D-463) so
+(keeping its id), removes only O's rows from `front_held` and `identity_ledger_win` (never clearing
+`identity_ledger_checkpoint`, so `T_held` and unrelated pins stay intact and the checkpoint digest
+advances cleanly), clears `scope_digest`, and advances the tombstone watermark (D-463) so
 replicas already holding O and restores invalidate O together; it **never touches** follower
 history, space views, notifications, or any applied state. Audit logging (`data/purge.log` with
 account, op id and "held erase"), derived export artifact deletion, and free-page scrubbing

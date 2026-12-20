@@ -200,6 +200,54 @@ pub const TABLES: &[Table] = &[
         export: None,
     },
     Table {
+        name: "identity_ledger_checkpoint",
+        content: &[],
+        plain: &[
+            ("account_id", ACCOUNT_ID),
+            ("t_held_op", ID),
+            ("integrity_hash", "SHA-256 digest of held-evidence rows and provenance tuples"),
+        ],
+        // Single-op purge must never clear the checkpoint (keeps t_held pinned); Account purge deletes it.
+        erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: crate::held::PURGE_CHECKPOINT_ACCOUNT }]),
+        unreached: &[],
+        export: None,
+    },
+    Table {
+        name: "front_held",
+        content: &[],
+        plain: &[
+            ("account_id", ACCOUNT_ID),
+            ("item_id", ID),
+            ("op_id", ID),
+            ("kind", "the op kind"),
+            ("front_id", ID),
+            ("reason", "the held reason enum"),
+            ("detail", "JSON list of op or member ids"),
+            ("decided_by", ID),
+            ("resolution", "the held resolution enum"),
+            ("resolution_op", ID),
+            ("by", "JSON list of replacement op ids"),
+            ("resolved_hlc", CLOCKS),
+        ],
+        erase: Erase::Rules(&[
+            Rule { targets: ACCOUNT, sql: crate::held::PURGE_FRONT_HELD_ACCOUNT },
+            Rule { targets: &[TargetKind::Op], sql: crate::held::PURGE_FRONT_HELD_OP },
+        ]),
+        unreached: &[],
+        export: Some("account_id = ?1"),
+    },
+    Table {
+        name: "identity_ledger_win",
+        content: &[],
+        plain: &[("account_id", ACCOUNT_ID), ("op_id", ID)],
+        erase: Erase::Rules(&[
+            Rule { targets: ACCOUNT, sql: crate::held::PURGE_WIN_ACCOUNT },
+            Rule { targets: &[TargetKind::Op], sql: crate::held::PURGE_WIN_OP },
+        ]),
+        unreached: &[],
+        export: None,
+    },
+    Table {
         name: "op",
         content: &["payload"],
         plain: &[
