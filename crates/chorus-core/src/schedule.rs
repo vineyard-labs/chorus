@@ -1,6 +1,6 @@
 //! Pure two-pass time_rules maintenance. Ask for the sampling interval first, then
 //! supply the platform's transitions for that interval with the same state and now.
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const DAY: i64 = 86_400_000;
 
@@ -41,8 +41,7 @@ pub fn maybe_renew_time_rules(input: &Value) -> Result<Value, String> {
 
 #[test]
 fn shared_renewal_contract() {
-    let cases: Vec<Value> =
-        serde_json::from_str(include_str!("../../../fixtures/identity/effects/renewal.json")).unwrap();
+    let cases: Vec<Value> = serde_json::from_str(include_str!("../../../fixtures/schedule/renewal.json")).unwrap();
     for case in cases {
         let out = crate::api::maybe_renew_time_rules(&case["input"].to_string()).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), case["expected"]);

@@ -3,7 +3,7 @@ import { beforeAll, expect, it, vi } from 'vitest';
 import { core, loadCore } from './core';
 import { WebReplica } from './core/pkg/chorus_wasm.js';
 import { accountOps, ME, NOW } from './testing/lineage-fixture';
-import cases from '../../../fixtures/identity/effects/renewal.json';
+import cases from '../../../fixtures/schedule/renewal.json';
 import { maintainSchedule, maybeRenewTimeRules } from './schedule';
 import type { Projection } from './sync/client';
 
@@ -11,6 +11,9 @@ beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.w
 
 it('shares the renewal contract with core', () => {
   for (const c of cases) expect(core.maybeRenewTimeRules(c.input)).toEqual(c.expected);
+  expect(() => core.maybeRenewTimeRules({ now: NOW,
+    time_rules: { tz: 'Etc/UTC', covered_until: 0, transitions: [[-1, 0]] },
+  })).toThrow(/cutoff/);
 });
 
 it('projects the written schedule through core', () => {
