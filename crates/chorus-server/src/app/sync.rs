@@ -1615,6 +1615,10 @@ fn accept_held(
     restore: bool,
     held: &mut Held,
 ) -> anyhow::Result<(chorus_core::sync::AckResult, Option<ingest::Accepted>)> {
+    // a unit (D-547) is how a device sent it: never stored or sent on, a restore re-push included
+    // (Helium r2 H2)
+    let mut o = o;
+    o.unit.clear();
     if !held.is_empty() {
         let op_deps = chorus_core::sync::deps(&o);
         if let Some((code, wait)) = held
@@ -1661,26 +1665,35 @@ fn accept_unit(
     held: &mut Held,
 ) -> anyhow::Result<(Vec<chorus_core::sync::AckResult>, Vec<ingest::Accepted>)> {
     use chorus_core::sync::AckResult;
+    let refuse = |run: Vec<Op>, code: &str, message: &str| {
+        run.into_iter().map(|o| AckResult::err(o.id, code, message.to_string(), false)).collect::<Vec<_>>()
+    };
+    // the shape first, before anything is looked up (Helium r2 M5): 2..=MAX_UNIT different ids,
+    // each op's own among them
+    if let Some(e) = run.iter().find_map(|o| chorus_core::op::unit_shape(o).err()) {
+        return Ok((refuse(run, "bad_unit", &e.to_string()), Vec::new()));
+    }
     let unit = run[0].unit.clone();
     let here: BTreeSet<&str> = run.iter().map(|o| o.id.as_str()).collect();
     let mut missing = false;
     for id in unit.iter().filter(|id| !here.contains(id.as_str())) {
-        missing |= !t.query_row("SELECT EXISTS(SELECT 1 FROM op WHERE id = ?1)", [id], |r| r.get::<_, bool>(0))?;
+        // only this account's own ops complete its unit: another account's op id is never looked
+        // at, so the answer tells nothing about it (Helium r2 H1)
+        missing |= !t.query_row(
+            "SELECT EXISTS(SELECT 1 FROM op WHERE id = ?1 AND account_id = ?2)",
+            [id, &sess.account_id],
+            |r| r.get::<_, bool>(0),
+        )?;
     }
-    if missing || run.len() > chorus_core::sync::MAX_UNIT {
-        let message = "the rest of this change did not arrive with it".to_string();
-        return Ok((
-            run.into_iter().map(|o| AckResult::err(o.id, "incomplete_unit", message.clone(), false)).collect(),
-            Vec::new(),
-        ));
+    if missing {
+        return Ok((refuse(run, "incomplete_unit", "the rest of this change did not arrive with it"), Vec::new()));
     }
     let creates: Vec<(&'static str, String)> = run.iter().filter_map(held_entity).collect();
     let held_before = held.len();
     t.execute_batch("SAVEPOINT push_unit")?;
     let mut results = Vec::with_capacity(run.len());
     let mut fresh = Vec::new();
-    for mut o in run {
-        o.unit.clear();
+    for o in run {
         match accept_held(t, sess, o, now, false, held) {
             Ok((r, new)) => {
                 results.push(r);
@@ -1692,39 +1705,27 @@ fn accept_unit(
             }
         }
     }
-    let Some((bad, error)) = results.iter().find_map(|r| r.error.clone().map(|e| (r.id.clone(), e))) else {
-        t.execute_batch("RELEASE push_unit")?;
-        return Ok((results, fresh));
+    // one answer for the whole unit, decided where the reference server decides it (D-443)
+    let answers = match chorus_core::sync::unit_answers(results) {
+        Ok(results) => {
+            t.execute_batch("RELEASE push_unit")?;
+            return Ok((results, fresh));
+        }
+        Err(answers) => answers,
     };
     t.execute_batch("ROLLBACK TO push_unit; RELEASE push_unit")?;
+    // what ingest counted as taken was not kept (Helium r2 L7)
+    crate::metrics::get().ops_accepted.fetch_sub(fresh.len() as u64, std::sync::atomic::Ordering::Relaxed);
     held.truncate(held_before);
-    let wait = error.retry_after_ms.unwrap_or(30_000);
-    if error.retry {
+    if let Some(e) = answers.iter().filter_map(|r| r.error.as_ref()).find(|e| e.retry) {
         // nothing of it is stored: what it would create is held, for the ops after it in the batch
+        let wait = e.retry_after_ms.unwrap_or(30_000);
         for (table, entity) in creates {
             if !held.iter().any(|(t, e, _, _)| *t == table && *e == entity) {
-                held.push((table, entity, error.code.clone(), wait));
+                held.push((table, entity, "unit_waiting".to_string(), wait));
             }
         }
     }
-    let answers = results
-        .into_iter()
-        .map(|r| {
-            if r.id == bad {
-                return r;
-            }
-            let message = format!(
-                "A change it goes with {}: {}",
-                if error.retry { "has to wait" } else { "was refused" },
-                error.message
-            );
-            if error.retry {
-                AckResult::later(r.id, &error.code, message, wait)
-            } else {
-                AckResult::err(r.id, &error.code, message, false)
-            }
-        })
-        .collect();
     Ok((answers, Vec::new()))
 }
 
@@ -2335,9 +2336,9 @@ mod tests {
             }
             ops
         };
-        let send = |ops: Vec<Op>| {
+        let send_as = |ops: Vec<Op>, restore: bool| {
             let (queue, mut rx) = queue::Queue::new(0, 0);
-            push(s, &queue, &session, "b".into(), ops, false, None).unwrap();
+            push(s, &queue, &session, "b".into(), ops, restore, None).unwrap();
             let counters = queue.counters();
             let (item, written) = rx.try_recv().expect("one ack").take(&counters);
             written();
@@ -2345,6 +2346,7 @@ mod tests {
             let Frame::Ack { results, .. } = *frame else { panic!("an ack frame") };
             results
         };
+        let send = |ops: Vec<Op>| send_as(ops, false);
         let stored =
             || -> i64 { s.db.read(Class::Other).query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap() };
         // a companion in another account's scope is refused, and so is the op it came with
@@ -2382,6 +2384,53 @@ mod tests {
         let results = send(unit(vec![e, f], &ids));
         assert!(results.iter().all(|r| r.error.is_none()), "{results:?}");
         assert_eq!(stored(), 2);
+        // Helium r2 H1: an op of another account never completes a unit, and its existence is not
+        // told: naming one is answered as naming nothing
+        let foreign = {
+            let conn = s.db.write(Class::Ingest);
+            apply_at(
+                &conn,
+                9,
+                &format!("account:{}", id(9)),
+                "member.create",
+                &new_id(30, [8; 10]),
+                json!({"name": "Robin"}),
+            )
+            .op
+            .id
+        };
+        let g = make(17, 1, "Fern");
+        let ids = [g.id.clone(), foreign.clone()];
+        let named = send(unit(vec![g.clone()], &ids));
+        let nothing = send(unit(vec![g], &[new_id(17, [7; 10]), new_id(31, [7; 10])]));
+        assert_eq!(named[0].error.as_ref().map(|e| e.code.clone()), Some("incomplete_unit".into()), "{named:?}");
+        assert_eq!(named[0].error, nothing[0].error);
+        assert_eq!(stored(), 3);
+        // Helium r2 M5: a unit of the wrong shape is refused before anything is looked up
+        for bad in [vec![new_id(18, [7; 10])], vec![new_id(18, [7; 10]), new_id(18, [7; 10])]] {
+            let results = send(unit(vec![make(18, 1, "Bad")], &bad));
+            assert!(results[0].error.as_ref().is_some_and(|e| !e.retry), "{bad:?}: {results:?}");
+        }
+        let many: Vec<String> = (0..=chorus_core::sync::MAX_UNIT as u64).map(|n| new_id(19, [n as u8; 10])).collect();
+        let mut big = make(19, 1, "Big");
+        big.id = many[0].clone();
+        let results = send(unit(vec![big], &many));
+        assert!(results[0].error.as_ref().is_some_and(|e| !e.retry), "{results:?}");
+        assert_eq!(stored(), 3);
+        // Helium r2 H2: a restore re-push never stores or sends on a unit
+        let other = fixture.devices.iter_mut().find(|d| d.id == id(3)).unwrap();
+        while other.rx.try_recv().is_ok() {}
+        let r = make(20, 1, "Rue");
+        let rid = r.id.clone();
+        let results = send_as(unit(vec![r], &[rid.clone(), new_id(21, [7; 10])]), true);
+        let counters = other.queue.counters();
+        let mut seen = Vec::new();
+        while let Ok(q) = other.rx.try_recv() {
+            let (item, written) = q.take(&counters);
+            written();
+            seen.push(serde_json::to_string(&item).unwrap());
+        }
+        assert!(seen.iter().all(|t| !t.contains("\"unit\"")), "{results:?} {seen:?}");
     }
 
     fn apply(

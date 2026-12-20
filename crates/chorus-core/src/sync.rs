@@ -212,6 +212,8 @@ impl Stamp {
         o.received_at = Some(self.received_at);
         o.account_id = Some(self.account_id.clone());
         o.device_id = Some(self.device_id.clone());
+        // a unit (D-547) is how a device sent it, never part of the stored op
+        o.unit.clear();
     }
 }
 
@@ -1218,6 +1220,48 @@ impl Creators {
 /// batch of its own.
 pub const MAX_UNIT: usize = 64;
 
+/// The answers to a unit's ops (D-547): `Ok` when every op was taken, else `Err` with every op of
+/// the unit answered as one (the one place that decides it, for the server and [`MemServer`]).
+///
+/// The first op refused for good decides, else the first held one. That op, and any other op
+/// refused for good on its own, keeps its own answer. Every other op is refused `unit_refused`, or
+/// held `unit_waiting` for the same wait: never the trigger's own code, since a device judges some
+/// codes per op (an `unknown_parent` hold expires by the op's own parents) and would refuse a
+/// companion apart from its unit.
+pub fn unit_answers(results: Vec<AckResult>) -> Result<Vec<AckResult>, Vec<AckResult>> {
+    let deciding = results
+        .iter()
+        .find_map(|r| r.error.as_ref().filter(|e| !e.retry).map(|e| (r.id.clone(), e.clone())))
+        .or_else(|| results.iter().find_map(|r| r.error.as_ref().map(|e| (r.id.clone(), e.clone()))));
+    let Some((by, error)) = deciding else {
+        return Ok(results);
+    };
+    Err(results
+        .into_iter()
+        .map(|r| {
+            if r.id == by || r.error.as_ref().is_some_and(|e| !e.retry) {
+                return r;
+            }
+            if error.retry {
+                let wait = error.retry_after_ms.unwrap_or(30_000);
+                AckResult::later(
+                    r.id,
+                    "unit_waiting",
+                    format!("A change it goes with has to wait: {}", error.message),
+                    wait,
+                )
+            } else {
+                AckResult::err(
+                    r.id,
+                    "unit_refused",
+                    format!("A change it goes with was refused: {}", error.message),
+                    false,
+                )
+            }
+        })
+        .collect())
+}
+
 /// What the pump may do with a unit it met in the outbox ([`ClientEngine::fill_batch`]).
 enum UnitStep {
     /// Every op of it may go now: these, in the order they were made.
@@ -1431,6 +1475,11 @@ impl ClientEngine {
         self.pump_with(store, Egress::Records)
     }
 
+    /// Whether op `id` is in a push batch that has not been answered yet.
+    pub(crate) fn is_in_flight(&self, id: &str) -> bool {
+        self.in_flight.values().any(|f| f.ids.iter().any(|(i, _)| i == id))
+    }
+
     /// The records a batch in flight carries, as a record-aware pump froze them; `None` for a
     /// legacy batch or a batch not in flight.
     pub fn in_flight_records(&self, batch: &str) -> Option<&[Record]> {
@@ -1634,8 +1683,15 @@ impl ClientEngine {
             && exhausted_all
             && let Some(op) = self.break_cycle(store, taken, creators, restore, egress)
         {
-            // an op of a unit takes the rest of its unit along, as everywhere else
-            let ops = if restore || op.unit.is_empty() { vec![op] } else { store.pending_unit(&op.unit) };
+            // an op of a unit takes the rest of its unit along, as everywhere else, and none of it
+            // goes while one of it is in flight or held
+            let ops = if restore || op.unit.is_empty() {
+                vec![op]
+            } else if op.unit.iter().any(|id| taken.contains(id)) {
+                Vec::new()
+            } else {
+                store.pending_unit(&op.unit)
+            };
             for o in ops {
                 self.blocked_pending.remove(&o.id);
                 chosen.push(o);
@@ -3392,10 +3448,38 @@ impl MemServer {
                 }
                 let mut results = Vec::new();
                 let mut fresh: Vec<Op> = Vec::new();
-                for o in ops {
-                    let (r, new) = self.accept(device, o, now, restore);
-                    results.push(r);
-                    fresh.extend(new);
+                let mut ops = ops.into_iter().peekable();
+                while let Some(o) = ops.next() {
+                    if restore || o.unit.is_empty() {
+                        let (r, new) = self.accept(device, o, now, restore);
+                        results.push(r);
+                        fresh.extend(new);
+                        continue;
+                    }
+                    // a unit (D-547), all or none, as the server's `accept_unit`
+                    let mut run = vec![o];
+                    while let Some(next) = ops.next_if(|n| n.unit == run[0].unit) {
+                        run.push(next);
+                    }
+                    let before = self.clone();
+                    let mut rs = Vec::new();
+                    let mut news = Vec::new();
+                    for mut o in run {
+                        o.unit.clear();
+                        let (r, new) = self.accept(device, o, now, false);
+                        rs.push(r);
+                        news.extend(new);
+                    }
+                    match unit_answers(rs) {
+                        Ok(rs) => {
+                            results.extend(rs);
+                            fresh.extend(news);
+                        }
+                        Err(rs) => {
+                            *self = before;
+                            results.extend(rs);
+                        }
+                    }
                 }
                 out.push((device.into(), Frame::Ack { batch, results }));
                 // fan out to every other connected device that reads the scope
@@ -3751,6 +3835,142 @@ mod tests {
         engine.on_frame(&mut store, held(&first[0].0, &ids, 1000));
         engine.now = 2000;
         assert_eq!(batches(&engine.pump(&store)).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(), vec![ids]);
+    }
+
+    /// Helium r2 H2: a copy the server accepted carries no unit, so a restore re-push of it never
+    /// sends one, and it compares equal to the server's copy.
+    #[test]
+    fn a_stamped_copy_carries_no_unit() {
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut a = local(1, "account:a", "relationship.set", "old", serde_json::json!({"until_at": 9}));
+        let mut b = local(2, "account:a", "relationship.set", "new", serde_json::json!({"since_at": 9}));
+        unit(&mut [&mut a, &mut b]);
+        let ids = vec![a.id.clone(), b.id.clone()];
+        store.add_local(a.clone());
+        store.add_local(b);
+        let first = batches(&engine.pump(&store));
+        engine.on_frame(&mut store, accepted(&first[0].0, &ids, 1));
+        assert!(ids.iter().all(|id| store.ops[id].seq.is_some() && store.ops[id].unit.is_empty()));
+        let stamp = Stamp { seq: 1, occurred_at: 1, received_at: 1, account_id: "a".into(), device_id: "d".into() };
+        stamp.apply(&mut a);
+        assert!(a.unit.is_empty());
+    }
+
+    fn answered(id: &str) -> AckResult {
+        AckResult {
+            id: id.into(),
+            seq: Some(1),
+            occurred_at: Some(1),
+            received_at: Some(1),
+            account_id: Some("a".into()),
+            device_id: Some("d".into()),
+            error: None,
+        }
+    }
+
+    /// Helium r2 H3: one answer for a whole unit (D-547). The op that failed keeps its own answer;
+    /// the others are held on `unit_waiting` (never the trigger's `unknown_parent`, whose expiry is
+    /// judged per op and would refuse a companion whose own parents are all here), or refused
+    /// `unit_refused` once any op of the unit is refused for good.
+    #[test]
+    fn a_unit_is_answered_whole_and_companions_wait_on_their_own_code() {
+        let later = |id: &str, code: &str| AckResult::later(id.into(), code, "not yet".into(), 30_000);
+        let code = |r: &AckResult| r.error.as_ref().map(|e| (e.code.clone(), e.retry, e.retry_after_ms));
+        assert_eq!(unit_answers(vec![answered("a"), answered("b")]).unwrap().len(), 2);
+        let held = unit_answers(vec![answered("a"), later("b", "unknown_parent"), answered("c")]).unwrap_err();
+        assert_eq!(
+            held.iter().map(code).collect::<Vec<_>>(),
+            vec![
+                Some(("unit_waiting".into(), true, Some(30_000))),
+                Some(("unknown_parent".into(), true, Some(30_000))),
+                Some(("unit_waiting".into(), true, Some(30_000)))
+            ]
+        );
+        let refused = unit_answers(vec![
+            later("a", "slow_mode"),
+            AckResult::err("b".into(), "forbidden", "no".into(), false),
+            answered("c"),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            refused.iter().map(code).collect::<Vec<_>>(),
+            vec![
+                Some(("unit_refused".into(), false, None)),
+                Some(("forbidden".into(), false, None)),
+                Some(("unit_refused".into(), false, None))
+            ]
+        );
+        // on the device: the companion is held, not refused, though its own parents are all here
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut a = local(1, "account:a", "relationship.set", "old", serde_json::json!({"until_at": 9}));
+        let mut b = local(2, "space:s", "reaction.add", "m9", serde_json::json!({"target_id": "m9"}));
+        unit(&mut [&mut a, &mut b]);
+        store.add_local(a.clone());
+        store.add_local(b.clone());
+        let first = batches(&engine.pump(&store));
+        let results = unit_answers(vec![answered(&a.id), later(&b.id, "unknown_parent")]).unwrap_err();
+        engine.on_frame(&mut store, Frame::Ack { batch: first[0].0.clone(), results });
+        assert!(store.rejected.is_empty(), "{:?}", store.rejected);
+        assert!(engine.held.contains_key(&a.id) && engine.held.contains_key(&b.id));
+    }
+
+    /// Helium r2 M6: a cycle broken through an op of a unit never sends a member that is held.
+    #[test]
+    fn a_broken_cycle_never_sends_a_held_unit_member() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut thread = local(
+            10,
+            scope,
+            "channel.create",
+            "t1",
+            serde_json::json!({"space_id": "s", "kind": "thread", "parent_message_id": "m1"}),
+        );
+        let mut other = local(11, "account:a", "relationship.set", "r", serde_json::json!({"until_at": 9}));
+        unit(&mut [&mut thread, &mut other]);
+        let msg = local(12, scope, "message.send", "m1", serde_json::json!({"channel_id": "t1", "text": "hi"}));
+        for o in [&thread, &other, &msg] {
+            store.add_local(o.clone());
+        }
+        engine.held.insert(other.id.clone(), 60_000);
+        let sent = pushed(&engine.pump(&store));
+        assert!(!sent.contains(&other.id) && !sent.contains(&thread.id), "{sent:?}");
+    }
+
+    /// Helium r2 L7: the reference server takes a unit all or none, as the server does.
+    #[test]
+    fn the_reference_server_takes_a_unit_whole_or_not_at_all() {
+        let acct = "0192f8c2-0000-7000-8000-0000000000a1";
+        let mut server = MemServer::new("sim");
+        server.devices.insert("d".into(), acct.into());
+        server.grant(acct, &format!("account:{acct}"));
+        let clock = ClockReading { wall: 0, mono: None, boot_id: None };
+        let hello = ClientEngine::new("d").on_connect(&mut MemStore::default(), clock, "t");
+        server.on_frame("d", hello, 0);
+        let member = |n: u8, scope: String| {
+            let mut o = local(
+                n as i64,
+                &scope,
+                "member.create",
+                &crate::id::new_id(n as u64, [n; 10]),
+                serde_json::json!({"name": "x"}),
+            );
+            o.id = crate::id::new_id(100 + n as u64, [n; 10]);
+            o
+        };
+        let mut a = member(1, format!("account:{acct}"));
+        let mut b = member(2, "account:0192f8c2-0000-7000-8000-0000000000b2".into());
+        unit(&mut [&mut a, &mut b]);
+        let out = server.on_frame("d", Frame::Push { batch: "b1".into(), ops: vec![a, b], restore: false }, 1);
+        let Some((_, Frame::Ack { results, .. })) = out.into_iter().find(|(_, f)| matches!(f, Frame::Ack { .. }))
+        else {
+            panic!("an ack")
+        };
+        assert!(results.iter().all(|r| r.error.as_ref().is_some_and(|e| !e.retry)), "{results:?}");
+        assert!(server.log.is_empty(), "nothing of the unit was kept");
     }
 
     fn pushed_of(batches: &[(String, Vec<String>)]) -> Vec<String> {

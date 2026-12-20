@@ -915,7 +915,7 @@ fn validate_inner(op: &Op) -> Result<Known, OpError> {
 /// received now: clients run it when creating an op, the server at ingest. Projection runs only
 /// [`validate`], so an op stored before a rule existed keeps projecting as it always did.
 /// `Op::unit` (SYNC §6.5): empty, or 2 to [`crate::sync::MAX_UNIT`] different op ids naming this op.
-fn unit_shape(op: &Op) -> Result<(), OpError> {
+pub fn unit_shape(op: &Op) -> Result<(), OpError> {
     if op.unit.is_empty() {
         return Ok(());
     }

@@ -645,12 +645,15 @@ impl Replica {
         if !self.engine.held.contains_key(id) || self.store.ops.get(id).is_none_or(|o| o.seq.is_some()) {
             return false;
         }
-        // an op of a unit (SYNC §6.5) is given up with the rest of its unit, never left to go alone
+        // an op of a unit (D-547) is given up with every op of its unit still here, held or not, so
+        // none is left naming one that is gone; while one of them is on its way, none is
         let unit = self.store.ops.get(id).map(|o| o.unit.clone()).unwrap_or_default();
+        if unit.iter().any(|u| self.engine.is_in_flight(u)) {
+            return false;
+        }
         for other in unit.iter().filter(|u| *u != id) {
-            if self.engine.held.remove(other.as_str()).is_some()
-                && self.store.ops.get(other).is_some_and(|o| o.seq.is_none())
-            {
+            self.engine.held.remove(other.as_str());
+            if self.store.ops.get(other).is_some_and(|o| o.seq.is_none()) {
                 self.cancel_one(other);
             }
         }
@@ -1192,6 +1195,45 @@ mod tests {
         assert!(crate::op::validate_new(&bad).is_err());
         bad.unit = vec![id.clone(), crate::id::new_id(9, [91; 10])];
         assert!(crate::op::validate_new(&bad).is_ok());
+    }
+
+    /// Helium r2 H4: cancelling a held op gives up every companion still in the outbox, held or not
+    /// (an older server may hold one op and answer another with a plain retry), so none is left
+    /// naming an op that is gone.
+    #[test]
+    fn cancelling_a_held_op_gives_up_its_unheld_companions() {
+        let scope = format!("space:{}", crate::id::new_id(1, [1; 10]));
+        let send = |n: u8| {
+            (
+                crate::id::new_id(9, [n; 10]),
+                NewOp {
+                    kind: "message.send".into(),
+                    scope: scope.clone(),
+                    entity_id: Some(crate::id::new_id(1, [n; 10])),
+                    payload: json!({"channel_id": crate::id::new_id(1, [2; 10]), "text": "hi", "authors": []}),
+                    member_id: None,
+                    user_time: None,
+                },
+            )
+        };
+        let mut r = Replica::new("dev", 7);
+        r.engine.state = ClientState::Live;
+        let (ids, out) = r.create_unit_with(vec![send(10), send(11)], &now(1_000), Egress::Unsigned).unwrap();
+        let batch = crate::sync::legacy(out)
+            .into_iter()
+            .find_map(|f| match f {
+                Frame::Push { batch, .. } => Some(batch),
+                _ => None,
+            })
+            .unwrap();
+        let results = vec![
+            crate::sync::AckResult::later(ids[0].clone(), "slow_mode", "wait".into(), 30_000),
+            crate::sync::AckResult::err(ids[1].clone(), "busy", "again".into(), true),
+        ];
+        r.on_frame(Frame::Ack { batch, results }, 2_000);
+        assert!(r.held().iter().any(|h| h.id == ids[0]) && r.held().iter().all(|h| h.id != ids[1]));
+        assert!(r.cancel_held(&ids[0]));
+        assert_eq!(r.pending_count(), 0, "the unheld companion went with it");
     }
 
     /// Slow mode (D-076): an op the server wants later is held, not rejected or re-sent at once;
