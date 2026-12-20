@@ -151,10 +151,63 @@ type Fact = (Effect, String, String, String);
 type Facts = BTreeSet<Fact>;
 type Delta = BTreeSet<(bool, Fact)>;
 
+fn for_each_effective(cfg: &Config, mut f: impl FnMut(&Relation)) {
+    if cfg.prefs.member_subsystem.is_empty() {
+        for r in &cfg.relations {
+            if !r.deleted {
+                f(r);
+            }
+        }
+    } else {
+        for r in expand::preview_rows(cfg) {
+            f(&r);
+        }
+    }
+}
+
 fn without(cfg: &Config, gone: impl Fn(&Relation) -> bool) -> Config {
-    let mut cfg = cfg.clone();
-    cfg.relations.retain(|r| !gone(r));
-    cfg
+    let mut out = cfg.clone();
+    let mut drop_stored: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut drop_bridge_members: BTreeSet<String> = BTreeSet::new();
+    for_each_effective(cfg, |eff| {
+        if !gone(eff) {
+            return;
+        }
+        if is_stable_bridge(&cfg.account_id, &eff.id, Some(&eff.type_id), RowEnds::Decoded(&eff.ends)) {
+            if let Some(member) = eff.ends.iter().find(|e| e.role == EndRole::From && e.kind == EndKind::Member) {
+                drop_bridge_members.insert(member.id.clone());
+            }
+        } else {
+            drop_stored.insert((eff.id.clone(), eff.type_id.clone()));
+        }
+    });
+    if !drop_stored.is_empty() || !drop_bridge_members.is_empty() {
+        out.relations.retain(|r| {
+            if is_stable_bridge(&cfg.account_id, &r.id, Some(&r.type_id), RowEnds::Decoded(&r.ends)) {
+                let member = r.ends.iter().find(|e| e.role == EndRole::From && e.kind == EndKind::Member);
+                !member.is_some_and(|m| drop_bridge_members.contains(&m.id))
+            } else {
+                !drop_stored.contains(&(r.id.clone(), r.type_id.clone()))
+            }
+        });
+    }
+    for member in &drop_bridge_members {
+        out.prefs.member_subsystem.remove(member);
+    }
+    out
+}
+
+fn force_conditional(cfg: &Config, at: i64, forced: &BTreeSet<(String, String)>) -> Config {
+    let mut out = cfg.clone();
+    for r in &mut out.relations {
+        if forced.contains(&(r.id.clone(), r.type_id.clone())) {
+            r.condition = None;
+            if r.since_at.is_some_and(|s| s > at) {
+                r.since_at = Some(at);
+            }
+        }
+    }
+    out
 }
 
 fn diff_facts(a: &Facts, b: &Facts) -> Delta {
@@ -173,16 +226,12 @@ fn active_rows(l: &Config, r: &Config, m: &Moment<'_>, pick: impl Fn(&Relation) 
     let recorded = condition::recorded(&m.presence.resolved);
     let mut ids = BTreeSet::new();
     for cfg in [l, r] {
-        for row in &cfg.relations {
-            if !row.deleted
-                && pick(row)
-                && row.since_at.is_none_or(|s| s <= m.at)
-                && row.until_at.is_none_or(|u| m.at < u)
-                && row.condition.as_ref().is_none_or(|e| condition::eval(cfg, &recorded, m.at, e))
-            {
+        let live = expand::active_row_ids(cfg, m.at, &recorded);
+        for_each_effective(cfg, |row| {
+            if live.contains(&(row.id.clone(), row.type_id.clone())) && pick(row) {
                 ids.insert(row.id.clone());
             }
-        }
+        });
     }
     ids
 }
@@ -191,6 +240,94 @@ fn mark_incomplete(p: &mut ImpactPreview, ids: &BTreeSet<String>) {
     for id in ids {
         if !p.incomplete.contains(id) {
             p.incomplete.push(id.clone());
+        }
+    }
+}
+
+fn row_end_ids(cfg: &Config, row: &Relation, at: i64) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for (_, expanded) in expand::expanded_ends(cfg, &row.ends, at) {
+        ids.extend(expanded);
+    }
+    for e in &row.ends {
+        ids.insert(e.id.clone());
+    }
+    ids
+}
+
+fn mark_uncovered_forced(
+    p: &mut ImpactPreview,
+    orig: [&Config; 2],
+    forced: [(&Config, &BTreeSet<(String, String)>); 2],
+    at: i64,
+    candidates: &BTreeSet<(String, String)>,
+    uncovered: &[&(bool, Fact)],
+    fallback: &BTreeSet<String>,
+) {
+    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut cand_ends: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut link = |ids: &BTreeSet<String>| {
+        if let Some(first) = ids.iter().next() {
+            for other in ids.iter().skip(1) {
+                adj.entry(first.clone()).or_default().insert(other.clone());
+                adj.entry(other.clone()).or_default().insert(first.clone());
+            }
+        }
+    };
+    for (c, live) in forced {
+        for_each_effective(c, |r| {
+            let key = (r.id.clone(), r.type_id.clone());
+            if live.contains(&key) {
+                let ids = row_end_ids(c, r, at);
+                link(&ids);
+                if candidates.contains(&key) {
+                    cand_ends.entry(r.id.clone()).or_default().extend(ids);
+                }
+            }
+        });
+    }
+    // Also record ends for masked candidates (present in orig, removed in forced).
+    for c in orig {
+        for_each_effective(c, |r| {
+            let key = (r.id.clone(), r.type_id.clone());
+            if candidates.contains(&key) {
+                let ids = row_end_ids(c, r, at);
+                link(&ids);
+                cand_ends.entry(r.id.clone()).or_default().extend(ids);
+            }
+        });
+    }
+    let all_cand: BTreeSet<String> = candidates.iter().map(|(id, _)| id.clone()).collect();
+    for (_, (_, u, v, _)) in uncovered {
+        let mut comp = BTreeSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        for start in [u, v] {
+            if comp.insert(start.clone()) {
+                queue.push_back(start.clone());
+            }
+        }
+        while let Some(node) = queue.pop_front() {
+            if let Some(nexts) = adj.get(&node) {
+                for next in nexts {
+                    if comp.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        let mut causing: BTreeSet<String> = cand_ends
+            .iter()
+            .filter(|(_, ends)| ends.iter().any(|e| comp.contains(e)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if causing.is_empty() {
+            causing = if !all_cand.is_empty() { all_cand.clone() } else { fallback.clone() };
+        }
+        if causing.is_empty() {
+            causing = fallback.clone();
+        }
+        if !causing.iter().any(|id| p.incomplete.contains(id)) {
+            mark_incomplete(p, &causing);
         }
     }
 }
@@ -592,18 +729,21 @@ pub fn impact(
         }
     }
     // Check both conditions on a row edit: removing a condition can revoke the old grant.
-    let prior = cfg.relations.iter().filter(|r| {
-        row_id.as_ref() == Some(&r.id)
-            && !r.deleted
-            && !rows.iter().any(|new| new.condition == r.condition && new.since_at == r.since_at)
-    });
+    let prior: Vec<_> = expand::preview_rows(cfg)
+        .into_iter()
+        .filter(|r| {
+            row_id.as_ref() == Some(&r.id)
+                && r.type_id == ty.id
+                && !rows.iter().any(|new| new.condition == r.condition && new.since_at == r.since_at)
+        })
+        .collect();
     // Stage 1: collect bounded witness groups, deduplicated by (at, prefix, system).
     const MAX_GROUPS: usize = 16;
     let mut budget = condition::scenarios::Budget::new();
     let mut checked = Vec::new();
     let mut witnessed_ids = BTreeSet::new();
     let mut groups: Vec<Group> = Vec::new();
-    for r in rows.iter().chain(prior) {
+    for r in rows.iter().chain(prior.iter()) {
         let start = m.at.max(r.since_at.unwrap_or(m.at));
         let future = start > m.at;
         if r.condition.is_none() && !future {
@@ -762,8 +902,10 @@ pub fn impact(
                 mark_incomplete(&mut p, if other.is_empty() { &g.rows } else { &other });
             }
             let caused = sub(&full, base);
-            let claimed = if caused.is_empty() {
-                Delta::new()
+            let active_all = active_rows(&before, &hypothetical, &moment, witnessed);
+            let has_other_active = active_all.iter().any(|id| !g.rows.contains(id));
+            let (claimed, masked) = if caused.is_empty() && !has_other_active {
+                (Delta::new(), Delta::new())
             } else {
                 if group_pair.as_ref().is_some_and(|(rows, _)| *rows != &g.rows) {
                     group_pair = None;
@@ -772,7 +914,8 @@ pub fn impact(
                     let others = |r: &Relation| witnessed(r) && !g.rows.contains(&r.id);
                     (&g.rows, CachedPair::new(without(&before, others), without(&hypothetical, others)))
                 });
-                inter(&caused, gp.delta(&moment, "group"))
+                let gdiff = gp.delta(&moment, "group");
+                (inter(&caused, gdiff), sub(gdiff, &full))
             };
             Scenario { copy: &copy, chats, prefix: &g.prefix, again: false }.compare(
                 &mut p,
@@ -784,25 +927,214 @@ pub fn impact(
             if !caused.is_empty() {
                 let unclaimed = sub(&caused, &claimed);
                 if !claimed.is_empty() {
-                    let active_group =
-                        active_rows(&before, &hypothetical, &moment, |r| witnessed(r) && g.rows.contains(&r.id));
+                    let active_group: BTreeSet<String> =
+                        active_all.iter().filter(|id| g.rows.contains(*id)).cloned().collect();
                     covered.push((active_group, claimed));
                 }
                 if !unclaimed.is_empty() {
-                    pending.push((active_rows(&before, &hypothetical, &moment, witnessed), unclaimed));
+                    pending.push((active_all, unclaimed));
                 }
+            }
+            if !masked.is_empty() {
+                pending.push((g.rows.clone(), masked));
             }
         }
     }
 
     // Stage 3: enforce the cover invariant — every caused fact not covered by baseline
-    // or by an active witness group ensures at least one active witnessed row is in `incomplete`.
+    // or by an active witness group ensures at least one active causing row is in `incomplete`.
+    let fallback_ids: BTreeSet<String> = if !witnessed_ids.is_empty() {
+        witnessed_ids.clone()
+    } else {
+        rows.iter().map(|r| r.id.clone()).chain(row_id.iter().cloned()).collect()
+    };
     for (active_w, uncovered) in pending {
         let missing = uncovered.iter().any(|k| {
             !base_covered.contains(k) && !covered.iter().any(|(r, d)| d.contains(k) && r.is_subset(&active_w))
         });
-        if missing && !active_w.iter().any(|id| p.incomplete.contains(id)) {
-            mark_incomplete(&mut p, &active_w);
+        if missing {
+            if active_w.is_empty() {
+                debug_assert!(false, "uncovered preview delta with empty active causing rows");
+                mark_incomplete(&mut p, &fallback_ids);
+            } else if !active_w.iter().any(|id| p.incomplete.contains(id)) {
+                mark_incomplete(&mut p, &active_w);
+            }
+        }
+    }
+
+    // Stage 4: forced-on joint scenario — force every conditional/future row of ANY type
+    // that can match on at once so cross-row and cross-type conditional chains (even when
+    // no condition holds now) cannot drop a changed fact silently.
+    let mut forced_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut other_cond_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut other_budget = condition::scenarios::Budget::new();
+    let mut other_checked = Vec::new();
+    for src in [cfg, &after] {
+        for r in expand::preview_rows(src) {
+            let start = m.at.max(r.since_at.unwrap_or(m.at));
+            let is_cond = r.condition.is_some() || start > m.at;
+            if !is_cond || r.until_at.is_some_and(|u| u <= start) {
+                continue;
+            }
+            let can_match = if let Some(e) = &r.condition {
+                if p.incomplete.contains(&r.id) {
+                    true
+                } else if let Some((_, (ws, trunc))) = checked.iter().find(|(k, _)| *k == (start, Some(e))) {
+                    !ws.is_empty() || *trunc
+                } else if condition::eval(&hypothetical, &recorded, start, e) {
+                    true
+                } else if let Some((_, _, ok)) = other_checked.iter().find(|(s, expr, _)| *s == start && expr == e) {
+                    *ok
+                } else {
+                    let (ws, trunc) =
+                        condition::scenarios::witnesses(&hypothetical, e, start, &copy, &mut other_budget);
+                    let ok = !ws.is_empty() || trunc;
+                    if other_checked.len() < 256 {
+                        other_checked.push((start, e.clone(), ok));
+                    }
+                    ok
+                }
+            } else {
+                true
+            };
+            if can_match {
+                let key = (r.id.clone(), r.type_id.clone());
+                if !witnessed(&r) {
+                    other_cond_keys.insert(key.clone());
+                }
+                forced_keys.insert(key);
+            }
+        }
+    }
+    if !forced_keys.is_empty() {
+        let mut check_pair = |bf: &Config, af: &Config, mom: &Moment<'_>, candidates: &BTreeSet<(String, String)>| {
+            let mut lc = GraphCache::default();
+            let mut rc = GraphCache::default();
+            let rx = resolve_reusing(bf, mom, "forced", &mut lc);
+            let ry = resolve_reusing(af, mom, "forced", &mut rc);
+            let diff = diff_facts(&facts(bf, rx.counted.value(), &lc), &facts(af, ry.counted.value(), &rc));
+            if diff.is_empty() {
+                return;
+            }
+            let rec = condition::recorded(&mom.presence.resolved);
+            let live_b = expand::active_row_ids(bf, mom.at, &rec);
+            let live_a = expand::active_row_ids(af, mom.at, &rec);
+            let live_ids: BTreeSet<String> = live_b.iter().chain(live_a.iter()).map(|(id, _)| id.clone()).collect();
+            let uncovered: Vec<&(bool, Fact)> = diff
+                .iter()
+                .filter(|k| {
+                    !base_covered.contains(*k) && !covered.iter().any(|(r, d)| d.contains(*k) && r.is_subset(&live_ids))
+                })
+                .collect();
+            if !uncovered.is_empty() {
+                mark_uncovered_forced(
+                    &mut p,
+                    [cfg, &after],
+                    [(bf, &live_b), (af, &live_a)],
+                    mom.at,
+                    candidates,
+                    &uncovered,
+                    &fallback_ids,
+                );
+            }
+        };
+        let bf = force_conditional(cfg, m.at, &forced_keys);
+        let af = force_conditional(&after, m.at, &forced_keys);
+        check_pair(&bf, &af, m, &forced_keys);
+        if !other_cond_keys.is_empty() {
+            // Also check masking: an active conditional row of another type (or non-edited row)
+            // turning off while edited rows act.
+            let edited_forced: BTreeSet<_> = forced_keys.difference(&other_cond_keys).cloned().collect();
+            let bf_off = force_conditional(
+                &without(cfg, |r| other_cond_keys.contains(&(r.id.clone(), r.type_id.clone()))),
+                m.at,
+                &edited_forced,
+            );
+            let af_off = force_conditional(
+                &without(&after, |r| other_cond_keys.contains(&(r.id.clone(), r.type_id.clone()))),
+                m.at,
+                &edited_forced,
+            );
+            check_pair(&bf_off, &af_off, m, &forced_keys);
+        }
+        // For a relation edit whose own condition or start changed, also check moments where
+        // only one side of the edited row holds (old ∧ ¬new, new ∧ ¬old, or before/after start),
+        // with other matchable conditional rows forced on and off.
+        if row_id.is_some() && !prior.is_empty() {
+            let mut bf_other = force_conditional(cfg, m.at, &other_cond_keys);
+            let mut af_other = force_conditional(&after, m.at, &other_cond_keys);
+            bf_other.time_rules = hypothetical.time_rules.clone();
+            af_other.time_rules = hypothetical.time_rules.clone();
+            let mut bf_other_off = (!other_cond_keys.is_empty()).then(|| {
+                let mut c = without(cfg, |r| other_cond_keys.contains(&(r.id.clone(), r.type_id.clone())));
+                c.time_rules = hypothetical.time_rules.clone();
+                c
+            });
+            let mut af_other_off = (!other_cond_keys.is_empty()).then(|| {
+                let mut c = without(&after, |r| other_cond_keys.contains(&(r.id.clone(), r.type_id.clone())));
+                c.time_rules = hypothetical.time_rules.clone();
+                c
+            });
+            let mut check_rel_moment = |sys: &System, at: i64| {
+                let presence = crate::front_projection::Current { resolved: sys.resolve(), system: sys.clone() };
+                let mom = Moment { at, presence: &presence, reader: None };
+                check_pair(&bf_other, &af_other, &mom, &forced_keys);
+                if let (Some(bo), Some(ao)) = (bf_other_off.as_mut(), af_other_off.as_mut()) {
+                    check_pair(bo, ao, &mom, &forced_keys);
+                }
+            };
+            check_rel_moment(&m.presence.system, m.at);
+            for g in &groups {
+                check_rel_moment(&g.system, g.at);
+            }
+            let old_row = prior.first();
+            let new_row = rows.first();
+            let mut extra_moments: Vec<(System, i64)> = Vec::new();
+            let mut trunc_ids: BTreeSet<String> = BTreeSet::new();
+            let mut probe_diff = |keep: Option<&Relation>, negate: Option<&Relation>| {
+                let Some(keep) = keep else { return };
+                let start = m.at.max(keep.since_at.unwrap_or(m.at));
+                if keep.until_at.is_some_and(|u| u <= start) {
+                    return;
+                }
+                let neg_future = negate.is_some_and(|n| m.at.max(n.since_at.unwrap_or(m.at)) > start);
+                if negate.is_none() || neg_future {
+                    if let Some(ke) = &keep.condition {
+                        let (ws, trunc) =
+                            condition::scenarios::witnesses(&hypothetical, ke, start, &copy, &mut other_budget);
+                        if trunc {
+                            trunc_ids.insert(keep.id.clone());
+                        }
+                        for (sys, at, _) in ws.into_iter().take(4) {
+                            extra_moments.push((sys, at));
+                        }
+                    } else {
+                        extra_moments.push((m.presence.system.clone(), start));
+                    }
+                }
+                if let Some(ne) = negate.and_then(|n| n.condition.as_ref()) {
+                    let expr = match &keep.condition {
+                        Some(ke) => serde_json::json!({"all": [ke, {"not": ne}]}),
+                        None => serde_json::json!({"not": ne}),
+                    };
+                    let (ws, trunc) =
+                        condition::scenarios::witnesses(&hypothetical, &expr, start, &copy, &mut other_budget);
+                    if trunc {
+                        trunc_ids.insert(keep.id.clone());
+                    }
+                    for (sys, at, _) in ws.into_iter().take(4) {
+                        extra_moments.push((sys, at));
+                    }
+                }
+            };
+            probe_diff(old_row, new_row);
+            probe_diff(new_row, old_row);
+            for (sys, at) in &extra_moments {
+                check_rel_moment(sys, *at);
+            }
+            if !trunc_ids.is_empty() {
+                mark_incomplete(&mut p, &trunc_ids);
+            }
         }
     }
 

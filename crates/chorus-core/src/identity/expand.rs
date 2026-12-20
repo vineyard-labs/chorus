@@ -1823,6 +1823,18 @@ pub fn row_views_with_presence(
     (views, aside)
 }
 
+/// Effective `(id, type_id)` pairs that survive §5.3 steps 1–2 (pref bridge, time, shape,
+/// conditions, lineage, exclusivity) at `at` with recorded presence `fronts`.
+pub(super) fn active_row_ids(
+    cfg: &Config,
+    at: i64,
+    fronts: &super::condition::Recorded<'_>,
+) -> BTreeSet<(String, String)> {
+    let conditions = super::condition::eligibility(cfg, fronts, at);
+    let (rows, _) = eligible::<false>(cfg, at, &conditions);
+    rows.into_iter().map(|r| (r.id.into_owned(), r.type_id.into_owned())).collect()
+}
+
 /// The member a row's `from` end names, when it has one.
 fn member_of(r: &Relation) -> Option<&str> {
     r.ends.iter().find(|e| e.role == EndRole::From && e.kind == EndKind::Member).map(|e| e.id.as_str())

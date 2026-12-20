@@ -24,21 +24,32 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   presence candidates and advances 4,096 time boundaries (at most 1,024 per branch).
   Each candidate pool holds at most 256 fronts. A truncated search marks the row
   `incomplete`. Never describe it as proof a condition cannot match.
-- Attribution uses a three-stage cover model over at most 16 unique witness groups
-  `(at, prefix, system)` across witnessed rows (conditional or future rows of the
-  edited type and the old version of an edited row). Equal `(start, condition)` keys
-  reuse both search results and existing witness groups; unseen conditions past the
-  cap mark their rows `incomplete`.
+- Attribution uses a cover model over at most 16 unique witness groups
+  `(at, prefix, system)` across witnessed effective rows (conditional or future rows
+  of the edited type and the old version of an edited row, via `expand::preview_rows`
+  so pref-restored tombstoned stable Contains bridges and pref-only virtual links are
+  treated identically to the resolver). Equal `(start, condition)` keys reuse both
+  search results and existing witness groups; unseen conditions past the cap mark
+  their rows `incomplete`.
 - Baseline (`now` and single-end probes) resolves the edit with witnessed rows removed
-  (`U`), keeping conditional rows of other types intact so changes through them read
-  as current. Each witness group `g` claims `caused ∩ diff(U ∪ g.rows)` where
+  (`U`), masking any stable Contains bridge together with its `member_subsystem`
+  fallback while keeping unrelated links and conditional rows of other types intact.
+  Each witness group `g` claims `caused ∩ diff(U ∪ g.rows)` where
   `caused = diff(full) \ diff(U)`, rendering once per scenario while caching `U` and
-  consecutive equal-row `U ∪ g.rows` pairs.
-- Cover invariant: any fact in `diff(full)` of any evaluated scenario that is neither
-  covered by baseline nor claimed by a witness group whose active rows are a subset of
-  the scenario's active witnessed rows ensures at least one active causing row is in
-  `incomplete` (triggering `incomplete_warning` and withholding `no_access_change`).
-  No caused fact can be dropped silently.
+  consecutive equal-row `U ∪ g.rows` pairs. Facts in `diff(U ∪ g.rows) \ diff(full)`
+  (masked by another active conditional row via exclusivity or override) are also
+  checked against coverage.
+- Cover guarantee: every changed fact in an evaluated scenario — baseline, the checked
+  witness groups, and a forced-on joint check (every matchable conditional/future row
+  of any type forced active at `now`, plus non-witnessed conditional rows masked off
+  and `old ∧ ¬new` / `new ∧ ¬old` probes on relation condition or start-time edits) —
+  either appears in a rendered line or leaves `incomplete` non-empty (showing
+  `incomplete_warning` and withholding `no_access_change`; an empty attributable row
+  set falls back to witnessed/edited row ids). The forced-on check intentionally
+  over-approximates (it may warn on chains whose conditions cannot hold together);
+  non-monotone multi-row interactions that require a specific subset of conditional
+  rows on and another subset off outside the evaluated scenarios are not exhaustively
+  enumerated past the bounded search and 16-group cap.
 
 ## Identity resolver bridge (R2r, 2026-12-18)
 
