@@ -194,12 +194,18 @@ pub fn released_others_by_source(
     viewer: &str,
 ) -> Result<std::collections::HashMap<String, BTreeSet<String>>> {
     let mut st = c.prepare_cached(
-        "SELECT source_id FROM identity_release_viewer WHERE audience_id=?1 AND released IS NOT NULL AND source_id<>?1",
+        "SELECT source_id, released FROM identity_release_viewer
+         WHERE audience_id=?1 AND released IS NOT NULL AND source_id<>?1",
     )?;
-    let sources: Vec<String> = st.query_map([viewer], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut rows = st.query([viewer])?;
     let mut out = std::collections::HashMap::new();
-    for source in sources {
-        let others = released_others(c, &source, viewer)?;
+    while let Some(row) = rows.next()? {
+        let source: String = row.get(0)?;
+        let revision = row
+            .get::<_, String>(1)
+            .map_err(anyhow::Error::from)
+            .and_then(|raw| parse_released(&source, Audience::Viewer(viewer), &raw));
+        let others = relation_part(revision.map(Some)).unwrap_or_default().others;
         if !others.is_empty() {
             out.insert(source, others);
         }
@@ -211,16 +217,20 @@ pub fn released_others_by_source(
 /// viewer then reads the account's baseline). A damaged revision reads as an empty part (fail
 /// closed, never the baseline) and is restaged from trusted input by the worker.
 fn released_part(c: &Connection, source: &str, viewer: &str) -> Result<Option<RelationView>> {
-    let released = match released_view(c, source, Audience::Viewer(viewer)) {
+    Ok(relation_part(released_view(c, source, Audience::Viewer(viewer))))
+}
+
+fn relation_part(revision: Result<Option<Released>>) -> Option<RelationView> {
+    let released = match revision {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, "unreadable released identity revision");
-            return Ok(Some(RelationView::default()));
+            return Some(RelationView::default());
         }
     };
-    Ok(released
+    released
         .and_then(|r| r.actions.into_iter().rev().find(|v| !v.observable.relations.is_null()))
-        .map(|v| RelationView::of(&v.observable.relations)))
+        .map(|v| RelationView::of(&v.observable.relations))
 }
 
 // ─── the deploy baseline ────────────────────────────────────────────────────────────────────
