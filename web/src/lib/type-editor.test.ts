@@ -10,7 +10,7 @@ import { sync, type Projection } from './sync/client';
 import { accountOps, ME, NOW, who, type Op } from './testing/lineage-fixture';
 import {
   ADVANCED, BUILT_IN_NOTE, deleteBlock, directionalOf, EFFECT_GROUPS, effectsSummary, formOf, inUse, newForm, opsFor, previewFor,
-  confirmApply, planSave, SEE_MESSAGES_WARNING, shapeConflict, starters, SUBTITLE_NEW, withDirectional, withPurpose, withSame, type TypeForm,
+  CHANGED_ELSEWHERE, confirmApply, planSave, resume, SEE_MESSAGES_WARNING, shapeConflict, starters, SUBTITLE_NEW, withDirectional, withPurpose, withSame, type TypeForm,
 } from './type-editor';
 import RelationshipTypeEditor from './ui/RelationshipTypeEditor.svelte';
 import TypeChangeReview from './ui/TypeChangeReview.svelte';
@@ -285,5 +285,50 @@ describe('saving against the current state', () => {
     expect(body).toContain('New relationship type');
     expect(body).not.toContain(SUBTITLE_NEW);
     expect(words(html(RelationshipTypeEditor, { projection: projected([]), typeId: null }))).toContain(SUBTITLE_NEW);
+  });
+
+  // Round 3 (Astra r2 items 3 and 5).
+  it('a remote shape change that makes an inverse-name edit meaningless is not merged away: the sheet asks again', () => {
+    const opened = formOf(projected(guide()), GUIDE)!;
+    const edited: TypeForm = { ...opened, inverse: 'Apprentice' };
+    const now = projected([...guide(), [NOW - 10, 'reltype.set', GUIDE, { is_symmetric: true, inverse_name: 'Guide' }]]);
+    const r = plan(now, opened, edited);
+    expect(r).toEqual({ kind: 'changed', message: CHANGED_ELSEWHERE });
+    expect(CHANGED_ELSEWHERE).toBe('This type changed on another device. Check your changes and save again.');
+    // after "save again" the owner's own values are written over the type as it now is
+    const again = resume(now, GUIDE, null, opened, edited);
+    expect(again.form.inverse).toBe('Apprentice');
+    const second = plan(now, again.opened, again.form);
+    expect(second.kind === 'write' || second.kind === 'review').toBe(true);
+    expect(second.kind === 'write' || second.kind === 'review' ? second.ops.map((o) => o.payload) : []).toEqual([{ inverse_name: 'Apprentice', is_symmetric: false }]);
+  });
+
+  it('a remote switch to peer ends does not drop the owner\'s From restriction', () => {
+    const p0 = projected(guide({ directional: true, ends: { from: ['member', 'group'], to: ['member', 'group'] } }));
+    const opened = formOf(p0, GUIDE)!;
+    const edited: TypeForm = { ...opened, ends: { ...opened.ends, from: ['member'] } };
+    const now = projected([...guide({ directional: true, ends: { from: ['member', 'group'], to: ['member', 'group'] } }),
+      [NOW - 10, 'reltype.set', GUIDE, { directional: false, ends: { peer: ['member', 'group'] } }]]);
+    expect(plan(now, opened, edited)).toEqual({ kind: 'changed', message: CHANGED_ELSEWHERE });
+    // an unrelated remote change still merges quietly
+    const priority = projected([...guide({ directional: true, ends: { from: ['member', 'group'], to: ['member', 'group'] } }), [NOW - 10, 'reltype.set', GUIDE, { priority: 5 }]]);
+    expect(plan(priority, opened, edited).kind).not.toBe('changed');
+  });
+
+  it('turning off the only grant writes that purpose alone, never a veto of the others (D-537)', () => {
+    const HELPER = '0192f8c2-0000-7000-9000-00000000a003';
+    const ops0: Op[] = [...guide({ present: { access: 'forward' } }),
+      [NOW - 4800, 'reltype.set', HELPER, { name: 'Helper', inverse_name: 'Helped', is_symmetric: false }],
+      [NOW - 4799, 'reltype.set', HELPER, { priority: -10, present: { reading: 'forward' } }],
+      row(1, who.ember, who.kai),
+      [NOW - 3990, 'relationship.set', ROW(7), { form: 'v2', type_id: HELPER, visibility: { mode: 'private' },
+        ends: [{ role: 'from', kind: 'member', id: who.ember }, { role: 'to', kind: 'member', id: who.kai }] }]];
+    const p = projected(ops0);
+    const opened = formOf(p, GUIDE)!;
+    const r = plan(p, opened, withPurpose(opened, 'access', 'off'));
+    const ops = r.kind === 'write' || r.kind === 'review' ? r.ops : [];
+    expect(ops.map((o) => o.payload)).toEqual([{ present: { access: 'off' } }]);
+    const stored = applied(ops0, ops).rows.relationship_type[GUIDE].fields;
+    expect(stored.present).toEqual({ access: 'off' });
   });
 });

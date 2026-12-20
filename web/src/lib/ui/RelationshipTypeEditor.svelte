@@ -22,7 +22,7 @@
   import {
     ADVANCED, BUILT_IN_NOTE, cardFor, CHAINS_HELP, confirmApply, deleteBlock, dirOfRow, dirOptions, directionalOf, EFFECT_GROUPS, effectsSummary,
     EXCLUSIVE_HELP, formOf, hasScope, helpWords, INVERSE_PLACEHOLDER, isBuiltIn, KIND_LABELS, NAME_PLACEHOLDER, newForm,
-    OTHERS_HELP, othersOn, planSave, PRIORITY_HELP, purposeDir, PURPOSES, RECIPROCAL_HELP, rowOn, SAME_HELP, SAME_LABEL,
+    OTHERS_HELP, othersOn, planSave, resume, PRIORITY_HELP, purposeDir, PURPOSES, RECIPROCAL_HELP, rowOn, SAME_HELP, SAME_LABEL,
     SCOPES, SEE_MESSAGES_WARNING, seeMessagesOn, starters, SUBTITLE_NEW, TITLE_EDIT, TITLE_NEW, toggleKind,
     toggleScope, withBool, withDir, withDirectional, withPurpose, withSame, type Exclusive, type SavePlan, type StarterKey, type TypeForm, type TypeOp,
   } from '../type-editor';
@@ -45,8 +45,10 @@
   const id = untrack(() => typeId) ?? sync.newId();
   const template: RelationTemplate | null = untrack(() => (starter ? core.relationTemplates(sync.accountId)[starter] : null));
   // the type as the sheet opened on it: Save writes only what was edited since, over the type as it is then
-  const opened: TypeForm = untrack(() => formOf(projection, id) ?? (starter ? starters(projection, sync.accountId).find((x) => x.key === starter)!.form : newForm()));
-  let form = $state<TypeForm>(structuredClone(opened));
+  let opened = $state<TypeForm>(untrack(() => formOf(projection, id) ?? (starter ? starters(projection, sync.accountId).find((x) => x.key === starter)!.form : newForm())));
+  let form = $state<TypeForm>(structuredClone($state.snapshot(untrack(() => opened))));
+  /** plain copies for the planner (state proxies don't clone) */
+  const plain = () => ({ o: $state.snapshot(opened) as TypeForm, f: $state.snapshot(form) as TypeForm });
   let expanded = $state(untrack(() => open));
   let conflict = $state<string | null>(null);
   let review = $state<TypePreview | null>(null);
@@ -57,7 +59,7 @@
   const directional = $derived(directionalOf(form));
   const words = $derived(helpWords(form));
   // the card of §6.3 for a type no relationship uses yet, live as the form changes
-  const card = $derived(advanced && expanded ? cardFor(projection, account, id, opened, form, template) : null);
+  const card = $derived(advanced && expanded ? cardFor(projection, account, id, $state.snapshot(opened) as TypeForm, $state.snapshot(form) as TypeForm, template) : null);
   const exclusiveOptions = $derived<{ id: Exclusive; label: string }[]>([
     { id: 'off', label: 'Off' }, { id: 'all', label: 'Every end' },
     ...(directional ? [{ id: 'from' as const, label: 'From end only' }, { id: 'to' as const, label: 'To end only' }] : []),
@@ -73,6 +75,14 @@
     conflict = null;
     if (plan.kind === 'none') { if (form.name.trim()) onclose(); return; }
     if (plan.kind === 'refused') { review = null; return; }
+    if (plan.kind === 'changed') {
+      // another device changed this type's shape: start again from it, the owner's values on screen
+      review = null;
+      conflict = plan.message;
+      const { o, f } = plain();
+      ({ opened, form } = resume(projection, id, template, o, f));
+      return;
+    }
     if (plan.kind === 'blocked') { review = null; conflict = plan.message; return; }
     if (plan.kind === 'review') { review = plan.preview; return; }
     review = null;
@@ -80,10 +90,12 @@
   }
   function save(e?: SubmitEvent) {
     e?.preventDefault();
-    act(planSave(projection, account, id, opened, form, template, canWrite));
+    const { o, f } = plain();
+    act(planSave(projection, account, id, o, f, template, canWrite));
   }
   function apply() {
-    if (review) act(confirmApply(projection, account, id, opened, form, template, canWrite, review));
+    const { o, f } = plain();
+    if (review) act(confirmApply(projection, account, id, o, f, template, canWrite, $state.snapshot(review) as TypePreview));
   }
   function remove() {
     if (blocked) return;
