@@ -110,6 +110,7 @@ export function deviceChatGuard(p: Projection, accountId: string, viewingAs: str
     visible(channel) {
       if (!knownChannel(channel)) return false;
       if (!mayBeAffected(channel)) return true;
+      if (acting) return identity.query({ deviceList: true }, at()).deviceList?.[channel.id] === true;
       const access = identity.resolution(channel.id, null, at()).chatAccess as { visible?: boolean } | null;
       return access?.visible === true;
     },

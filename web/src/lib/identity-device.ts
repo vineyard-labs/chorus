@@ -182,9 +182,10 @@ export function deviceIdentity(
     const hit = cache.get(key);
     if (hit && now >= hit.at && now < hit.expiresAt) return hit.value;
     presence ??= devicePresence(p, accountId);
-    if (query?.channel) chats ??= deviceChats(p, ancestors);
+    const needsChats = query?.channel || query?.deviceList;
+    if (needsChats) chats ??= deviceChats(p, ancestors);
     cfgProjection ??= identityProjection(p);
-    const moment: IdentityMoment = { at: now, presence, reader, chats: query?.channel ? chats : undefined };
+    const moment: IdentityMoment = { at: now, presence, reader, chats: needsChats ? chats : undefined };
     if (query) moment.query = query;
     const cfg: IdentityCfg = { projection: cfgProjection, account: accountId };
     const value = core.identityResolve(cfg, moment);

@@ -2806,6 +2806,8 @@ struct IdentityCfgIn {
 
 #[derive(Deserialize, Default)]
 struct IdentityQueryIn {
+    #[serde(default, rename = "deviceList")]
+    device_list: bool,
     #[serde(default, rename = "deviceView")]
     device_view: bool,
     #[serde(default)]
@@ -2840,6 +2842,8 @@ struct IdentityMomentIn {
 
 #[derive(serde::Serialize)]
 struct IdentityResolutionOut<'a> {
+    #[serde(rename = "deviceList", skip_serializing_if = "Option::is_none")]
+    device_list: Option<std::collections::BTreeMap<&'a str, bool>>,
     counted: &'a crate::identity::expand::Counted,
     #[serde(rename = "chatAccess")]
     chat_access: Option<crate::identity::access::ChatAccess>,
@@ -2932,6 +2936,17 @@ pub fn identity_resolve(cfg_json: &str, moment_json: &str) -> Result<String, Str
     );
     let (_, gt) = crate::identity::timed_bounds(&cfg, m.at);
     let out = IdentityResolutionOut {
+        device_list: m.query.as_ref().filter(|q| q.device_list).map(|_| {
+            use crate::identity::access::{Query, resolve_queries};
+            m.chats
+                .keys()
+                .map(|id| {
+                    let q = Query { channel: Some(id), device_view: true, ..Default::default() };
+                    let answer = resolve_queries(&cfg, &counted, &m.chats, m.reader.as_deref(), q);
+                    (id.as_str(), answer.chat.is_some_and(|a| a.visible))
+                })
+                .collect()
+        }),
         counted: &counted,
         chat_access: answers.chat,
         speak: answers.speak,

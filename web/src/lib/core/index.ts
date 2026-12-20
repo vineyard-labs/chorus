@@ -90,6 +90,7 @@ export interface IdentityCfg { config?: Json; projection?: Json; account?: strin
 /** Optional stage-4 query inputs; an absent key is not asked and stays null in the DTO.
  *  `listed: null` is an unrestricted audience, `[]` is restricted to nobody. */
 export interface IdentityQuery {
+  deviceList?: boolean;
   /** Apply the device-only internal chat list and composer restrictions (§5.7). */
   deviceView?: boolean;
   channel?: string | null;
@@ -107,6 +108,7 @@ export interface IdentityMoment {
 }
 /** R2r device resolver DTO: all 13 keys always present; unrequested query results are null. */
 export interface IdentityResolution {
+  deviceList?: Record<string, boolean>;
   counted: Json;
   chatAccess: Json;
   maySpeak: boolean | null;
