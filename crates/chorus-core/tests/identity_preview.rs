@@ -21,12 +21,13 @@ fn preview_removed_suppression() {
 
 #[test]
 fn preview_conditional_budget() {
+    // 1. Over-cap workload: 100 conditional rows (800 distinct atoms) + 20 DMs.
+    // D-545 does not sample above ATOM_CAP; it marks all 100 relevant rows incomplete immediately.
     let mut members = json!({"a":{"id":"a"},"b":{"id":"b"}});
     let mut rows = vec![];
     for i in 0..100 {
         let mut r = row(&format!("r{i}"));
         let mut any = vec![];
-        // Each adjacent pair has identical witnesses. Distinct pairs use disjoint triggers.
         for j in 0..16 {
             let id = format!("m{}", (i / 2) * 16 + j);
             members[&id] = json!({"id":id});
@@ -40,21 +41,48 @@ fn preview_conditional_budget() {
         let id = format!("d{i}");
         moment["chats"][&id] = json!({"id":id,"kind":"member_dm","space":"dm","listed":["b"]});
     }
-    let cfg=json!({"config":{"account_id":"us","members":members,"types":{"t":{"id":"t","directional":true}},"relations":rows}}).to_string();
+    let cfg = json!({"config":{"account_id":"us","members":members,"types":{"t":{"id":"t","directional":true}},"relations":rows}}).to_string();
     let start = std::time::Instant::now();
     let output = api::identity_preview_type(&cfg, &moment.to_string(), &change().to_string()).unwrap();
-    eprintln!("100 conditional rows, 20 chats: {:?}", start.elapsed());
+    eprintln!("100 conditional rows (over cap), 20 chats: {:?}", start.elapsed());
     let p: Value = serde_json::from_str(&output).unwrap();
-    // Sixteen unique witness groups exhaust the cap; r0 and r1 share all sixteen
-    // witnesses so both are checked together, leaving r2..r99 (98 rows) incomplete.
-    assert_eq!(p["scenarios"].as_array().unwrap().len(), 16);
-    let lines = p["conditional"].as_array().unwrap();
-    assert_eq!(lines.len(), 32, "{p}");
-    assert!(lines.contains(&json!("When m15 is here: a will see b's private chats (20 chats: d0, d1, +18 more).")));
-    assert!(lines.contains(&json!("When m0 is here: b will see a's private chats.")));
-    assert_eq!(p["incomplete"].as_array().unwrap().len(), 98);
-    assert_eq!(p["impossible_conditions"], json!([]));
+    assert_eq!(p["gains"], json!([]));
+    assert_eq!(p["losses"], json!([]));
+    assert_eq!(p["conditional"], json!([]));
+    assert_eq!(p["incomplete"].as_array().unwrap().len(), 100);
+    assert!(p["incomplete_warning"].as_str().is_some());
     assert_eq!(p["no_access_change"], Value::Null);
+
+    // 2. Worst-case at-cap workload: 8 independent conditional rows (2^8 = 256 distinct
+    // eligibility combinations) + 20 loaded DMs.
+    let mut cap_members = json!({"a":{"id":"a"},"b":{"id":"b"}});
+    let mut cap_rows = vec![];
+    for i in 0..8 {
+        let trig = format!("g{i}");
+        let end = format!("e{i}");
+        cap_members[&trig] = json!({"id":trig});
+        cap_members[&end] = json!({"id":end});
+        cap_rows.push(json!({
+            "id": format!("c{i}"),
+            "type_id": "t",
+            "ends": [{"role":"from","kind":"member","id":end},{"role":"to","kind":"member","id":"b"}],
+            "condition": {"present":{"who":{"member":trig}}}
+        }));
+    }
+    let cap_cfg = json!({"config":{"account_id":"us","members":cap_members,"types":{"t":{"id":"t","directional":true}},"relations":cap_rows}}).to_string();
+    let start = std::time::Instant::now();
+    let cap_out = api::identity_preview_type(&cap_cfg, &moment.to_string(), &change().to_string()).unwrap();
+    eprintln!("8 independent conditional rows (at cap = 256 assignments), 20 chats: {:?}", start.elapsed());
+    let cp: Value = serde_json::from_str(&cap_out).unwrap();
+    assert_eq!(cp["incomplete"], json!([]), "{cp}");
+    assert_eq!(cp["incomplete_warning"], Value::Null);
+    assert_eq!(cp["conditional"].as_array().unwrap().len(), 16, "{cp}");
+    assert!(
+        cp["conditional"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("When g7 is here: e7 will see b's private chats (20 chats: d0, d1, +18 more)."))
+    );
 }
 
 #[test]
@@ -259,13 +287,41 @@ fn preview_cover_invariant_property() {
         OneShown { a: String, b: String, scope: &'static str },
     }
 
+    impl OracleFact {
+        fn endpoints(&self) -> (&str, &str) {
+            match self {
+                OracleFact::See { from, to }
+                | OracleFact::Act { from, to }
+                | OracleFact::SeeMessages { from, to }
+                | OracleFact::Present { from, to, .. } => (from, to),
+                OracleFact::Inseparable { a, b } | OracleFact::OneShown { a, b, .. } => (a, b),
+            }
+        }
+        fn is_access(&self) -> bool {
+            !matches!(self, OracleFact::OneShown { .. })
+        }
+    }
+
     fn member_name(id: &str) -> &str {
         match id {
             "a" => "Ember",
             "b" => "Kai",
             "c" => "Sol",
+            "d" => "Dee",
             "g" => "Gil",
             "h" => "Hal",
+            other => other,
+        }
+    }
+
+    fn name_to_id(name: &str) -> &str {
+        match name {
+            "Ember" => "a",
+            "Kai" => "b",
+            "Sol" => "c",
+            "Dee" => "d",
+            "Gil" => "g",
+            "Hal" => "h",
             other => other,
         }
     }
@@ -274,24 +330,20 @@ fn preview_cover_invariant_property() {
         match p {
             "mentions" => "@front",
             "reading" => "reads",
-            "polls" => "polls",
-            "typing" => "typing",
-            "announcements" => "announcements",
+            "chat_alerts" => "chat alerts",
+            "access" => "access",
+            "authorship" => "authorship",
             other => other,
         }
     }
 
-    fn is_access_fact(f: &OracleFact) -> bool {
-        !matches!(f, OracleFact::OneShown { .. })
-    }
-
-    fn make_current(here: &[&str]) -> chorus_core::front_projection::Current {
+    fn make_current(here: &[String]) -> chorus_core::front_projection::Current {
         let sys = chorus_core::front_system::System::legacy(
             "us",
             here.iter()
                 .map(|id| chorus_core::front_system::Presence {
                     subject_type: chorus_core::front::SubjectType::Member,
-                    subject_id: (*id).into(),
+                    subject_id: id.clone(),
                     layer_id: "front".into(),
                     is_primary: true,
                 })
@@ -300,10 +352,65 @@ fn preview_cover_invariant_property() {
         chorus_core::front_projection::Current { resolved: sys.resolve(), system: sys }
     }
 
-    // Independent oracle: computes signed facts directly from resolve() + access::chat_answer()
+    // Independent atom collector: inspects raw rows directly without calling preview::*.
+    fn independent_assignments(
+        cfg_before: &Config,
+        cfg_after: &Config,
+        now: i64,
+        here_now: &[&str],
+    ) -> Vec<(i64, Vec<String>)> {
+        fn walk_members(v: &Value, out: &mut BTreeSet<String>) {
+            if let Some(m) = v.get("present").and_then(|p| p["who"]["member"].as_str()) {
+                out.insert(m.to_owned());
+            }
+            for k in ["all", "any"] {
+                for x in v.get(k).and_then(Value::as_array).into_iter().flatten() {
+                    walk_members(x, out);
+                }
+            }
+            if let Some(x) = v.get("not") {
+                walk_members(x, out);
+            }
+        }
+        let mut atom_members = BTreeSet::new();
+        let mut times = BTreeSet::from([now]);
+        for cfg in [cfg_before, cfg_after] {
+            for r in &cfg.relations {
+                if let Some(e) = &r.condition {
+                    walk_members(e, &mut atom_members);
+                }
+                if let Some(s) = r.since_at.filter(|&s| s > now) {
+                    times.insert(s);
+                }
+                if let Some(u) = r.until_at.filter(|&u| u > now) {
+                    times.insert(u);
+                }
+            }
+        }
+        let atom_list: Vec<String> = atom_members.into_iter().collect();
+        let base_other: Vec<String> =
+            here_now.iter().map(|s| (*s).to_owned()).filter(|id| !atom_list.contains(id)).collect();
+        let mut out = Vec::new();
+        for at in times {
+            for mask in 0..(1usize << atom_list.len()) {
+                let mut here = base_other.clone();
+                for (i, id) in atom_list.iter().enumerate() {
+                    if (mask >> i) & 1 != 0 {
+                        here.push(id.clone());
+                    }
+                }
+                here.sort();
+                here.dedup();
+                out.push((at, here));
+            }
+        }
+        out
+    }
+
+    // Independent oracle: computes signed facts directly from resolve() + access::chat()
     // + access::audience() + BFS over present_edges + inseparable + hidden_fronts/lists.
     // Never calls preview::* or reads preview output as ground truth.
-    fn independent_facts(cfg: &Config, at: i64, here: &[&str], check_one_shown: bool) -> BTreeSet<OracleFact> {
+    fn independent_facts(cfg: &Config, at: i64, here: &[String], check_one_shown: bool) -> BTreeSet<OracleFact> {
         let cur = make_current(here);
         let mom = Moment { at, presence: &cur, reader: None };
         let res = resolve(cfg, &mom);
@@ -375,18 +482,18 @@ fn preview_cover_invariant_property() {
             }
         }
         if check_one_shown {
-            // Probe each unordered member pair alongside `here` (excluding other non-trigger members
-            // would alter conditions; instead test pair union with condition triggers g/h from `here`).
-            let triggers: Vec<&str> = here.iter().copied().filter(|id| *id == "g" || *id == "h").collect();
-            let core_members = ["a", "b", "c"];
+            let triggers: Vec<String> = here.iter().filter(|id| *id == "g" || *id == "h").cloned().collect();
+            let core_members = ["a", "b", "c", "d"];
             for i in 0..core_members.len() {
                 for j in (i + 1)..core_members.len() {
                     let (u, v) = (core_members[i], core_members[j]);
                     if !cfg.members.contains_key(u) || !cfg.members.contains_key(v) {
                         continue;
                     }
-                    let mut pair_here = vec![u, v];
-                    pair_here.extend(triggers.iter().copied());
+                    let mut pair_here = vec![u.to_owned(), v.to_owned()];
+                    pair_here.extend(triggers.iter().cloned());
+                    pair_here.sort();
+                    pair_here.dedup();
                     let pcur = make_current(&pair_here);
                     let pmom = Moment { at, presence: &pcur, reader: None };
                     let pres = resolve(cfg, &pmom);
@@ -403,56 +510,130 @@ fn preview_cover_invariant_property() {
         out
     }
 
-    fn line_matches_fact(p: &Value, gain: bool, fact: &OracleFact) -> bool {
-        let arr = |k: &str| -> Vec<&str> {
-            p[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default()
-        };
-        let cond = arr("conditional");
-        fn strip_prefix(line: &str) -> &str {
-            line.split_once(": ").map_or(line, |(_, rest)| rest)
+    #[derive(Clone, Debug)]
+    struct LineCond {
+        min_at: i64,
+        present: Vec<String>,
+        absent: Vec<String>,
+    }
+
+    impl LineCond {
+        fn unconditional() -> Self {
+            Self { min_at: i64::MIN, present: vec![], absent: vec![] }
         }
-        let check_pool = |primary: Vec<&str>, pred: &dyn Fn(&str) -> bool| -> bool {
-            primary.iter().any(|l| pred(l)) || cond.iter().any(|l| pred(strip_prefix(l)))
+        fn holds(&self, at: i64, here: &[String]) -> bool {
+            at >= self.min_at
+                && self.present.iter().all(|id| here.contains(id))
+                && self.absent.iter().all(|id| !here.contains(id))
+        }
+    }
+
+    fn parse_date_ms(date: &str) -> i64 {
+        match date {
+            "1970-01-01" => 0,
+            "1970-01-02" => 86_400_000,
+            "1970-01-03" => 172_800_000,
+            other => panic!("unexpected date in oracle: {other}"),
+        }
+    }
+
+    fn parse_cond_prefix(prefix: &str) -> LineCond {
+        let mut cond = LineCond::unconditional();
+        let rest = if let Some(after) = prefix.strip_prefix("Starting ") {
+            if let Some((date, when)) = after.split_once(", when ") {
+                cond.min_at = parse_date_ms(date);
+                when
+            } else {
+                cond.min_at = parse_date_ms(after);
+                return cond;
+            }
+        } else if let Some(when) = prefix.strip_prefix("When ") {
+            when
+        } else {
+            panic!("unexpected conditional prefix: {prefix}");
         };
+        let mut cursor = rest;
+        if let Some((names_part, tail)) =
+            cursor.split_once(" are both here and ").or_else(|| cursor.split_once(" are here and "))
+        {
+            for n in names_part.split(" and ") {
+                cond.present.push(name_to_id(n.trim()).to_owned());
+            }
+            cursor = tail;
+        } else if let Some(names_part) =
+            cursor.strip_suffix(" are both here").or_else(|| cursor.strip_suffix(" are here"))
+        {
+            for n in names_part.split(" and ") {
+                cond.present.push(name_to_id(n.trim()).to_owned());
+            }
+            return cond;
+        }
+        for clause in cursor.split(" and ") {
+            let clause = clause.trim();
+            if let Some(n) = clause.strip_suffix(" is here") {
+                cond.present.push(name_to_id(n.trim()).to_owned());
+            } else if let Some(n) = clause.strip_suffix(" is away") {
+                cond.absent.push(name_to_id(n.trim()).to_owned());
+            } else {
+                panic!("unparsed condition clause '{clause}' in '{prefix}'");
+            }
+        }
+        cond
+    }
+
+    fn body_matches_fact(bucket: &str, body: &str, gain: bool, fact: &OracleFact) -> bool {
+        let expected_bucket = match fact {
+            OracleFact::OneShown { .. } => "display",
+            OracleFact::Inseparable { .. } => {
+                if gain {
+                    "losses"
+                } else {
+                    "gains"
+                }
+            }
+            _ => {
+                if gain {
+                    "gains"
+                } else {
+                    "losses"
+                }
+            }
+        };
+        if bucket != "conditional" && bucket != expected_bucket {
+            return false;
+        }
         match fact {
             OracleFact::See { from, to } => {
                 let (a, b) = (member_name(from), member_name(to));
                 let will = if gain { "will" } else { "will no longer" };
-                let pat = format!("{a} {will} see {b}'s private chats");
-                check_pool(arr(if gain { "gains" } else { "losses" }), &|body| body.contains(&pat))
+                body.contains(&format!("{a} {will} see {b}'s private chats"))
             }
             OracleFact::Act { from, to } => {
                 let (a, b) = (member_name(from), member_name(to));
                 let generic =
                     format!("{a} {} speak in private chats kept to {b}.", if gain { "can" } else { "can no longer" });
                 let named_prefix = format!("{a} {} be able to speak in ", if gain { "will" } else { "will no longer" });
-                check_pool(arr(if gain { "gains" } else { "losses" }), &|body| {
-                    body == generic || (body.starts_with(&named_prefix) && to == "b" && body.contains('B'))
-                })
+                body == generic || (body.starts_with(&named_prefix) && to == "b" && body.contains("(B)"))
             }
             OracleFact::SeeMessages { from, to } => {
                 let (a, b) = (member_name(from), member_name(to));
-                let pat = format!("{a} {} read messages kept to {b}.", if gain { "will" } else { "will no longer" });
-                check_pool(arr(if gain { "gains" } else { "losses" }), &|body| body.contains(&pat))
+                body.contains(&format!(
+                    "{a} {} read messages kept to {b}.",
+                    if gain { "will" } else { "will no longer" }
+                ))
             }
             OracleFact::Inseparable { a, b } => {
                 let (na, nb) = (member_name(a), member_name(b));
                 let will = if gain { "will" } else { "will no longer" };
-                let pat1 = format!("{na} and {nb} {will} both be excluded");
-                let pat2 = format!("{nb} and {na} {will} both be excluded");
-                check_pool(arr(if gain { "losses" } else { "gains" }), &|body| {
-                    body.starts_with(&pat1) || body.starts_with(&pat2)
-                })
+                body.starts_with(&format!("{na} and {nb} {will} both be excluded"))
+                    || body.starts_with(&format!("{nb} and {na} {will} both be excluded"))
             }
             OracleFact::Present { from, to, purpose } => {
                 let (a, b) = (member_name(from), member_name(to));
                 let will = if gain { "will" } else { "will no longer" };
                 let start = format!("When {b} counts for ");
                 let end = format!(", {a} {will} count too.");
-                let lbl = purpose_label(purpose);
-                check_pool(arr(if gain { "gains" } else { "losses" }), &|body| {
-                    body.starts_with(&start) && body.contains(lbl) && body.ends_with(&end)
-                })
+                body.starts_with(&start) && body.contains(purpose_label(purpose)) && body.ends_with(&end)
             }
             OracleFact::OneShown { a, b, scope } => {
                 let (na, nb) = (member_name(a), member_name(b));
@@ -461,53 +642,138 @@ fn preview_cover_invariant_property() {
                     "lists" => "in your member lists",
                     _ => "to friends",
                 };
-                let start1 = if gain {
-                    format!("Only one of {na} and {nb} will show")
+                let (p1, p2) = if gain {
+                    (format!("Only one of {na} and {nb} will show"), format!("Only one of {nb} and {na} will show"))
                 } else {
-                    format!("{na} and {nb} will be able to show together")
+                    (
+                        format!("{na} and {nb} will be able to show together"),
+                        format!("{nb} and {na} will be able to show together"),
+                    )
                 };
-                let start2 = if gain {
-                    format!("Only one of {nb} and {na} will show")
-                } else {
-                    format!("{nb} and {na} will be able to show together")
-                };
-                check_pool(arr("display"), &|body| {
-                    (body.starts_with(&start1) || body.starts_with(&start2)) && body.contains(scope_phrase)
-                })
+                (body.starts_with(&p1) || body.starts_with(&p2)) && body.contains(scope_phrase)
             }
         }
+    }
+
+    fn parsed_lines(p: &Value) -> Vec<(&'static str, LineCond, String)> {
+        let mut out = Vec::new();
+        for bucket in ["gains", "losses", "display"] {
+            for l in p[bucket].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                out.push((bucket, LineCond::unconditional(), l.to_owned()));
+            }
+        }
+        for l in p["conditional"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let (prefix, body) = l.split_once(": ").unwrap_or_else(|| panic!("missing ': ' in conditional line: {l}"));
+            out.push(("conditional", parse_cond_prefix(prefix), body.to_owned()));
+        }
+        out
+    }
+
+    fn causing_rows_for(cfg_before: &Config, cfg_after: &Config, fact: &OracleFact) -> BTreeSet<String> {
+        let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut row_ends: Vec<(String, BTreeSet<String>)> = Vec::new();
+        for cfg in [cfg_before, cfg_after] {
+            for r in &cfg.relations {
+                let mut ids = BTreeSet::new();
+                for e in &r.ends {
+                    ids.insert(e.id.clone());
+                    if e.kind == EndKind::Group
+                        && let Some(g) = cfg.groups.get(&e.id)
+                    {
+                        ids.extend(g.members.iter().cloned());
+                    }
+                }
+                if let Some(first) = ids.iter().next() {
+                    for other in ids.iter().skip(1) {
+                        adj.entry(first.clone()).or_default().insert(other.clone());
+                        adj.entry(other.clone()).or_default().insert(first.clone());
+                    }
+                }
+                row_ends.push((r.id.clone(), ids));
+            }
+        }
+        let (u, v) = fact.endpoints();
+        let mut comp = BTreeSet::from([u.to_owned(), v.to_owned()]);
+        let mut q = VecDeque::from([u.to_owned(), v.to_owned()]);
+        while let Some(node) = q.pop_front() {
+            for next in adj.get(&node).into_iter().flatten() {
+                if comp.insert(next.clone()) {
+                    q.push_back(next.clone());
+                }
+            }
+        }
+        row_ends.into_iter().filter(|(_, ids)| ids.iter().any(|id| comp.contains(id))).map(|(id, _)| id).collect()
     }
 
     fn verify_preview_against_oracle(
         cfg_before: &Config,
         cfg_after: &Config,
         p: &Value,
-        moments: &[(i64, Vec<&str>)],
+        assignments: &[(i64, Vec<String>)],
         check_one_shown: bool,
-    ) -> Result<(), String> {
-        let incomplete = p["incomplete"].as_array().unwrap();
+    ) -> Result<(bool, bool), String> {
+        let incomplete: BTreeSet<&str> = p["incomplete"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         if incomplete.is_empty() != p["incomplete_warning"].is_null() {
             return Err(format!("incomplete/warning mismatch: {p}"));
         }
-        let warned = !incomplete.is_empty();
-        for (at, here) in moments {
+        let lines = parsed_lines(p);
+        let mut diffs_per_assignment: Vec<BTreeSet<(bool, OracleFact)>> = Vec::with_capacity(assignments.len());
+        let mut any_change = false;
+
+        for (at, here) in assignments {
             let fb = independent_facts(cfg_before, *at, here, check_one_shown);
             let fa = independent_facts(cfg_after, *at, here, check_one_shown);
-            for (gain, fact) in fb.difference(&fa).map(|f| (false, f)).chain(fa.difference(&fb).map(|f| (true, f))) {
-                if is_access_fact(fact) && !p["no_access_change"].is_null() {
+            let diff: BTreeSet<(bool, OracleFact)> = fb
+                .difference(&fa)
+                .map(|f| (false, f.clone()))
+                .chain(fa.difference(&fb).map(|f| (true, f.clone())))
+                .collect();
+            if !diff.is_empty() {
+                any_change = true;
+            }
+            for (gain, fact) in &diff {
+                if fact.is_access() && !p["no_access_change"].is_null() {
                     return Err(format!("false no_access_change on ({gain}, {fact:?}) at t={at} here={here:?}: {p}"));
                 }
-                if !warned && !line_matches_fact(p, gain, fact) {
-                    return Err(format!(
-                        "missing rendered line and no warning for ({gain}, {fact:?}) at t={at} here={here:?}: {p}"
-                    ));
+                let covered_here = lines
+                    .iter()
+                    .any(|(bucket, cond, body)| cond.holds(*at, here) && body_matches_fact(bucket, body, *gain, fact));
+                if !covered_here {
+                    if incomplete.is_empty() {
+                        return Err(format!(
+                            "missing rendered line true at t={at} here={here:?} and no warning for ({gain}, {fact:?}): {p}"
+                        ));
+                    }
+                    let causing = causing_rows_for(cfg_before, cfg_after, fact);
+                    if !causing.iter().any(|id| incomplete.contains(id.as_str())) {
+                        return Err(format!(
+                            "warning does not name any causing row ({causing:?}) for uncovered ({gain}, {fact:?}) at t={at} here={here:?}: {p}"
+                        ));
+                    }
+                }
+            }
+            diffs_per_assignment.push(diff);
+        }
+
+        // Soundness check: every rendered line's stated condition must only hold in assignments
+        // where at least one matching fact actually changes (catches dropped/weakened conditions).
+        for (bucket, cond, body) in &lines {
+            for ((at, here), diff) in assignments.iter().zip(&diffs_per_assignment) {
+                if cond.holds(*at, here) {
+                    let backed = diff.iter().any(|(gain, fact)| body_matches_fact(bucket, body, *gain, fact));
+                    if !backed {
+                        return Err(format!(
+                            "unsound line in {bucket} ('{body}', cond={cond:?}) claims change at t={at} here={here:?} where no matching fact changed (diff={diff:?}): {p}"
+                        ));
+                    }
                 }
             }
         }
-        Ok(())
+
+        Ok((any_change, !incomplete.is_empty()))
     }
 
-    // Negative control: drop ONE transitive line (a->c) while keeping neighboring lines (a->b, b->c)
+    // Negative control 1: drop ONE transitive line (a->c) while keeping neighboring lines (a->b, b->c)
     // and no warning. The per-fact oracle MUST catch this drop.
     {
         let cfg_val = json!({
@@ -530,17 +796,60 @@ fn preview_cover_invariant_property() {
         let cfg_before: Config = serde_json::from_value(cfg_val["config"].clone()).unwrap();
         let mut cfg_after = cfg_before.clone();
         cfg_after.types.insert("t".into(), serde_json::from_value(after_ty).unwrap());
-        let moments = vec![(0, vec![])];
-        verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &moments, false)
+        let assignments = independent_assignments(&cfg_before, &cfg_after, 0, &[]);
+        verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &assignments, false)
             .expect("unmodified transitive preview should pass oracle");
-        // Drop ONLY the transitive line (Ember -> Sol) while keeping Ember->Kai and Kai->Sol.
         let gains = p["gains"].as_array_mut().unwrap();
         let before_len = gains.len();
         gains.retain(|line| !line.as_str().unwrap().contains("Ember will see Sol's private chats"));
         assert_eq!(gains.len() + 1, before_len, "expected transitive Ember->Sol line");
-        let err = verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &moments, false)
-            .expect_err("negative control MUST catch dropped transitive line while neighbors remain");
+        let err = verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &assignments, false)
+            .expect_err("negative control 1 MUST catch dropped transitive line while neighbors remain");
         assert!(err.contains("See { from: \"a\", to: \"c\" }"), "unexpected error: {err}");
+    }
+
+    // Negative control 2: drop a conditional line's condition (render it unconditionally or as true
+    // only now). The per-assignment soundness + completeness oracle MUST catch both mutations.
+    {
+        let cfg_val = json!({
+            "config": {
+                "account_id": "us",
+                "members": {"a":{"id":"a"},"b":{"id":"b"},"g":{"id":"g"}},
+                "types": {"t": {"id":"t","directional":true}},
+                "relations": [{
+                    "id":"ab","type_id":"t",
+                    "ends":[{"role":"from","kind":"member","id":"a"},{"role":"to","kind":"member","id":"b"}],
+                    "condition":{"present":{"who":{"member":"g"}}}
+                }]
+            }
+        });
+        let after_ty = json!({"id":"t","directional":true,"effects":{"see":"forward"}});
+        let moment_val = json!({"at":0,"names":{"a":"Ember","b":"Kai","g":"Gil"}});
+        let p_orig: Value = serde_json::from_str(
+            &api::identity_preview_type(&cfg_val.to_string(), &moment_val.to_string(), &after_ty.to_string()).unwrap(),
+        )
+        .unwrap();
+        let cfg_before: Config = serde_json::from_value(cfg_val["config"].clone()).unwrap();
+        let mut cfg_after = cfg_before.clone();
+        cfg_after.types.insert("t".into(), serde_json::from_value(after_ty).unwrap());
+        let assignments = independent_assignments(&cfg_before, &cfg_after, 0, &[]);
+        verify_preview_against_oracle(&cfg_before, &cfg_after, &p_orig, &assignments, false)
+            .expect("unmodified conditional preview should pass oracle");
+
+        // 2a: Drop condition completely (move conditional line to unconditional gains).
+        let mut p_uncond = p_orig.clone();
+        p_uncond["conditional"] = json!([]);
+        p_uncond["gains"] = json!(["While Ember is here, Ember will see Kai's private chats."]);
+        let err = verify_preview_against_oracle(&cfg_before, &cfg_after, &p_uncond, &assignments, false)
+            .expect_err("negative control 2a MUST catch conditional line rendered as unconditional");
+        assert!(err.contains("unsound line"), "unexpected error: {err}");
+
+        // 2b: Replace condition with one that holds only now (Gil away instead of Gil here).
+        let mut p_wrong_cond = p_orig.clone();
+        p_wrong_cond["conditional"] = json!(["When Gil is away: Ember will see Kai's private chats."]);
+        let err = verify_preview_against_oracle(&cfg_before, &cfg_after, &p_wrong_cond, &assignments, false)
+            .expect_err("negative control 2b MUST catch condition true only now");
+        assert!(err.contains("missing rendered line true at"), "unexpected error: {err}");
     }
 
     // Regression: mixed unconditional + conditional Present purposes must not drop the conditional one.
@@ -558,16 +867,17 @@ fn preview_cover_invariant_property() {
         "{p}"
     );
 
-    // Deterministic xorshift64 over small randomised relation graphs (2-4 rows, conditions on/off,
-    // pref-backed Contains bridges, future since_at, other-type conditionals).
-    let mut state: u64 = 0x5EED_60BD_851A_CAFE;
+    // Deterministic xorshift64 over small randomised relation graphs (2-5 rows, 3-5 members,
+    // exclusive types with presence-dependent winners, until_at/since_at boundaries, non-edited
+    // conditional duplicates, pref-backed Contains bridges).
+    let mut state: u64 = 0x5EED_D545_CAFE_BABE;
     let mut next = || -> usize {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
         state as usize
     };
-    let members_pool = ["a", "b", "c"];
+    let members_pool = ["a", "b", "c", "d"];
     let cond_choices = [
         None,
         Some(json!({"present":{"who":{"member":"g"}}})),
@@ -590,31 +900,17 @@ fn preview_cover_invariant_property() {
     let stable_a = legacy_contains_id("us", "a");
     let stable_c = legacy_contains_id("us", "c");
 
-    // Exhaustive witness grid over all {g, h} truth assignments × {now, future}.
-    fn exhaustive_moments<'a>(here: &[&'a str], has_future: bool) -> Vec<(i64, Vec<&'a str>)> {
-        let mut out = vec![
-            (0, here.to_vec()),
-            (0, vec![]),
-            (0, vec!["g"]),
-            (0, vec!["h"]),
-            (0, vec!["g", "h"]),
-            (0, vec!["a", "b"]),
-        ];
-        if has_future {
-            out.push((86_400_000, vec![]));
-            out.push((86_400_000, vec!["g"]));
-            out.push((86_400_000, vec!["h"]));
-            out.push((86_400_000, vec!["g", "h"]));
-        }
-        out
-    }
+    let mut exact_verified = 0usize;
+    let mut warned_count = 0usize;
+    let mut no_time_boundary_warned = 0usize;
 
     for case_idx in 0..160 {
         let use_contains_pref = case_idx % 5 == 0;
         let directional = use_contains_pref || next().is_multiple_of(2);
         let transitive = use_contains_pref || next().is_multiple_of(2);
-        let reciprocal = !use_contains_pref && directional && next().is_multiple_of(4);
-        let exclusive = if !use_contains_pref && next().is_multiple_of(4) { json!(true) } else { json!(false) };
+        let reciprocal = !use_contains_pref && directional && next().is_multiple_of(5);
+        let exclusive = if !use_contains_pref && next().is_multiple_of(3) { json!(true) } else { json!(false) };
+        let u_exclusive = next().is_multiple_of(2);
         let before_eff = effects_choices[next() % effects_choices.len()].clone();
         let after_eff = effects_choices[next() % effects_choices.len()].clone();
         let target_ty = if use_contains_pref { contains_ty_id.as_str() } else { "t" };
@@ -650,13 +946,13 @@ fn preview_cover_invariant_property() {
         let mut relations = Vec::new();
         let mut prefs = json!({"chat_exclude": {"X": ["c"]}});
         let mut groups = json!({});
-        let mut all_conditional_or_future = true;
-        let mut has_future = false;
+        let mut has_time_boundary = false;
         if use_contains_pref {
             groups = json!({"sub": {"id": "sub", "kind": "subsystem", "members": ["b"]}});
             prefs["member_subsystem"] = json!({"a": ["sub", "000000000002-0000-00000001"]});
             let cond = &cond_choices[next() % cond_choices.len()];
             let future = next().is_multiple_of(5);
+            let until = !future && next().is_multiple_of(5);
             let tombstoned = next().is_multiple_of(2);
             let mut bridge = json!({
                 "id": stable_a,
@@ -669,18 +965,16 @@ fn preview_cover_invariant_property() {
             }
             if future {
                 bridge["since_at"] = json!(86_400_000);
-                has_future = true;
+                has_time_boundary = true;
             }
-            if cond.is_none() && !future {
-                all_conditional_or_future = false;
+            if until {
+                bridge["until_at"] = json!(86_400_000);
+                has_time_boundary = true;
             }
             relations.push(bridge);
-            // Optionally add an unrelated pref-only virtual Contains link for c -> sub.
             if next().is_multiple_of(2) {
                 prefs["member_subsystem"]["c"] = json!(["sub", "000000000002-0000-00000001"]);
-                all_conditional_or_future = false;
             } else {
-                // Or a conditional Contains row for c -> sub.
                 let mut rc = json!({
                     "id": stable_c,
                     "type_id": contains_ty_id,
@@ -692,12 +986,12 @@ fn preview_cover_invariant_property() {
                 relations.push(rc);
             }
         } else {
-            let n_rows = 2 + (next() % 3);
+            let n_rows = 2 + (next() % 2);
             for i in 0..n_rows {
                 let u = members_pool[next() % members_pool.len()];
                 let mut v = members_pool[next() % members_pool.len()];
                 if v == u {
-                    v = members_pool[(next() % 2 + 1) % members_pool.len()];
+                    v = members_pool[(next() % 3 + 1) % members_pool.len()];
                     if v == u {
                         v = if u == "a" { "b" } else { "a" };
                     }
@@ -712,16 +1006,16 @@ fn preview_cover_invariant_property() {
                     ],
                 });
                 let cond = &cond_choices[next() % cond_choices.len()];
-                let future = next().is_multiple_of(7);
+                let time_pick = next() % 10;
                 if let Some(c) = cond {
                     r["condition"] = c.clone();
                 }
-                if future {
+                if time_pick == 0 {
                     r["since_at"] = json!(86_400_000);
-                    has_future = true;
-                }
-                if cond.is_none() && !future {
-                    all_conditional_or_future = false;
+                    has_time_boundary = true;
+                } else if time_pick == 1 {
+                    r["until_at"] = json!(86_400_000);
+                    has_time_boundary = true;
                 }
                 match next() % 6 {
                     0 => {
@@ -735,25 +1029,41 @@ fn preview_cover_invariant_property() {
                 relations.push(r);
             }
         }
-        // Occasionally add a conditional row of another type u.
-        if next().is_multiple_of(3) {
-            relations.push(json!({
-                "id": "other_u",
+        // Add 0, 1, or 2 non-edited conditional/timed rows of type u (including duplicates and
+        // exclusive alternation pairs, covering Opus H1, Opus M2 and Astra H1 shapes).
+        let n_other = next() % 3;
+        for oi in 0..n_other {
+            let (ou, ov) = match (oi, next() % 3) {
+                (0, 0) => ("a", "b"),
+                (0, 1) => ("b", "d"),
+                (_, 2) => ("b", "c"),
+                _ => ("c", "a"),
+            };
+            let mut other_row = json!({
+                "id": format!("other_u{oi}"),
                 "type_id": "u",
-                "ends": [{"role":"peer","kind":"member","id":"c"},{"role":"peer","kind":"member","id":"a"}],
+                "ends": [{"role":"peer","kind":"member","id":ou},{"role":"peer","kind":"member","id":ov}],
                 "condition": cond_choices[1 + (next() % 4)].clone().unwrap(),
-            }));
+            });
+            if next().is_multiple_of(8) {
+                other_row["until_at"] = json!(86_400_000);
+                has_time_boundary = true;
+            }
+            relations.push(other_row);
         }
         let here = present_choices[next() % present_choices.len()];
         let own: Vec<Value> =
             here.iter().map(|id| json!({"subject_type":"member","subject_id":id,"layer_id":"front"})).collect();
         let mut types = serde_json::Map::new();
         types.insert(target_ty.into(), t_before);
-        types.insert("u".into(), json!({"id":"u","is_symmetric":true,"effects":{"inseparable":true}}));
+        types.insert(
+            "u".into(),
+            json!({"id":"u","is_symmetric":true,"exclusive":u_exclusive,"effects":{"inseparable":true,"see":"both"}}),
+        );
         let cfg_val = json!({
             "config": {
                 "account_id": "us",
-                "members": {"a":{"id":"a"},"b":{"id":"b"},"c":{"id":"c"},"g":{"id":"g"},"h":{"id":"h"}},
+                "members": {"a":{"id":"a"},"b":{"id":"b"},"c":{"id":"c"},"d":{"id":"d"},"g":{"id":"g"},"h":{"id":"h"}},
                 "groups": groups,
                 "types": types,
                 "relations": relations,
@@ -762,7 +1072,7 @@ fn preview_cover_invariant_property() {
         });
         let moment_val = json!({
             "at": 0,
-            "names": {"a":"Ember","b":"Kai","c":"Sol","g":"Gil","h":"Hal","d_b":"B","X":"X"},
+            "names": {"a":"Ember","b":"Kai","c":"Sol","d":"Dee","g":"Gil","h":"Hal","d_b":"B","X":"X"},
             "presence": {
                 "layers": {},
                 "fronts": {
@@ -780,27 +1090,32 @@ fn preview_cover_invariant_property() {
         .unwrap();
         assert_eq!(p["blocking_rows"], json!([]), "case {case_idx}: {p}");
 
-        if all_conditional_or_future {
-            assert!(
-                p["gains"].as_array().unwrap().is_empty()
-                    && p["losses"].as_array().unwrap().is_empty()
-                    && p["display"].as_array().unwrap().is_empty(),
-                "case {case_idx} leaked unconditional line: {p}"
-            );
-        }
-
         let cfg_before: Config = serde_json::from_value(cfg_val["config"].clone()).unwrap();
         let mut cfg_after = cfg_before.clone();
         cfg_after.types.insert(target_ty.into(), serde_json::from_value(t_after.clone()).unwrap());
         let check_one_shown =
             t_after["effects"].get("one_shown").is_some() || cfg_before.types[target_ty].effects.one_shown.is_some();
-        let moments = exhaustive_moments(here, has_future);
-        if let Err(err) = verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &moments, check_one_shown) {
-            panic!("type case {case_idx} (pref={use_contains_pref}): {err}\ncfg={cfg_val}\nchange={t_after}");
+        let assignments = independent_assignments(&cfg_before, &cfg_after, 0, here);
+        match verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &assignments, check_one_shown) {
+            Ok((changed, warned)) => {
+                if changed && !warned {
+                    exact_verified += 1;
+                }
+                if warned {
+                    warned_count += 1;
+                    if !has_time_boundary {
+                        no_time_boundary_warned += 1;
+                    }
+                }
+            }
+            Err(err) => {
+                panic!("type case {case_idx} (pref={use_contains_pref}): {err}\ncfg={cfg_val}\nchange={t_after}");
+            }
         }
     }
 
-    // 60 randomized Change::Relation edits (condition changes, overrides, deletions, pref-restored bridges).
+    // 60 randomized Change::Relation edits (condition/time changes, overrides, deletions,
+    // pref-restored bridges, exclusive alternation partners, non-edited conditional duplicates).
     for case_idx in 0..60 {
         let use_contains_pref = case_idx % 4 == 0;
         let base_eff = if use_contains_pref {
@@ -810,33 +1125,41 @@ fn preview_cover_invariant_property() {
         };
         let target_ty = if use_contains_pref { contains_ty_id.as_str() } else { "t" };
         let row_id_str = if use_contains_pref { stable_a.as_str() } else { "r0" };
-        let make_row = |cond: Option<Value>, future: bool, deleted: bool, eff: Option<Value>| {
-            let ends = if use_contains_pref {
-                json!([{"role":"from","kind":"member","id":"a"},{"role":"to","kind":"group","id":"sub"}])
-            } else {
-                json!([{"role":"from","kind":"member","id":"a"},{"role":"to","kind":"member","id":"b"}])
+        let make_row =
+            |cond: Option<Value>, since: Option<i64>, until: Option<i64>, deleted: bool, eff: Option<Value>| {
+                let ends = if use_contains_pref {
+                    json!([{"role":"from","kind":"member","id":"a"},{"role":"to","kind":"group","id":"sub"}])
+                } else {
+                    json!([{"role":"from","kind":"member","id":"a"},{"role":"to","kind":"member","id":"b"}])
+                };
+                let mut r = json!({
+                    "id": row_id_str,
+                    "type_id": target_ty,
+                    "deleted": deleted,
+                    "ends": ends,
+                });
+                if let Some(c) = cond {
+                    r["condition"] = c;
+                }
+                if let Some(s) = since {
+                    r["since_at"] = json!(s);
+                }
+                if let Some(u) = until {
+                    r["until_at"] = json!(u);
+                }
+                if let Some(e) = eff {
+                    r["effects"] = e;
+                }
+                r
             };
-            let mut r = json!({
-                "id": row_id_str,
-                "type_id": target_ty,
-                "deleted": deleted,
-                "ends": ends,
-            });
-            if let Some(c) = cond {
-                r["condition"] = c;
-            }
-            if future {
-                r["since_at"] = json!(86_400_000);
-            }
-            if let Some(e) = eff {
-                r["effects"] = e;
-            }
-            r
-        };
         let old_cond = cond_choices[next() % cond_choices.len()].clone();
         let new_cond = cond_choices[next() % cond_choices.len()].clone();
-        let old_future = next().is_multiple_of(5);
-        let new_future = next().is_multiple_of(5);
+        let old_since = next().is_multiple_of(5).then_some(86_400_000);
+        let new_since = next().is_multiple_of(5).then_some(86_400_000);
+        let old_until = (old_since.is_none() && next().is_multiple_of(6)).then_some(86_400_000);
+        let new_until = (new_since.is_none() && next().is_multiple_of(6)).then_some(86_400_000);
+        let mut has_time_boundary =
+            old_since.is_some() || new_since.is_some() || old_until.is_some() || new_until.is_some();
         let old_deleted = use_contains_pref && next().is_multiple_of(2);
         let new_deleted = if use_contains_pref { old_deleted } else { next().is_multiple_of(5) };
         let new_eff = match next() % 4 {
@@ -844,20 +1167,24 @@ fn preview_cover_invariant_property() {
             1 => Some(json!({"see": null})),
             _ => None,
         };
-        let r_old = make_row(old_cond, old_future, old_deleted, None);
-        let r_new = make_row(new_cond, new_future, new_deleted, new_eff);
+        let r_old = make_row(old_cond, old_since, old_until, old_deleted, None);
+        let r_new = make_row(new_cond, new_since, new_until, new_deleted, new_eff);
         let mut relations = vec![r_old];
-        if next().is_multiple_of(2) {
-            relations.push(json!({
-                "id": "r1",
-                "type_id": if use_contains_pref { "u" } else { target_ty },
-                "ends": if use_contains_pref {
-                    json!([{"role":"peer","kind":"member","id":"a"},{"role":"peer","kind":"member","id":"b"}])
-                } else {
-                    json!([{"role":"from","kind":"member","id":"b"},{"role":"to","kind":"member","id":"c"}])
-                },
+        let u_exclusive = next().is_multiple_of(2);
+        let n_other = 1 + (next() % 2);
+        for oi in 0..n_other {
+            let (ou, ov) = if oi == 0 { ("a", "b") } else { ("b", "c") };
+            let mut ro = json!({
+                "id": format!("other{oi}"),
+                "type_id": "u",
+                "ends": [{"role":"peer","kind":"member","id":ou},{"role":"peer","kind":"member","id":ov}],
                 "condition": cond_choices[1 + (next() % 4)].clone().unwrap(),
-            }));
+            });
+            if next().is_multiple_of(7) {
+                ro["until_at"] = json!(86_400_000);
+                has_time_boundary = true;
+            }
+            relations.push(ro);
         }
         let here = present_choices[next() % present_choices.len()];
         let own: Vec<Value> =
@@ -870,11 +1197,14 @@ fn preview_cover_invariant_property() {
         }
         let mut types = serde_json::Map::new();
         types.insert(target_ty.into(), json!({"id":target_ty,"directional":true,"transitive":true,"effects":base_eff}));
-        types.insert("u".into(), json!({"id":"u","is_symmetric":true,"priority":30,"effects":{"see":"both"}}));
+        types.insert(
+            "u".into(),
+            json!({"id":"u","is_symmetric":true,"exclusive":u_exclusive,"priority":30,"effects":{"see":"both","inseparable":true}}),
+        );
         let cfg_val = json!({
             "config": {
                 "account_id": "us",
-                "members": {"a":{"id":"a"},"b":{"id":"b"},"c":{"id":"c"},"g":{"id":"g"},"h":{"id":"h"}},
+                "members": {"a":{"id":"a"},"b":{"id":"b"},"c":{"id":"c"},"d":{"id":"d"},"g":{"id":"g"},"h":{"id":"h"}},
                 "groups": groups,
                 "types": types,
                 "relations": relations,
@@ -883,7 +1213,7 @@ fn preview_cover_invariant_property() {
         });
         let moment_val = json!({
             "at": 0,
-            "names": {"a":"Ember","b":"Kai","c":"Sol","g":"Gil","h":"Hal","d_b":"B","X":"X"},
+            "names": {"a":"Ember","b":"Kai","c":"Sol","d":"Dee","g":"Gil","h":"Hal","d_b":"B","X":"X"},
             "presence": {
                 "layers": {},
                 "fronts": {
@@ -906,9 +1236,33 @@ fn preview_cover_invariant_property() {
         cfg_after.relations.retain(|r| r.id != row_id_str);
         cfg_after.relations.push(serde_json::from_value(r_new.clone()).unwrap());
         let check_one_shown = base_eff.get("one_shown").is_some();
-        let moments = exhaustive_moments(here, old_future || new_future);
-        if let Err(err) = verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &moments, check_one_shown) {
-            panic!("rel case {case_idx} (pref={use_contains_pref}): {err}\ncfg={cfg_val}\nchange={r_new}");
+        let assignments = independent_assignments(&cfg_before, &cfg_after, 0, here);
+        match verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &assignments, check_one_shown) {
+            Ok((changed, warned)) => {
+                if changed && !warned {
+                    exact_verified += 1;
+                }
+                if warned {
+                    warned_count += 1;
+                    if !has_time_boundary {
+                        no_time_boundary_warned += 1;
+                    }
+                }
+            }
+            Err(err) => {
+                panic!("rel case {case_idx} (pref={use_contains_pref}): {err}\ncfg={cfg_val}\nchange={r_new}");
+            }
         }
     }
+
+    eprintln!(
+        "property oracle: exact_verified={exact_verified}, warned={warned_count}, no_time_boundary_warned={no_time_boundary_warned}"
+    );
+    // No blanket warning: every case without a future time boundary within cap must be verified
+    // 100% fact-by-fact with zero warnings.
+    assert!(exact_verified >= 120, "too few exact fact-by-fact verified cases: {exact_verified}");
+    assert_eq!(
+        no_time_boundary_warned, 0,
+        "unexpected warning on {no_time_boundary_warned} cases without time boundaries"
+    );
 }

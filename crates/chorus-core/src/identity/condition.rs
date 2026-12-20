@@ -1,6 +1,5 @@
 //! D-200 / D-443: the sole relationship-condition and offset-schedule interpreter.
 //! All moments, recorded presence and UTC transitions come from the caller.
-pub(super) mod scenarios;
 use super::{Config, TimeRules, lineage};
 use crate::{
     front::SubjectType,
@@ -55,6 +54,63 @@ pub fn visit_present<'a>(expr: &'a Value, f: &mut impl FnMut(PresentRef<'a>)) {
         }
     }
     walk(expr, f);
+}
+
+/// Visit every `time` clause leaf (`{"time": {...}}`) of a condition.
+pub(super) fn visit_time<'a>(expr: &'a Value, f: &mut impl FnMut(&'a Value)) {
+    fn walk<'a>(e: &'a Value, f: &mut impl FnMut(&'a Value)) {
+        if e.get("time").is_some() {
+            f(e);
+        }
+        for k in ["all", "any"] {
+            for x in e.get(k).and_then(Value::as_array).into_iter().flatten() {
+                walk(x, f);
+            }
+        }
+        if let Some(x) = e.get("not") {
+            walk(x, f);
+        }
+    }
+    walk(expr, f);
+}
+
+/// Format one `{"time": {...}}` leaf for §6.3 preview summaries.
+pub(super) fn describe_time(leaf: &Value, on: bool, system_term: &str) -> String {
+    let t = &leaf["time"];
+    let days = t["days"]
+        .as_array()
+        .map(|ds| {
+            ds.iter()
+                .filter_map(|d| {
+                    ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].get(d.as_u64()? as usize).copied()
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    format!(
+        "{}{}–{} {}({system_term} time)",
+        if on { "" } else { "outside " },
+        t["from"].as_str().unwrap_or_default(),
+        t["to"].as_str().unwrap_or_default(),
+        if days.is_empty() { days } else { days + " " },
+    )
+}
+
+/// Whether `rules` covers `at`.
+pub(super) fn has_offset(rules: &TimeRules, at: i64) -> bool {
+    offset(rules, at).is_some()
+}
+
+/// Active member ids referenced by a `present` clause at `at` (sorted, deduplicated).
+pub(super) fn active_subjects(cfg: &Config, at: i64, member: Option<&str>, group: Option<&str>) -> Vec<String> {
+    let mut ids: Vec<String> = subjects(cfg, at, member, group)
+        .into_iter()
+        .filter(|id| cfg.members.get(id).is_some_and(|m| m.active()))
+        .collect();
+    crate::sort::by(&mut ids, Ord::cmp);
+    ids.dedup();
+    ids
 }
 
 /// What an external viewer is shown for one front: named entries plus the layer ids where an

@@ -292,11 +292,13 @@ fn fixtures_pass() {
     let mut files = Vec::new();
     for area in std::fs::read_dir(root()).expect("fixtures dir") {
         let area = area.expect("entry").path();
-        // `access` has its own runner; `remap_batch` is what the apps' remap sheets write
-        // (`tests/remap_batch.rs` gives its batches to core); `upgrade_recovery` is an older build's
-        // saved state (`tests/upgrade_recovery.rs`)
-        let own_runner =
-            matches!(area.file_name().and_then(|n| n.to_str()), Some("access" | "remap_batch" | "upgrade_recovery"));
+        // `access`, `identity_preview`, `remap_batch` and `upgrade_recovery` each have their own
+        // dedicated test runner (`tests/access_fixtures.rs`, `tests/identity_preview.rs`,
+        // `tests/remap_batch.rs`, `tests/upgrade_recovery.rs`).
+        let own_runner = matches!(
+            area.file_name().and_then(|n| n.to_str()),
+            Some("access" | "identity_preview" | "remap_batch" | "upgrade_recovery")
+        );
         if area.is_dir() && !own_runner {
             for f in std::fs::read_dir(&area).expect("area dir") {
                 let f = f.expect("entry").path();

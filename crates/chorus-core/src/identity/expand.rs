@@ -1863,13 +1863,14 @@ impl Link {
 
 /// All rows before temporal/condition/exclusivity filtering, including §3.6 winners.
 pub(super) fn preview_rows(cfg: &Config) -> Vec<Relation> {
+    let contains_type = super::contains_type_id(&cfg.account_id);
     let mut rows = cfg.relations.clone();
     for link in containment_links(cfg) {
         if link.from_pref_only {
             if let Some(g) = &link.group {
                 rows.push(Relation {
                     id: link.relation.clone(),
-                    type_id: super::contains_type_id(&cfg.account_id),
+                    type_id: contains_type.clone(),
                     ends: link.ends(g),
                     ..Default::default()
                 });

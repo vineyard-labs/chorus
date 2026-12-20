@@ -1285,6 +1285,15 @@ pub fn contains_type_id(account: &str) -> String {
     stable_id(account, "reltype:contains")
 }
 
+/// Look up a type in `cfg.types`, falling back to the built-in Contains template before S1a
+/// materializes it.
+pub(super) fn lookup_type(cfg: &Config, type_id: &str) -> Option<RelType> {
+    cfg.types
+        .get(type_id)
+        .cloned()
+        .or_else(|| (type_id == contains_type_id(&cfg.account_id)).then(|| RelType::contains_for(&cfg.account_id)))
+}
+
 /// The stable id of the legacy `member_subsystem:` link's row (§3.6).
 pub fn legacy_contains_id(account: &str, member: &str) -> String {
     stable_id(account, &format!("contains:{member}"))

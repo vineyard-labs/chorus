@@ -18,38 +18,33 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `scenarios` lists changed chat answers only. A stored membership change and a visibility
   change can differ when nobody is here. Remap previews include `speaker_changes` for private
   DMs where changed speakers differ from readers, keyed by chat id with [before, after] ids.
-- The evaluator checks each synthetic witness. Without current timezone coverage, an
-  illustrative local week at offset zero supplies examples only. Current counts always use
-  recorded rules. Across one preview, search visits at most 256 branches, tries 16,384
-  presence candidates and advances 4,096 time boundaries (at most 1,024 per branch).
-  Each candidate pool holds at most 256 fronts. A truncated search marks the row
-  `incomplete`. Never describe it as proof a condition cannot match.
-- Attribution uses a cover model over at most 16 unique witness groups
-  `(at, prefix, system)` across witnessed effective rows (conditional or future rows
-  of the edited type and the old version of an edited row, via `expand::preview_rows`
-  so pref-restored tombstoned stable Contains bridges and pref-only virtual links are
-  treated identically to the resolver). Equal `(start, condition)` keys reuse both
-  search results and existing witness groups; unseen conditions past the cap mark
-  their rows `incomplete`.
-- Baseline (`now` and single-end probes) resolves the edit with witnessed rows removed
-  (`U`), masking any stable Contains bridge together with its `member_subsystem`
-  fallback while keeping unrelated links and conditional rows of other types intact.
-  Each witness group `g` claims `caused ∩ diff(U ∪ g.rows)` where
-  `caused = diff(full) \ diff(U)`, rendering once per scenario while caching `U` and
-  consecutive equal-row `U ∪ g.rows` pairs. Facts in `diff(U ∪ g.rows) \ diff(full)`
-  (masked by another active conditional row via exclusivity or override) are also
-  checked against coverage.
-- Cover guarantee: every changed fact in an evaluated scenario — baseline, the checked
-  witness groups, and a forced-on joint check (every matchable conditional/future row
-  of any type forced active at `now`, plus non-witnessed conditional rows masked off
-  and `old ∧ ¬new` / `new ∧ ¬old` probes on relation condition or start-time edits) —
-  either appears in a rendered line or leaves `incomplete` non-empty (showing
-  `incomplete_warning` and withholding `no_access_change`; an empty attributable row
-  set falls back to witnessed/edited row ids). The forced-on check intentionally
-  over-approximates (it may warn on chains whose conditions cannot hold together);
-  non-monotone multi-row interactions that require a specific subset of conditional
-  rows on and another subset off outside the evaluated scenarios are not exhaustively
-  enumerated past the bounded search and 16-group cap.
+- Exhaustive-or-warn enumeration (D-545): preview collects every non-expired effective row
+  (any type, via `expand::preview_rows`, so pref-restored tombstoned stable Contains bridges
+  and pref-only virtual links match the resolver) in the connected component of the edited
+  rows (including loaded chat membership/exclusions). From those relevant rows it extracts
+  deduplicated condition atoms — member/group/anyone presence (with layer/front splits where
+  named), linear timeline boundaries (`since_at`, `until_at`, and future non-reversed remaps
+  strictly after `now`), and reachable `time`-window bitmasks per interval (without current
+  timezone coverage, an illustrative offset-zero local week supplies examples only; current
+  counts always use recorded rules). Exclusivity winners are not atoms; the resolver decides
+  them from each assignment. Members not named by any atom stay at their real state `"now"`.
+- Cap (`ATOM_CAP = 8`, `MAX_ASSIGNMENTS = 256` total `(time_slice, presence)` assignments,
+  at most 16 distinct time windows and 1,024 time-stepper steps per interval): if the cap or
+  any guard is exceeded, preview does NOT sample — it marks all relevant rows `incomplete`
+  (setting `incomplete_warning` and withholding `no_access_change`). Never describe a cap hit
+  as proof a condition cannot match. Within the cap, a row of the edited set whose condition
+  never holds in any enumerated assignment is reported in `impossible_conditions`.
+- Exact §6.3 guarantee (D-545, asserted in debug builds): for every enumerated assignment
+  (cached by `(interval_idx, eligibility_before, eligibility_after)`), preview diffs before
+  and after facts. Each changed fact's exact change-set `S` is covered by up to `ATOM_CAP`
+  sound §6.3 cubes (`unconditional`, `When <summary>`, `Starting <date>`, or
+  `Starting <date>, when <summary>`) whose union equals `S` (no cube over-claims an
+  assignment where the fact does not change). Any fact whose change-set has no exact §6.3
+  cover (for example a loss upper-bounded by `until_at`, a non-renderable boundary/layer
+  split, or > 8 disjunctive cubes) puts its causing/gating relevant rows into `incomplete`
+  (turning on `incomplete_warning` and withholding `no_access_change`). Thus every changed
+  fact in every assignment is covered by a rendered line true in that assignment, or else
+  the incomplete warning is shown — never silent.
 
 ## Identity resolver bridge (R2r, 2026-12-18)
 

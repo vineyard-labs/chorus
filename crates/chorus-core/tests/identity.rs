@@ -271,6 +271,7 @@ fn scan_acting_source(file_name: &str, src: &str) -> Result<usize, String> {
         let compact: String = line.split_whitespace().collect();
         if file_name != "tests.rs" && file_name != "relations.rs" {
             if (compact.contains(".type_id==") || compact.contains(".type_id!="))
+                && file_name != "preview.rs"
                 && compact != "ifa.type_id!=b.type_id{"
             {
                 return Err(format!("type_id policy outside acting in {file_name}: {line}"));

@@ -1,11 +1,20 @@
-//! IDENTITY_STEP2 §5. Compare two ordinary resolutions, including synthetic moments.
+//! IDENTITY_STEP2 §5 / D-545: exhaustive-or-warn effect-change preview over condition atoms.
 //! Changes are complete editor snapshots, never LWW patches.
 use super::*;
 use crate::front::SubjectType;
-use crate::front_system::{Presence, System};
+use crate::front_system::{Front, Presence, System};
 use access::Chats;
 use expand::{Counted, Entry, Walk};
 use explain::{Copy, Words};
+use std::collections::VecDeque;
+
+/// Maximum presence-atom budget (2^ATOM_CAP assignments) for exhaustive enumeration (D-545).
+/// Above this cap, preview does not sample: it marks all relevant rows incomplete.
+const ATOM_CAP: usize = 8;
+const MAX_ASSIGNMENTS: usize = 1 << ATOM_CAP;
+const MAX_CUBES_PER_FACT: usize = ATOM_CAP;
+const MAX_TIME_STEPS: usize = 1024;
+const MAX_SCENARIOS: usize = 32;
 
 pub enum Change {
     Type(RelType),
@@ -58,12 +67,11 @@ pub struct ImpactPreview {
 }
 
 pub fn validate_shape_compatibility(cfg: &Config, ty: &RelType) -> Vec<String> {
-    let mut ids = vec![];
-    for row in expand::preview_rows(cfg) {
-        if row.type_id == ty.id && (ty.deleted || !ends_fit_type(ty, &row.ends)) {
-            ids.push(row.id);
-        }
-    }
+    let mut ids: Vec<_> = expand::preview_rows(cfg)
+        .into_iter()
+        .filter(|row| row.type_id == ty.id && (ty.deleted || !ends_fit_type(ty, &row.ends)))
+        .map(|row| row.id)
+        .collect();
     crate::sort::by(&mut ids, Ord::cmp);
     ids
 }
@@ -71,17 +79,15 @@ pub fn validate_shape_compatibility(cfg: &Config, ty: &RelType) -> Vec<String> {
 // Compare only changed slots. A row overriding an unrelated effect still inherits
 // this edit. Use D-537's merge for both sides, including purpose-level resets.
 fn overrides(row: &Relation, old: &RelType, new: &RelType) -> (bool, bool) {
-    let a = &old.effects;
-    let b = &new.effects;
-    let x = row.effects.merged_over(a);
-    let y = row.effects.merged_over(b);
+    let (a, b) = (&old.effects, &new.effects);
+    let (x, y) = (row.effects.merged_over(a), row.effects.merged_over(b));
     let mut kept = false;
     let mut changed =
         old.transitive != new.transitive || old.exclusive != new.exclusive || old.reciprocal != new.reciprocal;
     let mut slot = |diff: bool, applies: bool| {
         if diff {
             kept |= !applies;
-            changed |= applies
+            changed |= applies;
         }
     };
     slot(old.priority != new.priority, row.priority.is_none());
@@ -116,9 +122,9 @@ impl ImpactPreview {
         if n == 0 {
             return;
         }
-        let plural = |n| if n == 1 { "" } else { "s" };
+        let s = |k| if k == 1 { "" } else { "s" };
         if p + f == 0 {
-            self.banner.push(format!("Applies to {n} relationship{}.", plural(n)));
+            self.banner.push(format!("Applies to {n} relationship{}.", s(n)));
         } else {
             let mut clauses = vec![];
             if p > 0 {
@@ -127,21 +133,25 @@ impl ImpactPreview {
             if f > 0 {
                 clauses.push(format!("{f} kept by their own overrides"));
             }
-            self.banner.push(format!(
-                "Applies to {} of {n} relationship{} ({}).",
-                n - f,
-                plural(n),
-                clauses.join(", ")
-            ));
+            self.banner.push(format!("Applies to {} of {n} relationship{} ({}).", n - f, s(n), clauses.join(", ")));
         }
         if c > 0 {
-            self.banner.push(format!("Includes {c} conditional or future relationship{}.", plural(c)));
+            self.banner.push(format!("Includes {c} conditional or future relationship{}.", s(c)));
         }
         if i > 0 {
             self.banner.push(format!(
                 "{i} relationship{} {} a condition that can never match.",
-                plural(i),
+                s(i),
                 if i == 1 { "has" } else { "have" }
+            ));
+        }
+    }
+    fn set_warning(&mut self) {
+        if !self.incomplete.is_empty() {
+            let n = self.incomplete.len();
+            let suffix = if n == 1 { "" } else { "s" };
+            self.incomplete_warning = Some(format!(
+                "Some conditional changes weren't fully checked ({n} relationship{suffix}). They may change access too."
             ));
         }
     }
@@ -150,224 +160,17 @@ impl ImpactPreview {
 type Fact = (Effect, String, String, String);
 type Facts = BTreeSet<Fact>;
 type Delta = BTreeSet<(bool, Fact)>;
-
-fn for_each_effective(cfg: &Config, mut f: impl FnMut(&Relation)) {
-    if cfg.prefs.member_subsystem.is_empty() {
-        for r in &cfg.relations {
-            if !r.deleted {
-                f(r);
-            }
-        }
-    } else {
-        for r in expand::preview_rows(cfg) {
-            f(&r);
-        }
-    }
-}
-
-fn without(cfg: &Config, gone: impl Fn(&Relation) -> bool) -> Config {
-    let mut out = cfg.clone();
-    let mut drop_stored: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut drop_bridge_members: BTreeSet<String> = BTreeSet::new();
-    for_each_effective(cfg, |eff| {
-        if !gone(eff) {
-            return;
-        }
-        if is_stable_bridge(&cfg.account_id, &eff.id, Some(&eff.type_id), RowEnds::Decoded(&eff.ends)) {
-            if let Some(member) = eff.ends.iter().find(|e| e.role == EndRole::From && e.kind == EndKind::Member) {
-                drop_bridge_members.insert(member.id.clone());
-            }
-        } else {
-            drop_stored.insert((eff.id.clone(), eff.type_id.clone()));
-        }
-    });
-    if !drop_stored.is_empty() || !drop_bridge_members.is_empty() {
-        out.relations.retain(|r| {
-            if is_stable_bridge(&cfg.account_id, &r.id, Some(&r.type_id), RowEnds::Decoded(&r.ends)) {
-                let member = r.ends.iter().find(|e| e.role == EndRole::From && e.kind == EndKind::Member);
-                !member.is_some_and(|m| drop_bridge_members.contains(&m.id))
-            } else {
-                !drop_stored.contains(&(r.id.clone(), r.type_id.clone()))
-            }
-        });
-    }
-    for member in &drop_bridge_members {
-        out.prefs.member_subsystem.remove(member);
-    }
-    out
-}
-
-fn force_conditional(cfg: &Config, at: i64, forced: &BTreeSet<(String, String)>) -> Config {
-    let mut out = cfg.clone();
-    for r in &mut out.relations {
-        if forced.contains(&(r.id.clone(), r.type_id.clone())) {
-            r.condition = None;
-            if r.since_at.is_some_and(|s| s > at) {
-                r.since_at = Some(at);
-            }
-        }
-    }
-    out
-}
+type ChatMap = BTreeMap<(Effect, bool, String, String), BTreeSet<String>>;
+type ExclEntry = (String, Vec<String>, Vec<String>);
 
 fn diff_facts(a: &Facts, b: &Facts) -> Delta {
     a.difference(b).map(|f| (false, f.clone())).chain(b.difference(a).map(|f| (true, f.clone()))).collect()
 }
 
-fn sub(a: &Delta, b: &Delta) -> Delta {
-    a.difference(b).cloned().collect()
-}
-
-fn inter(a: &Delta, b: &Delta) -> Delta {
-    a.intersection(b).cloned().collect()
-}
-
-fn active_rows(l: &Config, r: &Config, m: &Moment<'_>, pick: impl Fn(&Relation) -> bool) -> BTreeSet<String> {
-    let recorded = condition::recorded(&m.presence.resolved);
-    let mut ids = BTreeSet::new();
-    for cfg in [l, r] {
-        let live = expand::active_row_ids(cfg, m.at, &recorded);
-        for_each_effective(cfg, |row| {
-            if live.contains(&(row.id.clone(), row.type_id.clone())) && pick(row) {
-                ids.insert(row.id.clone());
-            }
-        });
-    }
-    ids
-}
-
-fn mark_incomplete(p: &mut ImpactPreview, ids: &BTreeSet<String>) {
-    for id in ids {
-        if !p.incomplete.contains(id) {
-            p.incomplete.push(id.clone());
-        }
-    }
-}
-
-fn row_end_ids(cfg: &Config, row: &Relation, at: i64) -> BTreeSet<String> {
-    let mut ids = BTreeSet::new();
-    for (_, expanded) in expand::expanded_ends(cfg, &row.ends, at) {
-        ids.extend(expanded);
-    }
-    for e in &row.ends {
-        ids.insert(e.id.clone());
-    }
-    ids
-}
-
-fn mark_uncovered_forced(
-    p: &mut ImpactPreview,
-    orig: [&Config; 2],
-    forced: [(&Config, &BTreeSet<(String, String)>); 2],
-    at: i64,
-    candidates: &BTreeSet<(String, String)>,
-    uncovered: &[&(bool, Fact)],
-    fallback: &BTreeSet<String>,
-) {
-    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut cand_ends: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut link = |ids: &BTreeSet<String>| {
-        if let Some(first) = ids.iter().next() {
-            for other in ids.iter().skip(1) {
-                adj.entry(first.clone()).or_default().insert(other.clone());
-                adj.entry(other.clone()).or_default().insert(first.clone());
-            }
-        }
-    };
-    for (c, live) in forced {
-        for_each_effective(c, |r| {
-            let key = (r.id.clone(), r.type_id.clone());
-            if live.contains(&key) {
-                let ids = row_end_ids(c, r, at);
-                link(&ids);
-                if candidates.contains(&key) {
-                    cand_ends.entry(r.id.clone()).or_default().extend(ids);
-                }
-            }
-        });
-    }
-    // Also record ends for masked candidates (present in orig, removed in forced).
-    for c in orig {
-        for_each_effective(c, |r| {
-            let key = (r.id.clone(), r.type_id.clone());
-            if candidates.contains(&key) {
-                let ids = row_end_ids(c, r, at);
-                link(&ids);
-                cand_ends.entry(r.id.clone()).or_default().extend(ids);
-            }
-        });
-    }
-    let all_cand: BTreeSet<String> = candidates.iter().map(|(id, _)| id.clone()).collect();
-    for (_, (_, u, v, _)) in uncovered {
-        let mut comp = BTreeSet::new();
-        let mut queue = std::collections::VecDeque::new();
-        for start in [u, v] {
-            if comp.insert(start.clone()) {
-                queue.push_back(start.clone());
-            }
-        }
-        while let Some(node) = queue.pop_front() {
-            if let Some(nexts) = adj.get(&node) {
-                for next in nexts {
-                    if comp.insert(next.clone()) {
-                        queue.push_back(next.clone());
-                    }
-                }
-            }
-        }
-        let mut causing: BTreeSet<String> = cand_ends
-            .iter()
-            .filter(|(_, ends)| ends.iter().any(|e| comp.contains(e)))
-            .map(|(id, _)| id.clone())
-            .collect();
-        if causing.is_empty() {
-            causing = if !all_cand.is_empty() { all_cand.clone() } else { fallback.clone() };
-        }
-        if causing.is_empty() {
-            causing = fallback.clone();
-        }
-        if !causing.iter().any(|id| p.incomplete.contains(id)) {
-            mark_incomplete(p, &causing);
-        }
-    }
-}
-
-struct CachedPair {
-    pair: [(Config, GraphCache); 2],
-    last: Option<Delta>,
-}
-
-impl CachedPair {
-    fn new(a: Config, b: Config) -> Self {
-        Self { pair: [(a, GraphCache::default()), (b, GraphCache::default())], last: None }
-    }
-    fn resolve(&mut self, moment: &Moment<'_>, rev: &str) -> ([Resolution; 2], bool) {
-        let res = self.pair.each_mut().map(|(cfg, cache)| resolve_reusing(cfg, moment, rev, cache));
-        let changed = self.last.is_none() || !(self.pair[0].1.reused() && self.pair[1].1.reused());
-        if changed {
-            let a = facts(&self.pair[0].0, res[0].counted.value(), &self.pair[0].1);
-            let b = facts(&self.pair[1].0, res[1].counted.value(), &self.pair[1].1);
-            self.last = Some(diff_facts(&a, &b));
-        }
-        (res, changed)
-    }
-    fn delta(&mut self, moment: &Moment<'_>, rev: &str) -> &Delta {
-        self.resolve(moment, rev);
-        self.last.as_ref().unwrap()
-    }
-}
-
-// One deduplicated witness scenario shared by all rows whose witness coincides.
-struct Group {
-    system: System,
-    at: i64,
-    prefix: String,
-    rows: BTreeSet<String>,
-}
-
 fn display(effect: Effect) -> bool {
     matches!(effect, Effect::Listed | Effect::Shown | Effect::Side | Effect::Posts | Effect::OneShown)
 }
+
 fn facts(cfg: &Config, c: &Counted, cache: &GraphCache) -> Facts {
     let mut result = Facts::new();
     for ((a, b), scopes) in cache.preview_scopes() {
@@ -440,42 +243,120 @@ fn facts(cfg: &Config, c: &Counted, cache: &GraphCache) -> Facts {
     result
 }
 
-struct Scenario<'a> {
-    copy: &'a Copy<'a>,
-    chats: &'a Chats,
-    prefix: &'a str,
-    // Rendering a scenario a second time adds lines, not another chat summary.
-    again: bool,
+fn row_nodes(cfg: &Config, row: &Relation, times: &[i64]) -> BTreeSet<String> {
+    let mut ids: BTreeSet<String> = row.ends.iter().map(|e| e.id.clone()).collect();
+    for &t in times {
+        for (_, expanded) in expand::expanded_ends(cfg, &row.ends, t) {
+            ids.extend(expanded);
+        }
+    }
+    ids
 }
 
-impl Scenario<'_> {
-    // `delta` is None when only chat answers need to be recorded in `p.scenarios`.
-    fn compare(
-        &self,
-        p: &mut ImpactPreview,
-        conditional_access: &mut bool,
-        old: (&Config, &Counted),
-        new: (&Config, &Counted),
-        delta: Option<&Delta>,
-    ) {
-        let (cfg, x) = old;
-        let (after, y) = new;
-        let mut changed_chats = BTreeMap::<(Effect, bool, String, String), Vec<String>>::new();
-        let mut exclusions = Vec::new();
-        let mut chats = BTreeMap::new();
-        for id in self.chats.keys() {
-            let old = access::chat_answer(cfg, x, self.chats, id, None);
-            let new = access::chat_answer(after, y, self.chats, id, None);
-            if old.space != access::SpaceKind::Internal && old.excluded != new.excluded {
-                exclusions.push((id, old.excluded, new.excluded));
+fn link_all(adj: &mut BTreeMap<String, BTreeSet<String>>, ids: &BTreeSet<String>) {
+    if let Some(first) = ids.iter().next() {
+        for other in ids.iter().skip(1) {
+            adj.entry(first.clone()).or_default().insert(other.clone());
+            adj.entry(other.clone()).or_default().insert(first.clone());
+        }
+    }
+}
+
+fn component_from(adj: &BTreeMap<String, BTreeSet<String>>, seeds: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut comp = seeds.clone();
+    let mut q: VecDeque<String> = seeds.iter().cloned().collect();
+    while let Some(node) = q.pop_front() {
+        for next in adj.get(&node).into_iter().flatten() {
+            if comp.insert(next.clone()) {
+                q.push_back(next.clone());
             }
-            let a = old.access;
-            let b = new.access;
-            if a.visible == b.visible && a.kept == b.kept && a.speakers == b.speakers {
-                continue;
-            }
+        }
+    }
+    comp
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AtomLabel {
+    Member(String),
+    Group(String),
+    Anyone,
+}
+
+#[derive(Clone, Debug)]
+struct PresenceAtom {
+    front: String,
+    layer: Option<String>,
+    members: Vec<String>,
+    rep: String,
+    label: AtomLabel,
+    renderable: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TimeSlice {
+    interval_idx: usize,
+    tw_bits: u32,
+    at: i64,
+}
+
+#[derive(Clone, Debug)]
+struct Assignment {
+    interval_idx: usize,
+    bits: u32,
+    at: i64,
+    p_mask: usize,
+    eval_idx: usize,
+}
+
+struct EvalResult {
+    delta: Delta,
+    changed_chats: ChatMap,
+    exclusions: Vec<ExclEntry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Cube {
+    min_interval: usize,
+    mask: u32,
+    value: u32,
+}
+
+impl Cube {
+    fn matches(self, a: &Assignment) -> bool {
+        a.interval_idx >= self.min_interval && (a.bits & self.mask) == self.value
+    }
+    fn is_sound(self, assignments: &[Assignment], in_set: &[bool]) -> bool {
+        assignments.iter().enumerate().all(|(i, a)| !self.matches(a) || in_set[i])
+    }
+    fn complexity(self) -> usize {
+        self.mask.count_ones() as usize + usize::from(self.min_interval > 0)
+    }
+}
+
+fn chat_compare(
+    cfg: &Config,
+    x: &Counted,
+    after: &Config,
+    y: &Counted,
+    chats: &Chats,
+    record_deltas: bool,
+) -> (BTreeMap<String, ChatDelta>, ChatMap, Vec<ExclEntry>) {
+    let mut changed_chats: ChatMap = BTreeMap::new();
+    let mut exclusions: Vec<ExclEntry> = Vec::new();
+    let mut deltas = BTreeMap::new();
+    for id in chats.keys() {
+        let old = access::chat_answer(cfg, x, chats, id, None);
+        let new = access::chat_answer(after, y, chats, id, None);
+        if old.space != access::SpaceKind::Internal && old.excluded != new.excluded {
+            exclusions.push((id.clone(), old.excluded, new.excluded));
+        }
+        let (a, b) = (old.access, new.access);
+        if a.visible == b.visible && a.kept == b.kept && a.speakers == b.speakers {
+            continue;
+        }
+        if record_deltas {
             let added = |new: &[String], old: &[String]| new.iter().filter(|m| !old.contains(m)).cloned().collect();
-            chats.insert(
+            deltas.insert(
                 id.clone(),
                 ChatDelta {
                     visible_before: a.visible,
@@ -486,7 +367,7 @@ impl Scenario<'_> {
                     speakers_removed: added(&a.speakers, &b.speakers),
                 },
             );
-            // A fact reaches a listed seed, not every other member kept by that chat.
+        } else {
             for (effect, was, now) in [(Effect::See, a.kept, b.kept), (Effect::Act, a.speakers, b.speakers)] {
                 for (gain, from, to, seeds) in [(true, &was, &now, &new.seeds), (false, &now, &was, &old.seeds)] {
                     for member in to.iter().filter(|m| !from.contains(m)) {
@@ -494,118 +375,493 @@ impl Scenario<'_> {
                             changed_chats
                                 .entry((effect, gain, member.clone(), seed.member.clone()))
                                 .or_default()
-                                .push(id.clone());
+                                .insert(id.clone());
                         }
                     }
                 }
-            }
-        }
-        if !chats.is_empty() && !self.again {
-            p.scenarios.push(Situation {
-                at: y.at,
-                here: y.here.iter().map(|e| e.member.clone()).collect(),
-                when: self.prefix.into(),
-                chats,
-            });
-        }
-        let Some(delta) = delta else {
-            return;
-        };
-        let prefix = self.prefix;
-        for (gain, (effect, u, v, key)) in delta {
-            let gain = *gain;
-            let will = if gain { "will" } else { "will no longer" };
-            let a = self.copy.name(u);
-            let b = self.copy.name(v);
-            let fronting = self.copy.term("fronting");
-            let ids =
-                || changed_chats.get(&(*effect, gain, u.clone(), v.clone())).map(Vec::as_slice).unwrap_or_default();
-            let line = match effect {
-                Effect::See => {
-                    let ids = ids();
-                    let named = gain && prefix.is_empty();
-                    let while_here = if named { format!("While {a} is here, ") } else { String::new() };
-                    let count = if gain || ids.is_empty() {
-                        self.copy.chats(ids, false)
-                    } else {
-                        let plural = if ids.len() == 1 { "" } else { "s" };
-                        format!(" ({} chat{plural})", ids.len())
-                    };
-                    format!("{while_here}{a} {will} see {b}'s private chats{count}.")
-                }
-                Effect::Act => {
-                    let ids = ids();
-                    if ids.is_empty() {
-                        let can = if gain { "can" } else { "can no longer" };
-                        format!("{a} {can} speak in private chats kept to {b}.")
-                    } else {
-                        format!("{a} {will} be able to speak in {}.", self.copy.chats(ids, true))
-                    }
-                }
-                Effect::SeeMessages => {
-                    format!("While {a} is {fronting} or co-conscious, {a} {will} read messages kept to {b}.")
-                }
-                Effect::Inseparable => {
-                    let ids: Vec<_> = exclusions
-                        .iter()
-                        .filter_map(|(id, old, new)| {
-                            let (from, to) = if gain { (old, new) } else { (new, old) };
-                            // Joining the pair spreads an existing exclusion to its other end.
-                            ((from.contains(u) != from.contains(v)) && to.contains(u) && to.contains(v))
-                                .then(|| (*id).clone())
-                        })
-                        .collect();
-                    format!(
-                        "{a} and {b} {will} both be excluded from chats where either is excluded{}.",
-                        self.copy.chats(&ids, false)
-                    )
-                }
-                Effect::Present => {
-                    let has = |k: &str| delta.contains(&(gain, (*effect, u.clone(), v.clone(), k.to_owned())));
-                    if expand::PURPOSES.iter().find(|k| has(k)).copied() != Some(key.as_str()) {
-                        continue;
-                    }
-                    format!("When {b} counts for {}, {a} {will} count too.", explain::purposes(has))
-                }
-                Effect::Shown => format!("{a} {will} show as {fronting} with {b} on your own screens."),
-                Effect::Side => format!("{a}'s messages {will} sit on your side when {b} is speaking."),
-                Effect::Listed => format!("{a} {will} be listed as \"{}\" on {b}'s profile.", self.copy.name(key)),
-                Effect::Posts => format!("{a}'s profile {will} list {b}'s posts on your devices."),
-                Effect::OneShown => {
-                    let subject = if gain {
-                        format!("Only one of {a} and {b} will show")
-                    } else {
-                        format!("{a} and {b} will be able to show together")
-                    };
-                    if key == "others" {
-                        format!("{subject} to friends (at your next normal reveal, if shared).")
-                    } else {
-                        let mut changed = vec![];
-                        for (k, scope) in [("fronts", ShowScope::Fronts), ("lists", ShowScope::Lists)] {
-                            if delta.contains(&(gain, (*effect, u.clone(), v.clone(), k.into()))) {
-                                changed.push(scope);
-                            }
-                        }
-                        let timing = if gain { " at a time" } else { "" };
-                        format!("{subject}{timing} {}.", self.copy.scopes(&changed))
-                    }
-                }
-            };
-            if prefix.is_empty() {
-                let dest = if display(*effect) {
-                    &mut p.display
-                } else if gain != (*effect == Effect::Inseparable) {
-                    &mut p.gains
-                } else {
-                    &mut p.losses
-                };
-                dest.insert(line);
-            } else {
-                *conditional_access |= !display(*effect);
-                p.conditional.insert(format!("{prefix}{line}"));
             }
         }
     }
+    (deltas, changed_chats, exclusions)
+}
+
+fn render_delta(
+    p: &mut ImpactPreview,
+    conditional_access: &mut bool,
+    copy: &Copy<'_>,
+    prefix: &str,
+    delta: &Delta,
+    changed_chats: &ChatMap,
+    exclusions: &[ExclEntry],
+) {
+    for (gain, (effect, u, v, key)) in delta {
+        let gain = *gain;
+        let will = if gain { "will" } else { "will no longer" };
+        let (a, b, fronting) = (copy.name(u), copy.name(v), copy.term("fronting"));
+        let ids_vec = || -> Vec<String> {
+            changed_chats
+                .get(&(*effect, gain, u.clone(), v.clone()))
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        let line = match effect {
+            Effect::See => {
+                let ids = ids_vec();
+                let while_here = if gain && prefix.is_empty() { format!("While {a} is here, ") } else { String::new() };
+                let count = if gain || ids.is_empty() {
+                    copy.chats(&ids, false)
+                } else {
+                    format!(" ({} chat{})", ids.len(), if ids.len() == 1 { "" } else { "s" })
+                };
+                format!("{while_here}{a} {will} see {b}'s private chats{count}.")
+            }
+            Effect::Act => {
+                let ids = ids_vec();
+                if ids.is_empty() {
+                    format!("{a} {} speak in private chats kept to {b}.", if gain { "can" } else { "can no longer" })
+                } else {
+                    format!("{a} {will} be able to speak in {}.", copy.chats(&ids, true))
+                }
+            }
+            Effect::SeeMessages => {
+                format!("While {a} is {fronting} or co-conscious, {a} {will} read messages kept to {b}.")
+            }
+            Effect::Inseparable => {
+                let ids: Vec<String> = exclusions
+                    .iter()
+                    .filter_map(|(id, old, new)| {
+                        let (from, to) = if gain { (old, new) } else { (new, old) };
+                        ((from.contains(u) != from.contains(v)) && to.contains(u) && to.contains(v)).then(|| id.clone())
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                format!(
+                    "{a} and {b} {will} both be excluded from chats where either is excluded{}.",
+                    copy.chats(&ids, false)
+                )
+            }
+            Effect::Present => {
+                let has = |k: &str| delta.contains(&(gain, (*effect, u.clone(), v.clone(), k.to_owned())));
+                if expand::PURPOSES.iter().find(|k| has(k)).copied() != Some(key.as_str()) {
+                    continue;
+                }
+                format!("When {b} counts for {}, {a} {will} count too.", explain::purposes(has))
+            }
+            Effect::Shown => format!("{a} {will} show as {fronting} with {b} on your own screens."),
+            Effect::Side => format!("{a}'s messages {will} sit on your side when {b} is speaking."),
+            Effect::Listed => format!("{a} {will} be listed as \"{}\" on {b}'s profile.", copy.name(key)),
+            Effect::Posts => format!("{a}'s profile {will} list {b}'s posts on your devices."),
+            Effect::OneShown => {
+                let subject = if gain {
+                    format!("Only one of {a} and {b} will show")
+                } else {
+                    format!("{a} and {b} will be able to show together")
+                };
+                if key == "others" {
+                    format!("{subject} to friends (at your next normal reveal, if shared).")
+                } else {
+                    let changed: Vec<_> = [("fronts", ShowScope::Fronts), ("lists", ShowScope::Lists)]
+                        .into_iter()
+                        .filter(|(k, _)| delta.contains(&(gain, (*effect, u.clone(), v.clone(), (*k).into()))))
+                        .map(|(_, s)| s)
+                        .collect();
+                    format!("{subject}{} {}.", if gain { " at a time" } else { "" }, copy.scopes(&changed))
+                }
+            }
+        };
+        if prefix.is_empty() {
+            let dest = if display(*effect) {
+                &mut p.display
+            } else if gain != (*effect == Effect::Inseparable) {
+                &mut p.gains
+            } else {
+                &mut p.losses
+            };
+            dest.insert(line);
+        } else {
+            *conditional_access |= !display(*effect);
+            p.conditional.insert(format!("{prefix}{line}"));
+        }
+    }
+}
+
+fn describe_cube(
+    cube: Cube,
+    account_id: &str,
+    interval_starts: &[i64],
+    pres_atoms: &[PresenceAtom],
+    time_leaves: &[serde_json::Value],
+    copy: &Copy<'_>,
+) -> String {
+    let mut here = vec![];
+    let mut parts = vec![];
+    for (i, atom) in pres_atoms.iter().enumerate() {
+        if (cube.mask >> i) & 1 == 0 {
+            continue;
+        }
+        let on = (cube.value >> i) & 1 != 0;
+        let name = match &atom.label {
+            AtomLabel::Member(id) | AtomLabel::Group(id) => copy.name(id),
+            AtomLabel::Anyone => copy.name("anyone"),
+        };
+        if atom.front == account_id && atom.layer.is_none() {
+            if on { here.push(name.to_owned()) } else { parts.push(format!("{name} is away")) }
+        } else {
+            let layer = atom.layer.as_deref().map_or_else(String::new, |l| format!(" ({})", copy.name(l)));
+            parts.push(format!("{name} is {}in {}{layer}", if on { "" } else { "not " }, copy.name(&atom.front)));
+        }
+    }
+    for (j, leaf) in time_leaves.iter().enumerate() {
+        let bit = pres_atoms.len() + j;
+        if (cube.mask >> bit) & 1 != 0 {
+            parts.push(condition::describe_time(leaf, (cube.value >> bit) & 1 != 0, copy.term("system")));
+        }
+    }
+    if !here.is_empty() {
+        let verb = match here.len() {
+            1 => "is here",
+            2 => "are both here",
+            _ => "are here",
+        };
+        parts.insert(0, format!("{} {verb}", here.join(" and ")));
+    }
+    let summary = parts.join(" and ");
+    let mut prefix = if cube.min_interval > 0 {
+        format!("Starting {}", crate::front::civil_date(interval_starts[cube.min_interval].div_euclid(86_400_000)))
+    } else {
+        String::new()
+    };
+    if !summary.is_empty() {
+        prefix.push_str(if cube.min_interval > 0 { ", when " } else { "When " });
+        prefix.push_str(&summary);
+    }
+    if !prefix.is_empty() {
+        prefix.push_str(": ");
+    }
+    prefix
+}
+
+fn collect_presence_atoms(
+    cfg: &Config,
+    relevant_rows: &[&Relation],
+    interval_starts: &[i64],
+) -> (Vec<PresenceAtom>, Vec<serde_json::Value>, bool) {
+    struct Clause {
+        members: Vec<String>,
+        who_member: Option<String>,
+        who_group: Option<String>,
+        who_anyone: bool,
+    }
+    let mut by_front: BTreeMap<String, (BTreeSet<String>, bool, Vec<Clause>)> = BTreeMap::new();
+    let mut time_leaves: Vec<serde_json::Value> = Vec::new();
+    let active_all: Vec<String> = cfg.members.iter().filter(|(_, m)| m.active()).map(|(id, _)| id.clone()).collect();
+
+    for r in relevant_rows {
+        let Some(expr) = r.condition.as_ref().filter(|e| condition::valid(e)) else { continue };
+        condition::visit_time(expr, &mut |leaf| {
+            if !time_leaves.contains(leaf) {
+                time_leaves.push(leaf.clone());
+            }
+        });
+        condition::visit_present(expr, &mut |p| {
+            let entry = by_front
+                .entry(p.front.unwrap_or(&cfg.account_id).to_owned())
+                .or_insert_with(|| (BTreeSet::new(), false, Vec::new()));
+            if p.layers.is_empty() {
+                entry.1 = true;
+            } else {
+                entry.0.extend(p.layers.iter().map(|l| (*l).to_owned()));
+            }
+            let members = if p.who_anyone {
+                active_all.clone()
+            } else {
+                interval_starts
+                    .iter()
+                    .flat_map(|&t| condition::active_subjects(cfg, t, p.who_member, p.who_group))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            };
+            if !members.is_empty() {
+                entry.2.push(Clause {
+                    members,
+                    who_member: p.who_member.map(str::to_owned),
+                    who_group: p.who_group.map(str::to_owned),
+                    who_anyone: p.who_anyone,
+                });
+            }
+        });
+    }
+    crate::sort::by(&mut time_leaves, |a, b| a.to_string().cmp(&b.to_string()));
+
+    let mut atoms = Vec::new();
+    for (front, (explicit_layers, has_unlayered, clauses)) in by_front {
+        let mut layer_slots: Vec<(Option<String>, bool)> = if explicit_layers.is_empty() {
+            vec![(None, true)]
+        } else {
+            let mut slots: Vec<_> = explicit_layers.iter().map(|l| (Some(l.clone()), true)).collect();
+            if has_unlayered {
+                let fb = ["front", "cocon", "present", "__other"]
+                    .into_iter()
+                    .find(|&l| !explicit_layers.contains(l))
+                    .unwrap_or("__other");
+                slots.push((Some(fb.to_owned()), false));
+            }
+            slots
+        };
+        let mut sigs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (ci, c) in clauses.iter().enumerate() {
+            for m in &c.members {
+                sigs.entry(m.clone()).or_default().push(ci);
+            }
+        }
+        let mut classes: BTreeMap<Vec<usize>, Vec<String>> = BTreeMap::new();
+        for (m, sig) in sigs {
+            classes.entry(sig).or_default().push(m);
+        }
+        for (sig, members) in classes {
+            let same_group = clauses[sig[0]]
+                .who_group
+                .as_deref()
+                .filter(|&g| sig.iter().all(|&ci| clauses[ci].who_group.as_deref() == Some(g)));
+            let same_member = clauses[sig[0]]
+                .who_member
+                .as_deref()
+                .filter(|&m| sig.iter().all(|&ci| clauses[ci].who_member.as_deref() == Some(m)));
+            let units: Vec<(Vec<String>, AtomLabel, bool)> = if members.len() == 1 {
+                let id = members[0].clone();
+                vec![(members, AtomLabel::Member(id), true)]
+            } else if let Some(g) = same_group
+                && clauses[sig[0]].members == members
+            {
+                vec![(members, AtomLabel::Group(g.to_owned()), true)]
+            } else if sig.iter().all(|&ci| clauses[ci].who_anyone) && members == active_all {
+                vec![(members, AtomLabel::Anyone, true)]
+            } else if let Some(m) = same_member
+                && clauses[sig[0]].members == members
+            {
+                vec![(members, AtomLabel::Member(m.to_owned()), true)]
+            } else if members.len() <= ATOM_CAP {
+                members.into_iter().map(|id| (vec![id.clone()], AtomLabel::Member(id), true)).collect()
+            } else {
+                vec![(members, AtomLabel::Anyone, false)]
+            };
+            for (ms, label, unit_ok) in units {
+                for (layer, layer_ok) in &mut layer_slots {
+                    atoms.push(PresenceAtom {
+                        front: front.clone(),
+                        layer: layer.clone(),
+                        rep: ms[0].clone(),
+                        members: ms.clone(),
+                        label: label.clone(),
+                        renderable: unit_ok && *layer_ok,
+                    });
+                    if atoms.len() > ATOM_CAP {
+                        return (atoms, time_leaves, true);
+                    }
+                }
+            }
+        }
+    }
+    crate::sort::by(&mut atoms, |a, b| (&a.front, &a.rep, &a.layer).cmp(&(&b.front, &b.rep, &b.layer)));
+    (atoms, time_leaves, false)
+}
+
+fn build_system(base: &System, atoms: &[PresenceAtom], p_mask: usize) -> System {
+    let mut sys = base.clone();
+    for (i, atom) in atoms.iter().enumerate() {
+        let f =
+            sys.fronts.entry(atom.front.clone()).or_insert_with(|| Front::new(atom.front.clone(), atom.front.clone()));
+        f.deleted = false;
+        f.follow = None;
+        f.overridden = false;
+        let matches_entry = |p: &Presence| {
+            p.subject_type == SubjectType::Member
+                && atom.members.contains(&p.subject_id)
+                && atom.layer.as_deref().is_none_or(|l| p.layer_id == l)
+        };
+        if (p_mask >> i) & 1 != 0 {
+            if !f.own.iter().any(matches_entry) {
+                f.own.push(Presence {
+                    subject_type: SubjectType::Member,
+                    subject_id: atom.rep.clone(),
+                    layer_id: atom.layer.clone().unwrap_or_else(|| "front".into()),
+                    is_primary: false,
+                });
+            }
+        } else {
+            f.own.retain(|p| !matches_entry(p));
+        }
+    }
+    sys
+}
+
+fn find_cover(
+    assignments: &[Assignment],
+    change_set: &[usize],
+    renderable_mask: u32,
+    interval_renderable: &[bool],
+    k_bool: usize,
+) -> Option<Vec<Cube>> {
+    if change_set.len() == assignments.len() {
+        return Some(vec![Cube { min_interval: 0, mask: 0, value: 0 }]);
+    }
+    let mut in_set = vec![false; assignments.len()];
+    for &i in change_set {
+        in_set[i] = true;
+    }
+    let max_ok_le = |idx: usize| (0..=idx).rev().find(|&j| interval_renderable[j]).unwrap_or(0);
+    let c_min = |a: &Assignment| Cube {
+        min_interval: max_ok_le(a.interval_idx),
+        mask: renderable_mask,
+        value: a.bits & renderable_mask,
+    };
+    if change_set.iter().any(|&i| !c_min(&assignments[i]).is_sound(assignments, &in_set)) {
+        return None;
+    }
+    let minimize = |mut cube: Cube| -> Cube {
+        for j in (0..cube.min_interval).rev() {
+            if interval_renderable[j] {
+                let t = Cube { min_interval: j, ..cube };
+                if t.is_sound(assignments, &in_set) {
+                    cube = t;
+                }
+            }
+        }
+        for drop_val in [0u32, 1u32] {
+            for b in 0..k_bool {
+                let bit = 1u32 << b;
+                if (cube.mask & bit) != 0 && ((cube.value >> b) & 1) == drop_val {
+                    let t = Cube { mask: cube.mask & !bit, value: cube.value & !bit, ..cube };
+                    if t.is_sound(assignments, &in_set) {
+                        cube = t;
+                    }
+                }
+            }
+        }
+        cube
+    };
+
+    // Fast path: single-cube exact cover via bounding cube.
+    let min_int = max_ok_le(change_set.iter().map(|&i| assignments[i].interval_idx).min().unwrap());
+    let same_ones = change_set.iter().fold(!0u32, |acc, &i| acc & assignments[i].bits);
+    let same_zeros = change_set.iter().fold(!0u32, |acc, &i| acc & !assignments[i].bits);
+    let b_mask = (same_ones | same_zeros) & renderable_mask;
+    let bounding = Cube { min_interval: min_int, mask: b_mask, value: same_ones & b_mask };
+    if bounding.is_sound(assignments, &in_set) {
+        return Some(vec![minimize(bounding)]);
+    }
+
+    // Multi-cube cover: primes of complexity 1, then 2, then greedy generalization.
+    let mut primes: Vec<Cube> = Vec::new();
+    let mut covered = vec![false; assignments.len()];
+    let try_add = |c: Cube, require_new: bool, primes: &mut Vec<Cube>, covered: &mut [bool]| {
+        if !c.is_sound(assignments, &in_set) {
+            return;
+        }
+        if require_new && !change_set.iter().any(|&i| !covered[i] && c.matches(&assignments[i])) {
+            return;
+        }
+        let c = minimize(c);
+        let mut hits = false;
+        for &i in change_set {
+            if c.matches(&assignments[i]) {
+                hits = true;
+                covered[i] = true;
+            }
+        }
+        if hits && !primes.contains(&c) {
+            primes.push(c);
+        }
+    };
+
+    let ok_ints: Vec<usize> =
+        interval_renderable.iter().enumerate().skip(1).filter(|&(_, ok)| *ok).map(|(j, _)| j).collect();
+    let ok_bits: Vec<usize> = (0..k_bool).filter(|&b| (renderable_mask >> b) & 1 != 0).collect();
+    for &j in &ok_ints {
+        try_add(Cube { min_interval: j, mask: 0, value: 0 }, false, &mut primes, &mut covered);
+    }
+    for &b in &ok_bits {
+        let bit = 1u32 << b;
+        try_add(Cube { min_interval: 0, mask: bit, value: bit }, false, &mut primes, &mut covered);
+        try_add(Cube { min_interval: 0, mask: bit, value: 0 }, false, &mut primes, &mut covered);
+    }
+    if change_set.iter().any(|&i| !covered[i]) {
+        for &j in &ok_ints {
+            for &b in &ok_bits {
+                let bit = 1u32 << b;
+                try_add(Cube { min_interval: j, mask: bit, value: bit }, true, &mut primes, &mut covered);
+                try_add(Cube { min_interval: j, mask: bit, value: 0 }, true, &mut primes, &mut covered);
+            }
+        }
+        for (ia, &b1) in ok_bits.iter().enumerate() {
+            for &b2 in &ok_bits[ia + 1..] {
+                let mask = (1u32 << b1) | (1u32 << b2);
+                for v1 in [1u32 << b1, 0] {
+                    for v2 in [1u32 << b2, 0] {
+                        try_add(Cube { min_interval: 0, mask, value: v1 | v2 }, true, &mut primes, &mut covered);
+                    }
+                }
+            }
+        }
+    }
+    for &i in change_set {
+        if !covered[i] {
+            try_add(c_min(&assignments[i]), false, &mut primes, &mut covered);
+        }
+    }
+
+    // Minimal set cover: essential primes first, then greedy largest-uncovered.
+    let mut selected: Vec<Cube> = Vec::new();
+    let mut done = vec![false; assignments.len()];
+    let pick = |c: Cube, selected: &mut Vec<Cube>, done: &mut [bool]| {
+        if !selected.contains(&c) {
+            selected.push(c);
+            for &k in change_set {
+                if c.matches(&assignments[k]) {
+                    done[k] = true;
+                }
+            }
+        }
+    };
+    for &i in change_set {
+        if done[i] {
+            continue;
+        }
+        let mut sole = None;
+        for &c in &primes {
+            if c.matches(&assignments[i]) {
+                if sole.is_some() {
+                    sole = None;
+                    break;
+                }
+                sole = Some(c);
+            }
+        }
+        if let Some(c) = sole {
+            pick(c, &mut selected, &mut done);
+        }
+    }
+    while change_set.iter().any(|&i| !done[i]) {
+        if selected.len() >= MAX_CUBES_PER_FACT {
+            return None;
+        }
+        let best = primes
+            .iter()
+            .filter(|c| !selected.contains(c))
+            .map(|&c| (change_set.iter().filter(|&&i| !done[i] && c.matches(&assignments[i])).count(), c))
+            .filter(|(gain, _)| *gain > 0)
+            .max_by(|(ga, ca), (gb, cb)| {
+                ga.cmp(gb)
+                    .then_with(|| cb.complexity().cmp(&ca.complexity()))
+                    .then_with(|| cb.min_interval.cmp(&ca.min_interval))
+                    .then_with(|| cb.cmp(ca))
+            })
+            .map(|(_, c)| c)?;
+        pick(best, &mut selected, &mut done);
+    }
+    (selected.len() <= MAX_CUBES_PER_FACT).then_some(selected)
 }
 
 pub fn impact(
@@ -627,9 +883,7 @@ pub fn impact(
             ty
         }
         Change::Relation(r) => {
-            let Some(ty) = cfg.types.get(&r.type_id).cloned().or_else(|| {
-                (r.type_id == contains_type_id(&cfg.account_id)).then(|| RelType::contains_for(&cfg.account_id))
-            }) else {
+            let Some(ty) = lookup_type(cfg, &r.type_id) else {
                 p.blocking_rows.push(r.id);
                 return p;
             };
@@ -646,30 +900,19 @@ pub fn impact(
     if !p.blocking_rows.is_empty() {
         return p;
     }
-    let old = cfg.types.get(&ty.id).cloned().unwrap_or_else(|| {
-        if ty.id == contains_type_id(&cfg.account_id) {
-            RelType::contains_for(&cfg.account_id)
-        } else {
-            RelType::default()
-        }
-    });
-    let rows: Vec<_> = expand::preview_rows(&after)
-        .into_iter()
+    let old = lookup_type(cfg, &ty.id).unwrap_or_default();
+    let eff_before = expand::preview_rows(cfg);
+    let eff_after = expand::preview_rows(&after);
+    let rows: Vec<_> = eff_after
+        .iter()
         .filter(|r| r.type_id == ty.id && row_id.as_ref().is_none_or(|id| *id == r.id))
+        .cloned()
         .collect();
     p.total_rows = rows.len();
     let row = row_id.as_ref().and_then(|_| rows.first());
     let effects = row.map_or_else(|| ty.effects.clone(), |r| r.effects.merged_over(&ty.effects));
-    let mut a = "From";
-    let mut b = "To";
-    if let Some(r) = row {
-        if let Some(end) = r.ends.iter().find(|e| e.role != EndRole::To) {
-            a = copy.name(&end.id)
-        }
-        if let Some(end) = r.ends.iter().rev().find(|e| e.role != EndRole::From) {
-            b = copy.name(&end.id)
-        }
-    }
+    let a = row.and_then(|r| r.ends.iter().find(|e| e.role != EndRole::To)).map_or("From", |e| copy.name(&e.id));
+    let b = row.and_then(|r| r.ends.iter().rev().find(|e| e.role != EndRole::From)).map_or("To", |e| copy.name(&e.id));
     p.sentences = copy.sentences(&ty, &effects, a, b);
     if row.is_some_and(|r| !r.certain) && !p.sentences[0].starts_with("Name only.") {
         p.uncertain_warning = Some(format!(
@@ -678,7 +921,7 @@ pub fn impact(
         ));
     }
     p.footer =
-        copy.footer(matches!(&effects.one_shown,Some(OneShown::In(scopes)) if scopes.contains(&ShowScope::Others)));
+        copy.footer(matches!(&effects.one_shown, Some(OneShown::In(scopes)) if scopes.contains(&ShowScope::Others)));
     p.title = if rows.is_empty() && row_id.is_none() {
         "What this type will do".into()
     } else {
@@ -688,15 +931,14 @@ pub fn impact(
         return p;
     }
 
+    // Current-moment counts (always use recorded time_rules and real presence "now").
     let mut left = GraphCache::default();
     let mut right = GraphCache::default();
-    let x = resolve_reusing(cfg, m, "now", &mut left);
-    let y = resolve_reusing(&after, m, "now", &mut right);
-    let recorded = condition::recorded(&y.presence.value().fronts);
-    let (active, aside) = expand::row_views_with_presence(&after, m.at, &recorded);
+    let x_now = resolve_reusing(cfg, m, "now", &mut left);
+    let y_now = resolve_reusing(&after, m, "now", &mut right);
+    let recorded_now = condition::recorded(&y_now.presence.value().fronts);
+    let (active, aside) = expand::row_views_with_presence(&after, m.at, &recorded_now);
     let mut ends = BTreeSet::new();
-    let mut hypothetical = after.clone();
-    hypothetical.time_rules = condition::preview_rules(&after.time_rules, m.at);
     for r in &rows {
         if row_id.is_none() {
             let (partial, full) = overrides(r, &old, &ty);
@@ -707,446 +949,386 @@ pub fn impact(
             .iter()
             .any(|v| v.id == r.id && v.type_id == r.type_id && !expand::inactive_after_expansion(&v.expanded))
         {
-            p.active_now += 1
+            p.active_now += 1;
         }
         let future = r.since_at.is_some_and(|at| at > m.at);
-        let conditional = r.condition.as_ref().is_some_and(|e| !condition::eval(&after, &recorded, m.at, e));
+        let conditional = r.condition.as_ref().is_some_and(|e| !condition::eval(&after, &recorded_now, m.at, e));
         let lost = aside.contains(&r.id);
         if future {
-            p.future.push(r.id.clone())
+            p.future.push(r.id.clone());
         }
         if conditional {
-            p.false_condition.push(r.id.clone())
+            p.false_condition.push(r.id.clone());
         }
         if lost {
-            p.set_aside.push(r.id.clone())
+            p.set_aside.push(r.id.clone());
         }
         if future || conditional || lost {
-            p.conditional_or_future += 1
+            p.conditional_or_future += 1;
         }
         for (_, ids) in expand::expanded_ends(cfg, &r.ends, m.at) {
             ends.extend(ids);
         }
     }
-    // Check both conditions on a row edit: removing a condition can revoke the old grant.
-    let prior: Vec<_> = expand::preview_rows(cfg)
-        .into_iter()
-        .filter(|r| {
-            row_id.as_ref() == Some(&r.id)
-                && r.type_id == ty.id
-                && !rows.iter().any(|new| new.condition == r.condition && new.since_at == r.since_at)
-        })
-        .collect();
-    // Stage 1: collect bounded witness groups, deduplicated by (at, prefix, system).
-    const MAX_GROUPS: usize = 16;
-    let mut budget = condition::scenarios::Budget::new();
-    let mut checked = Vec::new();
-    let mut witnessed_ids = BTreeSet::new();
-    let mut groups: Vec<Group> = Vec::new();
-    for r in rows.iter().chain(prior.iter()) {
-        let start = m.at.max(r.since_at.unwrap_or(m.at));
-        let future = start > m.at;
-        if r.condition.is_none() && !future {
+
+    // Stage 1: relevant effective rows via connected component closure from edited rows.
+    let mut remap_times = vec![m.at];
+    remap_times
+        .extend(cfg.lineage.remaps.iter().filter(|r| !r.reversed && r.effective_at > m.at).map(|r| r.effective_at));
+    crate::sort::by(&mut remap_times, Ord::cmp);
+    remap_times.dedup();
+
+    let is_edited = |r: &Relation| row_id.as_ref().map_or(r.type_id == ty.id, |id| r.id == *id);
+    let not_expired = |r: &Relation| r.until_at.is_none_or(|u| u > m.at);
+    let mut seed_nodes = BTreeSet::new();
+    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (src, list) in [(cfg, &eff_before), (&after, &eff_after)] {
+        for r in list.iter().filter(|r| not_expired(r)) {
+            let ids = row_nodes(src, r, &remap_times);
+            if is_edited(r) {
+                seed_nodes.extend(ids.iter().cloned());
+            }
+            link_all(&mut adj, &ids);
+        }
+    }
+    for (chat_id, chat) in chats {
+        let mut chat_members: BTreeSet<String> =
+            cfg.prefs.chat_exclude.get(chat_id).into_iter().flatten().cloned().collect();
+        if let Ok(listed) = &chat.listed {
+            for id in listed {
+                chat_members.insert(id.clone());
+                for &t in &remap_times {
+                    chat_members.extend(lineage::resolve_current(&cfg.lineage, std::slice::from_ref(id), t));
+                }
+            }
+        }
+        link_all(&mut adj, &chat_members);
+    }
+    let comp_nodes = component_from(&adj, &seed_nodes);
+
+    let mut relevant_rows: Vec<&Relation> = Vec::new();
+    let mut relevant_ids = BTreeSet::new();
+    let mut edited_ids = BTreeSet::new();
+    for (src, list) in [(cfg, &eff_before), (&after, &eff_after)] {
+        for r in list {
+            let ed = is_edited(r);
+            if ed {
+                edited_ids.insert(r.id.clone());
+            }
+            if not_expired(r) && (ed || row_nodes(src, r, &remap_times).iter().any(|id| comp_nodes.contains(id))) {
+                relevant_ids.insert(r.id.clone());
+                relevant_rows.push(r);
+            }
+        }
+    }
+
+    // Stage 2: deduplicated timeline boundaries, presence atoms, and reachable time slices.
+    let mut interval_starts = remap_times.clone();
+    for r in &relevant_rows {
+        if r.since_at.zip(r.until_at).is_some_and(|(s, u)| s >= u) {
             continue;
         }
-        witnessed_ids.insert(r.id.clone());
-        let date = if future {
-            format!("Starting {}", crate::front::civil_date(start.div_euclid(86400000)))
-        } else {
-            String::new()
-        };
-        let key = (start, r.condition.as_ref());
-        let cached = checked.iter().position(|(k, _)| *k == key);
-        let mut limited = cached.is_none() && groups.len() == MAX_GROUPS;
-        if !limited {
-            let index = cached.unwrap_or_else(|| {
-                if checked.len() == 256 {
-                    checked.clear();
-                }
-                let result = if let Some(e) = &r.condition {
-                    condition::scenarios::witnesses(&hypothetical, e, start, &copy, &mut budget)
-                } else {
-                    (vec![(m.presence.system.clone(), start, String::new())], false)
-                };
-                checked.push((key, result));
-                checked.len() - 1
-            });
-            let (witnesses, truncated) = &checked[index].1;
-            limited = *truncated;
-            if witnesses.is_empty() && !limited && rows.contains(r) {
-                p.impossible_conditions.push(r.id.clone());
-            }
-            for (system, at, summary) in witnesses {
-                let mut prefix = date.clone();
-                if !summary.is_empty() {
-                    prefix.push_str(if future { ", when " } else { "When " });
-                    prefix.push_str(summary);
-                }
-                prefix.push_str(": ");
-                if let Some(g) = groups.iter_mut().find(|g| g.at == *at && g.prefix == prefix && g.system == *system) {
-                    g.rows.insert(r.id.clone());
-                } else if groups.len() < MAX_GROUPS {
-                    groups.push(Group {
-                        system: system.clone(),
-                        at: *at,
-                        prefix,
-                        rows: BTreeSet::from([r.id.clone()]),
-                    });
-                } else {
-                    limited = true;
-                    break;
-                }
-            }
-        }
-        if limited && !p.incomplete.contains(&r.id) {
-            p.incomplete.push(r.id.clone());
+        for t in [r.since_at, r.until_at].into_iter().flatten().filter(|&t| t > m.at) {
+            interval_starts.push(t);
         }
     }
-    p.banner();
+    crate::sort::by(&mut interval_starts, Ord::cmp);
+    interval_starts.dedup();
+    let interval_renderable: Vec<bool> = (0..interval_starts.len())
+        .map(|j| j == 0 || interval_starts[j].div_euclid(86_400_000) > interval_starts[j - 1].div_euclid(86_400_000))
+        .collect();
 
-    // Stage 2: attribute baseline (U) and each witness group (U ∪ g.rows), rendering once.
-    // Only witnessed rows leave U; conditional rows of other types stay in the baseline.
-    let witnessed = |r: &Relation| {
-        witnessed_ids.contains(&r.id) && (!condition::row_is_unconditional(r) || r.since_at.is_some_and(|at| at > m.at))
-    };
-    let mut conditional_access = false;
-    let mut base_covered = Delta::new();
-    let mut covered: Vec<(BTreeSet<String>, Delta)> = Vec::new();
-    let mut pending: Vec<(BTreeSet<String>, Delta)> = Vec::new();
-    let mut full_now = Delta::new();
-    let mut u_now =
-        (!witnessed_ids.is_empty()).then(|| CachedPair::new(without(cfg, witnessed), without(&after, witnessed)));
-    let mut eval_baseline = |moment: &Moment<'_>,
-                             x: &Resolution,
-                             y: &Resolution,
-                             l_cache: &GraphCache,
-                             r_cache: &GraphCache,
-                             full_changed: bool| {
-        if full_changed {
-            full_now = diff_facts(&facts(cfg, x.counted.value(), l_cache), &facts(&after, y.counted.value(), r_cache));
-        }
-        let plain = Scenario { copy: &copy, chats, prefix: "", again: false };
-        if let Some(u) = &mut u_now {
-            plain.compare(&mut p, &mut conditional_access, (cfg, x.counted.value()), (&after, y.counted.value()), None);
-            let ([ux, uy], u_changed) = u.resolve(moment, "base");
-            let base = u.last.as_ref().unwrap();
-            if u_changed {
-                let fresh = sub(base, &base_covered);
-                if !fresh.is_empty() {
-                    Scenario { again: true, ..plain }.compare(
-                        &mut p,
-                        &mut conditional_access,
-                        (&u.pair[0].0, ux.counted.value()),
-                        (&u.pair[1].0, uy.counted.value()),
-                        Some(&fresh),
-                    );
-                    base_covered.extend(fresh);
-                }
-            }
-            if full_changed || u_changed {
-                let caused = sub(&full_now, base);
-                if !caused.is_empty() {
-                    pending.push((active_rows(cfg, &after, moment, witnessed), caused));
-                }
-            }
-        } else {
-            let fresh = full_changed.then(|| sub(&full_now, &base_covered)).filter(|d| !d.is_empty());
-            plain.compare(
-                &mut p,
-                &mut conditional_access,
-                (cfg, x.counted.value()),
-                (&after, y.counted.value()),
-                fresh.as_ref(),
-            );
-            if let Some(fresh) = fresh {
-                base_covered.extend(fresh);
-            }
-        }
-    };
-    eval_baseline(m, &x, &y, &left, &right, true);
-    for id in ends {
-        let system = System::legacy(
-            &cfg.account_id,
-            vec![Presence {
-                subject_type: SubjectType::Member,
-                subject_id: id,
-                layer_id: "front".into(),
-                is_primary: true,
-            }],
-        );
-        let presence = crate::front_projection::Current { resolved: system.resolve(), system };
-        let moment = Moment { at: m.at, presence: &presence, reader: None };
-        let x = resolve_reusing(cfg, &moment, "now", &mut left);
-        let y = resolve_reusing(&after, &moment, "now", &mut right);
-        eval_baseline(&moment, &x, &y, &left, &right, !(left.reused() && right.reused()));
-    }
+    let (pres_atoms, time_leaves, mut exhausted) = collect_presence_atoms(cfg, &relevant_rows, &interval_starts);
+    exhausted |= time_leaves.len() > 16;
 
-    if !groups.is_empty() {
-        let mut before = cfg.clone();
-        before.time_rules = hypothetical.time_rules.clone();
-        let mut u_hyp = CachedPair::new(without(&before, witnessed), without(&hypothetical, witnessed));
-        // Consecutive groups with the same row set share their (U ∪ g.rows) configs and caches.
-        let mut group_pair: Option<(&BTreeSet<String>, CachedPair)> = None;
-        for g in &groups {
-            let presence = crate::front_projection::Current { resolved: g.system.resolve(), system: g.system.clone() };
-            let moment = Moment { at: g.at, presence: &presence, reader: None };
-            let x = resolve_reusing(&before, &moment, "example", &mut left);
-            let y = resolve_reusing(&hypothetical, &moment, "example", &mut right);
-            let full =
-                diff_facts(&facts(&before, x.counted.value(), &left), &facts(&hypothetical, y.counted.value(), &right));
-            let base = u_hyp.delta(&moment, "base");
-            if !base.is_subset(&base_covered) {
-                let other = active_rows(&before, &hypothetical, &moment, |r| {
-                    !witnessed(r) && (r.condition.is_some() || r.since_at.is_some_and(|s| s > m.at))
-                });
-                mark_incomplete(&mut p, if other.is_empty() { &g.rows } else { &other });
-            }
-            let caused = sub(&full, base);
-            let active_all = active_rows(&before, &hypothetical, &moment, witnessed);
-            let has_other_active = active_all.iter().any(|id| !g.rows.contains(id));
-            let (claimed, masked) = if caused.is_empty() && !has_other_active {
-                (Delta::new(), Delta::new())
-            } else {
-                if group_pair.as_ref().is_some_and(|(rows, _)| *rows != &g.rows) {
-                    group_pair = None;
-                }
-                let (_, gp) = group_pair.get_or_insert_with(|| {
-                    let others = |r: &Relation| witnessed(r) && !g.rows.contains(&r.id);
-                    (&g.rows, CachedPair::new(without(&before, others), without(&hypothetical, others)))
-                });
-                let gdiff = gp.delta(&moment, "group");
-                (inter(&caused, gdiff), sub(gdiff, &full))
-            };
-            Scenario { copy: &copy, chats, prefix: &g.prefix, again: false }.compare(
-                &mut p,
-                &mut conditional_access,
-                (&before, x.counted.value()),
-                (&hypothetical, y.counted.value()),
-                Some(&claimed),
-            );
-            if !caused.is_empty() {
-                let unclaimed = sub(&caused, &claimed);
-                if !claimed.is_empty() {
-                    let active_group: BTreeSet<String> =
-                        active_all.iter().filter(|id| g.rows.contains(*id)).cloned().collect();
-                    covered.push((active_group, claimed));
-                }
-                if !unclaimed.is_empty() {
-                    pending.push((active_all, unclaimed));
-                }
-            }
-            if !masked.is_empty() {
-                pending.push((g.rows.clone(), masked));
-            }
-        }
-    }
+    let mut before_hyp = cfg.clone();
+    before_hyp.time_rules = condition::preview_rules(&cfg.time_rules, m.at);
+    let mut after_hyp = after.clone();
+    after_hyp.time_rules = condition::preview_rules(&after.time_rules, m.at);
 
-    // Stage 3: enforce the cover invariant — every caused fact not covered by baseline
-    // or by an active witness group ensures at least one active causing row is in `incomplete`.
-    let fallback_ids: BTreeSet<String> = if !witnessed_ids.is_empty() {
-        witnessed_ids.clone()
-    } else {
-        rows.iter().map(|r| r.id.clone()).chain(row_id.iter().cloned()).collect()
-    };
-    for (active_w, uncovered) in pending {
-        let missing = uncovered.iter().any(|k| {
-            !base_covered.contains(k) && !covered.iter().any(|(r, d)| d.contains(k) && r.is_subset(&active_w))
-        });
-        if missing {
-            if active_w.is_empty() {
-                debug_assert!(false, "uncovered preview delta with empty active causing rows");
-                mark_incomplete(&mut p, &fallback_ids);
-            } else if !active_w.iter().any(|id| p.incomplete.contains(id)) {
-                mark_incomplete(&mut p, &active_w);
-            }
-        }
-    }
-
-    // Stage 4: forced-on joint scenario — force every conditional/future row of ANY type
-    // that can match on at once so cross-row and cross-type conditional chains (even when
-    // no condition holds now) cannot drop a changed fact silently.
-    let mut forced_keys: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut other_cond_keys: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut other_budget = condition::scenarios::Budget::new();
-    let mut other_checked = Vec::new();
-    for src in [cfg, &after] {
-        for r in expand::preview_rows(src) {
-            let start = m.at.max(r.since_at.unwrap_or(m.at));
-            let is_cond = r.condition.is_some() || start > m.at;
-            if !is_cond || r.until_at.is_some_and(|u| u <= start) {
+    let mut time_slices: Vec<TimeSlice> = Vec::new();
+    if !exhausted {
+        'intervals: for (j, &start) in interval_starts.iter().enumerate() {
+            let end = interval_starts.get(j + 1).copied().unwrap_or(i64::MAX);
+            if time_leaves.is_empty() {
+                time_slices.push(TimeSlice { interval_idx: j, tw_bits: 0, at: start });
                 continue;
             }
-            let can_match = if let Some(e) = &r.condition {
-                if p.incomplete.contains(&r.id) {
-                    true
-                } else if let Some((_, (ws, trunc))) = checked.iter().find(|(k, _)| *k == (start, Some(e))) {
-                    !ws.is_empty() || *trunc
-                } else if condition::eval(&hypothetical, &recorded, start, e) {
-                    true
-                } else if let Some((_, _, ok)) = other_checked.iter().find(|(s, expr, _)| *s == start && expr == e) {
-                    *ok
-                } else {
-                    let (ws, trunc) =
-                        condition::scenarios::witnesses(&hypothetical, e, start, &copy, &mut other_budget);
-                    let ok = !ws.is_empty() || trunc;
-                    if other_checked.len() < 256 {
-                        other_checked.push((start, e.clone(), ok));
-                    }
-                    ok
-                }
-            } else {
-                true
-            };
-            if can_match {
-                let key = (r.id.clone(), r.type_id.clone());
-                if !witnessed(&r) {
-                    other_cond_keys.insert(key.clone());
-                }
-                forced_keys.insert(key);
+            if !condition::has_offset(&after_hyp.time_rules, start) {
+                exhausted = true;
+                break;
             }
-        }
-    }
-    if !forced_keys.is_empty() {
-        let mut check_pair = |bf: &Config, af: &Config, mom: &Moment<'_>, candidates: &BTreeSet<(String, String)>| {
-            let mut lc = GraphCache::default();
-            let mut rc = GraphCache::default();
-            let rx = resolve_reusing(bf, mom, "forced", &mut lc);
-            let ry = resolve_reusing(af, mom, "forced", &mut rc);
-            let diff = diff_facts(&facts(bf, rx.counted.value(), &lc), &facts(af, ry.counted.value(), &rc));
-            if diff.is_empty() {
-                return;
-            }
-            let rec = condition::recorded(&mom.presence.resolved);
-            let live_b = expand::active_row_ids(bf, mom.at, &rec);
-            let live_a = expand::active_row_ids(af, mom.at, &rec);
-            let live_ids: BTreeSet<String> = live_b.iter().chain(live_a.iter()).map(|(id, _)| id.clone()).collect();
-            let uncovered: Vec<&(bool, Fact)> = diff
-                .iter()
-                .filter(|k| {
-                    !base_covered.contains(*k) && !covered.iter().any(|(r, d)| d.contains(*k) && r.is_subset(&live_ids))
-                })
-                .collect();
-            if !uncovered.is_empty() {
-                mark_uncovered_forced(
-                    &mut p,
-                    [cfg, &after],
-                    [(bf, &live_b), (af, &live_a)],
-                    mom.at,
-                    candidates,
-                    &uncovered,
-                    &fallback_ids,
-                );
-            }
-        };
-        let bf = force_conditional(cfg, m.at, &forced_keys);
-        let af = force_conditional(&after, m.at, &forced_keys);
-        check_pair(&bf, &af, m, &forced_keys);
-        if !other_cond_keys.is_empty() {
-            // Also check masking: an active conditional row of another type (or non-edited row)
-            // turning off while edited rows act.
-            let edited_forced: BTreeSet<_> = forced_keys.difference(&other_cond_keys).cloned().collect();
-            let bf_off = force_conditional(
-                &without(cfg, |r| other_cond_keys.contains(&(r.id.clone(), r.type_id.clone()))),
-                m.at,
-                &edited_forced,
-            );
-            let af_off = force_conditional(
-                &without(&after, |r| other_cond_keys.contains(&(r.id.clone(), r.type_id.clone()))),
-                m.at,
-                &edited_forced,
-            );
-            check_pair(&bf_off, &af_off, m, &forced_keys);
-        }
-        // For a relation edit whose own condition or start changed, also check moments where
-        // only one side of the edited row holds (old ∧ ¬new, new ∧ ¬old, or before/after start),
-        // with other matchable conditional rows forced on and off.
-        if row_id.is_some() && !prior.is_empty() {
-            let mut bf_other = force_conditional(cfg, m.at, &other_cond_keys);
-            let mut af_other = force_conditional(&after, m.at, &other_cond_keys);
-            bf_other.time_rules = hypothetical.time_rules.clone();
-            af_other.time_rules = hypothetical.time_rules.clone();
-            let mut bf_other_off = (!other_cond_keys.is_empty()).then(|| {
-                let mut c = without(cfg, |r| other_cond_keys.contains(&(r.id.clone(), r.type_id.clone())));
-                c.time_rules = hypothetical.time_rules.clone();
-                c
-            });
-            let mut af_other_off = (!other_cond_keys.is_empty()).then(|| {
-                let mut c = without(&after, |r| other_cond_keys.contains(&(r.id.clone(), r.type_id.clone())));
-                c.time_rules = hypothetical.time_rules.clone();
-                c
-            });
-            let mut check_rel_moment = |sys: &System, at: i64| {
-                let presence = crate::front_projection::Current { resolved: sys.resolve(), system: sys.clone() };
-                let mom = Moment { at, presence: &presence, reader: None };
-                check_pair(&bf_other, &af_other, &mom, &forced_keys);
-                if let (Some(bo), Some(ao)) = (bf_other_off.as_mut(), af_other_off.as_mut()) {
-                    check_pair(bo, ao, &mom, &forced_keys);
+            let mut seen_masks = BTreeSet::new();
+            let mut at = start;
+            for step in 0..=MAX_TIME_STEPS {
+                if step == MAX_TIME_STEPS {
+                    exhausted = true;
+                    break 'intervals;
                 }
-            };
-            check_rel_moment(&m.presence.system, m.at);
-            for g in &groups {
-                check_rel_moment(&g.system, g.at);
-            }
-            let old_row = prior.first();
-            let new_row = rows.first();
-            let mut extra_moments: Vec<(System, i64)> = Vec::new();
-            let mut trunc_ids: BTreeSet<String> = BTreeSet::new();
-            let mut probe_diff = |keep: Option<&Relation>, negate: Option<&Relation>| {
-                let Some(keep) = keep else { return };
-                let start = m.at.max(keep.since_at.unwrap_or(m.at));
-                if keep.until_at.is_some_and(|u| u <= start) {
-                    return;
+                let mask = time_leaves
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |acc, (ti, leaf)| acc | (u32::from(condition::eval(&after_hyp, &[], at, leaf)) << ti));
+                if seen_masks.insert(mask) {
+                    time_slices.push(TimeSlice { interval_idx: j, tw_bits: mask, at });
                 }
-                let neg_future = negate.is_some_and(|n| m.at.max(n.since_at.unwrap_or(m.at)) > start);
-                if negate.is_none() || neg_future {
-                    if let Some(ke) = &keep.condition {
-                        let (ws, trunc) =
-                            condition::scenarios::witnesses(&hypothetical, ke, start, &copy, &mut other_budget);
-                        if trunc {
-                            trunc_ids.insert(keep.id.clone());
-                        }
-                        for (sys, at, _) in ws.into_iter().take(4) {
-                            extra_moments.push((sys, at));
-                        }
-                    } else {
-                        extra_moments.push((m.presence.system.clone(), start));
-                    }
+                let (_, next) = condition::next_time_bounds_for(&after_hyp.time_rules, time_leaves.iter(), at);
+                if next == i64::MAX || next >= end || next.saturating_sub(start) > 8 * 86_400_000 {
+                    break;
                 }
-                if let Some(ne) = negate.and_then(|n| n.condition.as_ref()) {
-                    let expr = match &keep.condition {
-                        Some(ke) => serde_json::json!({"all": [ke, {"not": ne}]}),
-                        None => serde_json::json!({"not": ne}),
-                    };
-                    let (ws, trunc) =
-                        condition::scenarios::witnesses(&hypothetical, &expr, start, &copy, &mut other_budget);
-                    if trunc {
-                        trunc_ids.insert(keep.id.clone());
-                    }
-                    for (sys, at, _) in ws.into_iter().take(4) {
-                        extra_moments.push((sys, at));
-                    }
-                }
-            };
-            probe_diff(old_row, new_row);
-            probe_diff(new_row, old_row);
-            for (sys, at) in &extra_moments {
-                check_rel_moment(sys, *at);
-            }
-            if !trunc_ids.is_empty() {
-                mark_incomplete(&mut p, &trunc_ids);
+                at = next;
             }
         }
     }
 
-    if !p.incomplete.is_empty() {
-        let n = p.incomplete.len();
-        let suffix = if n == 1 { "" } else { "s" };
-        p.incomplete_warning = Some(format!(
-            "Some conditional changes weren't fully checked ({n} relationship{suffix}). They may change access too."
-        ));
+    let total_assignments = 1usize.checked_shl(pres_atoms.len() as u32).and_then(|n| n.checked_mul(time_slices.len()));
+    if exhausted || pres_atoms.len() > ATOM_CAP || total_assignments.is_none_or(|n| n > MAX_ASSIGNMENTS) {
+        p.incomplete.extend(if relevant_ids.is_empty() { &edited_ids } else { &relevant_ids }.iter().cloned());
+        p.banner();
+        p.set_warning();
+        return p;
     }
+
+    // Stage 3: exhaustive enumeration over every (time_slice, presence_bits) assignment.
+    let mut eval_results: Vec<EvalResult> = Vec::new();
+    let mut eval_cache: BTreeMap<(usize, Vec<bool>, Vec<bool>), usize> = BTreeMap::new();
+    let mut assignments: Vec<Assignment> = Vec::with_capacity(total_assignments.unwrap());
+    let mut ever_matched: BTreeMap<String, bool> =
+        rows.iter().filter(|r| r.condition.is_some()).map(|r| (r.id.clone(), false)).collect();
+    let (mut l_hyp, mut r_hyp) = (GraphCache::default(), GraphCache::default());
+    let p_count = pres_atoms.len();
+
+    for ts in &time_slices {
+        for p_mask in 0..(1usize << p_count) {
+            let sys = build_system(&m.presence.system, &pres_atoms, p_mask);
+            let cur = crate::front_projection::Current { resolved: sys.resolve(), system: sys };
+            let mom = Moment { at: ts.at, presence: &cur, reader: None };
+            let rec = condition::recorded(&cur.resolved);
+            let eb = condition::eligibility(&before_hyp, &rec, ts.at);
+            let ea = condition::eligibility(&after_hyp, &rec, ts.at);
+
+            for r in &rows {
+                if let Some(e) = &r.condition
+                    && !ever_matched.get(&r.id).copied().unwrap_or(true)
+                    && r.since_at.is_none_or(|s| s <= ts.at)
+                    && condition::eval(&after_hyp, &rec, ts.at, e)
+                {
+                    ever_matched.insert(r.id.clone(), true);
+                }
+            }
+
+            let eval_idx = *eval_cache.entry((ts.interval_idx, eb, ea)).or_insert_with(|| {
+                let rx = resolve_reusing(&before_hyp, &mom, "enum", &mut l_hyp);
+                let ry = resolve_reusing(&after_hyp, &mom, "enum", &mut r_hyp);
+                let delta = diff_facts(
+                    &facts(&before_hyp, rx.counted.value(), &l_hyp),
+                    &facts(&after_hyp, ry.counted.value(), &r_hyp),
+                );
+                let (changed_chats, exclusions) = if !chats.is_empty() && !delta.is_empty() {
+                    let (_, cc, ex) =
+                        chat_compare(&before_hyp, rx.counted.value(), &after_hyp, ry.counted.value(), chats, false);
+                    (cc, ex)
+                } else {
+                    (BTreeMap::new(), Vec::new())
+                };
+                let idx = eval_results.len();
+                eval_results.push(EvalResult { delta, changed_chats, exclusions });
+                idx
+            });
+            assignments.push(Assignment {
+                interval_idx: ts.interval_idx,
+                bits: (p_mask as u32) | (ts.tw_bits << p_count),
+                at: ts.at,
+                p_mask,
+                eval_idx,
+            });
+        }
+    }
+
+    p.impossible_conditions.extend(
+        rows.iter()
+            .filter(|r| r.condition.is_some() && !ever_matched.get(&r.id).copied().unwrap_or(true))
+            .map(|r| r.id.clone()),
+    );
+    p.banner();
+
+    // Stage 4: record actual chat-visibility scenarios ("now" + single-end probes when chats exist).
+    if !chats.is_empty() {
+        let push_situation = |scenarios: &mut Vec<Situation>, x: &Counted, y: &Counted| {
+            let (deltas, _, _) = chat_compare(cfg, x, &after, y, chats, true);
+            if !deltas.is_empty() {
+                scenarios.push(Situation {
+                    at: y.at,
+                    here: y.here.iter().map(|e| e.member.clone()).collect(),
+                    when: String::new(),
+                    chats: deltas,
+                });
+            }
+        };
+        push_situation(&mut p.scenarios, x_now.counted.value(), y_now.counted.value());
+        for id in ends {
+            if p.scenarios.len() >= MAX_SCENARIOS {
+                break;
+            }
+            let system = System::legacy(
+                &cfg.account_id,
+                vec![Presence {
+                    subject_type: SubjectType::Member,
+                    subject_id: id,
+                    layer_id: "front".into(),
+                    is_primary: true,
+                }],
+            );
+            let presence = crate::front_projection::Current { resolved: system.resolve(), system };
+            let moment = Moment { at: m.at, presence: &presence, reader: None };
+            let x = resolve_reusing(cfg, &moment, "now", &mut left);
+            let y = resolve_reusing(&after, &moment, "now", &mut right);
+            push_situation(&mut p.scenarios, x.counted.value(), y.counted.value());
+        }
+    }
+
+    // Stage 5: exact §6.3 cube cover for every changed fact across all assignments.
+    let mut change_sets: BTreeMap<(bool, Fact), Vec<usize>> = BTreeMap::new();
+    for (idx, a) in assignments.iter().enumerate() {
+        for d in &eval_results[a.eval_idx].delta {
+            change_sets.entry(d.clone()).or_default().push(idx);
+        }
+    }
+    let k_bool = p_count + time_leaves.len();
+    let renderable_mask =
+        pres_atoms.iter().enumerate().fold(0u32, |acc, (i, atom)| acc | (u32::from(atom.renderable) << i))
+            | (0..time_leaves.len()).fold(0u32, |acc, j| acc | (1u32 << (p_count + j)));
+
+    let mut by_cube: BTreeMap<Cube, Delta> = BTreeMap::new();
+    let mut uncovered: Vec<((bool, Fact), Vec<usize>)> = Vec::new();
+    for (d, set) in change_sets {
+        if let Some(cubes) = find_cover(&assignments, &set, renderable_mask, &interval_renderable, k_bool) {
+            for c in cubes {
+                by_cube.entry(c).or_default().insert(d.clone());
+            }
+        } else {
+            uncovered.push((d, set));
+        }
+    }
+
+    let mut conditional_access = false;
+    for (&cube, delta) in &by_cube {
+        let prefix = describe_cube(cube, &cfg.account_id, &interval_starts, &pres_atoms, &time_leaves, &copy);
+        let mut union_chats: ChatMap = BTreeMap::new();
+        let mut union_excls: Vec<ExclEntry> = Vec::new();
+        let mut seen_evals = BTreeSet::new();
+        for a in &assignments {
+            if cube.matches(a) && seen_evals.insert(a.eval_idx) {
+                let ev = &eval_results[a.eval_idx];
+                for (k, ids) in &ev.changed_chats {
+                    union_chats.entry(k.clone()).or_default().extend(ids.iter().cloned());
+                }
+                union_excls.extend(ev.exclusions.iter().cloned());
+            }
+        }
+        render_delta(&mut p, &mut conditional_access, &copy, &prefix, delta, &union_chats, &union_excls);
+    }
+
+    // Lazily attribute any uncoverable fact to the relevant rows causing/gating it.
+    if !uncovered.is_empty() {
+        let mut live_by_eval: Vec<Option<BTreeSet<(String, String)>>> = vec![None; eval_results.len()];
+        for a in &assignments {
+            if live_by_eval[a.eval_idx].is_none() {
+                let sys = build_system(&m.presence.system, &pres_atoms, a.p_mask);
+                let resolved = sys.resolve();
+                let rec = condition::recorded(&resolved);
+                let mut live = expand::active_row_ids(&before_hyp, a.at, &rec);
+                live.extend(expand::active_row_ids(&after_hyp, a.at, &rec));
+                live_by_eval[a.eval_idx] = Some(live);
+            }
+        }
+        let mut row_node_map: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        for (src, list) in [(cfg, &eff_before), (&after, &eff_after)] {
+            for r in list.iter().filter(|r| not_expired(r)) {
+                row_node_map.entry((r.id.clone(), r.type_id.clone())).or_default().extend(row_nodes(
+                    src,
+                    r,
+                    &remap_times,
+                ));
+            }
+        }
+        let cond_or_timed = |r: &Relation| {
+            r.condition.is_some() || r.since_at.is_some_and(|s| s > m.at) || r.until_at.is_some_and(|u| u > m.at)
+        };
+        let mut incomplete_set: BTreeSet<String> = p.incomplete.iter().cloned().collect();
+        for ((_, (_, u, v, _)), set) in &uncovered {
+            let mut in_set = vec![false; assignments.len()];
+            for &i in set {
+                in_set[i] = true;
+            }
+            let (mut active_in, mut active_out) = (BTreeSet::new(), BTreeSet::new());
+            for (idx, a) in assignments.iter().enumerate() {
+                let live = live_by_eval[a.eval_idx].as_ref().unwrap();
+                if in_set[idx] {
+                    active_in.extend(live.iter().cloned());
+                } else {
+                    active_out.extend(live.iter().cloned());
+                }
+            }
+            let mut active_adj = BTreeMap::new();
+            for (key, nodes) in &row_node_map {
+                if active_in.contains(key) {
+                    link_all(&mut active_adj, nodes);
+                }
+            }
+            let endpoints = BTreeSet::from([u.clone(), v.clone()]);
+            let active_comp = component_from(&active_adj, &endpoints);
+            let static_comp = component_from(&adj, &endpoints);
+            let mut causing = BTreeSet::new();
+            for r in &relevant_rows {
+                let key = (r.id.clone(), r.type_id.clone());
+                let Some(nodes) = row_node_map.get(&key) else { continue };
+                let in_act = active_in.contains(&key) && nodes.iter().any(|n| active_comp.contains(n));
+                let gates = cond_or_timed(r)
+                    && (active_in.contains(&key) != active_out.contains(&key))
+                    && nodes.iter().any(|n| static_comp.contains(n));
+                if (in_act && (is_edited(r) || cond_or_timed(r))) || gates {
+                    causing.insert(r.id.clone());
+                }
+            }
+            if causing.is_empty() {
+                causing = if !edited_ids.is_empty() { edited_ids.clone() } else { relevant_ids.clone() };
+            }
+            incomplete_set.extend(causing);
+        }
+        p.incomplete = incomplete_set.into_iter().collect();
+    }
+
+    p.set_warning();
     if p.gains.is_empty() && p.losses.is_empty() && !conditional_access && p.incomplete.is_empty() {
         p.no_access_change = Some(format!("No {}'s chat or speaking access changes.", copy.term("member")));
     }
+
+    // Debug invariant (D-545): every rendered cube is sound, and every changed fact in every
+    // assignment is covered by a rendered cube true in that assignment or the warning is on.
+    #[cfg(debug_assertions)]
+    {
+        for (&cube, delta) in &by_cube {
+            for a in &assignments {
+                if cube.matches(a) {
+                    for d in delta {
+                        debug_assert!(
+                            eval_results[a.eval_idx].delta.contains(d),
+                            "unsound preview cube {cube:?} for fact {d:?} at assignment {a:?}"
+                        );
+                    }
+                }
+            }
+        }
+        if p.incomplete_warning.is_none() {
+            for a in &assignments {
+                for d in &eval_results[a.eval_idx].delta {
+                    let ok = by_cube.iter().any(|(&cube, delta)| delta.contains(d) && cube.matches(a));
+                    debug_assert!(ok, "uncovered preview fact {d:?} at assignment {a:?} with no warning");
+                }
+            }
+        }
+    }
+
     p
 }

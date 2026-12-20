@@ -162,15 +162,23 @@ wasm and UniFFI):
    Incompatible edits (e.g. changing a symmetric type with `peer` ends to directional, or changing a
    group type with >2-end rows to `pair`) return a structured incompatibility error listing the
    blocking rows rather than mis-previewing stranded ends.
-2. **Situational decision procedure (D-535):** Diffs before vs. after across:
+2. **Exhaustive-or-warn decision procedure (D-535, D-545):** Diffs before vs. after across:
    - stage-3 resolved edges and reachability graphs (`see`, `act`, `see_messages`, `inseparable`,
      `side`, `shown`, `listed`, `posts`, all five `present` purposes, `one_shown` scopes),
-   - **per-member synthetic presence scenarios**: evaluates `kept`, `speakers`, and `audience` under
-     (a) `"while A is here"` for each affected end, (b) explicit synthetic scenarios satisfying each
-     conditional/timed row's presence/time clauses (including joint multi-member presence such as
-     `"while A and C are both here"` and absence clauses `"while A is away"`), and (c) currently
-     active pools at `moment`. Unsatisfiable/contradictory conditions (e.g. `present(A) && !present(A)`)
-     are flagged separately as `impossible_conditions` rather than silently dropped.
+   - **exhaustive atom enumeration up to cap (`ATOM_CAP = 8`, 256 assignments)**: collects all
+     non-expired effective rows (any type, via `expand::preview_rows`) in the connected component
+     of the edited rows (including loaded chat membership/exclusions), extracts their distinct
+     presence atoms and future time boundaries (`since_at`, `until_at`, `time`-window slices, and
+     future remaps; exclusivity winners follow from the resolver), and diffs before vs. after on
+     every assignment while keeping non-atom members at their real state `"now"`. Every changed
+     fact's exact change-set is summarized as a sound union of §6.3 forms (`unconditional`,
+     `When <summary>`, `Starting <date>`, `Starting <date>, when <summary>`); any fact whose
+     change-set has no exact §6.3 cover (e.g. upper-bounded by `until_at`) marks its causing rows
+     `incomplete`. If atoms or guards exceed the cap, preview does not sample: it marks all
+     relevant rows `incomplete` (warning on, `no_access_change` withheld). Within the cap, edited
+     rows whose condition never holds in any assignment are flagged as `impossible_conditions`.
+     Actual chat-visibility deltas are also recorded for `"now"` and `"while A is here"` per
+     affected end.
    - **Virtual pref-only Contains links:** when previewing Contains before `S1a` materializes
      `member_subsystem:` prefs, effective pref-backed links are counted **once** alongside stored
      rows (never double-counted with migrated `contains:<m>` rows).
