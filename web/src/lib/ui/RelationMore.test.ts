@@ -278,6 +278,22 @@ it('only a relationship between our own members has More', async () => {
   }, wren, false);
 }, 30_000);
 
+it('a dual replacement is written as one unit (D-547)', async () => {
+  replica = new WebReplica('fixture', 1);
+  replica.absorb(dualOps([...typeOps(), dualRow(1, [wren, ember, ash], { since_at: DEC1 - DAY })]), '[]');
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Edit the dual with Ember and Ash' }).click();
+    await page.getByRole('button', { name: 'Take Ash out of the dual' }).click();
+    await save(page).click();
+    const [ops] = await saved(page);
+    expect(ops.map((o) => [o.kind, Object.keys(o.payload).includes('until_at') && !('form' in o.payload)])).toEqual([['relationship.set', true], ['relationship.set', false]]);
+    // the old row's end and its successor go in one batch or none, never apart
+    const ids = ops.map((o) => o.id);
+    expect(await page.evaluate(() => (window as any).units)).toEqual([ids]);
+    expect(makeUnit(ops)).toEqual(ids.map(() => ids));
+  }, wren, false);
+}, 30_000);
+
 it("the dual sheet says what this account's Dual type does now, with or without one stored", async () => {
   const says = (page: Page) => page.getByRole('dialog').locator('details', { hasText: 'What this dual does' });
   const about = async (page: Page) => { await page.getByText('What this dual does').click(); await says(page).locator('li').first().waitFor(); return says(page).innerText(); };

@@ -130,8 +130,9 @@
     error = HALF_DATE;
     return true;
   }
-  function write(ops: DualOp[]) {
-    try { if (ops.length) sync.createBatch(ops); onclose(); } catch (e) { error = e instanceof Error ? e.message : String(e); }
+  /** `unit`: the ops arrive together or not at all (D-547), as a replacement's do. */
+  function write(ops: DualOp[], unit = false) {
+    try { if (ops.length) (unit ? sync.createUnit(ops) : sync.createBatch(ops)); onclose(); } catch (e) { error = e instanceof Error ? e.message : String(e); }
   }
   function save() {
     if (half()) return;
@@ -143,7 +144,8 @@
       from, ends: ordered.map((e) => e.id), since: given, at: given ?? now,
       share: offer?.kind === 'share' && share && offer.members.length ? { group: offer.group, members: offer.members } : null,
     };
-    write(writeDual(writerOf(projection, account, () => sync.newId()), draft));
+    // a replacement ends the old rows and starts a new one: one unit, never split across batches
+    write(writeDual(writerOf(projection, account, () => sync.newId()), draft), change === 'replace');
   }
   function end() {
     if (!start || half()) return;

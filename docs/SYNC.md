@@ -517,7 +517,7 @@ is preserved because staging never removes/re-adds a scope as a reset.
 
 ### 6.5 Client engine
 
-**Units (R2d2b r2; decision number to be assigned).** Some changes are several ops that must never
+**Units (D-547).** Some changes are several ops that must never
 arrive apart: a relationship's recorded change (IDENTITY §5.5) ends the old row, starts a new one
 (on a v1 row, a v1 patch and a v2 patch) and may post a Journal note; the old row's end alone, or
 the new row without its dates and overrides, would change history and could grant access neither
