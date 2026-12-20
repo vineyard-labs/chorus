@@ -431,6 +431,7 @@ fn world() -> World {
         "facts":[{"id":"zqxomember","cause":"time_boundary","eligibility":{"current":[KAI2]}}]
     }))
     .unwrap();
+    w.c.execute("INSERT INTO identity_baseline_hidden VALUES(?1,'relation',?2)", [A, B]).unwrap();
     identity_release::stage(&w.c, A, Audience::Viewer(B), candidate.clone()).unwrap();
     identity_release::stage(&w.c, A, Audience::Space(SHARED), candidate).unwrap();
     identity_release::stage_manifest(&w.c, A, "header", &[&w.member_op, "zqxomember"]).unwrap();

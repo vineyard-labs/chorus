@@ -165,6 +165,14 @@ macro_rules! suffix_match {
 /// devices before their account). Plus `post_revision`, a projection the rebuild keeps (D-107).
 pub const TABLES: &[Table] = &[
     Table {
+        name: "identity_baseline_hidden",
+        content: &[],
+        plain: &[("source_id", ACCOUNT_ID), ("row_key", ID), ("viewer_id", ACCOUNT_ID)],
+        erase: Erase::Rules(&[Rule { targets: &[TargetKind::Account], sql: crate::identity_release::PURGE_HIDDEN }]),
+        unreached: &[],
+        export: None,
+    },
+    Table {
         name: "identity_release_viewer",
         content: &["staged", "released"],
         plain: &[("source_id", ACCOUNT_ID), ("audience_id", ID)],

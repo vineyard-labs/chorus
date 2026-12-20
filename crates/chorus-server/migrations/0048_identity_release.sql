@@ -31,3 +31,14 @@ CREATE TABLE IF NOT EXISTS identity_companion_stage (
     manifest TEXT NOT NULL CHECK(json_valid(manifest)),
     PRIMARY KEY(source_id,revision)
 );
+
+CREATE INDEX IF NOT EXISTS relationship_to ON relationship(to_kind, to_id, account_id);
+
+-- A membership loss is private delivery state, independent of the source's validated baseline.
+CREATE TABLE IF NOT EXISTS identity_baseline_hidden (
+    source_id TEXT NOT NULL,
+    row_key TEXT NOT NULL,
+    viewer_id TEXT NOT NULL,
+    PRIMARY KEY(source_id, row_key, viewer_id)
+);
+CREATE INDEX IF NOT EXISTS identity_baseline_hidden_viewer ON identity_baseline_hidden(viewer_id, source_id);

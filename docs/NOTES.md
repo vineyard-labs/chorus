@@ -5306,6 +5306,15 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   the op's transaction and followers get the end's return as a new fact at a reveal. A
   same-account member end that is archived counts the same: the row leaves the baseline (round 3,
   review finding 2; `a_baseline_relation_to_another_accounts_hidden_end_waits_to_return`).
+- D-543 also covers changes in bucket and follow membership, including mutual follows. The
+  baseline records drops by source, relation and viewer in `identity_baseline_hidden`. Both the
+  source's historical gates and foreign ends are judged in the changed account. A first grant
+  checks the old restriction before projection. Losing access blocks that viewer until a release,
+  even if no read occurred during the gap. Account purge removes drops for that viewer or
+  source without changing the validated baseline of an unrelated source.
+  Keep the bucket.set pre-check even on name edits. A set can upsert a missing bucket with
+  existing assignments, and after projection a rename and an upsert look alike. A set does not
+  clear a deletion tombstone today. The reopen test explicitly simulates that projection.
 - Restrictions remove at once, including from the released revision itself (`trim_released`):
   otherwise a row hidden by a privatization would come back, unreleased, the moment it was made
   public again (the property test found this). A row that only ran out of time stays until the
