@@ -63,13 +63,13 @@ internal fun JournalFriends(chorus: Chorus, model: Model, onThread: (String) -> 
         try {
             val next = sources.toMutableList()
             for (i in waiting) {
-                val s = next[i]
-                next[i] = if (s.accountId == REPLIES) {
-                    val page = JournalActivityApi.load(dev, before = s.oldest)
-                    s.copy(posts = s.posts + page.replies, more = page.items.size >= JournalActivityApi.PAGE && page.replies.isNotEmpty())
+                val page = next[i]
+                next[i] = if (page.accountId == REPLIES) {
+                    val older = JournalActivityApi.load(dev, before = page.oldest)
+                    page.copy(posts = page.posts + older.replies, more = older.items.size >= JournalActivityApi.PAGE && older.replies.isNotEmpty())
                 } else {
-                    val page = PeopleApi.posts(dev, s.accountId, before = s.oldest)
-                    s.copy(posts = s.posts + page, more = page.size >= FriendsFeed.PAGE)
+                    val older = PeopleApi.posts(dev, page.accountId, before = page.oldest)
+                    page.copy(posts = page.posts + older, more = older.size >= FriendsFeed.PAGE)
                 }
             }
             sources = next

@@ -153,6 +153,15 @@ class DualsTest {
         assertEquals(1, Duals.of(p, ME, NOW + 90, null, two, ask)!!.past(kai).size)
     }
 
+    @Test fun restingAlternateRemainsInFilteredListsButNotAwayWhileItsPeerIsHere() {
+        val m = model(listOf(dualRow(1, listOf(wren, ember)), front(wren)))
+        val only = listOf(m.member(ember)!!)
+        assertEquals(only, m.listed(only))
+        assertEquals(only, MemberDirectory.shown(m, only, false))
+        assertEquals(5, MemberDirectory.counts(m, ME).all)
+        assertFalse(FrontScene.shown(m, ME, m.current, ME).away.any { it.id == ember })
+    }
+
     @Test fun aDualCountsOnceWhereItsListShowsOneRow() {
         val m = model(listOf(dualRow(1, listOf(wren, ember, ash)), front(ember, wren, kai)))
         assertEquals(MemberDirectory.Counts(4, 2, 0), MemberDirectory.counts(m, ME))
@@ -570,17 +579,52 @@ class DualsTest {
     // D-443: "who is whose alternate" and "which one shows" are answered in Duals.kt; nothing else asks
     // core or reads relationship rows for it.
     private val readers = mapOf(
+        "garden/vayne/chorus/data/IdentityDevice.kt" to "device projection inputs",
         "garden/vayne/chorus/data/Duals.kt" to "the choke point",
         "garden/vayne/chorus/data/LocalRelationships.kt" to "the plain links of a profile (a v2 row is nobody's plain link)",
     )
-    private val reads = Regex("""\bidentityShown\b|hidden_(lists|fronts)|"template"|(rows|optJSONObject)\((p, )?"relationship"\)""")
+    private val reads = Regex("""\bidentityShown\b|hidden_(lists|fronts)|"template"|"relationship"""")
 
     @Test fun onlyTheListedFilesReadDualRows() {
         val root = listOf("src/main/kotlin", "app/src/main/kotlin").map(::File).first { it.isDirectory }
-        val found = root.walkTopDown().filter { it.isFile && it.extension == "kt" && reads.containsMatchIn(it.readText()) }
+        val found = root.walkTopDown().filter { file ->
+            file.isFile && file.extension == "kt" && reads.containsMatchIn(foldKeys(file.readText()
+                .replace("ProfileStat(counts.relationships, \"relationship\", \"relationships\")", "")))
+        }
             .map { it.relativeTo(root).invariantSeparatorsPath }.sorted().toList()
+        for (bad in listOf("optJSONObject(\"relation\" + \"ship\")", "val key = \"relat\"; rows[key + \"ionship\"]"))
+            assertTrue(bad, reads.containsMatchIn(foldKeys(bad)))
         assertEquals(readers.keys.sorted(), found)
         for (bad in listOf("identityShown(a, b, c)", "shown.idsOf(\"hidden_lists\")", "f.optString(\"template\") == \"dual\"",
             "rows(p, \"relationship\")", "optJSONObject(\"relationship\")")) assertTrue(bad, reads.containsMatchIn(bad))
+    }
+}
+
+/** Fold both inline and separately named Kotlin string fragments for the two D-443 scans. */
+internal fun foldKeys(source: String): String {
+    if ('+' !in source && '$' !in source) return source
+    val bindings = mutableMapOf<String, String>()
+    val template = Regex("""\x24(?:\{(\w+)}|(\w+))""")
+    val literal = Regex(""""\w*(?:\x24(?:\{\w+}|\w+)\w*)+"""")
+    val parts = Regex("""(?:"\w*"|\b\w+)(?:\s*\+\s*(?:"\w*"|\w+))+""")
+    val declaration = Regex("""\b(?:val|var)\s+(\w+)\s*(?::\s*String\s*)?=\s*"(\w+)"""")
+    // Process declarations in order so a fragment can itself depend on an earlier one.
+    return source.lineSequence().joinToString("\n") { line ->
+        line.split(';').joinToString(";") { statement ->
+            val expanded = literal.replace(statement) { quoted ->
+                template.replace(quoted.value) { slot ->
+                    bindings[slot.groupValues[1].ifEmpty { slot.groupValues[2] }] ?: slot.value
+                }
+            }
+            val folded = parts.replace(expanded) { match ->
+                val values = match.value.split('+').map { token ->
+                    val word = token.trim()
+                    if (word.startsWith('"')) word.trim('"') else bindings[word] ?: return@replace match.value
+                }
+                "\"" + values.joinToString("") + "\""
+            }
+            declaration.find(folded)?.let { bindings[it.groupValues[1]] = it.groupValues[2] }
+            folded
+        }
     }
 }

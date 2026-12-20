@@ -135,10 +135,17 @@ object ChatManage {
 
     /** Threads inherit the parent channel's speaker restriction as well as visibility. Our side
      * includes everyone inside a listed subsystem, resolved through lineage, as the server does. */
-    fun inheritedSides(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null, parentChannelHint: ChatChannel? = null): Sides? {
+    fun inheritedSides(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null,
+        parentChannelHint: ChatChannel? = null, viewingAs: String? = null,
+        ancestors: Map<String, ChatMessage> = emptyMap()): Sides? {
         val root = parentChannel(channel, model, parentHint, parentChannelHint) ?: return null
         return sides(root, model.spaces.firstOrNull { it.id == root.spaceId }, own)
-            ?.let { it.copy(mine = Subsystems.including(model, it.mine)) }
+            ?.let {
+                val mine = if (model.acting) deviceIdentity(model, model.viewerAccountId.orEmpty(), viewingAs, ancestors)
+                    ?.privateSpeakers(channel.id).orEmpty()
+                else Subsystems.including(model, it.mine)
+                it.copy(mine = mine)
+            }
     }
 
     /** Authors checked before entering async staging: parsed authors for text, explicit speaker for blank sends. */
@@ -183,7 +190,8 @@ object ChatManage {
         if (quotedIds.any { ChatOrganize.actionMessage(model, it, viewingAs, accountId) == null }) {
             return SendCheck(false, "A quoted message is no longer available.")
         }
-        val sides = inheritedSides(channel, model, model.knownMemberIds, parentChannelHint = parentChannelHint)
+        val sides = inheritedSides(channel, model, model.knownMemberIds, parentChannelHint = parentChannelHint,
+            viewingAs = viewingAs, ancestors = ancestors)
         val writable = ChatCompose.members(model, accountId)
             .filter { sides?.mine.isNullOrEmpty() || it.id in sides!!.mine }
             .mapTo(LinkedHashSet()) { it.id }

@@ -34,6 +34,44 @@ class WebBuildTests(unittest.TestCase):
 
 
 class ChangedBaseTests(unittest.TestCase):
+    def test_perf_android_forwards_budget_flag(self):
+        with (
+            patch.object(sys, "argv", ["verify.py", "--perf", "--android"]),
+            patch.object(verify, "run") as run,
+            patch.object(verify, "timing_tests", return_value=[]),
+            patch.object(verify, "bundle_budgets"),
+            patch.object(os.path, "exists", return_value=True),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            verify.main()
+            gradle = next(c for c in run.call_args_list if "testDebugUnitTest" in c.args[0])
+            self.assertEqual(gradle.kwargs["env"].get("PERF"), "1")
+
+    def test_web_perf_runs_once_for_web_only_and_core_changes(self):
+        for path in ("web/src/app.ts", "crates/chorus-core/src/lib.rs"):
+            for installed in (True, False):
+                with (
+                    self.subTest(path=path, installed=installed),
+                    patch.object(sys, "argv", ["verify.py", "--perf", "--changed=HEAD"]),
+                    patch.object(verify, "changed_paths", return_value=[path]),
+                    patch.object(verify, "run") as run,
+                    patch.object(verify, "timing_tests", return_value=[]),
+                    patch.object(verify, "bundle_budgets"),
+                    patch.object(os.path, "isdir", return_value=installed),
+                    contextlib.redirect_stdout(io.StringIO()) as output,
+                ):
+                    verify.main()
+                    commands = [call.args[0] for call in run.call_args_list]
+                    self.assertEqual(commands.count(["node", "web/build-core.mjs"]), int(installed))
+                    perf = [c for c in run.call_args_list if "acting-perf.test.ts" in c.args[0]]
+                    self.assertEqual(len(perf), int(installed))
+                    if installed:
+                        self.assertEqual(perf[0].kwargs["env"]["PERF"], "1")
+                        self.assertNotIn(["npm", "test"], [c.args[0] for c in run.call_args_list
+                                                          if c.kwargs.get("cwd") == os.path.join(verify.ROOT, "web")])
+                    else:
+                        self.assertIn("SKIP", output.getvalue())
+
     def test_web_rebuilds_bindings_before_checking_and_bundling(self):
         for path in ("web/src/app.ts", "crates/chorus-core/src/lib.rs"):
             with (

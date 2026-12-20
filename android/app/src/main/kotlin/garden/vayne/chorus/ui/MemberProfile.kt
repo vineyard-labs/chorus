@@ -1,5 +1,7 @@
 package garden.vayne.chorus.ui
 
+import garden.vayne.chorus.data.listedBeside
+
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -347,6 +349,7 @@ private fun ProfileDetails(member: Member, model: Model, spans: List<FrontSpan>,
         Text(member.shownName, color = p.ink, fontWeight = FontWeight.Bold,
             style = MaterialTheme.typography.headlineSmall.copy(fontSize = 26.sp, lineHeight = 32.sp))
         StatusLineText(status, fontSize = 14.sp)
+        for (label in model.listedBeside(member.id)) Text(label, fontSize = 13.sp)
         LineageMarker(model, member.id, 14.sp)
         val secondary = member.name.takeIf { member.displayName != null && it != member.displayName }
         val sigils = member.sigils.filter(String::isNotBlank)

@@ -201,10 +201,10 @@ class Duals private constructor(private val input: String, private val rows: Lis
 
     /** A list of ours with one of each dual: an alternate rests only where the one shown is there too,
      * so nobody is missing from a list that holds just them. */
-    fun <T> list(rows: List<T>, id: (T) -> String): List<T> {
-        if (resting.isEmpty()) return rows
+    fun <T> list(rows: List<T>, hidden: Set<String> = resting, id: (T) -> String): List<T> {
+        if (hidden.isEmpty()) return rows
         val here = rows.mapTo(HashSet(), id)
-        return rows.filter { r -> id(r) !in resting || group[id(r)].orEmpty().none { it in here && it !in resting } }
+        return rows.filter { r -> id(r) !in hidden || group[id(r)]?.none { it in here && it !in hidden } == true }
     }
     /** Who "⇄" opens beside [id] in a list: the ones resting, or for someone who rests, who shows. */
     fun swaps(id: String): List<String> {
@@ -228,7 +228,7 @@ class Duals private constructor(private val input: String, private val rows: Lis
     fun <T> away(rows: List<T>, entries: List<Entry>, id: (T) -> String): List<T> {
         val stored = entries.filter { it.subjectType == "member" }.mapTo(HashSet()) { it.subjectId }
         val here = stored.flatMap(::now)
-        return list(rows.filter { r -> id(r) !in stored && here.none { alternates(it, id(r)) } }, id)
+        return list(rows.filter { r -> id(r) !in stored && here.none { alternates(it, id(r)) } }, id = id)
     }
 
     companion object {
@@ -317,11 +317,15 @@ class Duals private constructor(private val input: String, private val rows: Lis
 }
 
 /** A front's entries as it shows: one of each dual. Who is really on it stays in [entries]. */
-fun Model.onFront(frontId: String, entries: List<Entry>): List<Entry> = duals?.front(frontId, entries) ?: entries
+fun Model.onFront(frontId: String, entries: List<Entry>): List<Entry> =
+    if (acting) shownEntries(frontId, entries) else duals?.front(frontId, entries) ?: entries
 /** The Body as it shows. */
-val Model.shownCurrent: List<Entry> get() = duals?.let { it.front(it.me, current) } ?: current
+val Model.shownCurrent: List<Entry> get() = onFront(viewerAccountId ?: duals?.me.orEmpty(), current)
 /** A list of ours as it shows: one of each dual. Search and pickers keep everyone. */
-fun Model.listed(members: List<Member>): List<Member> = duals?.list(members) { it.id } ?: members
+fun Model.listed(members: List<Member>): List<Member> {
+    val hidden = countedAnswer()?.ids("hiddenLists") ?: return duals?.list(members) { it.id } ?: members
+    return duals?.list(members, hidden) { it.id } ?: members.filterNot { it.id in hidden }
+}
 /** Who "⇄" opens beside [id] in a list of ours. */
 fun Model.dualSwaps(id: String): List<Member> = duals?.swaps(id)?.mapNotNull(::member).orEmpty()
 /** Who "⇄" opens beside [id] on [front]: the others on it. */

@@ -323,22 +323,26 @@ def main():
     build_web = 'web' in stages and os.path.isdir(os.path.join(web, 'node_modules'))
     if build_web:
         run(['node', 'web/build-core.mjs'])
+        if perf:
+            run(['npm', 'test', '--', 'acting-perf.test.ts'], cwd=web, env={'PERF': '1'})
     elif 'wasm' in stages:
         run(['cargo', 'build', '-p', 'chorus-wasm', '--target', 'wasm32-unknown-unknown', '--profile', 'wasm'])
 
     if build_web:
         run(['npm', 'run', 'check'], cwd=web)
-        run(['npm', 'test'], cwd=web)
+        # The isolated perf run above already exercised the acting reader assertions.
+        exclude = ['--', '--exclude', 'src/lib/acting-perf.test.ts'] if perf else []
+        run(['npm', 'test', *exclude], cwd=web)
         run(['npm', 'run', 'build'], cwd=web)
         bundle_budgets(os.path.join(web, 'dist'))
-    elif 'web' in stages and os.path.isdir(web):
-        print('\n(web: skipped — run `npm ci` in web/ first)')
+    elif 'web' in stages:
+        print('\nSKIP web tests and budgets (missing web/node_modules, run npm ci in web/ first)')
 
     gradlew = os.path.join(ROOT, 'android', 'gradlew.bat' if os.name == 'nt' else 'gradlew')
     if android and os.path.exists(gradlew):
         # JVM unit tests load the host debug build of chorus-ffi (core-bridge/build.gradle.kts)
         run(['cargo', 'build', '-p', 'chorus-ffi'])
-        env = {}
+        env = {'PERF': '1'} if perf else {}
         jbr = r'C:\Program Files\Android\Android Studio\jbr'
         if os.name == 'nt' and os.path.isdir(jbr):
             env['JAVA_HOME'] = jbr

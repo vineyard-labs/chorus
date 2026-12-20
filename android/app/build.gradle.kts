@@ -95,6 +95,10 @@ dependencies {
 }
 
 tasks.withType<Test>().configureEach {
+    // A cached normal suite has no wall-clock measurement.
+    val perf = providers.environmentVariable("PERF").orElse("")
+    inputs.property("perf", perf)
+    outputs.upToDateWhen { perf.get() != "1" }
     val cargoTarget = System.getenv("CARGO_TARGET_DIR")?.let { File(it) } ?: rootProject.file("../target")
     val profile = if (System.getenv("CHORUS_FFI_PROFILE") == "release") "release" else "debug"
     systemProperty("jna.library.path", cargoTarget.resolve(profile).absolutePath)

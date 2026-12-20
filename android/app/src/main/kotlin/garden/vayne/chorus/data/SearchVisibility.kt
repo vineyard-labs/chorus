@@ -9,7 +9,7 @@ class SearchVisibility(private val model: Model, private val account: String, pr
     private val own=model.knownMemberIds
     private val channels = model.channels.associateBy { it.id }
     private val spaces = model.spaces.associateBy { it.id }
-    private val exclusions = deviceChatGuard(model, account, null, ancestors = ancestors)
+    private val exclusions = deviceChatGuard(model, account, null, ancestors = ancestors, strict = true)
     fun document(d: SearchDocument): Boolean = (channel == null || d.channelId == channel) &&
         message(d.card ?: ChatMessage(d.id,d.channelId.orEmpty(),d.authors,d.text,d.occurredAt,d.cw,
             d.visibilityMode,d.visibleMemberIds,d.accountId,null,emptyList()))
@@ -25,13 +25,13 @@ class SearchVisibility(private val model: Model, private val account: String, pr
             val p = parent?.let { it.card ?: ChatMessage(it.id,it.channelId.orEmpty(),it.authors,it.text,it.occurredAt,it.cw,
                 it.visibilityMode,it.visibleMemberIds,it.accountId,null,emptyList()) } ?: ancestors[c.parentMessageId] ?: return false
             if (!visible(p,seen) || !exclusions.visible(c)) return false
-        } else if (!ChatOrganize.privateVisible(c,s,model.current,null,true,own,inside = { Subsystems.including(model,it) }, lineage = model.lineage) ||
+        } else if (!exclusions.acting && !ChatOrganize.privateVisible(c,s,model.current,null,true,own,inside = { Subsystems.including(model,it) }, lineage = model.lineage) ||
             !exclusions.visible(c)) return false
         if(c.kind != "thread" && !ChannelPermissions.canView(model.channelPermissionState,c,account)) return false
         if (model.accountPrefs.hiddenChats[c.id]?.let { m.occurredAt <= it } == true) return false
         if (m.visibilityMode !in listOf("all","system_only","members")) return false
         if (m.visibilityMode != "all" && m.accountId != null && m.accountId != account) return false
-        return memberVisible(m, "internal", model.current, null, model.lineage, own) && accountVisible(m, s.kind, account)
+        return memberVisible(m, "internal", model.current, null, model.lineage, own, model) && accountVisible(m, s.kind, account)
     }
     private val order=compareBy<SearchDocument> {it.occurredAt}.thenBy {it.id}
     private val grouped by lazy { model.searchMessages.filter(::document).groupBy {it.channelId}.mapValues {it.value.sortedWith(order)} }

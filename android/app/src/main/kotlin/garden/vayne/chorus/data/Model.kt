@@ -228,14 +228,27 @@ class Model(
     /** The server's custom emoji (D-054), retired ones too: an old message still names them. */
     val customEmoji: List<CustomEmoji> = emptyList(),
     internal val viewerAccountId: String? = null,
-    /** Only saved exclusions and an open editor need a detached identity snapshot. */
+    /** Detached identity inputs, including only thread parents from message history. */
     identityProjection: JSONObject? = null,
+    previous: Model? = null,
+    internal val authorshipProjection: JSONObject? = identityProjection,
+    internal val identityKey: List<Any?> = emptyList(),
 ) {
     val emojiById: Map<String, CustomEmoji> by lazy { customEmoji.associateBy { it.id } }
-    /** Per-model identity answers shared by chat guards; a fresh Model invalidates it. */
-    internal val identityCache = java.util.concurrent.ConcurrentHashMap<String, DeviceIdentity>()
-    internal val identityDeadline = kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
-    internal var identityEpoch = DeviceChatRefresh.epoch()
+    internal class Answers {
+        val cache = java.util.concurrent.ConcurrentHashMap<String, DeviceIdentity>()
+        val deadline = kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
+        var epoch = DeviceChatRefresh.epoch()
+    }
+    internal val answers: Answers = previous?.takeIf {
+        viewerAccountId == it.viewerAccountId && authorshipProjection != null && authorshipProjection === it.authorshipProjection
+    }?.answers ?: Answers()
+    internal val identityCache get() = answers.cache
+    internal val identityDeadline get() = answers.deadline
+    internal var identityEpoch: Long
+        get() = answers.epoch
+        set(value) { answers.epoch = value }
+    internal val acting = hasRelationRows(identityProjection)
 
     /** Only threads need this index. Keep the same live-parent precedence for every chat reader. */
     internal val threadParents by lazy {
@@ -420,7 +433,11 @@ class Model(
                 val target = p.optJSONObject(section) ?: JSONObject().also { p.put(section, it) }
                 for (table in changes.keys()) {
                     val c = changes.getJSONObject(table)
-                    val t = target.optJSONObject(table) ?: JSONObject().also { target.put(table, it) }
+                    val old = target.optJSONObject(table)
+                    val t = if (old != null && !identityTable(section, table)) old else JSONObject().also {
+                        if (old != null) for (key in old.keys()) it.put(key, old.get(key))
+                        target.put(table, it)
+                    }
                     for (k in c.keys()) if (c.isNull(k)) t.remove(k) else t.put(k, c.get(k))
                     if (t.length() == 0) target.remove(table)
                 }
@@ -436,7 +453,7 @@ class Model(
 
         /** [lineage] and [duals]: the last model's, kept while the rows they read stand. */
         fun parse(p: JSONObject, accountId: String, typingNames: TypingNames = TypingNames(accountId), lineage: Lineage? = null,
-            now: Long = System.currentTimeMillis(), duals: Duals? = null): Model {
+            now: Long = System.currentTimeMillis(), duals: Duals? = null, previous: Model? = null): Model {
             val members = rows(p, "member")
                 .filter { (_, f) -> !f.present("deleted_at") }
                 .map { (id, f) ->
@@ -598,8 +615,13 @@ class Model(
             val highlights = ProfileHighlights.fromProjection(p.optJSONObject("sets"))
             val systemZone = rows(p, "system").firstOrNull { it.first == accountId }?.second?.str("timezone")
             val accountPrefs = AccountPrefs.fromProjection(p, accountId)
-            val identityProjection = if (accountPrefs.chatExclusions.values.any { !it.isNullOrEmpty() })
-                identitySnapshot(p, accountId) else null
+            val chats = hasRelationRows(p) || accountPrefs.chatExclusions.values.any { !it.isNullOrEmpty() }
+            val key = identityInputs(p, accountId, chats)
+            val inputs = previous?.takeIf { it.identityKey == key }?.authorshipProjection
+                ?.takeIf { !chats || sameParents(p, it) } ?: identitySnapshot(p, accountId, chats)
+            val currentDuals = previous?.duals?.takeIf {
+                previous.authorshipProjection === inputs && now >= it.at && now < it.until
+            } ?: Duals.of(p, accountId, now, read, duals)
             return Model(members, groups, membership, current, since.takeIf { namedFronts == null }, switches, spaces, channels, chatMessages,
                 followCeilings, posts, postReactions, memberLists, savedFeeds, highlights, frontSpans, systemZone,
                 messageCounts, LocalProfileFields.fromProjection(p), LocalRelationships.types(p),
@@ -627,7 +649,7 @@ class Model(
                 resolvedReviews = rows(p, "front_review").filter { it.second.present("resolution") }.mapTo(HashSet()) { it.first },
                 memberHandles = Handles.fromProjection(p, accountId),
                 accountHandle = rows(p, "account").firstOrNull { it.first == accountId }?.second?.str("handle"),
-                lineage = read, duals = Duals.of(p, accountId, now, read, duals), goneNames = if (read == null) emptyMap() else goneNames(p, accountId),
+                lineage = read, duals = currentDuals, goneNames = if (read == null) emptyMap() else goneNames(p, accountId),
                 trash = Trash.items(p, accountId),
                 handoverMessages = messageRows.filter { (_, f) -> f.optJSONObject("handover") != null }
                     .map { (id, f) -> chatMessage(id, f, attachments, (messageTable?.optJSONObject(id)?.optInt("edits") ?: 0) > 0) }
@@ -636,7 +658,8 @@ class Model(
                 checklistChecks = rows(p, "checklist_item_state").map { (_, f) ->
                     ChecklistCheck(f.optString("message_id"), f.optString("item_id"), f.optBoolean("done"), f.optString("member_id")) },
                 customEmoji = CustomEmojis.parse(p), viewerAccountId = accountId,
-                identityProjection = identityProjection)
+                identityProjection = inputs.takeIf { chats }, previous = previous,
+                authorshipProjection = inputs, identityKey = key)
         }
     }
 }

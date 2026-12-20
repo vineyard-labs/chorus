@@ -218,7 +218,7 @@ object ChatExclusions {
     }
 
     private fun inseparableOf(dto: JSONObject): Map<String, List<String>> {
-        val map = dto.optJSONObject("counted")?.optJSONObject("inseparable") ?: return emptyMap()
+        val map = dto.inseparableClasses() ?: return emptyMap()
         val out = LinkedHashMap<String, List<String>>()
         for (key in map.keys()) {
             val array = map.optJSONArray(key) ?: continue

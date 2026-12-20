@@ -120,7 +120,8 @@ internal fun ChatStage(chorus: Chorus, channel: ChatChannel, messages: List<Chat
     }
     val authorById = remember(authors) { authors.associateBy { it.id } }
     val account = chorus.device?.accountId.orEmpty()
-    val aligned = remember(model) {
+    val chatRefresh = rememberDeviceChatRevision(model)
+    val aligned = remember(model, chatRefresh) {
         ChatPresentation.aligned(model, model.current.filter { it.subjectType == "member" }.map { it.subjectId })
     }
     val saved = model.savedStages.filter { it.channelId == channel.id }

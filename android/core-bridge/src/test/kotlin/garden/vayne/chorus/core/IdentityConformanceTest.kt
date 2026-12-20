@@ -19,6 +19,15 @@ import uniffi.chorus_ffi.remapPreview
  * run through `identityResolve` too, with the same fixture-to-wire mapping as Rust conformance.
  */
 class IdentityConformanceTest {
+    @Test fun sharedScheduleRenewal() {
+        val cases = JSONArray(File(root.parentFile, "schedule/renewal.json").readText())
+        for (i in 0 until cases.length()) {
+            val c = cases.getJSONObject(i)
+            val actual = uniffi.chorus_ffi.maybeRenewTimeRules(c.getJSONObject("input").toString())
+            assertEquals(normalized(c.getJSONObject("expected")), normalized(JSONObject(actual)))
+        }
+    }
+
     private val root = File(requireNotNull(System.getProperty("chorus.fixtures")), "identity")
     private val dtoKeys = listOf(
         "counted", "chatAccess", "maySpeak", "side", "profilePosts", "audience", "listed", "shown",

@@ -590,7 +590,8 @@ speaker, by the apps' default-speaker rule, core `speaker::default_speaker` read
 (D-074, D-103, IDENTITY §4.4): a person account's own member; else the room's sticky member (in
 `members` mode the first chosen one the account may still write as; a member split by a remap
 speaks as its first heir), `latch`'s latest authors, or nobody for `off`; else the primary fronter,
-else the first member fronting. With nobody, the send asks for `authors`); `format` is `markup` (default, parsed with
+else the first eligible member in the room's counted authorship pool. This can be a co-conscious
+member even when nobody is on the front layer. With nobody, the send asks for `authors`); `format` is `markup` (default, parsed with
 the apps' parser, mentioning your own members and the server's emoji), `plain` or `entities`;
 `reply_to` must be a message you can read. It becomes an ordinary `message.send` op attributed to
 `token:<id>` and answers `201 {message_id, op_id, message}`.

@@ -35,6 +35,8 @@ object ChatPresentation {
 
     /** As the chat list's strip shows it: one of each dual (IDENTITY §5.4.1). */
     fun shown(model: Model, channelId: String?): List<Entry> {
+        if (model.acting) return model.onFront(channelId?.let { ChatSpeaker.frontOf(model, it) }
+            ?: model.viewerAccountId.orEmpty(), presence(model, channelId))
         val duals = model.duals ?: return presence(model, channelId)
         val named = model.namedFronts
         val front = if (named == null) duals.me else channelId?.let { ChatSpeaker.frontOf(model, it) } ?: named.bodyId
@@ -142,7 +144,8 @@ object ChatPresentation {
 
     /** [ids] and the members inside any of them that is a subsystem, recursively (D-092 links). */
     fun aligned(model: Model, ids: Collection<String>): Set<String> =
-        Subsystems.expand(model, ids.distinct().map { Entry("member", it, "front", false) }).entries
+        if (model.acting) model.identity()?.aligned(ids).orEmpty()
+        else Subsystems.expand(model, ids.distinct().map { Entry("member", it, "front", false) }).entries
             .filter { it.subjectType == "member" }.mapTo(HashSet()) { it.subjectId }
 
     /** Never join across an audience, warning, reply, segment, sender, account or date boundary, nor where [lineage] reads the sender or the note differently. */
