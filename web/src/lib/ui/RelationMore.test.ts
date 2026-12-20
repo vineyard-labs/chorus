@@ -10,10 +10,11 @@ import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { loadCore } from '../core';
 import { WebReplica } from '../core/pkg/chorus_wasm.js';
 import type { Projection } from '../sync/client';
+import { dualOps, dualRow, typeOps } from '../testing/dual-fixture';
 import { accountOps, DAY, DEC1, ME, NOW, who, type Op } from '../testing/lineage-fixture';
 import { dateText } from '../lineage';
 
-const { wren, ember, kai } = who;
+const { wren, ember, kai, ash } = who;
 const uuid = (n: number) => `0192f8c2-0000-7000-a000-${n.toString(16).padStart(12, '0')}`;
 const TYPE = uuid(1), ROW = uuid(2);
 const wasm = readFileSync(new URL('../core/pkg/chorus_wasm_bg.wasm', import.meta.url));
@@ -30,7 +31,8 @@ const mocks: Record<string, string> = {
     window.sync = sync;`,
   http: `export class ApiError extends Error {} export const apiFetch = () => Promise.resolve(new Response('{"items":[]}', { status: 200 }));`,
   lazy: `import RelationMore from '${root}/src/lib/ui/RelationMore.svelte';
-    export const screens = { relationMore: () => Promise.resolve({ default: RelationMore }) };`,
+    import DualSheet from '${root}/src/lib/ui/DualSheet.svelte';
+    export const screens = { relationMore: () => Promise.resolve({ default: RelationMore }), dual: () => Promise.resolve({ default: DualSheet }) };`,
   entry: `import { s } from 'test:state.svelte.js';
     import { flushSync, mount } from '${svelte}/index-client.js';
     import { loadCore } from '${root}/src/lib/core/index.ts';
@@ -229,3 +231,38 @@ it('only a relationship between our own members has More', async () => {
     expect(await page.getByRole('button', { name: 'More', exact: true }).count()).toBe(0);
   }, wren, false);
 }, 30_000);
+
+it("the dual sheet says what this account's Dual type does now, with or without one stored", async () => {
+  const says = (page: Page) => page.getByRole('dialog').locator('details', { hasText: 'What this dual does' });
+  const about = async (page: Page) => { await page.getByText('What this dual does').click(); await says(page).locator('li').first().waitFor(); return says(page).innerText(); };
+  const dual = (ends: string[], more: object = {}) => {
+    replica = new WebReplica('fixture', 1);
+    replica.absorb(dualOps([...typeOps(), dualRow(1, ends, more)]), '[]');
+  };
+  dual([wren, ember]);
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Edit the dual with Ember' }).click();
+    const text = await about(page);
+    expect(text).toContain("Wren sees Ember's private chats while Wren is here.");
+    expect(text).toContain("Ember can speak in private chats kept to Wren.");
+    expect(text).toContain('Only one of them shows at a time');
+    expect(text).not.toContain('fully checked');
+    expect(await page.getByText('Coming in a later update').count()).toBe(0);
+  }, wren, false);
+  // its own override counts, and three read as three
+  dual([wren, ember, ash], { see: 'off' });
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Edit the dual with Ember and Ash' }).click();
+    const text = await about(page);
+    expect(text).not.toContain('private chats while');
+    expect(text).toContain('The same goes between all of them: Wren, Ember and Ash.');
+  }, wren, false);
+  account(); // no Dual type yet: the template
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Add relationship' }).click();
+    await page.getByRole('menuitem', { name: /Dual/ }).click();
+    await page.getByRole('dialog').getByText('Kai', { exact: true }).click();
+    await page.getByRole('button', { name: 'Next' }).click();
+    expect(await about(page)).toContain("Wren sees Kai's private chats while Wren is here.");
+  }, wren, false);
+}, 60_000);

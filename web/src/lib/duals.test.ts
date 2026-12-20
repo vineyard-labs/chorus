@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { core, loadCore } from './core';
 import { WebReplica } from './core/pkg/chorus_wasm.js';
-import { blockedBy, CHANGED, changedSince, changeOf, dateProblem, endDual, laterText, removeDual, replaceText, reviveDual, shareOne, sharesText, subsystemOffer, writeDual, type Draft, type DualOp } from './dual-edit';
+import { blockedBy, CHANGED, changedSince, changeOf, dateProblem, endDual, removeDual, replaceText, reviveDual, shareOne, sharesText, subsystemOffer, writeDual, type Draft, type DualOp } from './dual-edit';
 import { dualsOf, type Dual, type Duals } from './duals';
 import { counts } from './member-directory';
 import { rest, type Words } from './remap-preview';
@@ -240,7 +240,6 @@ describe('what the sheet writes', () => {
   it('says it plainly', () => {
     expect(sharesText(['San Tiago'], 'Foxglove')).toBe("San Tiago shares Foxglove's subsystem");
     expect(sharesText(['San Tiago', 'Kai'], 'Foxglove')).toBe("San Tiago and Kai share Foxglove's subsystem");
-    expect(laterText(['Foxglove', 'San Tiago'])).toBe("Foxglove and San Tiago share chats, speak in each other's chats, and count as each other for @front, reads and alerts.");
     expect(replaceText(['A', 'B', 'C'], null)).toBe('The dual as it was ends now, and one with A, B and C starts. The old one stays in their records.');
   });
 });

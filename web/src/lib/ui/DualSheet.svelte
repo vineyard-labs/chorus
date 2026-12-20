@@ -5,12 +5,14 @@
   import { untrack } from 'svelte';
   import { members as memberRows } from '../data';
   import {
-    changedSince, changeOf, dateProblem, endDual, laterText, MAX_ENDS, PICK_ONE, replaceText, shareOne, sharesText, subsystemOffer, TOO_MANY, writeDual, writerOf, type Draft, type DualOp,
+    changedSince, changeOf, dateProblem, endDual, MAX_ENDS, PICK_ONE, proposedDual, replaceText, shareOne, sharesText, subsystemOffer, TOO_MANY, writeDual, writerOf, type Draft, type DualOp,
   } from '../dual-edit';
   import { dualsOf, endName as nameEnd, endNote, sameRows, twins, type Dual, type End } from '../duals';
   import { andNames } from '../lineage';
+  import { previewRelation } from '../identity-device';
   import { eligible } from '../member-directory';
   import { faceOf } from '../many-members';
+  import { previewWords } from '../relation-words';
   import { HALF_DATE } from '../remap';
   import { sync, type Projection } from '../sync/client';
   import DualRemove from './DualRemove.svelte';
@@ -109,6 +111,15 @@
   const offer = $derived(subsystemOffer(projection, account, active, start ? active.filter((m) => !before.has(m)) : active));
   const together = $derived(shareOne(projection, account, active));
 
+  // ── what it does, from the type as the account has it and this dual's own overrides ──
+  let about = $state(false);
+  const does = $derived.by(() => {
+    if (!about || ordered.length < 2) return null;
+    const { row, type } = proposedDual(projection, account, { from, ends: ordered.map((e) => e.id) });
+    const { names, terminology } = previewWords(projection, account);
+    try { return previewRelation(projection, account, row, { names: { [type.id]: 'Dual', ...names }, terminology }, type); } catch { return null; }
+  });
+
   // ── writing: nothing unless the rows are still as they were on screen ──
   const local = (t: number) => new Date(t - new Date(t).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
   const timeOf = (text: string): number | null => { const t = new Date(text).getTime(); return text && Number.isFinite(t) ? t : null; };
@@ -184,9 +195,14 @@
         <p class="quiet">{change === 'new' ? 'Leave it empty if they always were.' : 'Leave it empty for now.'}</p>
       </details>
     {/if}
-    <details>
-      <summary>Coming in a later update</summary>
-      <p class="quiet">{laterText(everyone)}</p>
+    <details bind:open={about}>
+      <summary>What this dual does</summary>
+      {#if does}<div class="about">
+        <ul>{#each does.sentences as line (line)}<li>{line}</li>{/each}</ul>
+        {#if everyone.length > 2}<p class="quiet">The same goes between all of them: {andNames(everyone)}.</p>{/if}
+        {#if does.incomplete_warning}<p class="warn" role="status">{does.incomplete_warning}</p>{/if}
+        <p class="quiet">{does.footer}</p>
+      </div>{/if}
     </details>
     {#if start}
       <div class="ways">
@@ -224,6 +240,9 @@
   .quiet { color: var(--ink-3); font-size: var(--fs-sm); line-height: 18px; }
   p.text { font-size: var(--fs-md); line-height: 21px; }
   .error { color: var(--danger); font-size: var(--fs-md); }
+  .warn { padding-inline: var(--s-1); color: var(--warn); font-size: var(--fs-sm); line-height: 18px; }
+  ul { display: grid; gap: var(--s-1); margin: 0; padding: 0 var(--s-1) 0 var(--s-5); color: var(--ink-2); font-size: var(--fs-sm); line-height: 18px; overflow-wrap: anywhere; }
+  .about { display: grid; gap: var(--s-2); }
   .card { display: grid; border-radius: var(--r-md); background: var(--surface-2); overflow: hidden; }
   .alt { display: flex; align-items: center; }
   .alt + .alt { border-top: 1px solid var(--line); }

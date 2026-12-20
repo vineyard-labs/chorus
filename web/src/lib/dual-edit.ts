@@ -1,8 +1,9 @@
 // What making, changing and ending a dual writes (IDENTITY §5.4.1, §5.5; slice D1b). Pure: ids and
 // the time come in, ops come out, written by the sheet as one batch. Android builds the same ops.
 import { core } from './core';
-import { membership } from './data';
+import { membership, storedRelationship } from './data';
 import { sameRows, type Dual, type Duals } from './duals';
+import type { ProposedRow } from './identity-device';
 import { andNames, dateText } from './lineage';
 import { linkLoops, subsystemOf } from './member-directory';
 import type { Projection } from './sync/client';
@@ -47,6 +48,15 @@ export function changeOf(d: Pick<Draft, 'from' | 'ends'>): 'new' | 'none' | 'ord
   if (d.ends[0] === dual.ends[0].id || dual.members[0] === dual.ends.find((e) => e.id === d.ends[0])?.now[0]) return 'none';
   // the leading row decides: reordering it is enough when it names them
   return dual.rows[0].ends.includes(d.ends[0]) ? 'order' : 'replace';
+}
+
+/** The dual as Save would leave it, for core's sentences: its leading row with these ends, or a new
+ *  one; `type` is the template, for an account that has no dual yet. */
+export function proposedDual(p: Projection, account: string, d: Pick<Draft, 'from' | 'ends'>): { row: ProposedRow; type: ProposedRow } {
+  const { id, patches } = core.dualTemplate(account);
+  const lead = d.from[0]?.rows[0].id;
+  const fields = lead ? storedRelationship(p, lead)?.fields ?? {} : {};
+  return { row: { id: lead ?? 'new', fields: { ...fields, type_id: id, ends: peers(d.ends) } }, type: { id, fields: Object.assign({}, ...patches) } };
 }
 
 export function writeDual(w: Writer, d: Draft): DualOp[] {
@@ -133,8 +143,6 @@ export const shareOne = (p: Projection, account: string, members: string[]): boo
 
 /** "San Tiago shares Foxglove's subsystem". */
 export const sharesText = (who: string[], owner: string): string => `${andNames(who)} ${who.length === 1 ? 'shares' : 'share'} ${owner}'s subsystem`;
-/** IDENTITY §13.1's fixed sentence. */
-export const laterText = (who: string[]): string => `${andNames(who)} share chats, speak in each other's chats, and count as each other for @front, reads and alerts.`;
 /** Said before saving a change that ends something. */
 export const replaceText = (who: string[], at: number | null): string =>
   `${at === null ? `The dual as it was ends now, and one with ${andNames(who)} starts.` : `The dual as it was ends on ${dateText(at)}, and one with ${andNames(who)} starts then.`} The old one stays in their records.`;
