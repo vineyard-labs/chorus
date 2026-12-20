@@ -5,9 +5,8 @@
 // or a client release list. The server acknowledgement is kept separate from the welcome's
 // writable state, the client's own `hello.caps` statement, and the active server/account.
 
-/** Exact capability names this build implements and states in `hello.caps` (D-536). R2c keeps this
- * at `ident2` only: `ident4` is not stated until the writer-complete R2d1/R2e1 integration. */
-export const STATED_CAPS: readonly string[] = ['ident2'];
+/** Exact capability names this build implements and states in `hello.caps` (D-536). */
+export const STATED_CAPS: readonly string[] = ['ident2', 'ident4'];
 
 /** A welcome's acknowledgement and writable state, bound to the server/account it came from. */
 export interface CapabilityGrant {

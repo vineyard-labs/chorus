@@ -121,7 +121,7 @@ async function live(serverAhead = 0, welcome: Record<string, unknown> = {}) {
 
 it('says in its hello that this build has the remap screens (IDENTITY §11.2)', async () => {
   await live();
-  expect(caps.at(-1)).toBe('["ident2"]');
+  expect(caps.at(-1)).toBe('["ident2","ident4"]');
 });
 
 describe('welcome capability acknowledgement (D-536, SYNC §6.2)', () => {
@@ -143,8 +143,7 @@ describe('welcome capability acknowledgement (D-536, SYNC §6.2)', () => {
     expect(c.acknowledges('ident2')).toBe(true);
     expect(c.acknowledges('ident4m')).toBe(false);
     expect(c.acknowledges('Ident4')).toBe(false);
-    // Server support acknowledgement is not client writer enablement: this patch states ident2 only.
-    expect(c.mayWriteCapability('ident4')).toBe(false);
+    expect(c.mayWriteCapability('ident4')).toBe(true);
     expect(c.mayWriteCapability('ident2')).toBe(true);
   });
 
@@ -191,7 +190,7 @@ describe('welcome capability acknowledgement (D-536, SYNC §6.2)', () => {
     const c = await live(0, modern);
     expect(c.capabilityState.readOnly).toBeNull();
     expect(c.mayWriteCapability('ident2')).toBe(true);
-    expect(c.mayWriteCapability('ident4')).toBe(false);
+    expect(c.mayWriteCapability('ident4')).toBe(true);
     let changes = 0;
     c.subscribe(() => changes++);
     last().frame({
@@ -267,8 +266,8 @@ describe('welcome capability acknowledgement (D-536, SYNC §6.2)', () => {
     last().frame({ t: 'welcome', server_time: Date.now(), account_id: 'a1', reconcile: false, enabled_caps: ['ident2', 'ident4'] });
     expect(snapshot.acknowledges('ident4')).toBe(true);
     expect(snapshot.mayWrite('ident2')).toBe(true);
-    expect(snapshot.mayWrite('ident4')).toBe(false);
-    expect(snapshot.statedCaps).toEqual(['ident2']);
+    expect(snapshot.mayWrite('ident4')).toBe(true);
+    expect(snapshot.statedCaps).toEqual(['ident2', 'ident4']);
     stop();
   });
 

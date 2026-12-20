@@ -1,0 +1,30 @@
+import { expect, it, vi } from 'vitest';
+import { maybeRenewTimeRules } from './schedule';
+import type { Projection } from './sync/client';
+
+it('time_rules_offline_dst_and_expiry_resume', () => {
+  const now = Date.UTC(2026, 0, 1), day = 86400000;
+  const fields: Record<string, unknown> = { timezone: 'America/New_York' };
+  const p = { rows: { system: { a: { fields, exists: true } } } } as unknown as Projection;
+  const create = vi.fn();
+  const client = { accountId: 'a', accountScope: 'account:a', mayWriteCapability: vi.fn(() => false), create };
+  maybeRenewTimeRules(client, p, now);
+  expect(create).not.toHaveBeenCalled();
+  expect(client.mayWriteCapability).toHaveBeenCalledWith('ident4');
+  client.mayWriteCapability.mockReturnValue(true);
+  maybeRenewTimeRules(client, p, now);
+  expect(create).toHaveBeenCalledTimes(1);
+  const rules = create.mock.calls[0][3].time_rules;
+  expect(rules.transitions).toContainEqual([Date.UTC(2026, 2, 8, 7), -240]);
+  expect(rules.transitions).toContainEqual([Date.UTC(2026, 10, 1, 6), -300]);
+  expect(rules.covered_until).toBeGreaterThanOrEqual(now + 365 * day);
+  fields.time_rules = { ...rules, tz_clock: 'clock', covered_until: now + 90 * day };
+  maybeRenewTimeRules(client, p, now);
+  expect(create).toHaveBeenCalledTimes(1);
+  maybeRenewTimeRules(client, p, now + 1);
+  expect(create.mock.calls[1][3].time_rules.tz_clock).toBe('clock');
+  fields.timezone = 'Asia/Manila';
+  maybeRenewTimeRules(client, p, now);
+  expect(create.mock.calls[2][3].time_rules.tz).toBe('Asia/Manila');
+  expect(create.mock.calls[2][3].time_rules.tz_clock).toBeUndefined();
+});
