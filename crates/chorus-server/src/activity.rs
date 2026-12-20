@@ -987,8 +987,10 @@ fn own_switch_text(conn: &Connection, account: &str, p: &Value) -> anyhow::Resul
     let live = if current.is_some() {
         // D-083 controls are canonical for both legacy and named Body targets. Neither the
         // legacy switch row nor a scan of only new-kind retracts can answer this alone.
+        // Mask held ops through the account's held ledger (I2a2a, D-544).
         let ops = crate::fronts::account_ops(conn, account)?;
-        chorus_core::front_history::fold(account, &ops)
+        let mask = crate::held::load_ledger(conn, account)?.map(|l| l.mask).unwrap_or_default();
+        chorus_core::front_history::fold_masked(account, &ops, &mask)
             .histories
             .get(account)
             .is_some_and(|h| h.switches.iter().any(|s| s.id == switch && !s.retracted))

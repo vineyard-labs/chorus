@@ -204,7 +204,9 @@ impl Fronts<'_> {
                 self.named = Some(match crate::fronts::current(conn, account)? {
                     Some(_) => {
                         let ops = crate::fronts::account_ops(conn, account)?;
-                        let history = chorus_core::front_effective::fold(account, account, &ops);
+                        let mask = crate::held::load_ledger(conn, account)?.map(|l| l.mask).unwrap_or_default();
+                        let masked_ops = crate::held::filter_front_ops(&ops, &mask);
+                        let history = chorus_core::front_effective::fold(account, account, masked_ops);
                         Some(
                             history
                                 .intervals

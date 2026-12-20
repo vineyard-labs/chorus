@@ -1121,6 +1121,65 @@ fn section_8_4_follower_surfaces_table_matrix() {
     if let chorus_server::access::identity::PurposePool::Current(entries) = pp {
         assert!(!entries.iter().any(|e| e.member == kit), "present_pool leaked held Kit");
     }
+    // 8. ACTUAL feeds::items caller (Astra M7): posts authored by held Kit and unproven Rin must
+    //    NOT match `fronting:yes` for the follower!
+    for (n, mid) in [(90u64, &kit), (91u64, &rin)] {
+        let post_id = uid(n);
+        push(
+            &conn,
+            &s1,
+            mk_op(
+                &s1,
+                n,
+                "post.create",
+                1,
+                Some(&post_id),
+                0,
+                json!({
+                    "text": format!("hello from {mid}"),
+                    "author_ids": [mid],
+                    "visibility": {"mode": "followers"},
+                }),
+            ),
+            now + 6000 + (n as i64),
+            false,
+        );
+    }
+    let feed_id = uid(99);
+    let ast = serde_json::to_string(&chorus_core::feed::parse("fronting:yes").unwrap()).unwrap();
+    conn.execute(
+        "INSERT INTO feed(id,account_id,name,query,query_ast) VALUES (?1,?2,'F','fronting:yes',?3)",
+        params![feed_id, follower, ast],
+    )
+    .unwrap();
+    let follower_principal = chorus_server::api_data::Principal::owner(&follower);
+    let feed_items =
+        chorus_server::feeds::items(&conn, &follower_principal, &feed_id, &chorus_server::feeds::ItemsQuery::default())
+            .unwrap()
+            .unwrap();
+    assert!(
+        feed_items["items"].as_array().unwrap().is_empty(),
+        "feeds::items leaked held/unproven front via fronting:yes: {feed_items}"
+    );
+
+    // 9. ACTUAL access::blob::can_read caller (Astra M7): avatars of held Kit and unproven Rin are DENIED!
+    let (kit_avatar, rin_avatar) = ("aa".repeat(32), "bb".repeat(32));
+    for (hash, mid) in [(&kit_avatar, &kit), (&rin_avatar, &rin)] {
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,16,'image/png',1000,?2,16,1)",
+            params![hash, acct],
+        )
+        .unwrap();
+        conn.execute("UPDATE member SET avatar_blob = ?1 WHERE id = ?2", params![hash, mid]).unwrap();
+        assert!(
+            !chorus_server::access::blob::can_read(&conn, &follower, hash, &acct).unwrap(),
+            "access::blob::can_read leaked avatar of held/unproven member {mid}"
+        );
+    }
+
+    // 10. ACTUAL activity::legacy_mentions_raw caller (Astra M7): held Kit is not in mention targets!
+    let mentions = chorus_server::activity::legacy_mentions_raw(&conn, &acct, &space_id, now + 5000).unwrap();
+    assert!(!mentions.contains(&kit), "activity::legacy_mentions_raw leaked held Kit: {mentions:?}");
     let _ = held_sw;
     drop((conn, lock));
 }
@@ -2096,4 +2155,55 @@ fn holds_on_refused_while_cap_off() {
     let (ack, accepted) = ingest::accept(&conn, &s1, holds_on_op(&s1, 30), t, false).unwrap();
     assert!(accepted.is_none(), "Opus M4: holds_on must be refused while CAP_IDENT3 is off");
     assert!(ack.error.is_some(), "expected refusal error for holds_on while cap off");
+}
+
+#[test]
+fn opaque_future_version_reversal_cannot_win_over_proven_reversal() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("astra-m7-opaque-reverse");
+    let (_l, mut conn) = env.open_server();
+    let acct = uid(1);
+    let (s1, _) = make_account(&conn, &acct, "alice");
+    let (kit, kb, kc) = (uid(10), uid(11), uid(12));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now, false);
+    let rm_id = uid(31);
+    push(&conn, &s1, split_op(&s1, 31, &rm_id, &kit, &kb, &kc, 0), now + 1000, false);
+
+    // Equal-HLC tie-break: two v1 reversals with identical HLC — lower op_id must win via winning_reversal!
+    let tie_hlc = Hlc::new(1_795_000_200_000, 0, 1);
+    let mut rev_high = mk_op(&s1, 32, "remap.reverse", 1, Some(&rm_id), 0, json!({"reversed": false}));
+    rev_high.id = "0192f8c2-0000-7000-8000-0000000000ff".into();
+    rev_high.hlc = tie_hlc;
+    let mut rev_low = mk_op(&s1, 33, "remap.reverse", 1, Some(&rm_id), 0, json!({"reversed": true}));
+    rev_low.id = "0192f8c2-0000-7000-8000-000000000001".into();
+    rev_low.hlc = tie_hlc;
+    push(&conn, &s1, rev_high, now + 2000, false);
+    push(&conn, &s1, rev_low.clone(), now + 2500, false);
+    assert!(chorus_server::remap::load(&conn, &acct).unwrap().remaps[0].reversed, "lower op_id wins equal-HLC tie");
+
+    // Store an opaque future-version (`v = 2`) reversal with HIGHER HLC claiming `reversed: false`!
+    let mut opaque_v2 = mk_op(&s1, 34, "remap.reverse", 2, Some(&rm_id), 0, json!({"reversed": false}));
+    opaque_v2.hlc = Hlc::new(1_795_000_999_000, 0, 1);
+    opaque_v2.account_id = Some(acct.clone());
+    opaque_v2.occurred_at = Some(now + 3000);
+    opaque_v2.received_at = Some(now + 3000);
+    chorus_server::oplog::insert(&conn, &opaque_v2, false, false).unwrap();
+
+    // Neither `recompute_reversals` nor full `project::rebuild` may let the opaque v2 op win!
+    chorus_server::remap::recompute_reversals(&conn, &acct, &Default::default()).unwrap();
+    let winner_after_recompute: Option<String> =
+        conn.query_row("SELECT reversed_op FROM remap WHERE id = ?1", [&rm_id], |r| r.get(0)).unwrap();
+    assert_eq!(
+        winner_after_recompute.as_deref(),
+        Some(rev_low.id.as_str()),
+        "Astra M7: opaque v2 reversal must not win"
+    );
+    assert!(chorus_server::remap::load(&conn, &acct).unwrap().remaps[0].reversed);
+
+    project::rebuild(&mut conn).unwrap();
+    let winner_after_rebuild: Option<String> =
+        conn.query_row("SELECT reversed_op FROM remap WHERE id = ?1", [&rm_id], |r| r.get(0)).unwrap();
+    assert_eq!(winner_after_rebuild.as_deref(), Some(rev_low.id.as_str()), "Astra M7: rebuild keeps proven v1 winner");
 }

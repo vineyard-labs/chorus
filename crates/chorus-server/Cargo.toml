@@ -56,10 +56,13 @@ winsafe = { version = "=0.0.29", features = ["advapi"] }
 [features]
 # Chorus Home's Windows download (D-071): the web app (web/dist) travels inside the program
 home-bundle = ["dep:include_dir"]
+# Test-only hooks (e.g. `held::enable_ident3_for_test`) compiled only for tests, never production binaries
+test-hooks = []
 
 [dev-dependencies]
 # the access reference evaluator, for the differential and damaged suites only (ACCESS.md §6)
 chorus-core = { path = "../chorus-core", features = ["access-reference"] }
+chorus-server = { path = ".", features = ["test-hooks"] }
 proptest = "1"
 reqwest = { version = "0.13.5", features = ["json"] }
 tokio-tungstenite = "0.30.0"

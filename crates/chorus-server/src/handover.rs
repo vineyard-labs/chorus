@@ -100,14 +100,10 @@ pub fn body_intervals(
 ) -> anyhow::Result<Vec<chorus_core::handover::Interval>> {
     use chorus_core::handover::Interval;
     if crate::fronts::current(conn, account)?.is_some() {
-        let mut ops = crate::fronts::account_ops(conn, account)?;
-        if let Some(ledger) = crate::held::load_ledger(conn, account)? {
-            ops.retain(|o| {
-                !ledger.mask.out.contains(&o.id)
-                    && (o.kind != "front.change" || o.v != 2 || ledger.mask.selected.contains(&o.id))
-            });
-        }
-        let history = chorus_core::front_effective::fold(account, account, &ops);
+        let ops = crate::fronts::account_ops(conn, account)?;
+        let mask = crate::held::load_ledger(conn, account)?.map(|l| l.mask).unwrap_or_default();
+        let masked_ops = crate::held::filter_front_ops(&ops, &mask);
+        let history = chorus_core::front_effective::fold(account, account, masked_ops);
         return Ok(history
             .intervals
             .into_iter()

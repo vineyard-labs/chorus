@@ -28,20 +28,8 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let Some(id) = o.entity() else { return Ok(()) };
     let Some(account) = o.scope.strip_prefix("account:") else { return Ok(()) };
     if o.kind == "remap.reverse" {
-        if let Some(ledger) = crate::held::load_ledger(conn, account)?
-            && ledger.excluded_reversals.contains(&o.id)
-        {
-            return crate::accounts::sync_needs(conn, account, std::iter::once(o));
-        }
-        let reversed = o.payload.get("reversed").and_then(Value::as_bool).unwrap_or(false);
-        conn.prepare_cached(
-            "INSERT INTO remap (id, account_id, reversed_at, reversed_hlc, reversed_op) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET reversed_at = excluded.reversed_at,
-               reversed_hlc = excluded.reversed_hlc, reversed_op = excluded.reversed_op
-             WHERE remap.reversed_hlc IS NULL OR excluded.reversed_hlc > remap.reversed_hlc
-               OR (excluded.reversed_hlc = remap.reversed_hlc AND excluded.reversed_op < remap.reversed_op)",
-        )?
-        .execute(params![id, account, reversed.then(|| o.time()), o.hlc.to_string(), o.id])?;
+        let excluded = crate::held::load_ledger(conn, account)?.map(|l| l.excluded_reversals).unwrap_or_default();
+        recompute_reversals_for_entity(conn, account, id, &excluded)?;
         return crate::accounts::sync_needs(conn, account, std::iter::once(o));
     }
     // `validate_new` checked the payload at ingest; a stored op that does not parse projects nothing
@@ -129,17 +117,78 @@ pub fn statements() -> Vec<(&'static str, String)> {
     ]
 }
 
+fn max_known_reverse_version() -> u32 {
+    chorus_core::op::spec("remap.reverse").map_or(0, |s| s.v)
+}
+
+/// Recompute `remap.reversed_at / reversed_hlc / reversed_op` for one remap entity through the one
+/// `lineage::winning_reversal` choke point (D-443, D-544, Opus M6, Astra M7). Skips opaque future
+/// versions (`v > spec.v`), purged tombstones, malformed payloads, and ops in `excluded`.
+fn recompute_reversals_for_entity(
+    conn: &Connection,
+    account: &str,
+    entity: &str,
+    excluded: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<()> {
+    let scope = format!("account:{account}");
+    let max_v = max_known_reverse_version();
+    let mut st = conn.prepare_cached(
+        "SELECT id, payload, v, hlc, occurred_at, device_at FROM op
+         WHERE scope = ?1 AND status = 'applied' AND kind = 'remap.reverse' AND entity_id = ?2",
+    )?;
+    let mut list: Vec<(chorus_core::hlc::Hlc, String, bool, i64)> = Vec::new();
+    let mut rows = st.query(params![scope, entity])?;
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        let payload_str: String = r.get(1)?;
+        let v: u32 = r.get(2)?;
+        if v == 0 || v > max_v {
+            continue;
+        }
+        let payload = crate::oplog::parse_payload(&payload_str);
+        if chorus_core::op::is_purged(&payload) || lineage::reverse_problem(&payload).is_some() {
+            continue;
+        }
+        let hlc: chorus_core::hlc::Hlc = r.get::<_, String>(3)?.parse().unwrap_or_default();
+        let occurred: Option<i64> = r.get(4)?;
+        let device_at: i64 = r.get(5)?;
+        let reversed = payload.get("reversed").and_then(Value::as_bool).unwrap_or(false);
+        list.push((hlc, id, reversed, occurred.unwrap_or(device_at)));
+    }
+    let winner = lineage::winning_reversal(list.iter().map(|(hlc, id, rev, _)| (*hlc, id.as_str(), *rev)), excluded);
+    match winner {
+        Some((hlc, op_id, reversed)) => {
+            let time = list.iter().find(|(_, id, _, _)| id == &op_id).map(|(_, _, _, t)| *t).unwrap_or(0);
+            conn.prepare_cached(
+                "INSERT INTO remap (id, account_id, reversed_at, reversed_hlc, reversed_op) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET reversed_at = excluded.reversed_at,
+                   reversed_hlc = excluded.reversed_hlc, reversed_op = excluded.reversed_op",
+            )?
+            .execute(params![entity, account, reversed.then_some(time), hlc.to_string(), op_id])?;
+        }
+        None => {
+            conn.prepare_cached(
+                "UPDATE remap SET reversed_at = NULL, reversed_hlc = NULL, reversed_op = NULL
+                 WHERE id = ?1 AND account_id = ?2",
+            )?
+            .execute(params![entity, account])?;
+        }
+    }
+    Ok(())
+}
+
 /// Recompute `remap.reversed_at / reversed_hlc / reversed_op` for `account` from the op log,
-/// skipping every `remap.reverse` op id in `excluded` (I2a2a, D-544). Called on both entering and
-/// leaving `apply` for a held reversal and at the end of rebuild.
+/// skipping opaque future versions and every `remap.reverse` op id in `excluded` (I2a2a, D-544).
+/// Called on both entering and leaving `apply` for a held reversal and at the end of rebuild.
 pub fn recompute_reversals(
     conn: &Connection,
     account: &str,
     excluded: &std::collections::BTreeSet<String>,
 ) -> anyhow::Result<()> {
     let scope = format!("account:{account}");
+    let max_v = max_known_reverse_version();
     let mut st = conn.prepare_cached(
-        "SELECT id, entity_id, payload, hlc, occurred_at, device_at FROM op
+        "SELECT id, entity_id, payload, v, hlc, occurred_at, device_at FROM op
          WHERE scope = ?1 AND status = 'applied' AND kind = 'remap.reverse' AND entity_id IS NOT NULL",
     )?;
     let mut by_entity: std::collections::BTreeMap<String, Vec<(chorus_core::hlc::Hlc, String, bool, i64)>> =
@@ -149,13 +198,17 @@ pub fn recompute_reversals(
         let id: String = r.get(0)?;
         let entity: String = r.get(1)?;
         let payload_str: String = r.get(2)?;
+        let v: u32 = r.get(3)?;
+        if v == 0 || v > max_v {
+            continue;
+        }
         let payload = crate::oplog::parse_payload(&payload_str);
         if chorus_core::op::is_purged(&payload) || lineage::reverse_problem(&payload).is_some() {
             continue;
         }
-        let hlc: chorus_core::hlc::Hlc = r.get::<_, String>(3)?.parse().unwrap_or_default();
-        let occurred: Option<i64> = r.get(4)?;
-        let device_at: i64 = r.get(5)?;
+        let hlc: chorus_core::hlc::Hlc = r.get::<_, String>(4)?.parse().unwrap_or_default();
+        let occurred: Option<i64> = r.get(5)?;
+        let device_at: i64 = r.get(6)?;
         let reversed = payload.get("reversed").and_then(Value::as_bool).unwrap_or(false);
         by_entity.entry(entity).or_default().push((hlc, id, reversed, occurred.unwrap_or(device_at)));
     }

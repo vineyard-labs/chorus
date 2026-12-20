@@ -28,6 +28,7 @@ pub const PURGE_WIN_ACCOUNT: &str = "DELETE FROM identity_ledger_win WHERE accou
 pub const PURGE_WIN_OP: &str = "DELETE FROM identity_ledger_win WHERE op_id IN (SELECT id FROM temp.purge_op)";
 
 thread_local! {
+    #[cfg(any(test, feature = "test-hooks"))]
     static IDENT3_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static SUPPRESS_IMPORTING: Cell<bool> = const { Cell::new(false) };
 }
@@ -52,26 +53,45 @@ fn is_suppressed_for_import() -> bool {
 }
 
 /// Whether held-evidence processing is active (`CAP_IDENT3` in `ENABLED_CAPS_FOR_RELEASE`, or
-/// enabled via [`enable_ident3_for_test`] in tests while `CAP_IDENT3` remains off for deploy #1/#2).
+/// enabled via `enable_ident3_for_test` in tests while `CAP_IDENT3` remains off for deploy #1/#2).
 pub fn is_enabled() -> bool {
-    IDENT3_OVERRIDE
-        .with(Cell::get)
-        .unwrap_or_else(|| chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.contains(&chorus_core::sync::CAP_IDENT3))
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(v) = IDENT3_OVERRIDE.with(Cell::get) {
+        return v;
+    }
+    chorus_core::sync::ENABLED_CAPS_FOR_RELEASE.contains(&chorus_core::sync::CAP_IDENT3)
 }
 
-/// RAII guard enabling `CAP_IDENT3` held-ledger paths on the current thread for tests.
-pub struct Ident3Guard(Option<bool>);
+/// Non-`Send` RAII guard enabling `CAP_IDENT3` held-ledger paths on the current thread for tests
+/// (gated behind `cfg(test)` / `feature = "test-hooks"` so production builds carry no override).
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct Ident3Guard {
+    prev: Option<bool>,
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
 
+#[cfg(any(test, feature = "test-hooks"))]
 impl Drop for Ident3Guard {
     fn drop(&mut self) {
-        IDENT3_OVERRIDE.with(|c| c.set(self.0));
+        IDENT3_OVERRIDE.with(|c| c.set(self.prev));
     }
 }
 
 /// Enable held-ledger processing on the current thread until the returned guard is dropped.
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn enable_ident3_for_test() -> Ident3Guard {
     let prev = IDENT3_OVERRIDE.with(|c| c.replace(Some(true)));
-    Ident3Guard(prev)
+    Ident3Guard { prev, _not_send: std::marker::PhantomData }
+}
+
+/// Filter front ops through a held ledger's mask for `front_effective::fold` callers (`handover.rs`,
+/// `api_fronts.rs`): excludes ops in `mask.out` and unselected v2 replacements (D-443, Opus M6).
+pub fn filter_front_ops<'a>(ops: &'a [Op], mask: &chorus_core::front_history::Mask) -> Vec<&'a Op> {
+    ops.iter()
+        .filter(|o| {
+            !mask.out.contains(&o.id) && (o.kind != "front.change" || o.v != 2 || mask.selected.contains(&o.id))
+        })
+        .collect()
 }
 
 /// Current restore erase fence sequence (0 when unset).

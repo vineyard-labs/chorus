@@ -2098,39 +2098,41 @@ fn clients_never_read_the_remap_rows_themselves() {
     assert!(hits.is_empty(), "read a remap through core's lineage, not its rows: {hits:?}");
 }
 
-/// I2a2a (D-443, D-544): one choke point each for held-lineage filtering (`remap::load` ->
-/// `filter_lineage`), dual publication-safe folding (`notifier::front_presence` -> `publication_fold`),
-/// evidence validation/writes (`held.rs`), and banning `Event::from_op` on `"front.review_resolve"` in
-/// `ingest.rs` — each verified against the live source AND against planted bypass snippets.
+/// I2a2a (D-443, D-544, Opus M6, Astra M7): function-scoped D-443 scans with planted bypasses for:
+/// 1. `lineage::winning_reversal`: the sole reversal winner rule (no SQL `reversed_hlc` comparison,
+///    no second Rust winner outside `remap::recompute_reversals*`).
+/// 2. `held::Ledger::filter_lineage`: every server `lineage::from_rows`/`from_projection` call
+///    lives in `remap::load`, whose own function body calls `filter_lineage`.
+/// 3. `held::publication_fold`: only `notifier::published_snapshot` calls it, `notifier::front_presence`'s
+///    own body routes through `published_snapshot`, and §8.4 surfaces (`space_fronts.rs`, `feeds.rs`,
+///    `access/blob.rs`, `activity.rs`, `handover.rs`, `api_data.rs`) never bypass it or call unmasked
+///    front folds; `handover.rs`/`api_fronts.rs` share `held::filter_front_ops`.
+/// 4. Held tables (`front_held`, `identity_ledger_checkpoint`, `identity_ledger_win`) and banning
+///    `Event::from_op` on `"front.review_resolve"` in `ingest.rs`.
 #[test]
 fn held_lineage_filter_and_publication_caller_bypass_scan() {
     let root = workspace_root();
 
-    // 1. `remap::load` must filter lineage through `filter_lineage`.
-    let remap_src = std::fs::read_to_string(root.join("crates/chorus-server/src/remap.rs")).unwrap();
-    assert!(
-        remap_src.contains("filter_lineage"),
-        "remap.rs must filter loaded lineage through held::Ledger::filter_lineage"
-    );
+    fn fn_body<'a>(src: &'a str, fn_name: &str) -> Option<String> {
+        let lexed = lex(src);
+        let test_ranges = test_module_ranges(&lexed.code);
+        let fns = fn_ranges(&lexed.code);
+        let chars: Vec<char> = src.chars().collect();
+        for (start, end, name) in fns {
+            if name == fn_name && !in_ranges(start, &test_ranges) {
+                return Some(chars[start..end].iter().collect());
+            }
+        }
+        None
+    }
 
-    // 2. `notifier::front_presence` must route through `publication_fold` (the dual publication-safe choke point).
-    let notifier_src = std::fs::read_to_string(root.join("crates/chorus-server/src/notifier.rs")).unwrap();
-    assert!(
-        notifier_src.contains("publication_fold"),
-        "notifier::front_presence must route through held::publication_fold"
-    );
-
-    // 3. Scan every server production file for:
-    //    (a) `FROM front_held` / `identity_ledger_checkpoint` / `identity_ledger_win` reads/writes outside
-    //        allowed owner modules (`held.rs`, `project.rs`, `exports.rs`, `data_locations.rs`);
-    //    (b) follower/space surfaces (`space_fronts.rs`, `feeds.rs`, `access/blob.rs`) bypassing
-    //        `notifier::front_presence` to call `front_history::fold` or `front::fold` directly;
-    //    (c) `ingest.rs` calling `Event::from_op` on `"front.review_resolve"`.
     fn scan_held_rules(rel: &str, src: &str) -> Vec<String> {
         let mut out = Vec::new();
         let lexed = lex(src);
         let test_ranges = test_module_ranges(&lexed.code);
-        let in_test = |pos: usize| test_ranges.iter().any(|(a, b)| pos >= *a && pos < *b);
+        let fns = fn_ranges(&lexed.code);
+        let in_test = |pos: usize| in_ranges(pos, &test_ranges);
+
         let held_table_allowed = matches!(
             rel,
             "crates/chorus-server/src/held.rs"
@@ -2143,7 +2145,36 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
             "crates/chorus-server/src/space_fronts.rs"
                 | "crates/chorus-server/src/feeds.rs"
                 | "crates/chorus-server/src/access/blob.rs"
+                | "crates/chorus-server/src/activity.rs"
         );
+        let all_front_surfaces = pub_surface
+            || matches!(rel, "crates/chorus-server/src/handover.rs" | "crates/chorus-server/src/api_data.rs");
+
+        // Function-body contract checks for the choke points themselves:
+        if rel == "crates/chorus-server/src/remap.rs" {
+            match fn_body(src, "load") {
+                Some(body) if body.contains("filter_lineage") => {}
+                Some(_) => out.push(format!("{rel}: fn `load` does not call `filter_lineage`")),
+                None => {}
+            }
+            for rev_fn in ["recompute_reversals", "recompute_reversals_for_entity"] {
+                if let Some(body) = fn_body(src, rev_fn)
+                    && !body.contains("winning_reversal")
+                {
+                    out.push(format!("{rel}: fn `{rev_fn}` does not call `lineage::winning_reversal`"));
+                }
+            }
+        }
+        if rel == "crates/chorus-server/src/notifier.rs"
+            && let Some(body) = fn_body(src, "front_presence")
+        {
+            let pub_pos = body.find("published_snapshot").or_else(|| body.find("publication_fold"));
+            let fallback_pos = body.find("front_presence_from_current");
+            if pub_pos.is_none() || fallback_pos.is_some_and(|fb| pub_pos.unwrap() > fb) {
+                out.push(format!("{rel}: fn `front_presence` bypassed `published_snapshot` / `publication_fold`"));
+            }
+        }
+
         let mut offset = 0usize;
         for (idx, line) in src.lines().enumerate() {
             let line_start = offset;
@@ -2152,6 +2183,9 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
                 continue;
             }
             let code = line.split("//").next().unwrap_or_default();
+            let func = enclosing_fn(&fns, line_start).unwrap_or("<module>");
+
+            // 1. Direct held-table access outside owner modules.
             if !held_table_allowed
                 && (code.contains("FROM front_held")
                     || code.contains("INTO front_held")
@@ -2159,11 +2193,87 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
                     || code.contains("identity_ledger_checkpoint")
                     || code.contains("identity_ledger_win"))
             {
-                out.push(format!("{rel}:{}: direct held-table access outside held.rs", idx + 1));
+                out.push(format!("{rel}:{}: direct held-table access outside held.rs (fn `{func}`)", idx + 1));
             }
-            if pub_surface && (code.contains("front_history::fold") || code.contains("front::fold(")) {
-                out.push(format!("{rel}:{}: publication surface bypassed notifier::front_presence", idx + 1));
+
+            // 2. Reversal winner choke point: no SQL reversed_hlc comparison anywhere in server,
+            //    and `winning_reversal` only called inside `remap::recompute_reversals*`.
+            if code.contains("reversed_hlc >")
+                || code.contains("> remap.reversed_hlc")
+                || code.contains("< remap.reversed_op")
+                || code.contains("reversed_op <")
+            {
+                out.push(format!(
+                    "{rel}:{}: SQL reversal winner bypass outside lineage::winning_reversal (fn `{func}`)",
+                    idx + 1
+                ));
             }
+            if code.contains("winning_reversal")
+                && !(rel == "crates/chorus-server/src/remap.rs"
+                    && matches!(func, "recompute_reversals" | "recompute_reversals_for_entity"))
+            {
+                out.push(format!("{rel}:{}: winning_reversal called outside remap.rs (fn `{func}`)", idx + 1));
+            }
+
+            // 3. Lineage loader choke point: only `remap::load` may call `lineage::from_rows`/`from_projection`.
+            if (code.contains("lineage::from_rows") || code.contains("lineage::from_projection"))
+                && !(rel == "crates/chorus-server/src/remap.rs" && func == "load")
+            {
+                out.push(format!("{rel}:{}: unfiltered lineage reader outside remap::load (fn `{func}`)", idx + 1));
+            }
+
+            // 4. Publication fold choke point & §8.4 surface scans.
+            if code.contains("publication_fold")
+                && !(rel == "crates/chorus-server/src/notifier.rs" && func == "published_snapshot")
+            {
+                out.push(format!(
+                    "{rel}:{}: publication_fold called outside notifier::published_snapshot (fn `{func}`)",
+                    idx + 1
+                ));
+            }
+            if all_front_surfaces
+                && (code.contains("front_history::fold(")
+                    || code.contains("front::fold(")
+                    || code.contains("Index::from_ops("))
+            {
+                out.push(format!("{rel}:{}: front surface called unmasked fold directly (fn `{func}`)", idx + 1));
+            }
+            let legacy_own_front_interval_allowed = (rel == "crates/chorus-server/src/activity.rs"
+                && matches!(func, "legacy_mentions_raw" | "legacy_chat_alerts_raw" | "legacy_front_text"))
+                || (rel == "crates/chorus-server/src/feeds.rs" && func == "any");
+            if pub_surface
+                && ((code.contains("FROM front_interval") && !legacy_own_front_interval_allowed)
+                    || code.contains("FROM named_front_presence")
+                    || code.contains("front_system_cache"))
+            {
+                out.push(format!(
+                    "{rel}:{}: follower/space/activity surface read raw front table directly (fn `{func}`)",
+                    idx + 1
+                ));
+            }
+            if matches!(
+                rel,
+                "crates/chorus-server/src/handover.rs"
+                    | "crates/chorus-server/src/api_fronts.rs"
+                    | "crates/chorus-server/src/feeds.rs"
+            ) && code.contains("front_effective::fold(")
+                && !fn_body(src, func).is_some_and(|b| b.contains("filter_front_ops"))
+            {
+                out.push(format!(
+                    "{rel}:{}: front_effective::fold called without held::filter_front_ops (fn `{func}`)",
+                    idx + 1
+                ));
+            }
+            if matches!(rel, "crates/chorus-server/src/handover.rs" | "crates/chorus-server/src/api_fronts.rs")
+                && code.contains("mask.out.contains")
+            {
+                out.push(format!(
+                    "{rel}:{}: duplicated inline mask filter instead of held::filter_front_ops (fn `{func}`)",
+                    idx + 1
+                ));
+            }
+
+            // 5. Ban `Event::from_op` on `"front.review_resolve"` in `ingest.rs`.
             if rel == "crates/chorus-server/src/ingest.rs"
                 && code.contains("Event::from_op")
                 && code.contains("front.review_resolve")
@@ -2184,37 +2294,75 @@ fn held_lineage_filter_and_publication_caller_bypass_scan() {
     }
     assert!(violations.is_empty(), "held D-443 choke-point violations:\n{}", violations.join("\n"));
 
-    // Planted bypass verification: prove every rule catches a bypass!
-    assert!(
-        !scan_held_rules(
+    // Planted bypass verification: prove EVERY choke-point rule catches a real bypass!
+    let planted: &[(&str, &str, &str)] = &[
+        (
             "crates/chorus-server/src/api_fronts.rs",
-            "fn bad(c: &Connection) { c.prepare(\"SELECT * FROM front_held\"); }"
-        )
-        .is_empty(),
-        "planted FROM front_held bypass not caught"
-    );
-    assert!(
-        !scan_held_rules(
-            "crates/chorus-server/src/space_fronts.rs",
-            "fn bad() { let _ = chorus_core::front_history::fold(a, &ops); }"
-        )
-        .is_empty(),
-        "planted publication bypass in space_fronts.rs not caught"
-    );
-    assert!(
-        !scan_held_rules(
-            "crates/chorus-server/src/ingest.rs",
-            "fn bad(o: &Op) { if o.kind == \"front.review_resolve\" { let _ = Event::from_op(a, o); } }"
-        )
-        .is_empty(),
-        "planted Event::from_op on front.review_resolve bypass not caught"
-    );
-    assert!(
-        !scan_held_rules(
+            "fn bad(c: &Connection) { c.prepare(\"SELECT * FROM front_held\"); }",
+            "direct FROM front_held outside held.rs",
+        ),
+        (
             "crates/chorus-server/src/backup.rs",
-            "fn bad(c: &Connection) { c.execute(\"UPDATE identity_ledger_checkpoint SET quarantined = 0\", []); }"
-        )
-        .is_empty(),
-        "planted evidence validation bypass not caught"
-    );
+            "fn bad(c: &Connection) { c.execute(\"UPDATE identity_ledger_checkpoint SET quarantined = 0\", []); }",
+            "direct checkpoint write outside held.rs",
+        ),
+        (
+            "crates/chorus-server/src/remap.rs",
+            "fn project(c: &Connection) { c.execute(\"UPDATE remap SET reversed_hlc = ?1 WHERE excluded.reversed_hlc > remap.reversed_hlc\", []); }",
+            "planted SQL reversal winner in remap::project",
+        ),
+        (
+            "crates/chorus-server/src/project.rs",
+            "fn second_winner() { let _ = lineage::winning_reversal([], &Default::default()); }",
+            "planted second Rust winning_reversal caller outside remap.rs",
+        ),
+        (
+            "crates/chorus-server/src/remap.rs",
+            "pub fn raw_load() { let _ = lineage::from_rows(&[], &[], &[]); }",
+            "planted second unfiltered lineage reader in remap.rs",
+        ),
+        (
+            "crates/chorus-server/src/remap.rs",
+            "pub fn load() -> Lineage { lineage::from_rows(&[], &[], &[]) }",
+            "planted remap::load missing filter_lineage",
+        ),
+        (
+            "crates/chorus-server/src/notifier.rs",
+            "pub fn front_presence() { let _ = front_presence_from_current(); }",
+            "planted bypass INSIDE notifier::front_presence",
+        ),
+        (
+            "crates/chorus-server/src/space_fronts.rs",
+            "fn bad() { let _ = chorus_core::front_history::fold(a, &ops); }",
+            "planted unmasked fold in space_fronts.rs",
+        ),
+        (
+            "crates/chorus-server/src/activity.rs",
+            "fn bad(c: &Connection) { c.prepare(\"SELECT * FROM front_interval\"); }",
+            "planted raw front_interval read in activity.rs",
+        ),
+        (
+            "crates/chorus-server/src/access/blob.rs",
+            "fn bad(c: &Connection) { c.prepare(\"SELECT * FROM named_front_presence\"); }",
+            "planted raw named_front_presence read in access/blob.rs",
+        ),
+        (
+            "crates/chorus-server/src/api_data.rs",
+            "fn bad() { let _ = chorus_core::front_history::fold(a, &ops); }",
+            "planted unmasked fold in api_data.rs",
+        ),
+        (
+            "crates/chorus-server/src/handover.rs",
+            "fn bad() { ops.retain(|o| !mask.out.contains(&o.id)); }",
+            "planted inline mask filter duplicate in handover.rs",
+        ),
+        (
+            "crates/chorus-server/src/ingest.rs",
+            "fn bad(o: &Op) { if o.kind == \"front.review_resolve\" { let _ = Event::from_op(a, o); } }",
+            "planted Event::from_op on front.review_resolve",
+        ),
+    ];
+    for (file, snippet, label) in planted {
+        assert!(!scan_held_rules(file, snippet).is_empty(), "planted bypass not caught: {label}");
+    }
 }
