@@ -790,6 +790,10 @@ pub enum Known {
 pub const TOMBSTONE_KEYS: &[&str] =
     &["channel_id", "reply_to", "visibility", "thread_id", "parent_message_id", "space_id"];
 
+/// The structural payload field a purged `pref.set` tombstone keeps (D-546): the preference name
+/// only, never its value, and never kept on any other op kind (such as `key.*`).
+pub const PREF_TOMBSTONE_KEY: &str = "key";
+
 /// The payload keys a reply or forward reference may come in as — one list for the projector and
 /// every access reader (1a review r4). The stored reference is folded from `reply_to` (and
 /// `forward_of_id`), while `reply_to_id` is the managed SQL column (`model::MANAGED_FIELDS`): the

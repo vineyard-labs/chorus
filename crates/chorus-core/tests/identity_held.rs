@@ -1079,3 +1079,147 @@ fn live_switch_naming_a_restored_member_publishes_it() {
     assert_eq!(own_members(ACCT, &ops_after, &after), vec!["rin"]);
     assert_eq!(pub_members(ACCT, &ops_after, &after), vec!["rin"]);
 }
+
+// ─── Round 2 review tests (Opus H1, M1, L1; Astra H2, H5; D-546) ─────────────
+
+#[test]
+fn applied_bit_matches_between_incremental_and_full_replay_on_retroactive_lineage() {
+    let on = holds(1, 1);
+    let sw = switch_to(2, 2, "pc", &["kit"], 2000);
+    let split = split_kit(3, 3, "phone", 0);
+    let apply = review(4, 4, &held::item_id(&split.id, &held::Part::Whole), "apply");
+
+    // Incremental step-by-step with compact through_seq (as the server persists on every write).
+    let mut ev = held::Evidence { through_seq: Some(0), ..Default::default() };
+    let mut prefix = Vec::new();
+    for op in [on.clone(), sw.clone(), split.clone(), apply.clone()] {
+        prefix.push(op);
+        let step = held::restore_evidence(ACCT, &prefix, &ev, &Default::default()).unwrap();
+        ev = step.evidence;
+    }
+
+    let full = held::fold(ACCT, &prefix, &Default::default());
+    assert!(full.evidence.applied.contains(&sw.id), "full replay marks sw applied");
+    assert_eq!(
+        ev.applied, full.evidence.applied,
+        "incremental applied set must equal full replay when a later remap creates a #lineage item"
+    );
+}
+
+#[test]
+fn restored_discard_of_placed_switch_hides_replacement_in_publication_fold() {
+    let on = holds(1, 1);
+    let split = split_kit(2, 2, "pc", 1);
+    let held_sw = switch_to(3, 3, "pc", &["kit"], 3000);
+    let item = held::item_id(&held_sw.id, &held::Part::Lineage);
+    let rep = acked(
+        4,
+        4,
+        "pc",
+        "front.change",
+        2,
+        Some(ACCT),
+        json!({
+            "action": "switch",
+            "history_only": true,
+            "effective_at": 3000,
+            "entries": [{"subject_type": "member", "subject_id": "kb", "layer_id": "front"}],
+            "replaces": [item],
+        }),
+    );
+    let place = acked(
+        5,
+        5,
+        "pc",
+        "front.review_resolve",
+        2,
+        None,
+        json!({"review_id": item, "resolution": "replaced", "by": [rep.id]}),
+    );
+    let restored_discard = review(6, 6, &item, "discard");
+    let ops = vec![on, split, held_sw, rep, place, restored_discard.clone()];
+    let unproven = unproven_set([restored_discard.id.as_str()]);
+
+    let ledger = held::restore_evidence(ACCT, &ops, &Default::default(), &unproven).unwrap();
+    assert_eq!(own_members(ACCT, &ops, &ledger), vec!["kb"], "own view keeps proven placement");
+    assert!(
+        pub_members(ACCT, &ops, &ledger).is_empty(),
+        "Opus M1: recovered discard of placed switch must remove its replacement from fold (b) and withhold Kb"
+    );
+}
+
+#[test]
+fn publication_fold_withholds_disagreeing_front_name() {
+    let on = holds(1, 1);
+    let fid = "0192f8c2-0000-7000-8000-0000000000f1";
+    let def =
+        acked(2, 2, "pc", "front.define", 1, Some(fid), json!({"name": "Work", "notification_layers": ["front"]}));
+    let sw = acked(
+        3,
+        3,
+        "pc",
+        "front.change",
+        1,
+        Some(fid),
+        json!({
+            "action": "switch",
+            "effective_at": 3000,
+            "entries": [{"subject_type": "member", "subject_id": "kit", "layer_id": "front"}],
+        }),
+    );
+    let rename = acked(4, 4, "phone", "front.define", 1, Some(fid), json!({"name": "SecretName"}));
+    let ops = vec![on, def, sw, rename.clone()];
+    let unproven = unproven_set([rename.id.as_str()]);
+
+    let ledger = held::restore_evidence(ACCT, &ops, &Default::default(), &unproven).unwrap();
+    let published = held::publication_fold(ACCT, &ops, &ledger);
+    let f = published.get(fid).expect("front present in publication fold");
+    assert_eq!(f.notifications.len(), 1, "presence agrees on Kit");
+    assert_ne!(
+        f.name.as_deref(),
+        Some("SecretName"),
+        "Opus L1 / Astra H2: unproven front rename must never leak into PublicationFront"
+    );
+    assert!(
+        f.name.is_none(),
+        "Opus L1 / Astra H2: disagreeing front names between fold (a) and fold (b) must be withheld (None)"
+    );
+}
+
+#[test]
+fn quarantine_keeps_own_front_history_hides_publication_and_rejects_repeated_activation_cutoff() {
+    // Astra H5 + D-546: restored activation, remap + reversal + switch, then later live activation,
+    // then checkpoint lost (quarantined).
+    let restored_on = holds(1, 1);
+    let split = split_kit(2, 2, "phone", 0);
+    let entity = split.entity().unwrap().to_string();
+    let rev = remap_reverse_op(3, 3, &entity, true);
+    let sw = switch_to(4, 4, "pc", &["kit"], 4000);
+    let repeated_live_on = holds(5, 5);
+    let live_sw_after = switch_to(6, 6, "pc", &["rin"], 6000);
+    let ops =
+        vec![restored_on.clone(), split.clone(), rev.clone(), sw.clone(), repeated_live_on, live_sw_after.clone()];
+    let unproven = unproven_set([restored_on.id.as_str()]);
+
+    let q_ev = held::Evidence { quarantined: true, ..Default::default() };
+    let ledger = held::restore_evidence(ACCT, &ops, &q_ev, &unproven).unwrap();
+    assert!(ledger.quarantined);
+    assert!(ledger.never_applied.is_empty());
+
+    // D-546: owner STILL sees own front history and newly recorded live switches privately!
+    assert_eq!(
+        own_members(ACCT, &ops, &ledger),
+        vec!["rin"],
+        "D-546: owner still sees own front history and new live switches"
+    );
+
+    // D-546 + Astra H5: followers/spaces see NOTHING uncertain during quarantine!
+    assert!(pub_members(ACCT, &ops, &ledger).is_empty(), "followers/spaces see nothing during quarantine");
+
+    // Astra H5: repeated live activation does NOT create a safe cutoff exposing earlier uncertain remap/reversal!
+    assert!(ledger.remap_out.contains(&entity), "uncertain remap before repeated activation must stay masked");
+    assert!(
+        ledger.excluded_reversals.contains(&rev.id),
+        "uncertain reversal before repeated activation must stay masked"
+    );
+}

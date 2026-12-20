@@ -29,6 +29,26 @@ pub const PURGE_WIN_OP: &str = "DELETE FROM identity_ledger_win WHERE op_id IN (
 
 thread_local! {
     static IDENT3_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static SUPPRESS_IMPORTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// RAII guard suppressing held-ledger reads/quarantine while `import_account` stages ops
+/// (Astra H4: prevents mid-import missing-checkpoint quarantine before `fold_after_import`).
+pub(crate) struct ImportSuppressGuard(bool);
+
+impl Drop for ImportSuppressGuard {
+    fn drop(&mut self) {
+        SUPPRESS_IMPORTING.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn suppress_during_import() -> ImportSuppressGuard {
+    let prev = SUPPRESS_IMPORTING.with(|c| c.replace(true));
+    ImportSuppressGuard(prev)
+}
+
+fn is_suppressed_for_import() -> bool {
+    SUPPRESS_IMPORTING.with(Cell::get)
 }
 
 /// Whether held-evidence processing is active (`CAP_IDENT3` in `ENABLED_CAPS_FOR_RELEASE`, or
@@ -432,14 +452,14 @@ pub(crate) fn load_account_ops(
     while let Some(r) = rows.next()? {
         let id: String = r.get(1)?;
         let kind: String = r.get(3)?;
-        let payload_str: String = match overrides {
-            Some((set, purged)) if set.contains(&id) => purged.clone(),
-            _ => r.get(5)?,
+        let raw: String = r.get(5)?;
+        let payload_str = match overrides {
+            Some((set, purged)) if set.contains(&id) => override_payload_preserving_pref_key(&kind, &raw, purged),
+            _ => raw,
         };
         let payload = crate::oplog::parse_payload(&payload_str);
         if kind == "pref.set"
-            && !chorus_core::op::is_purged(&payload)
-            && payload.get("key").and_then(|v| v.as_str()) != Some(core_held::HOLDS_ON)
+            && payload.get(chorus_core::op::PREF_TOMBSTONE_KEY).and_then(|v| v.as_str()) != Some(core_held::HOLDS_ON)
         {
             continue;
         }
@@ -479,6 +499,32 @@ pub(crate) fn load_account_ops(
     Ok((ops, unproven))
 }
 
+fn pref_payload_is_holds_on_or_tombstone(v: u32, payload: &serde_json::Value) -> bool {
+    let key = payload.get(chorus_core::op::PREF_TOMBSTONE_KEY).and_then(|v| v.as_str());
+    if key != Some(core_held::HOLDS_ON) {
+        return false;
+    }
+    if chorus_core::op::is_purged(payload) {
+        return true;
+    }
+    v == 1
+        && payload.get("value") == Some(&serde_json::Value::Bool(true))
+        && payload.get("device").and_then(|v| v.as_str()) == Some("")
+}
+
+fn override_payload_preserving_pref_key(kind: &str, orig: &str, purged: &str) -> String {
+    let orig_val = crate::oplog::parse_payload(orig);
+    if chorus_core::op::is_purged(&orig_val) {
+        return orig.to_string();
+    }
+    if kind == "pref.set"
+        && let Some(key) = orig_val.get(chorus_core::op::PREF_TOMBSTONE_KEY).and_then(|v| v.as_str())
+    {
+        return serde_json::json!({"purged": true, "key": key}).to_string();
+    }
+    purged.to_string()
+}
+
 fn has_holds_on_or_tombstone_op(
     conn: &Connection,
     account: &str,
@@ -493,29 +539,27 @@ fn has_holds_on_or_tombstone_op(
         return Ok(false);
     }
     let scope = format!("account:{account}");
+    // D-546 + Astra M8: filter in SQL on `$.key = 'identity.holds_on'` so unrelated prefs and
+    // pre-0049 bare pref tombstones (no `key`) are skipped without parsing every pref in Rust.
     let mut st = conn.prepare_cached(
-        "SELECT id, v, payload FROM op WHERE scope = ?1 AND status = 'applied' AND kind = 'pref.set'",
+        "SELECT id, v, payload FROM op
+         WHERE scope = ?1 AND status = 'applied' AND kind = 'pref.set'
+           AND json_valid(payload) AND json_extract(payload, '$.key') = ?2",
     )?;
-    let mut rows = st.query([scope])?;
+    let mut rows = st.query(params![scope, core_held::HOLDS_ON])?;
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
         if exclude_op_id == Some(id.as_str()) {
             continue;
         }
         let v: u32 = r.get(1)?;
-        let payload_str: String = match overrides {
-            Some((set, purged)) if set.contains(&id) => purged.clone(),
-            _ => r.get(2)?,
+        let raw: String = r.get(2)?;
+        let payload_str = match overrides {
+            Some((set, purged)) if set.contains(&id) => override_payload_preserving_pref_key("pref.set", &raw, purged),
+            _ => raw,
         };
         let payload = crate::oplog::parse_payload(&payload_str);
-        if chorus_core::op::is_purged(&payload) {
-            return Ok(true);
-        }
-        if v == 1
-            && payload.get("key").and_then(|v| v.as_str()) == Some(core_held::HOLDS_ON)
-            && payload.get("value") == Some(&serde_json::Value::Bool(true))
-            && payload.get("device").and_then(|v| v.as_str()) == Some("")
-        {
+        if pref_payload_is_holds_on_or_tombstone(v, &payload) {
             return Ok(true);
         }
     }
@@ -548,7 +592,7 @@ fn validate_bindings(
             .optional()?;
         Ok(row.map(|(k, p, s)| {
             let p = match overrides {
-                Some((set, purged)) if set.contains(id) => purged.clone(),
+                Some((set, purged)) if set.contains(id) => override_payload_preserving_pref_key(&k, &p, purged),
                 _ => p,
             };
             (k, p, s)
@@ -569,10 +613,17 @@ fn validate_bindings(
                 return Ok(Err("t_held_op kind is not pref.set"));
             }
             let payload = crate::oplog::parse_payload(&payload_str);
-            if !chorus_core::op::is_purged(&payload)
-                && (payload.get("key").and_then(|v| v.as_str()) != Some(core_held::HOLDS_ON)
-                    || payload.get("value") != Some(&serde_json::Value::Bool(true))
-                    || payload.get("device").and_then(|v| v.as_str()) != Some(""))
+            if chorus_core::op::is_purged(&payload) {
+                if payload
+                    .get(chorus_core::op::PREF_TOMBSTONE_KEY)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|k| k != core_held::HOLDS_ON)
+                {
+                    return Ok(Err("purged t_held_op has non-holds_on key"));
+                }
+            } else if payload.get("key").and_then(|v| v.as_str()) != Some(core_held::HOLDS_ON)
+                || payload.get("value") != Some(&serde_json::Value::Bool(true))
+                || payload.get("device").and_then(|v| v.as_str()) != Some("")
             {
                 return Ok(Err("t_held_op payload is not identity.holds_on = true"));
             }
@@ -670,12 +721,21 @@ fn validate_bindings(
     }))
 }
 
+fn refresh_account_projections(
+    conn: &Connection,
+    account: &str,
+    excluded_reversals: &BTreeSet<String>,
+) -> anyhow::Result<()> {
+    crate::remap::recompute_reversals(conn, account, excluded_reversals)?;
+    crate::project::account_front(conn, &format!("account:{account}"))?;
+    crate::fronts::rebuild_account(conn, account)?;
+    Ok(())
+}
+
 fn refresh_quarantined_projections(conn: &Connection, account: &str) {
     if let Ok(Some(ledger)) = load_ledger(conn, account) {
-        let _ = crate::remap::recompute_reversals(conn, account, &ledger.excluded_reversals);
+        let _ = refresh_account_projections(conn, account, &ledger.excluded_reversals);
     }
-    let _ = crate::project::account_front(conn, &format!("account:{account}"));
-    let _ = crate::fronts::rebuild_account(conn, account);
 }
 
 fn mark_quarantined_existing(conn: &Connection, account: &str, reason: &str) -> anyhow::Result<()> {
@@ -767,14 +827,15 @@ fn candidate_accounts(conn: &Connection, overrides: Option<&PurgeOverrides>) -> 
         }
     }
     // Independent missing-checkpoint scan over `op` for surviving accounts with `pref.set`
-    // (`identity.holds_on = true` or purged `pref.set` tombstone).
+    // (`identity.holds_on = true` or D-546 purged `identity.holds_on` tombstone).
     let mut st = conn.prepare(
         "SELECT substr(op.scope, 9), op.id, op.v, op.payload
          FROM op
          JOIN account a ON a.id = substr(op.scope, 9)
-         WHERE op.scope LIKE 'account:%' AND op.status = 'applied' AND op.kind = 'pref.set'",
+         WHERE op.scope LIKE 'account:%' AND op.status = 'applied' AND op.kind = 'pref.set'
+           AND json_valid(op.payload) AND json_extract(op.payload, '$.key') = ?1",
     )?;
-    let mut rows = st.query([])?;
+    let mut rows = st.query([core_held::HOLDS_ON])?;
     while let Some(r) = rows.next()? {
         let acct: String = r.get(0)?;
         if accounts.contains(&acct) {
@@ -782,17 +843,13 @@ fn candidate_accounts(conn: &Connection, overrides: Option<&PurgeOverrides>) -> 
         }
         let id: String = r.get(1)?;
         let v: u32 = r.get(2)?;
-        let payload_str: String = match overrides {
-            Some((set, purged)) if set.contains(&id) => purged.clone(),
-            _ => r.get(3)?,
+        let raw: String = r.get(3)?;
+        let payload_str = match overrides {
+            Some((set, purged)) if set.contains(&id) => override_payload_preserving_pref_key("pref.set", &raw, purged),
+            _ => raw,
         };
         let payload = crate::oplog::parse_payload(&payload_str);
-        if chorus_core::op::is_purged(&payload)
-            || (v == 1
-                && payload.get("key").and_then(|v| v.as_str()) == Some(core_held::HOLDS_ON)
-                && payload.get("value") == Some(&serde_json::Value::Bool(true))
-                && payload.get("device").and_then(|v| v.as_str()) == Some(""))
-        {
+        if pref_payload_is_holds_on_or_tombstone(v, &payload) {
             accounts.insert(acct);
         }
     }
@@ -974,17 +1031,28 @@ pub fn after_op(conn: &Connection, o: &Op, unproven_write: bool) -> anyhow::Resu
             let ledger = core_held::fold_with_unproven(account, &ops, &ev, &unproven);
             if ledger.t_held.is_some() {
                 write_validated(conn, account, &ledger, &ops, HELD_RULES_VERSION)?;
+                // Opus H2: refresh derived projections on turn-on so `front_system_cache` matches rebuild.
+                refresh_account_projections(conn, account, &ledger.excluded_reversals)?;
                 return Ok(Some(ledger));
             }
             Ok(None)
         }
         AccountState::Valid { evidence, rules } => {
             let (ops, unproven) = load_account_ops(conn, account, None)?;
-            let ledger = core_held::restore_evidence(account, &ops, &evidence, &unproven)
-                .map_err(|why| anyhow::anyhow!("held restore_evidence failed for {account}: {why}"))?;
-            // Preserve `rules` (never raise on later appends, L2).
-            write_validated(conn, account, &ledger, &ops, rules)?;
-            Ok(Some(ledger))
+            match core_held::restore_evidence(account, &ops, &evidence, &unproven) {
+                Ok(ledger) => {
+                    // Preserve `rules` (never raise on later appends, L2).
+                    write_validated(conn, account, &ledger, &ops, rules)?;
+                    Ok(Some(ledger))
+                }
+                Err(why) => {
+                    // Opus M5: quarantine sticky rather than rejecting the live write.
+                    mark_quarantined_existing(conn, account, why)?;
+                    let ev =
+                        Evidence { erase_fence_seq: erase_fence_seq(conn)?, quarantined: true, ..Default::default() };
+                    Ok(Some(core_held::fold_with_unproven(account, &ops, &ev, &unproven)))
+                }
+            }
         }
     }
 }
@@ -1066,7 +1134,8 @@ pub fn rebuild_all(
     Ok(())
 }
 
-/// Fold one account once at the end of `import_account` (Step 2b) when `holds_on` is present.
+/// Fold one account once at the end of `import_account` (Step 2b) when `holds_on` is present,
+/// and refresh derived projections from the final held ledger before commit (Opus H2, Astra H4).
 pub fn fold_after_import(conn: &Connection, account: &str) -> anyhow::Result<Option<Ledger>> {
     if !is_enabled() {
         return Ok(None);
@@ -1076,15 +1145,75 @@ pub fn fold_after_import(conn: &Connection, account: &str) -> anyhow::Result<Opt
     let ledger = core_held::fold_with_unproven(account, &ops, &ev, &unproven);
     if ledger.t_held.is_some() {
         write_validated(conn, account, &ledger, &ops, HELD_RULES_VERSION)?;
+        refresh_account_projections(conn, account, &ledger.excluded_reversals)?;
         return Ok(Some(ledger));
     }
     Ok(None)
 }
 
+/// Summary returned by [`repair_account`] (D-546).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepairReport {
+    pub repaired: bool,
+    pub items: usize,
+    pub fence_seq: i64,
+}
+
+/// Explicit offline operator repair for a quarantined account's held-evidence ledger (D-546).
+/// Rebuilds `identity_ledger_checkpoint`, `front_held`, and `identity_ledger_win` from the op log,
+/// advances `held_erase_fence_seq` so pre-repair items cannot be D-262 erased without original
+/// proof, clears `quarantined = 0`, and refreshes the account's derived projections.
+pub fn repair_account(conn: &Connection, account: &str) -> anyhow::Result<RepairReport> {
+    let report = crate::db::savepoint(conn, "repair_held", || {
+        let exists: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM account WHERE id = ?1)")?
+            .query_row([account], |r| r.get(0))?;
+        anyhow::ensure!(exists, "account {account} not found");
+
+        let needs_repair = match inspect_account(conn, account, None, None, false)? {
+            AccountState::Quarantined => true,
+            AccountState::Inactive | AccountState::Valid { .. } => false,
+        };
+        if !needs_repair {
+            let fence = erase_fence_seq(conn)?;
+            return Ok(RepairReport { repaired: false, items: 0, fence_seq: fence });
+        }
+
+        let max_seq: i64 = conn.query_row("SELECT coalesce(max(seq), 0) FROM op", [], |r| r.get(0))?;
+        let fence = advance_erase_fence(conn, max_seq)?;
+        let (ops, unproven) = load_account_ops(conn, account, None)?;
+        let ev = Evidence { erase_fence_seq: fence, ..Default::default() };
+        let ledger = core_held::fold_with_unproven(account, &ops, &ev, &unproven);
+        let items = ledger.items.len();
+        if ledger.t_held.is_some() {
+            write_validated(conn, account, &ledger, &ops, HELD_RULES_VERSION)?;
+            refresh_account_projections(conn, account, &ledger.excluded_reversals)?;
+        } else {
+            // No `holds_on` op survives (e.g. it was purged); remove corrupt held rows and checkpoint
+            // so the account returns to clean inactive state under the raised erase fence.
+            conn.execute("DELETE FROM front_held WHERE account_id = ?1", [account])?;
+            conn.execute("DELETE FROM identity_ledger_win WHERE account_id = ?1", [account])?;
+            conn.execute("DELETE FROM identity_ledger_checkpoint WHERE account_id = ?1", [account])?;
+            refresh_account_projections(conn, account, &BTreeSet::new())?;
+        }
+        crate::db::rotate_generation(conn)?;
+        Ok(RepairReport { repaired: true, items, fence_seq: fence })
+    })?;
+    if report.repaired {
+        tracing::info!(
+            account,
+            items = report.items,
+            fence_seq = report.fence_seq,
+            "repaired quarantined held ledger (D-546)"
+        );
+    }
+    Ok(report)
+}
+
 /// Load an account's validated held ledger (or quarantined fail-closed ledger).
 /// Returns `Ok(None)` when held review is inactive or the account has no `T_held`.
 pub fn load_ledger(conn: &Connection, account: &str) -> anyhow::Result<Option<Ledger>> {
-    if !is_enabled() {
+    if !is_enabled() || is_suppressed_for_import() {
         return Ok(None);
     }
     // Note: connection may be read-only on reader pool; only persist quarantine when writable.

@@ -422,31 +422,37 @@ pub fn import_account(
             params![hash, *size as i64, mime, now, b.account],
         )?;
     }
-    for mut o in b.ops {
-        if o.scope == "server" {
-            continue;
-        }
-        if live_key_record(&o) {
-            if !b.keys_admitted.contains(&o.id) {
+    {
+        // Astra H4: suppress mid-import held validation/quarantine while staging ops, then fold
+        // once from the complete imported history and refresh projections before commit.
+        let _suppress = crate::held::suppress_during_import();
+        for mut o in b.ops {
+            if o.scope == "server" {
                 continue;
             }
-            if let Some(d) = key_refusal(&tx, &b.account, &o)? {
-                anyhow::bail!(
-                    "refused, nothing was imported:\n  - key record {} ({}): {} ({})",
-                    o.id,
-                    o.kind,
-                    d.message,
-                    d.code
-                );
+            if live_key_record(&o) {
+                if !b.keys_admitted.contains(&o.id) {
+                    continue;
+                }
+                if let Some(d) = key_refusal(&tx, &b.account, &o)? {
+                    anyhow::bail!(
+                        "refused, nothing was imported:\n  - key record {} ({}): {} ({})",
+                        o.id,
+                        o.kind,
+                        d.message,
+                        d.code
+                    );
+                }
             }
+            // like a restore push: the op keeps its id, author, device and times (ingest.rs `preserved`),
+            // and carries `unproven = 1` (I2a2a, D-544).
+            let seq = oplog::insert(&tx, &o, false, true)?;
+            o.seq = Some(seq);
+            project::after_insert(&tx, &o).with_context(|| format!("projecting op {} ({})", o.id, o.kind))?;
         }
-        // like a restore push: the op keeps its id, author, device and times (ingest.rs `preserved`),
-        // and carries `unproven = 1` (I2a2a, D-544).
-        let seq = oplog::insert(&tx, &o, false, true)?;
-        o.seq = Some(seq);
-        project::after_insert(&tx, &o).with_context(|| format!("projecting op {} ({})", o.id, o.kind))?;
     }
-    // I2a2a (D-544): fold held ledger once at import end (zero effect when no `t_held` or `CAP_IDENT3` off).
+    // I2a2a (D-544): fold held ledger once at import end and refresh projections before commit
+    // (zero effect when no `t_held` or `CAP_IDENT3` off).
     crate::held::fold_after_import(&tx, &b.account)?;
     if opts.check_only {
         tx.rollback()?;

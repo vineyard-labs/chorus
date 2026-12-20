@@ -1462,17 +1462,22 @@ pub fn erase_table(
             // (the public default) writes `{"mode":"all"}` so its thread keeps the audience it had,
             // while a legacy bare `{"purged":true}` tombstone stays "unknown, so hidden".
             let keys = TOMBSTONE_KEYS.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", ");
+            let pref_key = chorus_core::op::PREF_TOMBSTONE_KEY;
             let object = "CASE WHEN json_valid(op.payload) AND json_type(op.payload) = 'object'
                                THEN op.payload ELSE '{}' END";
             let mode = "CASE WHEN json_valid(op.payload) AND json_type(op.payload, '$.visibility.mode') = 'text'
                            THEN json_extract(op.payload, '$.visibility.mode')
                          WHEN json_valid(op.payload) AND op.kind IN ('message.send', 'message.forward')
                            THEN 'all' END";
+            // D-546: for `pref.set` tombstones only, keep the preference name (`key`, text only,
+            // never its value) so only purges of `identity.holds_on` count as possible lost
+            // activations. Never keep `key` on any other kind (e.g. `key.*`).
             n += conn.execute(
                 &format!(
                     "UPDATE {} SET payload = json_patch(?1, json_patch(
                         coalesce((SELECT json_group_object(je.key, je.value) FROM json_each({object}) je
-                                  WHERE je.key IN ({keys}) AND je.key <> 'visibility'), '{{}}'),
+                                  WHERE (je.key IN ({keys}) AND je.key <> 'visibility')
+                                     OR (op.kind = 'pref.set' AND je.key = '{pref_key}' AND je.type = 'text')), '{{}}'),
                         CASE WHEN {mode} IS NULL THEN '{{}}'
                              ELSE json_object('visibility', json_object('mode', {mode})) END))
                      WHERE id IN (SELECT id FROM temp.purge_op)",

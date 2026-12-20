@@ -398,9 +398,10 @@ impl Ledger {
 }
 
 /// Safe publishable presence for one front, computed by [`publication_fold`] (D-443, D-544).
+/// `name` is `None` when the two publication folds disagree on a front's name (Opus L1, Astra H2).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicationFront {
-    pub name: String,
+    pub name: Option<String>,
     pub effective: Vec<Presence>,
     pub notifications: Vec<Presence>,
 }
@@ -430,7 +431,7 @@ pub fn publication_fold<'a>(
             .into_iter()
             .filter(|(_, f)| !f.deleted)
             .map(|(id, f)| {
-                (id, PublicationFront { name: f.name, effective: f.effective, notifications: f.notifications })
+                (id, PublicationFront { name: Some(f.name), effective: f.effective, notifications: f.notifications })
             })
             .collect();
     }
@@ -446,7 +447,8 @@ pub fn publication_fold<'a>(
         };
         let effective = intersect_presence(&fa.effective, &fb.effective);
         let notifications = intersect_presence(&fa.notifications, &fb.notifications);
-        out.insert(id, PublicationFront { name: fa.name, effective, notifications });
+        let name = (fa.name == fb.name).then_some(fa.name);
+        out.insert(id, PublicationFront { name, effective, notifications });
     }
     out
 }
@@ -544,7 +546,9 @@ struct State<'a> {
     /// First quarantined-unproven restricting resolution per target op id (Rule 2 order-independent).
     unproven_restricting_by_op: BTreeMap<String, String>,
     /// All quarantined-unproven restricting resolutions (for dual publication fold mask (b)).
-    unproven_restricting_regs: Vec<(String, Hlc, String, Resolution)>,
+    unproven_restricting_regs: Vec<(String, Hlc, String, Resolution, Vec<String>)>,
+    /// Op ids that already had a persisted item in `evidence.items` before this fold.
+    pinned_item_ops: BTreeSet<String>,
     evidence: Option<&'a Evidence>,
 }
 
@@ -747,6 +751,7 @@ impl State<'_> {
         let present: BTreeSet<&str> =
             ops.iter().filter(|o| !crate::op::is_purged(&o.payload)).map(|o| o.id.as_str()).collect();
         for (item_id, p) in &ev.items {
+            self.pinned_item_ops.insert(p.op_id.clone());
             let Some(item) = parse_item(item_id) else { continue };
             if present.contains(p.op_id.as_str()) {
                 self.add_item(&p.op_id, &p.kind, p.front_id.clone(), item.part, p.detail.clone(), &p.decided_by);
@@ -794,7 +799,12 @@ impl State<'_> {
     /// evidence, and a reordered restore may show it a transient state it never saw.
     fn settle(&mut self, op: &str, decider: &str, seq: Option<i64>) {
         let fresh = !self.pinned(decider, seq);
-        if fresh {
+        // Opus H1: a pinned op that had NO persisted held item at `through_seq` folded cleanly at
+        // its own ingest, so record it in `applied` just as full replay does — if a later remap or
+        // correction creates a retroactive item for it, live and replay agree on `applied`.
+        let folded_without_item =
+            self.evidence.is_some() && self.pinned(op, seq) && op == decider && !self.pinned_item_ops.contains(op);
+        if fresh || folded_without_item {
             let folds = match self.outcome(op) {
                 Outcome::Applied => true,
                 Outcome::Replaced { .. } => self.replaced_in_place(op),
@@ -942,6 +952,14 @@ fn is_holds_on_pref(o: &Op) -> bool {
         && o.payload["key"] == HOLDS_ON
         && o.payload["value"] == Value::Bool(true)
         && o.payload["device"] == ""
+}
+
+/// D-546: a purged `pref.set` tombstone counts as a possible lost activation ONLY when it carries
+/// `key == "identity.holds_on"`. Pre-0049 bare tombstones and unrelated purged prefs do not.
+pub fn is_purged_holds_on_pref(o: &Op) -> bool {
+    o.kind == "pref.set"
+        && crate::op::is_purged(&o.payload)
+        && o.payload.get(crate::op::PREF_TOMBSTONE_KEY).and_then(Value::as_str) == Some(HOLDS_ON)
 }
 
 /// Validate account-bound evidence and rebuild the held ledger under D-544 narrow quarantine.
@@ -1314,7 +1332,9 @@ fn resolve(st: &mut State, o: &Op) {
     // in the dual publication-safe fold. Unproven `apply` does nothing.
     if st.is_quarantined_unproven(&o.id, o.seq) {
         if matches!(resolution, Resolution::Discard | Resolution::Hold | Resolution::Replaced | Resolution::Erase) {
-            st.unproven_restricting_regs.push((item.into(), o.hlc, o.id.clone(), resolution));
+            let by: Vec<String> =
+                o.payload["by"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+            st.unproven_restricting_regs.push((item.into(), o.hlc, o.id.clone(), resolution, by));
             st.unproven_restricting_by_op.entry(target.clone()).or_insert_with(|| o.id.clone());
             if let Some(f) = st.fronts.iter().find(|f| f.id == target)
                 && f.replaces.is_empty()
@@ -1425,14 +1445,14 @@ fn finish(
     }
     let mut pub_with_unproven = mask.clone();
     if !st.unproven_restricting_regs.is_empty() {
-        let mut regs_b: BTreeMap<String, (Hlc, String, Resolution)> =
-            st.regs.iter().map(|(k, g)| (k.clone(), (g.hlc, g.op_id.clone(), g.resolution))).collect();
-        for (item, hlc, res_op, res) in &st.unproven_restricting_regs {
+        let mut regs_b: BTreeMap<String, (Hlc, String, Resolution, Vec<String>)> =
+            st.regs.iter().map(|(k, g)| (k.clone(), (g.hlc, g.op_id.clone(), g.resolution, g.by.clone()))).collect();
+        for (item, hlc, res_op, res, by) in &st.unproven_restricting_regs {
             if wins((*hlc, res_op), regs_b.get(item).map(|g| (g.0, g.1.as_str()))) {
-                regs_b.insert(item.clone(), (*hlc, res_op.clone(), *res));
+                regs_b.insert(item.clone(), (*hlc, res_op.clone(), *res, by.clone()));
             }
         }
-        for (item, (_, _, res)) in &regs_b {
+        for (item, (_, _, res, _)) in &regs_b {
             if matches!(res, Resolution::Discard | Resolution::Hold | Resolution::Replaced | Resolution::Erase)
                 && let Some(parsed) = parse_item(item)
             {
@@ -1443,12 +1463,48 @@ fn finish(
                 }
             }
         }
+        // Opus M1: recompute `selected` from `regs_b` so an unproven discard/hold/erase beating a
+        // prior `replaced` resolution removes its replacement from fold (b) and withholds it.
+        pub_with_unproven.selected.clear();
+        let present_fronts: BTreeSet<&str> = st.fronts.iter().map(|f| f.id.as_str()).collect();
+        for f in &st.fronts {
+            if f.replaces.is_empty() || pub_with_unproven.out.contains(&f.id) {
+                continue;
+            }
+            let selected_b = f.replaces.iter().all(|item| {
+                regs_b.get(item).is_some_and(|(_, _, res, by)| {
+                    *res == Resolution::Replaced
+                        && by.contains(&f.id)
+                        && by.iter().all(|id| present_fronts.contains(id.as_str()))
+                })
+            });
+            if selected_b {
+                pub_with_unproven.selected.insert(f.id.clone());
+            }
+        }
     }
 
-    // Quarantined fail-closed masking when evidence integrity failed or a pin/checkpoint is missing:
-    // mask every uncertain post-cutover contribution on both server and devices.
+    // D-546 + Astra H5 quarantined fail-closed masking:
+    // - Owner keeps seeing own front history and recording new switches privately (front.* ops are
+    //   NOT added to `mask.out`).
+    // - Followers and spaces see nothing uncertain until repair (`publication_fold` returns empty
+    //   and `pub_without_unproven`/`pub_with_unproven` mask all uncertain front ops).
+    // - Uncertain remaps and reversals are masked from lineage/access.
+    // - Only a trustworthy original activation boundary counts as `safe_cutoff`: any unproven or
+    //   purged `identity.holds_on` activation (or pre-cutoff v2 resolution/replacement) invalidates
+    //   a later repeated activation as a cutoff so the entire uncertain prefix stays masked.
     if st.quarantined {
-        let safe_cutoff = ops.iter().find(|o| !st.is_unproven_id(&o.id) && is_holds_on_pref(o)).and_then(|o| o.seq);
+        let untrusted_activation = st.t_held_unproven
+            || ops.iter().any(|o| (st.is_unproven_id(&o.id) && is_holds_on_pref(o)) || is_purged_holds_on_pref(o));
+        let first_proven_on = (!untrusted_activation)
+            .then(|| ops.iter().find(|o| !st.is_unproven_id(&o.id) && is_holds_on_pref(o)).and_then(|o| o.seq))
+            .flatten();
+        let safe_cutoff = first_proven_on.filter(|&c| {
+            !ops.iter().any(|o| {
+                o.seq.is_some_and(|s| s <= c)
+                    && ((o.kind == "front.review_resolve" && o.v == 2) || (o.kind == "front.change" && o.v == 2))
+            })
+        });
         for o in ops {
             if crate::op::is_purged(&o.payload) || o.seq.is_none() {
                 continue;
@@ -1456,17 +1512,21 @@ fn finish(
             if safe_cutoff.is_some_and(|c| o.seq.unwrap() <= c) {
                 continue;
             }
-            if (o.kind.starts_with("front.") && o.kind != "front.review_resolve") || o.kind == "remap.create" {
+            if o.kind == "remap.create" {
                 mask.out.insert(o.id.clone());
             } else if o.kind == "remap.reverse" {
                 excluded_reversals.insert(o.id.clone());
+            } else if o.kind.starts_with("front.") && o.kind != "front.review_resolve" {
+                pub_without_unproven.out.insert(o.id.clone());
+                pub_with_unproven.out.insert(o.id.clone());
             }
         }
-        mask.selected.clear();
-        pub_without_unproven = mask.clone();
-        pub_with_unproven = mask.clone();
-        for out in outcomes.values_mut() {
-            if *out == Outcome::Applied || matches!(*out, Outcome::Replaced { .. }) {
+        pub_without_unproven.selected.clear();
+        pub_with_unproven.selected.clear();
+        for (op_id, out) in outcomes.iter_mut() {
+            if (st.remap_at.contains_key(op_id) || st.reverse_at.contains_key(op_id))
+                && (*out == Outcome::Applied || matches!(*out, Outcome::Replaced { .. }))
+            {
                 *out = Outcome::Waiting;
             }
         }

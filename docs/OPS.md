@@ -354,15 +354,24 @@ and devices reconcile cleanly even on repeated restores of the same snapshot. Ou
 (VM/disk snapshots or raw `chorus.db` copies bypassing `chorus-server restore`) set no erase fence
 and bump no epoch, so do not use them to roll back a live database.
 
-**Held-evidence quarantine repair (I2a2a, D-544).** If an account's `identity_ledger_checkpoint`
+**Held-evidence quarantine repair (I2a2a, D-544, D-546).** If an account's `identity_ledger_checkpoint`
 or `front_held`/`identity_ledger_win`/provenance integrity check fails (or a checkpoint row is
-missing), the server logs an error, preserves the raw rows without re-signing them, and marks that
-account `quarantined = 1` (sticky across restarts, live writes, rebuilds, purges, and backups).
-The quarantined account fails closed (no D-262 erase, no follower/space publication, uncertain
-contributions masked); unrelated accounts keep working and nightly backups continue verifying them
+missing for an account whose `identity.holds_on` preference was set or purged), the server logs an
+error, preserves the raw rows without re-signing them, and marks that account `quarantined = 1`
+(sticky across restarts, live writes, rebuilds, purges, and backups). Under D-546, the quarantined
+account still sees its own front history and can keep recording switches privately; followers and
+spaces see nothing uncertain, uncertain remaps/reversals stay masked from lineage, and D-262 erase
+is blocked until repair. Unrelated accounts keep working and nightly backups continue verifying them
 with a health warning for the quarantined account. To clear quarantine, either restore an earlier
-verified backup taken before the corruption, or run explicit operator repair after inspecting the
-affected account's op log and held tables.
+verified backup taken before the corruption, or stop the server and run:
+
+```
+chorus-server account repair-held <account-id-or-handle>
+```
+
+`repair-held` rebuilds the account's held-evidence tables from its op log, advances
+`held_erase_fence_seq` so pre-repair items cannot be erased via D-262 without original proof,
+clears `quarantined`, and refreshes derived projections.
 
 ### Offsite backups are parked (D-466)
 

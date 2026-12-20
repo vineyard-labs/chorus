@@ -521,7 +521,11 @@ fn corrupt_or_missing_pin_quarantines_account_sticky_and_masks_uncertain_contrib
     let ledger = held::load_ledger(&conn2, &acct).unwrap().unwrap();
     assert!(ledger.quarantined);
     assert!(ledger.never_applied.is_empty());
-    assert!(ledger.mask.out.contains(&sw.id), "uncertain post-cutover switch masked");
+    // D-546: owner still sees own front history privately, while followers/spaces see nothing
+    // uncertain and uncertain remaps stay excluded from lineage.
+    assert!(!ledger.mask.out.contains(&sw.id), "D-546: owner keeps seeing own front history during quarantine");
+    assert!(ledger.pub_without_unproven.out.contains(&sw.id), "D-546: uncertain switch withheld from publication");
+    assert!(published_body_ids(&conn2, &acct).is_empty(), "D-546: followers/spaces see nothing during quarantine");
     assert!(ledger.mask.out.contains(&remap.id), "uncertain remap masked");
     assert!(ledger.remap_out.contains(&rm_id), "uncertain remap excluded from lineage");
 
@@ -1299,4 +1303,367 @@ fn released_cause_timing_noop_space_status_idempotence() {
         .unwrap();
     assert_eq!(space_due_after, space_due, "duplicate resolution retry must be idempotent");
     drop((conn, lock));
+}
+
+// ─── Round 2 review tests (D-546, Opus H1/H2/M3, Astra H4/H5/M9) ─────────────
+
+fn own_body_ids(conn: &Connection, acct: &str) -> Vec<String> {
+    chorus_server::fronts::current(conn, acct)
+        .unwrap()
+        .and_then(|c| c.resolved.get(acct).map(|f| f.notifications.iter().map(|e| e.subject_id.clone()).collect()))
+        .unwrap_or_default()
+}
+
+#[test]
+fn d546_unrelated_purged_pref_and_pre0049_tombstone_do_not_quarantine_and_repair_clears_quarantine() {
+    let env = Env::new("d546-pref-repair");
+    let acct = uid(1);
+    let now = 1_795_000_100_000i64;
+    let (kit, rin) = (uid(10), uid(11));
+
+    // Phase 1: cap OFF — purge an unrelated pref ("theme") + plant a pre-0049 bare pref tombstone.
+    {
+        let (_l, mut conn) = env.open_server();
+        let (s1, _) = make_account(&conn, &acct, "alice");
+        seed_members(&conn, &s1, &[(&kit, "Kit"), (&rin, "Rin")], 20);
+        let theme = push(
+            &conn,
+            &s1,
+            mk_op(&s1, 25, "pref.set", 1, None, 0, json!({"device": "", "key": "theme", "value": "dark"})),
+            now,
+            false,
+        );
+        let pre0049 = push(
+            &conn,
+            &s1,
+            mk_op(&s1, 26, "pref.set", 1, None, 0, json!({"device": "", "key": "density", "value": "cozy"})),
+            now + 500,
+            false,
+        );
+        push(&conn, &s1, switch_op(&s1, 31, &kit, now + 2000), now + 2000, false);
+        purge::run(&env.cfg, &mut conn, &purge::Target::Op(theme.id.clone()), "d546-theme").unwrap();
+        let tomb: String = conn.query_row("SELECT payload FROM op WHERE id = ?1", [&theme.id], |r| r.get(0)).unwrap();
+        let tomb_v: Value = serde_json::from_str(&tomb).unwrap();
+        assert_eq!(tomb_v["purged"], json!(true));
+        assert_eq!(tomb_v["key"], json!("theme"), "D-546: pref.set tombstone keeps key name only");
+        assert!(tomb_v.get("value").is_none(), "D-546: pref.set tombstone strips value");
+        // Simulate a real pre-0049 purge (projected `pref` row erased, bare tombstone without `key`).
+        purge::run(&env.cfg, &mut conn, &purge::Target::Op(pre0049.id.clone()), "d546-pre0049").unwrap();
+        conn.execute("UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1", [&pre0049.id]).unwrap();
+    }
+
+    // Phase 2: cap ON — neither the purged "theme" pref nor the bare pre-0049 tombstone quarantines!
+    let _g = held::enable_ident3_for_test();
+    {
+        let (_l, conn) = env.open_server();
+        assert!(!is_quarantined(&conn, &acct), "D-546: unrelated/pre-0049 purged prefs must not quarantine");
+        assert_eq!(own_body_ids(&conn, &acct), vec![kit.clone()]);
+
+        // Now enable holds_on, switch to Kit, and corrupt checkpoint to trigger quarantine.
+        let s1 = Session {
+            account_id: acct.clone(),
+            device_id: "dev1-alice".into(),
+            sample: ClockSample { server_time: now, mono: None, boot_id: None, offset_ms: 0 },
+            caps: vec![
+                chorus_core::sync::CAP_IDENT2.into(),
+                chorus_core::sync::CAP_IDENT3.into(),
+                chorus_core::sync::CAP_IDENT4.into(),
+            ],
+        };
+        let on = push(&conn, &s1, holds_on_op(&s1, 35), now + 3000, false);
+        conn.execute("UPDATE identity_ledger_checkpoint SET integrity_hash = 'corrupt' WHERE account_id = ?1", [&acct])
+            .unwrap();
+        // Record a new live switch while corrupt -> quarantines sticky, owner still sees it privately,
+        // followers/spaces see nothing uncertain!
+        push(&conn, &s1, switch_op(&s1, 40, &rin, now + 4000), now + 4000, false);
+        assert!(is_quarantined(&conn, &acct));
+        assert_eq!(own_body_ids(&conn, &acct), vec![rin.clone()], "D-546: owner still sees new private switches");
+        assert!(published_body_ids(&conn, &acct).is_empty(), "D-546: followers/spaces see nothing uncertain");
+        let _ = on;
+    }
+
+    // Phase 3: offline operator repair (`held::repair_account`) clears quarantine, raises erase fence,
+    // restores publication, and makes subsequent backup verification succeed.
+    {
+        let conn = chorus_server::open_for_cli(&env.cfg).unwrap();
+        let report = held::repair_account(&conn, &acct).unwrap();
+        assert!(report.repaired);
+        assert!(report.fence_seq > 0);
+        assert!(!is_quarantined(&conn, &acct), "repair clears quarantine");
+        assert_eq!(own_body_ids(&conn, &acct), vec![rin.clone()]);
+        assert_eq!(published_body_ids(&conn, &acct), vec![rin.clone()]);
+        // Idempotent second call is a no-op.
+        let second = held::repair_account(&conn, &acct).unwrap();
+        assert!(!second.repaired);
+    }
+    let snap = backup::create(&env.cfg, None).unwrap();
+    backup::check_restorable(&snap, &env.root).unwrap();
+}
+
+#[test]
+fn apply_late_remap_then_backup_verifies_cleanly() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("h1-late-remap-backup");
+    let acct = uid(1);
+    let (kit, kb, kc) = (uid(10), uid(11), uid(12));
+    let now = 1_795_000_100_000i64;
+    {
+        let (_l, conn) = env.open_server();
+        let (s1, s2) = make_account(&conn, &acct, "alice");
+        seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc")], 20);
+        push(&conn, &s1, holds_on_op(&s1, 30), now, false);
+        let sw = push(&conn, &s1, switch_op(&s1, 31, &kit, now + 1000), now + 1000, false);
+        let rm = push(&conn, &s2, split_op(&s2, 32, &uid(50), &kit, &kb, &kc, 0), now + 2000, false);
+        push(
+            &conn,
+            &s1,
+            resolve_op(&s1, 33, &core_held::item_id(&rm.id, &core_held::Part::Whole), "apply"),
+            now + 3000,
+            false,
+        );
+        let applied: i64 =
+            conn.query_row("SELECT applied FROM front_held WHERE op_id = ?1", [&sw.id], |r| r.get(0)).unwrap();
+        assert_eq!(applied, 1, "Opus H1: switch that folded before late remap must keep applied = 1");
+        held::verify_for_backup(&conn, &conn).unwrap();
+    }
+    let snap = backup::create(&env.cfg, None).unwrap();
+    backup::check_restorable(&snap, &env.root).unwrap();
+}
+
+#[test]
+fn turn_on_holds_then_backup_verifies_cleanly() {
+    let _g = held::enable_ident3_for_test();
+    for later_switch in [false, true] {
+        let env = Env::new(&format!("h2-turnon-{later_switch}"));
+        let acct = uid(1);
+        let kit = uid(10);
+        let now = 1_795_000_100_000i64;
+        {
+            let (_l, conn) = env.open_server();
+            let (s1, _) = make_account(&conn, &acct, "alice");
+            seed_members(&conn, &s1, &[(&kit, "Kit")], 20);
+            push(&conn, &s1, switch_op(&s1, 31, &kit, now), now, false);
+            push(&conn, &s1, holds_on_op(&s1, 32), now + 1000, false);
+            if later_switch {
+                push(&conn, &s1, switch_op(&s1, 33, &kit, now + 5000), now + 5000, false);
+            }
+        }
+        let snap = backup::create(&env.cfg, None).unwrap();
+        backup::check_restorable(&snap, &env.root).unwrap();
+    }
+}
+
+#[test]
+fn import_with_holds_on_matches_rebuild_and_backup() {
+    let _g = held::enable_ident3_for_test();
+    let src = Env::new("h2-h4-import-src");
+    let acct = uid(1);
+    let (kit, kb, kc, rin) = (uid(10), uid(11), uid(12), uid(13));
+    let now = 1_795_000_100_000i64;
+    let zip = {
+        let (_l, conn) = src.open_server();
+        let (s1, _) = make_account(&conn, &acct, "alice");
+        seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc"), (&rin, "Rin")], 20);
+        push(&conn, &s1, switch_op(&s1, 31, &kb, now + 500), now + 500, false);
+        push(&conn, &s1, holds_on_op(&s1, 32), now + 1000, false);
+        push(&conn, &s1, switch_op(&s1, 33, &rin, now + 2000), now + 2000, false);
+        chorus_server::export_job::build(&src.cfg, &conn, "job1", &acct, now + 3000, &mut |_| true).unwrap();
+        chorus_server::export_job::dir(&src.cfg).join("job1.zip")
+    };
+
+    let dst = Env::new("h2-h4-import-dst");
+    {
+        let (_l, mut conn) = dst.open_server();
+        chorus_server::import::import_account(&dst.cfg, &mut conn, &zip, &Default::default(), now + 4000).unwrap();
+        assert!(!is_quarantined(&conn, &acct), "Astra H4: import must never commit a temporary quarantine");
+        assert_eq!(own_body_ids(&conn, &acct), vec![rin.clone()], "own view keeps imported front history");
+        assert!(
+            published_body_ids(&conn, &acct).is_empty(),
+            "imported unproven switch stays private until live switch"
+        );
+
+        let before_cache: String = conn
+            .query_row(
+                "SELECT projection || '|' || append_guard FROM front_system_cache WHERE account_id = ?1",
+                [&acct],
+                |r| r.get(0),
+            )
+            .unwrap();
+        project::rebuild(&mut conn).unwrap();
+        let after_cache: String = conn
+            .query_row(
+                "SELECT projection || '|' || append_guard FROM front_system_cache WHERE account_id = ?1",
+                [&acct],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(before_cache, after_cache, "Opus H2 / Astra H4: imported projections must match rebuild");
+    }
+    let snap = backup::create(&dst.cfg, None).unwrap();
+    backup::check_restorable(&snap, &dst.root).unwrap();
+}
+
+#[test]
+fn repeated_activation_during_quarantine_exposes_nothing() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("astra-h5-repeated-act");
+    let acct = uid(1);
+    let follower = uid(2);
+    let (kit, kb, kc, rin) = (uid(10), uid(11), uid(12), uid(13));
+    let now = 1_795_000_100_000i64;
+    let rm_id = uid(40);
+    {
+        let (_l, conn) = env.open_server();
+        let (s1, s2) = make_account(&conn, &acct, "alice");
+        let _ = make_account(&conn, &follower, "bob");
+        add_follow(&conn, &uid(4), &follower, &acct);
+        seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc"), (&rin, "Rin")], 20);
+        // Restored activation -> remap + reversal + switch -> repeated live activation!
+        push(&conn, &s2, holds_on_op(&s2, 30), now + 1000, true);
+        push(&conn, &s2, split_op(&s2, 31, &rm_id, &kit, &kb, &kc, 0), now + 2000, true);
+        push(
+            &conn,
+            &s2,
+            mk_op(&s2, 32, "remap.reverse", 1, Some(&rm_id), 0, json!({"reversed": true})),
+            now + 3000,
+            true,
+        );
+        push(&conn, &s1, switch_op(&s1, 33, &kit, now + 4000), now + 4000, false);
+        push(&conn, &s1, holds_on_op(&s1, 34), now + 5000, false);
+        // Lose checkpoint!
+        conn.execute("DELETE FROM identity_ledger_checkpoint WHERE account_id = ?1", [&acct]).unwrap();
+    }
+    let (_l, conn) = env.open_server();
+    assert!(is_quarantined(&conn, &acct), "missing checkpoint quarantines account");
+    let lineage = chorus_server::remap::load(&conn, &acct).unwrap();
+    assert!(lineage.remaps.is_empty(), "Astra H5: repeated live activation must not expose uncertain remap");
+    assert!(published_body_ids(&conn, &acct).is_empty(), "Astra H5: followers see nothing uncertain during quarantine");
+    assert_eq!(own_body_ids(&conn, &acct), vec![kit], "D-546: owner keeps seeing own front history");
+}
+
+#[test]
+fn incremental_vs_replay_randomized_fuzz() {
+    let _g = held::enable_ident3_for_test();
+    for seed in 1u64..=60 {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut r = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        let env = Env::new(&format!("fuzz-{seed}"));
+        let (_l, mut conn) = env.open_server();
+        let acct = uid(1);
+        let (s1, s2) = make_account(&conn, &acct, "alice");
+        let ms: Vec<String> = (10..15).map(uid).collect();
+        let pairs: Vec<(&str, &str)> = ms.iter().map(|m| (m.as_str(), "M")).collect();
+        seed_members(&conn, &s1, &pairs, 20);
+        let base = 1_795_000_100_000i64;
+        let (mut fronts, mut remaps): (Vec<String>, Vec<String>) = Default::default();
+        let mut items: Vec<String> = Vec::new();
+        let on_at = r(4);
+        for i in 0..14u64 {
+            let n = 100 + (i * 7 + r(5));
+            let now = base + (i as i64) * 5000;
+            let restore = r(3) == 0;
+            let s = if r(2) == 0 { &s1 } else { &s2 };
+            let mut op = if i == on_at {
+                holds_on_op(s, n)
+            } else {
+                match r(10) {
+                    0..=2 => switch_op(s, n, &ms[r(5) as usize], now - (r(4) as i64) * 4000),
+                    3 | 4 => {
+                        let a = r(5) as usize;
+                        split_op(s, n, &uid(1000 + i), &ms[a], &ms[(a + 1) % 5], &ms[(a + 2) % 5], r(40) as i64)
+                    }
+                    5 if !remaps.is_empty() => mk_op(
+                        s,
+                        n,
+                        "remap.reverse",
+                        1,
+                        Some(&remaps[r(remaps.len() as u64) as usize]),
+                        0,
+                        json!({"reversed": r(3) != 0}),
+                    ),
+                    6 if !fronts.is_empty() => mk_op(
+                        s,
+                        n,
+                        "front.change",
+                        1,
+                        Some(&acct),
+                        0,
+                        json!({
+                            "action": if r(3) == 0 { "unretract" } else { "retract" },
+                            "target_op_id": fronts[r(fronts.len() as u64) as usize],
+                        }),
+                    ),
+                    _ if !items.is_empty() => resolve_op(
+                        s,
+                        n,
+                        &items[r(items.len() as u64) as usize],
+                        ["apply", "discard", "hold"][r(3) as usize],
+                    ),
+                    _ => switch_op(s, n, &ms[r(5) as usize], now),
+                }
+            };
+            op.hlc = Hlc::new(1_795_000_000_000 + r(200) * 1000, r(3) as u16, 1);
+            op.id = new_id(1_795_000_000_000 + n, [i as u8 + 1; 10]);
+            if restore {
+                op.account_id = Some(acct.clone());
+                op.occurred_at = Some(op.device_at);
+                op.received_at = Some(op.device_at);
+            }
+            let id = op.id.clone();
+            let kind = op.kind.clone();
+            let ent = op.entity_id.clone();
+            let Ok((_, Some(_))) = ingest::accept(&conn, s, op, now, restore) else { continue };
+            if kind == "front.change" {
+                fronts.push(id.clone());
+            }
+            if kind == "remap.create" {
+                remaps.push(ent.unwrap());
+            }
+            if kind == "front.change" || kind.starts_with("remap.") {
+                for p in [core_held::Part::Whole, core_held::Part::Lineage, core_held::Part::Restored] {
+                    items.push(core_held::item_id(&id, &p));
+                }
+            }
+        }
+        assert!(!is_quarantined(&conn, &acct), "seed {seed}: unexpected live quarantine");
+        held::verify_for_backup(&conn, &conn)
+            .unwrap_or_else(|e| panic!("seed {seed}: verify_for_backup mismatch: {e}"));
+        let snap = |c: &Connection| -> (String, String, Vec<String>) {
+            let held_rows: String = c
+                .prepare("SELECT item_id || ':' || applied || ':' || coalesce(resolution,'') FROM front_held ORDER BY item_id")
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(",");
+            let cache: String = c
+                .query_row(
+                    "SELECT coalesce(projection || '|' || append_guard, '') FROM front_system_cache WHERE account_id = ?1",
+                    [&acct],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            (held_rows, cache, own_body_ids(c, &acct))
+        };
+        let before = snap(&conn);
+        project::rebuild(&mut conn).unwrap();
+        let after = snap(&conn);
+        assert_eq!(before, after, "seed {seed}: live state must match rebuild");
+        if let Ok(victim) = conn.query_row::<String, _, _>(
+            "SELECT id FROM op WHERE kind LIKE 'front.%' OR kind LIKE 'remap.%' ORDER BY substr(hlc, 8) LIMIT 1",
+            [],
+            |r| r.get(0),
+        ) {
+            purge::run(&env.cfg, &mut conn, &purge::Target::Op(victim.clone()), "fuzz-purge").unwrap();
+            assert!(!is_quarantined(&conn, &acct), "seed {seed}: unexpected quarantine after purging {victim}");
+            held::verify_for_backup(&conn, &conn)
+                .unwrap_or_else(|e| panic!("seed {seed}: verify_for_backup after purge {victim}: {e}"));
+        }
+    }
 }

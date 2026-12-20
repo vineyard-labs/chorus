@@ -167,6 +167,11 @@ enum AccountCmd {
     Quota { account: String, value: String },
     /// What is recorded about the account: suspension, quota, file use and the operator log.
     Show { account: String },
+    /// Rebuild a quarantined account's held-evidence ledger from its op log (D-546; server stopped).
+    RepairHeld {
+        /// The account id (or its handle, with or without @).
+        account: String,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -691,6 +696,22 @@ fn account_command(cfg: &Config, action: AccountCmd) -> anyhow::Result<()> {
                     "operator_log": recent,
                 }))?
             );
+        }
+        AccountCmd::RepairHeld { account } => {
+            anyhow::ensure!(
+                !chorus_server::server_lock::held(cfg)?,
+                "a server is running on this data directory; stop the service before running `account repair-held`"
+            );
+            let (id, _) = resolve(&account)?;
+            let r = chorus_server::held::repair_account(&conn, &id)?;
+            if r.repaired {
+                println!(
+                    "{id}: held ledger repaired ({} item(s), erase fence seq {}); restart the server to resume sharing",
+                    r.items, r.fence_seq
+                );
+            } else {
+                println!("{id}: held ledger is not quarantined (nothing to repair)");
+            }
         }
     }
     Ok(())
