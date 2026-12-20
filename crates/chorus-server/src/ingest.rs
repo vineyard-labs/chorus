@@ -293,6 +293,25 @@ fn judge(
             ),
         ));
     }
+    // Opus M4: refuse live `identity.holds_on = true` while `CAP_IDENT3` is off so an account can
+    // never record an uncheckpointed activation before I2a2c deploys and backfills checkpoints.
+    if !preserved
+        && !crate::held::is_enabled()
+        && o.kind == "pref.set"
+        && o.v == 1
+        && o.payload.get("key").and_then(serde_json::Value::as_str) == Some(chorus_core::identity::held::HOLDS_ON)
+        && o.payload.get("value") == Some(&serde_json::Value::Bool(true))
+        && o.payload.get("device").and_then(serde_json::Value::as_str) == Some("")
+    {
+        return Ok(refused(
+            &o,
+            crate::perms::WriteDenial::live(
+                crate::perms::LiveSite::LevelGate,
+                "upgrade_required",
+                "held review is not enabled on this server yet",
+            ),
+        ));
+    }
     if let Some(why) = crate::fronts::write_denied(conn, &author, &o)? {
         return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::FrontOwnership, why)));
     }
@@ -528,14 +547,19 @@ fn store_and_project(
     unproven: bool,
     now: i64,
 ) -> anyhow::Result<Vec<Op>> {
-    // Post-window unseen pushes carrying `restore: true` have `preserved = false, unproven = true`:
-    // skip ONLY follower, space, own-switch, and handover hooks (never reusing the whole `preserved`
-    // branch, which also skips `identity_release::before_membership_change` and `on_op`).
-    let skip_presence_hooks = preserved || unproven;
+    // Opus M2 / Astra M6: while `CAP_IDENT3` is off (or this account has no active held checkpoint),
+    // post-window `restore: true` keeps exact pre-I2a2a hook behavior (`preserved` only), while still
+    // recording `op.unproven = 1`. When held review IS active, unproven pushes suppress reveal/ping/
+    // own-switch/handover hooks (never skipping policy, state, or audience hooks) and run the
+    // withdraw-only narrowing pass so recovered retracts/discards withdraw from followers & spaces.
+    let acct_opt = o.scope.strip_prefix("account:");
+    let held_active =
+        crate::held::is_enabled() && acct_opt.is_some_and(|a| crate::held::has_checkpoint(conn, a).unwrap_or(false));
+    let skip_presence_hooks = preserved || (unproven && held_active);
     // D-531: who this op itself puts in front, against who was there already
     let before = if !skip_presence_hooks
         && o.kind.starts_with("front.")
-        && let Some(account) = o.scope.strip_prefix("account:")
+        && let Some(account) = acct_opt
     {
         Some(crate::notifier::Before::load(conn, account)?)
     } else {
@@ -543,7 +567,7 @@ fn store_and_project(
     };
     let before_ledger = if !skip_presence_hooks
         && ((o.kind == "front.review_resolve" && o.v == 2) || (o.kind == "front.change" && o.v == 2))
-        && let Some(account) = o.scope.strip_prefix("account:")
+        && let Some(account) = acct_opt
     {
         crate::held::load_ledger(conn, account)?
     } else {
@@ -573,7 +597,7 @@ fn store_and_project(
     // hooks for unselected replacements or ops held at ingest).
     if !skip_presence_hooks
         && (is_held_resolution || (is_replacement && !held_or_unselected))
-        && let Some(account) = o.scope.strip_prefix("account:")
+        && let Some(account) = acct_opt
         && let Some(before) = &before
     {
         let causes = crate::held::released_causes(conn, account, &o.id, before_ledger.as_ref(), after_ledger.as_ref())?;
@@ -589,47 +613,66 @@ fn store_and_project(
                     crate::activity::on_op(conn, &target_op, now)?;
                 }
             }
+        } else {
+            // Opus H4: a live resolution (e.g. discard or hold) that removes an already-shown
+            // change releases nothing, so withdraw what is gone without pinging (true no-ops stay
+            // silent).
+            crate::notifier::on_narrowed_front(conn, account, before, now)?;
+            crate::space_fronts::on_change(conn, account, false, now)?;
         }
     } else if !skip_presence_hooks
         && !is_replacement
         && !held_or_unselected
         && o.kind.starts_with("front.")
-        && let Some(account) = o.scope.strip_prefix("account:")
+        && let Some(account) = acct_opt
         && let Some(before) = &before
     {
         // follower notifications are queued from live ingest only (never from a rebuild or a restore)
         crate::notifier::on_front_op(conn, account, o, before, now)?;
         // handovers waiting for the next switch that this one delivers ring now (D-132)
         crate::activity::handovers_after_front(conn, account, o, now)?;
+    } else if unproven
+        && held_active
+        && o.kind.starts_with("front.")
+        && let Some(account) = acct_opt
+    {
+        // Astra H1 / Opus M1/M2: an unproven front/resolution op while held review is active never
+        // reveals or pings, but MUST withdraw/narrow pending and shown follower/space views when it
+        // restricts or retracts an existing switch.
+        crate::notifier::narrow_pending_and_shown(conn, account, now)?;
+        crate::space_fronts::narrow_pending_and_shown(conn, account, now)?;
     }
-    // a changed sharing policy applies to reveals still pending, not only to the next switch (D-115)
-    if !skip_presence_hooks
+    // Policy, state, and follow-audience hooks ALWAYS run on non-preserved writes (Opus M2: even
+    // on unproven post-window restores so a recovered longer delay still moves waiting reveals).
+    if !preserved
         && crate::notifier::changes_policy(o)
-        && let Some(account) = o.scope.strip_prefix("account:")
+        && let Some(account) = acct_opt
     {
         crate::notifier::on_policy_change(conn, account, now)?;
     }
     // the fronting status shared with spaces (D-133): its own reveals, like the follower view's
-    if !skip_presence_hooks && !is_held_resolution && !is_replacement && !held_or_unselected {
-        if o.kind.starts_with("front.")
-            && let Some(account) = o.scope.strip_prefix("account:")
-        {
-            let extra = o.payload.get("notify").and_then(serde_json::Value::as_str) == Some("extra_delay");
-            crate::space_fronts::on_change(conn, account, extra, now)?;
-        } else if let Some(account) = crate::space_fronts::affected(o) {
-            crate::space_fronts::on_change(conn, &account, false, now)?;
-        }
+    if !skip_presence_hooks
+        && !is_held_resolution
+        && !is_replacement
+        && !held_or_unselected
+        && o.kind.starts_with("front.")
+        && let Some(account) = acct_opt
+    {
+        let extra = o.payload.get("notify").and_then(serde_json::Value::as_str) == Some("extra_delay");
+        crate::space_fronts::on_change(conn, account, extra, now)?;
+    } else if !preserved && let Some(account) = crate::space_fronts::affected(o) {
+        crate::space_fronts::on_change(conn, &account, false, now)?;
     }
     // a member's state reaches followers only through a reveal of the front (D-138)
-    if !skip_presence_hooks
+    if !preserved
         && crate::notifier::changes_state(o)
-        && let Some(account) = o.scope.strip_prefix("account:")
+        && let Some(account) = acct_opt
     {
         crate::notifier::on_state_change(conn, account, now)?;
     }
     // a follow that starts or ends changes who the following account's `following` and `friends`
     // audiences reach, so the states its followers may see are worked out again (D-138)
-    if !skip_presence_hooks
+    if !preserved
         && matches!(o.kind.as_str(), "follow.request" | "follow.accept" | "follow.end")
         && let Some(id) = o.entity()
     {
@@ -645,7 +688,7 @@ fn store_and_project(
     // but only schedule its reveal once the subject is known to belong to this account.
     if !skip_presence_hooks
         && matches!(o.kind.as_str(), "member.create" | "group.create" | "state.create")
-        && let Some(account) = o.scope.strip_prefix("account:")
+        && let Some(account) = acct_opt
         && let Some(id) = o.entity()
     {
         let subject_type = o.kind.split_once('.').map(|(kind, _)| kind).unwrap_or_default();
@@ -659,7 +702,10 @@ fn store_and_project(
         crate::identity_release::on_op(conn, o, now)?;
     }
     if !preserved {
-        if !(unproven && o.kind.starts_with("front.")) && !is_held_resolution && !is_replacement && !held_or_unselected
+        if !(unproven && held_active && o.kind.starts_with("front."))
+            && !is_held_resolution
+            && !is_replacement
+            && !held_or_unselected
         {
             crate::activity::on_op(conn, o, now)?;
         }

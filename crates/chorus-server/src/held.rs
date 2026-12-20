@@ -736,6 +736,10 @@ fn refresh_quarantined_projections(conn: &Connection, account: &str) {
     if let Ok(Some(ledger)) = load_ledger(conn, account) {
         let _ = refresh_account_projections(conn, account, &ledger.excluded_reversals);
     }
+    // Astra H1: immediately narrow any pending/shown follower and space reveals on quarantine.
+    let now = crate::now_ms();
+    let _ = crate::notifier::narrow_pending_and_shown(conn, account, now);
+    let _ = crate::space_fronts::narrow_pending_and_shown(conn, account, now);
 }
 
 fn mark_quarantined_existing(conn: &Connection, account: &str, reason: &str) -> anyhow::Result<()> {

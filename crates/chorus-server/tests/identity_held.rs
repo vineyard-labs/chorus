@@ -1667,3 +1667,433 @@ fn incremental_vs_replay_randomized_fuzz() {
         }
     }
 }
+
+// ─── Round 2 review tests (Privacy: Opus H3/H4/M1/L1, Astra H1/H2/H3; Cap-off: M2/M4/Astra M6) ──
+
+#[test]
+fn live_amend_placed_delivery_live_discard_and_restored_discard_privacy() {
+    let _g = held::enable_ident3_for_test();
+    // Part 1 (Opus H3): live amend Kit -> Rin with holds ON updates follower view (never leaves stale Kit).
+    {
+        let env = Env::new("r2-live-amend");
+        let (_l, conn) = env.open_server();
+        let (acct, follower) = (uid(1), uid(2));
+        let (s1, _) = make_account(&conn, &acct, "alice");
+        let _ = make_account(&conn, &follower, "bob");
+        add_follow(&conn, &uid(4), &follower, &acct);
+        let (kit, rin) = (uid(10), uid(11));
+        seed_members(&conn, &s1, &[(&kit, "Kit"), (&rin, "Rin")], 20);
+        let t = 1_795_000_100_000i64;
+        push(&conn, &s1, holds_on_op(&s1, 30), t, false);
+        let sw = push(&conn, &s1, switch_op(&s1, 31, &kit, t), t, false);
+        chorus_server::notifier::process_due(&conn, t + 500_000).unwrap();
+        let before_fv = chorus_server::notifier::follower_view(&conn, &follower, &acct).unwrap().unwrap().to_string();
+        assert!(before_fv.contains(&kit), "precondition: follower sees Kit");
+
+        let amend = mk_op(
+            &s1,
+            33,
+            "front.change",
+            1,
+            Some(&acct),
+            0,
+            json!({
+                "action": "amend",
+                "target_op_id": sw.id,
+                "entries": [{"subject_type": "member", "subject_id": rin, "layer_id": "front"}],
+            }),
+        );
+        push(&conn, &s1, amend, t + 600_000, false);
+        chorus_server::notifier::process_due(&conn, t + 9_000_000).unwrap();
+        let after_fv = chorus_server::notifier::follower_view(&conn, &follower, &acct).unwrap().unwrap().to_string();
+        assert!(
+            !after_fv.contains(&kit),
+            "Opus H3: live amend Kit->Rin must not leave stale Kit in follower view: {after_fv}"
+        );
+    }
+
+    // Part 2 (Opus H3/H4/M1 + Astra H3): placed switch reaches followers (direct Body + followed
+    // named front) AND space; live discard withdraws from both without pinging; restored discard
+    // withdraws from both without republishing old front.
+    for restored_discard in [false, true] {
+        let env = Env::new(&format!("r2-placed-discard-{restored_discard}"));
+        let (_l, conn) = env.open_server();
+        let (acct, follower, space_id) = (uid(1), uid(2), uid(3));
+        let fid = uid(5);
+        let (s1, s2) = make_account(&conn, &acct, "alice");
+        let _ = make_account(&conn, &follower, "bob");
+        // Follow grants Body + named front `fid` that follows Body.
+        conn.execute(
+            "INSERT INTO follow(id,follower_account_id,target_account_id,status,ceiling,prefs,created_at)
+             VALUES (?1,?2,?3,'active',?4,'{}',1000)",
+            params![
+                uid(4),
+                follower,
+                acct,
+                json!({
+                    "share_current_front": true,
+                    "switch_notifications": true,
+                    "delay": {"min_s": 0, "max_s": 0},
+                    "allow_now": true,
+                    "levels": ["front", "cocon", "present"],
+                    "fronts": [fid],
+                })
+                .to_string(),
+            ],
+        )
+        .unwrap();
+        setup_shared_space(&conn, &space_id, &acct, &follower);
+        let (kit, kb, kc, rin) = (uid(10), uid(11), uid(12), uid(13));
+        seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc"), (&rin, "Rin")], 20);
+        let mut t = 1_795_000_100_000i64;
+        push(&conn, &s1, holds_on_op(&s1, 30), t, false);
+        push(
+            &conn,
+            &s1,
+            mk_op(
+                &s1,
+                31,
+                "front.define",
+                1,
+                Some(&fid),
+                0,
+                json!({"name": "Mirror", "follow_source": acct, "notification_layers": ["front"]}),
+            ),
+            t,
+            false,
+        );
+        push(&conn, &s1, switch_op(&s1, 32, &rin, t), t, false);
+        t += 500_000;
+        chorus_server::notifier::process_due(&conn, t).unwrap();
+        chorus_server::space_fronts::process_due(&conn, t).unwrap();
+
+        t += 100_000;
+        push(&conn, &s1, split_op(&s1, 33, &uid(33), &kit, &kb, &kc, 0), t, false);
+        let held_sw = push(&conn, &s1, switch_op(&s1, 34, &kit, t), t, false);
+        let item = core_held::item_id(&held_sw.id, &core_held::Part::Lineage);
+        let rep = push(
+            &conn,
+            &s1,
+            mk_op(
+                &s1,
+                35,
+                "front.change",
+                2,
+                Some(&acct),
+                0,
+                json!({
+                    "action": "switch",
+                    "history_only": true,
+                    "effective_at": t,
+                    "entries": [{"subject_type": "member", "subject_id": kb, "layer_id": "front"}],
+                    "replaces": [item],
+                }),
+            ),
+            t + 2000,
+            false,
+        );
+        let mut place = resolve_op(&s1, 36, &item, "replaced");
+        place.payload["by"] = json!([rep.id]);
+        push(&conn, &s1, place, t + 2000, false);
+
+        let queued_before_due: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NULL AND cancelled_at IS NULL",
+                [&follower],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            queued_before_due >= 2,
+            "Opus H3 / Astra H3: placed switch must queue notifications for Body and followed front, got {queued_before_due}"
+        );
+
+        t += 1_000_000;
+        chorus_server::notifier::process_due(&conn, t).unwrap();
+        chorus_server::space_fronts::process_due(&conn, t).unwrap();
+        let fv_body = chorus_server::notifier::follower_view(&conn, &follower, &acct).unwrap().unwrap().to_string();
+        let sf = chorus_server::space_fronts::list(&conn, &follower, &space_id).unwrap().to_string();
+        assert!(fv_body.contains(&kb), "Opus H3: follower must see placed Kb: {fv_body}");
+        assert!(sf.contains(&kb), "space must see placed Kb: {sf}");
+        let mirror_entries: String = conn
+            .query_row(
+                "SELECT entries FROM follower_front_view WHERE follower_account_id = ?1 AND target_account_id = ?2 AND front_id = ?3",
+                params![follower, acct, fid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            mirror_entries.contains(&kb),
+            "Astra H3: followed named front must also receive placed Kb: {mirror_entries}"
+        );
+
+        // Now discard the placed switch (live vs restored)!
+        let disc_sess = if restored_discard { &s2 } else { &s1 };
+        push(&conn, disc_sess, resolve_op(disc_sess, 40, &item, "discard"), t + 1000, restored_discard);
+        t += 1_000_000;
+        chorus_server::notifier::process_due(&conn, t).unwrap();
+        chorus_server::space_fronts::process_due(&conn, t).unwrap();
+        let fv_after = chorus_server::notifier::follower_view(&conn, &follower, &acct).unwrap().unwrap().to_string();
+        let sf_after = chorus_server::space_fronts::list(&conn, &follower, &space_id).unwrap().to_string();
+        assert!(
+            !fv_after.contains(&kb),
+            "Opus H4/M1 (restored={restored_discard}): follower must withdraw Kb: {fv_after}"
+        );
+        assert!(
+            !sf_after.contains(&kb),
+            "Opus H4/M1 (restored={restored_discard}): space must withdraw Kb: {sf_after}"
+        );
+        if restored_discard {
+            assert!(!fv_after.contains(&rin), "Opus M1: restored discard must not republish old front Rin: {fv_after}");
+            assert!(
+                !sf_after.contains(&rin),
+                "Opus M1: restored discard must not republish old front Rin in space: {sf_after}"
+            );
+        }
+    }
+}
+
+#[test]
+fn queued_reveal_cancelled_by_restored_retract_discard_or_quarantine() {
+    let _g = held::enable_ident3_for_test();
+    for mode in ["retract", "discard", "quarantine"] {
+        let env = Env::new(&format!("astra-h1-{mode}"));
+        let (_l, conn) = env.open_server();
+        let (acct, follower, space_id) = (uid(1), uid(2), uid(3));
+        let (s1, s2) = make_account(&conn, &acct, "alice");
+        let _ = make_account(&conn, &follower, "bob");
+        // Follow with 10-minute delay so the switch sits pending in BOTH queues.
+        conn.execute(
+            "INSERT INTO follow(id,follower_account_id,target_account_id,status,ceiling,prefs,created_at)
+             VALUES (?1,?2,?3,'active','{\"share_current_front\":true,\"switch_notifications\":true,\"delay\":{\"min_s\":600,\"max_s\":600},\"allow_now\":false,\"levels\":[\"front\"]}','{}',1000)",
+            params![uid(4), follower, acct],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO space(id,kind,owner_account_id,name,created_at) VALUES (?1,'shared','S',?2,1000)",
+            params![space_id, acct],
+        )
+        .unwrap();
+        for a in [&acct, &follower] {
+            conn.execute(
+                "INSERT INTO space_member(space_id,account_id,role,joined_hlc) VALUES (?1,?2,'member','0000000001000-0000-dev')",
+                params![space_id, a],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO space_sharing(space_id,account_id,fronts,fronts_delay_min) VALUES (?1,?2,1,10)",
+            params![space_id, acct],
+        )
+        .unwrap();
+
+        let kit = uid(10);
+        seed_members(&conn, &s1, &[(&kit, "Kit")], 20);
+        let t = 1_795_000_100_000i64;
+        push(&conn, &s1, holds_on_op(&s1, 30), t, false);
+        let sw = push(&conn, &s1, switch_op(&s1, 31, &kit, t + 1000), t + 1000, false);
+
+        // Positive assertion: BOTH queues have pending Kit before the restriction!
+        let pend_notif: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NULL AND cancelled_at IS NULL",
+                [&follower],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let pend_space: Option<String> = conn
+            .query_row(
+                "SELECT pending FROM space_front_view WHERE space_id = ?1 AND account_id = ?2",
+                params![space_id, acct],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(pend_notif > 0, "{mode}: precondition failed, expected pending notification");
+        assert!(
+            pend_space.as_deref().unwrap_or("").contains(&kit),
+            "{mode}: precondition failed, expected pending space view"
+        );
+
+        // Trigger the restriction BEFORE due_at!
+        match mode {
+            "retract" => {
+                let ret = mk_op(
+                    &s2,
+                    32,
+                    "front.change",
+                    1,
+                    Some(&acct),
+                    0,
+                    json!({"action": "retract", "target_op_id": sw.id}),
+                );
+                push(&conn, &s2, ret, t + 5000, true);
+            }
+            "discard" => {
+                let disc = resolve_op(&s2, 32, &core_held::item_id(&sw.id, &core_held::Part::Whole), "discard");
+                push(&conn, &s2, disc, t + 5000, true);
+            }
+            "quarantine" => {
+                conn.execute(
+                    "UPDATE identity_ledger_checkpoint SET integrity_hash = 'corrupt' WHERE account_id = ?1",
+                    [&acct],
+                )
+                .unwrap();
+                assert!(held::validate_account(&conn, &acct).unwrap());
+            }
+            _ => unreachable!(),
+        }
+
+        // Advance past due_at and run both delivery processors!
+        chorus_server::notifier::process_due(&conn, t + 3_600_000).unwrap();
+        chorus_server::space_fronts::process_due(&conn, t + 3_600_000).unwrap();
+        let fv = chorus_server::notifier::follower_view(&conn, &follower, &acct)
+            .unwrap()
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let sf = chorus_server::space_fronts::list(&conn, &follower, &space_id).unwrap().to_string();
+        assert!(!fv.contains(&kit), "Astra H1 ({mode}): queued reveal leaked Kit to follower: {fv}");
+        assert!(!sf.contains(&kit), "Astra H1 ({mode}): queued reveal leaked Kit to space: {sf}");
+    }
+}
+
+#[test]
+fn restored_front_rename_does_not_leak_to_notification_or_follower_view() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("astra-h2-rename");
+    let (_l, conn) = env.open_server();
+    let (acct, follower) = (uid(1), uid(2));
+    let fid = uid(5);
+    let (s1, s2) = make_account(&conn, &acct, "alice");
+    let _ = make_account(&conn, &follower, "bob");
+    conn.execute(
+        "INSERT INTO follow(id,follower_account_id,target_account_id,status,ceiling,prefs,created_at)
+         VALUES (?1,?2,?3,'active',?4,'{}',1000)",
+        params![
+            uid(4),
+            follower,
+            acct,
+            json!({
+                "share_current_front": true,
+                "switch_notifications": true,
+                "delay": {"min_s": 0, "max_s": 0},
+                "allow_now": true,
+                "levels": ["front"],
+                "fronts": [fid],
+            })
+            .to_string(),
+        ],
+    )
+    .unwrap();
+    let kit = uid(10);
+    seed_members(&conn, &s1, &[(&kit, "Kit")], 20);
+    let t = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), t, false);
+    push(
+        &conn,
+        &s1,
+        mk_op(&s1, 31, "front.define", 1, Some(&fid), 0, json!({"name": "Work", "notification_layers": ["front"]})),
+        t + 1000,
+        false,
+    );
+    // Restored (unproven) rename of the granted front!
+    push(&conn, &s2, mk_op(&s2, 32, "front.define", 1, Some(&fid), 0, json!({"name": "SecretName"})), t + 2000, true);
+    // Live switch on `fid` — presence agrees on Kit, but front name disagrees!
+    push(
+        &conn,
+        &s1,
+        mk_op(
+            &s1,
+            33,
+            "front.change",
+            1,
+            Some(&fid),
+            0,
+            json!({
+                "action": "switch",
+                "effective_at": t + 3000,
+                "entries": [{"subject_type": "member", "subject_id": kit, "layer_id": "front"}],
+            }),
+        ),
+        t + 3000,
+        false,
+    );
+    chorus_server::notifier::process_due(&conn, t + 500_000).unwrap();
+
+    let notifs: Vec<String> = conn
+        .prepare("SELECT payload FROM notification WHERE recipient_account_id = ?1")
+        .unwrap()
+        .query_map([&follower], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for p in &notifs {
+        assert!(!p.contains("SecretName"), "Astra H2: unproven front rename leaked into notification payload: {p}");
+    }
+    let fv_row: Option<String> = conn
+        .query_row(
+            "SELECT coalesce(front_name, '') FROM follower_front_view WHERE follower_account_id = ?1 AND target_account_id = ?2 AND front_id = ?3",
+            params![follower, acct, fid],
+            |r| r.get(0),
+        )
+        .unwrap_or(None);
+    assert!(
+        !fv_row.as_deref().unwrap_or("").contains("SecretName"),
+        "Astra H2: unproven front rename leaked into follower_front_view: {fv_row:?}"
+    );
+    assert_eq!(fv_row.as_deref().unwrap_or(""), "", "Opus L1/Astra H2: disagreeing front name must be withheld");
+}
+
+#[test]
+fn cap_off_post_window_restore_end_of_front_clears_follower_and_space() {
+    // CAP_IDENT3 stays OFF (production today)!
+    let env = Env::new("m2-cap-off-restore");
+    let (_l, conn) = env.open_server();
+    let (acct, follower, space_id) = (uid(1), uid(2), uid(3));
+    let (s1, _) = make_account(&conn, &acct, "alice");
+    let _ = make_account(&conn, &follower, "bob");
+    add_follow(&conn, &uid(4), &follower, &acct);
+    setup_shared_space(&conn, &space_id, &acct, &follower);
+    let kit = uid(10);
+    seed_members(&conn, &s1, &[(&kit, "Kit")], 20);
+    let t = 1_795_000_100_000i64;
+    push(&conn, &s1, switch_op(&s1, 31, &kit, t), t, false);
+    chorus_server::notifier::process_due(&conn, t + 500_000).unwrap();
+    chorus_server::space_fronts::process_due(&conn, t + 500_000).unwrap();
+    assert!(
+        chorus_server::notifier::follower_view(&conn, &follower, &acct).unwrap().unwrap().to_string().contains(&kit)
+    );
+    assert!(chorus_server::space_fronts::list(&conn, &follower, &space_id).unwrap().to_string().contains(&kit));
+
+    // Post-window `restore: true` empty switch (end of front) with CAP_IDENT3 OFF:
+    let mut end = switch_op(&s1, 40, &kit, t + 600_000);
+    end.payload["entries"] = json!([]);
+    let end_op = push(&conn, &s1, end, t + 600_000, true);
+    let unp: i64 = conn.query_row("SELECT unproven FROM op WHERE id = ?1", [&end_op.id], |r| r.get(0)).unwrap();
+    assert_eq!(unp, 1, "unproven provenance is still recorded with cap off");
+
+    chorus_server::notifier::process_due(&conn, t + 9_000_000).unwrap();
+    chorus_server::space_fronts::process_due(&conn, t + 9_000_000).unwrap();
+    let fv = chorus_server::notifier::follower_view(&conn, &follower, &acct).unwrap().unwrap().to_string();
+    let sf = chorus_server::space_fronts::list(&conn, &follower, &space_id).unwrap().to_string();
+    assert!(
+        !fv.contains(&kit),
+        "Opus M2/Astra M6: with cap off, post-window restore end-of-front must clear follower view: {fv}"
+    );
+    assert!(
+        !sf.contains(&kit),
+        "Opus M2/Astra M6: with cap off, post-window restore end-of-front must clear space view: {sf}"
+    );
+}
+
+#[test]
+fn holds_on_refused_while_cap_off() {
+    // CAP_IDENT3 stays OFF!
+    let env = Env::new("m4-holds-on-refused");
+    let (_l, conn) = env.open_server();
+    let acct = uid(1);
+    let (s1, _) = make_account(&conn, &acct, "alice");
+    let t = 1_795_000_100_000i64;
+    let (ack, accepted) = ingest::accept(&conn, &s1, holds_on_op(&s1, 30), t, false).unwrap();
+    assert!(accepted.is_none(), "Opus M4: holds_on must be refused while CAP_IDENT3 is off");
+    assert!(ack.error.is_some(), "expected refusal error for holds_on while cap off");
+}

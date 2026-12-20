@@ -143,25 +143,12 @@ fn json_col<T: for<'de> Deserialize<'de> + Default>(s: Option<String>) -> T {
     s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-/// What one follower view starts from: the front's resolved notification pool (own subjects
-/// only); `front` '' is Body. The ceiling then decides which original/custom layers pass
-/// (`notify::view_layers`). Unconfigured accounts keep the legacy Body timeline and have no
-/// additional fronts. A deleted or unknown front reveals nothing.
-pub fn front_presence(
+fn front_presence_from_current(
     conn: &Connection,
     account: &str,
     current: Option<&Current>,
     front: &str,
 ) -> anyhow::Result<Vec<Presence>> {
-    // I2a2a (D-443, D-544): when held review is active for this account, route every follower and
-    // space publication surface through the one dual publication-safe fold choke point.
-    if let Some(ledger) = crate::held::load_ledger(conn, account)? {
-        let ops = crate::fronts::account_ops(conn, account)?;
-        let published = chorus_core::identity::held::publication_fold(account, &ops, &ledger);
-        let id = if front.is_empty() { account } else { front };
-        let Some(f) = published.get(id) else { return Ok(Vec::new()) };
-        return crate::fronts::owned_presence(conn, account, &f.notifications);
-    }
     if let Some(current) = current {
         let id = if front.is_empty() { account } else { front };
         let Some(f) = current.resolved.get(id).filter(|f| !f.deleted) else { return Ok(Vec::new()) };
@@ -188,9 +175,57 @@ pub fn front_presence(
     Ok(out)
 }
 
+fn published_snapshot(
+    conn: &Connection,
+    account: &str,
+) -> anyhow::Result<Option<BTreeMap<String, chorus_core::identity::held::PublicationFront>>> {
+    let Some(ledger) = crate::held::load_ledger(conn, account)? else { return Ok(None) };
+    let ops = crate::fronts::account_ops(conn, account)?;
+    Ok(Some(chorus_core::identity::held::publication_fold(account, &ops, &ledger)))
+}
+
+/// What one follower view starts from: the front's resolved notification pool (own subjects
+/// only); `front` '' is Body. The ceiling then decides which original/custom layers pass
+/// (`notify::view_layers`). Unconfigured accounts keep the legacy Body timeline and have no
+/// additional fronts. A deleted or unknown front reveals nothing.
+pub fn front_presence(
+    conn: &Connection,
+    account: &str,
+    current: Option<&Current>,
+    front: &str,
+) -> anyhow::Result<Vec<Presence>> {
+    // I2a2a (D-443, D-544): when held review is active for this account, route every follower and
+    // space publication surface through the one dual publication-safe fold choke point.
+    if let Some(published) = published_snapshot(conn, account)? {
+        let id = if front.is_empty() { account } else { front };
+        let Some(f) = published.get(id) else { return Ok(Vec::new()) };
+        return crate::fronts::owned_presence(conn, account, &f.notifications);
+    }
+    front_presence_from_current(conn, account, current, front)
+}
+
 /// Fronts one follower may see: Body ('') and each granted additional front that still exists.
-fn granted_fronts(account: &str, current: Option<&Current>, ceiling: &Ceiling) -> Vec<(String, Option<String>)> {
+/// When held review is active (`published` is `Some`), both existence and front name come solely
+/// from the dual publication-safe fold (Opus L1, Astra H2) so unconfirmed/disagreeing names never
+/// leak from private `Current`.
+fn granted_fronts(
+    account: &str,
+    current: Option<&Current>,
+    published: Option<&BTreeMap<String, chorus_core::identity::held::PublicationFront>>,
+    ceiling: &Ceiling,
+) -> Vec<(String, Option<String>)> {
     let mut out = vec![(String::new(), None)];
+    if let Some(published) = published {
+        for id in &ceiling.fronts {
+            if id != account
+                && let Some(f) = published.get(id)
+                && !out.iter().any(|(x, _)| x == id)
+            {
+                out.push((id.clone(), f.name.clone()));
+            }
+        }
+        return out;
+    }
     let Some(current) = current else { return out };
     for id in &ceiling.fronts {
         if id != account
@@ -544,29 +579,78 @@ fn cause_of(op_id: &str) -> String {
 /// Who was in each front before an op, on either kind of account (D-531).
 pub struct Before {
     current: Option<Current>,
+    /// Pre-insert published presence per front (`""` for Body, front_id for named fronts) when
+    /// held review is active (Opus H3, Astra H3): captured BEFORE insert so `Before::pool` never
+    /// reads post-insert DB state.
+    published: Option<BTreeMap<String, Vec<Presence>>>,
     body: Vec<Presence>,
 }
 
 impl Before {
     pub fn load(conn: &Connection, account: &str) -> anyhow::Result<Before> {
         let current = crate::fronts::current(conn, account)?;
-        let body = if current.is_none() { front_presence(conn, account, None, "")? } else { Vec::new() };
-        Ok(Before { current, body })
+        if let Some(pub_map) = published_snapshot(conn, account)? {
+            let mut published = BTreeMap::new();
+            for (id, f) in pub_map {
+                let key = if id == account { String::new() } else { id };
+                let owned = crate::fronts::owned_presence(conn, account, &f.notifications)?;
+                published.insert(key, owned);
+            }
+            return Ok(Before { current, published: Some(published), body: Vec::new() });
+        }
+        let body = if current.is_none() { front_presence_from_current(conn, account, None, "")? } else { Vec::new() };
+        Ok(Before { current, published: None, body })
     }
 
     fn pool(&self, conn: &Connection, account: &str, front: &str) -> anyhow::Result<Vec<Presence>> {
+        if let Some(published) = &self.published {
+            return Ok(published.get(front).cloned().unwrap_or_default());
+        }
         match &self.current {
-            Some(_) => front_presence(conn, account, self.current.as_ref(), front),
+            Some(_) => front_presence_from_current(conn, account, self.current.as_ref(), front),
             None if front.is_empty() => Ok(self.body.clone()),
             None => Ok(Vec::new()),
         }
     }
 }
 
+fn intersect_seen_with_safe(view: &[Seen], safe: &[Seen]) -> Vec<Seen> {
+    let mut someone_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for e in safe {
+        if let Seen::Someone { level } = e {
+            *someone_counts.entry(level.as_str()).or_default() += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(view.len());
+    for e in view {
+        match e {
+            Seen::Subject { .. } => {
+                if safe.iter().any(|s| s.same_place(e)) {
+                    out.push(e.clone());
+                }
+            }
+            Seen::Someone { level } => {
+                if let Some(c) = someone_counts.get_mut(level.as_str())
+                    && *c > 0
+                {
+                    *c -= 1;
+                    out.push(e.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// What an account shares with its followers, whoever they are.
 struct Sharing {
     account: String,
     current: Option<Current>,
+    /// Dual publication-safe snapshot when held review is active (D-443, D-544, Astra H1/H2).
+    published: Option<BTreeMap<String, chorus_core::identity::held::PublicationFront>>,
+    /// Pre-filtered owned & non-absent published presence per front (`""` for Body) for O(1)
+    /// delivery-time safety re-checks in `seen_now` (Astra H1).
+    pub_presence: BTreeMap<String, Vec<Presence>>,
     policies: BTreeMap<String, MemberPolicy>,
     /// deleted or archived subjects: in no reveal, whatever else allows them
     absent: BTreeSet<String>,
@@ -579,15 +663,45 @@ impl Sharing {
              UNION ALL SELECT id FROM member_group WHERE account_id = ?1 AND deleted_at IS NOT NULL
              UNION ALL SELECT id FROM custom_state WHERE account_id = ?1 AND deleted_at IS NOT NULL",
         )?;
-        let absent = st.query_map([account], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let absent: BTreeSet<String> = st.query_map([account], |r| r.get(0))?.collect::<Result<_, _>>()?;
         let current = crate::fronts::current(conn, account)?;
-        Ok(Sharing { account: account.into(), current, policies: policies(conn, account)?, absent })
+        let published = published_snapshot(conn, account)?;
+        let mut pub_presence = BTreeMap::new();
+        if let Some(ref pub_map) = published {
+            for (id, f) in pub_map {
+                let key = if id == account { String::new() } else { id.clone() };
+                let mut owned = crate::fronts::owned_presence(conn, account, &f.notifications)?;
+                owned.retain(|e| !absent.contains(&e.subject_id));
+                pub_presence.insert(key, owned);
+            }
+        }
+        Ok(Sharing {
+            account: account.into(),
+            current,
+            published,
+            pub_presence,
+            policies: policies(conn, account)?,
+            absent,
+        })
     }
 
     fn presence(&self, conn: &Connection, front: &str) -> anyhow::Result<Vec<Presence>> {
-        let mut p = front_presence(conn, &self.account, self.current.as_ref(), front)?;
+        if self.published.is_some() {
+            return Ok(self.pub_presence.get(front).cloned().unwrap_or_default());
+        }
+        let mut p = front_presence_from_current(conn, &self.account, self.current.as_ref(), front)?;
         p.retain(|e| !self.absent.contains(&e.subject_id));
         Ok(p)
+    }
+
+    fn safe_front_name(&self, front_id: &str) -> Option<String> {
+        if front_id.is_empty() {
+            return None;
+        }
+        if let Some(ref pub_map) = self.published {
+            return pub_map.get(front_id).and_then(|f| f.name.clone());
+        }
+        self.current.as_ref().and_then(|c| c.resolved.get(front_id)).filter(|f| !f.deleted).map(|f| f.name.clone())
     }
 
     fn audience<'b>(&'b self, ceiling: &'b Ceiling, buckets: &'b BTreeSet<String>) -> Audience<'b> {
@@ -615,12 +729,18 @@ impl Sharing {
     }
 
     /// **What of a waiting row this follower may see now** (D-531), the one answer: the sharing
-    /// rules, the front's own layer selection, deleted and archived members, and each state's audience (`live`, see
+    /// rules, the front's own layer selection, deleted and archived members, the current held
+    /// publication-safe fold when active (Astra H1), and each state's audience (`live`, see
     /// [`StateCtx::visible`]) as they are at this moment. It only takes away from what was planned.
     /// A state the follower already sees (`shown`) says nothing new: it goes when its own change
     /// is due, not sooner.
     fn seen_now(&self, q: &Queued, a: &Audience, live: &States, shown: &States) -> (Vec<Seen>, States) {
-        let view = self.narrow(&q.front_id, &q.view, a);
+        let mut view = self.narrow(&q.front_id, &q.view, a);
+        if self.published.is_some() {
+            let safe_presence = self.pub_presence.get(&q.front_id).map(Vec::as_slice).unwrap_or(&[]);
+            let safe_view = notify::view_layers(safe_presence, a);
+            view = intersect_seen_with_safe(&view, &safe_view);
+        }
         let states = notify::narrow_states(&q.states, live, shown, &view);
         (view, states)
     }
@@ -629,6 +749,10 @@ impl Sharing {
 enum Trigger<'a> {
     Front(&'a chorus_core::op::Op, &'a Before),
     Released(&'a crate::held::ReleasedCause, &'a Before),
+    /// Withdraw-only narrowing when a resolution, unproven restriction, or quarantine narrows or
+    /// removes published presence (`Some(before)` stays silent on true no-ops; `None` always
+    /// narrows pending/shown against current safe publication).
+    Narrowed(Option<&'a Before>),
     LateParent(&'a str),
     Policy,
     /// `set`: a state was written; otherwise only who may see one changed.
@@ -674,6 +798,11 @@ fn how(
     };
     let (op, was) = match trigger {
         Trigger::Policy | Trigger::States { .. } => return Ok(How::Same),
+        Trigger::Narrowed(Some(before)) => {
+            let was = before.pool(conn, account, front)?;
+            return Ok(if was == is { How::Same } else { How::Narrow });
+        }
+        Trigger::Narrowed(None) => return Ok(How::Narrow),
         Trigger::LateParent(id) => {
             let placed = is.iter().filter(|e| e.subject_id == *id).cloned().collect();
             let at = Latest { id: None, occurred_at: now, tz_offset_min: 0, notify: Notify::Default };
@@ -909,6 +1038,18 @@ pub fn on_released_causes(
     Ok(())
 }
 
+/// Withdraw already-shown or pending follower presence when a live resolution removes a folded
+/// change without releasing anything (Opus H4); true no-ops stay silent.
+pub fn on_narrowed_front(conn: &Connection, account: &str, before: &Before, now: i64) -> anyhow::Result<()> {
+    queue_front_change(conn, account, Trigger::Narrowed(Some(before)), now)
+}
+
+/// Withdraw-only narrowing of pending and shown follower views against the current safe
+/// publication fold, without adding reveals, pinging, or advancing deadlines (Astra H1, Opus M1/M2).
+pub fn narrow_pending_and_shown(conn: &Connection, account: &str, now: i64) -> anyhow::Result<()> {
+    queue_front_change(conn, account, Trigger::Narrowed(None), now)
+}
+
 /// `subject` was created after the switch that named it (an offline device): it comes in now.
 pub fn on_late_parent(conn: &Connection, account: &str, subject: &str, now: i64) -> anyhow::Result<()> {
     queue_front_change(conn, account, Trigger::LateParent(subject), now)
@@ -979,7 +1120,7 @@ fn queue_front_change(conn: &Connection, account: &str, trigger: Trigger<'_>, no
     let mut edited = None;
     for f in follows {
         let (ceiling, buckets) = ceiling_for(conn, account, &f)?;
-        let granted = granted_fronts(account, sharing.current.as_ref(), &ceiling);
+        let granted = granted_fronts(account, sharing.current.as_ref(), sharing.published.as_ref(), &ceiling);
         if grants {
             revoke_ungranted(conn, &f.follower, account, &granted, now)?;
         }
@@ -1421,6 +1562,11 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
             };
             let before = revealed(conn, &follower, &target, &q.front_id)?;
             (q.view, q.states) = s.seen_now(&q, &audience, &live, &before.states);
+            if s.published.is_some() && !q.front_id.is_empty() {
+                // Astra H2 / Opus L1: always re-source the front name from the current safe
+                // publication fold at delivery so a restored rename cannot leak via queued text.
+                q.front_name = s.safe_front_name(&q.front_id);
+            }
             if q.view == before.view && q.states == before.states {
                 // switched back, or everything new in it is hidden now: nothing to tell, nor that
                 // something waited

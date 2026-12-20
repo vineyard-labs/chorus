@@ -147,6 +147,101 @@ pub fn on_change(conn: &Connection, account: &str, extra: bool, now: i64) -> any
     Ok(())
 }
 
+fn intersect_shown_with_safe(entries: &[Shown], safe: &[Seen]) -> Vec<Shown> {
+    let mut someone_counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for e in safe {
+        if let Seen::Someone { level } = e {
+            *someone_counts.entry(level.as_str()).or_default() += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for item in entries {
+        match &item.seen {
+            Seen::Subject { .. } => {
+                if safe.iter().any(|s| s.same_place(&item.seen)) {
+                    out.push(item.clone());
+                }
+            }
+            Seen::Someone { level } => {
+                if let Some(c) = someone_counts.get_mut(level.as_str())
+                    && *c > 0
+                {
+                    *c -= 1;
+                    out.push(item.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Withdraw-only narrowing of pending and shown space views against the current safe publication
+/// fold (Astra H1, Opus M1/M2): never adds new reveals and never advances existing deadlines.
+pub fn narrow_pending_and_shown(conn: &Connection, account: &str, now: i64) -> anyhow::Result<()> {
+    let spaces = sharing_spaces(conn, account)?;
+    if spaces.is_empty() {
+        return Ok(());
+    }
+    let (safe_view, ceiling) = view_now(conn, account)?;
+    for (space, delay_min) in spaces {
+        let row: Option<(Option<String>, Option<String>, Option<i64>)> = conn
+            .prepare_cached(
+                "SELECT entries, pending, due_at FROM space_front_view WHERE space_id = ?1 AND account_id = ?2",
+            )?
+            .query_row(params![space, account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((entries_raw, pending_raw, due_at)) = row else { continue };
+        let entries = parse(entries_raw);
+        let pending = parse(pending_raw);
+        if let Some(pend) = pending {
+            let narrowed = intersect_shown_with_safe(&pend, &safe_view);
+            let narrowed_seen: Vec<Seen> = narrowed.iter().map(|s| s.seen.clone()).collect();
+            let shown_seen: Option<Vec<Seen>> = entries.as_ref().map(|v| v.iter().map(|s| s.seen.clone()).collect());
+            if shown_seen.as_ref() == Some(&narrowed_seen) {
+                conn.execute(
+                    "UPDATE space_front_view SET pending = NULL, due_at = NULL WHERE space_id = ?1 AND account_id = ?2",
+                    params![space, account],
+                )?;
+            } else {
+                // Keep the original `due_at` unchanged so narrowing never advances a deadline.
+                conn.execute(
+                    "UPDATE space_front_view SET pending = ?3, due_at = ?4 WHERE space_id = ?1 AND account_id = ?2",
+                    params![space, account, serde_json::to_string(&narrowed)?, due_at],
+                )?;
+            }
+        } else if let Some(ent) = entries {
+            let narrowed = intersect_shown_with_safe(&ent, &safe_view);
+            if narrowed.len() < ent.len() {
+                let mut c = ceiling.clone();
+                c.delay = DelayRange { min_s: delay_min * 60, max_s: delay_min * 90 };
+                c.allow_now = false;
+                let d = Draws {
+                    delay: rand::random(),
+                    extra: rand::random(),
+                    late: rand::random(),
+                    jitter: rand::random(),
+                };
+                let due = notify::due_at(
+                    &c,
+                    &ScheduleIn {
+                        occurred_at: now,
+                        accepted_at: now,
+                        notify: chorus_core::front::Notify::Default,
+                        settle_ms: notify::DEFAULT_SETTLE_MS,
+                        member_extra: &[],
+                        draws: d,
+                    },
+                );
+                conn.execute(
+                    "UPDATE space_front_view SET pending = ?3, due_at = ?4 WHERE space_id = ?1 AND account_id = ?2",
+                    params![space, account, serde_json::to_string(&narrowed)?, due],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Does `o` change who or what a space may see of its author's front (besides front ops)?
 /// The sharing setting itself, membership, and the follower policy the view is built from.
 pub fn affected(o: &chorus_core::op::Op) -> Option<String> {
@@ -159,12 +254,59 @@ pub fn affected(o: &chorus_core::op::Op) -> Option<String> {
 }
 
 /// Reveal what is due (from the notifier loop): the shown entries change here and nowhere else.
+/// Re-checks pending entries against the current held publication fold when active (Astra H1).
 pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<usize> {
-    Ok(conn.execute(
-        "UPDATE space_front_view SET entries = pending, revealed_at = due_at, pending = NULL, due_at = NULL
+    let mut st = conn.prepare_cached(
+        "SELECT space_id, account_id, entries, pending, due_at FROM space_front_view
          WHERE due_at IS NOT NULL AND due_at <= ?1",
-        [now],
-    )?)
+    )?;
+    let rows: Vec<(String, String, Option<String>, Option<String>, i64)> = st
+        .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .collect::<Result<_, _>>()?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut safe_views: std::collections::BTreeMap<String, Option<Vec<Seen>>> = std::collections::BTreeMap::new();
+    let mut revealed = 0usize;
+    for (space_id, account_id, entries_raw, pending_raw, due_at) in rows {
+        if !safe_views.contains_key(&account_id) {
+            let safe = if crate::held::load_ledger(conn, &account_id)?.is_some() {
+                Some(view_now(conn, &account_id)?.0)
+            } else {
+                None
+            };
+            safe_views.insert(account_id.clone(), safe);
+        }
+        if let Some(safe) = safe_views.get(&account_id).and_then(Option::as_ref) {
+            let pend = parse(pending_raw).unwrap_or_default();
+            let narrowed = intersect_shown_with_safe(&pend, safe);
+            let existing = parse(entries_raw);
+            let narrowed_seen: Vec<Seen> = narrowed.iter().map(|s| s.seen.clone()).collect();
+            let existing_seen: Option<Vec<Seen>> =
+                existing.as_ref().map(|v| v.iter().map(|s| s.seen.clone()).collect());
+            if existing_seen.as_ref() == Some(&narrowed_seen) || (existing.is_none() && narrowed.is_empty()) {
+                conn.execute(
+                    "UPDATE space_front_view SET pending = NULL, due_at = NULL WHERE space_id = ?1 AND account_id = ?2",
+                    params![space_id, account_id],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE space_front_view SET entries = ?3, revealed_at = ?4, pending = NULL, due_at = NULL
+                     WHERE space_id = ?1 AND account_id = ?2",
+                    params![space_id, account_id, serde_json::to_string(&narrowed)?, due_at],
+                )?;
+                revealed += 1;
+            }
+        } else {
+            conn.execute(
+                "UPDATE space_front_view SET entries = pending, revealed_at = due_at, pending = NULL, due_at = NULL
+                 WHERE space_id = ?1 AND account_id = ?2",
+                params![space_id, account_id],
+            )?;
+            revealed += 1;
+        }
+    }
+    Ok(revealed)
 }
 
 /// `GET /spaces/{id}/fronts`: for a present member of a shared space, each *other* account in it
