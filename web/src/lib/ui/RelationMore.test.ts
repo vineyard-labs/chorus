@@ -27,6 +27,7 @@ const mocks: Record<string, string> = {
     export const sync = { accountId: '${ME}', accountScope: 'account:${ME}', accountCaughtUp: true, status: 'live', device: { account_id: '${ME}' }, granted: true,
       mayWriteCapability: (c) => c === 'ident4' && sync.granted, subscribe: (f) => { heard.add(f); return () => heard.delete(f); }, tell: () => heard.forEach((f) => f()),
       newId: () => '0192f8c2-0000-7000-b000-' + (++n).toString(16).padStart(12, '0'), createBatch: (ops) => window.saved.push(ops),
+      createUnit: (ops) => { window.units.push(ops.map((o) => o.id)); window.saved.push(ops); },
       create: (kind, scope, entity_id, payload) => window.saved.push([{ id: sync.newId(), kind, scope, entity_id, payload }]) };
     window.sync = sync;`,
   http: `export class ApiError extends Error {} export const apiFetch = () => Promise.resolve(new Response('{"items":[]}', { status: 200 }));`,
@@ -38,6 +39,7 @@ const mocks: Record<string, string> = {
     import { loadCore } from '${root}/src/lib/core/index.ts';
     import ProfileRelationships from '${root}/src/lib/ui/ProfileRelationships.svelte';
     window.saved = [];
+    window.units = [];
     window.start = (bytes) => loadCore(Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0)));
     window.profile = (projection, id) => { s.projection = projection; mount(ProfileRelationships, { target: document.body, props: { get projection() { return s.projection; }, id, own: true } }); flushSync(); };
     window.update = (projection) => { s.projection = projection; flushSync(); };`,
@@ -72,6 +74,12 @@ afterAll(async () => browser?.close(), 30_000);
 let replica: WebReplica;
 const projection = () => JSON.parse(replica.projection()) as Projection;
 const make = (ops: Saved) => replica.createBatch(JSON.stringify(ops), JSON.stringify({ now: NOW, tz_offset_min: 0 }));
+/** As the screen's client writes a unit (SYNC §6.5): every op stored names the whole unit. */
+const makeUnit = (ops: Saved) => {
+  replica.createUnit(JSON.stringify(ops), JSON.stringify({ now: NOW, tz_offset_min: 0 }));
+  const rows = JSON.parse(replica.takeChanges()) as { ops: { id: string; unit?: string[] }[] };
+  return ops.map((o) => rows.ops.find((r) => r.id === o.id)?.unit);
+};
 const V2 = ['see', 'act', 'certain', 'condition', 'since_at', 'until_at', 'directional'];
 function account(row: object = {}, more: Op[] = []) {
   const ops = JSON.parse(accountOps([], [
@@ -172,7 +180,10 @@ it('web_row_more_conditions_v3_inherit_and_semantic_save', async () => {
     expect(ops[0]).toMatchObject({ entity_id: ROW, payload: { until_at: NOW } });
     expect(ops[2].payload).toEqual({ certain: false, since_at: NOW, supersedes: ROW });
     expect(ops[3].payload).toMatchObject({ text: 'Wren is less sure now.', visibility: { mode: 'private' }, authors: [wren] });
-    make(ops);
+    // one unit (Astra High 1): the old row's end, the new row and the note go in one batch or none
+    const ids = ops.map((o) => o.id);
+    expect(await page.evaluate(() => (window as any).units)).toEqual([ids]);
+    expect(makeUnit(ops)).toEqual(ids.map(() => ids));
     // the profile lists the new one and keeps the old one as the record
     await page.evaluate((p) => (window as any).update(p), projection());
     expect(await page.getByRole('button', { name: 'Edit Ember' }).count()).toBe(1);

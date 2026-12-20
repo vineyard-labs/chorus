@@ -124,7 +124,10 @@
     try {
       // hours count in the system's own time zone: its schedule is written first when there is none
       if (usesTime(writeCondition(plain.condition, account)) && !projection.rows.system?.[account]?.fields.time_rules) maybeRenewTimeRules(sync, projection, at, true);
-      sync.createBatch(semantic ? recordChange(w, start, changes, at, note) : updateInPlace(w, start, changes));
+      // a recorded change is one unit: the old row's end, the new row and its note arrive together
+      // or not at all, never split across sync batches (SYNC §6.5)
+      if (semantic) sync.createUnit(recordChange(w, start, changes, at, note));
+      else sync.createBatch(updateInPlace(w, start, changes));
       onclose();
     } catch (e) { error = e instanceof Error ? e.message : String(e); }
   }
