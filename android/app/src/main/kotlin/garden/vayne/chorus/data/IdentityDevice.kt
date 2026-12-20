@@ -255,15 +255,22 @@ internal class DeviceIdentity(
         return allowed
     }
 
+    private fun moment(now: Long) = JSONObject()
+        .put("at", now)
+        .put("presence", presence)
+        .put("reader", reader ?: JSONObject.NULL)
+        .put("chats", chats)
+
+    fun previewType(draft: TypeDraft, names: JSONObject, terms: JSONObject): TypeImpact {
+        val input = moment(System.currentTimeMillis()).put("names", names).put("terminology", terms)
+        return TypeImpact(JSONObject(uniffi.chorus_ffi.identityPreviewType(cfgJson, input.toString(), draft.change().toString())))
+    }
+
     @Synchronized
     private fun ask(now: Long, key: String, query: JSONObject?): JSONObject {
         val hit = cache[key]
         if (hit != null && now >= hit.at && now < hit.expiresAt) return hit.value
-        val moment = JSONObject()
-            .put("at", now)
-            .put("presence", presence)
-            .put("reader", reader ?: JSONObject.NULL)
-            .put("chats", chats)
+        val moment = moment(now)
         if (query != null) moment.put("query", query)
         val raw = try { resolver(cfgJson, moment.toString()) } catch (_: Exception) { return JSONObject() }
         val value = try { JSONObject(raw) } catch (_: Exception) { return JSONObject() }

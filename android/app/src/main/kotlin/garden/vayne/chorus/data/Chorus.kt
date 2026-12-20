@@ -393,9 +393,29 @@ class Chorus private constructor(private val ctx: Context) {
 
     /** The record-aware batch validates before mutation. Save once, before sending any frame. */
     internal suspend fun saveRemap(owner: String, snapshot: Model, plan: (nextId: () -> String) -> List<RemapOp>) =
+        saveEditorBatch(owner, snapshot, RemapDraft.CHANGED, plan)
+
+    internal suspend fun saveRelationshipType(owner: String, snapshot: Model, draft: TypeDraft, delete: Boolean) =
+        saveEditorBatch(owner, snapshot, "Relationships changed. Review this type again.") { nextId ->
+            if (delete) {
+                check(draft.canDelete(snapshot.relationships.count { it.typeId == draft.id }))
+                listOf(RemapOp(nextId(), "reltype.delete", draft.id))
+            } else {
+                check(draft.valid)
+                draft.patches().map { patch ->
+                    if (draft.advancedPatch(patch)) check(mayWriteCapability("ident4")) {
+                        "Connect to an updated Chorus server before changing effects."
+                    }
+                    RemapOp(nextId(), "reltype.set", draft.id, patch)
+                }
+            }
+        }
+
+    private suspend fun saveEditorBatch(owner: String, snapshot: Model, changed: String,
+        plan: (nextId: () -> String) -> List<RemapOp>) =
         withContext(dispatcher) {
             check(!signedOut && owner == editorOwner && _status.value != Status.StorageError)
-            check(!rebuildPending.get() && snapshot === _model.value) { RemapDraft.CHANGED }
+            check(!rebuildPending.get() && snapshot === _model.value) { changed }
             val account = checkNotNull(device).accountId
             val live = checkNotNull(replica)
             val ops = plan(::newId)

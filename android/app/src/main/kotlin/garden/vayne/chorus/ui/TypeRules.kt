@@ -1,0 +1,124 @@
+package garden.vayne.chorus.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import garden.vayne.chorus.data.TypeDraft
+import garden.vayne.chorus.data.directions
+import garden.vayne.chorus.designsystem.LocalChorusPalette
+import org.json.JSONArray
+import org.json.JSONObject
+
+private val purposes = mapOf("access" to "Private chats", "mentions" to "@front mentions",
+    "reading" to "Read marks", "chat_alerts" to "Chat alerts", "authorship" to "Default speaker")
+
+internal fun TypeDraft.summary() = buildList {
+    if (text("see") !in listOf("", "off")) add("Sees chats")
+    if (text("act") !in listOf("", "off")) add("Speaks")
+    if (directions.drop(2).any { text(it) !in listOf("", "off") } || fields.optBoolean("inseparable") ||
+        fields.optJSONObject("one_shown") != null || purposes.keys.any {
+            fields.optJSONObject("present")?.optString(it).orEmpty() !in listOf("", "off")
+        }) add("Other effects")
+    if (isNotEmpty()) add("Priority " + text("priority").ifEmpty { "0" })
+}.joinToString(" · ").ifEmpty { "Off" }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun TypeRules(d: TypeDraft, update: (TypeDraft) -> Unit) {
+    val p = LocalChorusPalette.current
+    @Composable fun heading(label: String) = Text(label, color = p.ink, fontWeight = FontWeight.Bold)
+    @Composable fun choices(label: String, options: Map<String, String>, value: String, select: (String) -> Unit) {
+        Text(label, color = p.ink)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for ((key, title) in options) PickChip(title, key == value) { select(key) }
+        }
+    }
+    @Composable fun flag(key: String, label: String, hint: String) {
+        RuleSwitch(label, d.fields.optBoolean(key)) { update(d.set(key, it)) }
+        Text(hint, color = p.ink3)
+    }
+    val ways = buildMap {
+        put("off", "Off")
+        if (!d.same) {
+            put("forward", "From → To")
+            put("back", "To → From")
+        }
+        put("both", "Both ways")
+    }
+    @Composable fun effect(key: String, label: String, hint: String) {
+        choices(label, ways, d.text(key).ifEmpty { "off" }) { update(d.set(key, it)) }
+        Text(hint, color = p.ink3)
+    }
+    heading("Shape")
+    choices("Who it connects", mapOf("pair" to "Pair (two ends)", "group" to "Group (two or more)"),
+        d.text("arity").ifEmpty { "group" }) { update(d.set("arity", it)) }
+    choices("Direction", mapOf("same" to "Same both ways", "one" to "One way (from → to)"),
+        if (d.same) "same" else "one") { update(d.symmetric(it == "same")) }
+    heading("Allowed ends")
+    for (role in d.roles) {
+        if (!d.same) Text(role.replaceFirstChar { it.uppercase() }, color = p.ink)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for ((kind, title) in mapOf("member" to "Members", "group" to "Groups")) {
+                val kinds = d.kinds(role)
+                PickChip(title, kind in kinds) {
+                    val ends = JSONObject()
+                    for (r in d.roles) ends.put(r, JSONArray(d.kinds(r)))
+                    ends.put(role, JSONArray(if (kind in kinds) kinds - kind else kinds + kind))
+                    update(d.set("ends", ends).set("directional", !d.same))
+                }
+            }
+        }
+    }
+    flag("transitive", "Applies along chains", "If A connects to B and B to C, A also reaches C.")
+    if (!d.same) flag("reciprocal", "Both sides must list each other", "Only acts when a relationship exists in both directions.")
+    choices("One per member", buildMap {
+        put("false", "Off")
+        put("true", "Every end")
+        if (!d.same) {
+            put("from", "From end only")
+            put("to", "To end only")
+        }
+    }, d.text("exclusive").ifEmpty { "false" }) { update(d.set("exclusive", it.toBooleanStrictOrNull() ?: it)) }
+    Text("If two rows claim the same end, the older one wins and the newer one is set aside.", color = p.ink3)
+
+    heading("Chats & speaking")
+    effect("see", "See private chats", "A sees B's private chats while A is here.")
+    effect("act", "Speak in private chats", "A can speak in private chats kept to B.")
+    effect("see_messages", "Read messages kept to them", "A can read messages restricted to B while A is fronting or co-conscious.")
+    if (d.text("see_messages") !in listOf("", "off"))
+        Text("Opens messages restricted to specific members. Only applies inside your system.", color = p.warn)
+    flag("inseparable", "Excluded together", "Excluding one from a chat also excludes the other.")
+    heading("Fronting & presence")
+    heading("Count as present for…")
+    for ((key, label) in purposes) {
+        val present = d.fields.optJSONObject("present")
+        choices(label, ways, present?.optString(key).orEmpty().ifEmpty { "off" }) {
+            update(d.set("present", JSONObject(present?.toString() ?: "{}").put(key, it)))
+        }
+    }
+    Text("Never changes what friends see or when switch alerts go out.", color = p.ink3)
+    heading("Show only one at a time")
+    val array = d.fields.optJSONObject("one_shown")?.optJSONArray("scopes") ?: JSONArray()
+    val scopes = List(array.length()) { array.getString(it) }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for ((key, label) in mapOf("fronts" to "Our front card and switcher", "lists" to "Our member lists",
+            "others" to "Friends and shared spaces")) {
+            PickChip(label, key in scopes) {
+                val next = if (key in scopes) scopes - key else scopes + key
+                update(d.set("one_shown", if (next.isEmpty()) "off" else JSONObject().put("scopes", JSONArray(next))))
+            }
+        }
+    }
+    if ("others" in scopes) Text("Updates at your next normal reveal, never right when you switch.", color = p.ink3)
+    effect("shown", "Show as fronting with them", "Shows A beside B on your own front card (\"with B\"). Friends never see this.")
+    heading("Display")
+    effect("side", "Same side in chat", "A's messages sit on your side when B is speaking.")
+    effect("listed", "List beside their name", "Shows \"${d.text("name")}: A\" on B's profile and front card.")
+    effect("posts", "Show their posts on profile", "A's profile lists B's posts beside its own on your devices.")
+    ChorusField(if (d.fields.has("priority")) d.text("priority") else "0", { update(d.set("priority", it)) },
+        Modifier.fillMaxWidth(), label = { Text("Priority") }, singleLine = true)
+    Text("When two relationships disagree on an effect, the higher number wins. Equivalent is 30, Dual is 25, Overseer is 10, Contains is 0.", color = p.ink3)
+}
