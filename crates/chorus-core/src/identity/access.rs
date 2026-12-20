@@ -821,6 +821,7 @@ pub fn profile_posts(cfg: &Config, c: &Counted, member: &str) -> Vec<String> {
 
 /// R2r device resolver's optional stage-4 query answers, one DTO field each.
 pub struct QueryAnswers {
+    pub device_excluded: Vec<String>,
     pub chat: Option<ChatAccess>,
     pub speak: Option<bool>,
     pub side: Option<BTreeSet<String>>,
@@ -852,6 +853,7 @@ pub struct Query<'a> {
 /// `[]` is restricted to nobody).
 pub fn resolve_queries(cfg: &Config, c: &Counted, chats: &Chats, reader: Option<&str>, q: Query<'_>) -> QueryAnswers {
     let mut composer_open = true;
+    let mut device_excluded = Vec::new();
     let chat_answer = q.channel.map(|ch| {
         let mut answer = chat_at(cfg, c, chats, ch, reader, &mut Descent::default(), Membership::Strict);
         if q.device_view {
@@ -864,6 +866,7 @@ pub fn resolve_queries(cfg: &Config, c: &Counted, chats: &Chats, reader: Option<
                 && !answer.malformed
                 && answer.access.visible
                 && !q.member.is_some_and(|id| answer.excluded.iter().any(|m| m == id));
+            device_excluded = answer.excluded;
         }
         answer.access
     });
@@ -880,6 +883,7 @@ pub fn resolve_queries(cfg: &Config, c: &Counted, chats: &Chats, reader: Option<
         .map(|m| if m.is_empty() || !cfg.members.contains_key(m) { Vec::new() } else { profile_posts(cfg, c, m) });
     let audience_answer = q.listed.map(|listed| audience(cfg, c, listed));
     QueryAnswers {
+        device_excluded,
         chat: chat_answer,
         speak: speak_answer,
         side: side_answer,

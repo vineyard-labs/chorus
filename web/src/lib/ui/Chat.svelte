@@ -1291,7 +1291,7 @@
     if (!latest) return;
     // the account, and with "track reading per member" whoever is fronting (core decides)
     const marks = new Map(marksHere.map((m) => [m.member, m.at]));
-    for (const reader of channelReaders(projection, sync.accountId, current.id, perMember, liveFronting, ownSenders.map((m) => m.id))) {
+    for (const reader of channelReaders(projection, sync.accountId, current.id, perMember, liveFronting, acting ? [...ownIds] : ownSenders.map((m) => m.id))) {
       const at = reader === '' ? lastRead(projection, current.id, sync.accountId) : marks.get(reader) ?? 0;
       const key = `${current.id}|${reader}`;
       if (latest.occurred_at <= at || marked.get(key) === latest.id) continue;

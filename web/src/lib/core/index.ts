@@ -108,6 +108,7 @@ export interface IdentityMoment {
 }
 /** R2r device resolver DTO: all 13 keys always present; unrequested query results are null. */
 export interface IdentityResolution {
+  deviceExcluded?: string[];
   deviceList?: Record<string, boolean>;
   counted: Json;
   chatAccess: Json;

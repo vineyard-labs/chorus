@@ -2842,6 +2842,8 @@ struct IdentityMomentIn {
 
 #[derive(serde::Serialize)]
 struct IdentityResolutionOut<'a> {
+    #[serde(rename = "deviceExcluded", skip_serializing_if = "Vec::is_empty")]
+    device_excluded: Vec<String>,
     #[serde(rename = "deviceList", skip_serializing_if = "Option::is_none")]
     device_list: Option<std::collections::BTreeMap<&'a str, bool>>,
     counted: &'a crate::identity::expand::Counted,
@@ -2936,6 +2938,7 @@ pub fn identity_resolve(cfg_json: &str, moment_json: &str) -> Result<String, Str
     );
     let (_, gt) = crate::identity::timed_bounds(&cfg, m.at);
     let out = IdentityResolutionOut {
+        device_excluded: answers.device_excluded,
         device_list: m.query.as_ref().filter(|q| q.device_list).map(|_| {
             use crate::identity::access::{Query, resolve_queries};
             m.chats

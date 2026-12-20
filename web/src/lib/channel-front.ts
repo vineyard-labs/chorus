@@ -1,5 +1,5 @@
 import { hasRelationRows } from './duals';
-import { authorshipPool, purposePool } from './identity-device';
+import { authorshipPool, deviceIdentity, purposePool } from './identity-device';
 import { core, type SpeakerContext } from './core';
 import type { Lineage } from './lineage';
 import type { Projection } from './sync/client';
@@ -70,9 +70,10 @@ export function channelReaders(
   const named = p.front_systems?.[account];
   if (hasRelationRows(p)) {
     const pool = purposePool(p, account, channelFrontId(p, account, channel), 'reading');
+    const excluded = new Set(deviceIdentity(p, account).resolution(channel).deviceExcluded);
     return core.readReadersForFront(perMember, pool.map(e => ({
       subject_type: 'member', subject_id: e.member, layer_id: e.layers?.[0] ?? '', is_primary: !!e.primary,
-    })), ownMembers);
+    })), ownMembers.filter(id => !excluded.has(id)));
   }
   if (!named) return core.readReaders(perMember, fronting);
   const front = named.resolved[channelFrontId(p, account, channel)];
