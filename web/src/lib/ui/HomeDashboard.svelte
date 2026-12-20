@@ -12,6 +12,7 @@
   import { chatMembers } from '../subsystems';
   import { bodyAuthors, bodyPresence, frontLayers, frontView } from '../front-view';
   import { activeViewers, memberVisible } from '../hidden';
+  import { listedBeside, shownBody } from '../identity-device';
   import { dualsOf } from '../duals';
   import { doSwitch, doFrontSwitch, type Level } from '../front.svelte';
   import * as fd from '../fronting-display';
@@ -67,7 +68,9 @@
   const view = $derived(frontView(projection, accountId));
   // one of each dual, with "⇄" to whoever else is on the front (IDENTITY §5.4.1)
   const duals = $derived(dualsOf(projection));
-  const scene = $derived(fd.scene(layers, duals?.front(accountId, view.entries) ?? view.entries, display, accountId, own.map((m) => m.id)));
+  const body = $derived(shownBody(projection, accountId));
+  const displayEntries = $derived(body.entries.map(({ level, ...e }) => ({ ...e, layer_id: level })));
+  const scene = $derived(fd.scene(layers, duals?.front(accountId, displayEntries) ?? displayEntries, display, accountId, own.map((m) => m.id)));
   const swaps = (id: string) => (duals?.frontSwaps(accountId, id) ?? []).map((m) => who.get(whoKey('member', m))).filter((w): w is Who => !!w);
   const layerOf = (w: Who) => layers.find((l) => l.id === view.entries.find((e) => e.subject_type === w.type && e.subject_id === w.id)?.layer_id)?.name ?? null;
   const here = $derived(scene.nested.flatMap((l) => l.entries.map((e) => ({ e, l }))));
@@ -127,8 +130,8 @@
     const out: Chat[] = [];
     for (const c of all) {
       const space = ss.find((s) => s.id === c.space_id);
-      if (!privateVisible(c, space, switched, null, organize.hidePrivate, (m) => mine.has(m), switched, inside, lineage) || !exclusions.visible(c)) continue;
-      const latest = latestMessage(projection, c.id, (m) => memberVisible(m, space?.kind, active, null, lineage, (id) => mine.has(id)));
+      if ((!exclusions.acting && !privateVisible(c, space, switched, null, organize.hidePrivate, (m) => mine.has(m), switched, inside, lineage)) || !exclusions.visible(c)) continue;
+      const latest = latestMessage(projection, c.id, (m) => memberVisible(m, space?.kind, active, null, lineage, (id) => mine.has(id), projection, accountId));
       const cleared = organize.hidden.get(c.id);
       if (cleared !== undefined && (latest?.occurred_at ?? 0) <= cleared) continue;
       const siblings = all.filter((o) => o.space_id === c.space_id).length;
@@ -265,6 +268,13 @@
               <div class="pf-col"><button class="pf" data-style={l.style} style={fd.inkVars(l.style, l.color)} aria-label="{w?.name ?? 'Someone'}, {l.name}" onclick={() => w && (placing = w)}>
                 <span class="ring"><Face who={w} size={50} {dark} /></span>
                 <span class="nm">{w?.name ?? 'Someone'}</span>
+                {#if w?.type === 'member'}
+                  {@const via = body.via.get(w.id)}
+                  {#if via}<small>with {who.get(whoKey('member', via))?.name ?? 'Someone'}</small>{/if}
+                  {#each listedBeside(projection, accountId, w.id) as link}
+                    <small>{link.name}: {who.get(whoKey('member', link.member))?.name ?? 'Someone'}</small>
+                  {/each}
+                {/if}
               </button>{#if duals && w?.type === 'member'}<DualSwap name={w.name} others={swaps(w.id)} {dark} sub={layerOf} onpick={(x) => (placing = x)} />{/if}</div>
             {/each}
           </div>

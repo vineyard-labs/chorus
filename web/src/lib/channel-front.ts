@@ -1,3 +1,5 @@
+import { hasRelationRows } from './duals';
+import { authorshipPool, purposePool } from './identity-device';
 import { core, type SpeakerContext } from './core';
 import type { Lineage } from './lineage';
 import type { Projection } from './sync/client';
@@ -34,6 +36,20 @@ export function channelSpeaker(
   choices: readonly string[] | null = null,
 ): string[] {
   const named = p.front_systems?.[account];
+  if (hasRelationRows(p)) {
+    // R2r's pool already contains Current ids. Only sticky choices and the last authors
+    // are recorded ids. Ask core for those first, with an empty fallback, so a swap
+    // cannot be applied twice when those choices run out.
+    const selected = core.defaultSpeakerForFrontWithLineage(
+      { ...context, fronting: [], eligible_fronting: [] }, null, '', '',
+      lineage?.rawRowsJson ?? '', choices, lineage?.at ?? 0,
+    );
+    if (selected.length || context.mode === 'off') return selected;
+    const pool = authorshipPool(p, account, channelFrontId(p, account, channel));
+    return core.defaultSpeakerForFrontWithLineage(
+      { mode: 'front', members: context.members, ...pool }, null, '', '', '', null, 0,
+    );
+  }
   return core.defaultSpeakerForFrontWithLineage(
     context,
     named?.system ?? null,
@@ -52,6 +68,12 @@ export function channelReaders(
   fronting: NonNullable<SpeakerContext['fronting']>, ownMembers: string[],
 ): string[] {
   const named = p.front_systems?.[account];
+  if (hasRelationRows(p)) {
+    const pool = purposePool(p, account, channelFrontId(p, account, channel), 'reading');
+    return core.readReadersForFront(perMember, pool.map(e => ({
+      subject_type: 'member', subject_id: e.member, layer_id: e.layers?.[0] ?? '', is_primary: !!e.primary,
+    })), ownMembers);
+  }
   if (!named) return core.readReaders(perMember, fronting);
   const front = named.resolved[channelFrontId(p, account, channel)];
   const pool = front && !front.deleted ? front.purpose_candidates.reading ?? [] : [];

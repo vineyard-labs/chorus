@@ -5,7 +5,8 @@ import { createSubscriber } from 'svelte/reactivity';
 import { core, type IdentityCfg, type IdentityMoment, type IdentityQuery, type IdentityResolution, type Json } from './core';
 import { channels } from './data';
 import { wakeAt } from './lineage';
-import { identityRows } from './duals';
+import { bodyPresence } from './front-view';
+import { hasRelationRows, identityRows } from './duals';
 import type { Projection } from './sync/client';
 
 type Row = { exists?: boolean; fields: Record<string, unknown> };
@@ -87,13 +88,16 @@ export function deviceChats(p: Projection, ancestors?: Ancestors): Record<string
 
 interface CachedResolution {
   value: IdentityResolution;
+  at: number;
   expiresAt: number;
 }
 
 export interface DeviceIdentity {
   /** Ask the §5.7 device view for one channel (and optionally one member's composer). */
   resolution(channel: string | null, member?: string | null, now?: number): IdentityResolution;
-  /** The full counted answer (for the editor's inseparable notes), cached too. */
+  /** Additional stage-4 questions (audience, side and profile posts). */
+  query(query: IdentityQuery, now?: number): IdentityResolution;
+  /** The full counted answer, including the editor's inseparable notes. */
   counted(now?: number): IdentityResolution;
 }
 
@@ -173,42 +177,105 @@ export function deviceIdentity(
     }
     wake();
   };
-  const ask = (now: number, key: string, channel: string | null, member: string | null): IdentityResolution => {
+  const ask = (now: number, key: string, query?: IdentityQuery): IdentityResolution => {
     syncEpoch();
     const hit = cache.get(key);
-    if (hit && now < hit.expiresAt) return hit.value;
+    if (hit && now >= hit.at && now < hit.expiresAt) return hit.value;
     presence ??= devicePresence(p, accountId);
-    chats ??= deviceChats(p, ancestors);
+    if (query?.channel) chats ??= deviceChats(p, ancestors);
     cfgProjection ??= identityProjection(p);
-    const query = channel == null ? undefined : ({
-      deviceView: true,
-      channel,
-      ...(member != null ? { member } : {}),
-    } as IdentityQuery & { deviceView: true });
-    const moment: IdentityMoment = { at: now, presence, reader, chats };
+    const moment: IdentityMoment = { at: now, presence, reader, chats: query?.channel ? chats : undefined };
     if (query) moment.query = query;
     const cfg: IdentityCfg = { projection: cfgProjection, account: accountId };
     const value = core.identityResolve(cfg, moment);
     const expiry = value.nextExpiryMs;
     const expiresAt = typeof expiry === 'number' && Number.isFinite(expiry) ? expiry : Number.POSITIVE_INFINITY;
-    cache.set(key, { value, expiresAt });
+    cache.set(key, { value, expiresAt, at: now });
     return value;
   };
 
   resolver = {
     resolution(channel, member = null, now = Date.now()) {
       resumeSub();
-      const value = ask(now, `${channel ?? ''}\u0000${member ?? ''}`, channel, member);
+      const value = ask(now, `${channel ?? ''}\u0000${member ?? ''}`, channel == null ? undefined : { deviceView: true, channel, member });
+      armWake(now);
+      return value;
+    },
+    query(query, now = Date.now()) {
+      resumeSub();
+      const value = ask(now, JSON.stringify(query), query);
       armWake(now);
       return value;
     },
     counted(now = Date.now()) {
       resumeSub();
-      const value = ask(now, '\u0000counted', null, null);
+      const value = ask(now, '\u0000counted');
       armWake(now);
       return value;
     },
   };
   byKey.set(key, resolver);
   return resolver;
+}
+
+interface Edge { from: string; to: string; reltype: string }
+interface Entry { member: string; primary?: boolean; layers?: string[]; why: { edge?: Edge; here?: { layers: string[] } }[] }
+interface Counted {
+  present: Record<string, Record<string, Entry[]>>;
+  edges?: { see_messages?: Edge[] };
+  authorship_layers_unset?: string[];
+}
+
+export function purposePool(p: Projection, account: string, front: string, purpose: 'reading' | 'mentions' | 'authorship') {
+  const counted = deviceIdentity(p, account).counted().counted as Counted;
+  return counted.present[front]?.[purpose] ?? [];
+}
+
+export function authorshipPool(p: Projection, account: string, front: string) {
+  const pool = purposePool(p, account, front, 'authorship').map(e => ({
+    member_id: e.member, is_primary: !!e.primary, level: e.layers?.[0] ?? '',
+  }));
+  const counted = deviceIdentity(p, account).counted().counted as Counted;
+  return counted.authorship_layers_unset?.includes(front)
+    ? { fronting: pool, eligible_fronting: null } : { fronting: pool, eligible_fronting: pool };
+}
+
+export function shownBody(p: Projection, account: string) {
+  const entries = [...bodyPresence(p, account)];
+  const via = new Map<string, string>();
+  if (hasRelationRows(p)) {
+    for (const e of deviceIdentity(p, account).counted().shown as Entry[]) {
+      const source = e.why.find(r => r.edge)?.edge?.to;
+      if (!source || entries.some(r => r.subject_type === 'member' && r.subject_id === e.member)) continue;
+      const level = e.why.find(r => r.here)?.here?.layers[0] ?? 'front';
+      entries.push({ subject_type: 'member', subject_id: e.member, level, is_primary: false });
+      via.set(e.member, source);
+    }
+  }
+  return { entries, via };
+}
+
+function typeName(p: Projection, edge: Edge) {
+  return String(p.rows.relationship_type?.[edge.reltype]?.fields.name ?? 'Relationship');
+}
+
+export function listedBeside(p: Projection, account: string, id: string) {
+  if (!hasRelationRows(p)) return [];
+  return (deviceIdentity(p, account).counted().listed as Edge[])
+    .filter(edge => edge.to === id).map(edge => ({ member: edge.from, name: typeName(p, edge) }));
+}
+
+export function audienceReaders(p: Projection, account: string, listed: string[]) {
+  const answer = deviceIdentity(p, account).query({ listed }).audience;
+  return answer && answer !== 'any' ? answer.only : [];
+}
+
+// Only describe readers granted by core. Edges supply labels, never authorization.
+export function audienceInfo(p: Projection, account: string, listed: string[], readers: string[]) {
+  if (!hasRelationRows(p)) return [];
+  const allowed = audienceReaders(p, account, listed);
+  const counted = deviceIdentity(p, account).counted().counted as Counted;
+  return (counted.edges?.see_messages ?? []).filter(edge =>
+    readers.includes(edge.from) && !listed.includes(edge.from) && allowed.includes(edge.from) && allowed.includes(edge.to)
+  ).map(edge => ({ reader: edge.from, target: edge.to, name: typeName(p, edge) }));
 }

@@ -28,6 +28,8 @@
   import AttachmentView from './AttachmentView.svelte';
   import AttachSheet from './AttachSheet.svelte';
   import { linkTo } from '../share-links';
+  import { deviceIdentity, shownBody, purposePool, audienceInfo } from '../identity-device';
+  import { hasRelationRows } from '../duals';
   import { chatMembers, expandFront } from '../subsystems';
   import Icon from './Icon.svelte';
   import EmptyState from './kit/EmptyState.svelte';
@@ -50,7 +52,7 @@
   import { startFrom } from '../new-chat';
   import SpacePanel from './SpacePanel.svelte';
   import { profileHref } from '../profile-link';
-  import { canSendNow, canSpeakAllInChat, canSpeakInChat, chatShown, latestEditableMessage, privacyChannel, queueEditNow, queueReactionNow } from '../chat-visible';
+  import { canSendNow, canSpeakAllInChat, canSpeakInChat, privateSpeakers, chatShown, latestEditableMessage, privacyChannel, queueEditNow, queueReactionNow } from '../chat-visible';
   import { executeStagedSend, type SendSnapshot } from '../chat-send';
   import { andNames, asRead, authorIds, authorText, closedFor, closedLine, COMPOSER_CLOSED, lineageOf, nextClosedAnnouncement, privateWith, readMarks, resolveMemberPool, subjectLine, type ClosedAnnouncementState } from '../lineage';
   import { alignsRight, readSetting, roomSpeakers, settingValue, type SpeakerMode } from '../room-speakers';
@@ -145,7 +147,10 @@
   const closedKey = $derived(closedForUs && closedIds.length ? (closedForUs.remapId ?? closedForUs.memberIds.join(',')) : null);
   let closedAnnouncementState: ClosedAnnouncementState = { closedKey: null };
   let liveClosed = $state('');
-  const allowedMine = $derived(sides?.mine.length ? chatMembers(projection, sync.accountId, lineage)(sides.mine) : []);
+  const acting = $derived(hasRelationRows(projection));
+  const allowedMine = $derived(!sides?.mine.length ? [] : acting && current
+    ? privateSpeakers(projection, sync.accountId, current.id, viewingAs)
+    : chatMembers(projection, sync.accountId, lineage)(sides.mine));
   // someone's private chat that isn't ours to look at now: its words stay out, and nothing is marked read
   const lockedOut = $derived(!!current && !shownNow(current));
   // only the newest pages are built and in the DOM; scrolling up adds older ones (SPEC §9: pages
@@ -191,7 +196,7 @@
   const self = $derived(selfMember(projection));
   const activeMembers = $derived(activeViewers(fronting, lineage));
   const canSeeMsg = (m: { visibility?: MessageRow['visibility'] }, homeKind: string | undefined) =>
-    memberVisible(m, homeKind, activeMembers, viewingAs, lineage, (id) => ownIds.has(id));
+    memberVisible(m, homeKind, activeMembers, viewingAs, lineage, (id) => ownIds.has(id), projection, sync.accountId);
   // a chat cleared for us (D-097) keeps its earlier messages out of view
   const clearedAt = $derived(current ? chatPrefs(projection.rows.pref ?? {}, sync.accountId).hidden.get(current.id) : undefined);
   const visibleMsgs = $derived(lockedOut ? [] : msgs.filter((m) => canSeeMsg(m, space?.kind) &&
@@ -251,14 +256,18 @@
   const speakers = $derived(
     ownSenders.map((m) => ({ member_id: m.id, sigils: m.sigils, proxy_tags: m.proxy_tags })),
   );
-  // who sits on our side: the room's speakers and whoever speaks now, with everyone inside any of
-  // them that is a subsystem (D-102: the only place a subsystem's members count as fronting with it)
-  const alignedIds = $derived(new Set(expandFront(projection, sync.accountId,
-    [...new Set([...roomSpeakerIds, ...(speaker ? [speaker] : [])])].map((id) => ({ subject_type: 'member', subject_id: id, level: 'front', is_primary: false })),
+  // Core expands the room and current speakers for bubble alignment only.
+  const roomIds = $derived([...new Set([...roomSpeakerIds, ...(speaker ? [speaker] : [])])]);
+  const alignedIds = $derived(new Set(acting ? deviceIdentity(projection, sync.accountId).query({ speakers: roomIds }).side ?? [] : expandFront(projection, sync.accountId,
+    roomIds.map((id) => ({ subject_type: 'member', subject_id: id, level: 'front', is_primary: false })),
     lineage)
     .entries.filter((e) => e.subject_type === 'member').map((e) => e.subject_id)));
   // members by the name everyone may see (never a private full name, D-126), with their handles
   const ownHandles = $derived(memberHandles(projection, sync.accountId));
+  const mentionHint = $derived.by(() => {
+    const now = acting ? purposePool(projection, sync.accountId, channelFront, 'mentions') : [];
+    return now.length ? `Currently ${now.map(e => nameOf(e.member)).join(', ')}` : 'whoever fronts when it arrives';
+  });
   const mentionable = $derived([...known.values()].filter((m) => !m.deleted && !m.archived));
   const mentionOptions = $derived(mentionChoices(mentionable.map((m) => ({
     id: m.id, name: m.display_name ?? m.name, handle: shownHandle(m, ownHandles), foreign: !!m.account_id && m.account_id !== sync.accountId,
@@ -1037,10 +1046,8 @@
   $effect(() => {
     if (current && grouped.length) performance.mark(`chorus:channel-shown:${current.id}`);
   });
-  // who reads as here, for display: members inside a fronting subsystem come with it (D-092);
-  // speakers, reads and visibility keep `fronting`, the front exactly as switched
-  // the front exactly as switched (D-102: subsystems expand only for which side a bubble sits on)
-  const shownFront = $derived({ entries: fronting, via: new Map<string, string>() });
+  // Inferred display entries never become recorded viewers of a kept message.
+  const shownFront = $derived(shownBody(projection, sync.accountId));
   // the conversation's face and words (Figma F5.21 header and info)
   const nameOf = (id: string) => { const m = people.get(id); return m?.display_name ?? m?.name ?? 'Someone'; };
   const closedText = $derived(closedForUs ? closedLine(closedForUs.memberIds, nameOf) : null);
@@ -1140,7 +1147,7 @@
       const via = shownFront.via.get(m.id);
       const mark = perMember ? marks.get(m.id) : undefined;
       const behind = mark === undefined ? 0 : read.filter((x) => !x.deleted && x.occurred_at > mark && !x.authors.includes(m.id)).length;
-      return { m, rank: (e ? order.indexOf(e.level) : 99) * 2 + (via ? 1 : 0), layer: e ? `${layerNames.get(e.level)?.toLowerCase() ?? ''}${via ? ` with ${via}` : ''}` : undefined, unread: behind };
+      return { m, rank: (e ? order.indexOf(e.level) : 99) * 2 + (via ? 1 : 0), layer: e ? `${layerNames.get(e.level)?.toLowerCase() ?? ''}${via ? ` with ${nameOf(via)}` : ''}` : undefined, unread: behind };
     }).sort((a, b) => a.rank - b.rank || nameOf(a.m.id).localeCompare(nameOf(b.m.id)));
   });
   const roomMedia = $derived(visibleMsgs.filter((m) => !m.deleted && !m.cw).flatMap((m) => m.attachments.filter((a) => a.mime.startsWith('image/') && !a.is_spoiler)).reverse());
@@ -1734,6 +1741,14 @@
           {embedLookup}
           extra={pollFor}
         />
+        {#if m.visibility?.mode === 'members' && m.account_id === sync.accountId && !m.deleted}
+          {@const reasons = audienceInfo(projection, sync.accountId, m.visibility.member_ids ?? [], viewingAs ? [...activeMembers, viewingAs] : activeMembers)}
+          {#if reasons.length}
+            <details class="hint"><summary>Message info</summary>
+              {#each reasons as reason}<p>{nameOf(reason.reader)} reads messages kept to {nameOf(reason.target)} ({reason.name})</p>{/each}
+            </details>
+          {/if}
+        {/if}
         {/if}
       {:else}
         {#if !lockedOut}<EmptyState icon="chat" label="No messages yet" />{/if}
@@ -1841,7 +1856,7 @@
             {#if who}<span class="m-face" style="background: {color(who.id).ring}; color: {color(who.id).avatar_ink}"><AvatarImage hash={who.avatar_blob} glyph={who.sigils[0] ?? who.name[0]} name={who.name} /></span>
             {:else}<span class="m-face" class:front={mention.type === 'front'}>{mention.type === 'front' ? '@' : mention.name[0]?.toUpperCase()}</span>{/if}
             <strong>@{mention.name}</strong>
-            <small>{mention.type === 'front' ? 'whoever fronts when it arrives' : who ? (layer ? layerNames.get(layer.level)?.toLowerCase() ?? '' : mention.handle ? `@${mention.handle}` : '') : ''}</small>
+            <small>{mention.type === 'front' ? mentionHint : who ? (layer ? layerNames.get(layer.level)?.toLowerCase() ?? '' : mention.handle ? `@${mention.handle}` : '') : ''}</small>
           </button>
         {/each}
       </div>

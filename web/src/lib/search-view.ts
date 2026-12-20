@@ -2,7 +2,7 @@ import { chatMembers } from './subsystems';
 import { channels, spaces, members, messageById, type MessageRow } from './data';
 import { bodyPresence } from './front-view';
 import { activeViewers, memberVisible } from './hidden';
-import { chatPrefs, privateVisible } from './chat-list';
+import { chatPrefs, HIDE_PRIVATE, privateVisible } from './chat-list';
 import { deviceChatGuard } from './chat-visible';
 import { lineageOf } from './lineage';
 import type { Poll, PollTally } from './polls';
@@ -19,7 +19,11 @@ export function searchView(p: Projection, account: string, ancestors: ReadonlyMa
   const active = activeViewers(front, lineage);
   const inside = chatMembers(p, account, lineage);
   const prefs = chatPrefs(p.rows.pref ?? {}, account);
-  const exclusions = deviceChatGuard(p, account, null, undefined, ancestors);
+  // Search always applies private membership, even if the list preference is off.
+  const strict = prefs.hidePrivate ? p : { ...p, rows: { ...p.rows, pref: {
+    ...p.rows.pref, [`||${HIDE_PRIVATE}`]: { exists: true, fields: { value: true } },
+  } } };
+  const exclusions = deviceChatGuard(strict, account, null, undefined, ancestors);
   // who is in each space, `space|account`: joins and leaves are the projection's `space_member` set,
   // keyed `space|{"account_id":…}`; its `space_member` rows only carry `space.set_role`
   const joined = new Set<string>();
@@ -59,7 +63,7 @@ export function searchView(p: Projection, account: string, ancestors: ReadonlyMa
     if (c.kind === 'thread') {
       if (!c.parent_message_id || !view(localOrAncestor(c.parent_message_id), seen)) return false;
       if (!exclusions.visible(c)) return false;
-    } else if (!privateVisible(c, s, front, null, true, id => own.has(id), front, inside, lineage) || !exclusions.visible(c)) return false;
+    } else if ((!exclusions.acting && !privateVisible(c, s, front, null, true, id => own.has(id), front, inside, lineage)) || !exclusions.visible(c)) return false;
     const cutoff = prefs.hidden.get(c.id);
     if (cutoff != null && m.occurred_at <= cutoff) return false;
     const raw = p.rows.message?.[m.id]?.fields.visibility ?? m.visibility;
@@ -69,7 +73,7 @@ export function searchView(p: Projection, account: string, ancestors: ReadonlyMa
     if (mode === 'system_only' && m.account_id && m.account_id !== account) return false;
     if (mode === 'members') {
       if (m.account_id && m.account_id !== account) return false;
-      if (!memberVisible(m, 'internal', active, null, lineage, id => own.has(id))) return false;
+      if (!memberVisible(m, 'internal', active, null, lineage, id => own.has(id), p, account)) return false;
     } else if (mode && !['all', 'system_only'].includes(mode)) return false;
     return true;
   }

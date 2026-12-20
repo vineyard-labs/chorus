@@ -1,11 +1,11 @@
 // Duals (IDENTITY §5.4.1, slice D1b): who is an alternate of whom, and which of them a list or a
-// front shows. The one module that asks core's `identityShown` and reads Dual rows (D-443;
+// front shows. The module that binds core display groups to Dual rows (D-443;
 // duals.test.ts scans the source). Core decides the groups and who rests; nothing here rebuilds them.
 //
-// Bound once per set of the rows it reads, like lineage.ts. An account with no Dual rows gets null,
-// and no caller does any work. Display only: search, pickers, records and access never ask here.
+// Bound once per set of the rows it reads, like lineage.ts. Custom types may suppress entries even without a Dual group.
+// Display only: search, pickers, records and access never ask here.
 import { createSubscriber } from 'svelte/reactivity';
-import { core, type Shown } from './core';
+import { deviceIdentity } from './identity-device';
 import { andNames, lineageOf, remapRows, wakeAt } from './lineage';
 import { sync, type Projection } from './sync/client';
 
@@ -46,7 +46,7 @@ export const endName = (e: End, name: (id: string) => string): string => andName
 export const endNote = (e: End, name: (id: string) => string, archived: (id: string) => boolean): string | null =>
   e.twin ? `Reads as ${andNames(e.now.map(name))}` : !e.now.length ? (archived(e.id) ? 'Archived' : null) : e.now.includes(e.id) ? null : `recorded as ${name(e.id)}`;
 
-/** The rows `identityShown` reads beside the remaps, and nothing more (no messages). */
+/** The rows `identityResolve` reads beside the remaps, and nothing more (no messages). */
 const TABLES = ['member', 'member_group', 'relationship_type', 'relationship', 'pref'] as const;
 export function identityRows(p: Projection) {
   return { ...Object.fromEntries(TABLES.map((t) => [t, p.rows[t] ?? {}])), ...remapRows(p) };
@@ -56,7 +56,6 @@ export const hasRelationRows = (p: Projection) => !!p.rows.relationship && !!p.r
 
 /** §3.2's fields of a v2 row besides who is in it and when. */
 const KEPT = ['certain', 'priority', 'note', 'to_label', 'visibility', 'see', 'act', 'side', 'shown', 'listed', 'posts', 'see_messages', 'inseparable', 'one_shown', 'present'];
-const NONE: Shown = { groups: [], hidden_lists: [], hidden_fronts: {} };
 const time = (v: unknown): number | null => (typeof v === 'number' ? v : null);
 const ours = (f: Fields, me: string) => !f.account_id || f.account_id === me;
 
@@ -96,30 +95,26 @@ export class Duals {
     const byId = new Map(rows.map((r) => [r.id, r]));
     this.rows = rows;
     const current = rows.filter((r) => (r.since ?? -Infinity) <= at && at < (r.until ?? Infinity));
-    const named = p.front_systems?.[me];
-    const shown = !current.length ? NONE : core.identityShown({
-      rows: identityRows(p),
-      sets: { group_membership: p.sets.group_membership ?? {} },
-      ...(named ? { front_systems: { [me]: { resolved: named.resolved } } } : { fronts: { [me]: { current: p.fronts[me]?.current ?? [] } } }),
-    }, me, at);
-    this.resting = new Set(shown.hidden_lists);
-    this.fronts = new Map(Object.entries(shown.hidden_fronts).map(([front, ids]) => [front, new Set(ids)]));
-    for (const g of shown.groups) for (const m of g.members) this.group.set(m, g.members);
+    const shown = deviceIdentity(p, me).counted(at);
+    this.resting = new Set(shown.hiddenLists);
+    this.fronts = new Map(Object.entries(shown.hiddenFronts).map(([front, ids]) => [front, new Set(ids)]));
+    for (const g of shown.dualGroups) for (const m of g.members) this.group.set(m, g.members);
 
     const lineage = lineageOf(p, me, at);
     const active = (id: string) => { const m = (p.rows.member as Rows | undefined)?.[id]; return !!m?.exists && m.fields.archived_at == null && m.fields.deleted_at == null; };
     this.reads = (id) => lineage?.current(id) ?? [id];
     this.now = (id) => this.reads(id).filter(active);
-    const grouped = new Set(shown.groups.flatMap((g) => g.rows));
+    const grouped = new Set(shown.dualGroups.flatMap((g) => g.rows));
     this.live = [
-      ...shown.groups.map((g) => this.dual(g.rows.map((id) => byId.get(id)!), g.members)),
+      ...shown.dualGroups.filter(g => g.rows.every(id => byId.has(id)))
+        .map((g) => this.dual(g.rows.map((id) => byId.get(id)!), g.members)),
       ...current.filter((r) => !grouped.has(r.id)).map((r) => this.dual([r])),
     ];
     const byUntil = new Map<number, Row[]>();
     for (const r of rows) if (r.until !== null && r.until <= at) (byUntil.get(r.until) ?? byUntil.set(r.until, []).get(r.until)!).push(r);
     this.ended = [...byUntil].sort(([a], [b]) => b - a).flatMap(([, atUntil]) => this.cluster(atUntil).map((s) => this.dual(s)));
     const edges = rows.flatMap((r) => [r.since, r.until]).filter((t): t is number => t !== null && t > at);
-    this.until = Math.min(Infinity, lineage?.until ?? Infinity, ...edges);
+    this.until = Math.min(shown.nextExpiryMs ?? Infinity, lineage?.until ?? Infinity, ...edges);
   }
 
   private cluster(rows: Row[]): Row[][] {
@@ -254,7 +249,12 @@ export class Duals {
   list<T extends { id: string }>(rows: T[]): T[] {
     if (!this.resting.size) return rows;
     const here = new Set(rows.map((r) => r.id));
-    return rows.filter((r) => !this.resting.has(r.id) || !this.group.get(r.id)?.some((o) => here.has(o) && !this.resting.has(o)));
+    return rows.filter((r) => {
+      if (!this.resting.has(r.id)) return true;
+      const group = this.group.get(r.id);
+      // Only a Dual has an alternate picker. Other types use core's list suppression directly.
+      return !!group && !group.some((o) => here.has(o) && !this.resting.has(o));
+    });
   }
   /** Who "⇄" opens beside `id` in a list: the ones resting, or for someone who rests, who shows. */
   swaps(id: string): string[] {
@@ -312,11 +312,13 @@ let bound: { from: unknown[]; me: string; duals: Duals | null; at: number; until
 export function dualsOf(p: Projection | null | undefined, me: string = sync.accountId, now: number = Date.now()): Duals | null {
   if (!p || !hasRelationRows(p)) return null;
   // new objects when a row changes (sync/delta.ts)
-  const from = [...TABLES.map((t) => p.rows[t]), ...Object.values(remapRows(p)), p.sets.group_membership, p.front_systems?.[me]?.resolved, p.fronts[me]?.current];
+  const from = [...TABLES.map((t) => p.rows[t]), ...Object.values(remapRows(p)), p.rows.system, p.sets.group_membership, p.front_systems?.[me]?.resolved, p.fronts[me]?.current];
   if (!bound || bound.me !== me || !bound.from.every((t, i) => t === from[i]) || now < bound.at || now >= bound.until) {
     const rows = dualRows(p, me);
-    const duals = rows.length ? new Duals(p, rows, me, now) : null;
-    const until = duals?.until ?? Infinity;
+    const answer = deviceIdentity(p, me).counted(now);
+    const duals = rows.length || answer.hiddenLists.length || Object.keys(answer.hiddenFronts).length
+      ? new Duals(p, rows, me, now) : null;
+    const until = duals?.until ?? answer.nextExpiryMs ?? Infinity;
     bound = { from, me, duals, at: now, until, wake: until === Infinity ? () => {} : createSubscriber(wakeAt(until)) };
   }
   bound.wake();
