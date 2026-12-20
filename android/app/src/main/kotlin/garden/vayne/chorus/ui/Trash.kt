@@ -40,6 +40,7 @@ import org.json.JSONObject
 @Composable
 internal fun TrashScreen(chorus: Chorus, model: Model, onBack: () -> Unit) {
     val p = LocalChorusPalette.current
+    val chatRefresh = rememberDeviceChatRevision(model)
     val scope = rememberCoroutineScope()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var searching by rememberSaveable { mutableStateOf(false) }
@@ -48,8 +49,8 @@ internal fun TrashScreen(chorus: Chorus, model: Model, onBack: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     BackHandler(searching) { searching = false; query = "" }
     // a private chat that isn't ours to see right now keeps its deleted messages out too (D-097, D-098)
-    val shown = remember(model) { ChatOrganize.shown(model) }
-    val all = remember(model) { model.trash.filter { it.channelId == null || shown(it.channelId) } }
+    val shown = remember(model, chatRefresh) { ChatOrganize.shown(model) }
+    val all = remember(model, chatRefresh) { model.trash.filter { it.channelId == null || shown(it.channelId) } }
     val needle = query.trim().lowercase()
     val rows = all.filter { (tab == 0 || Trash.tab(it.kind) == tab) && (needle.isEmpty() || needle in it.title.lowercase() ||
         it.deletedBy?.lowercase()?.contains(needle) == true) }

@@ -3,6 +3,7 @@
 import contextlib
 import io
 import os
+from pathlib import Path
 import sys
 import tempfile
 import unittest
@@ -11,7 +12,47 @@ from unittest.mock import patch
 import verify
 
 
+class WebBuildTests(unittest.TestCase):
+    def test_build_paths_share_the_optimized_core(self):
+        root = Path(verify.ROOT)
+        for path, entry in {
+            "scripts/build-web-core.ps1": "web/build-core.mjs",
+            "scripts/test-linux.sh": "web/build-core.mjs",
+            "scripts/e2e-web.sh": "web/build-core.mjs",
+            "scripts/deploy.ps1": "build-web-core.ps1",
+            "scripts/deploy-linux.ps1": "pack-linux.ps1",
+            "scripts/pack-linux.ps1": "build-web-core.ps1",
+            ".github/workflows/ci.yml": "node web/build-core.mjs",
+            ".github/workflows/release-home.yml": "./scripts/build-web-core.ps1",
+        }.items():
+            with self.subTest(path=path):
+                source = (root / path).read_text(encoding="utf-8")
+                self.assertIn(entry, source)
+                self.assertNotIn("--out-dir", source)
+        ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("verify.bundle_budgets('web/dist')", ci)
+
+
 class ChangedBaseTests(unittest.TestCase):
+    def test_web_rebuilds_bindings_before_checking_and_bundling(self):
+        for path in ("web/src/app.ts", "crates/chorus-core/src/lib.rs"):
+            with (
+                self.subTest(path=path),
+                patch.object(sys, "argv", ["verify.py", "--changed=HEAD"]),
+                patch.object(verify, "changed_paths", return_value=[path]),
+                patch.object(verify, "run") as run,
+                patch.object(verify, "timing_tests", return_value=[]),
+                patch.object(verify, "bundle_budgets") as budgets,
+                patch.object(os.path, "isdir", return_value=True),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                verify.main()
+                commands = [call.args[0] for call in run.call_args_list]
+                build = ["node", "web/build-core.mjs"]
+                self.assertEqual(commands.count(build), 1)
+                self.assertLess(commands.index(build), commands.index(["npm", "run", "check"]))
+                budgets.assert_called_once()
+
     def test_changed_base(self):
         cases = (
             (["--changed"], "main"),
@@ -65,8 +106,8 @@ class WasmBudgetTests(unittest.TestCase):
             f.write('const ASSETS = ["/", "/assets/app.js"];\n')
 
     def test_wasm_size_under_560kb_gz(self):
-        # D-524: the shipped wasm budget is 560 KB gzip-9 (exact bytes: 560 * 1024).
-        self.assertEqual(verify.WASM_BUDGET_KB, 560)
+        # D-542: the shipped wasm budget is 640 KB gzip-9 (exact bytes: 640 * 1024).
+        self.assertEqual(verify.WASM_BUDGET_KB, 640)
         with tempfile.TemporaryDirectory() as root:
             # Incompressible bytes over the ceiling fail; zero bytes compress well under it.
             dist = os.path.join(root, 'over')

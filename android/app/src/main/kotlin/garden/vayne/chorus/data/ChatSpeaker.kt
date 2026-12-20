@@ -78,7 +78,20 @@ object ChatSpeaker {
         return lineage?.current(chosen)?.firstOrNull { it in writableIds }
     }
 
-    /** Shared chip/action/composer speaker pick for Chat (Astra H2). */
+    /**
+     * Every member this account may write as in a chat kept to [mine] (D-098; null or empty: not
+     * kept), exclusions aside. The composer resolves its speaker against these (R2c H1).
+     */
+    fun paneCandidates(model: Model, accountId: String, mine: List<String>?): List<Member> =
+        ChatCompose.members(model, accountId).filter { mine.isNullOrEmpty() || it.id in mine }
+
+    /**
+     * Shared chip/action/composer speaker pick for Chat (Astra H2). Only a composer with no explicit
+     * pick uses [defaultAuthorId]. An explicit pick that is no longer writable here (archived, off a
+     * kept side, remapped with no heir here) is never replaced (R2c H1 M1): the answer is null, so
+     * Send and every acting write stay off until the user picks again. A remap heir that is writable
+     * here takes the pick over (existing lineage behaviour, [resolvePick]).
+     */
     fun selectedSpeaker(
         chosen: String?,
         writableIds: Set<String>,
@@ -87,12 +100,84 @@ object ChatSpeaker {
         here: List<String>,
         closedForUs: Boolean,
         lineage: Lineage?,
-    ): String? = ChatManage.keptSpeaker(
-        keptMine,
-        resolvePick(chosen, writableIds, lineage) ?: defaultAuthorId,
-        here,
-        closedForUs = closedForUs,
-    )
+    ): String? {
+        if (chosen.isNullOrEmpty()) return ChatManage.keptSpeaker(keptMine, defaultAuthorId, here, closedForUs = closedForUs)
+        val resolved = resolvePick(chosen, writableIds, lineage) ?: return null
+        return ChatManage.keptSpeaker(keptMine, resolved, here, closedForUs = closedForUs)?.takeIf { it == resolved }
+    }
+
+    /** Whether the composer's speaker may act in this chat (R2c H1 M2); [acting] answers it. */
+    sealed interface Acting {
+        /** May act as [memberId]. */
+        data class As(val memberId: String) : Acting
+        /** No pick and no speaker (a closed chat, no members): writes that allow it carry no member, as before. */
+        data object Nobody : Acting
+        /** [memberId] is picked or speaking and may not act here: nothing is written as anyone. */
+        data class Refused(val memberId: String) : Acting
+    }
+
+    /**
+     * R2c H1 M2: the one gate for every write that acts as the composer's speaker besides a message
+     * (which `checkedMessageOp` re-checks on the store thread): pin, checklist tick, handover ack,
+     * private reply, the default poll voter. [chosen] is the explicit pick, [speaker] the resolved
+     * speaker ([selectedSpeaker]), [canSpeak] the same answer Send asks (`DeviceChatGuard.canSpeak`).
+     */
+    fun acting(chosen: String?, speaker: String?, canSpeak: (String) -> Boolean): Acting = when {
+        speaker != null -> if (canSpeak(speaker)) Acting.As(speaker) else Acting.Refused(speaker)
+        !chosen.isNullOrEmpty() -> Acting.Refused(chosen)
+        else -> Acting.Nobody
+    }
+
+    /** The member an [Acting] lets a write carry; null for Nobody and Refused. */
+    fun actingId(acting: Acting): String? = (acting as? Acting.As)?.memberId
+
+    /** The composer's line for a refused speaker; null when it may act. */
+    fun refusedLine(acting: Acting, nameOf: (String) -> String): String? =
+        (acting as? Acting.Refused)?.let { "${nameOf(it.memberId)} can't speak in this chat now. Choose who is speaking." }
+
+    /**
+     * The pane composer's speaker (R2c H1). Resolved against every member this account may write as
+     * ([candidateIds]), never against the exclusion-filtered list that refills in the background, so
+     * an explicit pick is never swapped for [defaultAuthorId] while that list loads, nor when it
+     * leaves [candidateIds] ([selectedSpeaker]). Whether the pick may speak in this chat is the
+     * guard's answer (`canSpeak`): when it may not, Send stays disabled.
+     */
+    fun composerSpeaker(
+        chosen: String?,
+        candidateIds: Set<String>,
+        keptMine: List<String>?,
+        defaultAuthorId: String?,
+        here: List<String>,
+        closedForUs: Boolean,
+        lineage: Lineage?,
+    ): String? = selectedSpeaker(chosen, candidateIds, keptMine, defaultAuthorId, here, closedForUs, lineage)
+
+    /**
+     * The picker/chips/multi-react speaker list for [channelId]; [complete] once every batch resolved.
+     * [exclusions] is the account's exclusion prefs it was resolved under.
+     */
+    data class ShownSpeakers(val channelId: String, val members: List<Member>, val complete: Boolean,
+        val exclusions: Map<String, List<String>?> = emptyMap())
+
+    /**
+     * R2c H1: while a rebuilt guard re-resolves the list, keep the last complete one for the same chat.
+     * L1: when [exclusions] changed since, the kept list loses [namedHere] (who this chat now names in
+     * its exclusions, [ChatExclusions.namedHere]) at once; the complete list replaces it when done.
+     */
+    fun shownSpeakers(
+        previous: ShownSpeakers?,
+        channelId: String,
+        members: List<Member>,
+        complete: Boolean,
+        exclusions: Map<String, List<String>?> = emptyMap(),
+        namedHere: Set<String> = emptySet(),
+    ): ShownSpeakers {
+        if (complete || previous == null || !previous.complete || previous.channelId != channelId) {
+            return ShownSpeakers(channelId, members, complete, exclusions)
+        }
+        if (previous.exclusions == exclusions) return previous
+        return previous.copy(members = previous.members.filter { it.id !in namedHere }, exclusions = exclusions)
+    }
 
     private val MODES = setOf("off", "front", "latch", "member", "members")
 

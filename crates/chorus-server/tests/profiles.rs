@@ -2,7 +2,7 @@
 //! field only through its own audience too. Audiences of the wrong shape fail closed (the schema
 //! already refuses JSON that doesn't parse).
 
-use chorus_server::{db, posts, profiles};
+use chorus_server::{db, identity_release, posts, profiles};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
@@ -321,6 +321,12 @@ fn relationship_audience_and_target_must_both_allow_each_reader() {
         )
         .unwrap();
     }
+    // Another account sees relations only once they are released to it (D-197, R2f2b).
+    identity_release::stage_relations(&conn, ALICE, 0).unwrap();
+    assert!(
+        profiles::profile(&conn, BOB, ALICE, "kai").unwrap().unwrap()["relationships"].as_array().unwrap().is_empty()
+    );
+    identity_release::tick(&conn, i64::MAX / 2).unwrap();
     let bob = profiles::profile(&conn, BOB, ALICE, "kai").unwrap().unwrap();
     assert_eq!(bob["relationships"].as_array().unwrap().len(), 1);
     assert_eq!(bob["relationships"][0]["target"]["name"], "Amarynthe");

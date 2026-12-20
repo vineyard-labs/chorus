@@ -227,9 +227,35 @@ class Model(
     val checklistChecks: List<ChecklistCheck> = emptyList(),
     /** The server's custom emoji (D-054), retired ones too: an old message still names them. */
     val customEmoji: List<CustomEmoji> = emptyList(),
-    private val viewerAccountId: String? = null,
+    internal val viewerAccountId: String? = null,
+    /** Only saved exclusions and an open editor need a detached identity snapshot. */
+    identityProjection: JSONObject? = null,
 ) {
     val emojiById: Map<String, CustomEmoji> by lazy { customEmoji.associateBy { it.id } }
+    /** Per-model identity answers shared by chat guards; a fresh Model invalidates it. */
+    internal val identityCache = java.util.concurrent.ConcurrentHashMap<String, DeviceIdentity>()
+    internal val identityDeadline = kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
+    internal var identityEpoch = DeviceChatRefresh.epoch()
+
+    /** Only threads need this index. Keep the same live-parent precedence for every chat reader. */
+    internal val threadParents by lazy {
+        val ids = channels.mapNotNullTo(HashSet()) { it.parentMessageId }
+        buildMap {
+            if (ids.isNotEmpty()) {
+                for (m in searchMessages) if (m.id in ids) put(m.id, m.channelId)
+                for (window in chatMessages.values) for (m in window) if (m.id in ids) put(m.id, m.channelId)
+            }
+        }
+    }
+
+    @Volatile internal var identityProjection: JSONObject? = identityProjection
+        private set
+
+    internal fun forExclusionEditor(p: JSONObject, account: String): Model {
+        require(viewerAccountId == account)
+        if (identityProjection == null) identityProjection = identitySnapshot(p, account)
+        return this
+    }
 
     /** The handle a member of ours is shown with (D-126). */
     fun handle(id: String): String? = memberHandles[id]?.shown
@@ -340,10 +366,20 @@ class Model(
         }
 
         fun messageCards(p: JSONObject, ids: Set<String>): Map<String, ChatMessage> {
-            val attachments = rows(p, "attachment").associate { it.first to it.second }
-            return rows(p, "message").filter { (id,f) -> id in ids && !f.present("deleted_at") }
-                .associate { (id,f) -> id to chatMessage(id,f,attachments,
-                    (p.optJSONObject("rows")?.optJSONObject("message")?.optJSONObject(id)?.optInt("edits") ?: 0) > 0) }
+            val tables = p.optJSONObject("rows") ?: return emptyMap()
+            val messages = tables.optJSONObject("message") ?: return emptyMap()
+            val files = tables.optJSONObject("attachment")
+            return buildMap {
+                for (id in ids) {
+                    val row = messages.optJSONObject(id)?.takeIf { it.optBoolean("exists") } ?: continue
+                    val f = row.optJSONObject("fields")?.takeUnless { it.present("deleted_at") } ?: continue
+                    val attachments = strings(f.optJSONArray("attachments")).mapNotNull { key ->
+                        files?.optJSONObject(key)?.takeIf { it.optBoolean("exists") }
+                            ?.optJSONObject("fields")?.let { key to it }
+                    }.toMap()
+                    put(id, chatMessage(id, f, attachments, row.optInt("edits") > 0))
+                }
+            }
         }
 
         /** Page backward through locally replicated messages without enlarging the chat model. */
@@ -561,10 +597,13 @@ class Model(
                 .sortedWith(compareBy<SavedStage> { it.name.lowercase() }.thenBy { it.id })
             val highlights = ProfileHighlights.fromProjection(p.optJSONObject("sets"))
             val systemZone = rows(p, "system").firstOrNull { it.first == accountId }?.second?.str("timezone")
+            val accountPrefs = AccountPrefs.fromProjection(p, accountId)
+            val identityProjection = if (accountPrefs.chatExclusions.values.any { !it.isNullOrEmpty() })
+                identitySnapshot(p, accountId) else null
             return Model(members, groups, membership, current, since.takeIf { namedFronts == null }, switches, spaces, channels, chatMessages,
                 followCeilings, posts, postReactions, memberLists, savedFeeds, highlights, frontSpans, systemZone,
                 messageCounts, LocalProfileFields.fromProjection(p), LocalRelationships.types(p),
-                LocalRelationships.links(p), AccountPrefs.fromProjection(p, accountId), searchMessages, savedStages,
+                LocalRelationships.links(p), accountPrefs, searchMessages, savedStages,
                 ChatSpeaker.preferences(p, accountId, channels), lastAuthorsByChannel,
                 ReadTracking.marks(p, accountId), frontIntervals, fold != null, namedFronts, Polls.fromProjection(p), typingNames,
                 messageReactions = ChatReactions.fromProjection(p.optJSONObject("sets")), pinnedMessages = pinnedMessages,
@@ -596,7 +635,8 @@ class Model(
                 handoverAcks = rows(p, "handover_ack").map { (_, f) -> HandoverAck(f.optString("message_id"), f.optString("member_id"), f.optLong("acked_at")) },
                 checklistChecks = rows(p, "checklist_item_state").map { (_, f) ->
                     ChecklistCheck(f.optString("message_id"), f.optString("item_id"), f.optBoolean("done"), f.optString("member_id")) },
-                customEmoji = CustomEmojis.parse(p), viewerAccountId = accountId)
+                customEmoji = CustomEmojis.parse(p), viewerAccountId = accountId,
+                identityProjection = identityProjection)
         }
     }
 }

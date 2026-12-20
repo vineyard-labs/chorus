@@ -313,7 +313,7 @@ urgency; terminology substitutions apply everywhere).
 
 ---
 
-## 7. Wasm budget baseline (D-524: 560 KB gz)
+## 7. Wasm budget baseline (D-524: 560 KB gz; raised to 640 KB by D-542)
 
 Measured from existing deploy-5 build artifacts on disk (no build run):
 

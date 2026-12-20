@@ -3,6 +3,7 @@ package garden.vayne.chorus.ui
 import garden.vayne.chorus.data.ChatManage
 import garden.vayne.chorus.data.ChatOrganize
 import garden.vayne.chorus.data.ChatPresentation
+import garden.vayne.chorus.data.deviceChatGuard
 import garden.vayne.chorus.data.ForeignAuthor
 import garden.vayne.chorus.data.Model
 import garden.vayne.chorus.data.ReadMark
@@ -27,12 +28,14 @@ internal fun chatListRows(model: Model, viewingAs: String?, accountId: String, d
     receipts: Map<String, List<ReadMark>> = emptyMap()): List<ChatListRow> {
     val ownIds = model.knownMemberIds
     val prefs = model.accountPrefs
+    val exclusions = deviceChatGuard(model, accountId, viewingAs)
     return model.channels.mapNotNull { candidate ->
         if (candidate.kind == "thread") return@mapNotNull null // threads live under their parent
         val home = model.spaces.find { it.id == candidate.spaceId } ?: return@mapNotNull null
         // a member's private chats only while one of them is here (D-097, D-098)
         if (!ChatOrganize.privateVisible(candidate, home, model.current, viewingAs, prefs.hidePrivate, ownIds,
                 inside = { garden.vayne.chorus.data.Subsystems.including(model, it) }, lineage = model.lineage)) return@mapNotNull null
+        if (!exclusions.visible(candidate)) return@mapNotNull null
         val clearedAt = prefs.hiddenChats[candidate.id]
         val visible = model.chatMessages[candidate.id].orEmpty().filter {
             memberVisible(it, home.kind, model.current, viewingAs, model.lineage, ownIds) && accountVisible(it, home.kind, accountId) &&

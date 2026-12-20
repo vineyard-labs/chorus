@@ -30,6 +30,7 @@ internal fun ChatSpacePanel(chorus: Chorus, model: Model, space: ChatSpace, chan
     connections: List<SpaceAccount>, foreign: Map<String, ForeignAuthor>, speakerId: String?,
     onEditGroup: (() -> Unit)?, onChanged: () -> Unit, onOpenChannel: (String) -> Unit, onLeft: () -> Unit) {
     val p = LocalChorusPalette.current
+    val chatRefresh = rememberDeviceChatRevision(model)
     val actions = rememberCoroutineScope()
     val me = chorus.device?.accountId.orEmpty()
     val role = ChatManage.roleIn(model.spaceRoles, space.id, directory, me)
@@ -112,7 +113,7 @@ internal fun ChatSpacePanel(chorus: Chorus, model: Model, space: ChatSpace, chan
                 val mineLive = model.lineage?.currentIds(sides.mine) ?: sides.mine
                 Text("Private · " + (mineLive.ifEmpty { sides.theirs }).joinToString(" & ", transform = ::nameOf), color = p.ink2, fontSize = 13.sp)
             }
-            val shown = remember(model) { ChatOrganize.shown(model) }
+            val shown = remember(model, chatRefresh) { ChatOrganize.shown(model) }
             val privates = model.channels.filter { it.spaceId == space.id && it.kind == "member_dm" && shown(it.id) }
             if (privates.isNotEmpty()) Text("Private chats", color = p.accent, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
             for (c in privates) {

@@ -499,6 +499,34 @@ fn draws() -> Draws {
     Draws { delay: rand::random(), extra: rand::random(), late: rand::random(), jitter: rand::random() }
 }
 
+/// Fresh server draws for an identity release (the journal persists them, §10.2).
+pub(crate) fn fresh_draws() -> Draws {
+    draws()
+}
+
+/// Each active follower's reveal path to `account`'s Body for identity releases (§10.2): the
+/// follow's effective ceiling decides whether it permits a reveal at all (it shares the current
+/// front or sends switch notifications) and with which delays. Identity facts never use `now`.
+pub(crate) fn reveal_paths(
+    conn: &Connection,
+    account: &str,
+) -> anyhow::Result<Vec<(String, chorus_core::identity::release::PathInput)>> {
+    let mut out = Vec::new();
+    for f in active_follows(conn, account)? {
+        let (ceiling, _) = ceiling_for(conn, account, &f)?;
+        let path = chorus_core::identity::release::PathInput {
+            id: f.id.clone(),
+            front: String::new(),
+            permitted: ceiling.share_current_front || ceiling.switch_notifications,
+            delay: ceiling.delay,
+            extra_delay: ceiling.extra_delay,
+            allow_now: false,
+        };
+        out.push((f.follower, path));
+    }
+    Ok(out)
+}
+
 fn cause_of(op_id: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(op_id))
@@ -688,17 +716,15 @@ fn is_legacy(trigger: &Trigger) -> bool {
     matches!(trigger, Trigger::Front(_, before) if before.current.is_none())
 }
 
-/// Did the account edit its sharing after `at`? [`changes_policy`] decides; the kinds here only
-/// keep the read small, so a new kind there belongs here too.
+/// Did the account edit its sharing after `at`?
 fn edited_since(conn: &Connection, account: &str, at: i64) -> anyhow::Result<bool> {
     let mut st = conn.prepare_cached(
-        "SELECT id FROM op WHERE scope = 'account:' || ?1 AND status = 'applied'
-           AND kind IN ('bucket.set', 'bucket.delete', 'bucket.assign', 'bucket.unassign', 'follow.set_ceiling',
-                        'pref.set', 'member.set', 'account.set')
+        "SELECT kind,payload FROM op WHERE scope = 'account:' || ?1 AND status = 'applied'
            AND coalesce(occurred_at, device_at) > ?2",
     )?;
-    for id in st.query_map(params![account, at], |r| r.get::<_, String>(0))? {
-        if crate::oplog::by_id(conn, &id?)?.is_some_and(|o| changes_policy(&o)) {
+    let mut rows = st.query(params![account, at])?;
+    while let Some(row) = rows.next()? {
+        if policy_edit(&row.get::<_, String>(0)?, &serde_json::from_str(&row.get::<_, String>(1)?)?) {
             return Ok(true);
         }
     }
@@ -840,17 +866,21 @@ pub fn on_late_parent(conn: &Connection, account: &str, subject: &str, now: i64)
 /// D-115)? A bucket's ceiling or followers, a bucket's deletion, a follow's override, the account
 /// default, or a member's announce policy. A bucket's name or icon doesn't.
 pub fn changes_policy(o: &chorus_core::op::Op) -> bool {
-    let has = |key: &str| o.payload.get(key).is_some();
-    match o.kind.as_str() {
+    policy_edit(&o.kind, &o.payload)
+}
+
+pub(crate) fn policy_edit(kind: &str, payload: &Value) -> bool {
+    let has = |key: &str| payload.get(key).is_some();
+    match kind {
         "bucket.set" => has("ceiling"),
         "bucket.delete" | "bucket.assign" | "bucket.unassign" | "follow.set_ceiling" => true,
         "pref.set" => {
-            o.payload.get("key").and_then(Value::as_str) == Some("follow_ceiling")
-                && o.payload.get("device").and_then(Value::as_str).unwrap_or("").is_empty()
+            payload.get("key").and_then(Value::as_str) == Some("follow_ceiling")
+                && payload.get("device").and_then(Value::as_str).unwrap_or("").is_empty()
         }
         "member.set" => has("notify_policy"),
         // the account default's older home (still read when there's no pref)
-        "account.set" => o.payload.get("settings").and_then(|s| s.get("follow_ceiling")).is_some(),
+        "account.set" => payload.get("settings").and_then(|s| s.get("follow_ceiling")).is_some(),
         _ => false,
     }
 }

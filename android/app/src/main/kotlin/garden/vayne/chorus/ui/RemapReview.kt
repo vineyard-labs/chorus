@@ -13,7 +13,8 @@ internal fun chatGains(rows: List<JSONObject>) = rows.groupBy { it.getString("he
 
 private fun LazyListScope.heading(text: String) = item { SectionLabel(text) }
 
-internal fun LazyListScope.remapReview(model: Model, d: RemapDraft, p: RemapPreview, update: (RemapDraft) -> Unit) {
+internal fun LazyListScope.remapReview(model: Model, d: RemapDraft, p: RemapPreview, shown: (String?) -> Boolean,
+    update: (RemapDraft) -> Unit) {
     val r = p.result
     fun name(id: String) = d.name(model, id)
     fun names(ids: List<String>) = d.names(model, ids)
@@ -35,7 +36,7 @@ internal fun LazyListScope.remapReview(model: Model, d: RemapDraft, p: RemapPrev
         }
         return
     }
-    val shown by lazy { ChatOrganize.shown(model) }
+    // [shown] is keyed on the device-chat revision by the caller so expiry/resume refresh it.
     val channels by lazy { model.channels.associateBy { it.id } }
     fun chat(id: String): String {
         val c = channels[id] ?: return id

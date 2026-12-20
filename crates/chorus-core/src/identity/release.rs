@@ -133,6 +133,11 @@ pub struct Observable {
     pub directory_visible: BTreeSet<String>,
     #[serde(default)]
     pub count_partition: Value,
+    /// The viewer's released relation listing and directory `others` (R2f2b), already filtered
+    /// to rows whose audience and every end reach this viewer. Null when the source has none, so
+    /// revisions without relations serialize (and validate) exactly as before.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub relations: Value,
 }
 
 /// Old, staged and current full observable revisions, mirroring [`Eligibility`]'s three states.
@@ -443,6 +448,18 @@ pub struct PlanOutput {
     pub withheld: Vec<Withheld>,
 }
 
+impl PlanOutput {
+    /// §10.2: when one edit both restricts a waiting reveal and introduces
+    /// a new fact, the atomic revision waits for the stricter schedule.
+    pub fn revision_due(&self) -> Option<i64> {
+        let due = self.releases.last()?.due_at;
+        Some(self.pending.iter().fold(due, |due, action| match action {
+            PendingAction::Keep { due_at, .. } => due.max(*due_at),
+            PendingAction::Drop { .. } => due,
+        }))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct StoredKey {
     id: String,
@@ -622,6 +639,32 @@ fn narrow_layers(planned: &LayeredView, allowed: &[LayerPlannedAllowed]) -> Laye
 
 /// Schedule and re-judge external identity releases (§10.2, D-197, D-531).
 pub fn plan(input: &PlanInput) -> PlanOutput {
+    plan_inner(input, |_| {})
+}
+
+/// Journal the exact path draws used by the planner. Retain disappeared paths as
+/// lower bounds when a viewer changes grants while a fact is waiting.
+pub fn plan_with_schedules(input: &PlanInput) -> (PlanOutput, Vec<StoredSchedule>) {
+    let key = |s: &StoredSchedule| StoredKey {
+        id: s.id.clone(),
+        space: s.space.clone(),
+        reader: s.reader.clone(),
+        path: s.path.clone(),
+    };
+    let mut saved: BTreeMap<_, _> = input.stored.iter().map(|s| (key(s), s.clone())).collect();
+    let output = plan_inner(input, |mut s| {
+        let k = key(&s);
+        if let Some(old) = saved.get(&k) {
+            s.floor = s.floor.max(old.floor);
+            s.due_at = s.due_at.max(old.due_at).max(s.floor);
+            s.constraints = old.constraints.clone();
+        }
+        saved.insert(k, s);
+    });
+    (output, saved.into_values().collect())
+}
+
+fn plan_inner(input: &PlanInput, mut save: impl FnMut(StoredSchedule)) -> PlanOutput {
     let stored: BTreeMap<StoredKey, &StoredSchedule> = input
         .stored
         .iter()
@@ -635,6 +678,18 @@ pub fn plan(input: &PlanInput) -> PlanOutput {
     let mut facts: Vec<&Fact> = input.facts.iter().collect();
     facts.sort_by(|a, b| a.id.cmp(&b.id));
     for fact in facts {
+        let mut record = |space: Option<&str>, reader: Option<&str>, path: Option<&str>, due_at, floor, draws| {
+            save(StoredSchedule {
+                id: fact.id.clone(),
+                space: space.map(str::to_owned),
+                reader: reader.map(str::to_owned),
+                path: path.map(str::to_owned),
+                due_at,
+                floor,
+                draws,
+                constraints: Constraints::default(),
+            });
+        };
         let elig = &fact.eligibility;
         let ids_changed = elig.current != elig.old || elig.current != elig.pending;
         let follower_changed = fact.follower.changed();
@@ -685,6 +740,7 @@ pub fn plan(input: &PlanInput) -> PlanOutput {
                 path_floor = path_floor.max(s.floor);
             }
             floor_base = floor_base.max(path_floor);
+            record(None, None, Some(&path.id), effective_due, path_floor, draws);
             dues.push(PathDue {
                 path: path.id.clone(),
                 kind: "follow".into(),
@@ -739,6 +795,7 @@ pub fn plan(input: &PlanInput) -> PlanOutput {
                         // The space itself has an acceptance floor. A reader's follow still
                         // observes the switch schedule, including the late-arrival spread.
                         let rdue = follow_due(input, fact, accepted_floor, path, rdraws);
+                        record(Some(&space.id), Some(&reader.id), Some(&path.id), rdue.due, rdue.due, rdraws);
                         space_due = space_due.max(rdue.due);
                         space_floor = space_floor.max(rdue.due);
                         if let Some(s) = stored_schedule(
@@ -763,6 +820,7 @@ pub fn plan(input: &PlanInput) -> PlanOutput {
                     }
                 }
                 floor_base = floor_base.max(space_floor);
+                record(Some(&space.id), None, None, space_due, space_floor, own_draws);
                 dues.push(PathDue {
                     path: space.id.clone(),
                     kind: "space".into(),
@@ -821,6 +879,7 @@ pub fn plan(input: &PlanInput) -> PlanOutput {
             .filter(|(id, _)| admitted_spaces.contains(*id))
             .map(|(id, rev)| (id.clone(), rev.current.clone()))
             .collect();
+        record(None, None, None, due_out, floor_out, base_draws);
         releases.push(ReleaseAction {
             id: fact.id.clone(),
             cause: fact.cause,
@@ -873,6 +932,16 @@ pub fn plan(input: &PlanInput) -> PlanOutput {
         let removes_released = empty && !before_empty;
         // Keep the original due/floor/constraints/draws; an edit only moves the due later.
         let due_at = orig_due.max(p.schedule_floor.unwrap_or(orig_due)).max(orig_floor);
+        save(StoredSchedule {
+            id: p.id.clone(),
+            space: None,
+            reader: None,
+            path: None,
+            due_at,
+            floor: orig_floor,
+            draws: orig_draws,
+            constraints: orig_constraints.clone(),
+        });
         pending_out.push(PendingAction::Keep {
             id: p.id.clone(),
             front: p.front.clone(),

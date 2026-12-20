@@ -5,6 +5,37 @@ area; add new findings to the right section (one or two lines, date + agent if u
 conclusion here and the investigation in the commit. The pre-2026-11-05 notes, with the full
 perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 
+## Identity release journal (R2f2a, 2026-12-18)
+
+- R2f2b should call `identity_release::stage` with the complete eligible `PlanInput` for
+  each source and audience in the transaction that read access. Keep cause and path ids
+  stable. Staging recovers prior schedules privately. Use `released_view` for reads.
+  Missing journal means empty. Seed a new conservative plan on first entitlement or restore.
+- The five-second job advances staged time boundaries across ordinary switches and
+  card renames. Access, relation and policy edits park a due revision with its schedules
+  intact. On the next worker tick R2f2b must drain `needs_restage` for viewers and spaces,
+  re-read access and call `stage` in the same transaction. Successful staging clears
+  the flag. Enqueue the next boundary after release. A switch that changes condition
+  output needs its own fact from the producer, as specified in IDENTITY §10.2.
+  Only the notices returned after commit may invalidate other caches.
+- A withheld fact keeps the complete revision staged. Facts can affect the same
+  front, selector, directory or count partition. The planner gives us complete
+  observables without a per-fact inverse. Dropping one action could still reveal
+  its change through another or remove the previous interpretation. R2f2b must
+  supply a complete eligible replacement when access changes. Preserve the prior
+  aggregate schedules until commit even when the replacement names new causes.
+- Check proofs against the stored JSON before applying schema defaults. A new planner
+  may change the due. Wait for the later of the stored and recomputed dues. A withheld
+  replacement carries its predecessor's due in the proof-covered `withheld_floor`.
+  Quarantine and access parking disable the timer while retaining the due as a floor.
+  To repair a quarantined audience, rebuild its complete plan from trusted source data
+  and current access and call `identity_release::stage` in the same write transaction.
+  It logs replacement, keeps authenticated schedules and the readable due, and clears
+  an invalid old view. Do not clear quarantine or edit the due by hand.
+- Core's `plan_with_schedules` captures per-reader draws inside the planner. A space's
+  combined due alone cannot reproduce them. Use `revision_due` for mixed edits so a
+  new fact cannot outrun a stricter pending reveal.
+
 ## Identity resolver bridge (R2r, 2026-12-18)
 
 - `identityResolve(cfg, moment)` in wasm/UniFFI is one shared `chorus_core::api::identity_resolve`.
@@ -31,7 +62,7 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   never release defaults).
 - Wasm size checkpoint (fresh builds at base 70128695 and after R2r): shipped
   `web/dist/assets/chorus_wasm_bg-*.wasm` grew from 1,804,144 B raw / 557,862 B gz9 (544.8 KB) to
-  1,842,808 B raw / 570,044 B gz9 (556.68 KB). D-524 sets a 560 KB (573,440 B) ceiling.
+  1,842,808 B raw / 570,044 B gz9 (556.68 KB). D-524 set a 560 KB (573,440 B) ceiling; D-542 raised it to 640 KB (655,360 B) on 2026-12-18.
   R2p and I2a2a have 3,396 B of compressed headroom between them.
 
 ## Identity conditions (R2b, 2026-12-15)
@@ -156,7 +187,7 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   took 180 ms on the 150 ms 50k-search first screen (2026-11-07). A new timing assert should read it.
 - Budgets checked by `verify.py`: the web JS that opens the app ≤ 300 KB gz (D-116; since D-156 the
   entry script and its static imports, not every chunk; over budget, move a screen into
-  `web/src/lib/lazy-screens.ts`), wasm ≤ 560 KB gz (D-108, raised by D-524). Notes or handoffs quoting 200 KB JS / 300 KB wasm predate those decisions.
+  `web/src/lib/lazy-screens.ts`), wasm ≤ 640 KB gz (D-108, raised by D-524 and D-542). Notes or handoffs quoting 200 KB JS / 300 KB wasm predate those decisions.
   Moving code behind `import()` used to make the opening script *bigger*: rolldown (Vite 8) put every
   module that both the opening script and a lazy file import into a shared chunk of its own, and each
   chunk costs gzip overhead (the remap screen alone: +3.1 KB for nothing new in the opening). Since
@@ -401,7 +432,7 @@ resource costs and versioned enrollment remain open.
   `ord`): each std sort instantiation costs ~4 KB of wasm. Its ordered maps and sets are
   `chorus_core::map`'s, never the std ones: see "Compact maps" below. Avoid serde
   internally tagged enums and `flatten` (use `tagged!`); with `#[serde(remote = "Self")]` call
-  `<T as Deserialize>::deserialize`, not `T::deserialize`. `wasm-opt`, `opt-level = "s"` and fat
+  `<T as Deserialize>::deserialize`, not `T::deserialize`. `wasm-opt -Oz`, `opt-level = "s"` and fat
   LTO don't help gzip size. The core `editor` feature is enabled by `chorus-ffi` only.
 - **The identity resolver costs the web core ~60 KB gz** (I3p, 2026-12-12). At 79ed89a1 the wasm
   was 472.5 KB gz; the lineage readers add 7.6 KB, and anything that takes an `identity::Config`
@@ -410,15 +441,14 @@ resource costs and versioned enrollment remain open.
   (D-524) and the preview ships in the one core. The real headroom was
   ~3 KB (557.4 KB at bef03b18). I3b added the remaps reader and `create_batch` (+5 KB) and moved the
   identity code's std sorts and `collect()`ed maps and sets onto `chorus_core::sort` (-5 KB): 557.3 KB.
-  I3u's upgrade recovery added 0.4 KB: 557.7 KB, 2.3 KB left. The gate builds the wasm but not its bindings: run `scripts/build-web-core.ps1` first,
-  or its web tests and bundle line are about the old core. D1a's device `Config` builder shares this code, but measure every addition. To see
+  I3u's upgrade recovery added 0.4 KB: 557.7 KB, 2.3 KB left. D1a's device `Config` builder shares this code, but measure every addition. To see
   what is large, build with `CARGO_PROFILE_WASM_STRIP=none` and sum the code section by function name;
   D1a on 365cc710 measured 568.7 KB gz before sharing the device loader and reading the
   projected remap columns directly. Using sorted slices for the lineage join and reciprocal
   units, and shared sorts for handles, acknowledgments and canonical keys brought the combined
   build to 558.6 KB gz. Keep the JSON projection and the in-memory projection on the same
   `lineage::projected` reader and the preview and `identityShown` on `device_config`. Measure with
-  `cargo build -p chorus-wasm --target wasm32-unknown-unknown --profile wasm`, `wasm-bindgen`, then
+  `node web/build-core.mjs`, then
   gzip -9 of `chorus_wasm_bg.wasm` (the gate's bundle line reads the same bytes after `npm run build`).
 - **Compact maps** (2026-12-12, for D-524's budget). In core write
   `use crate::map::{Map as BTreeMap, Set as BTreeSet};` (inline: `crate::map::Map`), never
@@ -4398,15 +4428,15 @@ on offsite code.
 
 ## D7 H1 re-review: the web tests need a fresh `web/src/lib/core/pkg` (2026-11-27)
 
-`scripts/verify.py` builds `chorus-wasm` into the cargo target and then runs `npm test`, but it never
-runs `scripts/build-web-core.ps1`, which is what copies the built `.wasm` plus the `wasm-bindgen`
-shims into `web/src/lib/core/pkg/`. That directory is gitignored, so a worktree that never built it
-inherits a stale copy (or none), and the conformance tests that load the real bridge
-(`web/src/lib/core/validate.test.ts` and friends) then run against an old core: ten new
-`fixtures/validate/` cases failed as "expected to throw" while the Rust side passed, which reads
-like a validation bug and is not. Run `pwsh -NoProfile -File scripts/build-web-core.ps1` once in the
-worktree after any `chorus-core` / `chorus-wasm` change (`wasm-bindgen` CLI 0.2.129 processes the
-0.2.128 crate in this workspace without complaint).
+Since D-541, `scripts/verify.py` rebuilds the bindings before web checks. For standalone npm
+tests run `npm ci` in `web/` and `node web/build-core.mjs` from the root first. Stale bindings once
+made ten validation fixtures fail with “expected to throw” even though Rust passed.
+
+**Binaryen trap (D-541).** Keep the explicit feature flags in the shared build. The stripped
+baseline lacks `target_features`, so Binaryen rejects `memory.copy` without them. Never use
+`--all-features` (compact imports failed in Node 26.12.1). Retaining names changes imports and
+exports, so keep the matching JS glue. Measure gzip-9 on the shipped file. Smaller raw wasm
+can compress worse (`-Oz` alone added 91,013 bytes gzipped on 0fdbf7d5).
 
 ## Sealing cost (E1f, 2026-11-16)
 
@@ -5234,3 +5264,74 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   maxima over interval starts and ends avoid collecting and sorting the entire history
   on each switch. The legacy interval query uses disjoint open and later-ending ranges
   so the end of an interval remains exclusive.
+
+## The one external relation reader (R2f2b, 2026-12-19, Claude Opus 5.5)
+
+- Another account reads relations and directory `others` only through
+  `identity_release::visible_relations` / `released_others`, from the `relations` part of its
+  released revision (`release::Observable::relations`; null in every revision that never had a
+  relations part, so older revisions and validators are unchanged; a part trimmed to nothing
+  stays present, so the viewer does not fall back to the baseline). The owner reads its own live rows through
+  `identity_release::own_relations` (its profile and the Journal profile), and nothing else may.
+- Staging: `identity_release::on_op` after live ingest of relationship, reltype, member, group,
+  bucket, follow and remap ops, for every viewer with a permitted reveal path
+  (`notifier::reveal_paths`: an active follow whose ceiling shares the current front or sends
+  switch notifications). The worker's `identity_release::tick` restages parked rows, releases
+  what is due, then restages each released source so its next time bound is scheduled.
+- Deploy baseline (round 2, orchestrator finding): what external viewers saw under the
+  pre-R2f2b profile rule is not a new fact (§15.25 withholds only new facts). At startup
+  `identity_release::activate` (called from `open_and_migrate`'s startup step) seeds, once per
+  database and atomically with `server_meta.identity_relations_baseline_at`, one baseline row per
+  account in `identity_release_viewer` under the reserved audience `*baseline` (a validated
+  `Released`, so backup verify, purge and the data-location registry already cover it). Each row
+  carries `gates`: the row's, its member's and its same-account end's audiences at activation
+  plus every different audience any of them has had since, and a viewer must be in all of them.
+  A viewer with no released relations part reads the baseline through its gates and the read-time
+  restrictions; the first release to a viewer replaces it for that viewer. Every staging pass
+  first refreshes the baseline: a deleted row, deleted type, gone member or member end, or an
+  edited note/target/type name drops the row (the old text is withdrawn at once; the new one is a
+  new fact), and a changed audience is appended to the gates, so a narrowing removes at once and
+  widening back never returns the row without a release. A viewer with no reveal path (a
+  non-follower) keeps the baseline minus restrictions forever and is never shown a new fact.
+  A restart or a restore of an activated database seeds nothing; a restore of an older database
+  is seeded from what it holds. Accounts activated with no relation rows have no baseline row:
+  every relation they add later is new. Accounts without relation rows see no change and pay one
+  `EXISTS` probe per relevant op.
+- An end that is another account's member (a `member` target there, or an `account` target's
+  self member) is judged by that account, so its audience is no gate here: the baseline row
+  records the end's audience at activation (`end`), is never seeded when the end is closed, and
+  is dropped for good when that member closes (archive, delete) or its audience changes in any
+  way, widening included (fail closed). A `member.*` op also restages every other account with a
+  relation ending at that member or its account (`relations_ending_at`), so the drop happens in
+  the op's transaction and followers get the end's return as a new fact at a reveal. A
+  same-account member end that is archived counts the same: the row leaves the baseline (round 3,
+  review finding 2; `a_baseline_relation_to_another_accounts_hidden_end_waits_to_return`).
+- D-543 also covers changes in bucket and follow membership, including mutual follows. The
+  baseline records drops by source, relation and viewer in `identity_baseline_hidden`. Both the
+  source's historical gates and foreign ends are judged in the changed account. A first grant
+  checks the old restriction before projection. Losing access blocks that viewer until a release,
+  even if no read occurred during the gap. Account purge removes drops for that viewer or
+  source without changing the validated baseline of an unrelated source.
+  Keep the bucket.set pre-check even on name edits. A set can upsert a missing bucket with
+  existing assignments, and after projection a rename and an upsert look alike. A set does not
+  clear a deletion tombstone today. The reopen test explicitly simulates that projection.
+- Restrictions remove at once, including from the released revision itself (`trim_released`):
+  otherwise a row hidden by a privatization would come back, unreleased, the moment it was made
+  public again (the property test found this). A row that only ran out of time stays until the
+  release its time bound scheduled: a clock passing never changes an external read.
+- Only v2 (`ends`) rows carry `since_at`/`until_at`; a v1 row with them is refused as a form
+  conflict, and a sparse edit of a v2 row must say `"form": "v2"`. The profile listing still
+  shows v1 (`from_member_id`) rows only, as it did before R2f2b (7bb95faf listed only
+  `from_member_id` rows); v2 rows reach other accounts through `others`.
+- `one_shown` may come from the row, its type or its template: the config is loaded (for core's
+  `one_shown_external`) only when some live row or its type has one, which keeps loads (and the
+  identity-cache load counters) unchanged for every other account.
+- Test helpers: `common::identity::World::op` always sends v1; use `push` (it stamps
+  `op::patch_version`) for v2 relation writes.
+- Build trap found on the way (owner's machine): `~/.cargo/config.toml` sets
+  `rustc-wrapper = "kache"`, a content-addressed compile cache. Editing a source file while a
+  cargo build of that crate is running can store the *old* code under the *new* text's key; from
+  then on every build of exactly that text links stale code, even after a touch or a clean
+  fingerprint. Symptom: a test whose outcome flips when any unrelated line (a print) changes.
+  Never edit while a build runs; to confirm, rebuild with `$env:RUSTC_WRAPPER=''` after touching
+  the file. The poisoned R2f2b text was never committed.

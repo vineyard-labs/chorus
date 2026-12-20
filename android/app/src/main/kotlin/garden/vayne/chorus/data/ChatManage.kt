@@ -21,6 +21,9 @@ object ChatManage {
     class SendTurn(val sendModel: Model, projection: () -> JSONObject?) {
         private val p by lazy(projection)
 
+        // A remote-only hit has no locally verifiable audience. Leave it read-only.
+        internal fun localMessage(id: String) = p?.let { Model.messageCards(it, setOf(id))[id] }
+
         /**
          * A thread's parent channel as the store has it this turn, from its indexes or else the replica's
          * row for the parent message; null outside threads. Throws when the ancestry is unknown, or when
@@ -33,6 +36,26 @@ object ChatManage {
             check(live != null && (shown == null || shown.id == live.id)) { THREAD_GONE }
             return live
         }
+    }
+
+    /** Derive the target and authors from the final payload on the store thread. */
+    internal fun checkedMessageOp(
+        model: Model, account: String, id: String, payload: JSONObject, scope: String,
+        viewingAs: String? = null, ancestors: Map<String, ChatMessage> = emptyMap(),
+        parent: ChatChannel? = null, quotedIds: List<String> = emptyList(), forward: Boolean = false,
+    ): QueuedOp {
+        val channelId = payload.getString("channel_id")
+        val authors = payload.getJSONArray("authors")
+        val result = canSendNow(model, channelId, account, List(authors.length()) { authors.getString(it) },
+            quotedIds = quotedIds, viewingAs = viewingAs, parentChannelHint = parent, ancestors = ancestors)
+        check(result.ok) { result.reason ?: "This chat is no longer available." }
+        check(model.channels.any { it.id == channelId && scope == "space:${it.spaceId}" })
+        return QueuedOp(if (forward) "message.forward" else "message.send", id, payload, scope)
+    }
+
+    internal fun attachmentOp(id: String, payload: JSONObject, scope: String, kind: String = "attachment.create"): QueuedOp {
+        require(kind == "attachment.create" || kind == "post.attachment")
+        return QueuedOp(kind, id, payload, scope)
     }
 
     const val THREAD_GONE = "This thread is no longer available."
@@ -136,6 +159,8 @@ object ChatManage {
         replyToChannelId: String? = null,
         viewingAs: String? = null,
         parentChannelHint: ChatChannel? = null,
+        ancestors: Map<String, ChatMessage> = emptyMap(),
+        now: Long = System.currentTimeMillis(),
     ): SendCheck {
         val channel = model.channels.firstOrNull { it.id == channelId }
             ?: return SendCheck(false, "This chat is no longer available.")
@@ -146,8 +171,9 @@ object ChatManage {
             return SendCheck(false, closed.composerLine ?: COMPOSER_CLOSED)
         }
         val openable = ChatOrganize.openable(model, viewingAs, accountId)
+        val guard = deviceChatGuard(model, accountId, viewingAs, now, ancestors)
         val openableTarget = if (channel.kind == "thread" && parentChannelHint != null) root.id else channelId
-        if (!openable(openableTarget)) {
+        if (!openable(openableTarget) || !guard.visible(channel)) {
             return SendCheck(false, "This chat is private.")
         }
         if (replyToChannelId != null && (!openable(replyToChannelId) ||
@@ -161,7 +187,7 @@ object ChatManage {
         val writable = ChatCompose.members(model, accountId)
             .filter { sides?.mine.isNullOrEmpty() || it.id in sides!!.mine }
             .mapTo(LinkedHashSet()) { it.id }
-        if (authors.isEmpty() || authors.any { it !in writable }) {
+        if (authors.isEmpty() || authors.any { it !in writable } || authors.any { !guard.maySpeak(channel, it) }) {
             return SendCheck(false, "Choose one of your members to speak.")
         }
         return SendCheck(true, authors = authors)

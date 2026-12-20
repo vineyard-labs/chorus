@@ -55,23 +55,22 @@ object ChatOrganize {
      * Which chats may be looked at right now, by channel id (lists, pickers, search): [privateVisible]
      * bound to the model. A thread is as visible as the channel its parent message is in.
      */
-    fun shown(model: Model, viewingAs: String? = null): (String?) -> Boolean {
+    fun shown(model: Model, viewingAs: String? = null, accountId: String = model.viewerAccountId.orEmpty()): (String?) -> Boolean {
         val own = model.knownMemberIds
         val spaces = model.spaces.associateBy { it.id }
         val channels = model.channels.associateBy { it.id }
-        val messageChannel = model.searchMessages.associate { it.id to it.channelId }
-        val loadedChannel = model.chatMessages.values.asSequence().flatten().associate { it.id to it.channelId }
+        val guard = deviceChatGuard(model, accountId, viewingAs)
         fun ok(id: String?, depth: Int): Boolean {
             val c = channels[id ?: return false] ?: return false
             if (c.invalidMembership) return false
             if (c.kind == "thread" && depth < 4) {
-                val home = c.parentMessageId?.let { loadedChannel[it] ?: messageChannel[it] }
-                return home != null && ok(home, depth + 1)
+                val home = c.parentMessageId?.let { model.threadParents[it] }
+                return home != null && ok(home, depth + 1) && guard.visible(c)
             }
             if (c.kind == "thread") return false
             val space = spaces[c.spaceId] ?: return false
             return privateVisible(c, space, model.current, viewingAs, model.accountPrefs.hidePrivate, own,
-                inside = { Subsystems.including(model, it) }, lineage = model.lineage)
+                inside = { Subsystems.including(model, it) }, lineage = model.lineage) && guard.visible(c)
         }
         return { ok(it, 0) }
     }
@@ -83,24 +82,24 @@ object ChatOrganize {
      * messages are gone.
      */
     fun openable(model: Model, viewingAs: String?, account: String): (String?) -> Boolean {
-        val base = shown(model, viewingAs)
+        val base = shown(model, viewingAs, account)
         val byChannel = model.channels.associateBy { it.id }
-        val parents = model.searchMessages.associate { it.id to it.channelId }
-        val loadedParents = model.chatMessages.values.asSequence().flatten().associate { it.id to it.channelId }
         fun permitted(id: String?, seen: MutableSet<String>): Boolean {
             val c = byChannel[id] ?: return false
             if (c.invalidMembership || seen.size > 256 || !seen.add(c.id)) return false
-            return if (c.kind == "thread") permitted(loadedParents[c.parentMessageId] ?: parents[c.parentMessageId], seen)
+            return if (c.kind == "thread") permitted(model.threadParents[c.parentMessageId], seen)
                 else ChannelPermissions.canView(model.channelPermissionState, c, account)
         }
         return { id -> base(id) && permitted(id, HashSet()) }
     }
 
     /** Revalidate retained message actions against today's channel, audience and clear cutoff. */
-    fun actionMessage(model: Model, id: String?, viewingAs: String?, accountId: String): ChatMessage? {
-        if (id == null) return null
-        val message = model.chatMessages.values.asSequence().flatten().firstOrNull { it.id == id } ?: return null
-        if (!shown(model, viewingAs)(message.channelId)) return null
+    fun actionMessage(model: Model, id: String?, viewingAs: String?, accountId: String,
+        turn: ChatManage.SendTurn? = null): ChatMessage? {
+        if (id == null || (turn != null && turn.sendModel !== model)) return null
+        val message = model.chatMessages.values.asSequence().flatten().firstOrNull { it.id == id }
+            ?: turn?.localMessage(id) ?: return null
+        if (!shown(model, viewingAs, accountId)(message.channelId)) return null
         val channel = model.channels.firstOrNull { it.id == message.channelId } ?: return null
         val space = model.spaces.firstOrNull { it.id == channel.spaceId } ?: return null
         if (!memberVisible(message, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds) || !accountVisible(message, space.kind, accountId)) return null

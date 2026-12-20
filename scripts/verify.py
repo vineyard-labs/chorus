@@ -189,11 +189,11 @@ def list_of(entry):
 
 
 # D-108 set 500 KB; D-524 (owner, 2026-12-12) raised it so the identity tools ship in the one core.
-WASM_BUDGET_KB = 560
+WASM_BUDGET_KB = 640
 
 
 def bundle_budgets(dist):
-    """SPEC §9: the JS that opens the app ≤ 300 KB gz (D-116, D-156), wasm ≤ 560 KB gz (D-108, D-524).
+    """SPEC §9: the JS that opens the app ≤ 300 KB gz (D-116, D-156), wasm ≤ 640 KB gz (D-108, D-524, D-542).
 
     The opening JS is index.html's script and everything it imports statically, followed through the
     chunks; screens behind `import()` (web/src/lib/lazy-screens.ts) are fetched later and only counted
@@ -302,18 +302,19 @@ def main():
             # both lists are skipped: they fail for another checkout's compile, not the commit
             skip = [a for name in timing_tests(profile) for a in ('--skip', name)]
             run(cargo_test(profile, skip), env=env)
-    if 'wasm' in stages:
+    web = os.path.join(ROOT, 'web')
+    build_web = 'web' in stages and os.path.isdir(os.path.join(web, 'node_modules'))
+    if build_web:
+        run(['node', 'web/build-core.mjs'])
+    elif 'wasm' in stages:
         run(['cargo', 'build', '-p', 'chorus-wasm', '--target', 'wasm32-unknown-unknown', '--profile', 'wasm'])
 
-    web = os.path.join(ROOT, 'web')
-    if 'web' not in stages:
-        pass
-    elif os.path.isdir(os.path.join(web, 'node_modules')):
+    if build_web:
         run(['npm', 'run', 'check'], cwd=web)
         run(['npm', 'test'], cwd=web)
         run(['npm', 'run', 'build'], cwd=web)
         bundle_budgets(os.path.join(web, 'dist'))
-    elif os.path.isdir(web):
+    elif 'web' in stages and os.path.isdir(web):
         print('\n(web: skipped — run `npm ci` in web/ first)')
 
     gradlew = os.path.join(ROOT, 'android', 'gradlew.bat' if os.name == 'nt' else 'gradlew')

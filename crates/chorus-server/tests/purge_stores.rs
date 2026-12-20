@@ -98,7 +98,14 @@ impl Kind {
     /// A content table whose rule is for the other op target: it changes nothing here, and the
     /// world seeds its content for that other target alone.
     fn not_reached(self, table: &str) -> bool {
-        let fronts = ["follower_front_view", "follower_front_log", "space_front_view"];
+        let fronts = [
+            "follower_front_view",
+            "follower_front_log",
+            "space_front_view",
+            "identity_release_viewer",
+            "identity_release_space",
+            "identity_companion_stage",
+        ];
         match self {
             Kind::Post => fronts.contains(&table),
             Kind::Member => table == "post_revision",
@@ -419,6 +426,15 @@ fn world() -> World {
         "INSERT INTO post_alert(subscriber_account_id,member_id,owner_account_id,status,created_at) VALUES (?1,?2,?3,'active',0)",
         params![B, KAI, A],
     );
+    use chorus_server::identity_release::{self, Audience};
+    let candidate = serde_json::from_value::<chorus_core::identity::release::PlanInput>(serde_json::json!({
+        "facts":[{"id":"zqxomember","cause":"time_boundary","eligibility":{"current":[KAI2]}}]
+    }))
+    .unwrap();
+    w.c.execute("INSERT INTO identity_baseline_hidden VALUES(?1,'relation',?2)", [A, B]).unwrap();
+    identity_release::stage(&w.c, A, Audience::Viewer(B), candidate.clone()).unwrap();
+    identity_release::stage(&w.c, A, Audience::Space(SHARED), candidate).unwrap();
+    identity_release::stage_manifest(&w.c, A, "header", &[&w.member_op, "zqxomember"]).unwrap();
     exec(
         &w.c,
         "INSERT INTO follower_front_view(follower_account_id,target_account_id,front_id,front_name,entries,displayed_since,revealed_at)

@@ -3062,7 +3062,7 @@ cycles) through `identity::resolve_reusing` and a caller-held `expand::GraphCach
 keyed on the caller's config revision, the release's enabled capabilities and
 `identity::timed_bounds`'s window, and has no global state (R2a1 r3). These targets do not replace SPEC §9:
 server ingestion ≥ 2000 ops/s, local send ≤ 50 ms, cross-device switch ≤ 1 s p95, widget ≤ 150 ms,
-member search ≤ 16 ms, opening script ≤ 300 KB gz and async wasm ≤ 560 KB gz (D-524). Include ledger and
+member search ≤ 16 ms, opening script ≤ 300 KB gz and async wasm ≤ 640 KB gz (D-524, D-542). Include ledger and
 release-journal updates in the end-to-end measurements. Prefix replay uses checkpoints indexed
 by seq and per-device high watermarks; history corrections may rebuild affected suffixes, while
 normal hot paths may not refold the account per channel. If a required budget fails, optimize
