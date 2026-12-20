@@ -517,6 +517,32 @@ is preserved because staging never removes/re-adds a scope as a reset.
 
 ### 6.5 Client engine
 
+**Units (R2d2b r2; decision number to be assigned).** Some changes are several ops that must never
+arrive apart: a relationship's recorded change (IDENTITY §5.5) ends the old row, starts a new one
+(on a v1 row, a v1 patch and a v2 patch) and may post a Journal note; the old row's end alone, or
+the new row without its dates and overrides, would change history and could grant access neither
+state grants. A device writes them as one **unit** (`Replica::create_unit_with`, `createUnit` on the
+web and Android): every op of it carries the optional envelope field `unit`, the ids of all its ops
+in the order they were made (2 to `MAX_UNIT` = 64, this op's own among them; `op::validate_new`
+refuses any other shape). The field is on the op itself, so it survives every place the outbox goes:
+the saved rows, a reload, another tab's handoff (`adopt_local`).
+- **The pump** (`fill_batch`) puts a unit in one batch or none: met in the outbox, it takes every
+  still-unsent op of the unit, in unit order, or closes the batch before it when it does not fit
+  (the unit opens the next one). It waits whole: while one of its ops is in flight or held, or
+  waits on an op outside the unit that is not accepted yet (the dependency rule below, with the
+  unit's own creations not counted: inside a unit a dependent rides with its parent). Restore
+  copies carry no unit (the server never stores it). `cancel_held` gives up a held unit whole.
+  Tests: `a_unit_never_splits_across_batches` (one, two and three places left in a batch),
+  `a_unit_waits_whole_and_carries_its_own_dependents`, `a_held_unit_goes_again_whole`,
+  `a_unit_is_stamped_sent_together_and_cancelled_whole`.
+- **The server** (`app/sync.rs`, `accept_unit`) judges a run of ops naming the same unit in one
+  savepoint, in order. Any op refused or held rolls the whole unit back and answers every op of it
+  the same way (refused for good with `A change it goes with was refused: …`, or held for the same
+  wait so the device sends them again together). A unit that did not arrive whole (an op of it
+  neither in the run nor stored before) is refused `incomplete_unit`. The stored op and what is sent
+  on carry no `unit`. Test: `a_unit_is_taken_whole_or_not_at_all`. A server from before units
+  ignores the field and judges the ops one by one; they still arrive in one batch.
+
 **Held ops (D-076).** An ack error with `retry: true` and `retry_after_ms` holds that op: `pump`
 skips it until then, `tick(now)` sends it once the time has come, `held()` lists them for the UI
 and `cancel_held(id)` drops one before it is sent (it leaves through `Changes.removed`). Other

@@ -645,6 +645,7 @@ mod tests {
             device_id: Some("dev".into()),
             occurred_at: Some(1000),
             received_at: Some(1000),
+            unit: Vec::new(),
         }
     }
 

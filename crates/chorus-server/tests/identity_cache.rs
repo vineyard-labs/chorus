@@ -66,6 +66,7 @@ fn op_of(kind: &str, scope: &str, entity: &str, payload: serde_json::Value, at: 
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     }
 }
 

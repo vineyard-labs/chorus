@@ -157,6 +157,7 @@ fn gen_ops(seed: u64, n: usize, acct_scope: &str, space_scope: &str) -> Vec<Op> 
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         });
     }
     out
@@ -274,6 +275,7 @@ fn message_attachment_links_survive_out_of_order_delivery_and_rebuild() {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         };
         let (ack, _) = ingest::accept(&c, &session, op, T + i as i64, false).unwrap();
         assert!(ack.error.is_none(), "{:?}", ack.error);
@@ -614,6 +616,7 @@ fn thread_reverse_link_survives_arrival_order_and_rebuild() {
         device_id: None,
         occurred_at: Some(T + 2),
         received_at: None,
+        unit: Vec::new(),
     };
     let s = ingest::Session {
         caps: Vec::new(),
@@ -855,6 +858,7 @@ fn in_order_switches_match_refolding() {
                 device_id: None,
                 occurred_at: None,
                 received_at: None,
+                unit: Vec::new(),
             };
             // two devices, so concurrent switches make review cards
             ops.push((o, if r.below(2) == 0 { "d1" } else { "d2" }));
@@ -943,6 +947,7 @@ fn read_states_match_the_model_in_any_order() {
                 device_id: None,
                 occurred_at: None,
                 received_at: None,
+                unit: Vec::new(),
             });
         }
         let s = ingest::Session {
@@ -1118,6 +1123,7 @@ fn accept_at(
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     };
     let s = ingest::Session {
         caps: Vec::new(),
@@ -1792,6 +1798,7 @@ fn channel_images_are_independent_lww_fields_and_survive_rebuild() {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         };
         assert!(chorus_core::op::validate_new(&op).is_ok());
         if clock == 2 {

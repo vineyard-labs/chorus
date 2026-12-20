@@ -807,6 +807,17 @@ pub trait ClientStore {
     fn pending_record_page(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Record> {
         self.pending(skip, limit, restore).into_iter().map(Record::Unsigned).collect()
     }
+    /// Those of `ids` that are still unsent **new** ops, in the order of `ids`: the rest of a unit
+    /// the pump met in the outbox (SYNC §6.5). A store with an index answers by id.
+    fn pending_unit(&self, ids: &[String]) -> Vec<Record> {
+        let mut by_id: BTreeMap<String, Record> = self
+            .pending_record_page(&BTreeSet::new(), usize::MAX, false)
+            .into_iter()
+            .filter(|r| ids.contains(&r.id))
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        ids.iter().filter_map(|id| by_id.remove(id)).collect()
+    }
     /// The `(table, entity)` each unsent **new** op of this device brings into being, with its op id,
     /// in creation order: what the send-ordering rule needs to see without depending on the order of
     /// the outbox (`ClientEngine::pump`, SYNC §6.5). Read once per pump. The restore copies are not
@@ -1162,13 +1173,38 @@ impl Creators {
         taken: &BTreeSet<String>,
         store: &dyn ClientStore,
     ) -> Option<(Dep, bool)> {
+        self.blocker_outside(op, restore, taken, store, &BTreeSet::new())
+    }
+
+    /// [`Creators::blocker`], not counting what the ops in `unit` create: an op of a unit (SYNC
+    /// §6.5) rides in the same batch as the op of that unit that creates what it names, since the
+    /// server takes the unit whole or not at all.
+    fn blocker_outside(
+        &mut self,
+        op: &Op,
+        restore: bool,
+        taken: &BTreeSet<String>,
+        store: &dyn ClientStore,
+        unit: &BTreeSet<String>,
+    ) -> Option<(Dep, bool)> {
         let own = created_dep(op);
         let mut first: Option<(Dep, bool)> = None;
         for dep in deps(op) {
             if Some(&dep) == own.as_ref() {
                 continue;
             }
-            match self.waits_on(&dep, &op.id, restore, taken, store) {
+            let wait = if unit.is_empty() {
+                self.waits_on(&dep, &op.id, restore, taken, store)
+            } else {
+                let holders: Vec<(String, bool)> = self
+                    .holders(&dep, &op.id, restore, store)
+                    .into_iter()
+                    .filter(|(id, _)| !unit.contains(id))
+                    .collect();
+                (!holders.is_empty())
+                    .then(|| holders.iter().any(|(id, copy)| (*copy && !restore) || taken.contains(id)))
+            };
+            match wait {
                 Some(true) => return Some((dep, true)),
                 Some(false) if first.is_none() => first = Some((dep, false)),
                 _ => {}
@@ -1176,6 +1212,19 @@ impl Creators {
         }
         first
     }
+}
+
+/// The most ops one unit may hold (SYNC §6.5): far below [`BATCH_OPS`], so a unit always fits in a
+/// batch of its own.
+pub const MAX_UNIT: usize = 64;
+
+/// What the pump may do with a unit it met in the outbox ([`ClientEngine::fill_batch`]).
+enum UnitStep {
+    /// Every op of it may go now: these, in the order they were made.
+    Go(Vec<Record>),
+    /// One of them waits on an op outside the unit that is not accepted yet (`Some`), or is in
+    /// flight or held (`None`): none of them goes.
+    Wait(Option<(Dep, bool)>),
 }
 
 /// Maximum `unknown_parent` retry attempts before moving a held op to *Sync issues* (Opus 3 / Hydrogen 4),
@@ -1509,7 +1558,10 @@ impl ClientEngine {
         // Whether the walk reached the end of the outbox: a scan cut short by PUMP_SCAN has not met
         // the creator a dependent may name, so it cannot tell a chain from a cycle below.
         let mut exhausted_all = false;
-        while chosen.len() < BATCH_OPS && scanned < PUMP_SCAN {
+        // ops of units this walk has already decided on (sent whole, or left to wait whole)
+        let mut met: BTreeSet<String> = BTreeSet::new();
+        let mut full = false;
+        while chosen.len() < BATCH_OPS && scanned < PUMP_SCAN && !full {
             let want = BATCH_OPS - chosen.len();
             let page = pending_page(store, &skip, want, restore, egress);
             let n = page.len();
@@ -1520,6 +1572,40 @@ impl ClientEngine {
             }
             let exhausted = n < want;
             for op in page {
+                if met.contains(&op.id) {
+                    continue;
+                }
+                // A unit (SYNC §6.5) goes whole in one batch or waits whole: never the old row's end
+                // without the new row, nor a row without its dates. Restore copies carry no unit.
+                if !restore && !op.unit.is_empty() {
+                    let ids = op.unit.clone();
+                    met.extend(ids.iter().cloned());
+                    skip.extend(ids.iter().cloned());
+                    match self.unit_step(store, &ids, taken, creators) {
+                        UnitStep::Wait(Some((dep, out_of_hand))) => {
+                            for id in &ids {
+                                self.blocked_pending.insert(id.clone(), (dep.clone(), false));
+                            }
+                            hard_seen |= out_of_hand;
+                        }
+                        UnitStep::Wait(None) => {}
+                        UnitStep::Go(ops) if !chosen.is_empty() && chosen.len() + ops.len() > BATCH_OPS => {
+                            // no room left: this batch closes here, the unit opens the next one
+                            full = true;
+                            break;
+                        }
+                        UnitStep::Go(ops) => {
+                            for o in ops {
+                                self.blocked_pending.remove(&o.id);
+                                chosen.push(o);
+                            }
+                        }
+                    }
+                    if chosen.len() >= BATCH_OPS {
+                        break;
+                    }
+                    continue;
+                }
                 if let Some((dep, out_of_hand)) = creators.blocker(&op, restore, taken, store) {
                     self.blocked_pending.insert(op.id.clone(), (dep, restore));
                     skip.insert(op.id.clone());
@@ -1548,12 +1634,39 @@ impl ClientEngine {
             && exhausted_all
             && let Some(op) = self.break_cycle(store, taken, creators, restore, egress)
         {
-            self.blocked_pending.remove(&op.id);
-            chosen.push(op);
+            // an op of a unit takes the rest of its unit along, as everywhere else
+            let ops = if restore || op.unit.is_empty() { vec![op] } else { store.pending_unit(&op.unit) };
+            for o in ops {
+                self.blocked_pending.remove(&o.id);
+                chosen.push(o);
+            }
         }
         #[cfg(test)]
         self.scanned.set(self.scanned.get() + scanned);
         (chosen, !exhausted_all)
+    }
+
+    /// Whether the unit `ids` may go now (SYNC §6.5): only when none of its unsent ops is in flight
+    /// or held, and none waits on an op outside the unit that is not accepted yet. Its ops that were
+    /// answered already (a server before units answered them one by one) are left out.
+    fn unit_step(
+        &mut self,
+        store: &dyn ClientStore,
+        ids: &[String],
+        taken: &BTreeSet<String>,
+        creators: &mut Creators,
+    ) -> UnitStep {
+        if ids.iter().any(|id| taken.contains(id)) {
+            return UnitStep::Wait(None);
+        }
+        let ops = store.pending_unit(ids);
+        let inside: BTreeSet<String> = ops.iter().map(|o| o.id.clone()).collect();
+        for o in &ops {
+            if let Some(wait) = creators.blocker_outside(o, false, taken, store, &inside) {
+                return UnitStep::Wait(Some(wait));
+            }
+        }
+        UnitStep::Go(ops)
     }
 
     /// The op to send when every unsent op of the queue waits only on unsent ops of the same queue
@@ -2852,6 +2965,16 @@ impl ClientStore for MemStore {
     fn pending_record_page(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Record> {
         self.pending_records(restore).filter(|record| !skip.contains(&record.id)).take(limit).cloned().collect()
     }
+    fn pending_unit(&self, ids: &[String]) -> Vec<Record> {
+        // an unsent new op: in the outbox, not a restore copy, not given up ([`MemStore::pending_records`])
+        ids.iter()
+            .filter_map(|id| self.ops.get(id))
+            .filter(|o| {
+                o.seq.is_none() && !self.is_restoring(&o.id) && self.wants(o) && self.local_order.contains(&o.id)
+            })
+            .cloned()
+            .collect()
+    }
     fn demote_for_restore(&mut self, scope: &str) {
         let mut ids: Vec<(i64, String)> = self
             .ops
@@ -3333,6 +3456,7 @@ mod tests {
             device_id: Some("d".into()),
             occurred_at: Some(n),
             received_at: Some(n),
+            unit: Vec::new(),
         }
     }
 
@@ -3522,6 +3646,111 @@ mod tests {
         // the reaction goes once the send is accepted
         let after = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&send.id), 1));
         assert_eq!(pushed(&after), vec![react.id.clone()]);
+    }
+
+    /// Ops written as one unit (`Op::unit`, SYNC §6.5): every one of them names the same ids.
+    fn unit(ops: &mut [&mut Op]) {
+        let ids: Vec<String> = ops.iter().map(|o| o.id.clone()).collect();
+        for o in ops.iter_mut() {
+            o.unit = ids.clone();
+        }
+    }
+
+    /// R2d2b r2 (Astra High 1): a semantic save (the old row's end, the new row, the Journal note)
+    /// is one unit. With one or two places left in a batch, the pump closes the batch before it
+    /// rather than sending the old row's end (or the new row without its dates) on its own.
+    #[test]
+    fn a_unit_never_splits_across_batches() {
+        for left in [1usize, 2, 3] {
+            let mut store = MemStore::default();
+            let mut engine = live(&mut store);
+            for n in 0..(BATCH_OPS - left) as i64 {
+                let e = format!("k{n}");
+                store.add_local(local(
+                    1000 + n,
+                    "account:a",
+                    "pref.set",
+                    &e,
+                    serde_json::json!({"key": e, "value": 1}),
+                ));
+            }
+            let mut end = local(5000, "account:a", "relationship.set", "old", serde_json::json!({"until_at": 9}));
+            let mut new = local(5001, "account:a", "relationship.set", "new", serde_json::json!({"since_at": 9}));
+            let mut note = local(5002, "account:a", "post.create", "p", serde_json::json!({"kind": "note"}));
+            unit(&mut [&mut end, &mut new, &mut note]);
+            let ids = vec![end.id.clone(), new.id.clone(), note.id.clone()];
+            for o in [end, new, note] {
+                store.add_local(o);
+            }
+            let sent = batches(&engine.pump(&store));
+            let with: Vec<&Vec<String>> =
+                sent.iter().map(|(_, b)| b).filter(|b| ids.iter().any(|id| b.contains(id))).collect();
+            assert_eq!(with.len(), 1, "{left} left: the unit rides in exactly one batch");
+            assert_eq!(
+                with[0].iter().filter(|id| ids.contains(id)).cloned().collect::<Vec<_>>(),
+                ids,
+                "whole, in order"
+            );
+            assert!(sent.iter().all(|(_, b)| b.len() <= BATCH_OPS));
+            if left < 3 {
+                assert_eq!(sent[0].1.len(), BATCH_OPS - left, "{left} left: the first batch closes before the unit");
+            }
+        }
+    }
+
+    /// A unit goes when every one of its ops may go: one waiting on an op outside it (in flight)
+    /// holds them all, and one naming what another op of the same unit creates rides with it, since
+    /// the server takes a unit whole or not at all (SYNC §6.5).
+    #[test]
+    fn a_unit_waits_whole_and_carries_its_own_dependents() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let parent = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        store.add_local(parent.clone());
+        let first = batches(&engine.pump(&store));
+        assert_eq!(first[0].1, vec![parent.id.clone()]);
+        let mut own = local(2, scope, "message.send", "m2", serde_json::json!({"channel_id": "c1", "text": "two"}));
+        let mut react = local(3, scope, "reaction.add", "m1", serde_json::json!({"target_id": "m1"}));
+        unit(&mut [&mut own, &mut react]);
+        store.add_local(own.clone());
+        store.add_local(react.clone());
+        assert_eq!(pushed(&engine.pump(&store)), Vec::<String>::new(), "m2 does not go without the reaction");
+        let after = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&parent.id), 1));
+        assert_eq!(
+            batches(&after).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
+            vec![vec![own.id.clone(), react.id.clone()]]
+        );
+        // inside one unit a dependent rides with the op that creates what it names
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut send = local(4, scope, "message.send", "m3", serde_json::json!({"channel_id": "c1", "text": "three"}));
+        let mut on = local(5, scope, "reaction.add", "m3", serde_json::json!({"target_id": "m3"}));
+        unit(&mut [&mut send, &mut on]);
+        store.add_local(send.clone());
+        store.add_local(on.clone());
+        assert_eq!(
+            batches(&engine.pump(&store)).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
+            vec![vec![send.id.clone(), on.id.clone()]]
+        );
+    }
+
+    /// The server answers a unit as one: held together, they go again together.
+    #[test]
+    fn a_held_unit_goes_again_whole() {
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut a = local(1, "account:a", "relationship.set", "old", serde_json::json!({"until_at": 9}));
+        let mut b = local(2, "account:a", "relationship.set", "new", serde_json::json!({"since_at": 9}));
+        unit(&mut [&mut a, &mut b]);
+        let ids = vec![a.id.clone(), b.id.clone()];
+        store.add_local(a);
+        store.add_local(b);
+        let first = batches(&engine.pump(&store));
+        assert_eq!(first[0].1, ids);
+        engine.on_frame(&mut store, held(&first[0].0, &ids, 1000));
+        engine.now = 2000;
+        assert_eq!(batches(&engine.pump(&store)).iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(), vec![ids]);
     }
 
     fn pushed_of(batches: &[(String, Vec<String>)]) -> Vec<String> {
@@ -6261,6 +6490,7 @@ mod tests {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         }
     }
 

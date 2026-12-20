@@ -24,6 +24,7 @@ fn patch(n: u64, payload: Value) -> op::Op {
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     }
 }
 

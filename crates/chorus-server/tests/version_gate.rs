@@ -148,6 +148,7 @@ fn op(kind: &str, scope: &str, entity: Option<&str>, payload: Value) -> Op {
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     }
 }
 
@@ -1491,6 +1492,7 @@ fn needs_for_caller_matrix() {
         device_id: Some("d1".into()),
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     };
     let old_dev = Subject {
         account: acct.clone(),

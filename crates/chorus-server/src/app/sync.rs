@@ -1570,39 +1570,22 @@ fn push(
     // while the parent is accepted after the hold. It is answered the same way instead (SYNC §6.5).
     // Only creating ops (`op::creates`) enter `held`: a retryable hold on a non-creating op such as
     // `poll.nudge` (`nudge_cooldown`) must never hold other ops on that existing entity.
-    let mut held: Vec<(&'static str, String, String, i64)> = Vec::new();
-    for o in ops {
-        if !held.is_empty() {
-            let op_deps = chorus_core::sync::deps(&o);
-            if let Some((code, wait)) = held
-                .iter()
-                .find(|(table, entity, _, _)| op_deps.iter().any(|d| d.id == *entity && d.matches_table(table)))
-                .map(|(_, _, code, wait)| (code.clone(), *wait))
-            {
-                let message = format!("{} names an entity this batch is still waiting for", o.kind);
-                // A dependent that itself creates an entity is a parent to the ops after it, so hold
-                // them on it too (ACCESS §3.1, I-D3c): an offline `[M1, T1, M3]` batch answers `M3`
-                // the same way instead of judging it against a log without `T1` and refusing it for
-                // good, and a retry while `M1` is still uploading holds the whole chain.
-                if let Some((table, entity)) = held_entity(&o)
-                    && !held.iter().any(|(t, e, _, _)| *t == table && *e == entity)
-                {
-                    held.push((table, entity, code.clone(), wait));
-                }
-                results.push(chorus_core::sync::AckResult::later(o.id, &code, message, wait));
-                continue;
-            }
+    let mut held: Held = Vec::new();
+    let mut ops = ops.into_iter().peekable();
+    while let Some(o) = ops.next() {
+        if restore || o.unit.is_empty() {
+            let (r, new) = accept_held(&t, sess, o, now, restore, &mut held)?;
+            results.push(r);
+            fresh.extend(new);
+            continue;
         }
-        let held_info = held_entity(&o);
-        let (r, new) = ingest::accept(&t, sess, o, now, restore)?;
-        if let Some(error) = &r.error
-            && error.retry
-            && let Some((table, entity)) = held_info
-            && !held.iter().any(|(t, e, _, _)| *t == table && *e == entity)
-        {
-            held.push((table, entity, error.code.clone(), error.retry_after_ms.unwrap_or(30_000)));
+        // A unit (SYNC §6.5): the ops after it naming the same unit, taken all or none.
+        let mut run = vec![o];
+        while let Some(next) = ops.next_if(|n| n.unit == run[0].unit) {
+            run.push(next);
         }
-        results.push(r);
+        let (rs, new) = accept_unit(&t, sess, run, now, &mut held)?;
+        results.extend(rs);
         fresh.extend(new);
     }
     t.commit()?;
@@ -1618,6 +1601,131 @@ fn push(
     }
     fanned?;
     Ok(SocketStep::Continue)
+}
+
+/// Creating ops a batch has answered `later` (not stored): `(table, entity id, code, retry ms)`.
+type Held = Vec<(&'static str, String, String, i64)>;
+
+/// One op of a push, held when it names what an earlier op of the batch was held on (SYNC §6.5).
+fn accept_held(
+    t: &Connection,
+    sess: &ingest::Session,
+    o: Op,
+    now: i64,
+    restore: bool,
+    held: &mut Held,
+) -> anyhow::Result<(chorus_core::sync::AckResult, Option<ingest::Accepted>)> {
+    if !held.is_empty() {
+        let op_deps = chorus_core::sync::deps(&o);
+        if let Some((code, wait)) = held
+            .iter()
+            .find(|(table, entity, _, _)| op_deps.iter().any(|d| d.id == *entity && d.matches_table(table)))
+            .map(|(_, _, code, wait)| (code.clone(), *wait))
+        {
+            let message = format!("{} names an entity this batch is still waiting for", o.kind);
+            // A dependent that itself creates an entity is a parent to the ops after it, so hold
+            // them on it too (ACCESS §3.1, I-D3c): an offline `[M1, T1, M3]` batch answers `M3`
+            // the same way instead of judging it against a log without `T1` and refusing it for
+            // good, and a retry while `M1` is still uploading holds the whole chain.
+            if let Some((table, entity)) = held_entity(&o)
+                && !held.iter().any(|(t, e, _, _)| *t == table && *e == entity)
+            {
+                held.push((table, entity, code.clone(), wait));
+            }
+            return Ok((chorus_core::sync::AckResult::later(o.id, &code, message, wait), None));
+        }
+    }
+    let held_info = held_entity(&o);
+    let (r, new) = ingest::accept(t, sess, o, now, restore)?;
+    if let Some(error) = &r.error
+        && error.retry
+        && let Some((table, entity)) = held_info
+        && !held.iter().any(|(t, e, _, _)| *t == table && *e == entity)
+    {
+        held.push((table, entity, error.code.clone(), error.retry_after_ms.unwrap_or(30_000)));
+    }
+    Ok((r, new))
+}
+
+/// The ops of one unit (SYNC §6.5, `Op::unit`), taken all or none: each is judged in order inside a
+/// savepoint (a later one sees what an earlier one stored); if any is refused or held, the savepoint
+/// is rolled back and every op of the unit gets that answer — refused for good, or held for the
+/// same wait, so the device sends them again together. A unit that did not arrive whole (an op of
+/// it neither in this run nor stored already) is refused: never half of a change. What is stored
+/// and sent on carries no unit.
+fn accept_unit(
+    t: &Connection,
+    sess: &ingest::Session,
+    run: Vec<Op>,
+    now: i64,
+    held: &mut Held,
+) -> anyhow::Result<(Vec<chorus_core::sync::AckResult>, Vec<ingest::Accepted>)> {
+    use chorus_core::sync::AckResult;
+    let unit = run[0].unit.clone();
+    let here: BTreeSet<&str> = run.iter().map(|o| o.id.as_str()).collect();
+    let mut missing = false;
+    for id in unit.iter().filter(|id| !here.contains(id.as_str())) {
+        missing |= !t.query_row("SELECT EXISTS(SELECT 1 FROM op WHERE id = ?1)", [id], |r| r.get::<_, bool>(0))?;
+    }
+    if missing || run.len() > chorus_core::sync::MAX_UNIT {
+        let message = "the rest of this change did not arrive with it".to_string();
+        return Ok((
+            run.into_iter().map(|o| AckResult::err(o.id, "incomplete_unit", message.clone(), false)).collect(),
+            Vec::new(),
+        ));
+    }
+    let creates: Vec<(&'static str, String)> = run.iter().filter_map(held_entity).collect();
+    let held_before = held.len();
+    t.execute_batch("SAVEPOINT push_unit")?;
+    let mut results = Vec::with_capacity(run.len());
+    let mut fresh = Vec::new();
+    for mut o in run {
+        o.unit.clear();
+        match accept_held(t, sess, o, now, false, held) {
+            Ok((r, new)) => {
+                results.push(r);
+                fresh.extend(new);
+            }
+            Err(e) => {
+                let _ = t.execute_batch("ROLLBACK TO push_unit; RELEASE push_unit");
+                return Err(e);
+            }
+        }
+    }
+    let Some((bad, error)) = results.iter().find_map(|r| r.error.clone().map(|e| (r.id.clone(), e))) else {
+        t.execute_batch("RELEASE push_unit")?;
+        return Ok((results, fresh));
+    };
+    t.execute_batch("ROLLBACK TO push_unit; RELEASE push_unit")?;
+    held.truncate(held_before);
+    let wait = error.retry_after_ms.unwrap_or(30_000);
+    if error.retry {
+        // nothing of it is stored: what it would create is held, for the ops after it in the batch
+        for (table, entity) in creates {
+            if !held.iter().any(|(t, e, _, _)| *t == table && *e == entity) {
+                held.push((table, entity, error.code.clone(), wait));
+            }
+        }
+    }
+    let answers = results
+        .into_iter()
+        .map(|r| {
+            if r.id == bad {
+                return r;
+            }
+            let message = format!(
+                "A change it goes with {}: {}",
+                if error.retry { "has to wait" } else { "was refused" },
+                error.message
+            );
+            if error.retry {
+                AckResult::later(r.id, &error.code, message, wait)
+            } else {
+                AckResult::err(r.id, &error.code, message, false)
+            }
+        })
+        .collect();
+    Ok((answers, Vec::new()))
 }
 
 /// The `(table, entity)` a creating op would make, for holding later dependents in the same batch
@@ -2094,6 +2202,7 @@ mod tests {
             device_id: Some(id(2)),
             occurred_at: Some(n),
             received_at: Some(n),
+            unit: Vec::new(),
         };
         // 1 KiB each against a 2 KiB bound: two per frame. The last few are tiny so the op bound
         // (512) has to bind on its own.
@@ -2165,6 +2274,7 @@ mod tests {
                 device_id: None,
                 occurred_at: None,
                 received_at: None,
+                unit: Vec::new(),
             })
             .collect();
         let count = ops.len();
@@ -2182,6 +2292,96 @@ mod tests {
         }
         let stored: i64 = s.db.read(Class::Other).query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap();
         assert_eq!(stored, 0, "nothing was stored");
+    }
+
+    /// R2d2b r2 (Astra High 1): the ops of a unit (SYNC §6.5) are taken all or none. A refused
+    /// companion refuses the unit, a unit that did not arrive whole is refused, a held one is held
+    /// whole, and what is stored and sent on carries no unit.
+    #[test]
+    fn a_unit_is_taken_whole_or_not_at_all() {
+        let mut fixture = Fixture::new(&[1, 9], &[(1, 2), (1, 3)]);
+        let s = &fixture.s;
+        let session = ingest::Session {
+            caps: Vec::new(),
+            account_id: id(1),
+            device_id: id(2),
+            sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+        };
+        let make = |n: u64, account: u8, name: &str| Op {
+            id: new_id(n, [7; 10]),
+            kind: "member.create".into(),
+            v: 1,
+            scope: format!("account:{}", id(account)),
+            entity_id: Some(new_id(n, [8; 10])),
+            hlc: Hlc::new(n, 0, 1),
+            device_at: n as i64,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: json!({"name": name}),
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+            unit: Vec::new(),
+        };
+        let unit = |mut ops: Vec<Op>, ids: &[String]| {
+            for o in &mut ops {
+                o.unit = ids.to_vec();
+            }
+            ops
+        };
+        let send = |ops: Vec<Op>| {
+            let (queue, mut rx) = queue::Queue::new(0, 0);
+            push(s, &queue, &session, "b".into(), ops, false, None).unwrap();
+            let counters = queue.counters();
+            let (item, written) = rx.try_recv().expect("one ack").take(&counters);
+            written();
+            let Outgoing::Sync(frame) = item else { panic!("an ack frame") };
+            let Frame::Ack { results, .. } = *frame else { panic!("an ack frame") };
+            results
+        };
+        let stored =
+            || -> i64 { s.db.read(Class::Other).query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap() };
+        // a companion in another account's scope is refused, and so is the op it came with
+        let (a, b) = (make(10, 1, "Wren"), make(11, 9, "Ember"));
+        let ids = [a.id.clone(), b.id.clone()];
+        let results = send(unit(vec![a, b], &ids));
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.error.as_ref().is_some_and(|e| !e.retry)), "{results:?}");
+        assert!(results[0].error.as_ref().unwrap().message.contains("goes with"), "{results:?}");
+        assert_eq!(stored(), 0, "the valid one was not kept either");
+        // a unit that did not arrive whole is refused: never half of it
+        let (c, d) = (make(12, 1, "Ash"), make(13, 1, "Kai"));
+        let ids = [c.id.clone(), d.id.clone(), new_id(14, [7; 10])];
+        let results = send(unit(vec![c, d], &ids));
+        assert!(results.iter().all(|r| r.error.is_some()), "{results:?}");
+        assert_eq!(stored(), 0);
+        // a whole unit of good ops is taken, and none of them keeps its unit
+        let (e, f) = (make(15, 1, "Moss"), make(16, 1, "Kit"));
+        let ids = [e.id.clone(), f.id.clone()];
+        let results = send(unit(vec![e.clone(), f.clone()], &ids));
+        assert!(results.iter().all(|r| r.error.is_none()), "{results:?}");
+        assert_eq!(stored(), 2);
+        // the account's other device gets them as stored: no unit
+        let other = fixture.devices.iter_mut().find(|d| d.id == id(3)).unwrap();
+        let counters = other.queue.counters();
+        let mut seen = Vec::new();
+        while let Ok(q) = other.rx.try_recv() {
+            let (item, written) = q.take(&counters);
+            written();
+            seen.push(serde_json::to_string(&item).unwrap());
+        }
+        assert!(seen.iter().any(|t| t.contains(&ids[0])), "sent on: {seen:?}");
+        assert!(seen.iter().all(|t| !t.contains("\"unit\"")), "{seen:?}");
+        // the same unit again (its ack was lost) is answered as taken
+        let results = send(unit(vec![e, f], &ids));
+        assert!(results.iter().all(|r| r.error.is_none()), "{results:?}");
+        assert_eq!(stored(), 2);
     }
 
     fn apply(
@@ -2225,6 +2425,7 @@ mod tests {
             device_id: Some(id(200)),
             occurred_at: Some(next * 10),
             received_at: Some(next),
+            unit: Vec::new(),
         };
         assert!(chorus_core::op::validate(&op).is_ok(), "{kind} must be projectable");
         conn.execute_batch("SAVEPOINT reference_op").unwrap();
@@ -2503,6 +2704,7 @@ mod tests {
                     device_id: Some(id(200)),
                     occurred_at: Some(n + 10),
                     received_at: Some(n + 10),
+                    unit: Vec::new(),
                 };
                 op.seq = Some(oplog::insert(&conn, &op, false, false).unwrap());
             }
@@ -2726,6 +2928,7 @@ mod tests {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         };
         let push_frame = |batch: &str| Frame::Push { batch: batch.into(), ops: vec![op.clone()], restore: false };
         const BATCH: &str = "waiting-for-writer-fence-test";
@@ -2996,6 +3199,7 @@ mod tests {
                     device_id: Some(device.clone()),
                     occurred_at: Some((n + 10) as i64),
                     received_at: Some((n + 10) as i64),
+                    unit: Vec::new(),
                 };
                 op.seq = Some(oplog::insert(&conn, &op, false, false).unwrap());
             }
@@ -3157,6 +3361,7 @@ mod tests {
             device_id: Some("another".into()),
             occurred_at: Some(now),
             received_at: Some(now),
+            unit: Vec::new(),
         };
         let key_root = Op { kind: "key.root".into(), payload: json!({"epoch": 1}), ..sealed.clone() };
         conn.execute_batch("BEGIN").unwrap();
@@ -3470,6 +3675,7 @@ mod tests {
                 device_id: None,
                 occurred_at: None,
                 received_at: None,
+                unit: Vec::new(),
             }
         };
         let push = |batch: &str, op: &Op| {

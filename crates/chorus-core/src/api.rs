@@ -1083,6 +1083,17 @@ impl JsonReplica {
     /// `{id, kind, scope, entity_id, payload}` with ids the host made → `{"ids": […], "frames":
     /// ["<frame>", …]}`. An error means none of them was added.
     pub fn create_batch(&mut self, ops_json: &str, device_now_json: &str) -> Result<String, String> {
+        self.create_together(ops_json, device_now_json, false)
+    }
+
+    /// [`JsonReplica::create_batch`] for ops that must also arrive together (SYNC §6.5): one unit,
+    /// sent in one batch and taken by the server all or none (a relationship's recorded change,
+    /// IDENTITY §5.5). At most `MAX_UNIT` ops.
+    pub fn create_unit(&mut self, ops_json: &str, device_now_json: &str) -> Result<String, String> {
+        self.create_together(ops_json, device_now_json, true)
+    }
+
+    fn create_together(&mut self, ops_json: &str, device_now_json: &str, unit: bool) -> Result<String, String> {
         let rows: Vec<Value> = parse("new ops", ops_json)?;
         let d: crate::replica::DeviceNow = parse("device now", device_now_json)?;
         let mut batch = Vec::with_capacity(rows.len());
@@ -1091,7 +1102,12 @@ impl JsonReplica {
             // back through text: `create`'s own reader, not a second one (wasm size, NOTES)
             batch.push((id, parse("new ops", &js(&row))?));
         }
-        let (ids, out) = self.0.create_batch_with(batch, &d, self.1.egress).map_err(|e| e.to_string())?;
+        let (ids, out) = if unit {
+            self.0.create_unit_with(batch, &d, self.1.egress)
+        } else {
+            self.0.create_batch_with(batch, &d, self.1.egress)
+        }
+        .map_err(|e| e.to_string())?;
         Ok(js(&serde_json::json!({"ids": ids, "frames": wire_list(&out)})))
     }
 

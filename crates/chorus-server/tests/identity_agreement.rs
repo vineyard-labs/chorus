@@ -145,6 +145,7 @@ fn send_op(space: &str, channel: &str, member: &str, at: i64) -> Op {
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     }
 }
 

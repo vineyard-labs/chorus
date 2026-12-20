@@ -37,6 +37,7 @@ fn op(n: u64, kind: &str, scope: &str, entity: String, payload: serde_json::Valu
         device_id: Some("dev".into()),
         occurred_at: Some(at),
         received_at: Some(at),
+        unit: Vec::new(),
     }
 }
 

@@ -53,6 +53,13 @@ pub struct Op {
     pub occurred_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub received_at: Option<i64>,
+
+    /// The ids of the ops written together with this one as one unit, this one's included, in the
+    /// order they were made (SYNC §6.5): they ride in one push batch and the server takes all of
+    /// them or none. Empty for an op on its own. The writing device's: the server never stores it
+    /// and never sends it on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unit: Vec<String>,
 }
 
 fn one() -> u32 {
@@ -101,6 +108,7 @@ pub fn same_copy(a: &Op, b: &Op) -> bool {
         device_id,
         occurred_at,
         received_at,
+        unit,
     } = a;
     *seq == b.seq
         && *occurred_at == b.occurred_at
@@ -120,6 +128,7 @@ pub fn same_copy(a: &Op, b: &Op) -> bool {
         && *time_source == b.time_source
         && *seen_seq == b.seen_seq
         && *member_id == b.member_id
+        && *unit == b.unit
         && same_value(payload, &b.payload)
 }
 
@@ -825,6 +834,7 @@ fn validate_inner(op: &Op) -> Result<Known, OpError> {
     if !is_valid_id(&op.id) {
         return Err(OpError::BadId(op.id.clone()));
     }
+    unit_shape(op)?;
     let scope = Scope::parse(&op.scope).ok_or_else(|| OpError::BadScope(op.scope.clone()))?;
     if let Some(e) = &op.entity_id
         && !is_valid_id(e)
@@ -904,6 +914,26 @@ fn validate_inner(op: &Op) -> Result<Known, OpError> {
 /// them as opaque, plus the value rules (`FIELD_RULES`, [`payload_shape`]) for an op being created or
 /// received now: clients run it when creating an op, the server at ingest. Projection runs only
 /// [`validate`], so an op stored before a rule existed keeps projecting as it always did.
+/// `Op::unit` (SYNC §6.5): empty, or 2 to [`crate::sync::MAX_UNIT`] different op ids naming this op.
+fn unit_shape(op: &Op) -> Result<(), OpError> {
+    if op.unit.is_empty() {
+        return Ok(());
+    }
+    let ids: crate::map::Set<&str> = op.unit.iter().map(String::as_str).collect();
+    if op.unit.len() < 2
+        || op.unit.len() > crate::sync::MAX_UNIT
+        || ids.len() != op.unit.len()
+        || !ids.contains(op.id.as_str())
+        || !op.unit.iter().all(|id| is_valid_id(id))
+    {
+        return Err(OpError::BadPayload(format!(
+            "a unit names 2 to {} different op ids, this one among them",
+            crate::sync::MAX_UNIT
+        )));
+    }
+    Ok(())
+}
+
 pub fn validate_new(op: &Op) -> Result<Known, OpError> {
     // Only the server admin's purge writes a tombstone (D-053, [`TOMBSTONE_KEYS`]). A device that could
     // push one would keep any structural fields it liked (a channel, a thread parent) while dropping
@@ -1424,6 +1454,7 @@ mod tests {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         }
     }
 

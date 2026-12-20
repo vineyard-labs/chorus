@@ -195,6 +195,7 @@ impl Device {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         }
     }
 
@@ -3752,6 +3753,7 @@ async fn a_suspended_device_is_told_its_push_is_held_but_can_still_pull() {
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     };
     let id = op.id.clone();
     let push = Frame::Push { batch: "b1".into(), ops: vec![op], restore: false };
@@ -4604,6 +4606,7 @@ fn seed_history(s: &Server, scope: &str, channel: &str, author: &str, account: &
             device_id: Some(device.clone()),
             occurred_at: Some(seq * 10),
             received_at: Some(seq),
+            unit: Vec::new(),
         };
         chorus_server::oplog::insert(&conn, &op, false, false).unwrap();
     }

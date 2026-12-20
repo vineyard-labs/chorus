@@ -756,6 +756,7 @@ mod tests {
             device_id: Some(id(200)),
             occurred_at: Some(next * 10),
             received_at: Some(next * 10),
+            unit: Vec::new(),
         };
         chorus_core::op::validate(&op).unwrap();
         conn.execute_batch("SAVEPOINT paged_test").unwrap();
@@ -1482,6 +1483,7 @@ mod tests {
             device_id: Some(id(200)),
             occurred_at: Some((n + 900_000) as i64),
             received_at: Some((n + 900_000) as i64),
+            unit: Vec::new(),
         };
         oplog::insert(conn, &op, false, false).unwrap();
     }
@@ -1525,6 +1527,7 @@ mod tests {
                     device_id: Some(id(200)),
                     occurred_at: Some((n + 10) as i64),
                     received_at: Some((n + 10) as i64),
+                    unit: Vec::new(),
                 };
                 op.seq = Some(oplog::insert(&conn, &op, false, false).unwrap());
             }

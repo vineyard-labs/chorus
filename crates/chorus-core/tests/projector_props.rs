@@ -277,6 +277,7 @@ fn make(i: usize, pick: u8, x: u8, t: u64, node: u32) -> Op {
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     }
 }
 

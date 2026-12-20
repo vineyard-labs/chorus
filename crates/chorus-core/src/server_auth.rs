@@ -419,6 +419,7 @@ fn final_op(fields: serde_json::Map<String, Value>, payload: Value) -> Result<Op
         device_id: Some(raw.device_id),
         occurred_at: Some(raw.occurred_at),
         received_at: Some(raw.received_at),
+        unit: Vec::new(),
     };
     write_op(&mut Vec::new(), &op)?;
     Ok(op)

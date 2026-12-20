@@ -64,6 +64,7 @@ impl World {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         };
         self.accept_from(device, o, at)
     }
@@ -1790,6 +1791,7 @@ fn front_add(w: &World, who: &str, at: i64) -> Op {
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     }
 }
 

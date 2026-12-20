@@ -2177,6 +2177,7 @@ fn a_suspension_changes_nothing_a_follower_can_see() {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         };
         let session = ingest::Session {
             caps: Vec::new(),

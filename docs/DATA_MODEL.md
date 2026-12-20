@@ -160,6 +160,10 @@ it changes no op, visibility rule, or wire field.
 The server adds `seq`, `account_id`, `device_id` (from the authenticated session — never trusted
 from the payload), `occurred_at`, `received_at`.
 
+A device may add `unit`: the ids of the ops written together with this one, this one's included, in
+order, when they must arrive together (SYNC §6.5). The server takes a unit all or none, never stores
+the field and never sends it on.
+
 D-488 reserves the optional top-level `server_auth` field for future stored and relayed evidence.
 Phase 1 fixes its [representation and canonical bytes](RESTORE_AUTH.md#2-canonical-message).
 The evidence binds the signing suite and final fields, including the two server times and original

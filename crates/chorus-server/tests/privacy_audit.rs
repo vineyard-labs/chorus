@@ -87,6 +87,7 @@ impl World {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         };
         let s = ingest::Session {
             caps: caps.iter().map(|c| c.to_string()).collect(),
@@ -698,6 +699,7 @@ fn a23_an_open_restore_window_still_refuses_cross_account_writes() {
         device_id: Some("dev".into()),
         occurred_at: Some(NOW),
         received_at: Some(NOW),
+        unit: Vec::new(),
     };
     let s = ingest::Session {
         caps: Vec::new(),
@@ -1288,6 +1290,7 @@ fn a37_a_device_without_seal1_receives_no_envelope_and_pushes_nothing() {
         device_id: Some("d1".into()),
         occurred_at: Some(1),
         received_at: Some(1),
+        unit: Vec::new(),
     };
     chorus_server::accounts::mark_sealed(&w.c, &alice, &key_root).unwrap();
     let member = w.id();
@@ -1312,6 +1315,7 @@ fn a37_a_device_without_seal1_receives_no_envelope_and_pushes_nothing() {
         device_id: Some("dev".into()),
         occurred_at: Some(NOW),
         received_at: Some(NOW),
+        unit: Vec::new(),
     };
     o.seq = Some(chorus_server::oplog::insert(&w.c, &o, false, true).unwrap());
     let gated = Reader { account: &alice, gated: true };

@@ -47,6 +47,7 @@ fn insert(conn: &Connection, seq: u64, scope: &str, kind: &str, entity: &str) {
         device_id: Some(id(2)),
         occurred_at: Some(seq as i64 * 10),
         received_at: Some(seq as i64),
+        unit: Vec::new(),
     };
     oplog::insert(conn, &op, false, false).unwrap();
 }

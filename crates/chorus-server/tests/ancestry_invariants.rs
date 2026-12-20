@@ -58,6 +58,7 @@ fn make_op(id: String, kind: &str, scope: &str, entity: Option<&str>, at: i64, c
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     }
 }
 

@@ -307,6 +307,7 @@ mod tests {
                 device_id: None,
                 occurred_at: None,
                 received_at: None,
+                unit: Vec::new(),
             };
             assert!(crate::op::validate(&full).is_ok(), "{} {:?}", o.op.kind, crate::op::validate(&full));
         }

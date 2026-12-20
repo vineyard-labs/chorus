@@ -47,6 +47,7 @@ fn message_op(account: &str, space: &str, channel: &str, member: &str, at: i64) 
         device_id: Some("phone".into()),
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     }
 }
 

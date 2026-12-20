@@ -723,6 +723,7 @@ fn vote_on(w: &mut World, voter: &str, member: &str, target: &str) -> chorus_cor
         device_id: Some("phone".into()),
         occurred_at: Some(at),
         received_at: Some(at),
+        unit: Vec::new(),
     }
 }
 

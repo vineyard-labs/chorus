@@ -1105,6 +1105,7 @@ fn make_op(
         device_id: None,
         occurred_at: None,
         received_at: None,
+        unit: Vec::new(),
     })
 }
 
@@ -1324,6 +1325,7 @@ mod member_scope_tests {
             device_id: None,
             occurred_at: None,
             received_at: None,
+            unit: Vec::new(),
         }
     }
 

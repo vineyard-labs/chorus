@@ -3143,6 +3143,7 @@ mod tests {
             device_id: Some("dev_alpha".into()),
             occurred_at: Some(1_790_000_000_000),
             received_at: Some(1_790_000_000_000),
+            unit: Vec::new(),
         };
         o.seq = Some(crate::oplog::insert(conn, &o, false, false).unwrap());
         o
