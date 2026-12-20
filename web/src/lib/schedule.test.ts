@@ -1,6 +1,31 @@
-import { expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { beforeAll, expect, it, vi } from 'vitest';
+import { core, loadCore } from './core';
+import { WebReplica } from './core/pkg/chorus_wasm.js';
+import { accountOps, ME, NOW } from './testing/lineage-fixture';
+import cases from '../../../fixtures/identity/effects/renewal.json';
 import { maintainSchedule, maybeRenewTimeRules } from './schedule';
 import type { Projection } from './sync/client';
+
+beforeAll(async () => loadCore(readFileSync(new URL('./core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
+
+it('shares the renewal contract with core', () => {
+  for (const c of cases) expect(core.maybeRenewTimeRules(c.input)).toEqual(c.expected);
+});
+
+it('projects the written schedule through core', () => {
+  const replica = new WebReplica('fixture', 1);
+  try {
+    const create = vi.fn();
+    maybeRenewTimeRules({ accountId: ME, accountScope: 'account:' + ME, mayWriteCapability: () => true, create },
+      { rows: {} } as Projection, NOW);
+    const payload = create.mock.calls[0][3];
+    const ops = JSON.parse(accountOps([], [[NOW, 'system.set', ME, payload]]));
+    ops.at(-1).v = 2;
+    replica.absorb(JSON.stringify(ops), '[]');
+    expect(JSON.parse(replica.projection()).rows.system[ME].fields.time_rules).toMatchObject(payload.time_rules);
+  } finally { replica.free(); }
+});
 
 it('time_rules_offline_dst_and_expiry_resume', () => {
   const now = Date.UTC(2026, 0, 1), day = 86400000;
@@ -18,11 +43,11 @@ it('time_rules_offline_dst_and_expiry_resume', () => {
   expect(rules.transitions).toContainEqual([Date.UTC(2026, 2, 8, 7), -240]);
   expect(rules.transitions).toContainEqual([Date.UTC(2026, 10, 1, 6), -300]);
   expect(rules.covered_until).toBeGreaterThanOrEqual(now + 365 * day);
-  fields.time_rules = { ...rules, tz_clock: 'clock', covered_until: now + 90 * day };
+  fields.time_rules = { ...rules, tz_clock: '000000000005-0001-00000002', covered_until: now + 90 * day };
   maybeRenewTimeRules(client, p, now);
   expect(create).toHaveBeenCalledTimes(1);
   maybeRenewTimeRules(client, p, now + 1);
-  expect(create.mock.calls[1][3].time_rules.tz_clock).toBe('clock');
+  expect(create.mock.calls[1][3].time_rules.tz_clock).toBe('000000000005-0001-00000002');
   fields.timezone = 'Asia/Manila';
   maybeRenewTimeRules(client, p, now);
   expect(create.mock.calls[2][3].time_rules.tz).toBe('Asia/Manila');

@@ -1,7 +1,7 @@
+import { core } from './core';
 import type { Projection, SyncClient } from './sync/client';
 
 const DAY = 86400000;
-const RENEW = 90 * DAY;
 type Writer = Pick<SyncClient, 'accountId' | 'accountScope' | 'mayWriteCapability' | 'create'>;
 
 // Intl is only used to author the explicit schedule. All readers use core's stored offsets.
@@ -37,18 +37,14 @@ function transitions(tz: string, start: number, end: number) {
 export function maybeRenewTimeRules(client: Writer, p: Projection, now: number): number {
   if (!client.mayWriteCapability('ident4')) return DAY;
   const fields = p.rows.system?.[client.accountId]?.fields;
-  const tz = typeof fields?.timezone === 'string' ? fields.timezone : 'Etc/UTC';
-  const old = fields?.time_rules as { tz: string; tz_clock?: string; covered_until: number } | undefined;
-  if (old?.tz === tz && old.covered_until - now >= RENEW) return old.covered_until - now - RENEW + 1;
-  // A zone change truncates coverage. Include the old cutoff even after a long offline gap.
-  const start = Math.min(now - 366 * DAY, old?.covered_until ?? now);
-  const end = now + 400 * DAY;
-  const time_rules = {
-    version: 1, tz, ...(old?.tz === tz && old.tz_clock ? { tz_clock: old.tz_clock } : {}),
-    transitions: transitions(tz, start, end), covered_until: end,
-  };
-  client.create('system.set', client.accountScope, client.accountId, { time_rules });
-  return DAY;
+  const input = { now, timezone: fields?.timezone, time_rules: fields?.time_rules };
+  const plan = core.maybeRenewTimeRules(input);
+  if (!plan.tz) return plan.delay;
+  const result = core.maybeRenewTimeRules({
+    ...input, transitions: transitions(plan.tz, plan.start!, plan.end!),
+  });
+  if (result.payload) client.create('system.set', client.accountScope, client.accountId, result.payload);
+  return result.delay;
 }
 
 export function maintainSchedule(client: Writer & Pick<SyncClient, 'projection' | 'subscribe'>) {

@@ -974,6 +974,11 @@ impl CoreReplica {
 
 // ---- R2r device resolver bindings (IDENTITY_STEP2 row R2r) ----
 
+#[uniffi::export]
+pub fn maybe_renew_time_rules(input: String) -> Result<String, CoreError> {
+    wrap(api::maybe_renew_time_rules(&input))
+}
+
 /// The device resolver DTO (`chorus_core::api::identity_resolve`): `cfg` is `{config}` or
 /// `{projection, account}`, `moment` is `{at, presence, reader?, chats?, query?}`.
 #[uniffi::export]

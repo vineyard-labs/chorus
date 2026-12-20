@@ -830,6 +830,11 @@ impl WebReplica {
 
 // ---- R2r device resolver bindings (IDENTITY_STEP2 row R2r) ----
 
+#[wasm_bindgen(js_name = "maybeRenewTimeRules")]
+pub fn maybe_renew_time_rules(input: &str) -> Result<String, JsError> {
+    wrap(api::maybe_renew_time_rules(input))
+}
+
 /// The device resolver DTO (`chorus_core::api::identity_resolve`): `cfg` is `{config}` or
 /// `{projection, account}`, `moment` is `{at, presence, reader?, chats?, query?}`.
 #[wasm_bindgen(js_name = "identityResolve")]

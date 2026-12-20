@@ -1,0 +1,6 @@
+[
+  {"input":{"now":1728000000000,"time_rules":{"tz":"Etc/UTC","covered_until":1735776000000}},"expected":{"delay":1}},
+  {"input":{"now":1728000000001,"time_rules":{"tz":"Etc/UTC","covered_until":1735776000000,"tz_clock":"000000000005-0001-00000002"}},"expected":{"delay":86400000,"tz":"Etc/UTC","start":1696377600001,"end":1762560000001}},
+  {"input":{"now":1728000000000,"timezone":"Asia/Manila","time_rules":{"tz":"UTC","covered_until":1684800000000,"tz_clock":"stale"},"transitions":[[1684800000000,480]]},"expected":{"delay":86400000,"payload":{"time_rules":{"version":1,"tz":"Asia/Manila","covered_until":1762560000000,"transitions":[[1684800000000,480]]}}}},
+  {"input":{"now":1728000000000,"time_rules":{"tz":"Etc/UTC","covered_until":0}},"expected":{"delay":86400000,"tz":"Etc/UTC","start":1696377600000,"end":1762560000000}}
+]

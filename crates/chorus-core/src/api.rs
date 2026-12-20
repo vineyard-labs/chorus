@@ -2863,6 +2863,11 @@ struct IdentityResolutionOut<'a> {
     next_expiry_ms: Option<i64>,
 }
 
+/// See [crate::schedule] for the two-pass platform sampling contract.
+pub fn maybe_renew_time_rules(input: &str) -> Result<String, String> {
+    crate::schedule::maybe_renew_time_rules(&parse("schedule", input)?).map(|v| js(&v))
+}
+
 /// R2r: device resolver bridge (`identityResolve(cfg, moment)` in wasm and UniFFI).
 ///
 /// `cfg_json` carries `{config}` (a full `identity::Config`, as fixtures use) or

@@ -175,6 +175,10 @@ export const core = {
    *  §5.4.1). Only `lib/duals.ts` asks (D-443). */
   identityShown: (projection: Json, accountId: string, at: number): Shown => JSON.parse(wasm.identityShown(JSON.stringify(projection), accountId, at)),
   /** R2r: the device resolver DTO through core's one JSON entry point (IDENTITY_STEP2 row R2r). */
+  maybeRenewTimeRules: (input: object): {
+    delay: number; tz?: string; start?: number; end?: number;
+    payload?: { time_rules: { tz: string; tz_clock?: string; covered_until: number } };
+  } => JSON.parse(wasm.maybeRenewTimeRules(JSON.stringify(input))),
   identityResolve: (cfg: IdentityCfg, moment: IdentityMoment): IdentityResolution =>
     JSON.parse(wasm.identityResolve(JSON.stringify(cfg), JSON.stringify(moment))),
   /** R2r: all four D-540 starter templates, keyed `contains`, `dual`, `equivalent`, `overseer`;
