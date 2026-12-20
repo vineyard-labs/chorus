@@ -14,7 +14,9 @@ The wall-clock budget tests (TIMING_TESTS) are skipped by every other run: their
 on a quiet machine, so another checkout compiling fails them without saying anything about the
 commit. Each name is checked against `cargo test -- --list` first, so a renamed test fails the run
 instead of silently leaving the list. The load-sensitive tests (LOAD_SENSITIVE_TESTS) are treated
-the same way: skipped by default, run by --perf alone, under the same name check.
+the same way: skipped by default, run by --perf alone, under the same name check. Before the timed
+loop starts, --perf runs the first selected timing test once untimed and discards its result so the
+binaries, page cache and CPU frequency are warm.
 
 It also runs scripts/api-check.py (docs/API.md documents every route).
 
@@ -139,6 +141,17 @@ def perf_args(name):
     `cargo test` never times them; without `--include-ignored` the perf pass reported them as
     ignored and passed without measuring anything (found 2026-12-15, wave-1 batch)."""
     return ['--include-ignored', '--nocapture', name]
+
+
+def run_perf_warmup(profile, name, env=None):
+    """Run one selected timing test untimed and discard its result so test binaries, OS page cache
+    and CPU frequency are warm before the first measured budget test runs."""
+    cmd = cargo_test(profile, perf_args(name))
+    print(f'\n▶ {" ".join(cmd)}  (untimed warm-up, result discarded)', flush=True)
+    started = time.monotonic()
+    subprocess.run(cmd, cwd=ROOT, env={**os.environ, **(env or {})},
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    TIMES.append((time.monotonic() - started, f'warm-up: {" ".join(cmd)}'))
 
 
 def listed_tests(profile):
@@ -295,8 +308,12 @@ def main():
             # only hold in optimised builds. Without release's link-time work (Cargo.toml, D-118).
             profile, env = 'gate', None
         if perf:
-            # only the budget and load-sensitive tests, each alone and in series (merges, deploys)
-            for name in timing_tests(profile):
+            # only the budget and load-sensitive tests, each alone and in series (merges, deploys);
+            # warm up once with the first selected test (untimed) so cold startup doesn't trip it
+            selected = timing_tests(profile)
+            if selected:
+                run_perf_warmup(profile, selected[0], env=env)
+            for name in selected:
                 run(cargo_test(profile, perf_args(name)), env=env)
         else:
             # both lists are skipped: they fail for another checkout's compile, not the commit

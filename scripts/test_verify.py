@@ -92,6 +92,36 @@ class PerfArgsTests(unittest.TestCase):
         self.assertIn('--include-ignored', verify.perf_args('resolve_500_members'))
         self.assertEqual(verify.perf_args('x')[-1], 'x')
 
+    def test_perf_pass_warms_up_before_timed_tests(self):
+        order = []
+        with (
+            patch.object(sys, "argv", ["verify.py", "--perf", "--changed=HEAD"]),
+            patch.object(verify, "changed_paths", return_value=["crates/chorus-core/src/lib.rs"]),
+            patch.object(verify, "timing_tests", return_value=["first_budget", "second_budget"]),
+            patch.object(verify, "run_perf_warmup", side_effect=lambda p, n, env=None: order.append(("warmup", p, n))),
+            patch.object(verify, "run", side_effect=lambda cmd, **kw: order.append(("run", cmd)) if cmd[:2] == ["cargo", "test"] and "first_budget" in cmd or "second_budget" in cmd else None),
+            patch.object(verify, "bundle_budgets"),
+            patch.object(os.path, "isdir", return_value=False),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            verify.main()
+        self.assertEqual(order[0], ("warmup", "gate", "first_budget"))
+        self.assertEqual(order[1][0], "run")
+        self.assertIn("first_budget", order[1][1])
+        self.assertEqual(order[2][0], "run")
+        self.assertIn("second_budget", order[2][1])
+
+    def test_perf_warmup_discards_exit_code(self):
+        fake = unittest.mock.Mock(returncode=101)
+        with (
+            patch.object(verify.subprocess, "run", return_value=fake) as sub,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            verify.run_perf_warmup("gate", "first_budget")
+        sub.assert_called_once()
+        self.assertEqual(sub.call_args.kwargs["stdout"], verify.subprocess.DEVNULL)
+        self.assertEqual(sub.call_args.kwargs["stderr"], verify.subprocess.DEVNULL)
+
 
 class WasmBudgetTests(unittest.TestCase):
     def make_dist(self, root, wasm_bytes):
