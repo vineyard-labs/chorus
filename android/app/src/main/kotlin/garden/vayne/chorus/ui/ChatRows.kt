@@ -33,12 +33,12 @@ internal fun chatListRows(model: Model, viewingAs: String?, accountId: String, d
         if (candidate.kind == "thread") return@mapNotNull null // threads live under their parent
         val home = model.spaces.find { it.id == candidate.spaceId } ?: return@mapNotNull null
         // a member's private chats only while one of them is here (D-097, D-098)
-        if (!ChatOrganize.privateVisible(candidate, home, model.current, viewingAs, prefs.hidePrivate, ownIds,
+        if (!exclusions.acting && !ChatOrganize.privateVisible(candidate, home, model.current, viewingAs, prefs.hidePrivate, ownIds,
                 inside = { garden.vayne.chorus.data.Subsystems.including(model, it) }, lineage = model.lineage)) return@mapNotNull null
         if (!exclusions.visible(candidate)) return@mapNotNull null
         val clearedAt = prefs.hiddenChats[candidate.id]
         val visible = model.chatMessages[candidate.id].orEmpty().filter {
-            memberVisible(it, home.kind, model.current, viewingAs, model.lineage, ownIds) && accountVisible(it, home.kind, accountId) &&
+            memberVisible(it, home.kind, model.current, viewingAs, model.lineage, ownIds, model) && accountVisible(it, home.kind, accountId) &&
                 (clearedAt == null || it.occurredAt > clearedAt)
         }
         // cleared for us: gone until something newer arrives

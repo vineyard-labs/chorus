@@ -144,7 +144,7 @@ class ChatExclusionsTest {
         }
     }
 
-    @Test fun copyIsExactAndStatedCapsStayAtIdent2() {
+    @Test fun copyIsExactAndStatedCapsIncludeIdent4() {
         assertEquals("Advanced", ChatExclusions.ADVANCED)
         assertEquals("Exclude members", ChatExclusions.HEADING)
         assertEquals("Hides this chat from your lists while any excluded member is here.", ChatExclusions.exclusionCopy("internal"))
@@ -153,7 +153,7 @@ class ChatExclusionsTest {
         assertEquals(dmShared, ChatExclusions.exclusionCopy("shared"))
         assertEquals(dmShared, ChatExclusions.exclusionCopy("other"))
         assertEquals(dmShared, ChatExclusions.exclusionCopy(null))
-        assertEquals(listOf("ident2"), CapabilityAck.STATED_CAPS)
+        assertEquals(listOf("ident2", "ident4"), CapabilityAck.STATED_CAPS)
     }
 
     @Test fun prefParserMatchesWebPendingPrecedenceAndMalformedValues() {
@@ -260,7 +260,7 @@ class ChatExclusionsTest {
     @Test fun inseparableNoteShowsBeforeTheFirstSavedExclusion() {
         val p = projection(prefs = emptyMap(), withInseparable = true)
         val clean = Model.parse(p, ACCOUNT, now = NOW)
-        assertNull(clean.identityProjection)
+        assertNotNull(clean.identityProjection)
         val model = clean.forExclusionEditor(p, ACCOUNT)
         assertTrue(model.accountPrefs.chatExclusions.isEmpty())
         assertNotNull(model.identityProjection)
@@ -423,13 +423,92 @@ class ChatExclusionsTest {
         assertFalse(view3.document(rootHidden.searchMessages.first { it.id == "mthread" }))
     }
 
+    private fun actingProjection(until: Long, blocked: Boolean = false): JSONObject {
+        val p = projection(if (blocked) mapOf("quiet" to listOf("c")) else emptyMap(), listOf("a", "b"), true)
+        val rows = p.getJSONObject("rows")
+        rows.getJSONObject("channel").getJSONObject("quiet").getJSONObject("fields")
+            .put("kind", "member_dm").put("space_id", "direct").put("member_ids", array("a"))
+        rows.getJSONObject("relationship").getJSONObject("r1").getJSONObject("fields")
+            .put("until_at", until).put("inseparable", false).put("see", "both").put("act", "off")
+            .put("side", "both").put("posts", "both").put("shown", "both").put("listed", "both")
+            .put("see_messages", "both").put("present", fields("reading" to "both", "mentions" to "both"))
+        return p
+    }
+
+    @Test fun android_acting_effects_and_expiry_refresh() {
+        val until = System.currentTimeMillis() + 60000
+        val model = Model.parse(actingProjection(until), ACCOUNT)
+        val quiet = model.channels.first { it.id == "quiet" }
+        val id = deviceIdentity(model, ACCOUNT)!!
+        assertTrue("c" in ProfilePresentation.postAuthorIds(model, "a"))
+        assertTrue("c" in ChatPresentation.aligned(model, listOf("a")))
+        assertTrue("c" in model.audience(setOf("a")))
+        assertTrue(model.pool(ACCOUNT, "mentions").any { it.optString("member") == "c" })
+        assertTrue(model.shownCurrent.any { it.subjectId == "c" })
+        assertEquals(until, DeviceChatRefresh.earliestExpiry(model, until - 1))
+        assertFalse("c" in id.query(fields("member" to "a"), until).ids("profilePosts"))
+        assertFalse("c" in deviceChatGuard(model, ACCOUNT, now = until).readers(quiet, listOf("a","c")))
+        DeviceChatRefresh.resume()
+        assertTrue("c" in ProfilePresentation.postAuthorIds(model, "a"))
+    }
+
+    @Test fun strictSearchAndRecordedMessageViewers() {
+        val p = actingProjection(System.currentTimeMillis() + 60000)
+        val rows = p.getJSONObject("rows")
+        rows.getJSONObject("pref").put("$ACCOUNT||chat.hide_private", prefRow(false))
+        rows.getJSONObject("channel").getJSONObject("general").getJSONObject("fields")
+            .put("kind", "member_dm").put("member_ids", array("arch"))
+        val model = Model.parse(p, ACCOUNT)
+        assertTrue(ChatOrganize.shown(model)("general"))
+        assertFalse(SearchVisibility(model, ACCOUNT).message(message(model, "mgeneral")))
+        assertTrue(model.listedBeside("a").isNotEmpty())
+        assertTrue(model.messageReasons(setOf("c"), null).isNotEmpty())
+        assertTrue(model.messageReasons(setOf("a"), null).isEmpty())
+    }
+
+    @Test fun coConsciousDefaultUsesCountedAuthorship() {
+        val p = projection(emptyMap())
+        p.getJSONObject("fronts").getJSONObject(ACCOUNT).getJSONArray("current")
+            .getJSONObject(0).put("level", "cocon")
+        assertEquals("a", ChatSpeaker.pick(Model.parse(p, ACCOUNT), "quiet"))
+    }
+
+    @Test fun readMarksRequireVisibilityButNotSpeech() {
+        for (blocked in listOf(false, true)) {
+            val model = Model.parse(actingProjection(System.currentTimeMillis() + 60000, blocked), ACCOUNT)
+            val quiet = model.channels.first { it.id == "quiet" }
+            assertFalse(deviceChatGuard(model, ACCOUNT).maySpeak(quiet, "c"))
+            assertEquals(if (blocked) listOf("", "a") else listOf("", "a", "c"),
+                ReadTracking.readersFor(model, "quiet", true))
+        }
+    }
+
+    @Test fun batchListAndComposerAcrossMessageDelta() {
+        val p = actingProjection(NOW + 100)
+        val model = Model.parse(p, ACCOUNT, now = NOW)
+        var calls = 0
+        val resolver: IdentityResolveFn = { cfg, moment -> calls++; defaultIdentityResolver(cfg, moment) }
+        fun run(m: Model) {
+            val guard = deviceChatGuard(m, ACCOUNT, now = NOW, resolver = resolver)
+            m.channels.forEach { guard.visible(it) }
+            val quiet = m.channels.first { it.id == "quiet" }
+            m.members.forEach { guard.maySpeak(quiet, it.id) }
+            assertEquals(listOf("a", "c"), guard.readers(quiet, listOf("a", "b", "c", "foreign")))
+            assertEquals(2, calls)
+        }
+        run(model)
+        Model.applyDelta(p, fields("rows" to fields("message" to fields("new" to row(fields(
+            "channel_id" to "quiet", "text" to "hello", "authors" to array("a"), "occurred_at" to NOW))))))
+        run(Model.parse(p, ACCOUNT, now = NOW, previous = model))
+    }
+
     @Test fun identityCacheReusesUntilExpiryAndFailedResolverIsNotCached() {
         val model = Model.parse(projection(prefs = mapOf("quiet" to listOf("b")), fronts = listOf("b")), ACCOUNT, now = NOW)
         val quiet = model.channels.first { it.id == "quiet" }
         var calls = 0
         val resolver: IdentityResolveFn = { _, _ ->
             calls++
-            JSONObject().put("chatAccess", JSONObject().put("visible", true)).put("nextExpiryMs", NOW + 100).toString()
+            JSONObject().put("deviceList", JSONObject().put("quiet", true)).put("nextExpiryMs", NOW + 100).toString()
         }
         val guard = deviceChatGuard(model, ACCOUNT, now = NOW, resolver = resolver)
         assertTrue(guard.visible(quiet))
@@ -461,8 +540,8 @@ class ChatExclusionsTest {
         val resolver: IdentityResolveFn = { _, _ ->
             calls++
             val open = calls >= 2
-            JSONObject().put("chatAccess", JSONObject().put("visible", open))
-                .put("maySpeak", open)
+            JSONObject().put("deviceList", JSONObject().put("quiet", open))
+                .put("deviceSpeakers", if (open) array("a") else array())
                 .put("nextExpiryMs", if (open) JSONObject.NULL else NOW + 1000).toString()
         }
         val guard = deviceChatGuard(model, ACCOUNT, now = NOW, resolver = resolver)
@@ -493,8 +572,8 @@ class ChatExclusionsTest {
         var open = false
         val resumeResolver: IdentityResolveFn = { _, _ ->
             resumeCalls++
-            JSONObject().put("chatAccess", JSONObject().put("visible", open))
-                .put("maySpeak", open)
+            JSONObject().put("deviceList", JSONObject().put("quiet", open))
+                .put("deviceSpeakers", if (open) array("a") else array())
                 .put("nextExpiryMs", NOW + 5000).toString()
         }
         val before = deviceChatGuard(resumeModel, ACCOUNT, now = NOW, resolver = resumeResolver)
@@ -537,7 +616,7 @@ class ChatExclusionsTest {
     @Test fun firstDraftArmsAndAdvancesTheWakeEvenWhenAlreadyDue() = runBlocking {
         val p = projection(prefs = emptyMap(), withInseparable = true)
         val clean = Model.parse(p, ACCOUNT, now = NOW)
-        assertNull(clean.identityProjection)
+        assertNotNull(clean.identityProjection)
         val model = clean.forExclusionEditor(p, ACCOUNT)
         var now = NOW
         val revision = DeviceChatRefresh.revision.value
@@ -984,6 +1063,25 @@ class ChatExclusionsTest {
         val inherited = ChatExclusions.inheritedExclusions(model, "thread")
         assertEquals("root", inherited?.parentName)
         assertEquals(listOf("Ember"), inherited?.names)
+    }
+
+    @Test fun relationshipEffectsStayInIdentityBridge() {
+        val effect = """(?:see|act|present|see_messages|seeMessages|inseparable)"""
+        val access = Regex("""(?:\.\s*|\w\s*::\s*)\x60?$effect\b(?!\s*\()|["'](?:see|act|see_messages|seeMessages|inseparable)["']|(?:\[|(?:get|opt)\w*\(|=\s*)\s*"present"\s*(?:\]|\)|$)|\b(?:val|var)\s*\([^)]*\b$effect\b|\{[ \t]*\([^)]*\b$effect\b""", RegexOption.MULTILINE)
+        fun reads(source: String): Boolean = access.containsMatchIn(
+            source.replace(Regex(""""\s*\+\s*""""), ""))
+        for (bad in listOf("row.see", "row?.act", "row.present", "row::seeMessages",
+            "row[\"inseparable\"]", "row.optString(\"see_messages\")", "val key = \"act\"",
+            "row[\"se\" + \"e\"]", "val (id, see) = row", "rows.map { (_, present) -> present }"))
+            assertTrue(bad, reads(bad))
+        val offenders = sourceFiles().filter { (path, source) ->
+            path != "data/IdentityDevice.kt" && reads(when (path) {
+                "data/Duals.kt" -> source.replace(Regex("""private val KEPT = listOf\([^)]*\)"""), "")
+                "data/Front.kt" -> source.replace("m.layerId, m.present, frontId, m.primary", "")
+                else -> source
+            })
+        }
+        assertTrue(offenders.keys.toString(), offenders.isEmpty())
     }
 
     @Test fun onlyTheDeviceBridgeReadsCoreIdentityAndTheOwnerKey() {

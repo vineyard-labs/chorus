@@ -138,7 +138,11 @@ object ChatManage {
     fun inheritedSides(channel: ChatChannel, model: Model, own: Set<String>, parentHint: ChatMessage? = null, parentChannelHint: ChatChannel? = null): Sides? {
         val root = parentChannel(channel, model, parentHint, parentChannelHint) ?: return null
         return sides(root, model.spaces.firstOrNull { it.id == root.spaceId }, own)
-            ?.let { it.copy(mine = Subsystems.including(model, it.mine)) }
+            ?.let {
+                val mine = if (model.acting) model.identity()?.privateSpeakers(root.id).orEmpty()
+                else Subsystems.including(model, it.mine)
+                it.copy(mine = mine)
+            }
     }
 
     /** Authors checked before entering async staging: parsed authors for text, explicit speaker for blank sends. */

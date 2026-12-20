@@ -37,6 +37,11 @@ data class FrontScene(
         /** A front as it shows (IDENTITY §5.4.1): one of each dual, and nobody away whose alternate is
          * on it. Who is really on it stays in [entries]: the switcher and history build from them. */
         fun shown(model: Model, frontId: String, entries: List<Entry>, accountId: String?): FrontScene {
+            if (model.acting) {
+                val scene = build(model, frontId, model.onFront(frontId, entries), accountId)
+                val here = entries.map { it.subjectId }.toSet()
+                return scene.copy(away = model.listed(scene.away.filterNot { it.id in here }))
+            }
             val duals = model.duals ?: return build(model, frontId, entries, accountId)
             val scene = build(model, frontId, duals.front(frontId, entries), accountId)
             return scene.copy(away = duals.away(scene.away, entries) { it.id })

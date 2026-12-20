@@ -1,5 +1,7 @@
 package garden.vayne.chorus.ui
 
+import garden.vayne.chorus.data.listedBeside
+
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -220,6 +222,7 @@ fun Home(chorus: Chorus, model: Model, onFronts: () -> Unit = {}, onHistory: (St
     val swap: @Composable (Entry) -> Unit = { e -> FrontSwap(model, frontId, entries, e) { x -> open(x) } }
     fun lineFor(e: Entry): String? {
         val status = if (view.preset != Preset.Simple && e.subjectType == "member") statuses[e.subjectId] else null
+        if (e.subjectType == "member") model.listedBeside(e.subjectId).takeIf { it.isNotEmpty() }?.let { return it.joinToString(" · ") }
         if (status != null) return status
         val pronouns = if (e.subjectType == "member") model.member(e.subjectId)?.pronouns?.takeIf { it.isNotBlank() } else null
         val at = since[e.subjectId]?.let { "since ${time.format(Date(it))}" }

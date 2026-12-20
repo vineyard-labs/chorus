@@ -1,5 +1,8 @@
 package garden.vayne.chorus.ui
 
+import garden.vayne.chorus.data.pool
+import garden.vayne.chorus.data.messageReasons
+
 import garden.vayne.chorus.InspectionDialogContent
 
 import kotlinx.coroutines.TimeoutCancellationException
@@ -375,7 +378,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val here = Lineage.resolveEntries(model.lineage, model.current).filter { it.subjectType == "member" }.map { it.subjectId }
     val keptRaw = remember(model, channel, space) { channel?.let { ChatManage.keptMembers(it, model, model.knownMemberIds) }.orEmpty() }
     val replyClosed = remember(model.lineage, keptRaw) { Lineage.closedFor(model.lineage, keptRaw) != null }
-    val keptTo = remember(model.members, model.lineage, channel, space) { channel?.let { ChatManage.inheritedSides(it, model, model.knownMemberIds) }?.mine }
+    val keptTo = remember(model, channel, space, chatRefresh) { channel?.let { ChatManage.inheritedSides(it, model, model.knownMemberIds) }?.mine }
     val outerWritableIds = remember(model, chorus.device?.accountId, keptTo) {
         ChatSpeaker.paneCandidates(model, chorus.device?.accountId.orEmpty(), keptTo).mapTo(LinkedHashSet()) { it.id }
     }
@@ -526,7 +529,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
     val locked = channel != null && !shownNow(channel.id)
     val shownMessages = if (locked) emptyList() else history.messages(model,model.chatMessages[channel?.id].orEmpty()).filter {
         (loadedHistory==null || jumpVisibility.message(it)) &&
-        space != null && memberVisible(it, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds) &&
+        space != null && memberVisible(it, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds, model) &&
             accountVisible(it, space.kind, chorus.device?.accountId.orEmpty()) && (clearedAt == null || it.occurredAt > clearedAt)
     }
     // Notes (F5.19): All, #tags most used first, #from chats; core finds the tags
@@ -569,7 +572,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         if (!model.accountPrefs.readPerMember || readerId.isNullOrEmpty()) emptyList() else messages.filter { it.id in catchUp.unreadIds && ChatPresentation.mentionsMember(it, readerId) }
     }
 
-    LaunchedEffect(channel?.id, space?.id, messages.lastOrNull()?.id, readMarks,
+    LaunchedEffect(channel?.id, space?.id, messages.lastOrNull()?.id, readMarks, model.answers, chatRefresh,
         model.current, model.accountPrefs.readPerMember, chorus.device?.accountId, staging,
         model.namedFronts, model.speakerDefaults[channel?.id], conversationOpen, expanded, active, requestedSpace, requestedChannel) {
         val latest = messages.lastOrNull() ?: return@LaunchedEffect
@@ -654,7 +657,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         val window = stageWindow?.takeIf { it.channelId == channel.id && it.accountId == chorus.device?.accountId &&
             it.spaceKind == space?.kind && it.viewingAs == viewingAs && it.front == model.current }?.window
         val stageMessages = window?.messages?.filter {
-            space != null && memberVisible(it, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds) &&
+            space != null && memberVisible(it, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds, model) &&
                 accountVisible(it, space.kind, chorus.device?.accountId.orEmpty()) && (clearedAt == null || it.occurredAt > clearedAt)
         } ?: messages
         ChatStage(chorus, channel, stageMessages, model, foreignAuthors, capturing,
@@ -1193,7 +1196,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
         }
         // F5.2: the pinned banner; tapping shows the pin and steps to the next one
         val pins = if (paneLocked) emptyList() else model.pinnedMessages[channel?.id].orEmpty().filter {
-            space != null && memberVisible(it, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds) &&
+            space != null && memberVisible(it, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds, model) &&
                 accountVisible(it, space.kind, chorus.device?.accountId.orEmpty())
         }
         var pinStep by remember(channel?.id) { mutableStateOf(0) }
@@ -1348,6 +1351,7 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                 else message.accountId != null && message.accountId != chorus.device?.accountId
                 ChatMessageCard(message, model, shownAuthors, chorus, unseenByMessage[message.id].orEmpty(),
                     heldMessages[message.id], actingMemberId = replySpeakerId, voterId = actingId, aligned = alignedIds, tick = ticksByMessage[message.id],
+                    audienceReader = viewingAs,
                     reactions = model.messageReactions[message.id].orEmpty(),
                     onForward = if (heldMessages[message.id] == null) ({ forwarding = message }) else null,
                     onPin = if (heldMessages[message.id] == null) ({ pin(message, acting) }) else null,
@@ -1515,7 +1519,11 @@ fun Chat(chorus: Chorus, model: Model, requestedSpace: String? = null,
                             maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                         val caption = when (choice.type) {
                             "member" -> choice.id?.let(mentionLayers::get) ?: choice.handle?.let { "@$it" }
-                            "front" -> "whoever fronts when it arrives"
+                            "front" -> {
+                                val frontId = channel?.let { ChatSpeaker.frontOf(model, it.id) } ?: senderAccount
+                                val names = model.pool(frontId, "mentions").mapNotNull { model.member(it.optString("member"))?.shownName }
+                                if (names.isEmpty()) "whoever fronts when it arrives" else "Now · " + names.joinToString(", ")
+                            }
                             else -> null
                         }
                         caption?.let { Text(it, color = p.ink3, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1) }
@@ -2071,6 +2079,7 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
     chorus: Chorus, unseenBy: List<String>, held: HeldMessage?, actingMemberId: String?, onReply: () -> Unit,
     /** Authors whose messages sit on our side (D-103); null: just the acting speaker's. */
     aligned: Set<String>? = null,
+    audienceReader: String? = null,
     onReplyPrivately: (() -> Unit)?, onEdit: (() -> Unit)?,
     reactions: List<ChatReaction> = emptyList(), onReact: ((String, Boolean) -> Unit)? = null,
     /** D-142: our members who may react here; with two or more, holding a reaction chooses who. */
@@ -2327,6 +2336,13 @@ internal fun ChatMessageCard(message: ChatMessage, model: Model, foreignAuthors:
         }
     }
     if (menuOpen) Drawer({ menuOpen = false }) {
+        if (message.visibilityMode == "members") {
+            val reasons = model.messageReasons(message.visibleMemberIds, audienceReader)
+            if (reasons.isNotEmpty()) {
+                Text("Message info", color = p.ink, fontWeight = FontWeight.SemiBold)
+                for (reason in reasons) Text(reason, color = p.ink3, fontSize = 13.sp)
+            }
+        }
         var allEmoji by remember(message.id) { mutableStateOf(false) }
         var moreOpen by remember(message.id) { mutableStateOf(false) }
         // what it said before (SPEC §5.3), fetched when asked and shown under its date here

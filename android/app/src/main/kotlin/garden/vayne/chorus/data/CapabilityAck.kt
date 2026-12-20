@@ -145,9 +145,8 @@ class CapabilityAck {
     }
 
     companion object {
-        /** Exact names this build implements and states in `hello.caps` (D-536). R2c keeps this at
-         * `ident2` only: `ident4` is not stated until the writer-complete R2d1/R2e1 integration. */
-        val STATED_CAPS: List<String> = listOf("ident2")
+        /** Exact names in hello.caps (D-536). Writing still requires the matching writable welcome. */
+        val STATED_CAPS: List<String> = listOf("ident2", "ident4")
 
         /** Parse `enabled_caps`: absent, not an array, or any non-string entry -> empty (fail closed). */
         fun parseEnabledCaps(welcome: JSONObject): List<String> {

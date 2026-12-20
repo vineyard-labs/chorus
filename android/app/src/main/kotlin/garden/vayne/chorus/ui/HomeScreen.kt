@@ -1,5 +1,7 @@
 package garden.vayne.chorus.ui
 
+import garden.vayne.chorus.data.listedBeside
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -447,6 +449,7 @@ private fun FrontingNowCard(model: Model, scene: FrontScene, entries: List<Entry
             for ((e, l) in here.take(12)) model.subject(e.subjectType, e.subjectId)?.let { s ->
                 Column(Modifier.widthIn(max = 120.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     PresenceFace(s, l) { onFace(s) }
+                    if (e.subjectType == "member") for (label in model.listedBeside(e.subjectId)) Text(label, fontSize = 12.sp)
                     FrontSwap(model, scene.frontId, entries, e) { x -> model.subject(x.subjectType, x.subjectId)?.let(onFace) }
                 }
             }

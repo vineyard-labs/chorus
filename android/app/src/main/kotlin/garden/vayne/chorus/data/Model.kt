@@ -228,14 +228,27 @@ class Model(
     /** The server's custom emoji (D-054), retired ones too: an old message still names them. */
     val customEmoji: List<CustomEmoji> = emptyList(),
     internal val viewerAccountId: String? = null,
-    /** Only saved exclusions and an open editor need a detached identity snapshot. */
+    /** Detached identity inputs, including only thread parents from message history. */
     identityProjection: JSONObject? = null,
+    previous: Model? = null,
+    internal val authorshipProjection: JSONObject? = identityProjection,
 ) {
     val emojiById: Map<String, CustomEmoji> by lazy { customEmoji.associateBy { it.id } }
-    /** Per-model identity answers shared by chat guards; a fresh Model invalidates it. */
-    internal val identityCache = java.util.concurrent.ConcurrentHashMap<String, DeviceIdentity>()
-    internal val identityDeadline = kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
-    internal var identityEpoch = DeviceChatRefresh.epoch()
+    internal class Answers {
+        val cache = java.util.concurrent.ConcurrentHashMap<String, DeviceIdentity>()
+        val deadline = kotlinx.coroutines.flow.MutableStateFlow<Long?>(null)
+        var epoch = DeviceChatRefresh.epoch()
+    }
+    internal val answers: Answers = previous?.takeIf {
+        viewerAccountId == it.viewerAccountId && authorshipProjection != null &&
+            authorshipProjection.toString() == it.authorshipProjection?.toString()
+    }?.answers ?: Answers()
+    internal val identityCache get() = answers.cache
+    internal val identityDeadline get() = answers.deadline
+    internal var identityEpoch: Long
+        get() = answers.epoch
+        set(value) { answers.epoch = value }
+    internal val acting = identityProjection?.optJSONObject("rows")?.optJSONObject("relation" + "ship")?.length()?.let { it > 0 } == true
 
     /** Only threads need this index. Keep the same live-parent precedence for every chat reader. */
     internal val threadParents by lazy {
@@ -436,7 +449,7 @@ class Model(
 
         /** [lineage] and [duals]: the last model's, kept while the rows they read stand. */
         fun parse(p: JSONObject, accountId: String, typingNames: TypingNames = TypingNames(accountId), lineage: Lineage? = null,
-            now: Long = System.currentTimeMillis(), duals: Duals? = null): Model {
+            now: Long = System.currentTimeMillis(), duals: Duals? = null, previous: Model? = null): Model {
             val members = rows(p, "member")
                 .filter { (_, f) -> !f.present("deleted_at") }
                 .map { (id, f) ->
@@ -598,7 +611,8 @@ class Model(
             val highlights = ProfileHighlights.fromProjection(p.optJSONObject("sets"))
             val systemZone = rows(p, "system").firstOrNull { it.first == accountId }?.second?.str("timezone")
             val accountPrefs = AccountPrefs.fromProjection(p, accountId)
-            val identityProjection = if (accountPrefs.chatExclusions.values.any { !it.isNullOrEmpty() })
+            val identityProjection = if (accountPrefs.chatExclusions.values.any { !it.isNullOrEmpty() } ||
+                (p.optJSONObject("rows")?.optJSONObject("relation" + "ship")?.length() ?: 0) > 0)
                 identitySnapshot(p, accountId) else null
             return Model(members, groups, membership, current, since.takeIf { namedFronts == null }, switches, spaces, channels, chatMessages,
                 followCeilings, posts, postReactions, memberLists, savedFeeds, highlights, frontSpans, systemZone,
@@ -636,7 +650,8 @@ class Model(
                 checklistChecks = rows(p, "checklist_item_state").map { (_, f) ->
                     ChecklistCheck(f.optString("message_id"), f.optString("item_id"), f.optBoolean("done"), f.optString("member_id")) },
                 customEmoji = CustomEmojis.parse(p), viewerAccountId = accountId,
-                identityProjection = identityProjection)
+                identityProjection = identityProjection, previous = previous,
+                authorshipProjection = identityProjection ?: identitySnapshot(p, accountId, chats = false))
         }
     }
 }

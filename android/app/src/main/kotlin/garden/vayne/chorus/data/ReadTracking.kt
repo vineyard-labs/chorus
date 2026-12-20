@@ -45,6 +45,18 @@ object ReadTracking {
         legacy: (Boolean, String) -> String = ::readReaders,
         forFront: (Boolean, String, String) -> String = ::readReadersForFront,
     ): List<String> {
+        if (perMember && (model.acting || model.accountPrefs.chatExclusions.isNotEmpty())) {
+            val account = model.viewerAccountId ?: return listOf("")
+            val channel = model.channels.firstOrNull { it.id == channelId } ?: return listOf("")
+            val own = deviceChatGuard(model, account).readers(channel, model.members.map { it.id })
+            val frontId = ChatSpeaker.frontOf(model, channelId) ?: account
+            val candidates = model.pool(frontId, "reading").map {
+                org.json.JSONObject().put("subject_type", "member").put("subject_id", it.getString("member"))
+                    .put("layer_id", it.optJSONArray("layers")?.optString(0).orEmpty()).put("is_primary", it.optBoolean("primary"))
+            }
+            val result = JSONArray(forFront(true, JSONArray(candidates).toString(), JSONArray(own).toString()))
+            return (0 until result.length()).map { result.getString(it) }
+        }
         val named = model.namedFronts ?: return readers(perMember, model.current, legacy)
         val front = named.resolved[ChatSpeaker.frontOf(model, channelId)]?.takeIf { !it.deleted }
         val pool = JSONArray().apply { front?.purposeCandidates?.get("reading").orEmpty().forEach { put(it.toJson()) } }

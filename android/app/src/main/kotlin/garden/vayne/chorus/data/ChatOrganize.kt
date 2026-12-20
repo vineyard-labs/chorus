@@ -69,8 +69,8 @@ object ChatOrganize {
             }
             if (c.kind == "thread") return false
             val space = spaces[c.spaceId] ?: return false
-            return privateVisible(c, space, model.current, viewingAs, model.accountPrefs.hidePrivate, own,
-                inside = { Subsystems.including(model, it) }, lineage = model.lineage) && guard.visible(c)
+            return (guard.acting || privateVisible(c, space, model.current, viewingAs, model.accountPrefs.hidePrivate, own,
+                inside = { Subsystems.including(model, it) }, lineage = model.lineage)) && guard.visible(c)
         }
         return { ok(it, 0) }
     }
@@ -102,7 +102,7 @@ object ChatOrganize {
         if (!shown(model, viewingAs, accountId)(message.channelId)) return null
         val channel = model.channels.firstOrNull { it.id == message.channelId } ?: return null
         val space = model.spaces.firstOrNull { it.id == channel.spaceId } ?: return null
-        if (!memberVisible(message, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds) || !accountVisible(message, space.kind, accountId)) return null
+        if (!memberVisible(message, space.kind, model.current, viewingAs, model.lineage, model.knownMemberIds, model) || !accountVisible(message, space.kind, accountId)) return null
         if (model.accountPrefs.hiddenChats[message.channelId]?.let { message.occurredAt <= it } == true) return null
         return message
     }

@@ -21,6 +21,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -173,6 +174,14 @@ class Chorus private constructor(private val ctx: Context) {
     val keptAccount: String? get() = if (signedOut) device?.accountId else null
 
     init {
+        scope.launch {
+            _model.collectLatest { model -> if (model.acting) DeviceChatRefresh.watch(model) }
+        }
+        scope.launch {
+            DeviceChatRefresh.revision.collect {
+                if (_model.value.acting) rebuild()
+            }
+        }
         scope.launch {
             try { start() } catch (e: Exception) { storageFailed(e) }
         }
@@ -657,7 +666,29 @@ class Chorus private constructor(private val ctx: Context) {
         frontHistories.lastLeaves(account, _frontHistoryRevision.value) { r.lastLeaves(account) }
     }
 
-    /** Coalesced: at most one pending rebuild of the typed model. */
+    private val schedule = Schedule({ store.get(it) }, { key, value -> store.put(key, value) })
+    private var scheduleTimer: Job? = null
+    @Volatile private var caughtSocket: Long? = null
+
+    private fun maintainSchedule() {
+        scheduleTimer?.cancel()
+        val socket = caughtSocket ?: return
+        val dev = device ?: return
+        val p = projectionCache ?: return
+        if (rebuildPending.get()) return
+        val fields = p.optJSONObject("rows")?.optJSONObject("system")?.optJSONObject(dev.accountId)?.optJSONObject("fields")
+        fun writable() = current(socket) && caughtSocket == socket && mayWriteCapability("ident4")
+        val wait = schedule.check("${dev.base}|${dev.accountId}", writable(), fields, System.currentTimeMillis()) {
+            check(writable())
+            createOnDispatcher("system.set", dev.accountId, it, accountScope, null, null, null)
+        }
+        scheduleTimer = scope.launch {
+            delay(wait.coerceIn(1L, 86_400_000L))
+            maintainSchedule()
+        }
+    }
+
+    /** At most one pending rebuild of the typed model. */
     private fun rebuild() {
         if (!rebuildPending.compareAndSet(false, true)) return
         scope.launch {
@@ -678,9 +709,10 @@ class Chorus private constructor(private val ctx: Context) {
                 cached.also { Model.applyDelta(it, d) }
             }
             projectionCache = p
-            val next = Model.parse(p, dev.accountId, typingNames, _model.value.lineage, duals = _model.value.duals)
+            val next = Model.parse(p, dev.accountId, typingNames, _model.value.lineage, duals = _model.value.duals, previous = _model.value)
             _model.value = next
             wakeAt(next)
+            maintainSchedule()
             if (cached == null || d.optBoolean("full") ||
                 d.optJSONObject("front_systems")?.has(dev.accountId) == true ||
                 d.optJSONObject("fronts")?.has(dev.accountId) == true) {
@@ -729,7 +761,7 @@ class Chorus private constructor(private val ctx: Context) {
         val accountId = device?.accountId.orEmpty()
         val currentModel = _model.value
         Model.channelWindow(p, channelId, limit) { message ->
-            memberVisible(message, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds) && accountVisible(message, spaceKind, accountId)
+            memberVisible(message, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds, currentModel) && accountVisible(message, spaceKind, accountId)
         }
     }
 
@@ -745,10 +777,10 @@ class Chorus private constructor(private val ctx: Context) {
         val accountId = device?.accountId.orEmpty()
         val parentMsg = currentModel.chatMessages[home.id].orEmpty().find {
             it.id == thread.parentMessageId &&
-                memberVisible(it, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds) &&
+                memberVisible(it, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds, currentModel) &&
                 accountVisible(it, spaceKind, accountId)
         } ?: Model.channelWindow(p, home.id, 10_000) { message ->
-            memberVisible(message, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds) &&
+            memberVisible(message, spaceKind, front, viewingAs, currentModel.lineage, currentModel.knownMemberIds, currentModel) &&
                 accountVisible(message, spaceKind, accountId)
         }.messages.find { it.id == thread.parentMessageId }
         home to parentMsg
@@ -942,6 +974,7 @@ class Chorus private constructor(private val ctx: Context) {
         main.post {
             foreground = active
             if (active) DeviceChatRefresh.resume()
+            if (active) scope.launch { maintainSchedule() }
             if (active && until(_model.value) <= System.currentTimeMillis()) rebuild()
             transition(SyncLink.Event.Wanted(foreground || workLeases > 0))
         }
@@ -1069,6 +1102,7 @@ class Chorus private constructor(private val ctx: Context) {
                     var welcomeLive = false
                     val out = try {
                         if (kind == "welcome") {
+                            caughtSocket = null
                             // Current socket welcome (D-536, SYNC §6.2): invalidate the previous grant
                             // before core validates it, install only after core accepts and it is live,
                             // and always publish (the UI/reactive snapshot sees the change either way).
@@ -1125,6 +1159,10 @@ class Chorus private constructor(private val ctx: Context) {
                     }
                     if (kind == "scope") refreshTypingNames()
                     for (i in 0 until out.length()) webSocket.send(out.getString(i))
+                    if (kind == "caught" && frame?.optString("scope") == accountScope && current(n)) {
+                        caughtSocket = n
+                        maintainSchedule()
+                    }
                     if (kind == "caught") recheckWatch?.invoke(frame?.optString("scope").orEmpty())
                     // core counts what it still waits for (catch-up, checks, repairs, restore copies):
                     // a check the last restore ack asks for keeps the lease until its answer (D-467)
@@ -1194,6 +1232,7 @@ class Chorus private constructor(private val ctx: Context) {
 
     /** Drop the grant on sign-out, erase, account/server change, storage loss or a fresh local start. */
     private fun clearCapabilities() {
+        caughtSocket = null
         capabilityAck.clear()
         publishCapabilities()
     }

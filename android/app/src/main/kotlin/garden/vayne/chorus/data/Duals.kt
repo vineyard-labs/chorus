@@ -317,11 +317,15 @@ class Duals private constructor(private val input: String, private val rows: Lis
 }
 
 /** A front's entries as it shows: one of each dual. Who is really on it stays in [entries]. */
-fun Model.onFront(frontId: String, entries: List<Entry>): List<Entry> = duals?.front(frontId, entries) ?: entries
+fun Model.onFront(frontId: String, entries: List<Entry>): List<Entry> =
+    if (acting) shownEntries(frontId, entries) else duals?.front(frontId, entries) ?: entries
 /** The Body as it shows. */
-val Model.shownCurrent: List<Entry> get() = duals?.let { it.front(it.me, current) } ?: current
+val Model.shownCurrent: List<Entry> get() = onFront(viewerAccountId ?: duals?.me.orEmpty(), current)
 /** A list of ours as it shows: one of each dual. Search and pickers keep everyone. */
-fun Model.listed(members: List<Member>): List<Member> = duals?.list(members) { it.id } ?: members
+fun Model.listed(members: List<Member>): List<Member> {
+    val hidden = countedAnswer()?.ids("hiddenLists") ?: return duals?.list(members) { it.id } ?: members
+    return members.filterNot { it.id in hidden }
+}
 /** Who "⇄" opens beside [id] in a list of ours. */
 fun Model.dualSwaps(id: String): List<Member> = duals?.swaps(id)?.mapNotNull(::member).orEmpty()
 /** Who "⇄" opens beside [id] on [front]: the others on it. */
