@@ -115,7 +115,7 @@
   let about = $state(false);
   const does = $derived.by(() => {
     if (!about || ordered.length < 2) return null;
-    const { row, type } = proposedDual(projection, account, { from, ends: ordered.map((e) => e.id) });
+    const { row, type } = proposedDual(projection, account, { from, ends: ordered.map((e) => e.id), since: given, at: given ?? Date.now() });
     const { names, terminology } = previewWords(projection, account);
     try { return previewRelation(projection, account, row, { names: { [type.id]: 'Dual', ...names }, terminology }, type); } catch { return null; }
   });
@@ -199,7 +199,6 @@
       <summary>What this dual does</summary>
       {#if does}<div class="about">
         <ul>{#each does.sentences as line (line)}<li>{line}</li>{/each}</ul>
-        {#if everyone.length > 2}<p class="quiet">The same goes between all of them: {andNames(everyone)}.</p>{/if}
         {#if does.incomplete_warning}<p class="warn" role="status">{does.incomplete_warning}</p>{/if}
         <p class="quiet">{does.footer}</p>
       </div>{/if}

@@ -11,7 +11,7 @@
   import { previewRelation } from '../identity-device';
     import { PRIVATE, type Audience } from '../profile-audience';
   import {
-    CHANGED, changesOf, choiceOf, conditionProblem, DAY_NAMES, draftOf, effectGroups, EVERY_DAY, inForce, MAX_CLAUSES, options, proposed,
+    CHANGED, MOVED, changesOf, choiceOf, conditionProblem, DAY_NAMES, draftOf, effectGroups, EVERY_DAY, inForce, MAX_CLAUSES, options, proposed,
     PURPOSES, recordChange, sameRow, scopes, updateInPlace, usesTime, valueOf, writeCondition,
     type Choice, type Clause, type EffectRow, type Fields, type Hours, type Here, type StoredRow,
   } from '../relation-edit';
@@ -115,6 +115,9 @@
     if (error || !dirty || !preview || !fits) return;
     if (!sameRow(start, storedRelationship(projection, id))) { error = CHANGED; return; }
     const at = Date.now();
+    // the way to save was chosen against the row as it stood when the screen last looked: if it has
+    // started or ended since, either way would now write something other than what was shown
+    if (inForce(start, at) !== current) { error = MOVED; return; }
     const w = { account, newId: () => sync.newId() };
     const fronting = bodyAuthors(projection, account).filter((m) => own.some((o) => o.id === m));
     const note = share ? { text: noteText, authors: fronting.length ? fronting : [endIds[0]], audience: $state.snapshot(audience) as Audience } : null;

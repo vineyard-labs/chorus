@@ -55,7 +55,7 @@ export function identityRows(p: Projection) {
 export const hasRelationRows = (p: Projection) => !!p.rows.relationship && !!p.rows.relationship_type;
 
 /** §3.2's fields of a v2 row besides who is in it and when. */
-const KEPT = ['certain', 'priority', 'note', 'to_label', 'visibility', 'see', 'act', 'side', 'shown', 'listed', 'posts', 'see_messages', 'inseparable', 'one_shown', 'present'];
+const KEPT = ['certain', 'priority', 'condition', 'note', 'to_label', 'visibility', 'see', 'act', 'side', 'shown', 'listed', 'posts', 'see_messages', 'inseparable', 'one_shown', 'present'];
 const time = (v: unknown): number | null => (typeof v === 'number' ? v : null);
 const ours = (f: Fields, me: string) => !f.account_id || f.account_id === me;
 
@@ -136,7 +136,8 @@ export class Duals {
     const [lead] = rows;
     return {
       rows: rows.map(({ id, ends: e, since, until }) => ({ id, ends: e, since, until })), ends, members: members ?? [...new Set(ends.flatMap((e) => e.now))], until: lead.until,
-      keeps: Object.fromEntries(KEPT.filter((k) => lead.fields[k] != null).map((k) => [k, lead.fields[k]])),
+      // an explicit null is a choice (D-537: "defer"), never the same as absent ("follows the type")
+      keeps: Object.fromEntries(KEPT.filter((k) => lead.fields[k] !== undefined).map((k) => [k, lead.fields[k]])),
     };
   }
 

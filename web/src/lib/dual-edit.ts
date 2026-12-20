@@ -50,13 +50,27 @@ export function changeOf(d: Pick<Draft, 'from' | 'ends'>): 'new' | 'none' | 'ord
   return dual.rows[0].ends.includes(d.ends[0]) ? 'order' : 'replace';
 }
 
-/** The dual as Save would leave it, for core's sentences: its leading row with these ends, or a new
- *  one; `type` is the template, for an account that has no dual yet. */
-export function proposedDual(p: Projection, account: string, d: Pick<Draft, 'from' | 'ends'>): { row: ProposedRow; type: ProposedRow } {
+/** The fresh row a new dual or a replacement starts (§5.5), without its form marker: what Save writes
+ *  and what "What this dual does" reads, so the two can never differ. */
+function successor(d: Pick<Draft, 'from' | 'ends' | 'since' | 'at'>, type: string, change: 'new' | 'replace'): Record<string, unknown> {
+  const rows = d.from.flatMap((x) => x.rows);
+  const since = change === 'new' ? d.since : d.at;
+  const until = d.from[0]?.until ?? null;
+  return {
+    visibility: { mode: 'private' }, ...d.from[0]?.keeps, type_id: type, ends: peers(d.ends),
+    ...(since === null ? {} : { since_at: since }), ...(until !== null && until > d.at ? { until_at: until } : {}), ...(rows.length ? { supersedes: rows[0].id } : {}),
+  };
+}
+
+/** The dual as Save would leave it, for core's sentences: the row Save writes (a fresh one, or the
+ *  leading row reordered in place); `type` is the template, for an account that has no dual yet. */
+export function proposedDual(p: Projection, account: string, d: Pick<Draft, 'from' | 'ends' | 'since' | 'at'>): { row: ProposedRow; type: ProposedRow } {
   const { id, patches } = core.dualTemplate(account);
-  const lead = d.from[0]?.rows[0].id;
-  const fields = lead ? storedRelationship(p, lead)?.fields ?? {} : {};
-  return { row: { id: lead ?? 'new', fields: { ...fields, type_id: id, ends: peers(d.ends) } }, type: { id, fields: Object.assign({}, ...patches) } };
+  const type = { id, fields: Object.assign({}, ...patches) };
+  const change = changeOf(d);
+  if (change === 'new' || change === 'replace') return { row: { id: 'new', fields: successor(d, id, change) }, type };
+  const lead = d.from[0].rows[0].id;
+  return { row: { id: lead, fields: { ...storedRelationship(p, lead)?.fields, ends: peers(d.ends) } }, type };
 }
 
 export function writeDual(w: Writer, d: Draft): DualOp[] {
@@ -67,12 +81,7 @@ export function writeDual(w: Writer, d: Draft): DualOp[] {
   if (change === 'new' || change === 'replace') {
     if (!w.hasType) for (const patch of w.template.patches) ops.push(op(w, 'reltype.set', w.template.id, patch));
     for (const r of rows) ops.push(op(w, 'relationship.set', r.id, { until_at: d.at }));
-    const since = change === 'new' ? d.since : d.at;
-    const until = d.from[0]?.until ?? null;
-    ops.push(op(w, 'relationship.set', w.newId(), {
-      visibility: { mode: 'private' }, ...d.from[0]?.keeps, form: 'v2', type_id: w.template.id, ends: peers(d.ends),
-      ...(since === null ? {} : { since_at: since }), ...(until !== null && until > d.at ? { until_at: until } : {}), ...(rows.length ? { supersedes: rows[0].id } : {}),
-    }));
+    ops.push(op(w, 'relationship.set', w.newId(), { ...successor(d, w.template.id, change), form: 'v2' }));
   } else if (change === 'order') {
     const { id, ends } = rows[0];
     ops.push(op(w, 'relationship.set', id, { ends: peers([d.ends[0], ...ends.filter((e) => e !== d.ends[0])]) }));

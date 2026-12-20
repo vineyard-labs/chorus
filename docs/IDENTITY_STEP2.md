@@ -344,10 +344,11 @@ urgency; terminology substitutions apply everywhere).
   so it can't be saved yet. Close this and try again.`, `This relationship changed on another
   device. Open it again.`, `This can't be changed right now. Connect to your server and try
   again.` (no `ident4` grant). `Record a change from now` is offered only while the row is in
-  force; the Journal note is drafted as `<A> and <B>'s relationship changed: <Type>.` A
+  force; when the row started or ended between the screen opening and Save, Save writes nothing
+  and says `This relationship started or ended while this was open. Open it again.`; the Journal note is drafted as `<A> and <B>'s relationship changed: <Type>.` A
   relationship that ended is listed under `Ended` with its dates. "More" is offered only for a
   relationship between two of the account's own members.
-- **Dual sheet:** derives its active-effects summary dynamically from the Dual type's current effects via `R2p`'s `identity::explain`, replacing step 1's `"Coming in a later update"` banner. Web (R2d2b): a disclosure `What this dual does` lists core's sentences, `incomplete_warning` when set, and the footer; with three or more alternates it adds `The same goes between all of them: <names>.` because core's sentences name the first and last end.
+- **Dual sheet:** derives its active-effects summary dynamically from the Dual type's current effects via `R2p`'s `identity::explain`, replacing step 1's `"Coming in a later update"` banner. Web (R2d2b): a disclosure `What this dual does` lists core's sentences, `incomplete_warning` when set, and the footer, and nothing of its own (D-443): core's sentences for a row name its first and last end, so with three or more alternates the sheet's list of who is in the dual is what names the rest. The row it reads is the one Save writes: a replacement keeps the leading row's condition and its explicit clears (`null`), which a later "follows the type" would otherwise widen.
 - **Chat info › Advanced › Exclude members (§5.7, D-264):**
   - DM / shared space helper: `Excluded members can't speak here. While any of them is here, this chat is hidden and won't notify you. Other people in this chat never see this list.`
   - Internal chat helper: `Hides this chat from your lists while any excluded member is here.`

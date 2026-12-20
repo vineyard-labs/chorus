@@ -210,6 +210,41 @@ it('a row changed elsewhere is not written over, and nothing is written without 
   expect(await saved(page)).toEqual([]);
 }), 30_000);
 
+it('a row that starts or ends while the sheet is open is not saved another way than shown (R2d2b r2)', async () => {
+  const MOVED = 'This relationship started or ended while this was open. Open it again.';
+  // shown in force, "Record a change from now" picked; it ends before Save
+  account({ until_at: NOW + 60_000 });
+  await open(async (page) => {
+    await page.getByRole('switch', { name: 'Uncertain' }).click();
+    await page.getByRole('radiogroup', { name: 'How to save' }).getByRole('radio', { name: /Record a change/ }).click();
+    await page.clock.setFixedTime(NOW + 120_000);
+    await save(page).click();
+    expect(await page.getByRole('alert').innerText()).toBe(MOVED);
+    expect(await saved(page)).toEqual([]);
+  });
+  // shown as not started yet (in place is the only way); it starts before Save
+  account({ since_at: NOW + 60_000 });
+  await open(async (page) => {
+    await page.getByRole('switch', { name: 'Uncertain' }).click();
+    expect(await page.getByRole('radiogroup', { name: 'How to save' }).count()).toBe(0);
+    await page.clock.setFixedTime(NOW + 120_000);
+    await save(page).click();
+    expect(await page.getByRole('alert').innerText()).toBe(MOVED);
+    expect(await saved(page)).toEqual([]);
+  });
+  // a clock that moves without crossing either date saves as shown
+  account({ until_at: NOW + 600_000 });
+  await open(async (page) => {
+    await page.getByRole('switch', { name: 'Uncertain' }).click();
+    await page.getByRole('radiogroup', { name: 'How to save' }).getByRole('radio', { name: /Record a change/ }).click();
+    await page.clock.setFixedTime(NOW + 120_000);
+    await save(page).click();
+    const [ops] = await saved(page);
+    expect(ops[0].payload).toEqual({ until_at: NOW + 120_000 });
+    expect(ops.at(-1)!.payload).toMatchObject({ since_at: NOW + 120_000, until_at: NOW + 600_000, supersedes: ROW });
+  });
+}, 60_000);
+
 it('a condition with parts the sheet has no control for is kept until it is removed', async () => {
   account({ condition: { not: { present: { who: { member: kai } } } } });
   await open(async (page) => {
@@ -255,7 +290,27 @@ it("the dual sheet says what this account's Dual type does now, with or without 
     await page.getByRole('button', { name: 'Edit the dual with Ember and Ash' }).click();
     const text = await about(page);
     expect(text).not.toContain('private chats while');
-    expect(text).toContain('The same goes between all of them: Wren, Ember and Ash.');
+    // only what core says (D-443): no line of the sheet's own about who else it holds for
+    expect(text).not.toContain('The same goes');
+    const lines = await says(page).locator('li').allInnerTexts();
+    expect(lines.length).toBeGreaterThan(0);
+    expect(text.split('\n').filter((l) => l.trim()).slice(0, lines.length + 1)).toEqual(['What this dual does', ...lines]);
+  }, wren, false);
+  // nothing on: core's own "name only" words, and no claim beside them
+  dual([wren, ember, ash], { see: 'off', act: 'off', one_shown: 'off', present: 'off', side: 'off' });
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Edit the dual with Ember and Ash' }).click();
+    const text = await about(page);
+    expect(await says(page).locator('li').allInnerTexts()).toEqual([expect.stringMatching(/^Name only\./)]);
+    expect(text).not.toContain('The same goes');
+    expect(await says(page).getByRole('status').count()).toBe(0);
+  }, wren, false);
+  // a condition core can't check every case of: its warning, as core words it
+  dual([wren, ember, ash], { condition: { time: { from: '09:00', to: '17:00', zone: 'system' } } });
+  await open(async (page) => {
+    await page.getByRole('button', { name: 'Edit the dual with Ember and Ash' }).click();
+    await about(page);
+    expect((await says(page).getByRole('status').innerText()).length).toBeGreaterThan(0);
   }, wren, false);
   account(); // no Dual type yet: the template
   await open(async (page) => {

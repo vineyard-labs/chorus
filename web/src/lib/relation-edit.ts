@@ -9,6 +9,8 @@ export interface StoredRow { id: string; fields: Fields }
 export interface RelationOp { id: string; kind: string; scope: string; entity_id: string; payload: Fields }
 
 export const CHANGED = 'This relationship changed on another device. Open it again.';
+/** Save found the row in force when the screen had it not yet started or already ended, or the other way. */
+export const MOVED = 'This relationship started or ended while this was open. Open it again.';
 
 // ── "Only active when…": people here and hours of the day, all of them together ──
 export interface Here { kind: 'here'; /** `member:<id>` or `group:<id>` */ who: string; front: string; /** none: any layer */ layers: string[] }
