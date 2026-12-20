@@ -10,7 +10,7 @@ import { sync, type Projection } from './sync/client';
 import { accountOps, ME, NOW, who, type Op } from './testing/lineage-fixture';
 import {
   ADVANCED, BUILT_IN_NOTE, deleteBlock, directionalOf, EFFECT_GROUPS, effectsSummary, formOf, inUse, newForm, opsFor, previewFor,
-  SEE_MESSAGES_WARNING, shapeConflict, starters, withDirectional, withSame, type TypeForm,
+  confirmApply, planSave, SEE_MESSAGES_WARNING, shapeConflict, starters, SUBTITLE_NEW, withDirectional, withPurpose, withSame, type TypeForm,
 } from './type-editor';
 import RelationshipTypeEditor from './ui/RelationshipTypeEditor.svelte';
 import TypeChangeReview from './ui/TypeChangeReview.svelte';
@@ -199,5 +199,91 @@ describe('the editor on screen', () => {
     ident4 = false;
     const body = html(RelationshipTypeEditor, { projection: projected(guide()), typeId: GUIDE, advanced: true, open: true });
     expect(body).toMatch(/<fieldset[^>]*disabled/);
+  });
+});
+
+// Round 2 (Astra review of ccf0fd18): every save is planned against the type as it stands now,
+// through core's preview whenever the change alters how the type works.
+describe('saving against the current state', () => {
+  const TWIN = '0192f8c2-0000-7000-9000-00000000a002';
+  const GROUP = '0192f8c2-0000-7000-9000-00000000d001';
+  const twin = (): Op[] => [
+    [NOW - 5000, 'reltype.set', TWIN, { name: 'Twin', inverse_name: 'Twin', is_symmetric: true }],
+    [NOW - 4000, 'relationship.set', ROW(50), { form: 'v2', type_id: TWIN, visibility: { mode: 'private' },
+      ends: [{ role: 'peer', kind: 'member', id: who.ember }, { role: 'peer', kind: 'member', id: who.kai }] }],
+  ];
+  const plan = (p: Projection, opened: TypeForm, form: TypeForm, id = GUIDE, template: Parameters<typeof planSave>[5] = null) =>
+    planSave(p, ME, id, opened, form, template, true);
+
+  it('Basic: turning off Same both ways on a type with peer rows goes through core\'s shape check', () => {
+    const p = projected(twin());
+    const opened = formOf(p, TWIN)!;
+    const r = plan(p, opened, withSame(opened, false), TWIN);
+    expect(r.kind).toBe('blocked');
+    expect(r.kind === 'blocked' && r.message).toBe("1 relationship doesn't fit this shape. Change or remove it first.");
+    // a rename alone is still written at once
+    expect(plan(p, opened, { ...opened, name: 'Mirror' }, TWIN)).toMatchObject({ kind: 'write', ops: [{ payload: { name: 'Mirror', inverse_name: 'Mirror' } }] });
+  });
+
+  it('pref-only Contains links (and a migrated copy, counted once) are reviewed like stored rows', () => {
+    const t = core.relationTemplates(ME);
+    const subsystem: Op[] = [
+      [NOW - 6000, 'group.create', GROUP, { name: 'Garden', kind: 'subsystem' }],
+      [NOW - 5999, 'pref.set', ROW(60), { device: '', key: `member_subsystem:${who.wren}`, value: GROUP }],
+    ];
+    const contains = starters(projected([]), ME).find((x) => x.key === 'contains')!;
+    const off: TypeForm = { ...contains.form, dirs: { ...contains.form.dirs, act: 'off' } };
+    for (const more of [[], [[NOW - 5998, 'relationship.set', core.containsRowId(ME, who.wren), {
+      form: 'v2', type_id: t.contains.id, visibility: { mode: 'private' }, migration_source: ROW(60),
+      ends: [{ role: 'from', kind: 'member', id: who.wren }, { role: 'to', kind: 'group', id: GROUP }] }] as Op]]) {
+      const p = projected([...subsystem, ...more]);
+      const r = plan(p, contains.form, off, t.contains.id, t.contains);
+      expect(r.kind, `${more.length} migrated rows`).toBe('review');
+      expect(r.kind === 'review' && r.preview.total_rows).toBe(1);
+    }
+  });
+
+  it('a remote change made while the sheet was open is kept: only what was edited is written', () => {
+    const opened = formOf(projected(guide({ see: 'forward' })), GUIDE)!;
+    const now = projected([...guide({ see: 'forward' }), [NOW - 10, 'reltype.set', GUIDE, { see: 'off' }]]);
+    const r = plan(now, opened, { ...opened, name: 'Mentor' });
+    expect(r).toMatchObject({ kind: 'write' });
+    expect(r.kind === 'write' && r.ops.map((o) => o.payload)).toEqual([{ name: 'Mentor' }]);
+  });
+
+  it('Apply plans again: a row that arrived meanwhile and no longer fits blocks it, a changed result asks again', () => {
+    const group = guide({ arity: 'group' });
+    const p1 = projected([...group, row(1, who.ember, who.kai)]);
+    const opened = formOf(p1, GUIDE)!;
+    const pair: TypeForm = { ...opened, arity: 'pair' };
+    const first = plan(p1, opened, pair);
+    expect(first.kind).toBe('review');
+    if (first.kind !== 'review') return;
+    expect(confirmApply(p1, ME, GUIDE, opened, pair, null, true, first.preview)).toMatchObject({ kind: 'write' });
+    const three: Op = [NOW - 3900, 'relationship.set', ROW(9), { form: 'v2', type_id: GUIDE, visibility: { mode: 'private' }, ends: [
+      { role: 'from', kind: 'member', id: who.wren }, { role: 'to', kind: 'member', id: who.ember }, { role: 'to', kind: 'member', id: who.kai }] }];
+    expect(confirmApply(projected([...group, row(1, who.ember, who.kai), three]), ME, GUIDE, opened, pair, null, true, first.preview).kind).toBe('blocked');
+    const more = confirmApply(projected([...group, row(1, who.ember, who.kai), row(2, who.wren, who.kai)]), ME, GUIDE, opened, pair, null, true, first.preview);
+    expect(more.kind).toBe('review');
+    expect(more.kind === 'review' && more.preview.banner).toEqual(['Applies to 2 relationships.']);
+    expect(confirmApply(p1, ME, GUIDE, opened, pair, null, false, first.preview).kind).toBe('refused');
+  });
+
+  it('adding one purpose keeps every other purpose\'s own direction', () => {
+    const p = projected(guide({ present: { access: 'forward', reading: 'back' } }));
+    const opened = formOf(p, GUIDE)!;
+    const r = plan(p, opened, withPurpose(opened, 'chat_alerts', 'both'));
+    expect(r.kind === 'write' || r.kind === 'review').toBe(true);
+    const ops = r.kind === 'write' || r.kind === 'review' ? r.ops : [];
+    expect(ops.map((o) => o.payload)).toEqual([{ present: { access: 'forward', reading: 'back', chat_alerts: 'both' } }]);
+    expect(formOf(applied(guide({ present: { access: 'forward', reading: 'back' } }), ops), GUIDE)).toEqual(withPurpose(opened, 'chat_alerts', 'both'));
+  });
+
+  it('a starter template does not claim to be name-only', () => {
+    const t = core.relationTemplates(ME);
+    const body = words(html(RelationshipTypeEditor, { projection: projected([]), typeId: t.overseer.id, template: 'overseer', advanced: true }));
+    expect(body).toContain('New relationship type');
+    expect(body).not.toContain(SUBTITLE_NEW);
+    expect(words(html(RelationshipTypeEditor, { projection: projected([]), typeId: null }))).toContain(SUBTITLE_NEW);
   });
 });

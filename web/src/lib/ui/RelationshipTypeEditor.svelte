@@ -20,11 +20,11 @@
   import { core, type RelationTemplate, type TypePreview } from '../core';
   import { sync, type Projection } from '../sync/client';
   import {
-    ADVANCED, BUILT_IN_NOTE, CHAINS_HELP, changesEffects, deleteBlock, dirOfRow, dirOptions, directionalOf, EFFECT_GROUPS, effectsSummary,
-    EXCLUSIVE_HELP, formOf, hasPurpose, hasScope, helpWords, INVERSE_PLACEHOLDER, inUse, isBuiltIn, KIND_LABELS, NAME_PLACEHOLDER, newForm,
-    opsFor, OTHERS_HELP, othersOn, presentDirOf, previewFor, PRIORITY_HELP, PURPOSES, RECIPROCAL_HELP, rowOn, SAME_HELP, SAME_LABEL,
-    SCOPES, SEE_MESSAGES_WARNING, seeMessagesOn, shapeConflict, starters, SUBTITLE_NEW, TITLE_EDIT, TITLE_NEW, toggleKind, togglePurpose,
-    toggleScope, withBool, withDir, withDirectional, withPresentDir, withSame, type Exclusive, type StarterKey, type TypeForm, type TypeOp,
+    ADVANCED, BUILT_IN_NOTE, cardFor, CHAINS_HELP, confirmApply, deleteBlock, dirOfRow, dirOptions, directionalOf, EFFECT_GROUPS, effectsSummary,
+    EXCLUSIVE_HELP, formOf, hasScope, helpWords, INVERSE_PLACEHOLDER, isBuiltIn, KIND_LABELS, NAME_PLACEHOLDER, newForm,
+    OTHERS_HELP, othersOn, planSave, PRIORITY_HELP, purposeDir, PURPOSES, RECIPROCAL_HELP, rowOn, SAME_HELP, SAME_LABEL,
+    SCOPES, SEE_MESSAGES_WARNING, seeMessagesOn, starters, SUBTITLE_NEW, TITLE_EDIT, TITLE_NEW, toggleKind,
+    toggleScope, withBool, withDir, withDirectional, withPurpose, withSame, type Exclusive, type SavePlan, type StarterKey, type TypeForm, type TypeOp,
   } from '../type-editor';
 
   let { projection, typeId = null, template: starter = null, advanced = false, open = false, onclose }: {
@@ -44,19 +44,20 @@
   // what the sheet opened on: a type, a starter template, or a new id, fixed while it is open
   const id = untrack(() => typeId) ?? sync.newId();
   const template: RelationTemplate | null = untrack(() => (starter ? core.relationTemplates(sync.accountId)[starter] : null));
-  let form = $state<TypeForm>(untrack(() => formOf(projection, id) ?? (starter ? starters(projection, sync.accountId).find((x) => x.key === starter)!.form : newForm())));
+  // the type as the sheet opened on it: Save writes only what was edited since, over the type as it is then
+  const opened: TypeForm = untrack(() => formOf(projection, id) ?? (starter ? starters(projection, sync.accountId).find((x) => x.key === starter)!.form : newForm()));
+  let form = $state<TypeForm>(structuredClone(opened));
   let expanded = $state(untrack(() => open));
   let conflict = $state<string | null>(null);
-  let review = $state<{ preview: TypePreview; ops: TypeOp[] } | null>(null);
+  let review = $state<TypePreview | null>(null);
   const exists = $derived(!!formOf(projection, id));
-  const rows = $derived(exists ? inUse(projection, id) : 0);
   const blocked = $derived(exists ? deleteBlock(projection, account, id) : null);
   const builtIn = $derived(isBuiltIn(account, id));
   const canWrite = $derived(sync.mayWriteCapability?.('ident4') === true);
   const directional = $derived(directionalOf(form));
   const words = $derived(helpWords(form));
   // the card of §6.3 for a type no relationship uses yet, live as the form changes
-  const card = $derived(advanced && expanded && !rows && form.name.trim() ? previewFor(projection, account, id, form, template) : null);
+  const card = $derived(advanced && expanded ? cardFor(projection, account, id, opened, form, template) : null);
   const exclusiveOptions = $derived<{ id: Exclusive; label: string }[]>([
     { id: 'off', label: 'Off' }, { id: 'all', label: 'Every end' },
     ...(directional ? [{ id: 'from' as const, label: 'From end only' }, { id: 'to' as const, label: 'To end only' }] : []),
@@ -67,21 +68,22 @@
     sync.createBatch(ops.map((o) => ({ ...o, id: sync.newId() })));
     onclose();
   }
+  /** Both Save and Apply plan against the projection as it is at that moment (lib/type-editor.ts). */
+  function act(plan: SavePlan) {
+    conflict = null;
+    if (plan.kind === 'none') { if (form.name.trim()) onclose(); return; }
+    if (plan.kind === 'refused') { review = null; return; }
+    if (plan.kind === 'blocked') { review = null; conflict = plan.message; return; }
+    if (plan.kind === 'review') { review = plan.preview; return; }
+    review = null;
+    write(plan.ops);
+  }
   function save(e?: SubmitEvent) {
     e?.preventDefault();
-    conflict = null;
-    if (!form.name.trim()) return;
-    const ops = opsFor(account, id, projection, form, template);
-    if (!ops.length) return onclose();
-    const functional = changesEffects(ops, template);
-    if (functional && !canWrite) return;
-    if (functional && rows) {
-      const preview = previewFor(projection, account, id, form, template);
-      conflict = shapeConflict(preview);
-      if (!conflict) review = { preview, ops };
-      return;
-    }
-    write(ops);
+    act(planSave(projection, account, id, opened, form, template, canWrite));
+  }
+  function apply() {
+    if (review) act(confirmApply(projection, account, id, opened, form, template, canWrite, review));
   }
   function remove() {
     if (blocked) return;
@@ -90,7 +92,7 @@
   }
 </script>
 
-<Sheet title={exists ? TITLE_EDIT : TITLE_NEW} subtitle={exists ? null : SUBTITLE_NEW} {onclose}>
+<Sheet title={exists ? TITLE_EDIT : TITLE_NEW} subtitle={exists || template ? null : SUBTITLE_NEW} {onclose}>
   <form class="editor" onsubmit={save}>
     {#if builtIn}<FormNote quiet text={BUILT_IN_NOTE} />{/if}
     <label>Name <TextField bind:value={form.name} required maxlength={60} placeholder={NAME_PLACEHOLDER} /></label>
@@ -135,8 +137,10 @@
                     <Segmented label={r.label} value={dirOfRow(form, r)} options={dirOptions(form)} onchange={(d) => (form = withDir(form, r, d))} />
                     <small>{r.help(words)}</small>
                   {:else if r.kind === 'present'}
-                    <Segmented label={r.label} value={presentDirOf(form)} options={dirOptions(form)} onchange={(d) => (form = withPresentDir(form, d))} />
-                    <div class="chips">{#each PURPOSES as x (x.id)}<Chip label={x.label} on={hasPurpose(form, x.id)} onclick={() => (form = togglePurpose(form, x.id))} />{/each}</div>
+                    {#each PURPOSES as x (x.id)}
+                      <div class="field purpose"><span>{x.label}</span>
+                        <Segmented label={x.label} value={purposeDir(form, x.id)} options={dirOptions(form)} onchange={(d) => (form = withPurpose(form, x.id, d))} /></div>
+                    {/each}
                     <small>{r.help(words)}</small>
                   {:else}
                     <div class="chips">{#each SCOPES as x (x.id)}<Chip label={x.label} on={hasScope(form, x.id)} onclick={() => (form = toggleScope(form, x.id))} />{/each}</div>
@@ -173,7 +177,7 @@
   {/snippet}
 </Sheet>
 {#if review}
-  <TypeChangeReview preview={review.preview} onback={() => (review = null)} onapply={() => { const ops = review!.ops; review = null; write(ops); }} />
+  <TypeChangeReview preview={review} onback={() => (review = null)} onapply={apply} />
 {/if}
 
 <style>

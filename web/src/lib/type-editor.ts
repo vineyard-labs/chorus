@@ -36,9 +36,8 @@ export interface TypeForm {
   priority: number;
   dirs: Record<DirectedKey, Dir>;
   inseparable: boolean;
-  /** The direction every checked purpose counts in. */
-  present: Dir;
-  purposes: string[];
+  /** Each `present` purpose's own direction (off when unset); edited one purpose at a time. */
+  presence: Record<string, Dir>;
   oneShown: string[];
 }
 
@@ -124,10 +123,7 @@ const kinds = (v: unknown): EndKind[] => (Array.isArray(v) ? KINDS.filter((k) =>
 function fromFields(f: Fields): TypeForm {
   const ends = isObj(f.ends) ? f.ends : {};
   const present = isObj(f.present) ? f.present : {};
-  const purposes = PURPOSES.map((x) => x.id).filter((k) => dirOf(present[k]) !== 'off');
   const dirs = Object.fromEntries(DIRECTED.map((k) => [k, dirOf(f[k])])) as Record<DirectedKey, Dir>;
-  const counts = new Map<Dir, number>();
-  for (const k of purposes) counts.set(dirOf(present[k]), (counts.get(dirOf(present[k])) ?? 0) + 1);
   const ex = f.exclusive;
   return {
     name: typeof f.name === 'string' ? f.name : '',
@@ -144,8 +140,7 @@ function fromFields(f: Fields): TypeForm {
     priority: typeof f.priority === 'number' ? f.priority : 0,
     dirs,
     inseparable: f.inseparable === true,
-    present: purposes.length ? [...counts].sort((a, b) => b[1] - a[1])[0][0] : 'off',
-    purposes,
+    presence: Object.fromEntries(PURPOSES.map((x) => [x.id, dirOf(present[x.id])])),
     oneShown: isObj(f.one_shown) && Array.isArray(f.one_shown.scopes) ? SCOPES.map((x) => x.id).filter((k) => (f.one_shown as { scopes: string[] }).scopes.includes(k)) : [],
   };
 }
@@ -227,16 +222,12 @@ function v2Patch(f: TypeForm, base: TypeForm, raw: Fields): Record<string, unkno
   if (priority !== base.priority) out.priority = priority;
   for (const k of DIRECTED) if (f.dirs[k] !== base.dirs[k]) out[k] = wire(f.dirs[k]);
   if (f.inseparable !== base.inseparable) out.inseparable = f.inseparable;
-  const on = f.present !== 'off' && f.purposes.length > 0;
-  const wasOn = base.present !== 'off' && base.purposes.length > 0;
-  if (on !== wasOn || (on && (f.present !== base.present || !same(f.purposes, base.purposes)))) {
-    if (!on) out.present = 'off';
-    else {
-      // a purpose the type vetoed stays vetoed when left unchecked
-      const before = isObj(raw.present) ? raw.present : {};
-      out.present = Object.fromEntries(PURPOSES.map((x) => x.id).flatMap((k) =>
-        f.purposes.includes(k) ? [[k, wire(f.present)]] : before[k] !== undefined && dirOf(before[k]) === 'off' ? [[k, 'off']] : []));
-    }
+  // `present` is one LWW field: rewrite it whole, every purpose not edited exactly as stored
+  const edited = PURPOSES.map((x) => x.id).filter((k) => f.presence[k] !== base.presence[k]);
+  if (edited.length) {
+    const before = isObj(raw.present) ? raw.present : {};
+    out.present = PURPOSES.every((x) => f.presence[x.id] === 'off') ? 'off' : Object.fromEntries(PURPOSES.map((x) => x.id).flatMap((k) =>
+      edited.includes(k) ? [[k, wire(f.presence[k])]] : raw.present === 'off' ? [[k, 'off']] : before[k] !== undefined ? [[k, before[k]]] : []));
   }
   if (!same(f.oneShown, base.oneShown)) out.one_shown = f.oneShown.length ? { scopes: f.oneShown } : 'off';
   return out;
@@ -267,6 +258,80 @@ export function opsFor(account: string, id: string, p: Projection | null, form: 
 export const changesEffects = (ops: TypeOp[], template: RelationTemplate | null): boolean =>
   ops.some((o) => !template?.patches.includes(o.payload) && Object.keys(o.payload).some((k) => !V1.has(k)));
 
+/** Whether these ops change how the type works: anything but its names, colour and icon (a
+ *  starter template written as shipped changes nothing). `is_symmetric` counts: it moves the
+ *  default direction (core `directional_or_default`), so Basic's switch needs the shape check too. */
+const LOOKS = new Set(['name', 'inverse_name', 'color', 'icon']);
+const changesWorking = (ops: TypeOp[], template: RelationTemplate | null): boolean =>
+  ops.some((o) => !template?.patches.includes(o.payload) && Object.keys(o.payload).some((k) => !LOOKS.has(k)));
+
+/** The type as it stands now: stored, else the starter as shipped, else a new one. */
+const currentForm = (p: Projection, id: string, template: RelationTemplate | null): TypeForm =>
+  formOf(p, id) ?? (template ? fromFields(merged(template)) : newForm());
+
+/** What was edited since the sheet opened (`opened` → `form`), laid over the type as it is now:
+ *  a change another device made meanwhile to anything not edited here is kept, never reverted. */
+export function rebase(current: TypeForm, opened: TypeForm, form: TypeForm): TypeForm {
+  const pick = <T>(a: T, o: T, f: T): T => (same(f, o) ? a : f);
+  const each = <T extends Record<string, unknown>>(a: T, o: T, f: T): T =>
+    Object.fromEntries(Object.keys(f).map((k) => [k, pick(a[k], o[k], f[k])])) as T;
+  const out = { ...current };
+  for (const k of Object.keys(form) as (keyof TypeForm)[]) {
+    if (k === 'ends' || k === 'dirs' || k === 'presence') continue;
+    (out as Record<string, unknown>)[k] = pick(current[k], opened[k], form[k]);
+  }
+  out.ends = each(current.ends, opened.ends, form.ends);
+  out.dirs = each(current.dirs, opened.dirs, form.dirs);
+  out.presence = each(current.presence, opened.presence, form.presence);
+  return out;
+}
+
+export type SavePlan =
+  | { kind: 'none' }
+  /** a v2 change before the server acknowledged ident4 (D-536) */
+  | { kind: 'refused' }
+  | { kind: 'blocked'; message: string; preview: TypePreview }
+  | { kind: 'review'; ops: TypeOp[]; preview: TypePreview }
+  | { kind: 'write'; ops: TypeOp[] };
+
+/** What saving does, decided against the current projection every time it is asked (Save, and
+ *  again at Apply). A change to how the type works always goes through core's preview: its shape
+ *  preflight blocks rows that no longer fit, and its own count of affected relationships (stored
+ *  rows and pref-only Contains links alike, §5) decides whether the owner reviews it first. */
+export function planSave(p: Projection, account: string, id: string, opened: TypeForm, form: TypeForm,
+  template: RelationTemplate | null, canWrite: boolean, at = Date.now()): SavePlan {
+  const intended = rebase(currentForm(p, id, template), opened, form);
+  if (!intended.name.trim()) return { kind: 'none' };
+  const ops = opsFor(account, id, p, intended, template);
+  if (!ops.length) return { kind: 'none' };
+  if (changesEffects(ops, template) && !canWrite) return { kind: 'refused' };
+  if (!changesWorking(ops, template)) return { kind: 'write', ops };
+  const preview = previewFor(p, account, id, intended, template, at);
+  const message = shapeConflict(preview);
+  if (message) return { kind: 'blocked', message, preview };
+  return preview.total_rows > 0 ? { kind: 'review', ops, preview } : { kind: 'write', ops };
+}
+
+const SHOWN: (keyof TypePreview)[] = ['title', 'banner', 'gains', 'losses', 'conditional', 'display', 'incomplete_warning', 'no_access_change', 'footer', 'total_rows'];
+/** Whether two previews say the same thing to the owner. */
+export const sameReview = (a: TypePreview, b: TypePreview): boolean => SHOWN.every((k) => same(a[k], b[k]));
+
+/** Apply on the review sheet: plan again now. Only the very change the owner reviewed is written;
+ *  if what it does has changed since, the fresh review is returned to confirm again. */
+export function confirmApply(p: Projection, account: string, id: string, opened: TypeForm, form: TypeForm,
+  template: RelationTemplate | null, canWrite: boolean, shown: TypePreview, at = Date.now()): SavePlan {
+  const plan = planSave(p, account, id, opened, form, template, canWrite, at);
+  return plan.kind === 'review' && sameReview(plan.preview, shown) ? { kind: 'write', ops: plan.ops } : plan;
+}
+
+/** The live card of §6.3 for a type no relationship uses (null once core counts any). */
+export function cardFor(p: Projection, account: string, id: string, opened: TypeForm, form: TypeForm, template: RelationTemplate | null): TypePreview | null {
+  const intended = rebase(currentForm(p, id, template), opened, form);
+  if (!intended.name.trim()) return null;
+  const preview = previewFor(p, account, id, intended, template);
+  return preview.total_rows === 0 && !preview.blocking_rows.length ? preview : null;
+}
+
 // ── the screens' questions
 /** Non-deleted relationship rows of this type. */
 export const inUse = (p: Projection, id: string): number => relationships(p).filter((r) => r.type_id === id).length;
@@ -289,20 +354,15 @@ export const othersOn = (f: TypeForm): boolean => f.oneShown.includes('others');
 export function rowOn(f: TypeForm, r: EffectRow): boolean {
   if (r.kind === 'dir') return f.dirs[r.key as DirectedKey] !== 'off';
   if (r.kind === 'bool') return f.inseparable;
-  if (r.kind === 'present') return f.present !== 'off' && f.purposes.length > 0;
+  if (r.kind === 'present') return PURPOSES.some((x) => f.presence[x.id] !== 'off');
   return f.oneShown.length > 0;
 }
 export const dirOfRow = (f: TypeForm, r: EffectRow): Dir => f.dirs[r.key as DirectedKey];
 export const withDir = (f: TypeForm, r: EffectRow, d: Dir): TypeForm => ({ ...f, dirs: { ...f.dirs, [r.key]: d } });
 export const withBool = (f: TypeForm, on: boolean): TypeForm => ({ ...f, inseparable: on });
-export const presentDirOf = (f: TypeForm): Dir => f.present;
-export const hasPurpose = (f: TypeForm, id: string): boolean => f.purposes.includes(id);
-/** Checking the first purpose starts it both ways; unchecking the last turns `present` off. */
-export function togglePurpose(f: TypeForm, id: string): TypeForm {
-  const purposes = PURPOSES.map((x) => x.id).filter((k) => (k === id ? !f.purposes.includes(k) : f.purposes.includes(k)));
-  return { ...f, purposes, present: !purposes.length ? 'off' : f.present === 'off' ? 'both' : f.present };
-}
-export const withPresentDir = (f: TypeForm, d: Dir): TypeForm => ({ ...f, present: d, purposes: d === 'off' ? [] : f.purposes.length ? f.purposes : ['access'] });
+export const purposeDir = (f: TypeForm, id: string): Dir => f.presence[id] ?? 'off';
+/** One purpose's direction; every other purpose keeps its own. */
+export const withPurpose = (f: TypeForm, id: string, d: Dir): TypeForm => ({ ...f, presence: { ...f.presence, [id]: d } });
 export const hasScope = (f: TypeForm, id: string): boolean => f.oneShown.includes(id);
 export const toggleScope = (f: TypeForm, id: string): TypeForm =>
   ({ ...f, oneShown: SCOPES.map((x) => x.id).filter((k) => (k === id ? !f.oneShown.includes(k) : f.oneShown.includes(k))) });
