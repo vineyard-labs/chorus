@@ -1,3 +1,4 @@
+import ts from 'typescript';
 import { readdirSync, readFileSync } from 'node:fs';
 import { beforeAll, expect, it, vi } from 'vitest';
 import { loadCore } from './core';
@@ -97,12 +98,38 @@ function bypass(source: string, file = '') {
   const clean = file === 'lib/front.svelte.ts' ? code.replace(/m\.present\b/g, '')
     : file === 'lib/sync/client.ts' ? code.replace(/[bm]\.act\b/g, '')
     : file === 'lib/chat-exclusions.ts' ? code.replace(/(?:opts|counted\?)\.inseparable\b/g, '') : code;
-  return /(?:\.\s*|[\w\])?]\s*\[\s*['"`]|(?:const|let|var)\s*\{[^{}]*?\b)(?:see_messages|see|act|present|inseparable)\b/.test(clean);
+  const unrelated: Record<string, RegExp> = {
+    'lib/lineage.ts': /f\.side\b/g,
+    'lib/ui/AudienceChip.svelte': /listed\.shown\b/g,
+    'lib/handles.ts': /own\.get\(m\.id\)\?\.shown/g,
+    'lib/search.ts': /this\.posts\b/g,
+    'lib/sync/snapshot.ts': /snapshot\.shown\b/g,
+    'lib/ui/Chat.svelte': /query\(\{ speakers: roomIds \}\)\.side/g,
+    'lib/ui/Profile.svelte': /get\(id\)\?\.shown/g,
+    'lib/ui/HomeDashboard.svelte': /H\.shown\(|get\(self\.id\)\?\.shown/g,
+    'lib/friends-feed.ts': /s\.posts\b|\{ account, posts \} of sources/g,
+    'lib/ui/stage/StageText.svelte': /shown = \[\], own =/g,
+    'lib/ui/JournalFriends.svelte': /s\.posts\b/g,
+  };
+  const text = unrelated[file] ? clean.replace(unrelated[file], '') : clean;
+  const key = 'see_messages|see|act|present|inseparable|shown|listed|side|posts|one_shown';
+  if (!new RegExp('\\b(' + key + ')\\b').test(text)) return false;
+  if (new RegExp(String.raw`(?:(?<!\.)\.\s*|[\w\])?]\s*(?:\?\.)?\[\s*['"\x60])(?:${key})\b`).test(text)) return true;
+  const script = file.endsWith('.svelte') ? text.match(/<script[^>]*>([\s\S]*?)<\/script>/)?.[1] ?? '' : text;
+  const tree = ts.createSourceFile('scan.ts', script, ts.ScriptTarget.Latest, true);
+  const effect = new RegExp('^(' + key + ')$');
+  function reads(node: ts.Node): boolean {
+    if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)
+      && effect.test((node.propertyName ?? node.name).getText(tree).replace(/['"]/g, ''))) return true;
+    return !!ts.forEachChild(node, child => reads(child) || undefined);
+  }
+  return reads(tree);
 }
 
 it('D-443 catches planted relationship reads outside the bridge', () => {
-  for (const key of ['see', 'act', 'present', 'see_messages', 'inseparable']) {
-    for (const read of [`row?.${key}`, `row['${key}']`, `const { ${key} } = row`]) expect(bypass(read), read).toBe(true);
+  for (const key of ['see', 'act', 'present', 'see_messages', 'inseparable', 'shown', 'listed', 'side', 'posts', 'one_shown']) {
+    for (const read of [`row?.${key}`, `row['${key}']`, `const { ${key} } = row`, `row?.['${key}']`,
+      `const { fields: { ${key} } } = row`, `function f({ ${key} }) {}`, `({ ${key} }) => true`]) expect(bypass(read), read).toBe(true);
   }
   const root = new URL('../', import.meta.url);
   const files = readdirSync(root, { recursive: true }).map(f => String(f).replaceAll('\\', '/'))
