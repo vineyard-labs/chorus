@@ -274,6 +274,14 @@ urgency; terminology substitutions apply everywhere).
 - **Effect helpers** in the type editor read `<A>` as `From` and `<B>` as `To` (`<Type>` is the name being typed).
   Direction choices: `Off` · `From → To` · `To → From` · `Both ways` (directional), `Off` · `Both ways` (otherwise).
 - **Allowed ends** rows: `Allowed ends · From` / `Allowed ends · To` (directional) or `Allowed ends`.
+- **`Count as present for…`** is one direction choice per purpose (`Private chats`, `@front mentions`, `Read marks`,
+  `Chat alerts`, `Default speaker`), not shared chips: a type may count different purposes in different directions,
+  and editing one purpose never rewrites another's (`present` is one LWW field, so the editor writes it whole with
+  every untouched purpose exactly as stored).
+- **Saving** is planned against the type as it is at that moment: only fields edited since the sheet opened are
+  written over the current type; any change to how it works (Same both ways included) runs core's preview, whose
+  `total_rows` (stored rows and pref-only Contains links) decides the review; Apply plans again and asks again if
+  the result changed. An unsaved starter template shows no `Name-only by default…` subtitle.
 - **Shape conflict** (core's `blocking_rows` from `validate_shape_compatibility`):
   `<N> relationships don't fit this shape. Change or remove them first.` (singular:
   `1 relationship doesn't fit this shape. Change or remove it first.`)
