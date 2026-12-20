@@ -1101,13 +1101,29 @@ class ChatExclusionsTest {
         assertTrue(homeScreen.contains("Handover.ackActing(model, accountId, chat, acknowledger)"))
         assertTrue(homeScreen.contains("ChatSpeaker.actingId(acting)"))
         assertFalse(Regex("""memberId\s*=\s*speaker\.id""").containsMatchIn(homeScreen))
-        for ((path, src) in files) {
-            if (!path.startsWith("ui/")) continue
-            for (m in Regex(""""handover\.ack"[^)]*memberId\s*=\s*([\w.?]+)""").findAll(src)) {
-                assertEquals("$path: ${m.value}", "actor", m.groupValues[1])
+        val ackLiteral = Regex(""""handover\.ack"""")
+        val ackMember = Regex(""""handover\.ack"[\s\S]{0,300}?memberId\s*=\s*([\w.?]+)""")
+        fun handoverAckIssues(srcFiles: Map<String, String>): List<String> = buildList {
+            for ((path, src) in srcFiles) {
+                val hits = ackLiteral.findAll(src).count()
+                if (hits == 0) continue
+                if (path != "ui/Chat.kt" && path != "ui/HomeScreen.kt") add("$path: unlisted handover.ack writer")
+                val matched = ackMember.findAll(src).toList()
+                if (matched.size != hits) add("$path: handover.ack without memberId (${matched.size}/$hits)")
+                for (m in matched) if (m.groupValues[1] != "actor") add("$path: ${m.value}")
             }
         }
-        val planted = """chorus.create("handover.ack", card.id, payload, scope = s, memberId = speaker.id)"""
-        assertTrue(Regex(""""handover\.ack"[^)]*memberId\s*=\s*([\w.?]+)""").find(planted)?.groupValues?.get(1) != "actor")
+        assertEquals(listOf("ui/Chat.kt", "ui/HomeScreen.kt"),
+            files.filterValues { ackLiteral.containsMatchIn(it) }.keys.sorted())
+        assertEquals(emptyList<String>(), handoverAckIssues(files))
+        assertEquals(2, files.values.sumOf { ackMember.findAll(it).count() })
+        val plantedHome = files + ("ui/HomeScreen.kt" to homeScreen.replaceFirst("memberId = actor", "memberId = acknowledger.id"))
+        assertTrue(handoverAckIssues(plantedHome).any { it.contains("ui/HomeScreen.kt") && it.contains("acknowledger.id") })
+        val plantedSecond = files + ("ui/HomeScreen.kt" to "$homeScreen\nchorus.create(\"handover.ack\", id, Handover.ackPayload(id, m.id), scope = s, memberId = m.id)")
+        assertTrue(handoverAckIssues(plantedSecond).any { it.contains("ui/HomeScreen.kt") && it.contains("m.id") })
+        val plantedNoMember = files + ("ui/HomeScreen.kt" to homeScreen.replaceFirst(", memberId = actor", ""))
+        assertTrue(handoverAckIssues(plantedNoMember).any { it.contains("without memberId") })
+        val plantedFile = files + ("ui/X.kt" to """chorus.create("handover.ack", id, Handover.ackPayload(id, m.id), scope = s, memberId = m.id)""")
+        assertTrue(handoverAckIssues(plantedFile).any { it.contains("ui/X.kt") && it.contains("unlisted") })
     }
 }
