@@ -262,6 +262,33 @@ urgency; terminology substitutions apply everywhere).
     - `Show their posts on profile` (`posts`) — `<A>'s profile lists <B>'s posts beside its own on your devices.`
 - **Priority section:** `Priority` (`-1000` to `1000`, default `0`; helper: `When two relationships disagree on an effect, the higher number wins. Equivalent is 30, Dual is 25, Overseer is 10, Contains is 0.`)
 
+#### 6.2.1 Editor wording the catalogue left open (web `R2d2a`, `web/src/lib/type-editor.ts`; Android matches)
+
+- **Where:** `Members › Advanced` row `Relationships` (sub: `Types, effects and rules`); the page lists
+  `Starter templates` (the four above, name + description) and `Your types`, then `New relationship type`.
+  The Basic Types sheet (profile › Add relationship › Types) lists each type with `Edit` and ends with
+  `New relationship type`; "Effects and rules" appears only when the editor is opened from the Advanced page.
+- **"Effects and rules" summary words**, in this order, joined with ` · ` and followed by `Priority <N>`:
+  `Sees chats`, `Speaks`, `Reads kept messages`, `Excluded together`, `Counts as present`,
+  `One shown at a time`, `Shown fronting`, `Same side`, `Listed`, `Shows posts`.
+- **Effect helpers** in the type editor read `<A>` as `From` and `<B>` as `To` (`<Type>` is the name being typed).
+  Direction choices: `Off` · `From → To` · `To → From` · `Both ways` (directional), `Off` · `Both ways` (otherwise).
+- **Allowed ends** rows: `Allowed ends · From` / `Allowed ends · To` (directional) or `Allowed ends`.
+- **`Count as present for…`** is one direction choice per purpose (`Private chats`, `@front mentions`, `Read marks`,
+  `Chat alerts`, `Default speaker`), not shared chips: a type may count different purposes in different directions,
+  and editing one purpose never rewrites another's (`present` is one LWW field, so the editor writes it whole with
+  every untouched purpose exactly as stored).
+- **Saving** is planned against the type as it is at that moment: only fields edited since the sheet opened are
+  written over the current type; any change to how it works (Same both ways included) runs core's preview, whose
+  `total_rows` (stored rows and pref-only Contains links) decides the review; Apply plans again and asks again if
+  the result changed. An unsaved starter template shows no `Name-only by default…` subtitle.
+- **Shape conflict** (core's `blocking_rows` from `validate_shape_compatibility`):
+  `<N> relationships don't fit this shape. Change or remove them first.` (singular:
+  `1 relationship doesn't fit this shape. Change or remove it first.`)
+- **Singulars:** `In use by 1 relationship.` · `Apply to 1 relationship`.
+- **Not writable yet** (server has not acknowledged `ident4`): the Effects and rules controls are disabled
+  without a sentence, as Chat exclusions do.
+
 ### 6.3 Plain-sentence preview before saving (D-534 & D-535)
 
 #### New type (0 existing non-deleted rows) — inline preview card

@@ -76,7 +76,7 @@ internal fun MembersViewDrawer(chorus: Chorus, model: Model, onError: (String) -
         }
     }
     if (advanced) Drawer({ advanced = false }, "Advanced") {
-        MenuRow("Relationships", R.drawable.ic_sliders) { relationships = true }
+        MenuRow("Relationships", R.drawable.ic_sliders, "Types, effects and rules") { relationships = true }
         MenuRow("Remap", R.drawable.ic_forward, "When members change, or become someone else", onClick = onRemap)
     }
     if (relationships) RelationshipTypesDrawer(chorus, model, advanced = true) { relationships = false }

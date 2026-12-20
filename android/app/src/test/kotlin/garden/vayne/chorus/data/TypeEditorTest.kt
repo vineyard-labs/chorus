@@ -1,10 +1,67 @@
 package garden.vayne.chorus.data
 
+import garden.vayne.chorus.ui.TypeEditorState
+import garden.vayne.chorus.ui.summary
+
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class TypeEditorTest {
+    @Test fun explicitOffPurposesSurviveAnEditAndConcurrentUpdates() {
+        val fields = JSONObject("""{"name":"Helper","present":"off"}""")
+        val draft = TypeDraft("t", fields, fields).withPurpose("access", "both")
+        assertEquals("off", draft.change().getJSONObject("effects").getJSONObject("present").getString("mentions"))
+        val live = JSONObject("""{"name":"Helper","present":{"reading":"forward"}}""")
+        val merged = draft.rebase(live).patches().single().getJSONObject("present")
+        assertEquals("forward", merged.getString("reading"))
+        assertEquals("both", merged.getString("access"))
+        assertFalse(merged.has("mentions"))
+    }
+
+    @Test fun replanKeepsConcurrentPurposeAndLabelChanges() {
+        val old = JSONObject("""{"name":"A","present":{"reading":"both","access":"back"}}""")
+        val draft = TypeDraft("t", old, old).set("present", JSONObject("""{"reading":"both","access":"forward"}"""))
+        val next = draft.rebase(JSONObject("""{"name":"B","present":{"reading":"off","access":"back"}}"""))
+        assertEquals("B", next.text("name"))
+        assertEquals("off", next.patches().single().getJSONObject("present").getString("reading"))
+        assertEquals("forward", next.patches().single().getJSONObject("present").getString("access"))
+    }
+
+    @Test fun screenVisibilityAndReviewCopy() {
+        val one = TypeImpact(JSONObject("""{"total_rows":1}"""))
+        val basic = TypeEditorState(false, true, one, 1)
+        assertFalse(basic.showRules)
+        assertFalse(basic.canDelete)
+        assertEquals("In use by 1 relationship. Remove or change those relationships before deleting this type.", basic.inUse)
+        assertEquals("Apply to 1 relationship", basic.applyLabel)
+        assertTrue(basic.canReview)
+        val blocked = TypeEditorState(true, false, TypeImpact(JSONObject("""{"blocking_rows":["secret"]}""")), 0)
+        assertTrue(blocked.showRules)
+        assertFalse(blocked.rulesEnabled)
+        assertFalse(blocked.canReview)
+        assertEquals("1 relationship doesn't fit this shape. Change or remove it first.", blocked.conflict)
+        val many = TypeEditorState(true, true, TypeImpact(JSONObject("""{"total_rows":2,"blocking_rows":["a","b"]}""")), 0)
+        assertEquals("2 relationships don't fit this shape. Change or remove them first.", many.conflict)
+        assertEquals("Apply to 2 relationships", many.applyLabel)
+        assertTrue(many.rulesEnabled)
+        assertFalse(many.canDelete)
+        assertEquals("Sees chats · Speaks · Reads kept messages · Excluded together · Counts as present · One shown at a time · Shown fronting · Same side · Listed · Shows posts · Priority 25",
+            typeTemplates("us").getValue("dual").draft("dual").set("see_messages", "both")
+                .set("inseparable", true).set("shown", "both").set("listed", "both").set("posts", "both").summary())
+    }
+
+    @Test fun reviewSurvivesUnrelatedModelUpdatesOnly() {
+        val p = LineageFixture.projected(emptyList())
+        val before = Model.parse(p, LineageFixture.ME)
+        p.getJSONObject("rows").put("message", JSONObject())
+        val chat = Model.parse(p, LineageFixture.ME, previous = before)
+        assertEquals(before.typeEditorKey, chat.typeEditorKey)
+        p.getJSONObject("rows").put("relationship_type", JSONObject())
+        val edited = Model.parse(p, LineageFixture.ME, previous = chat)
+        assertNotEquals(chat.typeEditorKey, edited.typeEditorKey)
+    }
+
     @Test fun unrestrictedV1AndAsymmetricTemplateEndsMatchTheForm() {
         val legacy = TypeDraft("t")
         assertEquals(listOf("member", "group"), legacy.kinds("from"))

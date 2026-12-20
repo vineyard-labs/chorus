@@ -393,18 +393,18 @@ class Chorus private constructor(private val ctx: Context) {
 
     /** The record-aware batch validates before mutation. Save once, before sending any frame. */
     internal suspend fun saveRemap(owner: String, snapshot: Model, plan: (nextId: () -> String) -> List<RemapOp>) =
-        saveEditorBatch(owner, snapshot, RemapDraft.CHANGED, plan)
+        saveEditorBatch(owner, snapshot, RemapDraft.CHANGED, plan = plan)
 
     internal suspend fun saveRelationshipType(owner: String, snapshot: Model, draft: TypeDraft, delete: Boolean) =
-        saveEditorBatch(owner, snapshot, "Relationships changed. Review this type again.") { nextId ->
+        saveEditorBatch(owner, snapshot, "Could not save that. Try again.", identityOnly = true) { nextId ->
             if (delete) {
-                check(draft.canDelete(snapshot.relationships.count { it.typeId == draft.id }))
+                check(draft.canDelete(snapshot.relationships.count { it.typeId == draft.id })) { "Could not save that. Try again." }
                 listOf(RemapOp(nextId(), "reltype.delete", draft.id))
             } else {
-                check(draft.valid)
+                check(draft.valid) { "Could not save that. Try again." }
                 draft.patches().map { patch ->
                     if (draft.advancedPatch(patch)) check(mayWriteCapability("ident4")) {
-                        "Connect to an updated Chorus server before changing effects."
+                        "Could not save that. Try again."
                     }
                     RemapOp(nextId(), "reltype.set", draft.id, patch)
                 }
@@ -412,10 +412,12 @@ class Chorus private constructor(private val ctx: Context) {
         }
 
     private suspend fun saveEditorBatch(owner: String, snapshot: Model, changed: String,
+        identityOnly: Boolean = false,
         plan: (nextId: () -> String) -> List<RemapOp>) =
         withContext(dispatcher) {
-            check(!signedOut && owner == editorOwner && _status.value != Status.StorageError)
-            check(!rebuildPending.get() && snapshot === _model.value) { changed }
+            check(!signedOut && owner == editorOwner && _status.value != Status.StorageError) { changed }
+            check(!rebuildPending.get() && (snapshot === _model.value ||
+                identityOnly && snapshot.typeEditorKey != null && snapshot.typeEditorKey === _model.value.typeEditorKey)) { changed }
             val account = checkNotNull(device).accountId
             val live = checkNotNull(replica)
             val ops = plan(::newId)
@@ -757,6 +759,12 @@ class Chorus private constructor(private val ctx: Context) {
     private var projectionCache: JSONObject? = null
 
     // Snapshot on the store dispatcher. applyDelta mutates projectionCache in place.
+    internal suspend fun typeEditorModel(shown: Model, account: String): Model? = withContext(dispatcher) {
+        val current = _model.value
+        if (signedOut || device?.accountId != account || shown.typeEditorKey !== current.typeEditorKey) null
+        else projectionCache?.let { current.forExclusionEditor(it, account) }
+    }
+
     internal suspend fun exclusionEditorModel(shown: Model, account: String): Model? = withContext(dispatcher) {
         if (signedOut || device?.accountId != account || _model.value !== shown) null
         else projectionCache?.let { shown.forExclusionEditor(it, account) }

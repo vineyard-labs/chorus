@@ -8,6 +8,16 @@ private val labels = setOf("name", "inverse_name", "is_symmetric", "color", "ico
 private val shape = setOf("arity", "directional", "reciprocal", "transitive", "exclusive", "ends", "priority", "template")
 internal val directions = listOf("see", "act", "see_messages", "shown", "side", "listed", "posts")
 private val effectKeys = directions + listOf("present", "one_shown", "inseparable")
+internal val purposes = mapOf("access" to "Private chats", "mentions" to "@front mentions",
+    "reading" to "Read marks", "chat_alerts" to "Chat alerts", "authorship" to "Default speaker")
+
+private fun JSONObject.purposeMap(): JSONObject {
+    val map = optJSONObject("present")
+    if (map != null) return JSONObject(map.toString())
+    return JSONObject().also { out ->
+        if (optString("present") == "off") for (purpose in purposes.keys) out.put(purpose, "off")
+    }
+}
 
 private fun JSONObject.select(keys: Collection<String>) = JSONObject().also { out ->
     for (key in keys) if (has(key)) out.put(key, get(key))
@@ -23,6 +33,28 @@ internal class TypeDraft(
     val roles = if (same) listOf("peer") else listOf("from", "to")
     fun text(key: String) = if (fields.isNull(key)) "" else fields.optString(key)
     fun set(key: String, value: Any) = TypeDraft(id, JSONObject(fields.toString()).put(key, value), original, builtin)
+    fun withPurpose(key: String, value: String) = set("present", fields.purposeMap().put(key, value))
+
+    /** Reapply just the edited fields, including individual purposes inside the LWW map. */
+    fun rebase(current: JSONObject): TypeDraft {
+        if (original.toString() == current.toString()) return this
+        val next = JSONObject(current.toString())
+        for (key in fields.keys()) {
+            if (fields.opt(key)?.toString() == original.opt(key)?.toString()) continue
+            val edited = fields.optJSONObject(key)
+            if (key in listOf("present", "ends") && edited != null &&
+                !(key == "ends" && same != original.optBoolean("is_symmetric"))) {
+                val previous = if (key == "present") original.purposeMap() else original.optJSONObject(key)
+                val merged = if (key == "present") current.purposeMap() else JSONObject(current.optJSONObject(key)?.toString() ?: "{}")
+                for (part in edited.keys()) {
+                    if (edited.opt(part)?.toString() != previous?.opt(part)?.toString())
+                        merged.put(part, edited.get(part))
+                }
+                next.put(key, merged)
+            } else next.put(key, fields.get(key))
+        }
+        return TypeDraft(id, next, current, builtin)
+    }
     fun kinds(role: String): List<String> {
         val ends = fields.optJSONObject("ends") ?: return listOf("member", "group")
         val kinds = ends.optJSONArray(role) ?: return emptyList()
@@ -103,6 +135,8 @@ internal class TypeImpact(private val result: JSONObject) {
     val count = result.optInt("total_rows")
     val review = count > 0
     val title = result.optString("title")
+    fun sameReview(other: TypeImpact) = count == other.count && blockers == other.blockers &&
+        title == other.title && lines == other.lines
     val warning = if (result.isNull("incomplete_warning")) null else result.getString("incomplete_warning")
     val lines = buildList<String> {
         fun section(key: String, heading: String) {
@@ -120,6 +154,9 @@ internal class TypeImpact(private val result: JSONObject) {
         if (!review) result.optString("footer").takeIf { it.isNotEmpty() }?.let { add(it) }
     }
 }
+
+// Model.parse reuses this snapshot across unrelated emissions, including message arrivals.
+internal val Model.typeEditorKey get() = authorshipProjection ?: identityProjection
 
 internal fun Model.previewType(account: String, draft: TypeDraft): TypeImpact {
     val bridge = checkNotNull(deviceIdentity(this, account))

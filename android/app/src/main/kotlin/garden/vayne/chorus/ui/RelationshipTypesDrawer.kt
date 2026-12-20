@@ -23,6 +23,23 @@ private val starters = mapOf(
     "overseer" to "Looks over another member or group. Sees their chats and is listed beside them, without speaking for them.",
 )
 
+internal class TypeEditorState(val showRules: Boolean, writable: Boolean, preview: TypeImpact?, references: Int) {
+    val rulesEnabled = showRules && writable
+    private val total = preview?.count ?: 0
+    private val used = maxOf(total, references)
+    val canDelete = used == 0 && preview?.allowed == true
+    val canReview = preview?.allowed == true && preview.review
+    val conflict = when (val n = preview?.blockers?.size ?: 0) {
+        0 -> null
+        1 -> "1 relationship doesn't fit this shape. Change or remove it first."
+        else -> "$n relationships don't fit this shape. Change or remove them first."
+    }
+    private fun count(n: Int) = if (n == 1) "1 relationship" else "$n relationships"
+    val inUse = if (used == 0) null else
+        "In use by ${count(used)}. Remove or change those relationships before deleting this type."
+    val applyLabel = if (total == 0) "Save changes" else "Apply to ${count(total)}"
+}
+
 @Composable
 internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boolean, onDismiss: () -> Unit) {
     val account = model.viewerAccountId ?: return
@@ -30,19 +47,26 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
     val templates = remember(account) { typeTemplates(account) }
     val p = LocalChorusPalette.current
     var selected by remember(owner) { mutableStateOf<String?>(null) }
+    val caps by chorus.capabilities.collectAsState()
+    val writable = caps.mayWrite("ident4") && chorus.mayWriteCapability("ident4")
     val id = selected
     if (id == null) {
-        Drawer(onDismiss, "Relationship types", footer = {
+        Drawer(onDismiss, if (advanced) "Relationships" else "Relationship types", footer = {
             DrawerButton("New relationship type", { selected = chorus.newId() })
         }) {
-            for (type in model.relationshipTypes) {
-                DrawerButton(type.name, { selected = type.id }, ButtonKind.Neutral)
-            }
             if (advanced) {
                 Text("Starter templates", color = p.ink, fontWeight = FontWeight.Bold)
                 for ((key, template) in templates) {
                     DrawerButton(key.replaceFirstChar { it.uppercase() }, { selected = template.id }, ButtonKind.Neutral)
                     Text(starters.getValue(key), color = p.ink3)
+                }
+                Text("Your types", color = p.ink, fontWeight = FontWeight.Bold)
+            }
+            for (type in model.relationshipTypes) {
+                if (advanced && templates.values.any { it.id == type.id }) continue
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(type.name, color = p.ink, modifier = Modifier.weight(1f))
+                    ChoiceChip("Edit", { selected = type.id })
                 }
             }
         }
@@ -57,42 +81,58 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
     var error by remember(id) { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var expanded by remember(id) { mutableStateOf(false) }
-    var confirming by remember(id, model) { mutableStateOf(false) }
-    var impact by remember(id, model, draft) { mutableStateOf<TypeImpact?>(null) }
-    LaunchedEffect(id, model, draft) {
+    val inputs = model.typeEditorKey
+    var confirming by remember(id, inputs, draft) { mutableStateOf(false) }
+    var impact by remember(id, inputs, draft) { mutableStateOf<TypeImpact?>(null) }
+    LaunchedEffect(id, inputs, draft) {
         try {
-            val snapshot = checkNotNull(chorus.exclusionEditorModel(model, account)?.identityProjection)
+            val snapshot = checkNotNull(chorus.typeEditorModel(model, account)?.identityProjection)
             val fields = snapshot.getJSONObject("rows").optJSONObject("relationship_type")
                 ?.optJSONObject(id)?.takeIf { it.optBoolean("exists") }?.optJSONObject("fields") ?: JSONObject()
             val current = draft
             if (current == null) {
                 draft = template?.let { it.value.draft(it.key, fields) } ?: TypeDraft(id, fields, fields)
             } else if (current.original.toString() != fields.toString()) {
-                error = "This type changed on another device. Open it again."
+                if (current.original.has("name") && !fields.has("name"))
+                    error = "Could not save that. Try again."
+                else draft = current.rebase(fields)
             } else if (current.valid) {
                 delay(180)
                 impact = withContext(Dispatchers.Default) { model.previewType(account, current) }
             }
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { error = "Could not check this change. Open the type again." }
+        catch (_: Exception) { error = "Could not save that. Try again." }
     }
     val d = draft
     val preview = impact
+    val state = TypeEditorState(advanced, writable, preview, model.relationships.count { it.typeId == id })
+    val patches = d?.patches().orEmpty()
+    val canSave = !busy && preview?.allowed == true && patches.isNotEmpty() &&
+        (writable || patches.none { d?.advancedPatch(it) == true })
     fun save(delete: Boolean = false) {
         if (d == null || busy || preview == null) return
         busy = true
         scope.launch {
             try {
+                if (!delete) {
+                    val current = checkNotNull(chorus.typeEditorModel(model, account))
+                    val fresh = withContext(Dispatchers.Default) { current.previewType(account, d) }
+                    if (!preview.sameReview(fresh)) {
+                        impact = fresh
+                        confirming = fresh.allowed && fresh.review
+                        return@launch
+                    }
+                }
                 chorus.saveRelationshipType(owner, model, d, delete)
                 close()
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = e.message ?: "Could not save this type." }
+            catch (e: Exception) { error = "Could not save that. Try again." }
             finally { busy = false }
         }
     }
-    if (confirming && preview != null) {
+    if (confirming && state.canReview && preview != null) {
         Drawer({ confirming = false }, preview.title, footer = {
-            DrawerButton("Save changes", { save() }, enabled = !busy)
+            DrawerButton(state.applyLabel, { save() }, enabled = canSave)
             DrawerButton("Back", { confirming = false }, ButtonKind.Quiet)
         }) {
             ImpactLines(preview)
@@ -103,8 +143,8 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
     Drawer(close, if (existing || template != null) "Edit relationship type" else "New relationship type",
         if (existing || template != null) null else "Name-only by default. Everyone's chats and fronting stay as they are.", footer = {
             DrawerButton(if (existing || template != null) "Save" else "Create type", {
-                if (preview?.review == true) confirming = true else save()
-            }, enabled = !busy && preview?.allowed == true && d?.patches()?.isNotEmpty() == true)
+                if (state.canReview) confirming = true else save()
+            }, enabled = canSave)
             DrawerButton("Cancel", close, ButtonKind.Quiet)
         }) {
         error?.let { Text(it, color = p.warn) }
@@ -129,14 +169,14 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
             }
         }
         field("icon", "Icon")
-        if (advanced) {
+        if (state.showRules) {
             DrawerButton("Effects and rules", { expanded = !expanded }, ButtonKind.Neutral)
             Text(d.summary(), color = p.ink3)
-            if (expanded) TypeRules(d, ::update)
+            if (expanded) TypeRules(d, state.rulesEnabled, ::update)
         }
         d.problem?.let { Text(it, color = p.warn) }
-        if (preview != null && !preview.allowed) {
-            Text("Change these relationships before changing the shape: " + preview.blockers.joinToString(), color = p.warn)
+        if (state.conflict != null) {
+            Text(state.conflict, color = p.warn)
         } else if (preview != null && !preview.review) {
             Column(Modifier.fillMaxWidth().background(p.line.copy(alpha = 0.2f)).padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -145,9 +185,8 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
             }
         }
         if (existing && !d.builtin) {
-            val count = maxOf(model.relationships.count { it.typeId == id }, preview?.count ?: 0)
-            if (count > 0) Text("In use by $count relationships. Remove or change those relationships before deleting this type.", color = p.ink3)
-            DrawerButton("Delete", { save(true) }, ButtonKind.Danger, enabled = !busy && preview?.allowed == true && d.canDelete(count))
+            state.inUse?.let { Text(it, color = p.ink3) }
+            DrawerButton("Delete", { save(true) }, ButtonKind.Danger, enabled = !busy && state.canDelete)
         }
     }
 }
@@ -159,9 +198,9 @@ private fun ImpactLines(impact: TypeImpact) {
 }
 
 @Composable
-internal fun RuleSwitch(label: String, checked: Boolean, change: (Boolean) -> Unit) {
+internal fun RuleSwitch(label: String, checked: Boolean, enabled: Boolean = true, change: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(label, color = LocalChorusPalette.current.ink, modifier = Modifier.weight(1f))
-        ChorusSwitch(checked, change)
+        ChorusSwitch(checked, change, enabled = enabled)
     }
 }
