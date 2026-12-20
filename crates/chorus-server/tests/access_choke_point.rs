@@ -1248,7 +1248,11 @@ fn literals_adjacent(gap: &[char]) -> bool {
     let compact: String = gap.iter().filter(|c| !c.is_whitespace()).collect();
     let mut rest = compact.as_str();
     while !rest.is_empty() {
-        if let Some(tail) = rest.strip_prefix(".to_string()+").or_else(|| rest.strip_prefix("concat!(")) {
+        if let Some(tail) = rest
+            .strip_prefix(".to_string()+")
+            .or_else(|| rest.strip_prefix(".to_owned()+"))
+            .or_else(|| rest.strip_prefix("concat!("))
+        {
             rest = tail;
         } else if let Some(tail) = rest.strip_prefix(',') {
             let after_name = tail.trim_start_matches(is_ident);
@@ -1695,8 +1699,11 @@ fn external_relation_bypasses() {
         let path = format!("crates/chorus-server/src/{module}.rs");
         // the helpers R2a2 isolated in profiles.rs, under their old names, an aliased and
         // whitespace-varied FROM, a JOIN and the relation_end table
+        let separate = r#"fn read() { query("FROM "); unrelated(); query("relationship"); }"#;
+        assert!(!audit_files(&[(&path, separate)], false).iter().any(|h| h.contains(strict)));
         let mut missed = Vec::new();
         for code in [
+            r#"fn read() { query(&("FROM ".to_owned() + "relationship")); }"#,
             r#"fn read() { query(concat!("FROM ", /* gap */ "relationship")); }"#,
             r#"fn read() { query(concat!("FROM ", // gap
                 "relationship")); }"#,
