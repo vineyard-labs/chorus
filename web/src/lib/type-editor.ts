@@ -160,8 +160,14 @@ export const directionalOf = (f: TypeForm): boolean => f.directional ?? !f.same;
 
 /** "Same both ways": one name and `peer` ends; a role-only rule has nothing to hold on to. */
 /** An unset stored `directional` stays unset: it follows the switch, as Basic needs (D-534). */
-export const withSame = (f: TypeForm, on: boolean): TypeForm =>
-  reshape(f, { ...f, same: on, directional: f.directional === null ? null : on ? false : f.directional });
+/** `opened` (Basic only, where the hidden shape can't be edited): switching back to the value the
+ *  type was opened with restores the hidden shape it was opened with (Helium r4). */
+export function withSame(f: TypeForm, on: boolean, opened?: TypeForm): TypeForm {
+  if (opened && on === opened.same) {
+    return { ...f, same: on, directional: opened.directional, ends: opened.ends, exclusive: opened.exclusive, reciprocal: opened.reciprocal };
+  }
+  return reshape(f, { ...f, same: on, directional: f.directional === null ? null : on ? false : f.directional });
+}
 /** The Shape section's Direction; one way is never the same both ways. */
 export const withDirectional = (f: TypeForm, directional: boolean): TypeForm =>
   reshape(f, { ...f, directional, same: directional ? false : f.same });
@@ -298,6 +304,9 @@ export const CHANGED_OPEN_ADVANCED = 'This type changed on another device. Open 
 /** The shape fields Basic does not show (Astra r3): a conflict there can't be checked in Basic. */
 const HIDDEN: (keyof TypeForm)[] = ['directional', 'ends', 'exclusive', 'reciprocal'];
 const differ = (keys: (keyof TypeForm)[], a: TypeForm, b: TypeForm) => keys.some((k) => !same(a[k], b[k]));
+/** A hidden-shape change, counting the effective direction: on a v1 type `directional` is unset
+ *  and "Same both ways" alone moves it (Helium r4). */
+const hiddenMoved = (a: TypeForm, b: TypeForm) => differ(HIDDEN, a, b) || directionalOf(a) !== directionalOf(b);
 
 /** After CHANGED_ELSEWHERE: the sheet starts again from the type as it is now. The owner keeps
  *  only the fields they edited; every field they didn't touch, shown or hidden, is the other
@@ -325,7 +334,7 @@ export type SavePlan =
 export function planSave(p: Projection, account: string, id: string, opened: TypeForm, form: TypeForm,
   template: RelationTemplate | null, canWrite: boolean, advanced = true, at = Date.now()): SavePlan {
   const current = currentForm(p, id, template);
-  if (!advanced && differ(HIDDEN, opened, form) && differ(HIDDEN, opened, current) && differ(HIDDEN, form, current)) {
+  if (!advanced && hiddenMoved(opened, form) && hiddenMoved(opened, current) && hiddenMoved(form, current)) {
     return { kind: 'changed', message: CHANGED_OPEN_ADVANCED, hidden: true };
   }
   if (touched(opened, form) && touched(opened, current) && SHAPE.some((k) => !same(form[k], current[k]))) {

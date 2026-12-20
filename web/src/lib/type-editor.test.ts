@@ -365,4 +365,30 @@ describe('saving against the current state', () => {
     // Advanced shows every field, so there the ordinary check-and-save-again applies
     expect(planSave(now, ME, GUIDE, opened, edited, null, true, true)).toEqual({ kind: 'changed', message: CHANGED_ELSEWHERE });
   });
+
+  // Round 5 (Helium r4): on a v1 type `directional` is unset, so "Same both ways" moves the
+  // effective direction without touching a hidden field; that still counts as a hidden edit.
+  it('Basic on a v1 type: switching Same both ways on while another device makes it one way is refused', () => {
+    const opened = formOf(projected(guide()), GUIDE)!;
+    expect(opened.directional).toBeNull();
+    const edited = withSame(opened, true);
+    const now = projected([...guide(), [NOW - 10, 'reltype.set', GUIDE, { directional: true, ends: { from: ['member'], to: ['member', 'group'] } }]]);
+    expect(basic(now, opened, edited)).toEqual({ kind: 'changed', message: CHANGED_OPEN_ADVANCED, hidden: true });
+  });
+
+  it('Basic on a v1 type: switching Same both ways off while another device narrows the peer ends is refused', () => {
+    const v1Same = guide({ is_symmetric: true, inverse_name: 'Guide' });
+    const opened = formOf(projected(v1Same), GUIDE)!;
+    expect(opened.directional).toBeNull();
+    const edited = { ...withSame(opened, false), inverse: 'Guided by' };
+    const now = projected([...v1Same, [NOW - 10, 'reltype.set', GUIDE, { directional: false, ends: { peer: ['member'] } }]]);
+    expect(basic(now, opened, edited)).toEqual({ kind: 'changed', message: CHANGED_OPEN_ADVANCED, hidden: true });
+  });
+
+  it('Basic: switching Same both ways on and off again on a one-way type leaves the hidden shape as opened', () => {
+    const opened = formOf(projected(guide(both)), GUIDE)!;
+    const back = withSame(withSame(opened, true, opened), false, opened);
+    expect(back).toEqual(opened);
+    expect(basic(projected(narrowed()), opened, back)).toEqual({ kind: 'none' });
+  });
 });

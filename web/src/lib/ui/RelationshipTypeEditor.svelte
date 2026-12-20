@@ -110,7 +110,7 @@
   <form class="editor" onsubmit={save}>
     {#if builtIn}<FormNote quiet text={BUILT_IN_NOTE} />{/if}
     <label>Name <TextField bind:value={form.name} required maxlength={60} placeholder={NAME_PLACEHOLDER} /></label>
-    <FormCard><Switch label={SAME_LABEL} sub={form.same ? null : SAME_HELP} checked={form.same} onchange={(on) => (form = withSame(form, on))} /></FormCard>
+    <FormCard><Switch label={SAME_LABEL} sub={form.same ? null : SAME_HELP} checked={form.same} onchange={(on) => { const { o, f } = plain(); form = withSame(f, on, advanced ? undefined : o); }} /></FormCard>
     {#if !form.same}<label>Inverse name <TextField bind:value={form.inverse} maxlength={60} placeholder={INVERSE_PLACEHOLDER} /></label>{/if}
     <div class="field"><span>Colour</span><Swatches value={form.color} onpick={(c) => (form.color = c)} custom /></div>
     <label>Icon <TextField bind:value={form.icon} maxlength={16} /></label>
