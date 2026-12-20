@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import garden.vayne.chorus.data.ChatSpeaker
 import garden.vayne.chorus.data.Chorus
 import garden.vayne.chorus.data.Entry
 import garden.vayne.chorus.data.Handover
@@ -88,6 +89,7 @@ import garden.vayne.chorus.data.Status
 import garden.vayne.chorus.data.Subject
 import garden.vayne.chorus.data.TodayEvent
 import garden.vayne.chorus.data.authorIds
+import garden.vayne.chorus.data.memberName
 import garden.vayne.chorus.data.readFront
 import garden.vayne.chorus.designsystem.LocalChorusPalette
 import garden.vayne.chorus.designsystem.R
@@ -184,9 +186,13 @@ internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
     // the newest unread handover (D-132): core's view for whoever acknowledges it, the primary fronter else our first member
     val handoverChat = remember(model.spaces, model.channels) { if (person) null else Special.channel(model, Special.HANDOVER) }
     val acknowledger = remember(model) { Handover.reader(model, accountId) }
-    val handoverView = rememberHandoverView(chorus, model, handoverChat?.id, acknowledger?.id)
-    val handoverCard = remember(handoverView, model.handoverMessages, model.members, model.lineage) {
-        Handover.card(handoverView, model.handoverMessages, model.lineage) { model.member(it)?.shownName ?: model.goneNames[it].orEmpty() }
+    val handoverShown = remember(model, accountId, handoverChat, chatRefresh) {
+        Handover.homeVisible(model, accountId, handoverChat)
+    }
+    val handoverView = rememberHandoverView(chorus, model, handoverChat?.id?.takeIf { handoverShown }, acknowledger?.id)
+    val handoverCard = remember(handoverShown, handoverView, model.handoverMessages, model.members, model.lineage) {
+        if (!handoverShown) null
+        else Handover.card(handoverView, model.handoverMessages, model.lineage) { model.member(it)?.shownName ?: model.goneNames[it].orEmpty() }
     }
     var reading by remember { mutableStateOf(false) }
     val chatRows = remember(model, accountId, directory, privateCards, chatRefresh) { chatListRows(model, null, accountId, directory, emptyMap(), privateCards) }
@@ -274,12 +280,15 @@ internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
                     }
                     "handover" -> handoverCard?.let { card -> item(key = "handover") {
                         HandoverHomeCard(card, reading, onOpen = { routes.onChat(handoverChat?.spaceId, card.channelId, card.id) }, onRead = {
-                            val speaker = acknowledger ?: return@HandoverHomeCard
+                            val chat = handoverChat ?: return@HandoverHomeCard
+                            val acting = Handover.ackActing(model, accountId, chat, acknowledger)
+                            ChatSpeaker.refusedLine(acting, model::memberName)?.let { error = it; return@HandoverHomeCard }
+                            val actor = ChatSpeaker.actingId(acting) ?: return@HandoverHomeCard
                             reading = true
                             actions.launch {
                                 try {
-                                    chorus.create("handover.ack", card.id, Handover.ackPayload(card.id, speaker.id),
-                                        scope = "space:${handoverChat?.spaceId}", memberId = speaker.id)
+                                    chorus.create("handover.ack", card.id, Handover.ackPayload(card.id, actor),
+                                        scope = "space:${chat.spaceId}", memberId = actor)
                                     error = null
                                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                                 catch (e: Exception) { error = e.message ?: "Couldn’t acknowledge the handover." }
