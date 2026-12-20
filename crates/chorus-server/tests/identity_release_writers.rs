@@ -5,6 +5,20 @@ fn copied_policy(source: &str) -> bool {
         || source.contains("fn changes_policy(")
 }
 
+// Only the membership dispatcher needs the assignee id for both changes. Keep
+// scanning the rest of the file, including a second copy of the same match.
+fn copied_release_policy(source: &str) -> bool {
+    let Some((before, rest)) = source.split_once("fn rejudge_bucket(") else {
+        return copied_policy(source);
+    };
+    let Some((body, after)) = rest.split_once("fn rejudge_membership(") else {
+        return copied_policy(source);
+    };
+    copied_policy(before)
+        || copied_policy(&body.replacen(r#""bucket.assign" | "bucket.unassign" => {"#, "", 1))
+        || copied_policy(after)
+}
+
 // Parking asks the notifier's policy_edit and access::identity's classifier, and keeps no pref list.
 fn routes_through_choke_points(source: &str) -> bool {
     // Pin the decision through its return and the complete access-only allow-list.
@@ -59,8 +73,15 @@ fn routes_through_choke_points(source: &str) -> bool {
 fn bypass(source: &str) -> bool {
     let sql = source.to_ascii_lowercase().replace(['"', '\u{60}', '[', ']', '\\'], "");
     // Ban references themselves, including consts used in formatted SQL.
-    sql.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|w| matches!(w, "identity_release_viewer" | "identity_release_space" | "identity_companion_stage"))
+    sql.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| {
+        matches!(
+            w,
+            "identity_baseline_hidden"
+                | "identity_release_viewer"
+                | "identity_release_space"
+                | "identity_companion_stage"
+        )
+    })
 }
 #[test]
 fn journal_has_one_writer() {
@@ -72,7 +93,9 @@ fn journal_has_one_writer() {
             } else if path.extension().is_some_and(|e| e == "rs") {
                 let source = std::fs::read_to_string(&path).unwrap();
                 // access/identity classifies op kinds for cache invalidation.
-                if !path.ends_with("src/notifier.rs") && !path.ends_with("src/access/identity.rs") {
+                if path.ends_with("src/identity_release.rs") {
+                    assert!(!copied_release_policy(&source));
+                } else if !path.ends_with("src/notifier.rs") && !path.ends_with("src/access/identity.rs") {
                     assert!(!copied_policy(&source), "{}", path.display());
                 }
                 if path.ends_with("src/identity_release.rs") {
@@ -96,6 +119,7 @@ fn planted_bypass() {
     assert!(copied_policy("kind GLOB 'bucket.*'"));
     let good = include_str!("../src/identity_release.rs");
     assert!(routes_through_choke_points(good));
+    assert!(copied_release_policy(&format!(r#"{good} "bucket.assign" | "bucket.unassign" => {{"#)));
     assert!(!routes_through_choke_points("notifier::policy_edit(a)"));
     assert!(!routes_through_choke_points(&format!("{good} kind GLOB 'pref.*'")));
     assert!(!routes_through_choke_points(&format!("{good} key == \"identity.fronting_layers\"")));
@@ -119,6 +143,7 @@ fn planted_bypass() {
         assert!(!routes_through_choke_points(&planted), "accepted {replacement}");
     }
     for sql in [
+        "DELETE FROM identity_baseline_hidden",
         "UPDATE OR ABORT main.identity_release_viewer",
         "delete\nfrom identity_companion_stage",
         "INSERT OR REPLACE INTO [identity_release_space]",

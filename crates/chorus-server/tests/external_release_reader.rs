@@ -779,12 +779,28 @@ fn baseline_membership_foreign_friends() {
     membership_round_trip("friends");
 }
 
-fn membership_round_trip(mode: &str) {
+#[test]
+fn baseline_foreign_account_profile() {
+    membership_round_trip("account");
+}
+
+#[test]
+fn baseline_deleted_bucket_reopens() {
+    membership_round_trip("reopen");
+}
+
+fn membership_round_trip(case: &str) {
+    let mode = match case {
+        "account" => "followers",
+        "reopen" => "buckets",
+        other => other,
+    };
     let mut f = fix();
     let viewer = f.b.clone();
     let peer = f.w.account("person", "wren");
-    let foreign = f.w.account("system", "zed");
-    let sol = f.w.member(&foreign, "Sol");
+    let profile = case == "account";
+    let foreign = f.w.account(if profile { "person" } else { "system" }, "zed");
+    let sol = f.w.member_with(&foreign, json!({"name":"Sol","is_self":profile}));
     let owner = if mode == "following" { &f.a } else { &foreign };
     let bucket = f.w.bucket(owner, "close", json!({}));
     let stranger = f.w.account("person", "finch");
@@ -809,7 +825,11 @@ fn membership_round_trip(mode: &str) {
     let owner = owner.clone();
     let (row, end) = if mode == "following" { (gate, server) } else { (server, gate) };
     f.w.visible(&foreign, &sol, json!({"mode":"server"}), json!({}));
-    let rel = f.relate(&sol, "foreign", row, json!({}));
+    let rel = if profile {
+        f.relate(&foreign, "foreign", row, json!({"to_kind":"account"}))
+    } else {
+        f.relate(&sol, "foreign", row, json!({}))
+    };
     f.w.visible(&foreign, &sol, end, json!({}));
     f.deploy();
     if mode == "buckets" {
@@ -829,19 +849,31 @@ fn membership_round_trip(mode: &str) {
     assert_eq!(f.ids_to(&peer), [rel.clone()]);
     let (follower, target) =
         if matches!(mode, "friends" | "following") { (&owner, &viewer) } else { (&viewer, &owner) };
-    if mode == "buckets" {
+    if case == "reopen" {
+        f.w.op(&owner, "bucket.delete", &format!("account:{owner}"), &bucket, json!({}));
+    } else if mode == "buckets" {
         f.w.op(&owner, "bucket.unassign", &format!("account:{owner}"), &bucket, json!({"follower_account_id":viewer}));
     } else {
         f.w.op(target, "follow.end", &format!("account:{target}"), &follow, json!({}));
     }
     assert!(f.ids_to(&viewer).is_empty(), "lost access");
-    if mode == "buckets" {
+    if case == "reopen" {
+        assert!(f.ids_to(&peer).is_empty());
+        let set = f.w.op(&owner, "bucket.set", &format!("account:{owner}"), &bucket, json!({"name":"again"}));
+        assert!(f.ids_to(&peer).is_empty());
+        // A set does not clear a deletion tombstone today. Simulate a reopen with
+        // assignments retained, then run the real post-projection staging path.
+        f.w.c.execute("UPDATE bucket SET deleted_at=NULL WHERE id=?1", [&bucket]).unwrap();
+        identity_release::on_op(&f.w.c, &set, set.time()).unwrap();
+    } else if mode == "buckets" {
         f.w.bucket_assign(&owner, &bucket, &viewer);
     } else {
         f.w.follow(follower, target);
     }
     assert!(f.ids_to(&viewer).is_empty(), "membership alone cannot restore the baseline");
-    assert_eq!(f.ids_to(&peer), [rel.clone()]);
+    if case != "reopen" {
+        assert_eq!(f.ids_to(&peer), [rel.clone()]);
+    }
     let due = f.due().expect("A stages the return");
     f.release(due - 1);
     assert!(f.ids_to(&viewer).is_empty());
@@ -884,4 +916,68 @@ fn baseline_membership_pending_follow_at_deploy() {
     f.w.follow(&viewer, &f.a);
     f.release(LATER);
     assert_eq!(f.ids_to(&viewer), [rel]);
+}
+
+#[test]
+fn purging_a_viewer_preserves_other_viewers_baseline() {
+    use chorus_server::data_locations::{self, TargetKind};
+    let mut f = fix();
+    let peer = f.w.account("person", "wren");
+    let other = f.w.account("person", "finch");
+    f.w.follow(&peer, &f.a);
+    let rel = f.relate(&f.june.clone(), "local", json!({"mode":"followers"}), json!({}));
+    f.deploy();
+    let baseline = |f: &Fix| {
+        f.w.c
+            .query_row("SELECT released FROM identity_release_viewer WHERE audience_id='*baseline'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+    };
+    let original = baseline(&f);
+    let third = f.w.account("person", "linnet");
+    for viewer in [&other, &third] {
+        f.w.follow(viewer, &f.a);
+    }
+    let purge = |id: &str| {
+        data_locations::select(&f.w.c, &[], Some(id)).unwrap();
+        for t in data_locations::TABLES.iter().filter(|t| t.name.starts_with("identity_")) {
+            data_locations::erase_table(&f.w.c, t, TargetKind::Account, Some(id), "{}").unwrap();
+        }
+    };
+    let drops = || {
+        f.w.c
+            .query_row("SELECT count(*) FROM identity_baseline_hidden WHERE source_id=?1", [&f.a], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(drops(), 2);
+    purge(&other);
+    assert_eq!(drops(), 1);
+    assert_eq!(baseline(&f), original);
+    assert_eq!(f.ids_to(&peer), [rel]);
+    purge(&f.a);
+    assert_eq!(drops(), 0);
+}
+
+#[test]
+fn incoming_relation_probes_use_relationship_to() {
+    // Explain the production statement itself, keeping the SQL inside the audited function.
+    let body = include_str!("../src/identity_release.rs").split_once("fn relations_ending_at(").unwrap().1;
+    let sql = body.split('"').nth(1).unwrap();
+    let w = World::new();
+    let mut explain = w.c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    for member in [None, Some("member")] {
+        let plan = explain
+            .query_map(rusqlite::params!["owner", member], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            plan.iter().filter(|step| step.contains("SEARCH relationship USING INDEX relationship_to")).count(),
+            3,
+            "{plan:?}"
+        );
+    }
 }

@@ -260,9 +260,6 @@ struct BaselineRow {
     /// opening again never returns it: that is a new fact, released only with a reveal path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     end: Option<Value>,
-    /// Membership can narrow without changing any audience JSON. Only a release can supersede a drop.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    hidden_for: BTreeSet<String>,
 }
 
 /// The account's baseline (§15.25: what external viewers saw before the journal began is not a
@@ -289,9 +286,17 @@ fn baseline_rows(
     viewer: &str,
     v: &crate::profiles::Viewer,
 ) -> Result<Vec<ReleasedRelation>> {
-    Ok(baseline(c, source)?
+    let rows = baseline(c, source)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hidden = c
+        .prepare_cached("SELECT row_key FROM identity_baseline_hidden WHERE viewer_id=?1 AND source_id=?2")?
+        .query_map(params![viewer, source], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    Ok(rows
         .into_iter()
-        .filter(|b| !b.hidden_for.contains(viewer) && b.gates.iter().all(|g| v.allows(g)))
+        .filter(|b| !hidden.contains(&b.rel.id) && b.gates.iter().all(|g| v.allows(g)))
         .map(|b| b.rel)
         .collect())
 }
@@ -356,7 +361,7 @@ pub fn activate(c: &Connection, now: i64) -> Result<bool> {
                 None => None,
             };
             if let (Some(rel), Some(gates)) = (src.released(r), src.gates(c, r)?) {
-                rows.push(BaselineRow { rel, gates, end, hidden_for: BTreeSet::new() });
+                rows.push(BaselineRow { rel, gates, end });
             }
         }
         write_baseline(c, &source, &rows)?;
@@ -718,18 +723,19 @@ fn touches_relations(kind: &str) -> bool {
 fn membership_changed(c: &Connection, owner: &str, viewers: &[String], sources: &mut BTreeSet<String>) -> Result<()> {
     let mut affected = relations_ending_at(c, owner, None)?;
     affected.push(owner.to_owned());
+    let mut views = Vec::new();
     for source in affected {
-        let mut rows = baseline(c, &source)?;
-        let mut changed = false;
-        for viewer in viewers {
-            if viewer == &source || rows.is_empty() {
+        let rows = baseline(c, &source)?;
+        if !rows.is_empty() && views.is_empty() {
+            for viewer in viewers {
+                views.push((viewer, crate::profiles::Viewer::of(c, viewer, owner)?));
+            }
+        }
+        for &(viewer, ref v) in &views {
+            if viewer == &source {
                 continue;
             }
-            let v = crate::profiles::Viewer::of(c, viewer, owner)?;
-            for row in &mut rows {
-                if row.hidden_for.contains(viewer) {
-                    continue;
-                }
+            for row in &rows {
                 let denied = |g: &Value| {
                     matches!(g["mode"].as_str(), Some("followers" | "following" | "friends" | "buckets"))
                         && !v.allows(g)
@@ -749,13 +755,13 @@ fn membership_changed(c: &Connection, owner: &str, viewers: &[String], sources: 
                     false
                 };
                 if drop {
-                    row.hidden_for.insert(viewer.clone());
-                    changed = true;
+                    c.prepare_cached(
+                        "INSERT INTO identity_baseline_hidden(source_id,row_key,viewer_id)
+                         VALUES(?1,?2,?3) ON CONFLICT DO NOTHING",
+                    )?
+                    .execute(params![source, row.rel.id, viewer])?;
                 }
             }
-        }
-        if changed {
-            write_baseline(c, &source, &rows)?;
         }
         sources.insert(source);
     }
@@ -1017,6 +1023,7 @@ macro_rules! purge_revision {
         )
     };
 }
+pub(crate) const PURGE_HIDDEN: &str = "DELETE FROM identity_baseline_hidden WHERE viewer_id=?1 OR source_id=?1";
 pub(crate) const PURGE_VIEWER: &str = purge_revision!("identity_release_viewer", "audience_id=?1");
 pub(crate) const PURGE_SPACE: &str = purge_revision!(
     "identity_release_space",
