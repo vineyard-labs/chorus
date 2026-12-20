@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { maybeRenewTimeRules } from './schedule';
+import { maintainSchedule, maybeRenewTimeRules } from './schedule';
 import type { Projection } from './sync/client';
 
 it('time_rules_offline_dst_and_expiry_resume', () => {
@@ -27,4 +27,28 @@ it('time_rules_offline_dst_and_expiry_resume', () => {
   maybeRenewTimeRules(client, p, now);
   expect(create.mock.calls[2][3].time_rules.tz).toBe('Asia/Manila');
   expect(create.mock.calls[2][3].time_rules.tz_clock).toBeUndefined();
+});
+
+it('checks expired coverage on pageshow without a projection change or network', () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('window', new EventTarget());
+  vi.stubGlobal('document', new EventTarget());
+  const now = Date.UTC(2026, 0, 1);
+  vi.setSystemTime(now);
+  const fields = { time_rules: { tz: 'Etc/UTC', covered_until: now + 100 * 86400000 } };
+  const p = { rows: { system: { a: { fields, exists: true } } } } as unknown as Projection;
+  const create = vi.fn();
+  const stop = maintainSchedule({
+    accountId: 'a', accountScope: 'account:a', create, projection: () => p,
+    mayWriteCapability: () => true, subscribe: () => () => {},
+  });
+  try {
+    vi.advanceTimersByTime(0);
+    expect(create).not.toHaveBeenCalled();
+    vi.setSystemTime(now + 500 * 86400000);
+    window.dispatchEvent(new Event('pageshow'));
+    vi.advanceTimersByTime(0);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][3].time_rules.transitions[0][0]).toBeLessThanOrEqual(fields.time_rules.covered_until);
+  } finally { stop(); vi.useRealTimers(); vi.unstubAllGlobals(); }
 });

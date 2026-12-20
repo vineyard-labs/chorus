@@ -51,7 +51,7 @@ export function maybeRenewTimeRules(client: Writer, p: Projection, now: number):
   return DAY;
 }
 
-export function maintainSchedule(client: SyncClient) {
+export function maintainSchedule(client: Writer & Pick<SyncClient, 'projection' | 'subscribe'>) {
   let timer: ReturnType<typeof setTimeout>;
   function check() {
     let delay = DAY;
