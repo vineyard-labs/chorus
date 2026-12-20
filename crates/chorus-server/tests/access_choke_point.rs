@@ -1242,13 +1242,24 @@ fn contains_sql_phrase(hay: &str, words: &[&str]) -> bool {
     tokens.windows(words.len()).any(|win| win.iter().zip(words).all(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
 
-/// Whether the source between two string literals (from the first one's closing quote to the
-/// second one's opening quote) joins them into one string: nothing but quotes, whitespace, commas,
-/// `+`, `&`, parentheses and a raw-string prefix (`r#"`, `br"`, `cr"`).
+/// The lexer has blanked comments in the gap. Accept string addition, nested concat!
+/// calls and named format! arguments, but stop at unrelated code.
 fn literals_adjacent(gap: &[char]) -> bool {
-    let rest: String =
-        gap.iter().filter(|c| !c.is_whitespace() && !matches!(c, '"' | '#' | ',' | '+' | '&' | '(' | ')')).collect();
-    rest.is_empty() || (gap.ends_with(&['"']) && matches!(rest.as_str(), "r" | "br" | "cr"))
+    let compact: String = gap.iter().filter(|c| !c.is_whitespace()).collect();
+    let mut rest = compact.as_str();
+    while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix(".to_string()+").or_else(|| rest.strip_prefix("concat!(")) {
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix(',') {
+            let after_name = tail.trim_start_matches(is_ident);
+            rest = if after_name.len() < tail.len() { after_name.strip_prefix('=').unwrap_or(tail) } else { tail };
+        } else if rest.starts_with(['"', '#', '+', '&', '(', ')']) {
+            rest = &rest[1..];
+        } else {
+            return matches!(rest.trim_end_matches(['#', '"']), "r" | "br" | "cr") && rest.ends_with('"');
+        }
+    }
+    true
 }
 
 fn path_positions(code: &[char], test_ranges: &[(usize, usize)], pat: &str) -> Vec<usize> {
@@ -1317,7 +1328,7 @@ fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
         while i < live.len() {
             let mut joined: String = src.lexed.chars[live[i].0..live[i].1].iter().collect();
             let mut j = i + 1;
-            while j < live.len() && literals_adjacent(&src.lexed.chars[live[j - 1].1..live[j].0]) {
+            while j < live.len() && literals_adjacent(&src.lexed.code[live[j - 1].1..live[j].0]) {
                 joined.extend(&src.lexed.chars[live[j].0..live[j].1]);
                 j += 1;
             }
@@ -1684,6 +1695,20 @@ fn external_relation_bypasses() {
         let path = format!("crates/chorus-server/src/{module}.rs");
         // the helpers R2a2 isolated in profiles.rs, under their old names, an aliased and
         // whitespace-varied FROM, a JOIN and the relation_end table
+        let mut missed = Vec::new();
+        for code in [
+            r#"fn read() { query(concat!("FROM ", /* gap */ "relationship")); }"#,
+            r#"fn read() { query(concat!("FROM ", // gap
+                "relationship")); }"#,
+            r#"fn read() { query(&("FROM ".to_string() + "relationship")); }"#,
+            r#"fn read() { query(&format!("{a}{b}", a="FROM ", b="relationship")); }"#,
+            r#"fn read() { query(concat!("FROM ", concat!("relation", "ship"))); }"#,
+        ] {
+            if !audit_files(&[(&path, code)], false).iter().any(|h| h.contains(strict)) {
+                missed.push(code);
+            }
+        }
+        assert!(missed.is_empty(), "{path}: {missed:#?}");
         for code in [
             "fn listed_relationships() { query(\"SELECT r.id FrOm  \n relationship AS r\"); }",
             "fn stored_target() { query(\"SELECT to_kind,to_id FROM relationship WHERE id=?1\"); }",
