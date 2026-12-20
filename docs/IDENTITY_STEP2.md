@@ -285,8 +285,13 @@ urgency; terminology substitutions apply everywhere).
   the result changed. An unsaved starter template shows no `Name-only by default…` subtitle.
 - **Changed elsewhere:** when the owner edited the shape (Same both ways, inverse name, direction, allowed ends,
   one per member, both sides must list each other) and another device changed it differently meanwhile, nothing
-  is saved; the sheet stays open on the type as it now is, with the owner's own values, and says
-  `This type changed on another device. Check your changes and save again.`
+  is saved; the sheet stays open on the type as it now is and says
+  `This type changed on another device. Check your changes and save again.` On that retry the owner keeps
+  only the fields they edited; every untouched field, shown or hidden, is the other device's.
+  In Basic, when the owner's edit and the other device's change both move hidden shape (direction, allowed
+  ends, one per member, both sides must list each other) and disagree, Basic offers no retry: it says
+  `This type changed on another device. Open it in Advanced to check it.` and refuses to save until the
+  type is opened from `Members › Advanced › Relationships`.
 - **Shape conflict** (core's `blocking_rows` from `validate_shape_compatibility`):
   `<N> relationships don't fit this shape. Change or remove them first.` (singular:
   `1 relationship doesn't fit this shape. Change or remove it first.`)

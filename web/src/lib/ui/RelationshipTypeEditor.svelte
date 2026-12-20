@@ -76,9 +76,11 @@
     if (plan.kind === 'none') { if (form.name.trim()) onclose(); return; }
     if (plan.kind === 'refused') { review = null; return; }
     if (plan.kind === 'changed') {
-      // another device changed this type's shape: start again from it, the owner's values on screen
       review = null;
       conflict = plan.message;
+      // hidden fields clashed: no retry from Basic; Advanced (Members › Advanced › Relationships) shows them
+      if (plan.hidden) return;
+      // otherwise start again from the type as it is now, keeping only what the owner edited
       const { o, f } = plain();
       ({ opened, form } = resume(projection, id, template, o, f));
       return;
@@ -91,11 +93,11 @@
   function save(e?: SubmitEvent) {
     e?.preventDefault();
     const { o, f } = plain();
-    act(planSave(projection, account, id, o, f, template, canWrite));
+    act(planSave(projection, account, id, o, f, template, canWrite, advanced));
   }
   function apply() {
     const { o, f } = plain();
-    if (review) act(confirmApply(projection, account, id, o, f, template, canWrite, $state.snapshot(review) as TypePreview));
+    if (review) act(confirmApply(projection, account, id, o, f, template, canWrite, $state.snapshot(review) as TypePreview, advanced));
   }
   function remove() {
     if (blocked) return;

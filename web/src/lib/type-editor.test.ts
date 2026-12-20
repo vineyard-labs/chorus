@@ -10,7 +10,7 @@ import { sync, type Projection } from './sync/client';
 import { accountOps, ME, NOW, who, type Op } from './testing/lineage-fixture';
 import {
   ADVANCED, BUILT_IN_NOTE, deleteBlock, directionalOf, EFFECT_GROUPS, effectsSummary, formOf, inUse, newForm, opsFor, previewFor,
-  CHANGED_ELSEWHERE, confirmApply, planSave, resume, SEE_MESSAGES_WARNING, shapeConflict, starters, SUBTITLE_NEW, withDirectional, withPurpose, withSame, type TypeForm,
+  CHANGED_ELSEWHERE, CHANGED_OPEN_ADVANCED, confirmApply, planSave, resume, SEE_MESSAGES_WARNING, shapeConflict, starters, SUBTITLE_NEW, withDirectional, withPurpose, withSame, type TypeForm,
 } from './type-editor';
 import RelationshipTypeEditor from './ui/RelationshipTypeEditor.svelte';
 import TypeChangeReview from './ui/TypeChangeReview.svelte';
@@ -295,8 +295,11 @@ describe('saving against the current state', () => {
     const r = plan(now, opened, edited);
     expect(r).toEqual({ kind: 'changed', message: CHANGED_ELSEWHERE });
     expect(CHANGED_ELSEWHERE).toBe('This type changed on another device. Check your changes and save again.');
-    // after "save again" the owner's own values are written over the type as it now is
+    // on retry the owner keeps what they edited; Same both ways comes from the other device, so
+    // their inverse name counts once they turn it off again
     const again = resume(now, GUIDE, null, opened, edited);
+    expect(again.form.same).toBe(true);
+    again.form = withSame(again.form, false);
     expect(again.form.inverse).toBe('Apprentice');
     const second = plan(now, again.opened, again.form);
     expect(second.kind === 'write' || second.kind === 'review').toBe(true);
@@ -330,5 +333,36 @@ describe('saving against the current state', () => {
     expect(ops.map((o) => o.payload)).toEqual([{ present: { access: 'off' } }]);
     const stored = applied(ops0, ops).rows.relationship_type[GUIDE].fields;
     expect(stored.present).toEqual({ access: 'off' });
+  });
+
+  // Round 4 (Astra r3): a retry never writes back hidden shape the other device narrowed.
+  const both = { directional: true, ends: { from: ['member', 'group'], to: ['member', 'group'] } };
+  const narrowed = (): Op[] => [...guide(both), [NOW - 10, 'reltype.set', GUIDE, { directional: true, ends: { from: ['member'], to: ['member', 'group'] } }]];
+  const basic = (p: Projection, opened: TypeForm, form: TypeForm) => planSave(p, ME, GUIDE, opened, form, null, true, false);
+
+  it('Basic: an inverse-name edit while another device narrows From warns, and the retry keeps the narrowed From', () => {
+    const opened = formOf(projected(guide(both)), GUIDE)!;
+    const edited: TypeForm = { ...opened, inverse: 'Apprentice' };
+    const now = projected(narrowed());
+    expect(basic(now, opened, edited)).toEqual({ kind: 'changed', message: CHANGED_ELSEWHERE });
+    const again = resume(now, GUIDE, null, opened, edited);
+    expect(again.form.ends.from).toEqual(['member']);
+    expect(again.form.inverse).toBe('Apprentice');
+    const second = basic(now, again.opened, again.form);
+    expect(second).toMatchObject({ kind: 'write' });
+    expect(second.kind === 'write' && second.ops.map((o) => o.payload)).toEqual([{ inverse_name: 'Apprentice' }]);
+  });
+
+  it('Basic: an edit that moves hidden shape the other device changed is refused until opened in Advanced', () => {
+    const opened = formOf(projected(guide(both)), GUIDE)!;
+    const edited = withSame(opened, true);
+    const now = projected(narrowed());
+    const r = basic(now, opened, edited);
+    expect(r).toEqual({ kind: 'changed', message: CHANGED_OPEN_ADVANCED, hidden: true });
+    expect(CHANGED_OPEN_ADVANCED).toBe('This type changed on another device. Open it in Advanced to check it.');
+    // no blind retry: it keeps refusing in Basic
+    expect(basic(now, opened, edited)).toEqual(r);
+    // Advanced shows every field, so there the ordinary check-and-save-again applies
+    expect(planSave(now, ME, GUIDE, opened, edited, null, true, true)).toEqual({ kind: 'changed', message: CHANGED_ELSEWHERE });
   });
 });

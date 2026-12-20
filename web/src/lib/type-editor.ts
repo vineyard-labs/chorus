@@ -294,21 +294,24 @@ export function rebase(current: TypeForm, opened: TypeForm, form: TypeForm): Typ
 const SHAPE: (keyof TypeForm)[] = ['same', 'inverse', 'directional', 'ends', 'exclusive', 'reciprocal'];
 const touched = (a: TypeForm, b: TypeForm) => SHAPE.some((k) => !same(a[k], b[k]));
 export const CHANGED_ELSEWHERE = 'This type changed on another device. Check your changes and save again.';
+export const CHANGED_OPEN_ADVANCED = 'This type changed on another device. Open it in Advanced to check it.';
+/** The shape fields Basic does not show (Astra r3): a conflict there can't be checked in Basic. */
+const HIDDEN: (keyof TypeForm)[] = ['directional', 'ends', 'exclusive', 'reciprocal'];
+const differ = (keys: (keyof TypeForm)[], a: TypeForm, b: TypeForm) => keys.some((k) => !same(a[k], b[k]));
 
-/** After CHANGED_ELSEWHERE: the sheet starts again from the type as it is now, keeping the owner's
- *  own shape values on screen and every other field merged as usual, so saving again writes what
- *  they then see. */
+/** After CHANGED_ELSEWHERE: the sheet starts again from the type as it is now. The owner keeps
+ *  only the fields they edited; every field they didn't touch, shown or hidden, is the other
+ *  device's, so saving again never writes back what was narrowed meanwhile. */
 export function resume(p: Projection, id: string, template: RelationTemplate | null, opened: TypeForm, form: TypeForm): { opened: TypeForm; form: TypeForm } {
   const current = currentForm(p, id, template);
-  const merged = rebase(current, opened, form);
-  for (const k of SHAPE) (merged as unknown as Record<string, unknown>)[k] = structuredClone(form[k]);
-  return { opened: current, form: merged };
+  return { opened: current, form: rebase(current, opened, form) };
 }
 
 export type SavePlan =
   | { kind: 'none' }
-  /** another device changed the shape the owner was editing: nothing is written */
-  | { kind: 'changed'; message: string }
+  /** another device changed the shape the owner was editing: nothing is written. `hidden`: the
+   *  clash is in fields Basic doesn't show, so it is refused until the type is opened in Advanced. */
+  | { kind: 'changed'; message: string; hidden?: true }
   /** a v2 change before the server acknowledged ident4 (D-536) */
   | { kind: 'refused' }
   | { kind: 'blocked'; message: string; preview: TypePreview }
@@ -320,8 +323,11 @@ export type SavePlan =
  *  preflight blocks rows that no longer fit, and its own count of affected relationships (stored
  *  rows and pref-only Contains links alike, §5) decides whether the owner reviews it first. */
 export function planSave(p: Projection, account: string, id: string, opened: TypeForm, form: TypeForm,
-  template: RelationTemplate | null, canWrite: boolean, at = Date.now()): SavePlan {
+  template: RelationTemplate | null, canWrite: boolean, advanced = true, at = Date.now()): SavePlan {
   const current = currentForm(p, id, template);
+  if (!advanced && differ(HIDDEN, opened, form) && differ(HIDDEN, opened, current) && differ(HIDDEN, form, current)) {
+    return { kind: 'changed', message: CHANGED_OPEN_ADVANCED, hidden: true };
+  }
   if (touched(opened, form) && touched(opened, current) && SHAPE.some((k) => !same(form[k], current[k]))) {
     return { kind: 'changed', message: CHANGED_ELSEWHERE };
   }
@@ -344,8 +350,8 @@ export const sameReview = (a: TypePreview, b: TypePreview): boolean => SHOWN.eve
 /** Apply on the review sheet: plan again now. Only the very change the owner reviewed is written;
  *  if what it does has changed since, the fresh review is returned to confirm again. */
 export function confirmApply(p: Projection, account: string, id: string, opened: TypeForm, form: TypeForm,
-  template: RelationTemplate | null, canWrite: boolean, shown: TypePreview, at = Date.now()): SavePlan {
-  const plan = planSave(p, account, id, opened, form, template, canWrite, at);
+  template: RelationTemplate | null, canWrite: boolean, shown: TypePreview, advanced = true, at = Date.now()): SavePlan {
+  const plan = planSave(p, account, id, opened, form, template, canWrite, advanced, at);
   return plan.kind === 'review' && sameReview(plan.preview, shown) ? { kind: 'write', ops: plan.ops } : plan;
 }
 
