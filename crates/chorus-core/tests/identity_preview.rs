@@ -1644,6 +1644,7 @@ fn preview_cover_invariant_property() {
                     format!("{a} {} speak in private chats kept to {b}.", if gain { "can" } else { "can no longer" });
                 let named_prefix = format!("{a} {} be able to speak in ", if gain { "will" } else { "will no longer" });
                 let expected_dm = match to.as_str() {
+                    "a" => Some("A"),
                     "b" => Some("B"),
                     "c" => Some("C"),
                     _ => None,
@@ -2237,6 +2238,17 @@ fn preview_cover_invariant_property() {
     let mut pure_supported_warned = 0usize;
 
     let prop_chats: access::Chats = BTreeMap::from([
+        // d_a lists `a`, so a dropped expired bridge row (round-10 Opus H2) shows up as a false gain here.
+        (
+            "d_a".into(),
+            access::Chat {
+                id: "d_a".into(),
+                kind: access::ChannelKind::MemberDm,
+                space: access::SpaceKind::Dm,
+                listed: Ok(vec!["a".into()]),
+                ..Default::default()
+            },
+        ),
         (
             "d_b".into(),
             access::Chat {
@@ -2261,12 +2273,14 @@ fn preview_cover_invariant_property() {
         ("Y".into(), access::Chat { id: "Y".into(), space: access::SpaceKind::Shared, ..Default::default() }),
     ]);
     let prop_chat_names: BTreeMap<String, String> = BTreeMap::from([
+        ("d_a".into(), "A".into()),
         ("d_b".into(), "B".into()),
         ("d_c".into(), "C".into()),
         ("X".into(), "X".into()),
         ("Y".into(), "Y".into()),
     ]);
     let prop_chats_json = json!({
+        "d_a": {"id":"d_a","kind":"member_dm","space":"dm","listed":["a"]},
         "d_b": {"id":"d_b","kind":"member_dm","space":"dm","listed":["b"]},
         "d_c": {"id":"d_c","kind":"member_dm","space":"dm","listed":["c"]},
         "X": {"id":"X","space":"shared"},
@@ -2512,7 +2526,7 @@ fn preview_cover_invariant_property() {
         let cfg_val = json!({"config": cfg_inner});
         let moment_val = json!({
             "at": 0,
-            "names": {"a":"Ember","b":"Kai","c":"Sol","d":"Dee","g":"Gil","h":"Hal","d_b":"B","d_c":"C","X":"X","Y":"Y"},
+            "names": {"a":"Ember","b":"Kai","c":"Sol","d":"Dee","g":"Gil","h":"Hal","d_a":"A","d_b":"B","d_c":"C","X":"X","Y":"Y"},
             "presence": {
                 "layers": {},
                 "fronts": {
@@ -2718,7 +2732,7 @@ fn preview_cover_invariant_property() {
         });
         let moment_val = json!({
             "at": 0,
-            "names": {"a":"Ember","b":"Kai","c":"Sol","d":"Dee","g":"Gil","h":"Hal","d_b":"B","d_c":"C","X":"X","Y":"Y"},
+            "names": {"a":"Ember","b":"Kai","c":"Sol","d":"Dee","g":"Gil","h":"Hal","d_a":"A","d_b":"B","d_c":"C","X":"X","Y":"Y"},
             "presence": {
                 "layers": {},
                 "fronts": {
