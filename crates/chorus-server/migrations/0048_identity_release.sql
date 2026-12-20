@@ -31,3 +31,5 @@ CREATE TABLE IF NOT EXISTS identity_companion_stage (
     manifest TEXT NOT NULL CHECK(json_valid(manifest)),
     PRIMARY KEY(source_id,revision)
 );
+
+CREATE INDEX IF NOT EXISTS relationship_to ON relationship(to_kind, to_id, account_id);

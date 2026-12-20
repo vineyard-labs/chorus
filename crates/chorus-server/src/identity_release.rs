@@ -466,11 +466,15 @@ fn live_rows(c: &Connection, owner: &str, member: Option<&str>) -> Result<Vec<Li
 }
 
 /// The other accounts with a relationship row ending at `member` of `account`, or at `account`
-/// itself: whose baselines and views a change to that member must be judged against again.
+/// itself when this is its self member: whose baselines and views a change to that member must be judged against again.
 fn relations_ending_at(c: &Connection, account: &str, member: &str) -> Result<Vec<String>> {
     let mut st = c.prepare_cached(
-        "SELECT DISTINCT account_id FROM relationship WHERE account_id<>?1
-           AND ((to_kind='member' AND to_id=?2) OR (to_kind='account' AND to_id=?1))",
+        "SELECT account_id FROM relationship
+         WHERE to_kind='member' AND to_id=?2 AND account_id<>?1 AND deleted_at IS NULL
+         UNION
+         SELECT account_id FROM relationship
+         WHERE to_kind='account' AND to_id=?1 AND account_id<>?1 AND deleted_at IS NULL
+           AND EXISTS (SELECT 1 FROM member WHERE id=?2 AND account_id=?1 AND is_self)",
     )?;
     let sources = st.query_map(params![account, member], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     Ok(sources)
