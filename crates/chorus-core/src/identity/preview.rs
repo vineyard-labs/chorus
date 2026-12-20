@@ -13,7 +13,8 @@ use std::collections::VecDeque;
 /// all relevant rows incomplete.
 const ATOM_CAP: usize = 8;
 const MAX_ASSIGNMENTS: usize = 1 << ATOM_CAP;
-const MAX_WORK_BUDGET: usize = 24_000;
+const MAX_ROW_EVALS: usize = 4_000;
+const MAX_WORK_BUDGET: usize = 30_000;
 const MAX_STAGE4_WORK: usize = 4_000;
 const MAX_CHANGED_FACTS: usize = 2_000;
 const MAX_CUBES_PER_FACT: usize = ATOM_CAP;
@@ -149,14 +150,17 @@ impl ImpactPreview {
             ));
         }
     }
-    fn set_warning(&mut self, any_conditional_or_timed: bool) {
+    fn set_warning(&mut self, partial_conditional: bool) {
         if !self.incomplete.is_empty() {
             let n = self.incomplete.len();
             let suffix = if n == 1 { "" } else { "s" };
-            let subject = if any_conditional_or_timed { "Some conditional changes" } else { "Some changes" };
-            self.incomplete_warning = Some(format!(
-                "{subject} weren't fully checked ({n} relationship{suffix}). They may change access too."
-            ));
+            self.incomplete_warning = Some(if partial_conditional {
+                format!(
+                    "Some conditional changes weren't fully checked ({n} relationship{suffix}). They may change access too."
+                )
+            } else {
+                format!("Some changes weren't fully checked ({n} relationship{suffix}). They may change access.")
+            });
         }
     }
 }
@@ -529,12 +533,94 @@ fn has_any_effect_or_veto(e: &Effects) -> bool {
         || expand::DIRECT_EFFECTS.iter().any(|&eff| e.of(eff).is_some_and(|d| d.forward.is_some() || d.back.is_some()))
 }
 
-/// True when a non-edited row can affect any resolved fact or exclusivity winner in `cfg`.
+/// True when a non-edited row can affect any resolved fact, exclusivity winner, or reciprocal unit.
 fn row_can_act(cfg: &Config, row: &Relation) -> bool {
     let Some(ty) = lookup_type(cfg, &row.type_id) else {
         return false;
     };
-    !ty.deleted && (ty.exclusive != Exclusive::Off || has_any_effect_or_veto(&row.effects.merged_over(&ty.effects)))
+    !ty.deleted
+        && (ty.reciprocal
+            || ty.exclusive != Exclusive::Off
+            || has_any_effect_or_veto(&row.effects.merged_over(&ty.effects)))
+}
+
+/// Weighted count of active effects on `e` for deterministic work estimation (fox r10 M1):
+/// direct effects = 1 each, `one_shown` = 1, `inseparable` = 2, `present` = 5, at least 1.
+fn live_effect_weight(e: &Effects) -> usize {
+    let mut n = expand::DIRECT_EFFECTS
+        .iter()
+        .filter(|&&eff| e.of(eff).is_some_and(|d| d.forward == Some(true) || d.back == Some(true)))
+        .count();
+    if e.inseparable == Some(true) {
+        n += 2;
+    }
+    if matches!(&e.one_shown, Some(OneShown::In(scopes)) if !scopes.is_empty()) {
+        n += 1;
+    }
+    if matches!(
+        &e.present,
+        Some(PresentValue::ByPurpose(map)) if map.values().any(|d| d.forward == Some(true) || d.back == Some(true))
+    ) {
+        n += 5;
+    }
+    n.max(1)
+}
+
+/// Deterministic per-side edge expansion and connected-component transitive work (fox r10 M1, M2).
+fn side_work_estimate(src: &Config, rows: &[&Relation], at: i64) -> (usize, usize) {
+    let mut edges = 0usize;
+    let mut trans_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut trans_rows: Vec<(BTreeSet<String>, BTreeSet<String>)> = Vec::new();
+    for r in rows {
+        let Some(t) = lookup_type(src, &r.type_id) else {
+            continue;
+        };
+        let merged = r.effects.merged_over(&t.effects);
+        let expanded = expand::expanded_ends(src, &r.ends, at);
+        let pair_count = expanded.iter().fold(1usize, |acc, (_, ids)| acc.saturating_mul(ids.len())).max(1);
+        edges = edges.saturating_add(pair_count.saturating_mul(live_effect_weight(&merged)));
+        if t.transitive || merged.inseparable == Some(true) {
+            let mut all_ids = BTreeSet::new();
+            let mut target_ids = BTreeSet::new();
+            for (role, ids) in expanded {
+                if role != EndRole::From || !t.directional {
+                    target_ids.extend(ids.iter().cloned());
+                }
+                all_ids.extend(ids);
+            }
+            link_all(&mut trans_adj, &all_ids);
+            trans_rows.push((all_ids, target_ids));
+        }
+    }
+    let mut trans_work = 0usize;
+    if !trans_rows.is_empty() {
+        let mut node_group: BTreeMap<String, usize> = BTreeMap::new();
+        let mut next_group = 0usize;
+        for node in trans_adj.keys() {
+            if node_group.contains_key(node) {
+                continue;
+            }
+            let comp = component_from(&trans_adj, &BTreeSet::from([node.clone()]));
+            for member in comp {
+                node_group.insert(member, next_group);
+            }
+            next_group += 1;
+        }
+        let mut group_counts = vec![0usize; next_group];
+        let mut group_targets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); next_group];
+        for (all_ids, target_ids) in trans_rows {
+            if let Some(gid) = all_ids.iter().find_map(|id| node_group.get(id).copied()) {
+                group_counts[gid] += 1;
+                group_targets[gid].extend(target_ids);
+            } else if !target_ids.is_empty() {
+                trans_work = trans_work.saturating_add(target_ids.len());
+            }
+        }
+        for (cnt, targets) in group_counts.into_iter().zip(group_targets) {
+            trans_work = trans_work.saturating_add(cnt.saturating_mul(targets.len()));
+        }
+    }
+    (edges, trans_work)
 }
 
 /// All member ids (listed, lineage-resolved, excluded) across `chat_id` and its `parent_id` chain.
@@ -609,8 +695,7 @@ fn restrict_config(
         .iter()
         .filter(|r| {
             keep_rows.contains(&r.id)
-                || (r.deleted
-                    && r.ends.iter().any(|e| e.role == EndRole::From && member_subsystem.contains_key(&e.id))
+                || (r.ends.iter().any(|e| e.role == EndRole::From && member_subsystem.contains_key(&e.id))
                     && is_stable_bridge(&src.account_id, &r.id, Some(&r.type_id), RowEnds::Decoded(&r.ends)))
         })
         .cloned()
@@ -921,6 +1006,77 @@ fn find_cover(
     (selected.len() <= MAX_CUBES_PER_FACT).then_some(selected)
 }
 
+fn edited_rows(effective_relations: &[Relation], ty: &RelType, row_id: &Option<String>) -> Vec<Relation> {
+    effective_relations
+        .iter()
+        .filter(|r| r.type_id == ty.id && row_id.as_ref().is_none_or(|id| *id == r.id))
+        .cloned()
+        .collect()
+}
+
+/// Prove the row cap before building adjacency when every acting row already touches
+/// an edited end. Otherwise only the full component walk can establish the warning ids.
+/// For counts, reciprocal units and exclusive claims compete within a type. Keep every
+/// edited row, and leave conditions, bridge preferences and remaps to the normal path.
+fn over_row_cap(cfg: &Config, change: &Change, at: i64) -> Option<(Config, Vec<String>)> {
+    let Change::Type(ty) = change else { return None };
+    if cfg.relations.len() <= MAX_ROW_EVALS || !cfg.prefs.member_subsystem.is_empty() || !cfg.lineage.remaps.is_empty()
+    {
+        return None;
+    }
+    // With no pref bridges or tombstones, preview_rows would simply clone every row.
+    let rows = &cfg.relations;
+    if rows.iter().any(|r| r.deleted) {
+        return None;
+    }
+    let mut edited = BTreeSet::new();
+    let mut members = BTreeSet::new();
+    let mut seeds = BTreeSet::new();
+    let live = |r: &Relation| r.until_at.is_none_or(|u| u > at);
+    let selected = edited_rows(rows, ty, &None);
+    if selected.len() > MAX_ROW_EVALS {
+        return None;
+    }
+    for r in &selected {
+        if r.condition.is_some() || r.ends.iter().any(|e| e.kind != EndKind::Member) {
+            return None;
+        }
+        edited.insert(r.id.clone());
+        for e in &r.ends {
+            members.insert(e.id.clone());
+            if live(r) {
+                seeds.insert(e.id.as_str());
+            }
+        }
+    }
+    let mut ids = Vec::with_capacity(rows.len());
+    for r in rows {
+        let is_edited = edited.contains(&r.id);
+        if !live(r) || (!is_edited && !row_can_act(cfg, r)) {
+            continue;
+        }
+        if !is_edited && !r.ends.iter().any(|e| seeds.contains(e.id.as_str())) {
+            return None;
+        }
+        ids.push(r.id.as_str());
+    }
+    crate::sort::by(&mut ids, Ord::cmp);
+    ids.dedup();
+    if ids.len() <= MAX_ROW_EVALS {
+        return None;
+    }
+    let counts = restrict_config(
+        cfg,
+        &edited,
+        &members,
+        &members,
+        &BTreeSet::new(),
+        &Chats::new(),
+        &BTreeSet::from([ty.id.clone()]),
+    );
+    Some((counts, ids.into_iter().map(str::to_owned).collect()))
+}
+
 pub fn impact(
     cfg: &Config,
     m: &Moment<'_>,
@@ -930,6 +1086,8 @@ pub fn impact(
     terminology: &Words,
 ) -> ImpactPreview {
     let mut p = ImpactPreview::default();
+    let capped = over_row_cap(cfg, &change, m.at);
+    let cfg = capped.as_ref().map_or(cfg, |(counts, _)| counts);
     let copy = Copy { names, terms: terminology };
     let mut after = cfg.clone();
     let mut row_id = None;
@@ -960,11 +1118,7 @@ pub fn impact(
     let old = lookup_type(cfg, &ty.id).unwrap_or_default();
     let eff_before = expand::preview_rows(cfg);
     let eff_after = expand::preview_rows(&after);
-    let rows: Vec<_> = eff_after
-        .iter()
-        .filter(|r| r.type_id == ty.id && row_id.as_ref().is_none_or(|id| *id == r.id))
-        .cloned()
-        .collect();
+    let rows = edited_rows(&eff_after, &ty, &row_id);
     p.total_rows = rows.len();
     let row = row_id.as_ref().and_then(|_| rows.first());
     let effects = row.map_or_else(|| ty.effects.clone(), |r| r.effects.merged_over(&ty.effects));
@@ -989,8 +1143,7 @@ pub fn impact(
     }
 
     // Stage 1: relevant effective rows, chats, and remaps via connected component closure.
-    // Non-edited rows whose type and overrides have no effect/veto and are non-exclusive cannot
-    // alter any resolved fact or exclusivity winner, so they stay outside the closure (fox M3).
+    // An effectless partner can complete a reciprocal unit or claim an exclusive slot.
     let is_edited = |r: &Relation| row_id.as_ref().map_or(r.type_id == ty.id, |id| r.id == *id);
     let not_expired = |r: &Relation| r.until_at.is_none_or(|u| u > m.at);
     let mut seed_nodes = BTreeSet::new();
@@ -1109,6 +1262,11 @@ pub fn impact(
     );
     let recorded_now = condition::recorded(&presence_now.value().fronts);
     let (active, aside) = expand::row_views_with_presence(&sub_after, m.at, &recorded_now);
+    let active_keys: BTreeSet<(&str, &str)> = active
+        .iter()
+        .filter(|v| !expand::inactive_after_expansion(&v.expanded))
+        .map(|v| (v.id.as_str(), v.type_id.as_str()))
+        .collect();
     let mut ends = BTreeSet::new();
     for r in &rows {
         if row_id.is_none() {
@@ -1116,10 +1274,7 @@ pub fn impact(
             p.partially_overridden += usize::from(partial);
             p.fully_overridden += usize::from(full);
         }
-        if active
-            .iter()
-            .any(|v| v.id == r.id && v.type_id == r.type_id && !expand::inactive_after_expansion(&v.expanded))
-        {
+        if active_keys.contains(&(r.id.as_str(), r.type_id.as_str())) {
             p.active_now += 1;
         }
         let future = r.since_at.is_some_and(|at| at > m.at);
@@ -1142,11 +1297,19 @@ pub fn impact(
         }
     }
 
+    if let Some((_, ids)) = capped {
+        p.incomplete = ids;
+        p.banner();
+        p.set_warning(false);
+        return p;
+    }
+
     let cond_or_timed = |r: &Relation| {
         r.condition.is_some() || r.since_at.is_some_and(|s| s > m.at) || r.until_at.is_some_and(|u| u > m.at)
     };
-    let incomplete_has_cond_or_timed =
-        |ids: &[String]| ids.iter().any(|id| relevant_rows.iter().any(|r| r.id == *id && cond_or_timed(r)));
+    let cond_or_timed_ids: BTreeSet<&str> =
+        relevant_rows.iter().filter(|r| cond_or_timed(r)).map(|r| r.id.as_str()).collect();
+    let incomplete_has_cond_or_timed = |ids: &[String]| ids.iter().any(|id| cond_or_timed_ids.contains(id.as_str()));
 
     // Stage 2: supported-input gate (scoped to relevant component), atoms, boundaries, work budget.
     let has_future_or_expiring_remap = sub_before
@@ -1196,31 +1359,30 @@ pub fn impact(
                 .saturating_add(sub_before.prefs.chat_exclude.get(id).map_or(0, Vec::len))
         })
         .sum();
-    let mut trans_rows = 0usize;
-    let mut trans_targets = BTreeSet::new();
-    for (src, r) in &relevant_entries {
-        if let Some(t) = lookup_type(src, &r.type_id)
-            && (t.transitive || r.effects.merged_over(&t.effects).inseparable == Some(true))
-        {
-            trans_rows += 1;
-            for (role, ids) in expand::expanded_ends(src, &r.ends, m.at) {
-                if role != EndRole::From || !t.directional {
-                    trans_targets.extend(ids);
-                }
-            }
-        }
-    }
-    let trans_work =
-        if trans_rows > 16 && trans_targets.len() > 8 { trans_rows.saturating_mul(trans_targets.len()) } else { 0 };
+    let before_rel_rows: Vec<&Relation> =
+        relevant_entries.iter().filter_map(|(src, r)| std::ptr::eq(*src, cfg).then_some(*r)).collect();
+    let after_rel_rows: Vec<&Relation> =
+        relevant_entries.iter().filter_map(|(src, r)| std::ptr::eq(*src, &after).then_some(*r)).collect();
+    let (edges_before, trans_before) = side_work_estimate(&sub_before, &before_rel_rows, m.at);
+    let (edges_after, trans_after) = side_work_estimate(&sub_after, &after_rel_rows, m.at);
+    let edges = edges_before.max(edges_after);
+    let trans_work = trans_before.max(trans_after);
+    let front_entries: usize = m.presence.system.fronts.values().map(|f| f.own.len()).sum();
+    let edge_work = edges
+        .saturating_mul(4)
+        .saturating_add(edges.saturating_mul(edges) / 128)
+        .saturating_add(front_entries.saturating_mul(5));
     let chat_quad = relevant_chats.len().saturating_mul(rel_count).saturating_mul(rel_count) / 256;
-    let per_eval_work = rel_count
+    let trans_mult = 6usize.saturating_add(relevant_chats.len().saturating_mul(2));
+    let per_eval_work = edge_work
         .saturating_add(chat_weight)
         .saturating_add(rel_count.saturating_mul(chat_weight) / 8)
         .saturating_add(chat_quad)
-        .saturating_add(trans_work.saturating_mul(6));
+        .saturating_add(trans_work.saturating_mul(trans_mult));
     let est_work = total_assignments.and_then(|n| n.checked_mul(per_eval_work));
-    let over_work =
-        total_assignments.is_none_or(|n| n > MAX_ASSIGNMENTS) || est_work.is_none_or(|w| w > MAX_WORK_BUDGET);
+    let over_work = total_assignments
+        .is_none_or(|n| n > MAX_ASSIGNMENTS || n.saturating_mul(rel_count) > MAX_ROW_EVALS)
+        || est_work.is_none_or(|w| w > MAX_WORK_BUDGET);
 
     if has_future_or_expiring_remap
         || body_front_unusable
@@ -1231,8 +1393,7 @@ pub fn impact(
     {
         p.incomplete.extend(if relevant_ids.is_empty() { &edited_ids } else { &relevant_ids }.iter().cloned());
         p.banner();
-        let has_cond = incomplete_has_cond_or_timed(&p.incomplete);
-        p.set_warning(has_cond);
+        p.set_warning(false);
         return p;
     }
 
@@ -1325,8 +1486,7 @@ pub fn impact(
     if fact_cap_hit {
         p.incomplete.extend(if relevant_ids.is_empty() { &edited_ids } else { &relevant_ids }.iter().cloned());
         p.banner();
-        let has_cond = incomplete_has_cond_or_timed(&p.incomplete);
-        p.set_warning(has_cond);
+        p.set_warning(false);
         return p;
     }
 
@@ -1344,8 +1504,7 @@ pub fn impact(
             change_sets.entry(d.clone()).or_default().push(idx);
             if change_sets.len() > MAX_CHANGED_FACTS {
                 p.incomplete.extend(if relevant_ids.is_empty() { &edited_ids } else { &relevant_ids }.iter().cloned());
-                let has_cond = incomplete_has_cond_or_timed(&p.incomplete);
-                p.set_warning(has_cond);
+                p.set_warning(false);
                 return p;
             }
         }

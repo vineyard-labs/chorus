@@ -166,11 +166,13 @@ wasm and UniFFI):
    - stage-3 resolved edges and reachability graphs (`see`, `act`, `see_messages`, `inseparable`,
      `side`, `shown`, `listed`, `posts`, all five `present` purposes, `one_shown` scopes),
    - **exhaustive enumeration over a scoped supported-input gate, restricted sub-config, and
-     deterministic work budget (`ATOM_CAP = 8`, 256 assignments, unified work/fact/stage-4
+     deterministic work budget (`ATOM_CAP = 8`, 256 assignments, unified row/edge/front/chat/fact/stage-4
      budgets)**: collects all non-expired effective rows (any type, via `expand::preview_rows`,
-     skipping non-edited effectless/non-exclusive rows) in the connected component of the edited
-     rows (including loaded chat membership/exclusions/parent chains and non-reversed remaps),
-     and restricts resolution to only that component's rows, members, groups, remaps, and chats.
+     skipping non-edited effectless non-exclusive non-reciprocal rows) in the connected component
+     of the edited rows (including loaded chat membership/exclusions/parent chains and
+     non-reversed remaps), and restricts resolution to only that component's rows (plus any
+     legacy stable Contains bridge rows competing with kept `member_subsystem` entries),
+     members, groups, remaps, and chats.
      A scoped supported-input gate verifies every relevant row and member uses only constructs
      the atoms represent faithfully (Body-front `present(member)` resolving to at most one active
      member — including finished 1-to-1 / many-to-1 remaps — with no explicit layers, an active
@@ -302,7 +304,9 @@ urgency; terminology substitutions apply everywhere).
   - `"Starting <date>, when <condition summary>: <base sentence>"`
   - Use the unconditional gain, loss or display sentence with its original capital, omitting the leading `While <A> is here, ` clause.
 - **Immediately after conditional changes** (whenever `incomplete` is nonempty, even if the section is empty), show `incomplete_warning`:
-  - `Some conditional changes weren't fully checked (<N> relationships). They may change access too.` (or `Some changes weren't fully checked (<N> relationships). They may change access too.` when no incomplete row is conditional or timed). Use `(1 relationship)` for one.
+  - Partial result (some lines shown, uncovered conditional/timed facts): `Some conditional changes weren't fully checked (<N> relationships). They may change access too.`
+  - Full gate or work-budget bailout (all lines withheld): `Some changes weren't fully checked (<N> relationships). They may change access.`
+  - Use `(1 relationship)` for one.
 - **Display and lists** (omitted if empty):
   - `"Only one of <Sol> and <Luna> will show at a time on your front card and in your member lists."`
   - `"Only one of <Sol> and <Luna> will show to friends (at your next normal reveal, if shared)."`

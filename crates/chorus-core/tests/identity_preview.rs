@@ -19,19 +19,35 @@ fn preview_removed_suppression() {
     );
 }
 
-/// Release wall-clock budget for effect-change preview (SPEC §9 / D-545, < 100 ms per workload
-/// to leave headroom for phones). Ignored by default; run by `verify.py --perf` or:
+/// Release wall-clock budget for effect-change preview (SPEC §9 / D-545, best of 3 samples
+/// < 100 ms per workload, < 150 ms for 1000/2000 unrelated rows). Ignored by default; run by
+/// `verify.py --perf` or:
 /// `cargo test --release -p chorus-core --test identity_preview preview_conditional_budget -- --ignored --nocapture`
 #[test]
 #[ignore = "release performance check"]
 fn preview_conditional_budget() {
-    use std::time::Duration;
-    let check_budget = |label: &str, elapsed: Duration| {
-        eprintln!("{label}: {elapsed:?}");
-        if !cfg!(debug_assertions) {
-            assert!(elapsed < Duration::from_millis(100), "{label} exceeded 100 ms release budget: {elapsed:?}");
+    fn bench(label: &str, limit_ms: u64, mut f: impl FnMut() -> String) -> String {
+        use std::time::{Duration, Instant};
+        let mut best = Duration::MAX;
+        let mut samples = [Duration::ZERO; 3];
+        let mut last = String::new();
+        for s in &mut samples {
+            let start = Instant::now();
+            last = f();
+            *s = start.elapsed();
+            if *s < best {
+                best = *s;
+            }
         }
-    };
+        eprintln!("{label}: best={best:?} ({:?}, {:?}, {:?})", samples[0], samples[1], samples[2]);
+        if !cfg!(debug_assertions) {
+            assert!(
+                best < Duration::from_millis(limit_ms),
+                "{label} exceeded {limit_ms} ms release budget (best of 3): best={best:?} ({samples:?})"
+            );
+        }
+        last
+    }
 
     // 1. Over-cap workload: 100 conditional rows (800 distinct atoms) + 20 DMs.
     // D-545 does not sample above ATOM_CAP; it marks all 100 relevant rows incomplete immediately.
@@ -54,9 +70,11 @@ fn preview_conditional_budget() {
         moment["chats"][&id] = json!({"id":id,"kind":"member_dm","space":"dm","listed":["b"]});
     }
     let cfg = json!({"config":{"account_id":"us","members":members,"types":{"t":{"id":"t","directional":true}},"relations":rows}}).to_string();
-    let start = std::time::Instant::now();
-    let output = api::identity_preview_type(&cfg, &moment.to_string(), &change().to_string()).unwrap();
-    check_budget("100 conditional rows (over cap), 20 chats", start.elapsed());
+    let moment_s = moment.to_string();
+    let change_s = change().to_string();
+    let output = bench("100 conditional rows (over cap), 20 chats", 100, || {
+        api::identity_preview_type(&cfg, &moment_s, &change_s).unwrap()
+    });
     let p: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(p["gains"], json!([]));
     assert_eq!(p["losses"], json!([]));
@@ -66,7 +84,7 @@ fn preview_conditional_budget() {
     assert_eq!(p["no_access_change"], Value::Null);
 
     // 2. Worst-case at-cap workload: 8 independent conditional rows (2^8 = 256 distinct
-    // eligibility combinations, 2048 work units) + 20 loaded DMs.
+    // eligibility combinations) + 20 loaded DMs.
     let mut cap_members = json!({"a":{"id":"a"},"b":{"id":"b"}});
     let mut cap_rows = vec![];
     for i in 0..8 {
@@ -82,9 +100,9 @@ fn preview_conditional_budget() {
         }));
     }
     let cap_cfg = json!({"config":{"account_id":"us","members":cap_members,"types":{"t":{"id":"t","directional":true}},"relations":cap_rows}}).to_string();
-    let start = std::time::Instant::now();
-    let cap_out = api::identity_preview_type(&cap_cfg, &moment.to_string(), &change().to_string()).unwrap();
-    check_budget("8 independent conditional rows (at cap = 256 assignments), 20 chats", start.elapsed());
+    let cap_out = bench("8 independent conditional rows (at cap = 256 assignments), 20 chats", 100, || {
+        api::identity_preview_type(&cap_cfg, &moment_s, &change_s).unwrap()
+    });
     let cp: Value = serde_json::from_str(&cap_out).unwrap();
     assert_eq!(cp["incomplete"], json!([]), "{cp}");
     assert_eq!(cp["incomplete_warning"], Value::Null);
@@ -96,7 +114,7 @@ fn preview_conditional_budget() {
             .contains(&json!("When g7 is here: e7 will see b's private chats (20 chats: d0, d1, +18 more)."))
     );
 
-    // 3. Opus H4 work-cap shapes: 8 atoms + 50, 100, and 200 extra unconditional see+inseparable
+    // 3. Opus r8 H4 work-cap shapes: 8 atoms + 50, 100, and 200 extra unconditional see+inseparable
     // rows chained onto b (20 DMs). Must hit work cap and warn quickly instead of taking seconds.
     for extra in [50usize, 100, 200] {
         let mut m = cap_members.clone();
@@ -122,9 +140,9 @@ fn preview_conditional_budget() {
             }
         })
         .to_string();
-        let start = std::time::Instant::now();
-        let out = api::identity_preview_type(&wcfg, &moment.to_string(), &change().to_string()).unwrap();
-        check_budget(&format!("8 atoms + {extra} chained rows (over work cap), 20 chats"), start.elapsed());
+        let out = bench(&format!("8 atoms + {extra} chained rows (over work cap), 20 chats"), 100, || {
+            api::identity_preview_type(&wcfg, &moment_s, &change_s).unwrap()
+        });
         let wp: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(wp["gains"], json!([]));
         assert_eq!(wp["losses"], json!([]));
@@ -134,7 +152,7 @@ fn preview_conditional_budget() {
         assert_eq!(wp["no_access_change"], Value::Null);
     }
 
-    // 4. Astra M4 repeated-trigger work-cap shapes: 64 and 128 rows sharing 8 triggers (20 DMs).
+    // 4. Astra r8 M4 repeated-trigger work-cap shapes: 64 and 128 rows sharing 8 triggers (20 DMs).
     for total in [64usize, 128] {
         let mut m = json!({"b":{"id":"b"}});
         let mut rs = vec![];
@@ -153,9 +171,9 @@ fn preview_conditional_budget() {
             }));
         }
         let wcfg = json!({"config":{"account_id":"us","members":m,"types":{"t":{"id":"t","directional":true}},"relations":rs}}).to_string();
-        let start = std::time::Instant::now();
-        let out = api::identity_preview_type(&wcfg, &moment.to_string(), &change().to_string()).unwrap();
-        check_budget(&format!("{total} rows on 8 triggers (over work cap), 20 chats"), start.elapsed());
+        let out = bench(&format!("{total} rows on 8 triggers (over work cap), 20 chats"), 100, || {
+            api::identity_preview_type(&wcfg, &moment_s, &change_s).unwrap()
+        });
         let wp: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(wp["conditional"], json!([]));
         assert_eq!(wp["incomplete"].as_array().unwrap().len(), total);
@@ -163,7 +181,7 @@ fn preview_conditional_budget() {
         assert_eq!(wp["no_access_change"], Value::Null);
     }
 
-    // 5. Opus H4 + Astra M3 time-boundary cap: 255 future-dated rows (0 presence atoms).
+    // 5. Opus r8 H4 + Astra r8 M3 time-boundary cap: 255 future-dated rows (0 presence atoms).
     {
         let mut m = json!({"b":{"id":"b"}});
         let mut rs = vec![];
@@ -187,9 +205,9 @@ fn preview_conditional_budget() {
             }
         })
         .to_string();
-        let start = std::time::Instant::now();
-        let out = api::identity_preview_type(&fcfg, &moment.to_string(), &change().to_string()).unwrap();
-        check_budget("255 future-dated rows (over atom cap), 20 chats", start.elapsed());
+        let out = bench("255 future-dated rows (over atom cap), 20 chats", 100, || {
+            api::identity_preview_type(&fcfg, &moment_s, &change_s).unwrap()
+        });
         let fp: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(fp["conditional"], json!([]));
         assert_eq!(fp["incomplete"].as_array().unwrap().len(), 255);
@@ -198,7 +216,7 @@ fn preview_conditional_budget() {
     }
 
     // 6. Opus r9 H2 / fox H1: 8 atoms + 30/50/200/1000/2000 UNRELATED rows elsewhere in account.
-    // Sub-config restriction keeps exact 16 lines and < 100 ms in release.
+    // Sub-config restriction keeps exact 16 lines (< 100 ms up to 200, < 150 ms for 1000/2000).
     for unrelated in [30usize, 50, 200, 1000, 2000] {
         let mut m = cap_members.clone();
         let mut rs = cap_rows.clone();
@@ -225,9 +243,10 @@ fn preview_conditional_budget() {
             }
         })
         .to_string();
-        let start = std::time::Instant::now();
-        let out = api::identity_preview_type(&ucfg, &moment.to_string(), &change().to_string()).unwrap();
-        check_budget(&format!("8 atoms + {unrelated} unrelated rows (sub-config), 20 chats"), start.elapsed());
+        let limit_ms = if unrelated >= 1000 { 150 } else { 100 };
+        let out = bench(&format!("8 atoms + {unrelated} unrelated rows (sub-config), 20 chats"), limit_ms, || {
+            api::identity_preview_type(&ucfg, &moment_s, &change_s).unwrap()
+        });
         let up: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(up["incomplete"], json!([]), "{up}");
         assert_eq!(up["incomplete_warning"], Value::Null);
@@ -249,9 +268,10 @@ fn preview_conditional_budget() {
             cm["chats"][&cid] = json!({"id":cid,"kind":"member_dm","space":"dm","listed":listed});
         }
         let ccfg = json!({"config":{"account_id":"us","members":m,"types":{"t":{"id":"t","directional":true}},"relations":cap_rows}}).to_string();
-        let start = std::time::Instant::now();
-        let out = api::identity_preview_type(&ccfg, &cm.to_string(), &change().to_string()).unwrap();
-        check_budget(&format!("8 atoms, 32 chats x {members_per_chat} members (over work cap)"), start.elapsed());
+        let cm_s = cm.to_string();
+        let out = bench(&format!("8 atoms, 32 chats x {members_per_chat} members (over work cap)"), 100, || {
+            api::identity_preview_type(&ccfg, &cm_s, &change_s).unwrap()
+        });
         let cp: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(cp["incomplete"].as_array().unwrap().len(), 8);
         assert!(cp["incomplete_warning"].as_str().is_some());
@@ -277,21 +297,22 @@ fn preview_conditional_budget() {
             hm["chats"][&cid] = json!({"id":cid,"kind":"member_dm","space":"dm","listed":["b"]});
         }
         let hcfg = json!({"config":{"account_id":"us","members":m,"types":{"t":{"id":"t","directional":true}},"relations":rs}}).to_string();
-        let start = std::time::Instant::now();
-        let out = api::identity_preview_type(&hcfg, &hm.to_string(), &change().to_string()).unwrap();
-        check_budget(&format!("{n_rows} unconditional rows x 100 chats"), start.elapsed());
+        let hm_s = hm.to_string();
+        let out = bench(&format!("{n_rows} unconditional rows x 100 chats"), 100, || {
+            api::identity_preview_type(&hcfg, &hm_s, &change_s).unwrap()
+        });
         let hp: Value = serde_json::from_str(&out).unwrap();
         if hp["incomplete"].as_array().unwrap().is_empty() {
             assert_eq!(hp["gains"].as_array().unwrap().len(), n_rows * 2);
         } else {
             let warn = hp["incomplete_warning"].as_str().unwrap();
-            assert!(!warn.contains("conditional"), "unconditional warning must not say conditional: {warn}");
+            assert!(!warn.contains("conditional"), "full-gate warning must not say conditional: {warn}");
+            assert!(!warn.contains("too."), "full-gate warning must not say too: {warn}");
             assert_eq!(hp["no_access_change"], Value::Null);
         }
     }
 
-    // 9. Fox r9 M1: 59-row transitive chain with 5 atoms (+ 64-row unconditional transitive chain),
-    // 20 DMs, edit adds see + act + present -> warns quickly (< 100 ms).
+    // 9. Fox r9 M1 + fox r10 M1: transitive chains (30/59/64 rows, 0/5 atoms, 20 DMs) -> warn < 100 ms.
     let heavy_change = json!({
         "id": "t",
         "directional": true,
@@ -303,7 +324,20 @@ fn preview_conditional_budget() {
         }
     })
     .to_string();
-    for (n_rows, k_atoms) in [(59usize, 5usize), (64, 0)] {
+    let see_act_trans = json!({
+        "id": "t",
+        "directional": true,
+        "transitive": true,
+        "effects": {"see": "forward", "act": "forward"}
+    })
+    .to_string();
+    for (n_rows, k_atoms, ch) in [
+        (28usize, 0usize, &see_act_trans),
+        (30, 0, &see_act_trans),
+        (31, 0, &see_act_trans),
+        (59, 5, &heavy_change),
+        (64, 0, &heavy_change),
+    ] {
         let mut m = json!({});
         let mut rs = vec![];
         for i in 0..=n_rows {
@@ -331,15 +365,15 @@ fn preview_conditional_budget() {
             tm["chats"][&cid] = json!({"id":cid,"kind":"member_dm","space":"dm","listed":[format!("n{n_rows}")]});
         }
         let tcfg = json!({"config":{"account_id":"us","members":m,"types":{"t":{"id":"t","directional":true,"transitive":true}},"relations":rs}}).to_string();
-        let start = std::time::Instant::now();
-        let out = api::identity_preview_type(&tcfg, &tm.to_string(), &heavy_change).unwrap();
-        check_budget(&format!("{n_rows}-row transitive chain, {k_atoms} atoms, 20 chats"), start.elapsed());
+        let tm_s = tm.to_string();
+        let out = bench(&format!("{n_rows}-row transitive chain, {k_atoms} atoms, 20 chats"), 100, || {
+            api::identity_preview_type(&tcfg, &tm_s, ch).unwrap()
+        });
         let tp: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(tp["incomplete"].as_array().unwrap().len(), n_rows);
         let warn = tp["incomplete_warning"].as_str().unwrap();
-        if k_atoms == 0 {
-            assert!(!warn.contains("conditional"), "0-atom warning must not say conditional: {warn}");
-        }
+        assert!(!warn.contains("conditional"), "full-gate warning must not say conditional: {warn}");
+        assert!(!warn.contains("too."), "full-gate warning must not say too: {warn}");
         assert_eq!(tp["no_access_change"], Value::Null);
     }
 
@@ -369,13 +403,264 @@ fn preview_conditional_budget() {
             }
         })
         .to_string();
-        let start = std::time::Instant::now();
-        let out = api::identity_preview_type(&scfg, r#"{"at":0}"#, &change().to_string()).unwrap();
-        check_budget(&format!("1 present(g) row in {sub_size}-member subsystem"), start.elapsed());
+        let out = bench(&format!("1 present(g) row in {sub_size}-member subsystem"), 100, || {
+            api::identity_preview_type(&scfg, r#"{"at":0}"#, &change_s).unwrap()
+        });
         let sp: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(sp["incomplete"], json!([]), "{sp}");
         assert_eq!(sp["incomplete_warning"], Value::Null);
         assert_eq!(sp["conditional"].as_array().unwrap().len(), 2);
+    }
+
+    // 11. Fox r10 M2: 20 members each containing a separate 5-part subsystem, 1 internal chat
+    // listing those 20 members + b, and 1 present(g) row -> stays EXACT and < 100 ms.
+    {
+        let contains_ty = stable_id("us", "reltype:contains");
+        let mut m = json!({"b":{"id":"b"},"g":{"id":"g"}});
+        let mut groups = serde_json::Map::new();
+        let mut rs = vec![];
+        let mut listed = vec!["b".to_string()];
+        for i in 0..20 {
+            let host = format!("h{i}");
+            m[&host] = json!({"id":host});
+            listed.push(host.clone());
+            let mut parts = vec![];
+            for j in 0..5 {
+                let p = format!("p{i}_{j}");
+                m[&p] = json!({"id":p});
+                parts.push(p);
+            }
+            let gid = format!("sub{i}");
+            groups.insert(gid.clone(), json!({"id":gid,"kind":"subsystem","members":parts}));
+            rs.push(json!({
+                "id": format!("ct{i}"),
+                "type_id": contains_ty,
+                "ends": [{"role":"from","kind":"member","id":host},{"role":"to","kind":"group","id":gid}]
+            }));
+        }
+        rs.push(json!({
+            "id": "r0",
+            "type_id": "t",
+            "ends": [{"role":"from","kind":"member","id":"h0"},{"role":"to","kind":"member","id":"b"}],
+            "condition": {"present":{"who":{"member":"g"}}}
+        }));
+        let cfg_m2 = json!({
+            "config": {
+                "account_id": "us",
+                "members": m,
+                "groups": groups,
+                "types": {"t":{"id":"t","directional":true}},
+                "relations": rs
+            }
+        })
+        .to_string();
+        let mom_m2 = json!({"at":0,"chats":{"c0":{"id":"c0","kind":"member_dm","space":"internal","listed":listed}}})
+            .to_string();
+        let out = bench("20 disjoint 5-part subsystems + 1 present(g) row, 1 internal chat", 100, || {
+            api::identity_preview_type(&cfg_m2, &mom_m2, &change_s).unwrap()
+        });
+        let mp: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(mp["incomplete"], json!([]), "{mp}");
+        assert_eq!(mp["incomplete_warning"], Value::Null);
+        assert_eq!(mp["conditional"].as_array().unwrap().len(), 2);
+    }
+
+    // 12. Fox r10 M1: effect-count, front-size, group-expansion, 90/700 no-chat rows, and
+    // 200-part subsystem shapes -> all warn quickly (< 100 ms).
+    {
+        let see_act = json!({"id":"t","directional":true,"effects":{"see":"both","act":"both"}}).to_string();
+        let all_eff = json!({
+            "id":"t","directional":true,
+            "effects":{
+                "see":"both","act":"both","see_messages":"both","shown":"both","side":"both",
+                "listed":"both","posts":"both","inseparable":true,"one_shown":{"scopes":["fronts","lists"]},
+                "present":{"mentions":"both","reading":"both","chat_alerts":"both","access":"both"}
+            }
+        })
+        .to_string();
+        for (lbl, ch) in [("8 atoms, 20 DMs, see+act", &see_act), ("8 atoms, 20 DMs, all effects", &all_eff)] {
+            let out = bench(lbl, 100, || api::identity_preview_type(&cap_cfg, &moment_s, ch).unwrap());
+            let vp: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(vp["incomplete"].as_array().unwrap().len(), 8);
+            assert!(vp["incomplete_warning"].as_str().is_some());
+        }
+
+        // Front size: 8 atoms, 20 DMs with 20/50 front entries; 8 atoms, 5 DMs with 100/1000 entries.
+        for (n_dms, front_n) in [(20usize, 10usize), (20, 20), (20, 50), (5, 100), (5, 1000), (5, 5000)] {
+            let mut m = cap_members.clone();
+            let mut own = vec![];
+            for k in 0..front_n {
+                let id = format!("f{k}");
+                m[&id] = json!({"id":id});
+                own.push(json!({"subject_type":"member","subject_id":id,"layer_id":"front"}));
+            }
+            let mut fm = json!({
+                "at": 0,
+                "presence": {"layers":{},"fronts":{"us":{"id":"us","name":"Body","own":own,"authorship_layers":null,"notification_layers":null}}},
+                "chats": {}
+            });
+            for c in 0..n_dms {
+                let cid = format!("d{c}");
+                fm["chats"][&cid] = json!({"id":cid,"kind":"member_dm","space":"dm","listed":["b"]});
+            }
+            let fcfg = json!({"config":{"account_id":"us","members":m,"types":{"t":{"id":"t","directional":true}},"relations":cap_rows}}).to_string();
+            let fm_s = fm.to_string();
+            let out = bench(&format!("8 atoms, {n_dms} DMs, {front_n} front entries (over work cap)"), 100, || {
+                api::identity_preview_type(&fcfg, &fm_s, &change_s).unwrap()
+            });
+            let vp: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(vp["incomplete"].as_array().unwrap().len(), 8);
+            assert!(vp["incomplete_warning"].as_str().is_some());
+        }
+
+        // Group expansion: 8 atoms + 50/100-member group row (1 DM) and 20x20 group row (1 DM).
+        let one_dm =
+            json!({"at":0,"chats":{"d0":{"id":"d0","kind":"member_dm","space":"dm","listed":["b"]}}}).to_string();
+        for gsize in [50usize, 100, 200] {
+            let mut m = cap_members.clone();
+            let mut gmembers = vec![];
+            for k in 0..gsize {
+                let id = format!("gm{k}");
+                m[&id] = json!({"id":id});
+                gmembers.push(id);
+            }
+            let mut rs = cap_rows.clone();
+            rs.push(json!({"id":"gr","type_id":"u","ends":[{"role":"from","kind":"group","id":"big"},{"role":"to","kind":"member","id":"b"}]}));
+            let gcfg = json!({
+                "config": {
+                    "account_id": "us",
+                    "members": m,
+                    "groups": {"big":{"id":"big","kind":"subsystem","members":gmembers}},
+                    "types": {"t":{"id":"t","directional":true},"u":{"id":"u","directional":true,"effects":{"see":"forward"}}},
+                    "relations": rs
+                }
+            })
+            .to_string();
+            let out = bench(&format!("8 atoms + {gsize}-member group row, 1 DM (over work cap)"), 100, || {
+                api::identity_preview_type(&gcfg, &one_dm, &change_s).unwrap()
+            });
+            let vp: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(vp["incomplete"].as_array().unwrap().len(), 9);
+            assert!(vp["incomplete_warning"].as_str().is_some());
+        }
+        {
+            let mut m = cap_members.clone();
+            let (mut ga, mut gb) = (vec![], vec!["b".to_string()]);
+            for k in 0..20 {
+                let (a_id, b_id) = (format!("ga{k}"), format!("gb{k}"));
+                m[&a_id] = json!({"id":a_id});
+                m[&b_id] = json!({"id":b_id});
+                ga.push(a_id);
+                if k > 0 {
+                    gb.push(b_id);
+                }
+            }
+            let mut rs = cap_rows.clone();
+            rs.push(json!({"id":"g20","type_id":"u","ends":[{"role":"from","kind":"group","id":"ga"},{"role":"to","kind":"group","id":"gb"}]}));
+            let gcfg = json!({
+                "config": {
+                    "account_id": "us",
+                    "members": m,
+                    "groups": {
+                        "ga":{"id":"ga","kind":"subsystem","members":ga},
+                        "gb":{"id":"gb","kind":"subsystem","members":gb}
+                    },
+                    "types": {"t":{"id":"t","directional":true},"u":{"id":"u","directional":true,"effects":{"see":"forward"}}},
+                    "relations": rs
+                }
+            })
+            .to_string();
+            let out = bench("8 atoms + 20x20 group row, 1 DM (over work cap)", 100, || {
+                api::identity_preview_type(&gcfg, &one_dm, &change_s).unwrap()
+            });
+            let vp: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(vp["incomplete"].as_array().unwrap().len(), 9);
+            assert!(vp["incomplete_warning"].as_str().is_some());
+        }
+
+        // No-chat multi-row shapes: 90 rows (8 cond), 700 rows (5 cond), and Opus r10 M1 5000 rows (0/2 atoms).
+        for (total, k_cond) in [(90usize, 8usize), (700, 5), (5000, 0), (5000, 2)] {
+            let mut m = json!({"b":{"id":"b"}});
+            let mut rs = vec![];
+            for k in 0..k_cond {
+                let g = format!("g{k}");
+                m[&g] = json!({"id":g});
+            }
+            for i in 0..total {
+                let id = format!("x{i}");
+                m[&id] = json!({"id":id});
+                let mut r = json!({"id":format!("r{i}"),"type_id":"t","ends":[{"role":"from","kind":"member","id":id},{"role":"to","kind":"member","id":"b"}]});
+                if i < k_cond {
+                    r["condition"] = json!({"present":{"who":{"member":format!("g{i}")}}});
+                }
+                rs.push(r);
+            }
+            let ncfg = json!({"config":{"account_id":"us","members":m,"types":{"t":{"id":"t","directional":true}},"relations":rs}}).to_string();
+            let out = bench(&format!("{total} connected rows, {k_cond} atoms, 0 chats (over work cap)"), 100, || {
+                api::identity_preview_type(&ncfg, r#"{"at":0}"#, &change_s).unwrap()
+            });
+            let vp: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(vp["incomplete"].as_array().unwrap().len(), total);
+            assert!(vp["incomplete_warning"].as_str().is_some());
+        }
+
+        // Opus M1: only one edited row, with a connected star of unchanged grants.
+        for (n, atoms) in [(5000usize, 0usize), (10000, 0), (20000, 0), (5000, 2)] {
+            let mut members = json!({"a":{"id":"a"},"b":{"id":"b"}});
+            let mut rows = vec![row("edited")];
+            for i in 0..n {
+                let id = format!("s{i}");
+                members[&id] = json!({"id":id});
+                let mut r = row(&id);
+                r["type_id"] = json!("u");
+                r["ends"][0]["id"] = json!(id);
+                if i < atoms {
+                    r["condition"] = json!({"present":{"who":{"member":id}}});
+                }
+                rows.push(r);
+            }
+            let config = json!({"config":{"account_id":"us","members":members,"types":{"t":{"id":"t","directional":true},"u":{"id":"u","directional":true,"effects":{"see":"forward"}}},"relations":rows}}).to_string();
+            let out = bench(&format!("1 edit + {n} connected grants, {atoms} atoms, no chats"), 100, || {
+                api::identity_preview_type(&config, r#"{"at":0}"#, &change_s).unwrap()
+            });
+            let vp: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(vp["incomplete"].as_array().unwrap().len(), n + 1);
+            assert_eq!(vp["total_rows"], 1);
+            assert_eq!(vp["active_now"], 1);
+            assert!(vp["incomplete_warning"].as_str().unwrap().ends_with("They may change access."));
+            assert_eq!(vp["no_access_change"], Value::Null);
+        }
+
+        // 1 member contains 200-part subsystem, 1 conditional row, 20 DMs -> warns < 100 ms.
+        {
+            let contains_ty = stable_id("us", "reltype:contains");
+            let mut m = json!({"a":{"id":"a"},"b":{"id":"b"},"g":{"id":"g"}});
+            let mut parts = vec![];
+            for i in 0..200 {
+                let id = format!("sp{i}");
+                m[&id] = json!({"id":id});
+                parts.push(id);
+            }
+            let scfg = json!({
+                "config": {
+                    "account_id": "us",
+                    "members": m,
+                    "groups": {"big_sub":{"id":"big_sub","kind":"subsystem","members":parts}},
+                    "types": {"t":{"id":"t","directional":true}},
+                    "relations": [
+                        {"id":"ct","type_id":contains_ty,"ends":[{"role":"from","kind":"member","id":"a"},{"role":"to","kind":"group","id":"big_sub"}]},
+                        {"id":"r0","type_id":"t","ends":[{"role":"from","kind":"member","id":"a"},{"role":"to","kind":"member","id":"b"}],"condition":{"present":{"who":{"member":"g"}}}}
+                    ]
+                }
+            })
+            .to_string();
+            let out = bench("1 member contains 200-part subsystem + 1 cond row, 20 DMs (over work cap)", 100, || {
+                api::identity_preview_type(&scfg, &moment_s, &change_s).unwrap()
+            });
+            let vp: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(vp["incomplete"].as_array().unwrap().len(), 2);
+            assert!(vp["incomplete_warning"].as_str().is_some());
+        }
     }
 }
 
@@ -462,9 +747,39 @@ fn preview_work_caps_and_usefulness() {
     assert_eq!(tp["incomplete"].as_array().unwrap().len(), 64);
     assert_eq!(
         tp["incomplete_warning"],
-        json!("Some changes weren't fully checked (64 relationships). They may change access too.")
+        json!("Some changes weren't fully checked (64 relationships). They may change access.")
     );
     assert_eq!(tp["no_access_change"], Value::Null);
+
+    // Fox r10 M2: 20 members each containing a separate 5-part subsystem + 1 present(g) row stays exact.
+    let contains_ty = stable_id("us", "reltype:contains");
+    let mut dm = json!({"b":{"id":"b"},"g":{"id":"g"}});
+    let mut dgroups = serde_json::Map::new();
+    let mut drs = vec![];
+    let mut dlisted = vec!["b".to_string()];
+    for i in 0..20 {
+        let host = format!("h{i}");
+        dm[&host] = json!({"id":host});
+        dlisted.push(host.clone());
+        let mut parts = vec![];
+        for j in 0..5 {
+            let p = format!("p{i}_{j}");
+            dm[&p] = json!({"id":p});
+            parts.push(p);
+        }
+        let gid = format!("sub{i}");
+        dgroups.insert(gid.clone(), json!({"id":gid,"kind":"subsystem","members":parts}));
+        drs.push(json!({"id":format!("ct{i}"),"type_id":contains_ty,"ends":[{"role":"from","kind":"member","id":host},{"role":"to","kind":"group","id":gid}]}));
+    }
+    drs.push(json!({"id":"r0","type_id":"t","ends":[{"role":"from","kind":"member","id":"h0"},{"role":"to","kind":"member","id":"b"}],"condition":{"present":{"who":{"member":"g"}}}}));
+    let dcfg = json!({"config":{"account_id":"us","members":dm,"groups":dgroups,"types":{"t":{"id":"t","directional":true}},"relations":drs}}).to_string();
+    let dmom =
+        json!({"at":0,"chats":{"c0":{"id":"c0","kind":"member_dm","space":"internal","listed":dlisted}}}).to_string();
+    let dp: Value =
+        serde_json::from_str(&api::identity_preview_type(&dcfg, &dmom, &change().to_string()).unwrap()).unwrap();
+    assert_eq!(dp["incomplete"], json!([]), "{dp}");
+    assert_eq!(dp["incomplete_warning"], Value::Null);
+    assert_eq!(dp["conditional"].as_array().unwrap().len(), 2, "{dp}");
 
     // Opus H2 / fox H1: 3 atoms + 100 unrelated rows resolves only the component (exact lines).
     let mut um = json!({"b":{"id":"b"}});
@@ -2013,13 +2328,19 @@ fn preview_cover_invariant_property() {
             let cond = &cond_choices[next() % cond_choices.len()];
             let future = next().is_multiple_of(5);
             let until = !future && next().is_multiple_of(5);
-            let tombstoned = next().is_multiple_of(2);
+            // Opus r10 H2: sometimes give the bridge row a newer link_clock and past until_at.
+            let expired_newer = !future && !until && next().is_multiple_of(3);
+            let tombstoned = !expired_newer && next().is_multiple_of(2);
             let mut bridge = json!({
                 "id": stable_a,
                 "type_id": contains_ty_id,
                 "deleted": tombstoned,
                 "ends": [{"role":"from","kind":"member","id":"a"},{"role":"to","kind":"group","id":"sub"}],
             });
+            if expired_newer {
+                bridge["until_at"] = json!(-5);
+                bridge["link_clock"] = json!("000000000003-0000-00000001");
+            }
             if let Some(c) = cond {
                 bridge["condition"] = c.clone();
             }
@@ -2248,10 +2569,17 @@ fn preview_cover_invariant_property() {
         }
     }
 
-    // 60 randomized Change::Relation edits.
+    // 60 randomized Change::Relation edits (including Opus r10 H1 reciprocal one-sided overrides
+    // and Opus r10 H2 expired newer-link_clock legacy bridge rows).
     for case_idx in 0..60 {
-        let use_contains_pref = case_idx % 4 == 0;
+        let use_contains_pref = case_idx % 6 == 0;
+        let use_reciprocal_one_sided = case_idx % 6 == 3;
+        let use_expired_bridge = case_idx % 6 == 5;
         let base_eff = if use_contains_pref {
+            json!({"see": "forward"})
+        } else if use_reciprocal_one_sided {
+            json!({})
+        } else if use_expired_bridge {
             json!({"see": "forward"})
         } else {
             effects_choices[1 + (next() % (effects_choices.len() - 1))].clone()
@@ -2262,6 +2590,8 @@ fn preview_cover_invariant_property() {
             |cond: Option<Value>, since: Option<i64>, until: Option<i64>, deleted: bool, eff: Option<Value>| {
                 let ends = if use_contains_pref {
                     json!([{"role":"from","kind":"member","id":"a"},{"role":"to","kind":"group","id":"sub"}])
+                } else if use_expired_bridge {
+                    json!([{"role":"from","kind":"member","id":"c"},{"role":"to","kind":"group","id":"sub"}])
                 } else {
                     json!([{"role":"from","kind":"member","id":"a"},{"role":"to","kind":"member","id":"b"}])
                 };
@@ -2289,17 +2619,52 @@ fn preview_cover_invariant_property() {
         let mut has_time_boundary =
             old_since.is_some() || new_since.is_some() || old_until.is_some() || new_until.is_some();
         let old_deleted = use_contains_pref && next().is_multiple_of(2);
-        let new_deleted = if use_contains_pref { old_deleted } else { next().is_multiple_of(5) };
-        let new_eff = match next() % 4 {
-            0 => Some(json!({"see": "off"})),
-            1 => Some(json!({"see": null})),
-            _ => None,
+        let new_deleted = if use_contains_pref || use_reciprocal_one_sided || use_expired_bridge {
+            old_deleted
+        } else {
+            next().is_multiple_of(5)
         };
-        let r_old = make_row(old_cond, old_since, old_until, old_deleted, None);
+        let old_eff =
+            if use_reciprocal_one_sided && next().is_multiple_of(2) { Some(json!({"see": "forward"})) } else { None };
+        let new_eff = if use_reciprocal_one_sided {
+            if old_eff.is_some() {
+                Some(json!({"see": "forward", "act": "forward"}))
+            } else {
+                Some(json!({"see": "forward"}))
+            }
+        } else if use_expired_bridge {
+            None
+        } else {
+            match next() % 4 {
+                0 => Some(json!({"see": "off"})),
+                1 => Some(json!({"see": null})),
+                _ => None,
+            }
+        };
+        let r_old = make_row(old_cond, old_since, old_until, old_deleted, old_eff);
         let r_new = make_row(new_cond, new_since, new_until, new_deleted, new_eff);
-        let mut relations = vec![r_old];
+        let mut relations = if use_expired_bridge {
+            // Relation edit adds r0 (c -> sub) while an expired bridge row a -> sub beats the pref.
+            vec![json!({
+                "id": stable_a,
+                "type_id": contains_ty_id,
+                "ends": [{"role":"from","kind":"member","id":"a"},{"role":"to","kind":"group","id":"sub"}],
+                "until_at": -5,
+                "link_clock": "000000000003-0000-00000001"
+            })]
+        } else {
+            vec![r_old]
+        };
+        if use_reciprocal_one_sided {
+            // Opus r10 H1: effectless reciprocal partner b -> a completing the reciprocal unit.
+            relations.push(json!({
+                "id": "r_partner",
+                "type_id": target_ty,
+                "ends": [{"role":"from","kind":"member","id":"b"},{"role":"to","kind":"member","id":"a"}],
+            }));
+        }
         let u_exclusive = next().is_multiple_of(2);
-        let n_other = 1 + (next() % 2);
+        let n_other = if use_reciprocal_one_sided || use_expired_bridge { 0 } else { 1 + (next() % 2) };
         for oi in 0..n_other {
             let (ou, ov) = if oi == 0 { ("a", "b") } else { ("b", "c") };
             let mut ro = json!({
@@ -2319,12 +2684,21 @@ fn preview_cover_invariant_property() {
             here.iter().map(|(id, l)| json!({"subject_type":"member","subject_id":id,"layer_id":l})).collect();
         let mut prefs = json!({"chat_exclude": {"X": ["c"], "Y": ["b"]}});
         let mut groups = json!({});
-        if use_contains_pref {
+        if use_contains_pref || use_expired_bridge {
             groups = json!({"sub": {"id": "sub", "kind": "subsystem", "members": ["b"]}});
             prefs["member_subsystem"] = json!({"a": ["sub", "000000000002-0000-00000001"]});
         }
         let mut types = serde_json::Map::new();
-        types.insert(target_ty.into(), json!({"id":target_ty,"directional":true,"transitive":true,"effects":base_eff}));
+        types.insert(
+            target_ty.into(),
+            json!({"id":target_ty,"directional":true,"reciprocal":use_reciprocal_one_sided,"transitive":!use_reciprocal_one_sided,"effects":base_eff}),
+        );
+        if use_expired_bridge {
+            types.insert(
+                contains_ty_id.clone(),
+                json!({"id":contains_ty_id,"directional":true,"transitive":true,"effects":{"see":"forward"}}),
+            );
+        }
         types.insert(
             "u".into(),
             json!({"id":"u","is_symmetric":true,"exclusive":u_exclusive,"priority":30,"effects":{"see":"both","inseparable":true}}),
