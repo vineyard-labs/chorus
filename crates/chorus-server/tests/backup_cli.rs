@@ -146,7 +146,8 @@ fn backup_and_restore_commands_verify_blobs_and_refuse_overwrite() {
         fixture.run(&["restore", "--from", &snapshot.to_string_lossy(), "--into", &destination.to_string_lossy()]);
     assert!(restore.status.success(), "{}", String::from_utf8_lossy(&restore.stderr));
     let restored = Connection::open(destination.join("chorus.db")).unwrap();
-    assert_eq!(db::meta(&restored, "epoch").unwrap().as_deref(), Some("4"));
+    let branch = chorus_server::backup::branch(&restored).unwrap();
+    assert_eq!(db::meta(&restored, "epoch").unwrap().as_deref(), Some(format!("4-{branch}").as_str()));
     assert_eq!(db::meta(&restored, "restore_open").unwrap().as_deref(), Some("1"));
     assert_eq!(restored.query_row("SELECT count(*) FROM account", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     assert_eq!(fs::read(blob_path(&destination.join("blobs"), &fixture.hash)).unwrap(), b"immutable backup blob");

@@ -91,11 +91,23 @@ fn from_row_raw(r: &Row) -> rusqlite::Result<(Op, String)> {
 
 /// Insert a fully stamped op; returns its new seq.
 pub fn insert(conn: &Connection, o: &Op, time_suspect: bool, restored: bool) -> anyhow::Result<i64> {
+    insert_with_unproven(conn, o, time_suspect, restored, restored)
+}
+
+/// Insert a fully stamped op with explicit `restored` (SYNC §7.3 stamp preservation) and
+/// `unproven` (I2a2a D-544 provenance) flags; returns its new seq.
+pub fn insert_with_unproven(
+    conn: &Connection,
+    o: &Op,
+    time_suspect: bool,
+    restored: bool,
+    unproven: bool,
+) -> anyhow::Result<i64> {
     conn.prepare_cached(
         "INSERT INTO op (id, scope, kind, entity_id, payload, v, hlc, account_id, device_id, member_id,
             occurred_at, device_at, tz_offset_min, mono, boot_id, time_source, time_suspect, seen_seq,
-            received_at, restored)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            received_at, restored, unproven)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
     )?
     .execute(params![
         o.id,
@@ -118,6 +130,7 @@ pub fn insert(conn: &Connection, o: &Op, time_suspect: bool, restored: bool) -> 
         o.seen_seq,
         o.received_at,
         restored,
+        unproven,
     ])?;
     let seq = conn.last_insert_rowid();
     // A `status` of 'applied' is the column's default; the maintained count moves with the row, in

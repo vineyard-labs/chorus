@@ -202,7 +202,7 @@ fn accept_op(
         // in Sync issues for good, where this one is sent again after the update, behind the message.
         Gate::Level if !preserved => {
             if crate::accounts::below_level_may_push(&o, &s.device_id) {
-                let answer = judge(conn, s, o.clone(), now, restoring, preserved)?;
+                let answer = judge(conn, s, o.clone(), now, restoring, preserved, restore)?;
                 if answer.0.error.as_ref().is_none_or(|e| e.retry) {
                     return Ok(answer);
                 }
@@ -210,7 +210,7 @@ fn accept_op(
             let site = crate::perms::LiveSite::LevelGate;
             Ok(refused(&o, crate::perms::WriteDenial::live(site, "upgrade_required", text)))
         }
-        Gate::Level | Gate::Met => judge(conn, s, o, now, restoring, preserved),
+        Gate::Level | Gate::Met => judge(conn, s, o, now, restoring, preserved, restore),
     }
 }
 
@@ -223,6 +223,7 @@ fn judge(
     now: i64,
     restoring: bool,
     preserved: bool,
+    restore_flag: bool,
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     let checked =
         if restoring && (preserved || o.kind != "reltype.delete") { op::validate(&o) } else { op::validate_new(&o) };
@@ -508,7 +509,8 @@ fn judge(
     // Storing and projecting run in a savepoint: an op the projection can't apply (a payload of a
     // shape `op::validate` let through) is refused on its own. Failing here would roll back the
     // whole pushed batch, and the device would resend it forever, its outbox stuck behind one op.
-    match db::savepoint(conn, "accept_op", || store_and_project(conn, &mut o, suspect, preserved, now)) {
+    let unproven = preserved || restore_flag;
+    match db::savepoint(conn, "accept_op", || store_and_project(conn, &mut o, suspect, preserved, unproven, now)) {
         Ok(derived) => Ok((AckResult::ok(&o), Some(Accepted { op: o, derived }))),
         Err(e) if !is_transient(&e) => {
             tracing::warn!(op = %o.id, kind = %o.kind, error = %format!("{e:#}"), "ingest: op refused, the projection can't apply it");
@@ -523,10 +525,15 @@ fn store_and_project(
     o: &mut Op,
     suspect: bool,
     preserved: bool,
+    unproven: bool,
     now: i64,
 ) -> anyhow::Result<Vec<Op>> {
+    // Post-window unseen pushes carrying `restore: true` have `preserved = false, unproven = true`:
+    // skip ONLY follower, space, own-switch, and handover hooks (never reusing the whole `preserved`
+    // branch, which also skips `identity_release::before_membership_change` and `on_op`).
+    let skip_presence_hooks = preserved || unproven;
     // D-531: who this op itself puts in front, against who was there already
-    let before = if !preserved
+    let before = if !skip_presence_hooks
         && o.kind.starts_with("front.")
         && let Some(account) = o.scope.strip_prefix("account:")
     {
@@ -534,9 +541,9 @@ fn store_and_project(
     } else {
         None
     };
-    let seq = oplog::insert(conn, o, suspect, preserved)?;
+    let seq = oplog::insert_with_unproven(conn, o, suspect, preserved, unproven)?;
     o.seq = Some(seq);
-    crate::held::after_op(conn, o, preserved)?;
+    crate::held::after_op(conn, o, unproven)?;
     project::take_emoji_renames();
     if !preserved {
         crate::identity_release::before_membership_change(conn, o)?;
@@ -551,7 +558,7 @@ fn store_and_project(
         derived.push(emoji_renamed(conn, o, &id, &name, now)?);
     }
     // follower notifications are queued from live ingest only (never from a rebuild or a restore)
-    if !preserved
+    if !skip_presence_hooks
         && o.kind.starts_with("front.")
         && let Some(account) = o.scope.strip_prefix("account:")
         && let Some(before) = &before
@@ -561,14 +568,14 @@ fn store_and_project(
         crate::activity::handovers_after_front(conn, account, o, now)?;
     }
     // a changed sharing policy applies to reveals still pending, not only to the next switch (D-115)
-    if !preserved
+    if !skip_presence_hooks
         && crate::notifier::changes_policy(o)
         && let Some(account) = o.scope.strip_prefix("account:")
     {
         crate::notifier::on_policy_change(conn, account, now)?;
     }
     // the fronting status shared with spaces (D-133): its own reveals, like the follower view's
-    if !preserved {
+    if !skip_presence_hooks {
         if o.kind.starts_with("front.")
             && let Some(account) = o.scope.strip_prefix("account:")
         {
@@ -579,7 +586,7 @@ fn store_and_project(
         }
     }
     // a member's state reaches followers only through a reveal of the front (D-138)
-    if !preserved
+    if !skip_presence_hooks
         && crate::notifier::changes_state(o)
         && let Some(account) = o.scope.strip_prefix("account:")
     {
@@ -587,7 +594,7 @@ fn store_and_project(
     }
     // a follow that starts or ends changes who the following account's `following` and `friends`
     // audiences reach, so the states its followers may see are worked out again (D-138)
-    if !preserved
+    if !skip_presence_hooks
         && matches!(o.kind.as_str(), "follow.request" | "follow.accept" | "follow.end")
         && let Some(id) = o.entity()
     {
@@ -601,7 +608,7 @@ fn store_and_project(
     }
     // Offline parents may arrive after the front operation. Retain the reference throughout,
     // but only schedule its reveal once the subject is known to belong to this account.
-    if !preserved
+    if !skip_presence_hooks
         && matches!(o.kind.as_str(), "member.create" | "group.create" | "state.create")
         && let Some(account) = o.scope.strip_prefix("account:")
         && let Some(id) = o.entity()
@@ -617,7 +624,9 @@ fn store_and_project(
         crate::identity_release::on_op(conn, o, now)?;
     }
     if !preserved {
-        crate::activity::on_op(conn, o, now)?;
+        if !(unproven && o.kind.starts_with("front.")) {
+            crate::activity::on_op(conn, o, now)?;
+        }
         derived.extend(crate::polls::after_op(conn, o, now)?);
     }
     Ok(derived)

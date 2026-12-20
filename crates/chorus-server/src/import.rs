@@ -440,11 +440,14 @@ pub fn import_account(
                 );
             }
         }
-        // like a restore push: the op keeps its id, author, device and times (ingest.rs `preserved`)
+        // like a restore push: the op keeps its id, author, device and times (ingest.rs `preserved`),
+        // and carries `unproven = 1` (I2a2a, D-544).
         let seq = oplog::insert(&tx, &o, false, true)?;
         o.seq = Some(seq);
         project::after_insert(&tx, &o).with_context(|| format!("projecting op {} ({})", o.id, o.kind))?;
     }
+    // I2a2a (D-544): fold held ledger once at import end (zero effect when no `t_held` or `CAP_IDENT3` off).
+    crate::held::fold_after_import(&tx, &b.account)?;
     if opts.check_only {
         tx.rollback()?;
         return Ok(report);

@@ -347,6 +347,13 @@ every pending Link `expired`**: since the snapshot one may have been used or rot
 server can't tell. Someone holding an unused, still good link sees it refused as expired and the person
 makes a new one; someone holding an old one gets no root. (A rebuild is no restore: Links stay.)
 
+**Out-of-band restores (I2a2a, D-544).** Always restore using `chorus-server restore`: it bumps
+`server_meta.epoch` with a unique per-restore branch suffix (`<n>-<branch>`) and sets the durable
+`held_erase_fence_seq` before the server starts so pre-restore held items cannot be erased by D-262
+and devices reconcile cleanly even on repeated restores of the same snapshot. Out-of-band restores
+(VM/disk snapshots or raw `chorus.db` copies bypassing `chorus-server restore`) set no erase fence
+and bump no epoch, so do not use them to roll back a live database.
+
 **Held-evidence quarantine repair (I2a2a, D-544).** If an account's `identity_ledger_checkpoint`
 or `front_held`/`identity_ledger_win`/provenance integrity check fails (or a checkpoint row is
 missing), the server logs an error, preserves the raw rows without re-signing them, and marks that

@@ -22,11 +22,16 @@ struct Env {
 
 impl Env {
     fn new(tag: &str) -> Self {
+        let env = Self::new_restore_target(tag);
+        fs::create_dir_all(&env.cfg.server.data_dir).unwrap();
+        env
+    }
+
+    fn new_restore_target(tag: &str) -> Self {
         let root =
             PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("i2a2a-{tag}-{:016x}", rand::random::<u64>()));
         let data = root.join("data");
         let backups = root.join("backups");
-        fs::create_dir_all(&data).unwrap();
         fs::create_dir_all(&backups).unwrap();
         let mut cfg = Config::default();
         cfg.server.data_dir = data;
@@ -606,4 +611,277 @@ fn single_op_purge_keeps_checkpoint_and_unrelated_pins_across_rebuild_swap() {
         .unwrap();
     assert_eq!(pins2_swap, vec![rm3.id]);
     drop((conn2, lock2));
+}
+
+// ─── Step 2b named tests ─────────────────────────────────────────────────────
+
+#[test]
+fn backup_verifies_right_after_restore_with_an_erasable_item() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("backup-after-restore-erasable");
+    let (lock, conn) = env.open_server();
+    let acct = uid(1);
+    let (s1, s2) = make_account(&conn, &acct, "alice");
+    let (kit, kb, kc) = (uid(10), uid(11), uid(12));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now + 1000, false);
+    push(&conn, &s1, switch_op(&s1, 31, &kit, now + 2000), now + 2000, false);
+    let late = push(&conn, &s2, split_op(&s2, 33, &uid(32), &kit, &kb, &kc, 0), now + 3000, false);
+
+    // Before backup: `late` is erasable (never_applied).
+    let before = held::load_ledger(&conn, &acct).unwrap().unwrap();
+    assert!(before.never_applied.contains(&late.id));
+    drop((conn, lock));
+
+    let snap = backup::create(&env.cfg, None).unwrap();
+    let restored_env = Env::new_restore_target("backup-after-restore-target");
+    backup::restore(&snap, &restored_env.cfg.server.data_dir).unwrap();
+
+    // Right after restore: erase fence blocks `late`, AND taking a fresh backup verifies cleanly!
+    let (lock2, conn2) = restored_env.open_server();
+    let after = held::load_ledger(&conn2, &acct).unwrap().unwrap();
+    assert!(!after.never_applied.contains(&late.id), "restore erase fence must block pre-restore erasable item");
+    drop((conn2, lock2));
+
+    let post_restore_snap = backup::create(&restored_env.cfg, None).unwrap();
+    backup::check_restorable(&post_restore_snap, &restored_env.root).unwrap();
+}
+
+#[test]
+fn restore_sets_erase_fence_blocks_second_device_before_during_after_replay_and_past_expiry() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("restore-fence-lifecycle");
+    let (lock, conn) = env.open_server();
+    let acct = uid(1);
+    let (s1, s2) = make_account(&conn, &acct, "alice");
+    let (kit, kb, kc) = (uid(10), uid(11), uid(12));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now + 1000, false);
+    push(&conn, &s1, switch_op(&s1, 31, &kit, now + 2000), now + 2000, false);
+    let pre_late = push(&conn, &s2, split_op(&s2, 33, &uid(32), &kit, &kb, &kc, 0), now + 3000, false);
+    let pre_max_seq = pre_late.seq.unwrap();
+    drop((conn, lock));
+
+    let snap = backup::create(&env.cfg, None).unwrap();
+    let restored_env = Env::new_restore_target("restore-fence-target");
+    backup::restore(&snap, &restored_env.cfg.server.data_dir).unwrap();
+
+    let (lock2, conn2) = restored_env.open_server();
+    let fence = held::erase_fence_seq(&conn2).unwrap();
+    assert!(fence >= pre_max_seq, "restore must set held_erase_fence_seq >= max(seq) before serving");
+
+    // 1) Before any replay: pre_late is blocked.
+    assert!(!held::load_ledger(&conn2, &acct).unwrap().unwrap().never_applied.contains(&pre_late.id));
+
+    // 2) During restore replay from second device: still blocked.
+    let during = push(&conn2, &s2, switch_op(&s2, 40, &kb, now + 4000), now + 4000, true);
+    let _ = during;
+    assert!(!held::load_ledger(&conn2, &acct).unwrap().unwrap().never_applied.contains(&pre_late.id));
+
+    // 3) After reconcile-close AND past 7-day window expiry: pre_late STILL blocked (never lifted by expiry/close!).
+    chorus_server::reconcile::close(&conn2).unwrap();
+    assert!(!held::load_ledger(&conn2, &acct).unwrap().unwrap().never_applied.contains(&pre_late.id));
+
+    // 4) A genuinely NEW post-restore live late remap (seq > fence) IS erasable!
+    let post_now = now + chorus_server::reconcile::WINDOW_MS + 10_000;
+    push(&conn2, &s1, switch_op(&s1, 50, &kit, post_now), post_now, false);
+    let post_late = push(&conn2, &s2, split_op(&s2, 52, &uid(51), &kit, &kb, &kc, 0), post_now + 1000, false);
+    assert!(post_late.seq.unwrap() > fence);
+    let final_ledger = held::load_ledger(&conn2, &acct).unwrap().unwrap();
+    assert!(!final_ledger.never_applied.contains(&pre_late.id), "pre-restore item stays blocked forever");
+    assert!(final_ledger.never_applied.contains(&post_late.id), "post-restore live candidate is erasable");
+    drop((conn2, lock2));
+}
+
+#[test]
+fn post_window_restore_push_sets_unproven_and_duplicate_retry_keeps_pins() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("post-window-unproven");
+    let (lock, conn) = env.open_server();
+    let acct = uid(1);
+    let (s1, s2) = make_account(&conn, &acct, "alice");
+    let (kit, kb, kc) = (uid(10), uid(11), uid(12));
+    seed_members(&conn, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now + 1000, false);
+    push(&conn, &s1, switch_op(&s1, 31, &kit, now + 2000), now + 2000, false);
+    // Live late remap -> proven pin (`late`).
+    let proven_late = push(&conn, &s2, split_op(&s2, 33, &uid(32), &kit, &kb, &kc, 0), now + 3000, false);
+    let hash_before_retry = stored_hash(&conn, &acct);
+
+    // Duplicate retry with `restore: true` hits oplog::by_id first and NEVER alters op.unproven or existing pins!
+    let (ack_dup, new_dup) = ingest::accept(&conn, &s2, proven_late.clone(), now + 4000, true).unwrap();
+    assert!(ack_dup.error.is_none());
+    assert!(new_dup.is_none());
+    let dup_unproven: i64 =
+        conn.query_row("SELECT unproven FROM op WHERE id = ?1", [&proven_late.id], |r| r.get(0)).unwrap();
+    assert_eq!(dup_unproven, 0, "duplicate retry with restore:true must never set op.unproven");
+    assert_eq!(stored_hash(&conn, &acct), hash_before_retry, "duplicate retry must not alter pins/hash");
+
+    // Ensure restore window is CLOSED.
+    chorus_server::reconcile::close(&conn).unwrap();
+    assert!(!ingest::restore_open(&conn, now + 5000).unwrap());
+
+    // Unseen push with `restore: true` AFTER window closes sets op.unproven = 1, op.restored = 0,
+    // quarantines the remap as Reason::Restored, and skips follower/space/own-switch/handover hooks!
+    let post_win_remap = split_op(&s2, 41, &uid(40), &kit, &kb, &kc, 0);
+    let accepted = push(&conn, &s2, post_win_remap, now + 6000, true);
+    let (restored_col, unproven_col): (i64, i64) = conn
+        .query_row("SELECT restored, unproven FROM op WHERE id = ?1", [&accepted.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(restored_col, 0, "post-window restore does not preserve stamps (restored = 0)");
+    assert_eq!(unproven_col, 1, "post-window unseen restore push MUST set op.unproven = 1");
+
+    let ledger = held::load_ledger(&conn, &acct).unwrap().unwrap();
+    assert!(
+        ledger.items.iter().any(|i| i.op_id == accepted.id && i.reason == core_held::Reason::Restored && !i.at_ingest),
+        "post-window unproven remap must wait as Reason::Restored"
+    );
+    assert!(!ledger.never_applied.contains(&accepted.id));
+
+    // Post-window unproven switch skips own-switch notification hook (no notification queued).
+    let notif_before: i64 = conn.query_row("SELECT count(*) FROM notification", [], |r| r.get(0)).unwrap();
+    let _post_win_sw = push(&conn, &s2, switch_op(&s2, 42, &kb, now + 7000), now + 7000, true);
+    let notif_after: i64 = conn.query_row("SELECT count(*) FROM notification", [], |r| r.get(0)).unwrap();
+    assert_eq!(notif_after, notif_before, "post-window unproven switch must skip own-switch/follower hooks");
+    drop((conn, lock));
+}
+
+#[test]
+fn import_and_restore_without_t_held_and_pre0049_upgrade_preserve_history() {
+    let _g = held::enable_ident3_for_test();
+    // Part A: Import an account WITHOUT t_held -> ops have unproven = 1, zero quarantine, history preserved!
+    let src_env = Env::new("import-no-theld-src");
+    let (lock_s, conn_s) = src_env.open_server();
+    let acct = uid(1);
+    let (s1, _s2) = make_account(&conn_s, &acct, "alice");
+    let (kit, kb, kc) = (uid(10), uid(11), uid(12));
+    seed_members(&conn_s, &s1, &[(&kit, "Kit"), (&kb, "Kb"), (&kc, "Kc")], 20);
+    let now = 1_795_000_100_000i64;
+    let rm = push(&conn_s, &s1, split_op(&s1, 31, &uid(30), &kit, &kb, &kc, 0), now + 1000, false);
+    let _sw = push(&conn_s, &s1, switch_op(&s1, 32, &kb, now + 2000), now + 2000, false);
+
+    chorus_server::export_job::build(&src_env.cfg, &conn_s, "job1", &acct, now + 3000, &mut |_| true).unwrap();
+    let zip = chorus_server::export_job::dir(&src_env.cfg).join("job1.zip");
+    drop((conn_s, lock_s));
+
+    let dst_env = Env::new("import-no-theld-dst");
+    let (lock_d, mut conn_d) = dst_env.open_server();
+    chorus_server::import::import_account(&dst_env.cfg, &mut conn_d, &zip, &Default::default(), now + 4000).unwrap();
+    let unp_count: i64 = conn_d
+        .query_row("SELECT count(*) FROM op WHERE scope = ?1 AND unproven = 1", [format!("account:{acct}")], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(unp_count > 0, "import_account must mark imported ops unproven = 1");
+    assert!(held::load_ledger(&conn_d, &acct).unwrap().is_none(), "no t_held -> zero quarantine");
+    let lineage = chorus_server::remap::load(&conn_d, &acct).unwrap();
+    assert_eq!(lineage.remaps.len(), 1);
+    assert_eq!(lineage.remaps[0].id, rm.entity().unwrap());
+    drop((conn_d, lock_d));
+
+    // Part B: Pre-0049 database (at migration 0048) upgraded to 0049 preserves existing history with zero quarantine.
+    let upg_env = Env::new("pre0049-upgrade");
+    let db_path = upg_env.cfg.db_path();
+    {
+        let conn = chorus_server::db::open(&db_path).unwrap();
+        let pre_count = chorus_server::db::MIGRATIONS.len() - 1;
+        for (name, sql) in &chorus_server::db::MIGRATIONS[..pre_count] {
+            chorus_server::db::apply_bare(&conn, name, sql).unwrap();
+        }
+        chorus_server::db::set_meta(&conn, "schema_version", &pre_count.to_string()).unwrap();
+        chorus_server::db::set_meta(&conn, "projection_version", "5").unwrap();
+        let (sa, _) = make_account(&conn, &acct, "alice");
+        // Insert a pre-0049 member.create and switch directly into op without the unproven column.
+        let mem = mk_op(&sa, 20, "member.create", 1, Some(&kit), 0, json!({"name": "Kit"}));
+        let sw = switch_op(&sa, 25, &kit, now);
+        for o in [&mem, &sw] {
+            conn.execute(
+                "INSERT INTO op (id,scope,kind,entity_id,payload,v,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,time_source,seen_seq,received_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,'auto',0,?10)",
+                params![o.id, o.scope, o.kind, o.entity_id, o.payload.to_string(), o.v, o.hlc.to_string(), acct, sa.device_id, now, o.device_at],
+            )
+            .unwrap();
+        }
+    }
+    let (lock_u, conn_u) = upg_env.open_server();
+    assert_eq!(project::projection_version(&conn_u).unwrap(), project::PROJECTION_VERSION);
+    assert!(held::load_ledger(&conn_u, &acct).unwrap().is_none(), "pre-0049 account without t_held stays inactive");
+    let unproven_default: i64 = conn_u.query_row("SELECT sum(unproven) FROM op", [], |r| r.get(0)).unwrap();
+    assert_eq!(unproven_default, 0, "pre-0049 ops default to unproven = 0");
+    drop((conn_u, lock_u));
+}
+
+#[test]
+fn restoring_the_same_backup_twice_reconciles_equal_maxima_and_rejects_old_evidence() {
+    let _g = held::enable_ident3_for_test();
+    let env = Env::new("double-restore-src");
+    let (lock, conn) = env.open_server();
+    let acct = uid(1);
+    let (s1, _s2) = make_account(&conn, &acct, "alice");
+    let kit = uid(10);
+    seed_members(&conn, &s1, &[(&kit, "Kit")], 20);
+    let now = 1_795_000_100_000i64;
+    push(&conn, &s1, holds_on_op(&s1, 30), now + 1000, false);
+    push(&conn, &s1, switch_op(&s1, 31, &kit, now + 2000), now + 2000, false);
+    let scope = format!("account:{acct}");
+    let max_seq = chorus_server::oplog::max_seq(&conn, &scope).unwrap();
+    drop((conn, lock));
+
+    let snap = backup::create(&env.cfg, None).unwrap();
+
+    // Restore #1 and Restore #2 from the EXACT SAME backup!
+    let r1 = Env::new_restore_target("double-restore-1");
+    let r2 = Env::new_restore_target("double-restore-2");
+    backup::restore(&snap, &r1.cfg.server.data_dir).unwrap();
+    backup::restore(&snap, &r2.cfg.server.data_dir).unwrap();
+
+    let (l1, c1) = r1.open_server();
+    let (l2, c2) = r2.open_server();
+    let epoch1 = chorus_server::db::meta(&c1, "epoch").unwrap().unwrap();
+    let branch1 = chorus_server::backup::branch(&c1).unwrap();
+    let epoch2 = chorus_server::db::meta(&c2, "epoch").unwrap().unwrap();
+    let branch2 = chorus_server::backup::branch(&c2).unwrap();
+
+    assert_eq!(epoch1, format!("2-{branch1}"), "epoch must embed restored.branch (L1)");
+    assert_eq!(epoch2, format!("2-{branch2}"), "epoch must embed restored.branch (L1)");
+    assert_ne!(epoch1, epoch2, "restoring the same backup twice MUST produce distinct unique epochs");
+
+    // A client at equal maxima (cursor == max_seq) carrying epoch1 connects to restore #2 (epoch2):
+    // must reconcile because epoch1 != epoch2 even though cursor == max_seq!
+    let scopes = vec![scope.clone()];
+    let cursors = std::collections::BTreeMap::from([(scope.clone(), max_seq)]);
+    let max_seqs = std::collections::BTreeMap::from([(scope, max_seq)]);
+    assert!(
+        chorus_server::app::should_reconcile(Some(&epoch1), &epoch2, &scopes, &cursors, &max_seqs),
+        "double restore with equal maxima must force reconcile"
+    );
+    assert!(
+        !chorus_server::app::should_reconcile(Some(&epoch2), &epoch2, &scopes, &cursors, &max_seqs),
+        "matching epoch and cursor <= max_seq does not reconcile"
+    );
+    drop((c1, l1, c2, l2));
+}
+
+#[test]
+fn fresh_client_without_epoch_and_zero_cursor_does_not_reconcile_while_positive_cursor_does() {
+    let scope = format!("account:{}", uid(1));
+    let scopes = vec![scope.clone()];
+    let max_seqs = std::collections::BTreeMap::from([(scope.clone(), 50)]);
+
+    // Brand-new client: epoch = None, empty cursors or cursor 0 -> does NOT reconcile.
+    let empty_cursors = std::collections::BTreeMap::new();
+    let zero_cursors = std::collections::BTreeMap::from([(scope.clone(), 0)]);
+    assert!(!chorus_server::app::should_reconcile(None, "2-abcd", &scopes, &empty_cursors, &max_seqs));
+    assert!(!chorus_server::app::should_reconcile(None, "2-abcd", &scopes, &zero_cursors, &max_seqs));
+
+    // Unbound client with positive cursor on a retained scope (even <= max_seq): MUST reconcile!
+    let pos_cursors = std::collections::BTreeMap::from([(scope.clone(), 10)]);
+    assert!(chorus_server::app::should_reconcile(None, "2-abcd", &scopes, &pos_cursors, &max_seqs));
+
+    // Existing cursor-above-maximum check still fires even with matching epoch!
+    let past_cursors = std::collections::BTreeMap::from([(scope, 51)]);
+    assert!(chorus_server::app::should_reconcile(Some("2-abcd"), "2-abcd", &scopes, &past_cursors, &max_seqs));
 }

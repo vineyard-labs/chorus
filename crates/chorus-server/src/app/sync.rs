@@ -1347,12 +1347,10 @@ fn hello_start(
     if gone.load(Acquire) {
         return Ok(HelloStart::Ready { session, gated, catchup: None });
     }
-    // A restore hello (the epoch moved), or cursors past what the log has, only asks for
-    // reconciliation: its subsequent Pulls carry the history. Only scopes the account still holds
-    // count: a cursor left over from a scope it lost is not a cursor past the log (d2b item 3).
-    if h.epoch.as_ref().is_some_and(|e| *e != server_epoch)
-        || h.cursors.iter().filter(|(sc, _)| scopes.contains(sc)).any(|(sc, c)| *c > *max_seq.get(sc).unwrap_or(&0))
-    {
+    // A restore hello (the epoch moved), an unbound nonempty cursor on a retained scope, or
+    // cursors past what the log has only asks for reconciliation: its subsequent Pulls carry the
+    // history. Only scopes the account still holds count (d2b item 3).
+    if should_reconcile(h.epoch.as_deref(), &server_epoch, &scopes, &h.cursors, &max_seq) {
         send(
             queue,
             Frame::Welcome {
@@ -1402,6 +1400,26 @@ fn hello_start(
     catchup.caps = session.caps.clone();
     Ok(HelloStart::Ready { session, gated, catchup: Some(catchup) })
 }
+/// Whether a `Hello` must trigger `Welcome { reconcile: true }` (SYNC §7.3, I2a2a D-544):
+/// - `hello_epoch` is present and differs from `server_epoch` (catches single & double restores,
+///   even with equal maxima);
+/// - `hello_epoch` is absent (`None`) while any retained scope has a positive cursor (brand-new
+///   clients with `epoch: None` and cursor `0` do not reconcile);
+/// - any retained scope's cursor is above the server's maximum `seq` for that scope.
+pub fn should_reconcile(
+    hello_epoch: Option<&str>,
+    server_epoch: &str,
+    scopes: &[String],
+    cursors: &BTreeMap<String, i64>,
+    max_seq: &BTreeMap<String, i64>,
+) -> bool {
+    let epoch_mismatch = hello_epoch.is_some_and(|e| e != server_epoch);
+    let unbound_positive_cursor = hello_epoch.is_none() && cursors.iter().any(|(sc, c)| scopes.contains(sc) && *c > 0);
+    let cursor_past_max =
+        cursors.iter().filter(|(sc, _)| scopes.contains(sc)).any(|(sc, c)| *c > *max_seq.get(sc).unwrap_or(&0));
+    epoch_mismatch || unbound_positive_cursor || cursor_past_max
+}
+
 /// What `hello_start` decided: sign the socket in with its catch-up, or refuse it before any
 /// session exists - a device still cooling down after a slow-consumer close (A5).
 #[allow(clippy::large_enum_variant)] // one value per hello; boxing the catch-up would only add indirection

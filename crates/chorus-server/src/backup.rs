@@ -1276,12 +1276,19 @@ fn stage(
         })?;
     }
     let restored = (|| -> anyhow::Result<Restored> {
-        let epoch = db::meta(&conn, "epoch")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) + 1;
-        db::set_meta(&conn, "epoch", &epoch.to_string())?;
+        // I2a2a (L1, D-544): generate the 128-bit random branch BEFORE writing epoch and reuse
+        // that exact branch for BRANCH_ID so restoring the same backup twice yields distinct epochs.
+        let restored = Restored { branch: format!("{:032x}", rand::random::<u128>()), from: branch(&conn)? };
+        let prev_n = db::meta(&conn, "epoch")?
+            .and_then(|s| s.split('-').next().and_then(|p| p.parse::<u64>().ok()))
+            .unwrap_or(1);
+        db::set_meta(&conn, "epoch", &format!("{}-{}", prev_n + 1, restored.branch))?;
+        // Durable restore erase fence set BEFORE serving: pre-restore seqs are never D-262 erasable.
+        let max_seq: i64 = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM op", [], |r| r.get(0))?;
+        crate::held::advance_erase_fence(&conn, max_seq)?;
         // ACCESS-0 (D-448): a restored copy starts a fresh identity cache generation
         db::rotate_generation(&conn)?;
         // a new line of history: copies are never compared across a restore (round 7 item 2)
-        let restored = Restored { branch: format!("{:032x}", rand::random::<u128>()), from: branch(&conn)? };
         db::set_meta(&conn, BRANCH_ID, &restored.branch)?;
         db::set_meta(&conn, RESTORED_FROM_BRANCH, &restored.from)?;
         crate::reconcile::start(&conn, crate::now_ms())?;

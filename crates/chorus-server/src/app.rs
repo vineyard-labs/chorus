@@ -40,6 +40,7 @@ pub use http::{ApiError, router};
 use jobs::run_webhooks;
 pub use jobs::serve;
 pub(crate) use sync::fan_out;
+pub use sync::should_reconcile;
 use sync::sync_ws;
 
 /// Whether `account` may send or receive live typing indicators in `channel` (exposed for the
