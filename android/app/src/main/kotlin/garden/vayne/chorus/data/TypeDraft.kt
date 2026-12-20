@@ -28,23 +28,31 @@ internal class TypeDraft(
     val fields: JSONObject = JSONObject(),
     val original: JSONObject = JSONObject(),
     val builtin: Boolean = false,
+    private val opened: JSONObject = original,
+    private val inactiveEnds: JSONObject? = null,
 ) {
     val same = fields.optBoolean("is_symmetric") || fields.optInt("is_symmetric") == 1
     val roles = if (same) listOf("peer") else listOf("from", "to")
     fun text(key: String) = if (fields.isNull(key)) "" else fields.optString(key)
-    fun set(key: String, value: Any) = TypeDraft(id, JSONObject(fields.toString()).put(key, value), original, builtin)
+    fun set(key: String, value: Any) = TypeDraft(id, JSONObject(fields.toString()).put(key, value), original, builtin, opened, inactiveEnds)
     fun withPurpose(key: String, value: String) = set("present", fields.purposeMap().put(key, value))
 
     /** Reapply just the edited fields, including individual purposes inside the LWW map. */
     fun rebase(current: JSONObject): TypeDraft {
         if (original.toString() == current.toString()) return this
         val next = JSONObject(current.toString())
+        var inactive = inactiveEnds
         for (key in fields.keys()) {
-            if (fields.opt(key)?.toString() == original.opt(key)?.toString()) continue
+            if (fields.opt(key)?.toString() == opened.opt(key)?.toString()) continue
             val edited = fields.optJSONObject(key)
+            if (key == "ends" && same == opened.optBoolean("is_symmetric") && same != current.optBoolean("is_symmetric")) {
+                // These roles are now hidden. Retain the edit without sending it as a peer restriction.
+                inactive = edited
+                continue
+            }
             if (key in listOf("present", "ends") && edited != null &&
-                !(key == "ends" && same != original.optBoolean("is_symmetric"))) {
-                val previous = if (key == "present") original.purposeMap() else original.optJSONObject(key)
+                !(key == "ends" && same != opened.optBoolean("is_symmetric"))) {
+                val previous = if (key == "present") opened.purposeMap() else opened.optJSONObject(key)
                 val merged = if (key == "present") current.purposeMap() else JSONObject(current.optJSONObject(key)?.toString() ?: "{}")
                 for (part in edited.keys()) {
                     if (edited.opt(part)?.toString() != previous?.opt(part)?.toString())
@@ -53,7 +61,43 @@ internal class TypeDraft(
                 next.put(key, merged)
             } else next.put(key, fields.get(key))
         }
-        return TypeDraft(id, next, current, builtin)
+        return TypeDraft(id, next, current, builtin, current, inactive)
+    }
+
+    /** Treat role-dependent fields as one unit. Never hide an edited inverse or From restriction. */
+    fun conflict(current: JSONObject, advanced: Boolean = true): TypePlan.Changed? {
+        if (current.toString() == original.toString()) return null
+        val before = TypeDraft(id, opened).roleValues()
+        val mine = roleValues()
+        val theirs = TypeDraft(id, current).roleValues()
+        if (before == mine || before == theirs || mine == theirs) return null
+        fun hidden(values: Map<String, Any>) = values - "inverse_name" - "is_symmetric"
+        val clash = !advanced && setOf(hidden(before), hidden(mine), hidden(theirs)).size == 3
+        return TypePlan.Changed(if (clash) this else rebase(current), clash)
+    }
+
+    private fun roleValues(): Map<String, Any> = mapOf(
+        "is_symmetric" to same, "inverse_name" to text("inverse_name"),
+        "directional" to fields.optBoolean("directional", !same),
+        "exclusive" to (fields.opt("exclusive") ?: false), "reciprocal" to fields.optBoolean("reciprocal"),
+        "ends" to roles.associateWith { kinds(it).toSet() },
+    )
+
+    fun plan(current: JSONObject, writable: Boolean, reviewed: TypeImpact?, advanced: Boolean = true,
+        preview: (TypeDraft) -> TypeImpact): TypePlan {
+        if (original.has("name") && !current.has("name")) return TypePlan.Refused
+        conflict(current, advanced)?.let { return it }
+        val intended = rebase(current)
+        if (!intended.valid) return TypePlan.Refused
+        val patches = intended.patches()
+        val advanced = patches.any(::advancedPatch)
+        if (advanced && !writable) return TypePlan.Refused
+        if (advanced || patches.any { it.has("is_symmetric") }) {
+            val fresh = preview(intended)
+            if (!fresh.allowed) return TypePlan.Blocked(fresh)
+            if (fresh.review && reviewed?.sameReview(fresh) != true) return TypePlan.Review(fresh)
+        }
+        return TypePlan.Write(patches)
     }
     fun kinds(role: String): List<String> {
         val ends = fields.optJSONObject("ends") ?: return listOf("member", "group")
@@ -63,10 +107,16 @@ internal class TypeDraft(
 
     fun symmetric(on: Boolean): TypeDraft {
         if (same == on) return this
+        if (on == opened.optBoolean("is_symmetric")) {
+            val reset = JSONObject(fields.toString())
+            for (key in listOf("is_symmetric", "directional", "ends", "exclusive", "reciprocal"))
+                reset.put(key, opened.opt(key))
+            return TypeDraft(id, reset, original, builtin, opened, inactiveEnds)
+        }
         var next = set("is_symmetric", on)
-        if (fields.has("directional") || fields.has("ends")) {
+        if (fields.has("directional") || fields.has("ends") || inactiveEnds != null) {
             val ends = JSONObject()
-            for (role in next.roles) ends.put(role, JSONArray(roles.flatMap(::kinds).distinct()))
+            for (role in next.roles) ends.put(role, inactiveEnds?.optJSONArray(role) ?: JSONArray(roles.flatMap(::kinds).distinct()))
             next = next.set("directional", !on).set("ends", ends)
         }
         if (on && fields.optBoolean("reciprocal")) next = next.set("reciprocal", false)
@@ -93,12 +143,15 @@ internal class TypeDraft(
     fun advancedPatch(patch: JSONObject) = patch.keys().asSequence().any { it !in labels }
 
     fun patches(): List<JSONObject> {
-        val values = fields.select(labels + shape + effectKeys)
-        values.put("name", text("name").trim())
+        // Compare before normalizing so an unrelated edit cannot rewrite a stored blank or padded label.
+        val edited = (labels + shape + effectKeys).filter { fields.opt(it)?.toString() != original.opt(it)?.toString() }
+        val values = fields.select(edited)
+        if (values.has("name")) values.put("name", text("name").trim())
         if (!original.has("name")) values.put("is_symmetric", same)
-        if (fields.has("priority")) values.put("priority", priority)
-        if (same && (original.optString("name") != text("name").trim() || !original.optBoolean("is_symmetric")))
-            values.put("inverse_name", values.getString("name"))
+        if (values.has("priority")) values.put("priority", priority)
+        if (same && (values.has("name") || values.has("is_symmetric")))
+            values.put("inverse_name", values.optString("name", text("name")))
+        else if (same) values.remove("inverse_name")
         for (key in listOf("inverse_name", "color", "icon")) {
             if (values.has(key) && values.optString(key).isBlank()) values.put(key, JSONObject.NULL)
         }
@@ -115,8 +168,23 @@ internal fun DualEdit.Template.draft(key: String, stored: JSONObject = JSONObjec
     val initial = if (stored.has("name")) stored else JSONObject().apply {
         for (patch in patches) for (field in patch.keys()) put(field, patch.get(field))
     }
-    return TypeDraft(id, initial, stored, key == "dual" || key == "contains")
+    return TypeDraft(id, initial, stored, key == "dual" || key == "contains", initial)
 }
+
+internal sealed interface TypePlan {
+    class Write(val patches: List<JSONObject>) : TypePlan
+    class Review(val impact: TypeImpact) : TypePlan
+    class Blocked(val impact: TypeImpact) : TypePlan
+    class Changed(val resume: TypeDraft, val hidden: Boolean) : TypePlan {
+        val message = if (hidden) "This type changed on another device. Open it in Advanced to check it."
+            else "This type changed on another device. Check your changes and save again."
+    }
+    data object Refused : TypePlan
+}
+
+internal fun Model.typeFields(id: String): JSONObject = checkNotNull(identityProjection)
+    .getJSONObject("rows").optJSONObject("relationship_type")
+    ?.optJSONObject(id)?.takeIf { it.optBoolean("exists") }?.optJSONObject("fields") ?: JSONObject()
 
 internal fun typeTemplates(account: String): Map<String, DualEdit.Template> {
     val all = JSONObject(relationTemplates(account))

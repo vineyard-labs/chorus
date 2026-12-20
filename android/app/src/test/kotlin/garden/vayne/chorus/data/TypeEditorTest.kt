@@ -8,6 +8,103 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TypeEditorTest {
+    @Test fun basicRetryNeverReopensNarrowedEnds() {
+        val old = JSONObject("""{"name":"Guide","is_symmetric":false}""")
+        val live = JSONObject("""{"name":"Guide","directional":true,"ends":{"from":["member"],"to":["member","group"]}}""")
+        val draft = TypeDraft("t", old, old)
+        val inverse = draft.set("inverse_name", "Learner")
+        val first = inverse.plan(live, true, null, advanced = false) { error("conflict") } as TypePlan.Changed
+        assertEquals(listOf("member"), first.resume.kinds("from"))
+        val retry = first.resume.plan(live, true, null, advanced = false) { error("label only") } as TypePlan.Write
+        assertEquals(setOf("inverse_name"), retry.patches.single().keys().asSequence().toSet())
+        val hidden = draft.symmetric(true).plan(live, true, null, advanced = false) { error("conflict") } as TypePlan.Changed
+        assertTrue(hidden.hidden)
+        assertEquals("This type changed on another device. Open it in Advanced to check it.", hidden.message)
+        val narrow = TypeDraft("t", live, live)
+        assertTrue(narrow.symmetric(true).symmetric(false).patches().isEmpty())
+    }
+
+    @Test fun unrelatedEditLeavesStoredLabelFormattingAlone() {
+        val stored = JSONObject("""{"name":"  Guide  ","color":"","inverse_name":" Learner ","icon":""}""")
+        val patch = TypeDraft("t", stored, stored).set("priority", 7).patches().single()
+        assertEquals(setOf("priority"), patch.keys().asSequence().toSet())
+    }
+
+    @Test fun planHandlesBothDependentShapeConflictsWithoutLosingTheEdit() {
+        val initial = JSONObject("""{"name":"Tutor","is_symmetric":false,"inverse_name":"Pupil"}""")
+        val current = JSONObject("""{"name":"Guide","is_symmetric":true,"directional":false,"ends":{"peer":["member"]}}""")
+        val opened = TypeDraft("t", initial, initial)
+        for (edit in listOf(opened.set("inverse_name", "Student"),
+            opened.set("ends", JSONObject("""{"from":["member"],"to":["member","group"]}""")))) {
+            val result = edit.plan(current, true, null) { error("conflict must not preview or write") } as TypePlan.Changed
+            assertEquals("This type changed on another device. Check your changes and save again.", result.message)
+            assertEquals("Guide", result.resume.text("name"))
+            assertTrue(result.resume.same)
+            assertEquals(listOf("member"), result.resume.kinds("peer"))
+            val restored = result.resume.symmetric(false)
+            if (edit.text("inverse_name") == "Student") assertEquals("Student", restored.text("inverse_name"))
+            else assertEquals(edit.kinds("from"), restored.kinds("from"))
+            assertTrue(restored.change().getBoolean("directional"))
+        }
+    }
+
+    @Test fun renameKeepsRemoteRevocationAndLastGrantDoesNotVetoDeferredPurposes() {
+        val old = JSONObject("""{"name":"Old","see":"both","present":{"access":"forward","reading":{"forward":null,"back":false}}}""")
+        val current = JSONObject(old.toString()).put("see", "off")
+        val draft = TypeDraft("t", old, old)
+        val rename = draft.set("name", "New").plan(current, false, null) { error("label only") } as TypePlan.Write
+        assertEquals(setOf("name"), rename.patches.single().keys().asSequence().toSet())
+        val off = draft.withPurpose("access", "off").plan(current, true, null) {
+            assertEquals("off", it.text("see"))
+            TypeImpact(JSONObject())
+        } as TypePlan.Write
+        val map = off.patches.single().getJSONObject("present")
+        assertEquals("off", map.getString("access"))
+        assertFalse(map.has("chat_alerts"))
+        assertEquals(old.getJSONObject("present").getJSONObject("reading").toString(), map.getJSONObject("reading").toString())
+    }
+
+    @Test fun basicSymmetryAndApplyPreflightAgainstLiveRows() {
+        val fields = JSONObject("""{"name":"Peer","is_symmetric":true}""")
+        val draft = TypeDraft("t", fields, fields)
+        fun preview(d: TypeDraft, third: Boolean): TypeImpact {
+            val extra = if (third) """,{"role":"peer","kind":"member","id":"c"}""" else ""
+            val cfg = """{"config":{"account_id":"us","types":{"t":{"id":"t","is_symmetric":true}},
+                "members":{"a":{"id":"a"},"b":{"id":"b"},"c":{"id":"c"}},
+                "relations":[{"id":"r","type_id":"t","ends":[{"role":"peer","kind":"member","id":"a"},
+                {"role":"peer","kind":"member","id":"b"}$extra]}]}}"""
+            return TypeImpact(JSONObject(uniffi.chorus_ffi.identityPreviewType(cfg, """{"at":0}""", d.change().toString())))
+        }
+        assertTrue(draft.symmetric(false).plan(fields, false, null) { preview(it, false) } is TypePlan.Blocked)
+        val pair = draft.set("arity", "pair")
+        val review = pair.plan(fields, true, null) { preview(it, false) } as TypePlan.Review
+        assertTrue(pair.plan(fields, true, review.impact) { preview(it, true) } is TypePlan.Blocked)
+        assertTrue(pair.plan(fields, false, review.impact) { error("lost ident4") } is TypePlan.Refused)
+        assertTrue(pair.plan(fields, true, review.impact) { preview(it, false) } is TypePlan.Write)
+        assertTrue(pair.plan(fields, true, review.impact) {
+            TypeImpact(JSONObject("""{"total_rows":1,"incomplete_warning":"new warning"}"""))
+        } is TypePlan.Review)
+    }
+
+    @Test fun prefOnlyAndMigratedContainsBothReviewOnce() {
+        val f = LineageFixture
+        val group = f.recordId(44)
+        val template = typeTemplates(f.ME).getValue("contains")
+        val draft = template.draft("contains").set("act", "off")
+        val base = listOf(LineageFixture.Op(f.NOW - 3, "group.create", group, JSONObject("""{"name":"Garden","kind":"subsystem"}""")),
+            LineageFixture.Op(f.NOW - 2, "pref.set", f.recordId(60),
+                JSONObject("""{"device":"","key":"member_subsystem:${f.wren}","value":"$group"}""")))
+        val link = LineageFixture.Op(f.NOW - 1, "relationship.set", uniffi.chorus_ffi.containsRowId(f.ME, f.wren),
+            JSONObject("""{"form":"v2","type_id":"${template.id}","visibility":{"mode":"private"},"migration_source":"${f.recordId(60)}",
+                "ends":[{"role":"from","kind":"member","id":"${f.wren}"},{"role":"to","kind":"group","id":"$group"}]}"""))
+        for (ops in listOf(base, base + link)) {
+            val p = f.projected(emptyList(), ops)
+            val model = Model.parse(p, f.ME).forExclusionEditor(p, f.ME)
+            val plan = draft.plan(JSONObject(), true, null) { model.previewType(f.ME, it) } as TypePlan.Review
+            assertEquals(1, plan.impact.count)
+        }
+    }
+
     @Test fun explicitOffPurposesSurviveAnEditAndConcurrentUpdates() {
         val fields = JSONObject("""{"name":"Helper","present":"off"}""")
         val draft = TypeDraft("t", fields, fields).withPurpose("access", "both")

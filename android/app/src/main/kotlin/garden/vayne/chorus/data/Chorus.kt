@@ -395,46 +395,53 @@ class Chorus private constructor(private val ctx: Context) {
     internal suspend fun saveRemap(owner: String, snapshot: Model, plan: (nextId: () -> String) -> List<RemapOp>) =
         saveEditorBatch(owner, snapshot, RemapDraft.CHANGED, plan = plan)
 
-    internal suspend fun saveRelationshipType(owner: String, snapshot: Model, draft: TypeDraft, delete: Boolean) =
-        saveEditorBatch(owner, snapshot, "Could not save that. Try again.", identityOnly = true) { nextId ->
-            if (delete) {
-                check(draft.canDelete(snapshot.relationships.count { it.typeId == draft.id })) { "Could not save that. Try again." }
-                listOf(RemapOp(nextId(), "reltype.delete", draft.id))
-            } else {
-                check(draft.valid) { "Could not save that. Try again." }
-                draft.patches().map { patch ->
-                    if (draft.advancedPatch(patch)) check(mayWriteCapability("ident4")) {
-                        "Could not save that. Try again."
-                    }
-                    RemapOp(nextId(), "reltype.set", draft.id, patch)
-                }
-            }
+    /** Plan Save and Apply in the same store turn as the batch, including a queued rebuild. */
+    internal suspend fun saveRelationshipType(owner: String, draft: TypeDraft, delete: Boolean,
+        reviewed: TypeImpact?, advanced: Boolean): TypePlan = withContext(dispatcher) {
+        check(!signedOut && owner == editorOwner && _status.value != Status.StorageError)
+        val account = checkNotNull(device).accountId
+        val pending = rebuildPending.get()
+        val p = projectionCache.takeUnless { pending } ?: JSONObject(checkNotNull(replica).projection())
+        val model = (if (pending) Model.parse(p, account) else _model.value).forExclusionEditor(p, account)
+        val current = model.typeFields(draft.id)
+        if (delete) {
+            check(current.has("name") && draft.canDelete(model.relationships.count { it.typeId == draft.id }))
+            commitEditorBatch(listOf(RemapOp(newId(), "reltype.delete", draft.id)))
+            return@withContext TypePlan.Write(emptyList())
         }
+        val plan = draft.plan(current, mayWriteCapability("ident4"), reviewed, advanced) { model.previewType(account, it) }
+        if (plan is TypePlan.Write && plan.patches.isNotEmpty()) {
+            if (plan.patches.any(draft::advancedPatch) && !mayWriteCapability("ident4")) return@withContext TypePlan.Refused
+            commitEditorBatch(plan.patches.map { RemapOp(newId(), "reltype.set", draft.id, it) })
+        }
+        plan
+    }
 
     private suspend fun saveEditorBatch(owner: String, snapshot: Model, changed: String,
-        identityOnly: Boolean = false,
         plan: (nextId: () -> String) -> List<RemapOp>) =
         withContext(dispatcher) {
             check(!signedOut && owner == editorOwner && _status.value != Status.StorageError) { changed }
-            check(!rebuildPending.get() && (snapshot === _model.value ||
-                identityOnly && snapshot.typeEditorKey != null && snapshot.typeEditorKey === _model.value.typeEditorKey)) { changed }
-            val account = checkNotNull(device).accountId
-            val live = checkNotNull(replica)
-            val ops = plan(::newId)
-            val json = JSONArray(ops.map { it.json(account) })
-            val out = JSONObject(live.createBatch(json.toString(), deviceNow()))
-            try {
-                store.save(live.takeRecordChanges())
-            } catch (e: Exception) {
-                storageFailed(e)
-                throw e
-            }
-            rebuild()
-            refreshHeld(live)
-            sendAll(out.getJSONArray("frames"))
-            syncReady.value = false
-            SyncWork.enqueue(ctx)
+            check(!rebuildPending.get() && snapshot === _model.value) { changed }
+            commitEditorBatch(plan(::newId))
         }
+
+    private fun commitEditorBatch(ops: List<RemapOp>) {
+        val account = checkNotNull(device).accountId
+        val live = checkNotNull(replica)
+        val json = JSONArray(ops.map { it.json(account) })
+        val out = JSONObject(live.createBatch(json.toString(), deviceNow()))
+        try {
+            store.save(live.takeRecordChanges())
+        } catch (e: Exception) {
+            storageFailed(e)
+            throw e
+        }
+        rebuild()
+        refreshHeld(live)
+        sendAll(out.getJSONArray("frames"))
+        syncReady.value = false
+        SyncWork.enqueue(ctx)
+    }
 
     /** A dual's batch (IDENTITY §5.4.1): [problem] is asked of the latest model on the store thread, right
      * before writing, so rows that changed on another device are never written over. Throws with its

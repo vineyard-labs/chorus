@@ -277,11 +277,21 @@ urgency; terminology substitutions apply everywhere).
 - **`Count as present for…`** is one direction choice per purpose (`Private chats`, `@front mentions`, `Read marks`,
   `Chat alerts`, `Default speaker`), not shared chips: a type may count different purposes in different directions,
   and editing one purpose never rewrites another's (`present` is one LWW field, so the editor writes it whole with
-  every untouched purpose exactly as stored).
+  every untouched purpose exactly as stored: absent stays absent; it never collapses to `"off"`, which would veto
+  untouched purposes, D-537).
 - **Saving** is planned against the type as it is at that moment: only fields edited since the sheet opened are
   written over the current type; any change to how it works (Same both ways included) runs core's preview, whose
   `total_rows` (stored rows and pref-only Contains links) decides the review; Apply plans again and asks again if
   the result changed. An unsaved starter template shows no `Name-only by default…` subtitle.
+- **Changed elsewhere:** when the owner edited the shape (Same both ways, inverse name, direction, allowed ends,
+  one per member, both sides must list each other) and another device changed it differently meanwhile, nothing
+  is saved; the sheet stays open on the type as it now is and says
+  `This type changed on another device. Check your changes and save again.` On that retry the owner keeps
+  only the fields they edited; every untouched field, shown or hidden, is the other device's.
+  In Basic, when the owner's edit and the other device's change both move hidden shape (direction, allowed
+  ends, one per member, both sides must list each other) and disagree, Basic offers no retry: it says
+  `This type changed on another device. Open it in Advanced to check it.` and refuses to save until the
+  type is opened from `Members › Advanced › Relationships`.
 - **Shape conflict** (core's `blocking_rows` from `validate_shape_compatibility`):
   `<N> relationships don't fit this shape. Change or remove them first.` (singular:
   `1 relationship doesn't fit this shape. Change or remove it first.`)

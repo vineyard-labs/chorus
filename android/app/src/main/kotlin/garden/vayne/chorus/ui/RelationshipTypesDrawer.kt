@@ -80,25 +80,31 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
     var draft by remember(id) { mutableStateOf<TypeDraft?>(null) }
     var error by remember(id) { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var needsAdvanced by remember(id) { mutableStateOf(false) }
     var expanded by remember(id) { mutableStateOf(false) }
     val inputs = model.typeEditorKey
     var confirming by remember(id, inputs, draft) { mutableStateOf(false) }
     var impact by remember(id, inputs, draft) { mutableStateOf<TypeImpact?>(null) }
+    var pendingConflict by remember(id, inputs, draft) { mutableStateOf(false) }
     LaunchedEffect(id, inputs, draft) {
         try {
-            val snapshot = checkNotNull(chorus.typeEditorModel(model, account)?.identityProjection)
-            val fields = snapshot.getJSONObject("rows").optJSONObject("relationship_type")
-                ?.optJSONObject(id)?.takeIf { it.optBoolean("exists") }?.optJSONObject("fields") ?: JSONObject()
+            val live = checkNotNull(chorus.typeEditorModel(model, account))
+            val fields = live.typeFields(id)
             val current = draft
             if (current == null) {
                 draft = template?.let { it.value.draft(it.key, fields) } ?: TypeDraft(id, fields, fields)
             } else if (current.original.toString() != fields.toString()) {
                 if (current.original.has("name") && !fields.has("name"))
                     error = "Could not save that. Try again."
-                else draft = current.rebase(fields)
+                else if (current.conflict(fields) == null) draft = current.rebase(fields)
+                else {
+                    // Keep the opening shape until Save acknowledges the conflict. Auto-rebasing
+                    // here would let the first tap overwrite the other device's changes.
+                    pendingConflict = true
+                }
             } else if (current.valid) {
                 delay(180)
-                impact = withContext(Dispatchers.Default) { model.previewType(account, current) }
+                impact = withContext(Dispatchers.Default) { live.previewType(account, current) }
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { error = "Could not save that. Try again." }
@@ -107,24 +113,31 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
     val preview = impact
     val state = TypeEditorState(advanced, writable, preview, model.relationships.count { it.typeId == id })
     val patches = d?.patches().orEmpty()
-    val canSave = !busy && preview?.allowed == true && patches.isNotEmpty() &&
-        (writable || patches.none { d?.advancedPatch(it) == true })
+    val canSave = !busy && !needsAdvanced && (pendingConflict || (preview?.allowed == true && patches.isNotEmpty() &&
+        (writable || patches.none { d?.advancedPatch(it) == true })))
     fun save(delete: Boolean = false) {
-        if (d == null || busy || preview == null) return
+        if (d == null || busy || (preview == null && !pendingConflict)) return
         busy = true
         scope.launch {
             try {
-                if (!delete) {
-                    val current = checkNotNull(chorus.typeEditorModel(model, account))
-                    val fresh = withContext(Dispatchers.Default) { current.previewType(account, d) }
-                    if (!preview.sameReview(fresh)) {
-                        impact = fresh
-                        confirming = fresh.allowed && fresh.review
-                        return@launch
+                when (val result = chorus.saveRelationshipType(owner, d, delete, preview.takeIf { confirming }, advanced)) {
+                    is TypePlan.Write -> close()
+                    is TypePlan.Changed -> {
+                        needsAdvanced = result.hidden
+                        confirming = false
+                        error = result.message
+                        draft = result.resume
                     }
+                    is TypePlan.Review -> {
+                        impact = result.impact
+                        confirming = true
+                    }
+                    is TypePlan.Blocked -> {
+                        confirming = false
+                        impact = result.impact
+                    }
+                    TypePlan.Refused -> confirming = false
                 }
-                chorus.saveRelationshipType(owner, model, d, delete)
-                close()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { error = "Could not save that. Try again." }
             finally { busy = false }
@@ -143,13 +156,13 @@ internal fun RelationshipTypesDrawer(chorus: Chorus, model: Model, advanced: Boo
     Drawer(close, if (existing || template != null) "Edit relationship type" else "New relationship type",
         if (existing || template != null) null else "Name-only by default. Everyone's chats and fronting stay as they are.", footer = {
             DrawerButton(if (existing || template != null) "Save" else "Create type", {
-                if (state.canReview) confirming = true else save()
+                save()
             }, enabled = canSave)
             DrawerButton("Cancel", close, ButtonKind.Quiet)
         }) {
         error?.let { Text(it, color = p.warn) }
         if (d == null) return@Drawer
-        fun update(next: TypeDraft) { error = null; draft = next }
+        fun update(next: TypeDraft) { if (!needsAdvanced) error = null; draft = next }
         @Composable fun field(key: String, label: String, hint: String = "") {
             ChorusField(d.text(key), { update(d.set(key, it.take(60))) }, Modifier.fillMaxWidth(),
                 label = { Text(label) }, placeholder = { Text(hint) }, singleLine = true)
