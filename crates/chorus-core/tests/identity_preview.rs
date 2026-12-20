@@ -19,8 +19,20 @@ fn preview_removed_suppression() {
     );
 }
 
+/// Release wall-clock budget for effect-change preview (SPEC §9 / D-545, < 100 ms per workload
+/// to leave headroom for phones). Ignored by default; run by `verify.py --perf` or:
+/// `cargo test --release -p chorus-core --test identity_preview preview_conditional_budget -- --ignored --nocapture`
 #[test]
+#[ignore = "release performance check"]
 fn preview_conditional_budget() {
+    use std::time::Duration;
+    let check_budget = |label: &str, elapsed: Duration| {
+        eprintln!("{label}: {elapsed:?}");
+        if !cfg!(debug_assertions) {
+            assert!(elapsed < Duration::from_millis(100), "{label} exceeded 100 ms release budget: {elapsed:?}");
+        }
+    };
+
     // 1. Over-cap workload: 100 conditional rows (800 distinct atoms) + 20 DMs.
     // D-545 does not sample above ATOM_CAP; it marks all 100 relevant rows incomplete immediately.
     let mut members = json!({"a":{"id":"a"},"b":{"id":"b"}});
@@ -44,7 +56,7 @@ fn preview_conditional_budget() {
     let cfg = json!({"config":{"account_id":"us","members":members,"types":{"t":{"id":"t","directional":true}},"relations":rows}}).to_string();
     let start = std::time::Instant::now();
     let output = api::identity_preview_type(&cfg, &moment.to_string(), &change().to_string()).unwrap();
-    eprintln!("100 conditional rows (over cap), 20 chats: {:?}", start.elapsed());
+    check_budget("100 conditional rows (over cap), 20 chats", start.elapsed());
     let p: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(p["gains"], json!([]));
     assert_eq!(p["losses"], json!([]));
@@ -72,7 +84,7 @@ fn preview_conditional_budget() {
     let cap_cfg = json!({"config":{"account_id":"us","members":cap_members,"types":{"t":{"id":"t","directional":true}},"relations":cap_rows}}).to_string();
     let start = std::time::Instant::now();
     let cap_out = api::identity_preview_type(&cap_cfg, &moment.to_string(), &change().to_string()).unwrap();
-    eprintln!("8 independent conditional rows (at cap = 256 assignments), 20 chats: {:?}", start.elapsed());
+    check_budget("8 independent conditional rows (at cap = 256 assignments), 20 chats", start.elapsed());
     let cp: Value = serde_json::from_str(&cap_out).unwrap();
     assert_eq!(cp["incomplete"], json!([]), "{cp}");
     assert_eq!(cp["incomplete_warning"], Value::Null);
@@ -112,7 +124,7 @@ fn preview_conditional_budget() {
         .to_string();
         let start = std::time::Instant::now();
         let out = api::identity_preview_type(&wcfg, &moment.to_string(), &change().to_string()).unwrap();
-        eprintln!("8 atoms + {extra} chained rows (over work cap), 20 chats: {:?}", start.elapsed());
+        check_budget(&format!("8 atoms + {extra} chained rows (over work cap), 20 chats"), start.elapsed());
         let wp: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(wp["gains"], json!([]));
         assert_eq!(wp["losses"], json!([]));
@@ -143,7 +155,7 @@ fn preview_conditional_budget() {
         let wcfg = json!({"config":{"account_id":"us","members":m,"types":{"t":{"id":"t","directional":true}},"relations":rs}}).to_string();
         let start = std::time::Instant::now();
         let out = api::identity_preview_type(&wcfg, &moment.to_string(), &change().to_string()).unwrap();
-        eprintln!("{total} rows on 8 triggers (over work cap), 20 chats: {:?}", start.elapsed());
+        check_budget(&format!("{total} rows on 8 triggers (over work cap), 20 chats"), start.elapsed());
         let wp: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(wp["conditional"], json!([]));
         assert_eq!(wp["incomplete"].as_array().unwrap().len(), total);
@@ -177,13 +189,304 @@ fn preview_conditional_budget() {
         .to_string();
         let start = std::time::Instant::now();
         let out = api::identity_preview_type(&fcfg, &moment.to_string(), &change().to_string()).unwrap();
-        eprintln!("255 future-dated rows (over atom cap), 20 chats: {:?}", start.elapsed());
+        check_budget("255 future-dated rows (over atom cap), 20 chats", start.elapsed());
         let fp: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(fp["conditional"], json!([]));
         assert_eq!(fp["incomplete"].as_array().unwrap().len(), 255);
         assert!(fp["incomplete_warning"].as_str().is_some());
         assert_eq!(fp["no_access_change"], Value::Null);
     }
+
+    // 6. Opus r9 H2 / fox H1: 8 atoms + 30/50/200/1000/2000 UNRELATED rows elsewhere in account.
+    // Sub-config restriction keeps exact 16 lines and < 100 ms in release.
+    for unrelated in [30usize, 50, 200, 1000, 2000] {
+        let mut m = cap_members.clone();
+        let mut rs = cap_rows.clone();
+        for i in 0..unrelated {
+            let p = format!("p{i}");
+            let q = format!("q{i}");
+            m[&p] = json!({"id":p});
+            m[&q] = json!({"id":q});
+            rs.push(json!({
+                "id": format!("u{i}"),
+                "type_id": "u",
+                "ends": [{"role":"peer","kind":"member","id":p},{"role":"peer","kind":"member","id":q}]
+            }));
+        }
+        let ucfg = json!({
+            "config": {
+                "account_id": "us",
+                "members": m,
+                "types": {
+                    "t": {"id":"t","directional":true},
+                    "u": {"id":"u","is_symmetric":true,"effects":{"see":"both","inseparable":true}}
+                },
+                "relations": rs
+            }
+        })
+        .to_string();
+        let start = std::time::Instant::now();
+        let out = api::identity_preview_type(&ucfg, &moment.to_string(), &change().to_string()).unwrap();
+        check_budget(&format!("8 atoms + {unrelated} unrelated rows (sub-config), 20 chats"), start.elapsed());
+        let up: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(up["incomplete"], json!([]), "{up}");
+        assert_eq!(up["incomplete_warning"], Value::Null);
+        assert_eq!(up["conditional"].as_array().unwrap().len(), 16);
+    }
+
+    // 7. Fox r9 H2: 8 atoms + 32 chats x 21 and 101 members per chat -> warns quickly (< 100 ms).
+    for members_per_chat in [21usize, 101] {
+        let mut m = cap_members.clone();
+        let mut cm = json!({"at":0,"chats":{}});
+        let mut listed = vec!["b".to_string()];
+        for k in 1..members_per_chat {
+            let id = format!("cm{k}");
+            m[&id] = json!({"id":id});
+            listed.push(id);
+        }
+        for c in 0..32 {
+            let cid = format!("c{c}");
+            cm["chats"][&cid] = json!({"id":cid,"kind":"member_dm","space":"dm","listed":listed});
+        }
+        let ccfg = json!({"config":{"account_id":"us","members":m,"types":{"t":{"id":"t","directional":true}},"relations":cap_rows}}).to_string();
+        let start = std::time::Instant::now();
+        let out = api::identity_preview_type(&ccfg, &cm.to_string(), &change().to_string()).unwrap();
+        check_budget(&format!("8 atoms, 32 chats x {members_per_chat} members (over work cap)"), start.elapsed());
+        let cp: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(cp["incomplete"].as_array().unwrap().len(), 8);
+        assert!(cp["incomplete_warning"].as_str().is_some());
+        assert_eq!(cp["no_access_change"], Value::Null);
+    }
+
+    // 8. Fox r9 H3: 50 and 500 unconditional rows x 100 chats (single-assignment path + stage 4).
+    for n_rows in [50usize, 500] {
+        let mut m = json!({"b":{"id":"b"}});
+        let mut rs = vec![];
+        for i in 0..n_rows {
+            let id = format!("x{i}");
+            m[&id] = json!({"id":id});
+            rs.push(json!({
+                "id": format!("r{i}"),
+                "type_id": "t",
+                "ends": [{"role":"from","kind":"member","id":id},{"role":"to","kind":"member","id":"b"}]
+            }));
+        }
+        let mut hm = json!({"at":0,"chats":{}});
+        for c in 0..100 {
+            let cid = format!("d{c}");
+            hm["chats"][&cid] = json!({"id":cid,"kind":"member_dm","space":"dm","listed":["b"]});
+        }
+        let hcfg = json!({"config":{"account_id":"us","members":m,"types":{"t":{"id":"t","directional":true}},"relations":rs}}).to_string();
+        let start = std::time::Instant::now();
+        let out = api::identity_preview_type(&hcfg, &hm.to_string(), &change().to_string()).unwrap();
+        check_budget(&format!("{n_rows} unconditional rows x 100 chats"), start.elapsed());
+        let hp: Value = serde_json::from_str(&out).unwrap();
+        if hp["incomplete"].as_array().unwrap().is_empty() {
+            assert_eq!(hp["gains"].as_array().unwrap().len(), n_rows * 2);
+        } else {
+            let warn = hp["incomplete_warning"].as_str().unwrap();
+            assert!(!warn.contains("conditional"), "unconditional warning must not say conditional: {warn}");
+            assert_eq!(hp["no_access_change"], Value::Null);
+        }
+    }
+
+    // 9. Fox r9 M1: 59-row transitive chain with 5 atoms (+ 64-row unconditional transitive chain),
+    // 20 DMs, edit adds see + act + present -> warns quickly (< 100 ms).
+    let heavy_change = json!({
+        "id": "t",
+        "directional": true,
+        "transitive": true,
+        "effects": {
+            "see": "forward",
+            "act": "forward",
+            "present": {"mentions": "forward", "reading": "forward", "chat_alerts": "forward", "access": "forward"}
+        }
+    })
+    .to_string();
+    for (n_rows, k_atoms) in [(59usize, 5usize), (64, 0)] {
+        let mut m = json!({});
+        let mut rs = vec![];
+        for i in 0..=n_rows {
+            let id = format!("n{i}");
+            m[&id] = json!({"id":id});
+        }
+        for k in 0..k_atoms {
+            let g = format!("g{k}");
+            m[&g] = json!({"id":g});
+        }
+        for i in 0..n_rows {
+            let mut r = json!({
+                "id": format!("ch{i}"),
+                "type_id": "t",
+                "ends": [{"role":"from","kind":"member","id":format!("n{i}")},{"role":"to","kind":"member","id":format!("n{}", i + 1)}]
+            });
+            if i < k_atoms {
+                r["condition"] = json!({"present":{"who":{"member":format!("g{i}")}}});
+            }
+            rs.push(r);
+        }
+        let mut tm = json!({"at":0,"chats":{}});
+        for c in 0..20 {
+            let cid = format!("d{c}");
+            tm["chats"][&cid] = json!({"id":cid,"kind":"member_dm","space":"dm","listed":[format!("n{n_rows}")]});
+        }
+        let tcfg = json!({"config":{"account_id":"us","members":m,"types":{"t":{"id":"t","directional":true,"transitive":true}},"relations":rs}}).to_string();
+        let start = std::time::Instant::now();
+        let out = api::identity_preview_type(&tcfg, &tm.to_string(), &heavy_change).unwrap();
+        check_budget(&format!("{n_rows}-row transitive chain, {k_atoms} atoms, 20 chats"), start.elapsed());
+        let tp: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(tp["incomplete"].as_array().unwrap().len(), n_rows);
+        let warn = tp["incomplete_warning"].as_str().unwrap();
+        if k_atoms == 0 {
+            assert!(!warn.contains("conditional"), "0-atom warning must not say conditional: {warn}");
+        }
+        assert_eq!(tp["no_access_change"], Value::Null);
+    }
+
+    // 10. Fox r9 M2: 1 conditional row in a 64- and 101-member subsystem -> exact lines, < 100 ms.
+    for sub_size in [64usize, 101] {
+        let mut m = json!({"a":{"id":"a"},"b":{"id":"b"},"g":{"id":"g"}});
+        let mut sub_prefs = serde_json::Map::new();
+        sub_prefs.insert("a".into(), json!(["s", "000000000002-0000-00000001"]));
+        for i in 0..(sub_size - 1) {
+            let id = format!("m{i}");
+            m[&id] = json!({"id":id});
+            sub_prefs.insert(id, json!(["s", "000000000002-0000-00000001"]));
+        }
+        let scfg = json!({
+            "config": {
+                "account_id": "us",
+                "members": m,
+                "groups": {"s":{"id":"s","kind":"subsystem","members":[]}},
+                "types": {"t":{"id":"t","directional":true}},
+                "relations": [{
+                    "id": "r",
+                    "type_id": "t",
+                    "ends": [{"role":"from","kind":"member","id":"a"},{"role":"to","kind":"member","id":"b"}],
+                    "condition": {"present":{"who":{"member":"g"}}}
+                }],
+                "prefs": {"member_subsystem": sub_prefs}
+            }
+        })
+        .to_string();
+        let start = std::time::Instant::now();
+        let out = api::identity_preview_type(&scfg, r#"{"at":0}"#, &change().to_string()).unwrap();
+        check_budget(&format!("1 present(g) row in {sub_size}-member subsystem"), start.elapsed());
+        let sp: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(sp["incomplete"], json!([]), "{sp}");
+        assert_eq!(sp["incomplete_warning"], Value::Null);
+        assert_eq!(sp["conditional"].as_array().unwrap().len(), 2);
+    }
+}
+
+/// Non-ignored functional contract test for Round 10 work budgets, sub-config restriction,
+/// usefulness (large subsystem, unconditional warning copy), and transitive fact cap.
+#[test]
+fn preview_work_caps_and_usefulness() {
+    // Fox M2: 1 conditional row in a 65-member subsystem stays exact (no MAX_ENUM_ROWS cutoff).
+    let mut m = json!({"a":{"id":"a"},"b":{"id":"b"},"g":{"id":"g"}});
+    let mut sub_prefs = serde_json::Map::new();
+    sub_prefs.insert("a".into(), json!(["s", "000000000002-0000-00000001"]));
+    for i in 0..64 {
+        let id = format!("m{i}");
+        m[&id] = json!({"id":id});
+        sub_prefs.insert(id, json!(["s", "000000000002-0000-00000001"]));
+    }
+    let scfg = json!({
+        "config": {
+            "account_id": "us",
+            "members": m,
+            "groups": {"s":{"id":"s","kind":"subsystem","members":[]}},
+            "types": {"t":{"id":"t","directional":true}},
+            "relations": [{
+                "id": "r",
+                "type_id": "t",
+                "ends": [{"role":"from","kind":"member","id":"a"},{"role":"to","kind":"member","id":"b"}],
+                "condition": {"present":{"who":{"member":"g"}}}
+            }],
+            "prefs": {"member_subsystem": sub_prefs}
+        }
+    })
+    .to_string();
+    let sp: Value =
+        serde_json::from_str(&api::identity_preview_type(&scfg, r#"{"at":0}"#, &change().to_string()).unwrap())
+            .unwrap();
+    assert_eq!(sp["incomplete"], json!([]), "{sp}");
+    assert_eq!(sp["incomplete_warning"], Value::Null);
+    assert_eq!(sp["conditional"].as_array().unwrap().len(), 2, "{sp}");
+
+    // Fox H3: 50 unconditional rows x 100 chats gives exact lines with stage-4 bounded.
+    let mut hm = json!({"b":{"id":"b"}});
+    let mut hrs = vec![];
+    for i in 0..50 {
+        let id = format!("x{i}");
+        hm[&id] = json!({"id":id});
+        hrs.push(json!({"id":format!("r{i}"),"type_id":"t","ends":[{"role":"from","kind":"member","id":id},{"role":"to","kind":"member","id":"b"}]}));
+    }
+    let mut hmom = json!({"at":0,"chats":{}});
+    for c in 0..100 {
+        let cid = format!("d{c}");
+        hmom["chats"][&cid] = json!({"id":cid,"kind":"member_dm","space":"dm","listed":["b"]});
+    }
+    let hcfg =
+        json!({"config":{"account_id":"us","members":hm,"types":{"t":{"id":"t","directional":true}},"relations":hrs}})
+            .to_string();
+    let hp: Value =
+        serde_json::from_str(&api::identity_preview_type(&hcfg, &hmom.to_string(), &change().to_string()).unwrap())
+            .unwrap();
+    assert_eq!(hp["incomplete"], json!([]), "{hp}");
+    assert_eq!(hp["gains"].as_array().unwrap().len(), 100);
+
+    // Fox M1 + M3 warning copy: 64-row unconditional transitive chain warns with general copy
+    // (must NOT say "Some conditional changes").
+    let mut tm = json!({});
+    let mut trs = vec![];
+    for i in 0..=64 {
+        let id = format!("n{i}");
+        tm[&id] = json!({"id":id});
+    }
+    for i in 0..64 {
+        trs.push(json!({"id":format!("ch{i}"),"type_id":"t","ends":[{"role":"from","kind":"member","id":format!("n{i}")},{"role":"to","kind":"member","id":format!("n{}", i + 1)}]}));
+    }
+    let tcfg = json!({"config":{"account_id":"us","members":tm,"types":{"t":{"id":"t","directional":true,"transitive":true}},"relations":trs}}).to_string();
+    let tp: Value = serde_json::from_str(
+        &api::identity_preview_type(
+            &tcfg,
+            r#"{"at":0}"#,
+            &json!({"id":"t","directional":true,"transitive":true,"effects":{"see":"forward","act":"forward"}})
+                .to_string(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tp["incomplete"].as_array().unwrap().len(), 64);
+    assert_eq!(
+        tp["incomplete_warning"],
+        json!("Some changes weren't fully checked (64 relationships). They may change access too.")
+    );
+    assert_eq!(tp["no_access_change"], Value::Null);
+
+    // Opus H2 / fox H1: 3 atoms + 100 unrelated rows resolves only the component (exact lines).
+    let mut um = json!({"b":{"id":"b"}});
+    let mut urs = vec![];
+    for i in 0..3 {
+        let (e, g) = (format!("e{i}"), format!("g{i}"));
+        um[&e] = json!({"id":e});
+        um[&g] = json!({"id":g});
+        urs.push(json!({"id":format!("c{i}"),"type_id":"t","ends":[{"role":"from","kind":"member","id":e},{"role":"to","kind":"member","id":"b"}],"condition":{"present":{"who":{"member":g}}}}));
+    }
+    for i in 0..100 {
+        let (p, q) = (format!("p{i}"), format!("q{i}"));
+        um[&p] = json!({"id":p});
+        um[&q] = json!({"id":q});
+        urs.push(json!({"id":format!("u{i}"),"type_id":"u","ends":[{"role":"peer","kind":"member","id":p},{"role":"peer","kind":"member","id":q}]}));
+    }
+    let ucfg = json!({"config":{"account_id":"us","members":um,"types":{"t":{"id":"t","directional":true},"u":{"id":"u","is_symmetric":true,"effects":{"see":"both","inseparable":true}}},"relations":urs}}).to_string();
+    let up: Value =
+        serde_json::from_str(&api::identity_preview_type(&ucfg, r#"{"at":0}"#, &change().to_string()).unwrap())
+            .unwrap();
+    assert_eq!(up["incomplete"], json!([]), "{up}");
+    assert_eq!(up["conditional"].as_array().unwrap().len(), 6);
 }
 
 #[test]
@@ -531,6 +834,12 @@ fn preview_cover_invariant_property() {
                 }
                 if let Some(s) = r.since_at.filter(|&s| s > now) {
                     times.insert(s);
+                    // Also probe the UTC midnight of the same day (catches false "Starting <date>"
+                    // if preview fails to reject a mid-day boundary, fox r9 L2).
+                    let day_start = s.div_euclid(86_400_000) * 86_400_000;
+                    if day_start > now && day_start < s {
+                        times.insert(day_start);
+                    }
                 }
                 if let Some(u) = r.until_at.filter(|&u| u > now) {
                     times.insert(u);
@@ -562,10 +871,19 @@ fn preview_cover_invariant_property() {
                 }
             }
         }
+        if atom_members.len() > 8 {
+            unsupported = true;
+        }
         let atom_list: Vec<String> = atom_members.into_iter().take(4).collect();
         let base_other: Vec<(String, String)> = here_now
             .iter()
-            .filter(|(id, _)| !atom_list.contains(&(*id).to_owned()))
+            .filter(|(id, _)| {
+                let resolved = lineage::resolve_current(&cfg_before.lineage, &[(*id).to_owned()], now);
+                if resolved.len() > 1 && resolved.iter().any(|r| atom_list.contains(r)) {
+                    unsupported = true;
+                }
+                !atom_list.contains(&(*id).to_owned()) && !resolved.iter().any(|r| atom_list.contains(r))
+            })
             .map(|(id, l)| ((*id).to_owned(), (*l).to_owned()))
             .collect();
         let mut out = Vec::new();
@@ -697,9 +1015,137 @@ fn preview_cover_invariant_property() {
         out
     }
 
-    // Counterfactual causing-row oracle (Astra r8 M5): a row `r` is a true causing row for
-    // `(gain, fact)` at `(at, here)` iff removing `r` (and its pref bridge if stable Contains)
-    // from BOTH before and after changes whether `(gain, fact)` is in `diff(at, here)`.
+    // Independent per-assignment chat oracle (fox r9 M4): computes affected chat display names
+    // directly from public resolve() + access::chat() + Counted.inseparable on before/after.
+    fn independent_chats(
+        cfg_before: &Config,
+        cfg_after: &Config,
+        at: i64,
+        here: &[(String, String)],
+        chats: &access::Chats,
+        chat_names: &BTreeMap<String, String>,
+        diff: &BTreeSet<(bool, OracleFact)>,
+    ) -> BTreeMap<(bool, OracleFact), BTreeSet<String>> {
+        let mut out: BTreeMap<(bool, OracleFact), BTreeSet<String>> = BTreeMap::new();
+        if chats.is_empty() || diff.is_empty() {
+            return out;
+        }
+        let cur = make_current_layered(here);
+        let mom = Moment { at, presence: &cur, reader: None };
+        let rb = resolve(cfg_before, &mom);
+        let ra = resolve(cfg_after, &mom);
+        let (cb, ca) = (rb.counted.value(), ra.counted.value());
+        let excl_set = |cfg: &Config, c: &expand::Counted, cid: &str| -> BTreeSet<String> {
+            let mut ex = BTreeSet::new();
+            for m in cfg.prefs.chat_exclude.get(cid).into_iter().flatten() {
+                for cur_id in lineage::resolve_current(&cfg.lineage, std::slice::from_ref(m), at) {
+                    ex.insert(cur_id.clone());
+                    if let Some(group) = c.inseparable.get(&cur_id) {
+                        ex.extend(group.iter().cloned());
+                    }
+                }
+            }
+            ex
+        };
+        for (cid, chat) in chats {
+            let old = access::chat(cfg_before, cb, chats, cid, None);
+            let new = access::chat(cfg_after, ca, chats, cid, None);
+            let old_ex = excl_set(cfg_before, cb, cid);
+            let new_ex = excl_set(cfg_after, ca, cid);
+            let seeds_b: BTreeSet<String> = chat
+                .listed
+                .as_ref()
+                .map(|ls| lineage::resolve_current(&cfg_before.lineage, ls, at).into_iter().collect())
+                .unwrap_or_default();
+            let seeds_a: BTreeSet<String> = chat
+                .listed
+                .as_ref()
+                .map(|ls| lineage::resolve_current(&cfg_after.lineage, ls, at).into_iter().collect())
+                .unwrap_or_default();
+            let cname = chat_names.get(cid).cloned().unwrap_or_else(|| cid.clone());
+            for (gain, fact) in diff {
+                let hit = match fact {
+                    OracleFact::See { from, to } => {
+                        let (src, dst, seeds) =
+                            if *gain { (&old.kept, &new.kept, &seeds_a) } else { (&new.kept, &old.kept, &seeds_b) };
+                        dst.contains(from) && !src.contains(from) && seeds.contains(to)
+                    }
+                    OracleFact::Act { from, to } => {
+                        let (src, dst, seeds) = if *gain {
+                            (&old.speakers, &new.speakers, &seeds_a)
+                        } else {
+                            (&new.speakers, &old.speakers, &seeds_b)
+                        };
+                        dst.contains(from) && !src.contains(from) && seeds.contains(to)
+                    }
+                    OracleFact::Inseparable { a, b } => {
+                        if chat.space == access::SpaceKind::Internal || old_ex == new_ex {
+                            false
+                        } else {
+                            let (src, dst) = if *gain { (&old_ex, &new_ex) } else { (&new_ex, &old_ex) };
+                            (src.contains(a) != src.contains(b)) && dst.contains(a) && dst.contains(b)
+                        }
+                    }
+                    _ => false,
+                };
+                if hit {
+                    out.entry((*gain, fact.clone())).or_default().insert(cname.clone());
+                }
+            }
+        }
+        out
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum LineChats {
+        None,
+        CountOnly(usize),
+        Named { names: BTreeSet<String>, total: usize },
+    }
+
+    fn parse_line_chats(body: &str) -> LineChats {
+        for marker in [" private DMs (", " private DM ("] {
+            if let Some(pos) = body.find(marker) {
+                let total: usize = body[..pos]
+                    .split_whitespace()
+                    .last()
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or_else(|| panic!("bad DM count in line: {body}"));
+                let after = &body[pos + marker.len()..];
+                let list = after.strip_suffix(").").unwrap_or_else(|| panic!("bad DM suffix in line: {body}"));
+                let names: BTreeSet<String> =
+                    list.split(", ").filter(|s| !s.starts_with('+')).map(|s| s.trim().to_owned()).collect();
+                return LineChats::Named { names, total };
+            }
+        }
+        if let Some(inner) = body.strip_suffix(").").and_then(|s| s.rsplit_once(" (").map(|(_, r)| r)) {
+            if let Some((count_part, list_part)) = inner.split_once(": ") {
+                if count_part.ends_with(" chat") || count_part.ends_with(" chats") {
+                    let total: usize = count_part
+                        .split_whitespace()
+                        .next()
+                        .and_then(|t| t.parse().ok())
+                        .unwrap_or_else(|| panic!("bad chat count in line: {body}"));
+                    let names: BTreeSet<String> =
+                        list_part.split(", ").filter(|s| !s.starts_with('+')).map(|s| s.trim().to_owned()).collect();
+                    return LineChats::Named { names, total };
+                }
+            } else if inner.ends_with(" chat") || inner.ends_with(" chats") {
+                let total: usize = inner
+                    .split_whitespace()
+                    .next()
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or_else(|| panic!("bad chat count in line: {body}"));
+                return LineChats::CountOnly(total);
+            }
+        }
+        LineChats::None
+    }
+
+    // Counterfactual causing-row oracle (Astra r8 M5 + fox r9 L4):
+    // 1. Single-row removals that eliminate `(gain, fact)` at `(at, here)`.
+    // 2. When no single row suffices (e.g. duplicate rows), minimal 2-row cutsets.
+    // 3. Fallback (3+ parallel copies): active rows at `(at, here)` in before or after.
     // Never accepts unrelated or never-active rows merely sharing a static component.
     fn counterfactual_causing_rows(
         cfg_before: &Config,
@@ -715,16 +1161,15 @@ fn preview_cover_invariant_property() {
         for m in cfg_before.prefs.member_subsystem.keys().chain(cfg_after.prefs.member_subsystem.keys()) {
             all_ids.insert(legacy_contains_id(&cfg_before.account_id, m));
         }
-        let drop_row = |cfg: &Config, id: &str| -> Config {
+        let drop_rows = |cfg: &Config, drop: &[&str]| -> Config {
             let mut out = cfg.clone();
-            out.relations.retain(|r| r.id != id);
-            out.prefs.member_subsystem.retain(|m, _| legacy_contains_id(&cfg.account_id, m) != id);
+            out.relations.retain(|r| !drop.contains(&r.id.as_str()));
+            out.prefs.member_subsystem.retain(|m, _| !drop.contains(&legacy_contains_id(&cfg.account_id, m).as_str()));
             out
         };
-        let mut causing = BTreeSet::new();
-        for id in all_ids {
-            let b2 = drop_row(cfg_before, &id);
-            let a2 = drop_row(cfg_after, &id);
+        let eliminated = |drop: &[&str]| -> bool {
+            let b2 = drop_rows(cfg_before, drop);
+            let a2 = drop_rows(cfg_after, drop);
             let fb2 = independent_facts(&b2, at, here, check_one_shown);
             let fa2 = independent_facts(&a2, at, here, check_one_shown);
             let still_diff = if gain {
@@ -732,8 +1177,39 @@ fn preview_cover_invariant_property() {
             } else {
                 fb2.contains(fact) && !fa2.contains(fact)
             };
-            if !still_diff {
-                causing.insert(id);
+            !still_diff
+        };
+        let ids_vec: Vec<String> = all_ids.into_iter().collect();
+        let mut causing = BTreeSet::new();
+        for id in &ids_vec {
+            if eliminated(&[id.as_str()]) {
+                causing.insert(id.clone());
+            }
+        }
+        if !causing.is_empty() {
+            return causing;
+        }
+        for i in 0..ids_vec.len() {
+            for j in (i + 1)..ids_vec.len() {
+                if eliminated(&[ids_vec[i].as_str(), ids_vec[j].as_str()]) {
+                    causing.insert(ids_vec[i].clone());
+                    causing.insert(ids_vec[j].clone());
+                }
+            }
+        }
+        if !causing.is_empty() {
+            return causing;
+        }
+        let cur = make_current_layered(here);
+        let rec = condition::recorded(&cur.resolved);
+        for (src, id) in ids_vec.iter().flat_map(|id| [(cfg_before, id), (cfg_after, id)]) {
+            if let Some(r) = src.relations.iter().find(|r| r.id == *id)
+                && !r.deleted
+                && r.since_at.is_none_or(|s| s <= at)
+                && r.until_at.is_none_or(|u| at < u)
+                && r.condition.as_ref().is_none_or(|e| condition::eval(src, &rec, at, e))
+            {
+                causing.insert(id.clone());
             }
         }
         causing
@@ -750,10 +1226,18 @@ fn preview_cover_invariant_property() {
         fn unconditional() -> Self {
             Self { min_at: i64::MIN, present: vec![], absent: vec![] }
         }
-        fn holds(&self, at: i64, here: &[(String, String)]) -> bool {
+        fn holds(&self, cfg: &Config, at: i64, here: &[(String, String)]) -> bool {
+            let is_present = |target: &str| {
+                here.iter().any(|(m, _)| {
+                    m == target
+                        || lineage::resolve_current(&cfg.lineage, std::slice::from_ref(m), at)
+                            .iter()
+                            .any(|r| r == target)
+                })
+            };
             at >= self.min_at
-                && self.present.iter().all(|id| here.iter().any(|(m, _)| m == id))
-                && self.absent.iter().all(|id| !here.iter().any(|(m, _)| m == id))
+                && self.present.iter().all(|id| is_present(id))
+                && self.absent.iter().all(|id| !is_present(id))
         }
     }
 
@@ -842,7 +1326,14 @@ fn preview_cover_invariant_property() {
                 let generic =
                     format!("{a} {} speak in private chats kept to {b}.", if gain { "can" } else { "can no longer" });
                 let named_prefix = format!("{a} {} be able to speak in ", if gain { "will" } else { "will no longer" });
-                body == generic || (body.starts_with(&named_prefix) && to == "b" && body.contains("(B)"))
+                let expected_dm = match to.as_str() {
+                    "b" => Some("B"),
+                    "c" => Some("C"),
+                    _ => None,
+                };
+                body == generic
+                    || (body.starts_with(&named_prefix)
+                        && expected_dm.is_some_and(|dm| body.contains(&format!("({dm})"))))
             }
             OracleFact::SeeMessages { from, to } => {
                 let (a, b) = (member_name(from), member_name(to));
@@ -898,11 +1389,14 @@ fn preview_cover_invariant_property() {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn verify_preview_against_oracle(
         cfg_before: &Config,
         cfg_after: &Config,
         p: &Value,
         assignments: &[(i64, Vec<(String, String)>)],
+        chats: &access::Chats,
+        chat_names: &BTreeMap<String, String>,
         gate_or_cap_expected: bool,
         check_one_shown: bool,
     ) -> Result<(bool, bool), String> {
@@ -925,14 +1419,19 @@ fn preview_cover_invariant_property() {
             if !diff.is_empty() {
                 any_change = true;
             }
+            let chat_truth = independent_chats(cfg_before, cfg_after, *at, here, chats, chat_names, &diff);
             for (gain, fact) in &diff {
                 if fact.is_access() && !p["no_access_change"].is_null() {
                     return Err(format!("false no_access_change on ({gain}, {fact:?}) at t={at} here={here:?}: {p}"));
                 }
-                let covered_here = lines
+                let matching_lines: Vec<&str> = lines
                     .iter()
-                    .any(|(bucket, cond, body)| cond.holds(*at, here) && body_matches_fact(bucket, body, *gain, fact));
-                if !covered_here {
+                    .filter(|(bucket, cond, body)| {
+                        cond.holds(cfg_before, *at, here) && body_matches_fact(bucket, body, *gain, fact)
+                    })
+                    .map(|(_, _, body)| body.as_str())
+                    .collect();
+                if matching_lines.is_empty() {
                     if incomplete.is_empty() {
                         return Err(format!(
                             "missing rendered line true at t={at} here={here:?} and no warning for ({gain}, {fact:?}): {p}"
@@ -941,9 +1440,57 @@ fn preview_cover_invariant_property() {
                     if !gate_or_cap_expected {
                         let causing =
                             counterfactual_causing_rows(cfg_before, cfg_after, *at, here, *gain, fact, check_one_shown);
-                        if !causing.is_empty() && !causing.iter().any(|id| incomplete.contains(id.as_str())) {
+                        if causing.is_empty() || !causing.iter().any(|id| incomplete.contains(id.as_str())) {
                             return Err(format!(
                                 "warning incomplete={incomplete:?} does not name any true causing row ({causing:?}) for uncovered ({gain}, {fact:?}) at t={at} here={here:?}: {p}"
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                if matches!(fact, OracleFact::See { .. } | OracleFact::Act { .. } | OracleFact::Inseparable { .. }) {
+                    let actual_chats = chat_truth.get(&(*gain, fact.clone())).cloned().unwrap_or_default();
+                    let mut union_named = BTreeSet::new();
+                    let mut exact_count_hit = false;
+                    let mut total_hit = false;
+                    for body in &matching_lines {
+                        match parse_line_chats(body) {
+                            LineChats::None => {}
+                            LineChats::CountOnly(n) => {
+                                if n > actual_chats.len() {
+                                    return Err(format!(
+                                        "unsound chat count ({n} > {}) on '{body}' at t={at} here={here:?} (actual={actual_chats:?}): {p}",
+                                        actual_chats.len()
+                                    ));
+                                }
+                                if n == actual_chats.len() {
+                                    exact_count_hit = true;
+                                }
+                            }
+                            LineChats::Named { names, total } => {
+                                if !names.is_subset(&actual_chats) || total > actual_chats.len() {
+                                    return Err(format!(
+                                        "unsound chat note {names:?} (total={total}) on '{body}' at t={at} here={here:?} (actual={actual_chats:?}): {p}"
+                                    ));
+                                }
+                                if total == actual_chats.len() {
+                                    total_hit = true;
+                                }
+                                union_named.extend(names);
+                            }
+                        }
+                    }
+                    if incomplete.is_empty() && !actual_chats.is_empty() {
+                        let covered_chats = if matches!(fact, OracleFact::See { .. }) && !gain {
+                            exact_count_hit
+                        } else if actual_chats.len() <= 2 {
+                            union_named == actual_chats
+                        } else {
+                            total_hit
+                        };
+                        if !covered_chats {
+                            return Err(format!(
+                                "uncovered chat(s) {actual_chats:?} (got named={union_named:?}, count_ok={exact_count_hit}) for ({gain}, {fact:?}) at t={at} here={here:?}: {p}"
                             ));
                         }
                     }
@@ -956,7 +1503,7 @@ fn preview_cover_invariant_property() {
         // where a matching fact actually changes (catches dropped/weakened conditions).
         for (bucket, cond, body) in &lines {
             for ((at, here), diff) in assignments.iter().zip(&diffs_per_assignment) {
-                if cond.holds(*at, here) {
+                if cond.holds(cfg_before, *at, here) {
                     let backed = diff.iter().any(|(gain, fact)| body_matches_fact(bucket, body, *gain, fact));
                     if !backed {
                         return Err(format!(
@@ -969,6 +1516,9 @@ fn preview_cover_invariant_property() {
 
         Ok((any_change, !incomplete.is_empty()))
     }
+
+    let empty_chats: access::Chats = BTreeMap::new();
+    let empty_chat_names: BTreeMap<String, String> = BTreeMap::new();
 
     // Negative control 1: drop ONE transitive line (a->c) while keeping neighbors (a->b, b->c).
     {
@@ -993,14 +1543,32 @@ fn preview_cover_invariant_property() {
         let mut cfg_after = cfg_before.clone();
         cfg_after.types.insert("t".into(), serde_json::from_value(after_ty).unwrap());
         let (assignments, gate) = independent_assignments(&cfg_before, &cfg_after, 0, &[]);
-        verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &assignments, gate, false)
-            .expect("unmodified transitive preview should pass oracle");
+        verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p,
+            &assignments,
+            &empty_chats,
+            &empty_chat_names,
+            gate,
+            false,
+        )
+        .expect("unmodified transitive preview should pass oracle");
         let gains = p["gains"].as_array_mut().unwrap();
         let before_len = gains.len();
         gains.retain(|line| !line.as_str().unwrap().contains("Ember will see Sol's private chats"));
         assert_eq!(gains.len() + 1, before_len, "expected transitive Ember->Sol line");
-        let err = verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &assignments, gate, false)
-            .expect_err("negative control 1 MUST catch dropped transitive line while neighbors remain");
+        let err = verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p,
+            &assignments,
+            &empty_chats,
+            &empty_chat_names,
+            gate,
+            false,
+        )
+        .expect_err("negative control 1 MUST catch dropped transitive line while neighbors remain");
         assert!(err.contains("See { from: \"a\", to: \"c\" }"), "unexpected error: {err}");
     }
 
@@ -1028,20 +1596,47 @@ fn preview_cover_invariant_property() {
         let mut cfg_after = cfg_before.clone();
         cfg_after.types.insert("t".into(), serde_json::from_value(after_ty).unwrap());
         let (assignments, gate) = independent_assignments(&cfg_before, &cfg_after, 0, &[]);
-        verify_preview_against_oracle(&cfg_before, &cfg_after, &p_orig, &assignments, gate, false)
-            .expect("unmodified conditional preview should pass oracle");
+        verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p_orig,
+            &assignments,
+            &empty_chats,
+            &empty_chat_names,
+            gate,
+            false,
+        )
+        .expect("unmodified conditional preview should pass oracle");
 
         let mut p_uncond = p_orig.clone();
         p_uncond["conditional"] = json!([]);
         p_uncond["gains"] = json!(["While Ember is here, Ember will see Kai's private chats."]);
-        let err = verify_preview_against_oracle(&cfg_before, &cfg_after, &p_uncond, &assignments, gate, false)
-            .expect_err("negative control 2a MUST catch conditional line rendered as unconditional");
+        let err = verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p_uncond,
+            &assignments,
+            &empty_chats,
+            &empty_chat_names,
+            gate,
+            false,
+        )
+        .expect_err("negative control 2a MUST catch conditional line rendered as unconditional");
         assert!(err.contains("unsound line"), "unexpected error: {err}");
 
         let mut p_wrong_cond = p_orig.clone();
         p_wrong_cond["conditional"] = json!(["When Gil is away: Ember will see Kai's private chats."]);
-        let err = verify_preview_against_oracle(&cfg_before, &cfg_after, &p_wrong_cond, &assignments, gate, false)
-            .expect_err("negative control 2b MUST catch condition true only now");
+        let err = verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p_wrong_cond,
+            &assignments,
+            &empty_chats,
+            &empty_chat_names,
+            gate,
+            false,
+        )
+        .expect_err("negative control 2b MUST catch condition true only now");
         assert!(err.contains("missing rendered line true at"), "unexpected error: {err}");
     }
 
@@ -1072,12 +1667,30 @@ fn preview_cover_invariant_property() {
         let mut cfg_after = cfg_before.clone();
         cfg_after.types.insert("t".into(), serde_json::from_value(after_ty).unwrap());
         let (assignments, gate) = independent_assignments(&cfg_before, &cfg_after, 0, &[]);
-        verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &assignments, gate, false)
-            .expect("real preview (warning on r_ab) should pass oracle");
+        verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p,
+            &assignments,
+            &empty_chats,
+            &empty_chat_names,
+            gate,
+            false,
+        )
+        .expect("real preview (warning on r_ab) should pass oracle");
         // Substitute the never-active leaf_ah in place of r_ab.
         p["incomplete"] = json!(["leaf_ah"]);
-        let err = verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &assignments, gate, false)
-            .expect_err("negative control 3 MUST reject warning naming only unrelated never-active leaf");
+        let err = verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p,
+            &assignments,
+            &empty_chats,
+            &empty_chat_names,
+            gate,
+            false,
+        )
+        .expect_err("negative control 3 MUST reject warning naming only unrelated never-active leaf");
         assert!(err.contains("does not name any true causing row"), "unexpected error: {err}");
     }
 
@@ -1109,14 +1722,32 @@ fn preview_cover_invariant_property() {
         let mut cfg_after = cfg_before.clone();
         cfg_after.types.insert("t".into(), serde_json::from_value(after_ty).unwrap());
         let (assignments, gate) = independent_assignments(&cfg_before, &cfg_after, 0, &[]);
-        verify_preview_against_oracle(&cfg_before, &cfg_after, &p_real, &assignments, gate, false)
-            .expect("full 2-atom preview should pass oracle");
+        verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p_real,
+            &assignments,
+            &empty_chats,
+            &empty_chat_names,
+            gate,
+            false,
+        )
+        .expect("full 2-atom preview should pass oracle");
 
         // 4a: atom `g` dropped while pinned on -> silent loss when g is away.
         let mut p_dropped_on = p_real.clone();
         p_dropped_on["conditional"] = json!([]);
-        let err = verify_preview_against_oracle(&cfg_before, &cfg_after, &p_dropped_on, &assignments, gate, false)
-            .expect_err("negative control 4a MUST catch missing atom pinned on (silent loss)");
+        let err = verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p_dropped_on,
+            &assignments,
+            &empty_chats,
+            &empty_chat_names,
+            gate,
+            false,
+        )
+        .expect_err("negative control 4a MUST catch missing atom pinned on (silent loss)");
         assert!(err.contains("missing rendered line true at"), "unexpected error: {err}");
 
         // 4b: atom `g` dropped while pinned off -> claims unconditional Ember+Kai / When Hal is here Ember+Sol
@@ -1125,9 +1756,105 @@ fn preview_cover_invariant_property() {
         p_dropped_off["losses"] = json!(["Ember and Kai will both be excluded from chats where either is excluded."]);
         p_dropped_off["conditional"] =
             json!(["When Hal is here: Ember and Sol will both be excluded from chats where either is excluded."]);
-        let err = verify_preview_against_oracle(&cfg_before, &cfg_after, &p_dropped_off, &assignments, gate, false)
-            .expect_err("negative control 4b MUST catch missing atom pinned off (unsound line when g present)");
+        let err = verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p_dropped_off,
+            &assignments,
+            &empty_chats,
+            &empty_chat_names,
+            gate,
+            false,
+        )
+        .expect_err("negative control 4b MUST catch missing atom pinned off (unsound line when g present)");
         assert!(err.contains("unsound line"), "unexpected error: {err}");
+    }
+
+    // Negative control 5 (fox r9 M4): independent per-assignment chat-note verification MUST
+    // catch BOTH (5a) round-8 M1 bug (chat X falsely attached to unconditional Ember+Kai line)
+    // AND (5b) stripping chat X from an exclusion line.
+    {
+        let cfg_val = json!({
+            "config": {
+                "account_id": "us",
+                "members": {"a":{"id":"a"},"b":{"id":"b"},"c":{"id":"c"},"h":{"id":"h"}},
+                "types": {
+                    "t": {"id":"t","is_symmetric":true},
+                    "u": {"id":"u","is_symmetric":true,"effects":{"inseparable":true}}
+                },
+                "relations": [
+                    {"id":"ab","type_id":"t","ends":[{"role":"peer","kind":"member","id":"a"},{"role":"peer","kind":"member","id":"b"}]},
+                    {"id":"bc","type_id":"u","ends":[{"role":"peer","kind":"member","id":"b"},{"role":"peer","kind":"member","id":"c"}],"condition":{"present":{"who":{"member":"h"}}}}
+                ],
+                "prefs": {"chat_exclude": {"X": ["c"]}}
+            }
+        });
+        let after_ty = json!({"id":"t","is_symmetric":true,"effects":{"inseparable":true}});
+        let moment_val = json!({
+            "at": 0,
+            "names": {"a":"Ember","b":"Kai","c":"Sol","h":"Hal","X":"X"},
+            "chats": {"X": {"id":"X","space":"shared"}}
+        });
+        let p_real: Value = serde_json::from_str(
+            &api::identity_preview_type(&cfg_val.to_string(), &moment_val.to_string(), &after_ty.to_string()).unwrap(),
+        )
+        .unwrap();
+        let cfg_before: Config = serde_json::from_value(cfg_val["config"].clone()).unwrap();
+        let mut cfg_after = cfg_before.clone();
+        cfg_after.types.insert("t".into(), serde_json::from_value(after_ty).unwrap());
+        let chats_map: access::Chats = BTreeMap::from([(
+            "X".into(),
+            access::Chat { id: "X".into(), space: access::SpaceKind::Shared, ..Default::default() },
+        )]);
+        let chat_names = BTreeMap::from([("X".into(), "X".into())]);
+        let (assignments, gate) = independent_assignments(&cfg_before, &cfg_after, 0, &[]);
+        verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p_real,
+            &assignments,
+            &chats_map,
+            &chat_names,
+            gate,
+            false,
+        )
+        .expect("exact #27 preview should pass chat oracle");
+
+        // 5a: round-8 M1 bug — attach (1 chat: X) to unconditional Ember+Kai loss.
+        let mut p_union_bug = p_real.clone();
+        p_union_bug["losses"] =
+            json!(["Ember and Kai will both be excluded from chats where either is excluded (1 chat: X)."]);
+        let err = verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p_union_bug,
+            &assignments,
+            &chats_map,
+            &chat_names,
+            gate,
+            false,
+        )
+        .expect_err("negative control 5a MUST catch false chat note on unconditional line (round-8 M1)");
+        assert!(err.contains("unsound chat"), "unexpected error: {err}");
+
+        // 5b: strip (1 chat: X) from conditional Ember+Sol line.
+        let mut p_stripped = p_real.clone();
+        p_stripped["conditional"] = json!([
+            "When Hal is here: Ember and Kai will both be excluded from chats where either is excluded (1 chat: X).",
+            "When Hal is here: Ember and Sol will both be excluded from chats where either is excluded."
+        ]);
+        let err = verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p_stripped,
+            &assignments,
+            &chats_map,
+            &chat_names,
+            gate,
+            false,
+        )
+        .expect_err("negative control 5b MUST catch missing chat note on exclusion line");
+        assert!(err.contains("uncovered chat"), "unexpected error: {err}");
     }
 
     // Regression: mixed unconditional + conditional Present purposes must not drop the conditional one.
@@ -1188,12 +1915,51 @@ fn preview_cover_invariant_property() {
 
     let mut exact_verified = 0usize;
     let mut gated_verified = 0usize;
+    let mut over_cap_verified = 0usize;
     let mut warned_count = 0usize;
     let mut pure_supported_warned = 0usize;
 
-    for case_idx in 0..160 {
+    let prop_chats: access::Chats = BTreeMap::from([
+        (
+            "d_b".into(),
+            access::Chat {
+                id: "d_b".into(),
+                kind: access::ChannelKind::MemberDm,
+                space: access::SpaceKind::Dm,
+                listed: Ok(vec!["b".into()]),
+                ..Default::default()
+            },
+        ),
+        (
+            "d_c".into(),
+            access::Chat {
+                id: "d_c".into(),
+                kind: access::ChannelKind::MemberDm,
+                space: access::SpaceKind::Dm,
+                listed: Ok(vec!["c".into()]),
+                ..Default::default()
+            },
+        ),
+        ("X".into(), access::Chat { id: "X".into(), space: access::SpaceKind::Shared, ..Default::default() }),
+        ("Y".into(), access::Chat { id: "Y".into(), space: access::SpaceKind::Shared, ..Default::default() }),
+    ]);
+    let prop_chat_names: BTreeMap<String, String> = BTreeMap::from([
+        ("d_b".into(), "B".into()),
+        ("d_c".into(), "C".into()),
+        ("X".into(), "X".into()),
+        ("Y".into(), "Y".into()),
+    ]);
+    let prop_chats_json = json!({
+        "d_b": {"id":"d_b","kind":"member_dm","space":"dm","listed":["b"]},
+        "d_c": {"id":"d_c","kind":"member_dm","space":"dm","listed":["c"]},
+        "X": {"id":"X","space":"shared"},
+        "Y": {"id":"Y","space":"shared"}
+    });
+
+    for case_idx in 0..170 {
         let use_contains_pref = case_idx % 6 == 0;
-        let inject_unsupported = !use_contains_pref && case_idx % 5 == 4; // 32 unsupported/gate cases
+        let inject_unsupported = !use_contains_pref && case_idx % 5 == 4; // unsupported/gate/over-cap cases
+        let inject_past_remap = !use_contains_pref && !inject_unsupported && case_idx % 11 == 3;
         let directional = use_contains_pref || next().is_multiple_of(2);
         let transitive = use_contains_pref || next().is_multiple_of(2);
         let reciprocal = !use_contains_pref && directional && next().is_multiple_of(5);
@@ -1232,11 +1998,14 @@ fn preview_cover_invariant_property() {
             }
         }
         let mut relations = Vec::new();
-        let mut prefs = json!({"chat_exclude": {"X": ["c"]}});
+        let mut prefs = json!({"chat_exclude": {"X": ["c"], "Y": ["b"]}});
         let mut groups = json!({"grp": {"id": "grp", "kind": "subsystem", "members": ["g", "h"]}});
         let mut lineage = json!({"remaps": []});
         let include_tz = next() % 4 != 0;
         let mut has_time_boundary = false;
+        let mut extra_members =
+            json!({"a":{"id":"a"},"b":{"id":"b"},"c":{"id":"c"},"d":{"id":"d"},"g":{"id":"g"},"h":{"id":"h"}});
+        let mut is_over_cap = false;
 
         if use_contains_pref {
             groups["sub"] = json!({"id": "sub", "kind": "subsystem", "members": ["b"]});
@@ -1277,7 +2046,7 @@ fn preview_cover_invariant_property() {
                 relations.push(rc);
             }
         } else {
-            let n_rows = if inject_unsupported && (case_idx / 5) % 5 == 4 { 10 } else { 2 + (next() % 2) };
+            let n_rows = if inject_unsupported && (case_idx / 5) % 6 == 4 { 10 } else { 2 + (next() % 2) };
             for i in 0..n_rows {
                 let u = members_pool[next() % members_pool.len()];
                 let mut v = members_pool[next() % members_pool.len()];
@@ -1306,7 +2075,8 @@ fn preview_cover_invariant_property() {
                         r["until_at"] = json!(86_400_000);
                         has_time_boundary = true;
                     }
-                    2 if !include_tz => {
+                    // Fox r9 L2: generate mid-day since_at BOTH with AND without timezone coverage.
+                    2 => {
                         r["since_at"] = json!(129_600_000);
                         has_time_boundary = true;
                     }
@@ -1325,19 +2095,16 @@ fn preview_cover_invariant_property() {
             }
         }
 
-        // Inject unsupported constructs (layers, groups, time windows, remaps) on designated cases.
+        // Inject unsupported constructs (layers, groups, time windows, remaps, over-cap 9 atoms).
         if inject_unsupported {
-            match (case_idx / 5) % 5 {
+            match (case_idx / 5) % 6 {
                 0 => {
-                    // Explicit layer condition (Opus H1 shape).
                     relations[0]["condition"] = json!({"present":{"who":{"member":"h"},"layers":["cocon"]}});
                 }
                 1 => {
-                    // Group condition.
                     relations[0]["condition"] = json!({"present":{"who":{"group":"grp"}}});
                 }
                 2 => {
-                    // Recurring time window / negated all-day time window (Astra H3 shape).
                     relations[0]["condition"] = if next().is_multiple_of(2) {
                         json!({"not":{"time":{"from":"00:00","to":"00:00","zone":"system"}}})
                     } else {
@@ -1345,21 +2112,36 @@ fn preview_cover_invariant_property() {
                     };
                 }
                 3 => {
-                    // Future or expiring remap (Opus H2/H3, Astra H1/H2 shapes).
+                    let e0 = relations[0]["ends"][0]["id"].as_str().unwrap().to_owned();
+                    let e1 = relations[0]["ends"][1]["id"].as_str().unwrap().to_owned();
                     lineage["remaps"] = match next() % 3 {
                         0 => {
-                            json!([{"id":"m1","effective_at":86_400_000,"scope":"partial","entries":[{"id":"e1","from":["h"],"to":["g"],"mode":"replaced"}]}])
+                            json!([{"id":"m1","effective_at":86_400_000,"scope":"partial","entries":[{"id":"e1","from":[e0],"to":["g"],"mode":"replaced"}]}])
                         }
                         1 => {
-                            json!([{"id":"m1","effective_at":0,"until_at":86_400_000,"scope":"partial","entries":[{"id":"e1","from":["a"],"to":["b"],"mode":"replaced"}]}])
+                            json!([{"id":"m1","effective_at":0,"until_at":86_400_000,"scope":"partial","entries":[{"id":"e1","from":[e0],"to":[e1],"mode":"replaced"}]}])
                         }
                         _ => {
-                            json!([{"id":"m1","effective_at":86_400_000,"until_at":172_800_000,"scope":"partial","entries":[{"id":"e1","from":["c"],"to":["d"],"mode":"replaced"}]}])
+                            json!([{"id":"m1","effective_at":86_400_000,"until_at":172_800_000,"scope":"partial","entries":[{"id":"e1","from":[e1],"to":["h"],"mode":"replaced"}]}])
                         }
                     };
                 }
+                5 => {
+                    // Fox r9 L3: over-cap case (9 distinct presence atoms -> must warn).
+                    is_over_cap = true;
+                    let mut any = vec![];
+                    for k in 0..9 {
+                        let id = format!("m{k}");
+                        extra_members[&id] = json!({"id":id});
+                        any.push(json!({"present":{"who":{"member":id}}}));
+                    }
+                    relations[0]["condition"] = json!({"any": any});
+                }
                 _ => {} // Larger row count (10 rows, already added above).
             }
+        } else if inject_past_remap {
+            // Opus r9 H1 shape: past replaced remap h -> g with old id h on Body front.
+            lineage["remaps"] = json!([{"id":"m_past","effective_at":-1000,"scope":"partial","entries":[{"id":"e_past","from":["h"],"to":["g"],"mode":"replaced"}]}]);
         }
 
         let n_other = next() % 3;
@@ -1382,7 +2164,8 @@ fn preview_cover_invariant_property() {
             }
             relations.push(other_row);
         }
-        let here = present_choices[next() % present_choices.len()];
+        let here =
+            if inject_past_remap { &[("h", "front")][..] } else { present_choices[next() % present_choices.len()] };
         let own: Vec<Value> =
             here.iter().map(|(id, l)| json!({"subject_type":"member","subject_id":id,"layer_id":l})).collect();
         let mut types = serde_json::Map::new();
@@ -1393,7 +2176,7 @@ fn preview_cover_invariant_property() {
         );
         let mut cfg_inner = json!({
             "account_id": "us",
-            "members": {"a":{"id":"a"},"b":{"id":"b"},"c":{"id":"c"},"d":{"id":"d"},"g":{"id":"g"},"h":{"id":"h"}},
+            "members": extra_members,
             "groups": groups,
             "types": types,
             "relations": relations,
@@ -1406,17 +2189,14 @@ fn preview_cover_invariant_property() {
         let cfg_val = json!({"config": cfg_inner});
         let moment_val = json!({
             "at": 0,
-            "names": {"a":"Ember","b":"Kai","c":"Sol","d":"Dee","g":"Gil","h":"Hal","d_b":"B","X":"X"},
+            "names": {"a":"Ember","b":"Kai","c":"Sol","d":"Dee","g":"Gil","h":"Hal","d_b":"B","d_c":"C","X":"X","Y":"Y"},
             "presence": {
                 "layers": {},
                 "fronts": {
                     "us": {"id":"us","name":"Body","own":own,"authorship_layers":null,"notification_layers":null}
                 }
             },
-            "chats": {
-                "d_b": {"id":"d_b","kind":"member_dm","space":"dm","listed":["b"]},
-                "X": {"id":"X","space":"shared"}
-            }
+            "chats": prop_chats_json
         });
         let p: Value = serde_json::from_str(
             &api::identity_preview_type(&cfg_val.to_string(), &moment_val.to_string(), &t_after.to_string()).unwrap(),
@@ -1430,9 +2210,22 @@ fn preview_cover_invariant_property() {
         let check_one_shown =
             t_after["effects"].get("one_shown").is_some() || cfg_before.types[target_ty].effects.one_shown.is_some();
         let (assignments, unsupported) = independent_assignments(&cfg_before, &cfg_after, 0, here);
-        match verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &assignments, unsupported, check_one_shown) {
+        match verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p,
+            &assignments,
+            &prop_chats,
+            &prop_chat_names,
+            unsupported,
+            check_one_shown,
+        ) {
             Ok((changed, warned)) => {
-                if unsupported {
+                if is_over_cap {
+                    assert!(warned, "over-cap case {case_idx} did not warn: {p}");
+                    assert_eq!(p["no_access_change"], Value::Null);
+                    over_cap_verified += 1;
+                } else if unsupported {
                     assert!(warned, "unsupported case {case_idx} did not warn: {p}");
                     gated_verified += 1;
                 } else {
@@ -1524,7 +2317,7 @@ fn preview_cover_invariant_property() {
         let here = present_choices[next() % present_choices.len()];
         let own: Vec<Value> =
             here.iter().map(|(id, l)| json!({"subject_type":"member","subject_id":id,"layer_id":l})).collect();
-        let mut prefs = json!({"chat_exclude": {"X": ["c"]}});
+        let mut prefs = json!({"chat_exclude": {"X": ["c"], "Y": ["b"]}});
         let mut groups = json!({});
         if use_contains_pref {
             groups = json!({"sub": {"id": "sub", "kind": "subsystem", "members": ["b"]}});
@@ -1549,17 +2342,14 @@ fn preview_cover_invariant_property() {
         });
         let moment_val = json!({
             "at": 0,
-            "names": {"a":"Ember","b":"Kai","c":"Sol","d":"Dee","g":"Gil","h":"Hal","d_b":"B","X":"X"},
+            "names": {"a":"Ember","b":"Kai","c":"Sol","d":"Dee","g":"Gil","h":"Hal","d_b":"B","d_c":"C","X":"X","Y":"Y"},
             "presence": {
                 "layers": {},
                 "fronts": {
                     "us": {"id":"us","name":"Body","own":own,"authorship_layers":null,"notification_layers":null}
                 }
             },
-            "chats": {
-                "d_b": {"id":"d_b","kind":"member_dm","space":"dm","listed":["b"]},
-                "X": {"id":"X","space":"shared"}
-            }
+            "chats": prop_chats_json
         });
         let p: Value = serde_json::from_str(
             &api::identity_preview_relation(&cfg_val.to_string(), &moment_val.to_string(), &r_new.to_string()).unwrap(),
@@ -1573,7 +2363,16 @@ fn preview_cover_invariant_property() {
         cfg_after.relations.push(serde_json::from_value(r_new.clone()).unwrap());
         let check_one_shown = base_eff.get("one_shown").is_some();
         let (assignments, unsupported) = independent_assignments(&cfg_before, &cfg_after, 0, here);
-        match verify_preview_against_oracle(&cfg_before, &cfg_after, &p, &assignments, unsupported, check_one_shown) {
+        match verify_preview_against_oracle(
+            &cfg_before,
+            &cfg_after,
+            &p,
+            &assignments,
+            &prop_chats,
+            &prop_chat_names,
+            unsupported,
+            check_one_shown,
+        ) {
             Ok((changed, warned)) => {
                 if changed && !warned {
                     exact_verified += 1;
@@ -1592,10 +2391,11 @@ fn preview_cover_invariant_property() {
     }
 
     eprintln!(
-        "property oracle: exact_verified={exact_verified}, gated_verified={gated_verified}, warned={warned_count}, pure_supported_warned={pure_supported_warned}"
+        "property oracle: exact_verified={exact_verified}, gated_verified={gated_verified}, over_cap_verified={over_cap_verified}, warned={warned_count}, pure_supported_warned={pure_supported_warned}"
     );
     assert!(exact_verified >= 100, "too few exact fact-by-fact verified cases: {exact_verified}");
     assert!(gated_verified >= 20, "too few gated unsupported cases verified: {gated_verified}");
+    assert!(over_cap_verified >= 3, "too few over-cap cases verified: {over_cap_verified}");
     assert_eq!(
         pure_supported_warned, 0,
         "unexpected warning on {pure_supported_warned} supported cases without time boundaries"

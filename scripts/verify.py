@@ -64,12 +64,13 @@ TIMING_TESTS = (
     'a_write_answers_while_a_large_upload_is_being_hashed',
     'two_requests_for_one_upload_do_not_interleave',
     'the_configured_timeout_is_the_one_every_transport_obeys',
-    # core: body, front-system and 10k-switch folds, 500-member resolve
+    # core: body, front-system and 10k-switch folds, 500-member resolve, preview budgets
     'current_and_live_append_budgets',
     'large_graph_budget',
     'ten_thousand_own_switches',
     'ten_thousand_followed_switches',
     'resolve_500_members',
+    'preview_conditional_budget',
 )
 
 # Load-sensitive tests: no millisecond budget of their own, but a fixed wall-clock wait inside them

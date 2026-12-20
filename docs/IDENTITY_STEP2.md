@@ -165,27 +165,35 @@ wasm and UniFFI):
 2. **Exhaustive-or-warn decision procedure (D-535, D-545):** Diffs before vs. after across:
    - stage-3 resolved edges and reachability graphs (`see`, `act`, `see_messages`, `inseparable`,
      `side`, `shown`, `listed`, `posts`, all five `present` purposes, `one_shown` scopes),
-   - **exhaustive enumeration over a supported-input gate and caps (`ATOM_CAP = 8`, 256 assignments,
-     plus row/work/chat caps)**: collects all non-expired effective rows (any type, via
-     `expand::preview_rows`) in the connected component of the edited rows (including loaded chat
-     membership/exclusions). A supported-input gate verifies every relevant row and member uses
-     only constructs the atoms represent faithfully (single non-remapped/non-split member presence
-     on an active non-following Body front with no explicit layers, valid conditions with no
-     recurring `time` windows, and no future or expiring non-reversed remaps); any unsupported
-     construct or cap hit marks all relevant rows `incomplete` without sampling (warning on,
-     `no_access_change` withheld). Within the gate and caps (where `ATOM_CAP = 8` counts both
-     presence atoms and future `since_at`/`until_at` boundaries), preview diffs before vs. after on
-     every assignment while keeping non-atom members at their real state `"now"`. Every changed
-     fact's exact change-set — and exact per-line affected chat annotation — is summarized as a
-     sound union of §6.3 forms (`unconditional`, `When <summary>`, `Starting <date>`,
-     `Starting <date>, when <summary>`), rendering `"Starting <date>"` only for exact local
-     midnight boundaries covered by `cfg.time_rules`. Any fact or chat split without an exact §6.3
-     cover (e.g. upper-bounded by `until_at`, mid-day `since_at`, or missing timezone coverage)
-     marks its causing rows `incomplete`. Within the gate and caps, edited rows whose condition
-     never holds in any assignment are flagged as `impossible_conditions`. Actual chat-visibility
-     deltas are also recorded for `"now"` and up to 32 `"while A is here"` probes per affected end.
-     (The debug invariant checks both fact-level and chat-level soundness and completeness over
-     all enumerated assignments; the gate guarantees those assignments cover the supported space.)
+   - **exhaustive enumeration over a scoped supported-input gate, restricted sub-config, and
+     deterministic work budget (`ATOM_CAP = 8`, 256 assignments, unified work/fact/stage-4
+     budgets)**: collects all non-expired effective rows (any type, via `expand::preview_rows`,
+     skipping non-edited effectless/non-exclusive rows) in the connected component of the edited
+     rows (including loaded chat membership/exclusions/parent chains and non-reversed remaps),
+     and restricts resolution to only that component's rows, members, groups, remaps, and chats.
+     A scoped supported-input gate verifies every relevant row and member uses only constructs
+     the atoms represent faithfully (Body-front `present(member)` resolving to at most one active
+     member — including finished 1-to-1 / many-to-1 remaps — with no explicit layers, an active
+     non-following Body front with no multi-target past-remap entry hitting an atom, valid
+     conditions with no recurring `time` windows, and no future or expiring non-reversed remaps
+     touching the component or relevant condition members); any unsupported construct or budget
+     hit (including single-assignment edits and transitive fact explosions) marks all relevant
+     rows `incomplete` without sampling (warning on, `no_access_change` withheld). Within the
+     gate and budget (where `ATOM_CAP = 8` counts both presence atoms and future
+     `since_at`/`until_at` boundaries), preview diffs before vs. after on every assignment while
+     keeping non-atom members at their real state `"now"` and clearing all Body entries (any
+     layer, including old past-remapped ids) resolving to an off atom. Every changed fact's exact
+     change-set — and exact per-line affected chat annotation — is summarized as a sound union of
+     §6.3 forms (`unconditional`, `When <summary>`, `Starting <date>`, `Starting <date>, when
+     <summary>`), rendering `"Starting <date>"` only for the first exact local midnight of a
+     later civil day covered by `cfg.time_rules` (rejecting mid-day boundaries, repeated DST
+     fall-back midnights, and missing timezone coverage). Any fact or chat split without an exact
+     §6.3 cover marks its causing rows `incomplete`. Within the gate and budget, edited rows
+     whose condition never holds in any assignment are flagged as `impossible_conditions`. Actual
+     chat-visibility deltas are also recorded for `"now"` and work-budgeted `"while A is here"`
+     probes (up to 32) without suppressing exact lines when cut. (The debug invariant checks both
+     fact-level and chat-level soundness and completeness over all enumerated assignments; the
+     gate guarantees those assignments cover the supported space.)
    - **Virtual pref-only Contains links:** when previewing Contains before `S1a` materializes
      `member_subsystem:` prefs, effective pref-backed links are counted **once** alongside stored
      rows (never double-counted with migrated `contains:<m>` rows).
@@ -294,7 +302,7 @@ urgency; terminology substitutions apply everywhere).
   - `"Starting <date>, when <condition summary>: <base sentence>"`
   - Use the unconditional gain, loss or display sentence with its original capital, omitting the leading `While <A> is here, ` clause.
 - **Immediately after conditional changes** (whenever `incomplete` is nonempty, even if the section is empty), show `incomplete_warning`:
-  - `Some conditional changes weren't fully checked (<N> relationships). They may change access too.` Use `(1 relationship)` for one.
+  - `Some conditional changes weren't fully checked (<N> relationships). They may change access too.` (or `Some changes weren't fully checked (<N> relationships). They may change access too.` when no incomplete row is conditional or timed). Use `(1 relationship)` for one.
 - **Display and lists** (omitted if empty):
   - `"Only one of <Sol> and <Luna> will show at a time on your front card and in your member lists."`
   - `"Only one of <Sol> and <Luna> will show to friends (at your next normal reveal, if shared)."`

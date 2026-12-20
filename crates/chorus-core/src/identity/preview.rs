@@ -8,14 +8,14 @@ use expand::{Counted, Entry, Walk};
 use explain::{Copy, Words};
 use std::collections::VecDeque;
 
-/// Combined atom budget (presence atoms + future time boundaries) and work caps (D-545).
-/// Above any cap or outside the supported-input gate, preview does not sample: it marks all
-/// relevant rows incomplete.
+/// Combined atom budget (presence atoms + future time boundaries) and deterministic work caps
+/// (D-545). Above any cap or outside the supported-input gate, preview does not sample: it marks
+/// all relevant rows incomplete.
 const ATOM_CAP: usize = 8;
 const MAX_ASSIGNMENTS: usize = 1 << ATOM_CAP;
-const MAX_WORK: usize = 2048;
-const MAX_ENUM_ROWS: usize = 64;
-const MAX_CHAT_WORK: usize = 8192;
+const MAX_WORK_BUDGET: usize = 24_000;
+const MAX_STAGE4_WORK: usize = 4_000;
+const MAX_CHANGED_FACTS: usize = 2_000;
 const MAX_CUBES_PER_FACT: usize = ATOM_CAP;
 const MAX_SCENARIOS: usize = 32;
 
@@ -149,12 +149,13 @@ impl ImpactPreview {
             ));
         }
     }
-    fn set_warning(&mut self) {
+    fn set_warning(&mut self, any_conditional_or_timed: bool) {
         if !self.incomplete.is_empty() {
             let n = self.incomplete.len();
             let suffix = if n == 1 { "" } else { "s" };
+            let subject = if any_conditional_or_timed { "Some conditional changes" } else { "Some changes" };
             self.incomplete_warning = Some(format!(
-                "Some conditional changes weren't fully checked ({n} relationship{suffix}). They may change access too."
+                "{subject} weren't fully checked ({n} relationship{suffix}). They may change access too."
             ));
         }
     }
@@ -248,8 +249,10 @@ fn facts(cfg: &Config, c: &Counted, cache: &GraphCache) -> Facts {
 
 fn row_nodes(cfg: &Config, row: &Relation, at: i64) -> BTreeSet<String> {
     let mut ids: BTreeSet<String> = row.ends.iter().map(|e| e.id.clone()).collect();
-    for (_, expanded) in expand::expanded_ends(cfg, &row.ends, at) {
-        ids.extend(expanded);
+    if !cfg.lineage.remaps.is_empty() || row.ends.iter().any(|e| e.kind == EndKind::Group) {
+        for (_, expanded) in expand::expanded_ends(cfg, &row.ends, at) {
+            ids.extend(expanded);
+        }
     }
     ids
 }
@@ -351,7 +354,10 @@ fn chat_compare(
             continue;
         }
         if record_deltas {
-            let added = |new: &[String], old: &[String]| new.iter().filter(|m| !old.contains(m)).cloned().collect();
+            let added = |new: &[String], old: &[String]| {
+                let old_set: BTreeSet<&str> = old.iter().map(String::as_str).collect();
+                new.iter().filter(|m| !old_set.contains(m.as_str())).cloned().collect()
+            };
             deltas.insert(
                 id.clone(),
                 ChatDelta {
@@ -366,7 +372,8 @@ fn chat_compare(
         } else {
             for (effect, was, now) in [(Effect::See, a.kept, b.kept), (Effect::Act, a.speakers, b.speakers)] {
                 for (gain, from, to, seeds) in [(true, &was, &now, &new.seeds), (false, &now, &was, &old.seeds)] {
-                    for member in to.iter().filter(|m| !from.contains(m)) {
+                    let from_set: BTreeSet<&str> = from.iter().map(String::as_str).collect();
+                    for member in to.iter().filter(|m| !from_set.contains(m.as_str())) {
                         for seed in seeds {
                             changed_chats
                                 .entry((effect, gain, member.clone(), seed.member.clone()))
@@ -514,9 +521,144 @@ fn describe_cube(cube: Cube, interval_dates: &[Option<i64>], pres_atoms: &[Strin
     prefix
 }
 
+/// True when `e` enables or vetoes any effect (a name-only row with all `None` cannot alter facts).
+fn has_any_effect_or_veto(e: &Effects) -> bool {
+    e.inseparable.is_some()
+        || e.one_shown.is_some()
+        || e.present.is_some()
+        || expand::DIRECT_EFFECTS.iter().any(|&eff| e.of(eff).is_some_and(|d| d.forward.is_some() || d.back.is_some()))
+}
+
+/// True when a non-edited row can affect any resolved fact or exclusivity winner in `cfg`.
+fn row_can_act(cfg: &Config, row: &Relation) -> bool {
+    let Some(ty) = lookup_type(cfg, &row.type_id) else {
+        return false;
+    };
+    !ty.deleted && (ty.exclusive != Exclusive::Off || has_any_effect_or_veto(&row.effects.merged_over(&ty.effects)))
+}
+
+/// All member ids (listed, lineage-resolved, excluded) across `chat_id` and its `parent_id` chain.
+fn chat_chain_members(cfg: &Config, chats: &Chats, chat_id: &str, at: i64) -> (BTreeSet<String>, Vec<String>) {
+    let mut members = BTreeSet::new();
+    let mut chain = Vec::new();
+    let mut cur = Some(chat_id);
+    while let Some(id) = cur {
+        if chain.iter().any(|seen: &String| seen == id) {
+            break;
+        }
+        chain.push(id.to_owned());
+        members.extend(cfg.prefs.chat_exclude.get(id).into_iter().flatten().cloned());
+        let Some(chat) = chats.get(id) else {
+            break;
+        };
+        if let Ok(listed) = &chat.listed {
+            for m in listed {
+                members.insert(m.clone());
+                members.extend(lineage::resolve_current(&cfg.lineage, std::slice::from_ref(m), at));
+            }
+        }
+        cur = chat.thread_parent_channel.as_deref();
+    }
+    (members, chain)
+}
+
+/// Restrict `src` to the connected component of the edited rows, its condition members, and
+/// relevant chats/remaps. Unrelated rows/chats are disjoint from `comp_nodes` and cannot change
+/// any relevant diff fact or chat answer.
+fn restrict_config(
+    src: &Config,
+    keep_rows: &BTreeSet<String>,
+    comp_nodes: &BTreeSet<String>,
+    keep_members: &BTreeSet<String>,
+    keep_groups: &BTreeSet<String>,
+    keep_chats: &Chats,
+    keep_types: &BTreeSet<String>,
+) -> Config {
+    let mut members = BTreeMap::new();
+    for id in keep_members {
+        if let Some(m) = src.members.get(id) {
+            members.insert(id.clone(), m.clone());
+        }
+    }
+    let mut groups = BTreeMap::new();
+    for id in keep_groups {
+        if let Some(g) = src.groups.get(id) {
+            for mid in &g.members {
+                if let Some(m) = src.members.get(mid) {
+                    members.entry(mid.clone()).or_insert_with(|| m.clone());
+                }
+            }
+            groups.insert(id.clone(), g.clone());
+        }
+    }
+    let mut types = BTreeMap::new();
+    for id in keep_types {
+        if let Some(t) = src.types.get(id) {
+            types.insert(id.clone(), t.clone());
+        }
+    }
+    let member_subsystem: BTreeMap<_, _> = src
+        .prefs
+        .member_subsystem
+        .iter()
+        .filter(|(m, link)| comp_nodes.contains(*m) && link.0.as_ref().is_none_or(|g| keep_groups.contains(g)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let relations: Vec<Relation> = src
+        .relations
+        .iter()
+        .filter(|r| {
+            keep_rows.contains(&r.id)
+                || (r.deleted
+                    && r.ends.iter().any(|e| e.role == EndRole::From && member_subsystem.contains_key(&e.id))
+                    && is_stable_bridge(&src.account_id, &r.id, Some(&r.type_id), RowEnds::Decoded(&r.ends)))
+        })
+        .cloned()
+        .collect();
+    let remaps = src
+        .lineage
+        .remaps
+        .iter()
+        .filter(|rm| {
+            !rm.reversed
+                && rm.entries.iter().any(|e| e.from.iter().chain(e.to.iter()).any(|id| members.contains_key(id)))
+        })
+        .cloned()
+        .collect();
+    let chat_exclude = src
+        .prefs
+        .chat_exclude
+        .iter()
+        .filter(|(cid, _)| keep_chats.contains_key(*cid))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    Config {
+        account_id: src.account_id.clone(),
+        time_rules: src.time_rules.clone(),
+        limit: src.limit,
+        members,
+        groups,
+        states: src.states.clone(),
+        types,
+        relations,
+        lineage: lineage::Lineage { remaps },
+        layer_follow: src.layer_follow.clone(),
+        locks: src.locks.clone(),
+        prefs: Prefs {
+            hide_private: src.prefs.hide_private,
+            fronting_layers: src.prefs.fronting_layers.clone(),
+            member_subsystem,
+            chat_exclude,
+        },
+        held: src.held.clone(),
+        release_caps: src.release_caps,
+    }
+}
+
 /// Supported-input gate for conditions: exact enumeration accepts only valid conditions using
-/// unlayered Body-front `present(member)` clauses on active non-remapped members (no `time`,
-/// `layers`, `group`, `anyone`, or named fronts). Returns `(atoms, unsupported_or_over_cap)`.
+/// unlayered Body-front `present(member)` clauses resolving to at most one active member (including
+/// finished 1-to-1 / many-to-1 remaps; no `time`, `layers`, `group`, `anyone`, named fronts, or
+/// split/shared remaps). Returns `(atoms, unsupported_or_over_cap)`.
 fn collect_supported_atoms(cfg: &Config, relevant_rows: &[&Relation], at: i64) -> (Vec<String>, bool) {
     let mut atoms = BTreeSet::new();
     let mut unsupported = false;
@@ -542,10 +684,10 @@ fn collect_supported_atoms(cfg: &Config, relevant_rows: &[&Relation], at: i64) -
             if subjects.is_empty() {
                 return; // Inactive/deleted member: clause is always false.
             }
-            if subjects.len() == 1 && subjects[0] == member_id {
-                atoms.insert(member_id.to_owned());
+            if subjects.len() == 1 {
+                atoms.insert(subjects[0].clone());
             } else {
-                unsupported = true; // Remapped or split member.
+                unsupported = true; // Split or shared remap producing multiple active subjects.
             }
         });
         if unsupported || atoms.len() > ATOM_CAP {
@@ -555,17 +697,30 @@ fn collect_supported_atoms(cfg: &Config, relevant_rows: &[&Relation], at: i64) -
     (atoms.into_iter().collect(), false)
 }
 
-fn build_system(base: &System, account_id: &str, atoms: &[String], p_mask: usize) -> System {
+fn entry_matches_atom(cfg: &Config, at: i64, p: &Presence, atom_id: &str) -> bool {
+    if p.subject_type != SubjectType::Member {
+        return false;
+    }
+    if cfg.lineage.remaps.is_empty() {
+        p.subject_id == atom_id
+    } else {
+        lineage::resolve_current(&cfg.lineage, std::slice::from_ref(&p.subject_id), at).iter().any(|id| id == atom_id)
+    }
+}
+
+fn build_system(cfg: &Config, base: &System, at: i64, atoms: &[String], p_mask: usize) -> System {
     let mut sys = base.clone();
     if atoms.is_empty() {
         return sys;
     }
-    let f = sys.fronts.entry(account_id.to_owned()).or_insert_with(|| Front::new(account_id.into(), account_id.into()));
+    let f = sys
+        .fronts
+        .entry(cfg.account_id.clone())
+        .or_insert_with(|| Front::new(cfg.account_id.clone(), cfg.account_id.clone()));
     for (i, id) in atoms.iter().enumerate() {
         let on = (p_mask >> i) & 1 != 0;
-        let is_member = |p: &Presence| p.subject_type == SubjectType::Member && p.subject_id == *id;
         if on {
-            if !f.own.iter().any(is_member) {
+            if !f.own.iter().any(|p| entry_matches_atom(cfg, at, p, id)) {
                 f.own.push(Presence {
                     subject_type: SubjectType::Member,
                     subject_id: id.clone(),
@@ -574,8 +729,9 @@ fn build_system(base: &System, account_id: &str, atoms: &[String], p_mask: usize
                 });
             }
         } else {
-            // Turning an unlayered member atom off removes the member from every layer on Body.
-            f.own.retain(|p| !is_member(p));
+            // Turning an unlayered member atom off removes every Body entry (in any layer,
+            // including past-remapped old ids) that resolves to this atom's member.
+            f.own.retain(|p| !entry_matches_atom(cfg, at, p, id));
         }
     }
     sys
@@ -586,6 +742,16 @@ fn local_day_start(rules: &TimeRules, at: i64) -> Option<(i64, bool)> {
     let off = condition::offset_at(rules, at)?;
     let local = i128::from(at) + i128::from(off) * 60_000;
     Some((local.div_euclid(86_400_000) as i64, local.rem_euclid(86_400_000) == 0))
+}
+
+/// Returns the local civil day only when `at` is the FIRST exact local midnight of that day
+/// (`at - 1` ms falls on an earlier local day, rejecting repeated 00:00 midnights on DST fall-back).
+fn exact_first_local_midnight(rules: &TimeRules, at: i64) -> Option<i64> {
+    let (cur_day, true) = local_day_start(rules, at)? else {
+        return None;
+    };
+    let (prev_ms_day, _) = local_day_start(rules, at.checked_sub(1)?)?;
+    (prev_ms_day < cur_day).then_some(cur_day)
 }
 
 fn find_cover(
@@ -822,13 +988,127 @@ pub fn impact(
         return p;
     }
 
-    // Current-moment counts (always use recorded time_rules and real presence "now").
-    let mut left = GraphCache::default();
-    let mut right = GraphCache::default();
-    let x_now = resolve_reusing(cfg, m, "now", &mut left);
-    let y_now = resolve_reusing(&after, m, "now", &mut right);
-    let recorded_now = condition::recorded(&y_now.presence.value().fronts);
-    let (active, aside) = expand::row_views_with_presence(&after, m.at, &recorded_now);
+    // Stage 1: relevant effective rows, chats, and remaps via connected component closure.
+    // Non-edited rows whose type and overrides have no effect/veto and are non-exclusive cannot
+    // alter any resolved fact or exclusivity winner, so they stay outside the closure (fox M3).
+    let is_edited = |r: &Relation| row_id.as_ref().map_or(r.type_id == ty.id, |id| r.id == *id);
+    let not_expired = |r: &Relation| r.until_at.is_none_or(|u| u > m.at);
+    let mut seed_nodes = BTreeSet::new();
+    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut remap_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for rm in cfg.lineage.remaps.iter().filter(|r| !r.reversed) {
+        let mut rm_ids = BTreeSet::new();
+        for e in &rm.entries {
+            rm_ids.extend(e.from.iter().chain(e.to.iter()).cloned());
+        }
+        link_all(&mut adj, &rm_ids);
+        link_all(&mut remap_adj, &rm_ids);
+    }
+    for (src, list) in [(cfg, &eff_before), (&after, &eff_after)] {
+        for r in list.iter().filter(|r| not_expired(r) && (is_edited(r) || row_can_act(src, r))) {
+            let ids = row_nodes(src, r, m.at);
+            if is_edited(r) {
+                seed_nodes.extend(ids.iter().cloned());
+            }
+            link_all(&mut adj, &ids);
+        }
+    }
+    let mut chat_members_map: BTreeMap<String, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
+    for chat_id in chats.keys() {
+        let (members, chain) = chat_chain_members(cfg, chats, chat_id, m.at);
+        link_all(&mut adj, &members);
+        chat_members_map.insert(chat_id.clone(), (members, chain));
+    }
+    let comp_nodes = component_from(&adj, &seed_nodes);
+
+    let mut relevant_entries: Vec<(&Config, &Relation)> = Vec::new();
+    let mut relevant_rows: Vec<&Relation> = Vec::new();
+    let mut relevant_ids = BTreeSet::new();
+    let mut edited_ids = BTreeSet::new();
+    let mut keep_groups = BTreeSet::new();
+    let mut keep_types = BTreeSet::from([ty.id.clone()]);
+    for (src, list) in [(cfg, &eff_before), (&after, &eff_after)] {
+        for r in list {
+            let ed = is_edited(r);
+            if ed {
+                edited_ids.insert(r.id.clone());
+            }
+            let acting_row = not_expired(r) && (ed || row_can_act(src, r));
+            if acting_row && (ed || row_nodes(src, r, m.at).iter().any(|id| comp_nodes.contains(id))) {
+                relevant_ids.insert(r.id.clone());
+                relevant_rows.push(r);
+                relevant_entries.push((src, r));
+                keep_types.insert(r.type_id.clone());
+                for e in &r.ends {
+                    if e.kind == EndKind::Group {
+                        keep_groups.insert(e.id.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut relevant_chats: Chats = BTreeMap::new();
+    for (chat_id, (members, chain)) in &chat_members_map {
+        if members.iter().any(|id| comp_nodes.contains(id)) {
+            for cid in chain {
+                if let Some(chat) = chats.get(cid) {
+                    relevant_chats.insert(cid.clone(), chat.clone());
+                }
+            }
+        }
+        let _ = chat_id;
+    }
+
+    // Collect condition members/groups (closed over remap_adj) so relevant remaps & sub-configs
+    // include every member a relevant condition can read, while unrelated remaps stay excluded.
+    let mut cond_seeds = BTreeSet::new();
+    for r in &relevant_rows {
+        let Some(expr) = &r.condition else { continue };
+        condition::visit_present(expr, &mut |pr| {
+            if let Some(mid) = pr.who_member {
+                cond_seeds.insert(mid.to_owned());
+            }
+            if let Some(gid) = pr.who_group {
+                keep_groups.insert(gid.to_owned());
+                if let Some(g) = cfg.groups.get(gid) {
+                    cond_seeds.extend(g.members.iter().cloned());
+                }
+            }
+        });
+    }
+    let cond_lineage_nodes = component_from(&remap_adj, &cond_seeds);
+    let mut keep_members = comp_nodes.clone();
+    keep_members.extend(cond_lineage_nodes.iter().cloned());
+    if let Some(body) = m.presence.system.fronts.get(&cfg.account_id) {
+        for entry in &body.own {
+            if entry.subject_type == SubjectType::Member {
+                let resolved = lineage::resolve_current(&cfg.lineage, std::slice::from_ref(&entry.subject_id), m.at);
+                if keep_members.contains(&entry.subject_id) || resolved.iter().any(|id| keep_members.contains(id)) {
+                    keep_members.insert(entry.subject_id.clone());
+                    keep_members.extend(resolved);
+                }
+            }
+        }
+    }
+    let mut keep_rows = relevant_ids.clone();
+    keep_rows.extend(edited_ids.iter().cloned());
+    let sub_before =
+        restrict_config(cfg, &keep_rows, &comp_nodes, &keep_members, &keep_groups, &relevant_chats, &keep_types);
+    let sub_after =
+        restrict_config(&after, &keep_rows, &comp_nodes, &keep_members, &keep_groups, &relevant_chats, &keep_types);
+
+    // Current-moment counts (uses recorded presence "now" without running stage-3 graph expansion
+    // before the Stage-2 work budget gate).
+    let fronting_now = sub_after.prefs.fronting_layers();
+    let presence_now = presence::resolve(
+        &m.presence.system,
+        &sub_after.layer_follow,
+        &sub_after.locks,
+        sub_after.limit,
+        &fronting_now,
+    );
+    let recorded_now = condition::recorded(&presence_now.value().fronts);
+    let (active, aside) = expand::row_views_with_presence(&sub_after, m.at, &recorded_now);
     let mut ends = BTreeSet::new();
     for r in &rows {
         if row_id.is_none() {
@@ -843,7 +1123,7 @@ pub fn impact(
             p.active_now += 1;
         }
         let future = r.since_at.is_some_and(|at| at > m.at);
-        let conditional = r.condition.as_ref().is_some_and(|e| !condition::eval(&after, &recorded_now, m.at, e));
+        let conditional = r.condition.as_ref().is_some_and(|e| !condition::eval(&sub_after, &recorded_now, m.at, e));
         let lost = aside.contains(&r.id);
         if future {
             p.future.push(r.id.clone());
@@ -857,56 +1137,19 @@ pub fn impact(
         if future || conditional || lost {
             p.conditional_or_future += 1;
         }
-        for (_, ids) in expand::expanded_ends(cfg, &r.ends, m.at) {
+        for (_, ids) in expand::expanded_ends(&sub_before, &r.ends, m.at) {
             ends.extend(ids);
         }
     }
 
-    // Stage 1: relevant effective rows via connected component closure from edited rows.
-    let is_edited = |r: &Relation| row_id.as_ref().map_or(r.type_id == ty.id, |id| r.id == *id);
-    let not_expired = |r: &Relation| r.until_at.is_none_or(|u| u > m.at);
-    let mut seed_nodes = BTreeSet::new();
-    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (src, list) in [(cfg, &eff_before), (&after, &eff_after)] {
-        for r in list.iter().filter(|r| not_expired(r)) {
-            let ids = row_nodes(src, r, m.at);
-            if is_edited(r) {
-                seed_nodes.extend(ids.iter().cloned());
-            }
-            link_all(&mut adj, &ids);
-        }
-    }
-    for (chat_id, chat) in chats {
-        let mut chat_members: BTreeSet<String> =
-            cfg.prefs.chat_exclude.get(chat_id).into_iter().flatten().cloned().collect();
-        if let Ok(listed) = &chat.listed {
-            for id in listed {
-                chat_members.insert(id.clone());
-                chat_members.extend(lineage::resolve_current(&cfg.lineage, std::slice::from_ref(id), m.at));
-            }
-        }
-        link_all(&mut adj, &chat_members);
-    }
-    let comp_nodes = component_from(&adj, &seed_nodes);
+    let cond_or_timed = |r: &Relation| {
+        r.condition.is_some() || r.since_at.is_some_and(|s| s > m.at) || r.until_at.is_some_and(|u| u > m.at)
+    };
+    let incomplete_has_cond_or_timed =
+        |ids: &[String]| ids.iter().any(|id| relevant_rows.iter().any(|r| r.id == *id && cond_or_timed(r)));
 
-    let mut relevant_rows: Vec<&Relation> = Vec::new();
-    let mut relevant_ids = BTreeSet::new();
-    let mut edited_ids = BTreeSet::new();
-    for (src, list) in [(cfg, &eff_before), (&after, &eff_after)] {
-        for r in list {
-            let ed = is_edited(r);
-            if ed {
-                edited_ids.insert(r.id.clone());
-            }
-            if not_expired(r) && (ed || row_nodes(src, r, m.at).iter().any(|id| comp_nodes.contains(id))) {
-                relevant_ids.insert(r.id.clone());
-                relevant_rows.push(r);
-            }
-        }
-    }
-
-    // Stage 2: supported-input gate, deduplicated atoms, time boundaries, and work caps.
-    let has_future_or_expiring_remap = cfg
+    // Stage 2: supported-input gate (scoped to relevant component), atoms, boundaries, work budget.
+    let has_future_or_expiring_remap = sub_before
         .lineage
         .remaps
         .iter()
@@ -926,33 +1169,81 @@ pub fn impact(
     crate::sort::by(&mut interval_starts, Ord::cmp);
     interval_starts.dedup();
 
-    let (pres_atoms, cond_unsupported) = collect_supported_atoms(cfg, &relevant_rows, m.at);
+    let (pres_atoms, cond_unsupported) = collect_supported_atoms(&sub_before, &relevant_rows, m.at);
+    let atom_set: BTreeSet<&str> = pres_atoms.iter().map(String::as_str).collect();
+    // Opus H1 guard: if a Body front entry resolves via a shared/split remap to multiple active
+    // members and touches an atom, toggling that entry cannot isolate the atom -> gate it.
+    let front_remap_ambiguous = !sub_before.lineage.remaps.is_empty()
+        && m.presence.system.fronts.get(&cfg.account_id).is_some_and(|f| {
+            f.own.iter().any(|entry| {
+                if entry.subject_type != SubjectType::Member {
+                    return false;
+                }
+                let active_targets = condition::active_subjects(&sub_before, m.at, Some(&entry.subject_id), None);
+                active_targets.len() > 1 && active_targets.iter().any(|t| atom_set.contains(t.as_str()))
+            })
+        });
+
     let k_total = pres_atoms.len().saturating_add(interval_starts.len() - 1);
     let total_assignments =
         1usize.checked_shl(pres_atoms.len() as u32).and_then(|n| n.checked_mul(interval_starts.len()));
     let rel_count = relevant_ids.len();
-    let over_work = total_assignments.is_none_or(|n| {
-        n > MAX_ASSIGNMENTS
-            || (n > 1
-                && (rel_count > MAX_ENUM_ROWS
-                    || n.saturating_mul(rel_count) > MAX_WORK
-                    || n.saturating_mul(chats.len()) > MAX_CHAT_WORK))
-    });
+    let chat_weight: usize = relevant_chats
+        .iter()
+        .map(|(id, c)| {
+            1usize
+                .saturating_add(c.listed.as_ref().map_or(0, Vec::len))
+                .saturating_add(sub_before.prefs.chat_exclude.get(id).map_or(0, Vec::len))
+        })
+        .sum();
+    let mut trans_rows = 0usize;
+    let mut trans_targets = BTreeSet::new();
+    for (src, r) in &relevant_entries {
+        if let Some(t) = lookup_type(src, &r.type_id)
+            && (t.transitive || r.effects.merged_over(&t.effects).inseparable == Some(true))
+        {
+            trans_rows += 1;
+            for (role, ids) in expand::expanded_ends(src, &r.ends, m.at) {
+                if role != EndRole::From || !t.directional {
+                    trans_targets.extend(ids);
+                }
+            }
+        }
+    }
+    let trans_work =
+        if trans_rows > 16 && trans_targets.len() > 8 { trans_rows.saturating_mul(trans_targets.len()) } else { 0 };
+    let chat_quad = relevant_chats.len().saturating_mul(rel_count).saturating_mul(rel_count) / 256;
+    let per_eval_work = rel_count
+        .saturating_add(chat_weight)
+        .saturating_add(rel_count.saturating_mul(chat_weight) / 8)
+        .saturating_add(chat_quad)
+        .saturating_add(trans_work.saturating_mul(6));
+    let est_work = total_assignments.and_then(|n| n.checked_mul(per_eval_work));
+    let over_work =
+        total_assignments.is_none_or(|n| n > MAX_ASSIGNMENTS) || est_work.is_none_or(|w| w > MAX_WORK_BUDGET);
 
-    if has_future_or_expiring_remap || body_front_unusable || cond_unsupported || k_total > ATOM_CAP || over_work {
+    if has_future_or_expiring_remap
+        || body_front_unusable
+        || cond_unsupported
+        || front_remap_ambiguous
+        || k_total > ATOM_CAP
+        || over_work
+    {
         p.incomplete.extend(if relevant_ids.is_empty() { &edited_ids } else { &relevant_ids }.iter().cloned());
         p.banner();
-        p.set_warning();
+        let has_cond = incomplete_has_cond_or_timed(&p.incomplete);
+        p.set_warning(has_cond);
         return p;
     }
 
-    // Timezone-aware local midnight check for each future boundary (Item 4: Astra M2, Opus L3).
-    // Without timezone coverage or on a non-midnight boundary, interval_dates[j] is None (warns).
+    // Timezone-aware first local midnight check for each future boundary (Astra M2, Opus L3/L1).
+    // Without timezone coverage, on a non-midnight boundary, or on a repeated DST fall-back
+    // midnight, interval_dates[j] is None (warns).
     let mut interval_dates: Vec<Option<i64>> = vec![None; interval_starts.len()];
     for j in 1..interval_starts.len() {
-        if let (Some((prev_day, _)), Some((cur_day, true))) = (
-            local_day_start(&cfg.time_rules, interval_starts[j - 1]),
-            local_day_start(&cfg.time_rules, interval_starts[j]),
+        if let (Some((prev_day, _)), Some(cur_day)) = (
+            local_day_start(&sub_before.time_rules, interval_starts[j - 1]),
+            exact_first_local_midnight(&sub_before.time_rules, interval_starts[j]),
         ) && cur_day > prev_day
         {
             interval_dates[j] = Some(cur_day);
@@ -961,7 +1252,7 @@ pub fn impact(
     let interval_renderable: Vec<bool> =
         (0..interval_starts.len()).map(|j| j == 0 || interval_dates[j].is_some()).collect();
 
-    // Stage 3: exhaustive enumeration over every (interval, presence_bits) assignment.
+    // Stage 3: exhaustive enumeration over every (interval, presence_bits) assignment on sub-config.
     let mut eval_results: Vec<EvalResult> = Vec::new();
     let mut eval_cache: BTreeMap<(usize, Vec<bool>, Vec<bool>), usize> = BTreeMap::new();
     let mut assignments: Vec<Assignment> = Vec::with_capacity(total_assignments.unwrap());
@@ -969,33 +1260,53 @@ pub fn impact(
         rows.iter().filter(|r| r.condition.is_some()).map(|r| (r.id.clone(), false)).collect();
     let (mut l_enum, mut r_enum) = (GraphCache::default(), GraphCache::default());
     let p_count = pres_atoms.len();
+    let mut fact_cap_hit = false;
 
-    for (interval_idx, &at) in interval_starts.iter().enumerate() {
+    'enum_loop: for (interval_idx, &at) in interval_starts.iter().enumerate() {
         for p_mask in 0..(1usize << p_count) {
-            let sys = build_system(&m.presence.system, &cfg.account_id, &pres_atoms, p_mask);
+            let sys = build_system(&sub_before, &m.presence.system, at, &pres_atoms, p_mask);
             let cur = crate::front_projection::Current { resolved: sys.resolve(), system: sys };
             let mom = Moment { at, presence: &cur, reader: None };
             let rec = condition::recorded(&cur.resolved);
-            let eb = condition::eligibility(cfg, &rec, at);
-            let ea = condition::eligibility(&after, &rec, at);
+            let eb = condition::eligibility(&sub_before, &rec, at);
+            let ea = condition::eligibility(&sub_after, &rec, at);
 
             for r in &rows {
                 if let Some(e) = &r.condition
                     && !ever_matched.get(&r.id).copied().unwrap_or(true)
                     && r.since_at.is_none_or(|s| s <= at)
-                    && condition::eval(&after, &rec, at, e)
+                    && condition::eval(&sub_after, &rec, at, e)
                 {
                     ever_matched.insert(r.id.clone(), true);
                 }
             }
 
             let eval_idx = *eval_cache.entry((interval_idx, eb, ea)).or_insert_with(|| {
-                let rx = resolve_reusing(cfg, &mom, "enum", &mut l_enum);
-                let ry = resolve_reusing(&after, &mom, "enum", &mut r_enum);
-                let delta =
-                    diff_facts(&facts(cfg, rx.counted.value(), &l_enum), &facts(&after, ry.counted.value(), &r_enum));
-                let (changed_chats, exclusions) = if !chats.is_empty() && !delta.is_empty() {
-                    let (_, cc, ex) = chat_compare(cfg, rx.counted.value(), &after, ry.counted.value(), chats, false);
+                let rx = resolve_reusing(&sub_before, &mom, "enum", &mut l_enum);
+                let ry = resolve_reusing(&sub_after, &mom, "enum", &mut r_enum);
+                let delta = diff_facts(
+                    &facts(&sub_before, rx.counted.value(), &l_enum),
+                    &facts(&sub_after, ry.counted.value(), &r_enum),
+                );
+                if delta.len() > MAX_CHANGED_FACTS {
+                    fact_cap_hit = true;
+                    let idx = eval_results.len();
+                    eval_results.push(EvalResult {
+                        delta: Delta::new(),
+                        changed_chats: BTreeMap::new(),
+                        exclusions: Vec::new(),
+                    });
+                    return idx;
+                }
+                let (changed_chats, exclusions) = if !relevant_chats.is_empty() && !delta.is_empty() {
+                    let (_, cc, ex) = chat_compare(
+                        &sub_before,
+                        rx.counted.value(),
+                        &sub_after,
+                        ry.counted.value(),
+                        &relevant_chats,
+                        false,
+                    );
                     (cc, ex)
                 } else {
                     (BTreeMap::new(), Vec::new())
@@ -1004,8 +1315,19 @@ pub fn impact(
                 eval_results.push(EvalResult { delta, changed_chats, exclusions });
                 idx
             });
+            if fact_cap_hit {
+                break 'enum_loop;
+            }
             assignments.push(Assignment { interval_idx, bits: p_mask as u32, at, p_mask, eval_idx });
         }
+    }
+
+    if fact_cap_hit {
+        p.incomplete.extend(if relevant_ids.is_empty() { &edited_ids } else { &relevant_ids }.iter().cloned());
+        p.banner();
+        let has_cond = incomplete_has_cond_or_timed(&p.incomplete);
+        p.set_warning(has_cond);
+        return p;
     }
 
     p.impossible_conditions.extend(
@@ -1015,10 +1337,28 @@ pub fn impact(
     );
     p.banner();
 
-    // Stage 4: record actual chat-visibility scenarios ("now" + bounded single-end probes).
-    if !chats.is_empty() {
+    // Stage 5a: collect changed-fact sets before Stage 4 so an over-cap fact explosion bails cleanly.
+    let mut change_sets: BTreeMap<(bool, Fact), Vec<usize>> = BTreeMap::new();
+    for (idx, a) in assignments.iter().enumerate() {
+        for d in &eval_results[a.eval_idx].delta {
+            change_sets.entry(d.clone()).or_default().push(idx);
+            if change_sets.len() > MAX_CHANGED_FACTS {
+                p.incomplete.extend(if relevant_ids.is_empty() { &edited_ids } else { &relevant_ids }.iter().cloned());
+                let has_cond = incomplete_has_cond_or_timed(&p.incomplete);
+                p.set_warning(has_cond);
+                return p;
+            }
+        }
+    }
+
+    // Stage 4: record actual chat-visibility scenarios ("now" + work-budgeted single-end probes).
+    if !relevant_chats.is_empty() {
+        let mut left = GraphCache::default();
+        let mut right = GraphCache::default();
+        let x_now = resolve_reusing(&sub_before, m, "now", &mut left);
+        let y_now = resolve_reusing(&sub_after, m, "now", &mut right);
         let push_situation = |scenarios: &mut Vec<Situation>, x: &Counted, y: &Counted| {
-            let (deltas, _, _) = chat_compare(cfg, x, &after, y, chats, true);
+            let (deltas, _, _) = chat_compare(&sub_before, x, &sub_after, y, &relevant_chats, true);
             if !deltas.is_empty() {
                 scenarios.push(Situation {
                     at: y.at,
@@ -1029,7 +1369,13 @@ pub fn impact(
             }
         };
         push_situation(&mut p.scenarios, x_now.counted.value(), y_now.counted.value());
-        for id in ends.into_iter().take(MAX_SCENARIOS) {
+        let probe_cost = rel_count
+            .saturating_add(chat_weight)
+            .saturating_add(rel_count.saturating_mul(chat_weight) / 8)
+            .saturating_add(chat_quad)
+            .max(1);
+        let max_probes = (MAX_STAGE4_WORK / probe_cost).min(MAX_SCENARIOS);
+        for id in ends.into_iter().take(max_probes) {
             if p.scenarios.len() >= MAX_SCENARIOS {
                 break;
             }
@@ -1044,19 +1390,13 @@ pub fn impact(
             );
             let presence = crate::front_projection::Current { resolved: system.resolve(), system };
             let moment = Moment { at: m.at, presence: &presence, reader: None };
-            let x = resolve_reusing(cfg, &moment, "now", &mut left);
-            let y = resolve_reusing(&after, &moment, "now", &mut right);
+            let x = resolve_reusing(&sub_before, &moment, "now", &mut left);
+            let y = resolve_reusing(&sub_after, &moment, "now", &mut right);
             push_situation(&mut p.scenarios, x.counted.value(), y.counted.value());
         }
     }
 
     // Stage 5: exact §6.3 cube cover for every changed fact AND its per-assignment chat deltas.
-    let mut change_sets: BTreeMap<(bool, Fact), Vec<usize>> = BTreeMap::new();
-    for (idx, a) in assignments.iter().enumerate() {
-        for d in &eval_results[a.eval_idx].delta {
-            change_sets.entry(d.clone()).or_default().push(idx);
-        }
-    }
     let renderable_mask = if p_count == 0 { 0 } else { (1u32 << p_count) - 1 };
 
     let mut rendered: Vec<(Cube, (bool, Fact), BTreeSet<String>)> = Vec::new();
@@ -1123,23 +1463,18 @@ pub fn impact(
         let mut live_by_eval: Vec<Option<BTreeSet<(String, String)>>> = vec![None; eval_results.len()];
         for a in &assignments {
             if live_by_eval[a.eval_idx].is_none() {
-                let sys = build_system(&m.presence.system, &cfg.account_id, &pres_atoms, a.p_mask);
+                let sys = build_system(&sub_before, &m.presence.system, a.at, &pres_atoms, a.p_mask);
                 let resolved = sys.resolve();
                 let rec = condition::recorded(&resolved);
-                let mut live = expand::active_row_ids(cfg, a.at, &rec);
-                live.extend(expand::active_row_ids(&after, a.at, &rec));
+                let mut live = expand::active_row_ids(&sub_before, a.at, &rec);
+                live.extend(expand::active_row_ids(&sub_after, a.at, &rec));
                 live_by_eval[a.eval_idx] = Some(live);
             }
         }
         let mut row_node_map: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-        for (src, list) in [(cfg, &eff_before), (&after, &eff_after)] {
-            for r in list.iter().filter(|r| not_expired(r)) {
-                row_node_map.entry((r.id.clone(), r.type_id.clone())).or_default().extend(row_nodes(src, r, m.at));
-            }
+        for (src, r) in &relevant_entries {
+            row_node_map.entry((r.id.clone(), r.type_id.clone())).or_default().extend(row_nodes(src, r, m.at));
         }
-        let cond_or_timed = |r: &Relation| {
-            r.condition.is_some() || r.since_at.is_some_and(|s| s > m.at) || r.until_at.is_some_and(|u| u > m.at)
-        };
         let mut incomplete_set: BTreeSet<String> = p.incomplete.iter().cloned().collect();
         for ((_, (_, u, v, _)), set) in &uncovered {
             let mut in_set = vec![false; assignments.len()];
@@ -1184,7 +1519,8 @@ pub fn impact(
         p.incomplete = incomplete_set.into_iter().collect();
     }
 
-    p.set_warning();
+    let has_cond = incomplete_has_cond_or_timed(&p.incomplete);
+    p.set_warning(has_cond);
     if p.gains.is_empty() && p.losses.is_empty() && !conditional_access && p.incomplete.is_empty() {
         p.no_access_change = Some(format!("No {}'s chat or speaking access changes.", copy.term("member")));
     }
