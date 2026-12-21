@@ -30,6 +30,7 @@ import org.json.JSONObject
 internal fun MembersViewDrawer(chorus: Chorus, model: Model, onError: (String) -> Unit, onNewFolder: () -> Unit,
     onSelect: (() -> Unit)?, onReorder: (() -> Unit)?, onRemap: () -> Unit, onImport: () -> Unit, onDismiss: () -> Unit) {
     var advanced by remember { mutableStateOf(false) }
+    var relationships by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val settings = model.memberList
     val view = settings.view
@@ -75,8 +76,10 @@ internal fun MembersViewDrawer(chorus: Chorus, model: Model, onError: (String) -
         }
     }
     if (advanced) Drawer({ advanced = false }, "Advanced") {
+        MenuRow("Relationships", R.drawable.ic_sliders, "Types, effects and rules") { relationships = true }
         MenuRow("Remap", R.drawable.ic_forward, "When members change, or become someone else", onClick = onRemap)
     }
+    if (relationships) RelationshipTypesDrawer(chorus, model, advanced = true) { relationships = false }
     ChoiceDrawer(choosingPills, "Roles", pillLabels, pillLabels.first { it.first == view.pills }, { it.second },
         { choosingPills = false; setView(view.copy(pills = it.first)) }, { choosingPills = false })
     ChoiceDrawer(choosingField, "Roles come from", settings.roleFields, settings.roleField, { it.name },

@@ -1203,7 +1203,17 @@ class ChatExclusionsTest {
         fun violation(path: String, source: String): Boolean {
             // Exclude unrelated journal, handle, remap and layer fields, not whole files.
             val code = source.replace(Regex("""\b(?:model|page|counts)\.posts\b|import garden\.vayne\.chorus\.data\.listed"""), "")
+            // IDENTITY_STEP2 §4 allows editing the draft's effect fields, never resolving them here.
             return path != "data/IdentityDevice.kt" && reads(when (path) {
+                "data/TypeDraft.kt" -> code
+                    .replace(Regex("""(?m)^(?:internal val directions|private val effectKeys) = [^\n]+$"""), "")
+                    .replace("fields.optJSONObject(\"present\")", "")
+                    .replace(Regex("""(?<![.\w])opt(?:JSONObject|String)\("present"\)"""), "")
+                    .replace("listOf(\"present\", \"ends\")", "")
+                    .replace("key == \"present\"", "")
+                "ui/TypeRules.kt" -> code.replace(
+                    Regex("""(?:\b(?:on|effect|flag)|(?:d\.)?fields\.opt(?:Boolean|JSONObject)|d\.(?:text|set))\("$effect""""),
+                    "form(\"key\"")
                 "data/FriendsFeed.kt" -> code.replace("sources.flatMap { s -> s.posts.map", "")
                 "ui/AudienceChip.kt" -> code.replace("val (shown, folded) = garden.vayne.chorus.data.BucketControls.listed", "")
                 "ui/ChorusMotion.kt" -> code.replace("}) { (shown, _) ->", "")
@@ -1221,6 +1231,10 @@ class ChatExclusionsTest {
             })
         }
         assertTrue(violation("data/Other.kt", "s.posts"))
+        for (file in listOf("data/TypeDraft.kt", "ui/TypeRules.kt")) {
+            assertTrue(violation(file, "row.see"))
+            assertTrue(violation(file, "row.optString(\"see_messages\")"))
+        }
         val offenders = sourceFiles().filter { (path, source) -> violation(path, source) }
         assertTrue(offenders.keys.toString(), offenders.isEmpty())
     }
@@ -1233,6 +1247,9 @@ class ChatExclusionsTest {
         val excludeKey = Regex("""["']chat_exclude:""")
         fun readers(re: Regex): List<String> = files.filterValues { re.containsMatchIn(it) }.keys.sorted()
         assertEquals(listOf("data/IdentityDevice.kt"), readers(resolve))
+        val typePreview = Regex("""\bidentityPreviewType\s*\(""")
+        assertTrue(typePreview.containsMatchIn("uniffi.chorus_ffi.identityPreviewType(cfg, moment, change)"))
+        assertEquals(listOf("data/IdentityDevice.kt"), readers(typePreview))
         assertEquals(listOf("data/IdentityDevice.kt"), readers(deviceView))
         assertEquals(listOf("data/IdentityDevice.kt"), readers(rawAccess))
         assertEquals(listOf("data/ChatExclusions.kt"), readers(excludeKey))

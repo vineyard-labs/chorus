@@ -180,7 +180,7 @@ internal fun RelationshipsScreen(chorus: Chorus, model: Model, member: Member, o
             confirm = false; write("relationship.delete", id, JSONObject()) { editing = null }
         }, { confirm = false }, danger = true)
     }
-    if (typesOpen) RelationshipTypesDrawer(chorus, model, busy, onDismiss = { typesOpen = false }) { kind, id, payload -> write(kind, id, payload) }
+    if (typesOpen) RelationshipTypesDrawer(chorus, model, advanced = false) { typesOpen = false }
 }
 
 /** Type, person, note and audience: one drawer; new types are made from the type row. */
@@ -232,34 +232,5 @@ private fun AddRelationshipDrawer(chorus: Chorus, model: Model, member: Member, 
             AudienceChip("New relationship", audience, true, model.sharingBuckets, onChange = { audience = it ?: Audience.PRIVATE },
                 enabled = !busy, looks = model.bucketLooks)
         }
-    }
-}
-
-/** Types: the existing ones (deletable while unused) and a new one, same in both directions or with a reverse name. */
-@Composable
-private fun RelationshipTypesDrawer(chorus: Chorus, model: Model, busy: Boolean, onDismiss: () -> Unit,
-    write: (String, String, JSONObject) -> Unit) {
-    val p = LocalChorusPalette.current
-    var name by remember { mutableStateOf("") }
-    var inverse by remember { mutableStateOf("") }
-    var symmetric by remember { mutableStateOf(false) }
-    Drawer(onDismiss, "Relationship types", footer = {
-        DrawerButton("Create type", {
-            write("reltype.set", chorus.newId(), LocalRelationships.typePayload(name.trim(), inverse.trim().ifBlank { null }, symmetric))
-            name = ""; inverse = ""; symmetric = false
-        }, enabled = !busy && name.isNotBlank())
-    }) {
-        for (type in model.relationshipTypes.filter { it.id != DualEdit.typeId(chorus) }) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(listOfNotNull(type.name, type.inverseName?.takeUnless { type.symmetric }).joinToString(" / "), color = p.ink, modifier = Modifier.weight(1f))
-            if (model.relationships.none { it.typeId == type.id }) BarIcon(R.drawable.ic_delete, "Delete ${type.name}", p.ink3, 20.dp) {
-                if (!busy) write("reltype.delete", type.id, JSONObject())
-            }
-        }
-        ChorusField(name, { name = it.take(60) }, label = { Text("New type") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        Row(Modifier.fillMaxWidth().clickable(role = Role.Switch) { symmetric = !symmetric }, verticalAlignment = Alignment.CenterVertically) {
-            Text("Same both ways", color = p.ink, modifier = Modifier.weight(1f))
-            ChorusSwitch(symmetric, { symmetric = it })
-        }
-        if (!symmetric) ChorusField(inverse, { inverse = it.take(60) }, label = { Text("Reverse name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
     }
 }
