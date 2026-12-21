@@ -4307,10 +4307,10 @@ async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
         .await;
     phone.drain(Q).await;
     let repairs = laptop.engine.repairs;
-    // A restore opens the window (SYNC §7.3): only inside it does another account's copy get its stamp.
-    chorus_server::reconcile::start(&s.state.db.lock().unwrap(), chorus_server::now_ms()).unwrap();
     laptop.connect(&s).await;
     let counts = laptop.drain_counted(Q * 2).await;
+    // The restore window is closed here, as for a device back late: every copy this account still
+    // receives is settled by its stamp all the same (SYNC §1 invariant 2).
     // Astra d547 r2 High 1: a copy of another account's op that this account no longer receives (the
     // phone's `channel.create` of the channel it was just denied) is refused without a stamp, like
     // any unusable id: it never comes back confirmed, so no digest differs and no repair runs. The
@@ -4321,7 +4321,8 @@ async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
     assert_eq!(laptop.store.ops[&refused].kind, "channel.create");
     assert!(laptop.store.ops[&refused].seq.is_none(), "never confirmed by a stamp it may not have");
     let e = &laptop.store.rejected[&refused];
-    assert!(e.code == "unprocessable" && !e.retry, "a stamp-free refusal: {e:?}");
+    // judged as this account's own new channel, which it may not add: what an unused id would get
+    assert!(e.code == "forbidden" && !e.retry, "a stamp-free refusal: {e:?}");
     // D-467: nothing is compared while the copies are pending; when the last is answered each scope
     // gets one check. Repairs are the engine's (`ClientEngine::repairs`); every other pull, whatever
     // its cursor, is an ordinary one.

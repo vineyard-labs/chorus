@@ -198,16 +198,18 @@ fn accept_op(
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     use crate::accounts::Gate;
     // A duplicate is answered with its stored stamp only to its own account (a server-made op to
-    // the server), or to a restore copy, while the restore window is open, of an op this device
-    // receives: the per-op reader decision live sync asks (`access::read::receives`, D-443), not
-    // scope membership, which an aside or its thread narrows (Astra d547 r2 H1). Another account's
-    // op is never told of (Astra d547 H1): the op is judged as one whose id is free, and refused
-    // where it would be stored (`id_taken`), with what `MemServer` answers.
+    // the server), or to a restore copy of an op this device receives: the per-op reader decision
+    // live sync asks (`access::read::receives`, D-443), not scope membership, which an aside or its
+    // thread narrows (Astra d547 r2 H1). The restore window has no say here: sync hands over that
+    // stamp anyway, and a device back after it closed must settle its copies. It governs only what
+    // is new (`restoring` below). Any other account's op is never told of (Astra d547 H1): the op is
+    // judged as one whose id is free, and refused where it would be stored (`id_taken`), with what
+    // `MemServer` answers.
     let mut id_taken = false;
     if let Some(existing) = oplog::by_id(conn, &o.id)? {
         let own = existing.account_id.as_deref() == Some(s.account_id.as_str());
         let by_server = s.device_id == SERVER_DEVICE || s.device_id.starts_with("token:");
-        if own || by_server || (restore && restore_open(conn, now)? && restore_copy_readable(conn, s, &existing)?) {
+        if own || by_server || (restore && restore_copy_readable(conn, s, &existing)?) {
             return Ok((AckResult::ok(&existing), None));
         }
         id_taken = true;

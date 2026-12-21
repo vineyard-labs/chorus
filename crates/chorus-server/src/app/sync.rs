@@ -2772,8 +2772,11 @@ mod tests {
         window(false);
         assert_eq!(send((1, 11), aside.clone(), true).seq, aside.seq);
         assert_eq!(send((1, 11), aside.clone(), false).seq, aside.seq);
-        // outside the window another account's copy is no restore copy: no stamp
+        // a device back after the window closed: the readable copy still gets the stamp ordinary sync
+        // would hand it, the hidden one still nothing
         let late = send((2, 21), public.clone(), true);
+        assert_eq!((late.error.clone(), late.seq, late.account_id.clone()), (None, public.seq, Some(id(1))));
+        let late = send((2, 21), aside.clone(), true);
         assert!(stampless(&late) && late.error.is_some(), "{late:?}");
     }
 

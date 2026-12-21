@@ -23,10 +23,11 @@ while phones keep working.
    server rejects it for permission/validation, in which case the device shows it in *Sync issues*.
 2. **Idempotent.** Delivering the same op any number of times, in any order, has the same effect as
    once. The op `id` is the idempotency key, within an account: the server answers a duplicate with
-   its stored stamp only to the account that wrote it, or, while the restore window is open, to a
-   restore copy of an op this device receives (`access::read::receives`, the per-op reader
-   decision live sync asks, so an aside or its thread stays hidden from a member of its space;
-   Astra d547 r2 H1). `MemServer` models only scope visibility here. An op whose id another account's op already has is judged as if the id were free and
+   its stored stamp only to the account that wrote it, or to a restore copy of an op this device
+   receives (`access::read::receives`, the per-op reader decision live sync asks, so an aside or
+   its thread stays hidden from a member of its space; Astra d547 r2 H1). The restore window (§7.3)
+   does not matter here: ordinary sync hands over that stamp anyway. `MemServer` models only scope
+   visibility here. An op whose id another account's op already has is judged as if the id were free and
    refused `unprocessable` where it would be stored, never told of the other op (`ingest::accept_op`,
    `MemServer::accept`; Astra d547 H1). Ids are random UUIDv7s, so only one who already knows an id
    can meet it; a fully valid op reusing a known id is refused where a fresh one is taken, which a
@@ -1087,16 +1088,13 @@ user action
    restore until an admin closes it with `chorus-server reconcile-close`, after
    `reconcile-status` shows every device back, or 7 days after the restore at the latest, D-067),
    the server keeps a restore-pushed op's original
-   author, device and times and only assigns a new `seq`; known ids are no-ops that return the
-   stored stamp. Outside the window, unseen restore pushes are treated as fresh ops from the pusher,
+   author, device and times and only assigns a new `seq`; known ids are no-ops.
+   Outside the window, unseen restore pushes are treated as fresh ops from the pusher,
    including `validate_new` and its current value rules. An old shape that no longer passes those
-   rules gets a non-retryable `bad_request`; an already-known id still returns its stored stamp to
-   the account that wrote it. Another account's op answers a restore push with its stamp only
-   inside the window and only when this device receives it (§1 invariant 2); otherwise the push is
-   judged as an op with a free id and refused stamp-free (`unprocessable` where it would be stored).
-   The device keeps such a copy, refused and unconfirmed: the refusal cannot say whether the server
-   has the op, so dropping it could lose the only copy (known limit: a device back after the window
-   closed keeps every other account's copy this way, until a later decision says how to clear them).
+   rules gets a non-retryable `bad_request`. Who gets the stored stamp of an already-known id is §1
+   invariant 2's rule, the same in and out of the window. A copy of an op this device no longer
+   receives is refused; the device keeps it, refused and unconfirmed, because the refusal cannot
+   say whether the server has the op and dropping it could lose the only copy.
    The claimed
    author still passes the ownership checks (scope, payload references, speaker, private asides;
    D-123); only the checks that depend on current state are skipped.
